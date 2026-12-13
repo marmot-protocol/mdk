@@ -168,13 +168,9 @@ pub(crate) struct InviteTree {
     pub v3_leaves: usize,
 }
 
-/// Post-quantum Commit framing: signature, confirmation tag, the committer's
-/// leaf with its `0x8011` proof, and the UpdatePath's fixed parts.
-const PQ_COMMIT_BASE_BYTES: usize = 11_560;
-/// One X-Wing HPKE ciphertext of a path secret in the UpdatePath.
-const PQ_PATH_SECRET_BYTES: usize = 1_190;
-/// One UpdatePath node: its X-Wing public key and framing.
-const PQ_PATH_NODE_BYTES: usize = 1_222;
+/// A post-quantum Add Commit's framing: its ML-DSA-44 signature,
+/// confirmation and membership tags. It carries no UpdatePath (mdk#4282).
+const PQ_ADD_COMMIT_BASE_BYTES: usize = 2_600;
 /// An Add proposal's framing around its KeyPackage.
 const PQ_ADD_PROPOSAL_BYTES: usize = 8;
 /// An ML-DSA-44 device tag (`0x800f`) on the committer's leaf: the
@@ -208,11 +204,12 @@ fn leaf_slots_after(leaves: usize, slots: usize, added: usize) -> usize {
 /// Conservative Nostr kind-445 event JSON byte bound for an MLS `Add` Commit
 /// covering `batch_kp_lens` appended onto a tree with `existing_leaves`
 /// members in `tree_leaf_slots` leaf slots. Removals leave blank slots, so
-/// the slots, not the members, bound the UpdatePath's depth.
+/// the slots, not the members, bound a classical UpdatePath's depth.
 ///
-/// A post-quantum UpdatePath carries one ciphertext per node in the
-/// committer's copath resolutions, which is every other existing leaf right
-/// after a founding create, so the estimate assumes that blanked tree.
+/// A post-quantum Add carries no UpdatePath, so its size does not depend on
+/// the tree (mdk#4282). One whose committer's leaf is due a refresh (a device
+/// tag, `0x8013`, stale capabilities) does carry one, and can be refused for
+/// size where this estimate said it fits; the planner splits it then.
 pub(crate) fn estimate_add_commit_json_bytes(
     model: InviteSizeModel,
     existing_leaves: usize,
@@ -235,34 +232,12 @@ pub(crate) fn estimate_add_commit_json_bytes(
                 // The committer's UpdatePath leaf carries this client's `0x8011` proof.
                 .saturating_add(V3_PROOF_LEAF_BYTES)
         }
-        InviteSizeModel::PostQuantum => {
-            // The UpdatePath skips a level whose copath subtree is blank, so
-            // it has a node only where another member or an invitee sits:
-            // no more than the tree is deep, nor than there are such leaves.
-            let depth = total_leaves
-                .checked_next_power_of_two()
-                .map_or(usize::BITS, usize::ilog2) as usize;
-            let path_nodes = depth.min(
-                existing_leaves
-                    .saturating_sub(1)
-                    .saturating_add(batch_kp_lens.len())
-                    .max(1),
-            );
-            let kp_bytes: usize = batch_kp_lens
+        InviteSizeModel::PostQuantum => PQ_ADD_COMMIT_BASE_BYTES.saturating_add(
+            batch_kp_lens
                 .iter()
                 .map(|len| len.saturating_add(PQ_ADD_PROPOSAL_BYTES))
-                .sum();
-            PQ_COMMIT_BASE_BYTES
-                .saturating_add(PQ_DEVICE_TAG_LEAF_BYTES)
-                .saturating_add(
-                    existing_leaves
-                        .saturating_sub(1)
-                        .saturating_mul(PQ_PATH_SECRET_BYTES),
-                )
-                .saturating_add(path_nodes.saturating_mul(PQ_PATH_NODE_BYTES))
-                .saturating_add(kp_bytes)
-                .saturating_add(120)
-        }
+                .sum(),
+        ),
     };
     group_event_json_len_bound(mls_bytes.saturating_add(extension_bytes))
 }

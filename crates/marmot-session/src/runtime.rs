@@ -158,6 +158,12 @@ const POST_JOIN_STALE_JITTER_GRACE_SECS: u64 = 30;
 /// maintenance schedule pace them across subsequent passes instead of firing
 /// an unbounded burst of commits at once.
 const MAX_SELF_UPDATES_PER_PASS: usize = 2;
+/// How long a maintenance `SelfUpdate` every relay refused for its size waits
+/// before building again (mdk#4282). Its UpdatePath only shrinks when other
+/// members' commits fill in the tree, and each of those already brings the
+/// obligation back to `Quiet`; this bounds the wait when a relay's limit
+/// changes instead.
+const OVERSIZED_SELF_UPDATE_RETRY_SECS: u64 = 60 * 60;
 const PERIODIC_MIN_SECS: u64 = 24 * 24 * 60 * 60;
 const PERIODIC_MAX_SECS: u64 = 36 * 24 * 60 * 60;
 const COMPONENT_MIGRATION_RECHECK: Duration = Duration::from_secs(10 * 60);
@@ -4998,8 +5004,25 @@ where
                             .unwrap_or_else(|e| e.into_inner());
                         activity.failed_attempts = activity.failed_attempts.saturating_add(1);
                     }
+                    let refused_for_size = effects
+                        .failures
+                        .iter()
+                        .any(|failure| failure.oversized.is_some());
                     output.absorb_account_effects(effects);
-                    if !confirmed {
+                    if !confirmed && refused_for_size {
+                        // The same tree builds the same oversized commit:
+                        // wait for a peer's commit or the backoff (mdk#4282).
+                        obligation.phase = MaintenancePhase::Jitter;
+                        obligation.not_before = Some(Timestamp(
+                            now.0.saturating_add(OVERSIZED_SELF_UPDATE_RETRY_SECS),
+                        ));
+                        obligation.attempt_count = obligation.attempt_count.saturating_add(1);
+                        obligation.last_failure_code = Some("event_too_large".into());
+                        self.put_maintenance_obligation_if_changed(
+                            &original_obligation,
+                            &obligation,
+                        )?;
+                    } else if !confirmed {
                         obligation.phase = MaintenancePhase::PendingPublication;
                         obligation.attempt_count = obligation.attempt_count.saturating_add(1);
                         self.put_maintenance_obligation_if_changed(

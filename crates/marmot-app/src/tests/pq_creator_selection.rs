@@ -619,6 +619,26 @@ mod pq_suite_selection {
         let _ = client.sync().await;
     }
 
+    /// Run `client`'s convergence passes for `gid`, as its worker's timer
+    /// would, until it reaches `epoch`. In a loaded debug build a pass over a
+    /// 64-member post-quantum tree can yield on its time budget before it
+    /// settles a buffered Commit.
+    async fn converge_to(client: &mut AppClient, gid: &GroupId, epoch: cgka_traits::EpochId) {
+        for _ in 0..50 {
+            if client.runtime.epoch_state(gid).unwrap().epoch() == epoch {
+                return;
+            }
+            client
+                .advance_convergence_after_runtime_sync(gid)
+                .await
+                .unwrap();
+        }
+        panic!(
+            "{:?} never reached {epoch:?}",
+            client.runtime.epoch_state(gid)
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pq_creator_solo_group_selects_highest_preference_supported_ciphersuite() {
         let dir = tempfile::tempdir().unwrap();
@@ -1109,19 +1129,17 @@ mod pq_suite_selection {
 
     /// A `0x0020` group of 64 members keeps working (mdk#4233): Bob joins
     /// from the founding Welcome over an external ratchet tree and messages,
-    /// and a removal reaches him. The other 62 founding members are synthetic
-    /// accounts with real `0x0020` KeyPackages.
+    /// Alice adds a 65th member, and a removal reaches everyone. The other 62
+    /// founding members are synthetic accounts with real `0x0020` KeyPackages.
     ///
-    /// Adding a 65th member is refused today, before anything is sent: the
-    /// founding commit leaves every branch but Alice's blank, so her next
-    /// commit encrypts a path secret to about 63 leaves at 1,120 bytes of
-    /// X-Wing each, and with Carol's KeyPackage it passes the 128 KiB floor
-    /// for commits to relays with no published limit (an Add fits up to about
-    /// 55 founding members, mdk#4238). The refusal rolls back and the group
-    /// keeps working. This half of the test flips when mdk#4282 lets such a
-    /// group commit.
+    /// The founding commit leaves every branch but Alice's blank, so an
+    /// UpdatePath from her encrypts a path secret to about 63 leaves at 1,120
+    /// bytes of X-Wing each. With Carol's KeyPackage that passed the 128 KiB
+    /// floor for commits to relays with no published limit, and the Add was
+    /// refused (mdk#4238). A post-quantum Add now carries no UpdatePath
+    /// (mdk#4282), so it fits at any group size.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pq_group_of_64_members_joins_messages_and_removes_and_refuses_an_oversized_add() {
+    async fn pq_group_of_64_members_joins_messages_adds_and_removes() {
         let dir = tempfile::tempdir().unwrap();
         let home = AccountHome::open(dir.path());
         home.create_account("alice").unwrap();
@@ -1172,51 +1190,55 @@ mod pq_suite_selection {
             "hello from bob"
         );
 
-        let epoch = alice.runtime.epoch_state(&gid).unwrap().epoch();
-        let error = alice
+        alice
             .invite_members(&gid, &[&carol.account_id_hex])
             .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                AppError::EventTooLarge {
-                    artifact: crate::OversizedArtifact::Commit,
-                    ..
-                }
-            ),
-            "{error:?}"
-        );
-        let state = alice.runtime.epoch_state(&gid).unwrap();
-        assert!(
-            matches!(state, cgka_traits::engine_state::EpochState::Stable { .. }),
-            "the refused add rolled back: {state:?}"
-        );
-        assert_eq!(state.epoch(), epoch);
+            .unwrap();
+        assert_eq!(alice.members(&gid).unwrap().len(), 65);
         deliver_to(&mut carol_c, &relay).await;
-        assert!(
-            carol_c.runtime.group_record(&gid).is_err(),
-            "no Welcome reached Carol"
-        );
+        carol_c.drive_ratchet_tree_fetches_for_test().await.unwrap();
+        carol_c.accept_group_invite(&gid).unwrap();
+        deliver_to(&mut bob_c, &relay).await;
+        let added = alice.runtime.epoch_state(&gid).unwrap().epoch();
+        converge_to(&mut bob_c, &gid, added).await;
+        let from_carol = send_text(&mut carol_c, &gid, "hello from carol").await;
+        deliver_to(&mut alice, &relay).await;
+        deliver_to(&mut bob_c, &relay).await;
+        for reader in [&alice, &bob_c] {
+            assert_eq!(reader.members(&gid).unwrap().len(), 65);
+            assert_eq!(
+                timeline_record(reader, &gid, &from_carol)
+                    .unwrap()
+                    .plaintext,
+                "hello from carol"
+            );
+        }
 
         alice.remove_members(&gid, &[&synthetic[0]]).await.unwrap();
+        let removed = alice.runtime.epoch_state(&gid).unwrap().epoch();
         let from_alice = send_text(&mut alice, &gid, "after the remove").await;
-        deliver_to(&mut bob_c, &relay).await;
-        for client in [&alice, &bob_c] {
+        for client in [&mut bob_c, &mut carol_c] {
+            deliver_to(client, &relay).await;
+            converge_to(client, &gid, removed).await;
+            deliver_to(client, &relay).await;
+        }
+        for client in [&alice, &bob_c, &carol_c] {
             let members = client.members(&gid).unwrap();
-            assert_eq!(members.len(), 63);
+            assert_eq!(members.len(), 64);
             assert!(
                 members
                     .iter()
                     .all(|member| member.member_id_hex != synthetic[0])
             );
         }
-        assert_eq!(
-            timeline_record(&bob_c, &gid, &from_alice)
-                .unwrap()
-                .plaintext,
-            "after the remove"
-        );
+        for reader in [&bob_c, &carol_c] {
+            assert_eq!(
+                timeline_record(reader, &gid, &from_alice)
+                    .unwrap()
+                    .plaintext,
+                "after the remove"
+            );
+        }
     }
 
     /// A PQ creator inviting a classical-only peer founds a `0x0001` group,
