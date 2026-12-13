@@ -351,6 +351,7 @@ impl AccountWorkerCommand {
             | Self::RemoveLinkedDevice { .. }
             | Self::RemovedDeviceLeftoverChats { .. }
             | Self::ChatsClosedToLinkedDevices { .. }
+            | Self::DeviceSecurityStatus { .. }
             | Self::SignOutThroughSiblingsStep { .. }
             | Self::BeginRecoveryWords { .. }
             | Self::ConfirmRecoveryWords { .. }

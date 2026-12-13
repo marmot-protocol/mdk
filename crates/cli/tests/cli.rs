@@ -9758,6 +9758,34 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             })
             .collect();
         assert_ne!(own_slots[0], own_slots[1]);
+        // Both devices name the same device group, suite and roster, and
+        // their own primary slot first.
+        let statuses = [selected(0, &["status"]), selected(1, &["status"])];
+        for (status, own_slot) in statuses.iter().zip(&own_slots) {
+            let group = &status["device_group"];
+            assert!(group["group_id_hex"].is_string());
+            assert_eq!(
+                group["group_id_hex"],
+                statuses[0]["device_group"]["group_id_hex"]
+            );
+            assert_eq!(
+                group["ciphersuite"],
+                statuses[0]["device_group"]["ciphersuite"]
+            );
+            let mut slots: Vec<_> = group["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|device| device["slot_id_hex"].as_str().unwrap().to_owned())
+                .collect();
+            slots.sort_unstable();
+            let mut expected = own_slots.clone();
+            expected.sort_unstable();
+            assert_eq!(slots, expected);
+            let primary = &status["key_package_slots"][0];
+            assert_eq!(primary["primary"], true);
+            assert_eq!(primary["slot_id_hex"], own_slot.as_str());
+        }
         let linked = lists[0]["devices"]
             .as_array()
             .unwrap()

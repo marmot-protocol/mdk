@@ -785,6 +785,13 @@ its KeyPackage slot (`slot_id_hex`, the handle device actions take), label, clie
 says to re-read. It also fires once each time the account's worker opens or reconnects, so it may fire with no visible
 change.
 
+`MarmotAppRuntime::device_security_status(account_ref)` returns a `DeviceSecurityStatus` for a device-group security
+screen: the trusted device group's ciphersuite, required app components and the account post-quantum key each roster
+device's leaf carries (`DeviceGroupSecurity`), this device's own account key, and one `KeyPackageSlotStatus` per
+configured ciphersuite, primary first, saying whether it is published and which account key it carries. Keys are
+SHA-256 hashes, as `PeerPqKeyAlert` shows them; the read returns no secret and changes nothing. Re-read it on
+`LinkedDevicesChanged`.
+
 Each device writes its own `client` and `platform`: `MarmotAppConfig::key_package_client_name` and
 `MarmotAppConfig::device_platform` (a short name such as `iOS`), trimmed, and empty when blank or over 64 bytes. It
 writes them with its next KeyPackage announcement in the device group.

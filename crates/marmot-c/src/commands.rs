@@ -49,6 +49,7 @@ use crate::types::chat_list::{
 use crate::types::common::{MarmotMessageTag, MarmotStringArray, MarmotStringList};
 use crate::types::compromise_warning::MarmotCompromiseWarningItemList;
 use crate::types::device_link::{MarmotChatClosedToLinkedDevicesList, MarmotDeviceLinkSnapshot};
+use crate::types::device_security::MarmotDeviceSecurityStatus;
 use crate::types::directory::MarmotCachedIdentityProjectionList;
 use crate::types::directory::MarmotUserDirectorySearchResultList;
 use crate::types::draft::MarmotMessageDraftAttachmentInput;
@@ -1025,6 +1026,16 @@ c_cmd! {
     /// `PeerPqKeyUnconfirmed`. Re-read on the `PeerPqKeyAlertsChanged`
     /// event. Free with `marmot_peer_pq_key_alert_list_free`.
     async fn marmot_peer_pq_key_alerts(account_ref: str) -> rec(MarmotPeerPqKeyAlertList) = peer_pq_key_alerts;
+
+    /// Read what a device-group security screen shows: the device group
+    /// this device trusts (its ciphersuite, required app components, and the
+    /// account post-quantum key each roster device's leaf carries), this
+    /// device's own account post-quantum key, and each of its KeyPackage
+    /// slots, primary first. Keys are SHA-256 hashes; nothing secret is
+    /// read. Fails with `DeviceGroupRefused` when the roster cannot be read.
+    /// Re-read on the `LinkedDevicesChanged` event. Free with
+    /// `marmot_device_security_status_free`.
+    async fn marmot_device_security_status(account_ref: str) -> rec(MarmotDeviceSecurityStatus) = device_security_status;
 
     /// Accept the key an alert observed for `peer_account_id_hex`
     /// (`observed_pq_key_hash_hex`, or NULL when it carried none) and drop
