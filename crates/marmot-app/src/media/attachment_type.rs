@@ -223,12 +223,16 @@ pub fn display_file_name(file_name: &str) -> String {
                 },
                 0,
             );
-            // A cut can end on what reads as an extension the name does not
-            // have (`….command` of `….command-notes`): cut that off too.
-            while let (stem, Some(_)) = split_extension(shown) {
-                shown = stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+            // A cut can end on an edge dot, or on what reads as an extension
+            // the name does not have (`….command` of `….command-notes`): cut
+            // those off too.
+            loop {
+                shown = shown.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+                match split_extension(shown) {
+                    (stem, Some(_)) => shown = stem,
+                    (_, None) => break shown.to_owned(),
+                }
             }
-            shown.to_owned()
         }
     }
 }

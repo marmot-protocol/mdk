@@ -840,13 +840,16 @@ fn names_are_made_safe_to_show_and_to_write() {
         MAX_FILE_NAME_BYTES
     );
     // A name with no extension is shown with none, wherever the cap cuts
-    // it: `….command` of `….command-notes` would read as one.
+    // it: `….command` of `….command-notes` would read as one, and so would
+    // `….exe.` of `….exe.command-notes`.
     for pad in 100..=130 {
         for suffix in [".command-notes", ".exe.command-notes"] {
             let name = format!("{}{suffix}", "a".repeat(pad));
             let shown = display_file_name(&name);
             assert!(
-                shown.len() <= MAX_FILE_NAME_BYTES && split_extension(&shown).1.is_none(),
+                shown.len() <= MAX_FILE_NAME_BYTES
+                    && !shown.ends_with('.')
+                    && split_extension(&shown).1.is_none(),
                 "{name:?} shown as {shown:?}"
             );
         }
