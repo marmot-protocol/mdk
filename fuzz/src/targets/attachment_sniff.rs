@@ -22,7 +22,8 @@
 //! - a ZIP's directory scan only raises its open class: a ZIP or APK never
 //!   opens as less than a ZIP with an empty directory under the same name;
 //! - a written name's extension is the verified kind's own, or the sender's
-//!   when that names the kind or opens as code. Unrecognized bytes keep the
+//!   when that names the kind, or opens as code on bytes that may be code.
+//!   Unrecognized bytes keep the
 //!   sender's only when it claims no kind the bytes would have been
 //!   recognized as.
 
@@ -394,8 +395,9 @@ fn kind_extensions(kind: AttachmentKind) -> &'static [&'static str] {
 
 /// A written name carries the extension the kind's bytes get with no name
 /// to go by, or the sender's own, kept only when it names the kind, opens as
-/// code, or on unrecognized bytes claims no kind the sniffer would have
-/// recognized (an Ogg stream that is not audio keeps an Ogg name).
+/// code on bytes that may be code, or on unrecognized bytes claims no kind
+/// the sniffer would have recognized (an Ogg stream that is not audio keeps
+/// an Ogg name).
 fn check_written_extension(
     body: &[u8],
     declared: &str,
@@ -416,13 +418,25 @@ fn check_written_extension(
     let ogg_name = verdict.kind == AttachmentKind::Unknown
         && body.starts_with(b"OggS\0")
         && ["ogg", "oga", "ogv"].contains(&extension);
+    // Whether the extension itself opens as code, judged on an empty body:
+    // a program's own class says nothing about the name it keeps. Only kinds
+    // whose bytes may be code keep such a name.
+    let runs_code_name = matches!(
+        verdict.kind,
+        AttachmentKind::PlainText
+            | AttachmentKind::Zip
+            | AttachmentKind::Executable
+            | AttachmentKind::Unknown
+    ) && AttachmentVerification::of_bytes(b"", "", &format!("x.{extension}"))
+        .open_class
+        == AttachmentOpenClass::RunsCode;
     assert!(
         kind_extensions(verdict.kind).contains(&extension)
-            || verdict.open_class == AttachmentOpenClass::RunsCode
+            || runs_code_name
             || ogg_name
             || (verdict.kind == AttachmentKind::Unknown
                 && !RECOGNIZED_KIND_EXTENSIONS.contains(&extension)),
-        "the sender's extension is kept only when it names the kind, opens as code, or claims no recognized kind"
+        "the sender's extension is kept only when it names the kind, opens as code on bytes that may be code, or claims no recognized kind"
     );
 }
 

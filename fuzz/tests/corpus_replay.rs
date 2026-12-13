@@ -1003,6 +1003,8 @@ fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
         ("71", K::PlainText, C::Document, None),
         ("72", K::Executable, C::RunsCode, Some("run.exe")),
         ("73", K::Unknown, C::RunsCode, Some("game.apk")),
+        ("74", K::Executable, C::RunsCode, Some("photo.bin")),
+        ("75", K::Apk, C::RunsCode, Some("setup.apk")),
     ];
     // Reads with each served whole: head, tail and directory for a ZIP whose
     // directory is scanned; head and tail for one whose record is ambiguous,
