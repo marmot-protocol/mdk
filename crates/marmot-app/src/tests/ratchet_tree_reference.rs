@@ -2221,6 +2221,10 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let blossom = TestBlossomServer::start();
+    // Bob never accepts the group, so neither the Welcome nor its automatic
+    // rejoin retry may dial a host outside his deployment, even listed first
+    // (mdk#4224).
+    let inviters_host = TestBlossomServer::start();
     let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
@@ -2273,17 +2277,25 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
         &blossom,
         unix_now_seconds() + 86_400,
     );
+    let rejoin_reference = RatchetTreeReference {
+        locators: vec![
+            inviters_host.locator(&rejoin_art.blob_sha256),
+            blossom.locator(&rejoin_art.blob_sha256),
+        ],
+        ..rejoin_art.reference.clone()
+    };
     let rejoin_event = seal_ratchet_tree_welcome_event(
         &app,
         "alice",
         &bob_acc.account_id_hex,
         &rejoin_art.welcome_bytes,
         &bob_kp3,
-        &rejoin_art.reference,
+        &rejoin_reference,
         unix_now_seconds() + 1,
     )
     .await;
     blossom.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
+    inviters_host.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
     deliver_event(&mut bob, &rejoin_event).await;
     assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     let bob_acc_store = app.account_storage("bob").unwrap();
@@ -2308,6 +2320,11 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     );
     let joined_group = bob_acc_store.get_group(&group_id).unwrap();
     assert!(!joined_group.removed);
+    assert_eq!(
+        inviters_host.total_reads(),
+        0,
+        "no request reached the host"
+    );
 }
 
 #[derive(Default)]
