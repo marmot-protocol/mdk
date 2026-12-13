@@ -278,7 +278,13 @@ cancellation does not fall back on expiry alone.
 
 Crypto-valid code comparison and matching-session authentication are assumed.
 `ConfirmAdd` abstracts successful ordinary roster admission, not a proof of
-its capacity/duplicate/removal checks. `Reset` means an already-admitted
+its capacity/duplicate/removal checks. Those checks, including the approver's
+recheck of both slots and the link profile just before the commit (`marmot#565`,
+`a_rejection_after_confirm_stops_the_link_before_its_commit`), can only keep
+`ConfirmAdd` from happening, which the model already allows: it carries no
+fairness, and the new device's wait still ends through `Expire`. Likewise the
+engine's `0x0020` link-profile refusal is one more refusing `TryWelcome`
+outcome that leaves the expectation in place. `Reset` means an already-admitted
 explicit local reset: its busy, live-pairing, native-work and Move guards
 remain assumptions owned by runtime tests. `SelectFirstCommit` abstracts the
 real stable, quiet, selected matching-tag evidence; it does not verify the

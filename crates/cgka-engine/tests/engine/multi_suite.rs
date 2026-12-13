@@ -568,6 +568,49 @@ mod pq {
         (engine, storage, requested)
     }
 
+    /// A device that can join a post-quantum device group: one whose
+    /// leaves carry the v3 account proof (`0x8011`) the group's link profile
+    /// requires (marmot#565, "Link profile").
+    fn open_pq_device_group_member(
+        path: &Path,
+        seed: &[u8],
+        suites: &[Ciphersuite],
+        extra_app_components: &[u16],
+    ) -> (Engine<SqliteAccountStorage>, SqliteAccountStorage) {
+        let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
+        let engine = pq_device_group_member(
+            storage.clone(),
+            seed,
+            suites,
+            extra_app_components,
+            cgka_engine::feature_registry::FeatureRegistry::new(),
+        );
+        (engine, storage)
+    }
+
+    fn pq_device_group_member(
+        storage: SqliteAccountStorage,
+        seed: &[u8],
+        suites: &[Ciphersuite],
+        extra_app_components: &[u16],
+        registry: cgka_engine::feature_registry::FeatureRegistry,
+    ) -> Engine<SqliteAccountStorage> {
+        EngineBuilder::new(storage)
+            .identity(valid_identity(seed))
+            .account_identity_proof_signer(support::proof_signer(seed))
+            .account_identity_proof_v3_signer(support::v3_proof_signer(seed))
+            .feature_registry(registry)
+            .supported_app_components(
+                default_group_components()
+                    .into_iter()
+                    .chain(extra_app_components.iter().copied()),
+            )
+            .peeler(Box::new(MockPeeler))
+            .supported_ciphersuites(suites.iter().copied())
+            .build()
+            .unwrap()
+    }
+
     fn open_multi_suite_on_path(
         path: &Path,
         seed: &[u8],
@@ -2770,18 +2813,10 @@ mod pq {
             DEVICE_ROSTER_COMPONENT_ID,
         ];
 
-        let (mut phone, phone_storage, _) = open_multi_suite_on_path_with_components(
-            &phone_db,
-            b"pq-dg-acct",
-            &suites,
-            &components,
-        );
-        let (mut laptop, laptop_storage, _) = open_multi_suite_on_path_with_components(
-            &laptop_db,
-            b"pq-dg-acct",
-            &suites,
-            &components,
-        );
+        let (mut phone, phone_storage) =
+            open_pq_device_group_member(&phone_db, b"pq-dg-acct", &suites, &components);
+        let (mut laptop, laptop_storage) =
+            open_pq_device_group_member(&laptop_db, b"pq-dg-acct", &suites, &components);
 
         // Populate ONLY canonical `0x0001` KeyPackage lifecycles to verify
         // `own_device_slot` resolves `d_primary` even under a `0x0020` device group.
@@ -3167,6 +3202,197 @@ mod pq {
                     .unwrap()
             );
         }
+    }
+
+    /// A new device that confirmed a `0x0020` link joins only a device group
+    /// whose rules require the post-quantum link profile: the v3 account
+    /// proof (`0x8011`), account-devices (`0x800d`) and the roster (`0x800e`).
+    /// Leaves advertising a component do not stand in for the group requiring
+    /// it. A refused Welcome leaves the expectation for the right one
+    /// (mdk#4292, marmot#565 "Link profile").
+    #[test]
+    fn pq_device_group_welcome_requires_the_link_profile() {
+        use cgka_traits::app_components::{
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        };
+        use cgka_traits::capabilities::{
+            Capability, CapabilityRequirement, Feature, RequirementLevel,
+        };
+        use cgka_traits::storage::DeviceGroupWelcomeStorage as _;
+
+        const REQUIRE_V2_PROOF: Feature = Feature("require-v2-proof");
+        let open = |seed: &[u8], components: &[u16]| {
+            let mut registry = cgka_engine::feature_registry::FeatureRegistry::new();
+            registry.register(
+                REQUIRE_V2_PROOF,
+                CapabilityRequirement {
+                    requires: Capability::AppComponent(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID),
+                    level: RequirementLevel::Optional,
+                    description: "found on {0x8009} although every leaf offers 0x8011",
+                },
+            );
+            let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+            let engine = pq_device_group_member(
+                storage.clone(),
+                seed,
+                &[DEFAULT_CIPHERSUITE, PQ_SUITE],
+                components,
+                registry,
+            );
+            (engine, storage)
+        };
+        let profile = [
+            NOSTR_ROUTING_COMPONENT_ID,
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+        ];
+        let without_account_devices = [NOSTR_ROUTING_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID];
+        // Each phone founds the device group under the confirmed id at
+        // `0x0020`, adding the laptop by its confirmed KeyPackage.
+        let found = |phone: &mut Engine<SqliteAccountStorage>,
+                     laptop_key_package: &KeyPackage,
+                     required_features: Vec<Feature>| {
+            let laptop_slot: DeviceSlotId = [0x22; 32];
+            let roster = DeviceRosterV1 {
+                leaf_tag_key: [0x91; 32].into(),
+                devices: [(
+                    [0x11; 32],
+                    DeviceEntryV1 {
+                        label: "Phone".into(),
+                        linked_at: 1,
+                        tag_signature_key: Some(
+                            phone.own_signature_key_for_ciphersuite(PQ_SUITE).unwrap(),
+                        ),
+                        ..DeviceEntryV1::default()
+                    },
+                )]
+                .into(),
+                ..DeviceRosterV1::default()
+            };
+            let add_laptop = encode_device_roster_update_v1(
+                &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+                    laptop_slot,
+                    DeviceEntryV1 {
+                        label: "Laptop".into(),
+                        linked_at: 1,
+                        linked_by: Some([0x11; 32]),
+                        announced_key_package: Some(
+                            key_package_ref_of(laptop_key_package).as_slice().to_vec(),
+                        ),
+                        tag_signature_key: Some(
+                            parse_mls_key_package(laptop_key_package)
+                                .leaf_node()
+                                .signature_key()
+                                .as_slice()
+                                .to_vec(),
+                        ),
+                        ..DeviceEntryV1::default()
+                    },
+                )])
+                .unwrap(),
+            )
+            .unwrap();
+            let (gid, created) = phone
+                .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+                    CreateGroupRequest {
+                        name: String::new(),
+                        description: String::new(),
+                        members: vec![laptop_key_package.clone()],
+                        required_features,
+                        app_components: vec![
+                            AppComponentData {
+                                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                                data: encode_nostr_routing_v1(&NostrRoutingV1 {
+                                    nostr_group_id: [0x77; 32],
+                                    relays: vec!["wss://relay.example".into()],
+                                })
+                                .unwrap(),
+                            },
+                            AppComponentData {
+                                component_id: DEVICE_ROSTER_COMPONENT_ID,
+                                data: encode_device_roster_v1(&roster).unwrap(),
+                            },
+                        ],
+                        initial_admins: vec![],
+                    },
+                    GroupId::new(vec![0xd9; 16]),
+                    PQ_SUITE,
+                    Some(add_laptop),
+                    Timestamp(u64::MAX),
+                    None,
+                )
+                .unwrap();
+            let required = phone.group_record(&gid).unwrap().required_capabilities;
+            let SendResult::FoundingGroupCreated { welcomes } = created else {
+                panic!("expected FoundingGroupCreated");
+            };
+            (
+                gid,
+                required.app_components,
+                seal_and_bind(phone, &welcomes).remove(0),
+            )
+        };
+
+        // The laptop's leaf advertises the whole profile.
+        let (mut laptop, laptop_storage) = open(b"pq-link-profile", &profile);
+        let key_package = laptop.fresh_key_package_for_ciphersuite(PQ_SUITE).unwrap();
+        let (mut phone, _) = open(b"pq-link-profile", &profile);
+        let expect_from = |laptop: &mut Engine<SqliteAccountStorage>,
+                           phone: &Engine<SqliteAccountStorage>| {
+            laptop
+                .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
+                    group_id: GroupId::new(vec![0xd9; 16]),
+                    sender_signature_key: phone
+                        .own_signature_key_for_ciphersuite(PQ_SUITE)
+                        .unwrap(),
+                    key_package_ref: key_package_ref_of(&key_package).as_slice().to_vec(),
+                    expires_at: u64::MAX,
+                })
+                .unwrap();
+        };
+        let (mut phone_without_account_devices, _) =
+            open(b"pq-link-profile", &without_account_devices);
+        let refused_cases = [
+            (
+                &mut phone,
+                vec![REQUIRE_V2_PROOF],
+                ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            ),
+            (
+                &mut phone_without_account_devices,
+                vec![],
+                ACCOUNT_DEVICES_COMPONENT_ID,
+            ),
+        ];
+        for (founder, required_features, omitted) in refused_cases {
+            expect_from(&mut laptop, &*founder);
+            let (gid, required, welcome) = found(founder, &key_package, required_features);
+            assert!(required.contains(DEVICE_ROSTER_COMPONENT_ID));
+            assert!(
+                !required.contains(omitted),
+                "founded without {omitted:#06x}"
+            );
+            let joined = join_raw(&mut laptop, welcome);
+            assert!(
+                matches!(joined, Err(EngineError::UnexpectedDeviceGroupWelcome)),
+                "a group founded without {omitted:#06x} must be refused: {joined:?}"
+            );
+            assert!(laptop.epoch(&gid).is_err(), "no group joined");
+            assert!(
+                laptop_storage
+                    .device_group_welcome_expectation(&gid)
+                    .unwrap()
+                    .is_some(),
+                "the expectation waits for the right Welcome"
+            );
+        }
+
+        // The phone that founds on the whole profile is admitted.
+        let (mut phone, _) = open(b"pq-link-profile", &profile);
+        expect_from(&mut laptop, &phone);
+        let (gid, required, welcome) = found(&mut phone, &key_package, vec![]);
+        assert!(required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+        assert_eq!(join_raw(&mut laptop, welcome).unwrap(), gid);
     }
 
     #[test]

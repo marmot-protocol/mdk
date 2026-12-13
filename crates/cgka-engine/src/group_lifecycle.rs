@@ -2865,6 +2865,7 @@ impl<S: StorageProvider> Engine<S> {
         storage: &S,
         group_id: &GroupId,
         group_context_exts: &openmls::extensions::Extensions<openmls::group::GroupContext>,
+        ciphersuite: Ciphersuite,
         consumed_key_package_ref: &[u8],
         welcome_sender_key: Option<&[u8]>,
         at: Timestamp,
@@ -2885,6 +2886,22 @@ impl<S: StorageProvider> Engine<S> {
             None if roster_required => return Err(EngineError::UnexpectedDeviceGroupWelcome),
             None => None,
         };
+        // A post-quantum link joins only a group whose rules require the
+        // whole link profile, whatever its leaves advertise (marmot#565,
+        // "Link profile"). The founder or approver checked it; the new device
+        // cannot tell which link this is, so it checks too.
+        if accepted_device_group.is_some()
+            && crate::provider::is_post_quantum_ciphersuite(ciphersuite)
+        {
+            let required = crate::app_components::required_app_components_of_group_extensions(
+                group_context_exts,
+            )?;
+            if !required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                || !required.contains(ACCOUNT_DEVICES_COMPONENT_ID)
+            {
+                return Err(EngineError::UnexpectedDeviceGroupWelcome);
+            }
+        }
         if storage
             .device_group_welcome_expectations()?
             .iter()
@@ -2974,6 +2991,7 @@ impl<S: StorageProvider> Engine<S> {
             storage,
             &group_id,
             group_context_exts,
+            welcome_ciphersuite,
             &consumed_key_package_ref,
             None,
             inspect_at,
@@ -4174,6 +4192,7 @@ impl<S: StorageProvider> Engine<S> {
                 storage,
                 &group_id,
                 mls_group.extensions(),
+                mls_group.ciphersuite(),
                 &consumed_key_package_ref,
                 Some(&welcome_sender_key),
                 joined_at,

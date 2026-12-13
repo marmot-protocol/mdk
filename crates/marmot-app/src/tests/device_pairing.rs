@@ -4255,6 +4255,169 @@ async fn pq_new_device_pairing_joins_existing_pq_device_group() {
     );
 }
 
+/// Alice's devices supporting `0x0020`, the first two linked into a
+/// post-quantum device group.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+async fn pq_device_group_and_new_devices<const N: usize>()
+-> (Arc<ScriptedPushRelayClient>, GroupId, [Device; N]) {
+    let both = [cgka_traits::DEFAULT_CIPHERSUITE_ID, 0x0020];
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (dir, alice_id, secret) = new_alice_account();
+    let mut devices = vec![open_alice_device(&relay, dir, &alice_id, &both).await];
+    for _ in 1..N {
+        let device = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &both,
+        )
+        .await;
+        devices.push(device);
+    }
+    let Ok(mut devices): Result<[Device; N], _> = devices.try_into() else {
+        unreachable!("N devices")
+    };
+    let (phone, others) = devices.split_at_mut(1);
+    let group = link(&relay, &mut phone[0], &mut others[0], "Laptop").await;
+    (relay, group, devices)
+}
+
+/// `sibling` records in the device group's roster that the user said the
+/// sign-in in `slot` was not them, as answering it Reject there does.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+async fn reject_in_roster(sibling: &mut Device, group: &GroupId, slot: [u8; 32]) {
+    use cgka_traits::app_components::{
+        AppComponentData, DeviceRosterUpdateV1, RejectedSlotReasonV1, RejectedSlotV1,
+        encode_device_roster_update_v1,
+    };
+    let update = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetRejectedSlot(
+        slot,
+        RejectedSlotV1 {
+            reason: RejectedSlotReasonV1::NotMe,
+            rejected_at: unix_now_seconds(),
+            tag_signature_key: None,
+        },
+    )])
+    .unwrap();
+    let effects = sibling
+        .client
+        .runtime
+        .send(SendIntent::UpdateAppComponents {
+            group_id: group.clone(),
+            updates: vec![AppComponentData {
+                component_id: DEVICE_ROSTER_COMPONENT_ID,
+                data: encode_device_roster_update_v1(&update).unwrap(),
+            }],
+        })
+        .await
+        .unwrap();
+    sibling
+        .client
+        .observe_drained_session_events(&effects)
+        .await
+        .unwrap();
+}
+
+/// The derived `0x0020` slot a device publishes its post-quantum
+/// KeyPackage in, which a standalone sign-in of it names.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn pq_secondary_slot(device: &Device) -> [u8; 32] {
+    let primary: [u8; 32] = hex::decode(device.slot_hex()).unwrap().try_into().unwrap();
+    cgka_traits::app_components::derive_suite_slot(&primary, 0x0020)
+}
+
+/// A sibling rejected a post-quantum device's secondary KeyPackage as a
+/// standalone sign-in, before its primary was visible. Once the primary is,
+/// a link request resolving to it is still refused: the approver checks the
+/// published slot as well as the primary (marmot#565, "Before answering",
+/// mdk#4292).
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_siblings_rejection_of_a_secondary_slot_refuses_the_link_request() {
+    let (relay, group, [mut phone, mut laptop, mut tablet]) =
+        pq_device_group_and_new_devices::<3>().await;
+    reject_in_roster(&mut laptop, &group, pq_secondary_slot(&tablet)).await;
+    phone.step(&relay).await;
+    assert!(
+        phone
+            .roster(&group)
+            .rejected_slots
+            .contains_key(&pq_secondary_slot(&tablet))
+    );
+
+    tablet.op(DeviceLinkOp::Start).await;
+    let refused = phone.step(&relay).await;
+    assert_eq!(
+        refused.prompt_for_slot(&tablet.slot_hex()).unwrap().state,
+        REJECTED
+    );
+    assert_eq!(phone.roster(&group).devices.len(), 2);
+}
+
+/// A sibling's rejection of the secondary slot that arrives after this
+/// device confirmed the link stops it before its commit: the device is not
+/// added and the prompt ends rejected (marmot#565, "Before answering",
+/// mdk#4292).
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejection_after_confirm_stops_the_link_before_its_commit() {
+    let (relay, group, [mut phone, mut laptop, mut tablet]) =
+        pq_device_group_and_new_devices::<3>().await;
+    tablet.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await; // request in, answer out
+    tablet.step(&relay).await; // answer in, reveal out
+    let prompt = phone.step(&relay).await; // reveal in: the code
+    let (prompt_id, _) = prompt_code(&prompt, &tablet.slot_hex());
+    tablet.op(DeviceLinkOp::ConfirmMatch).await;
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Tablet"),
+        })
+        .await;
+
+    reject_in_roster(&mut laptop, &group, pq_secondary_slot(&tablet)).await;
+    tablet.step(&relay).await; // phone's confirm in, its own out
+    let refused = phone.step(&relay).await; // the rejection, then that confirm
+    assert_eq!(
+        refused.prompt_for_slot(&tablet.slot_hex()).unwrap().state,
+        REJECTED
+    );
+    let tablet_slot: [u8; 32] = hex::decode(tablet.slot_hex()).unwrap().try_into().unwrap();
+    assert!(!phone.roster(&group).devices.contains_key(&tablet_slot));
+    tablet.step(&relay).await;
+    assert_eq!(tablet.client.trusted_device_group().unwrap(), None);
+}
+
+/// A routine refresh of the new device's primary publication while its link
+/// waits does not stop the link: the approver adds the confirmed secondary
+/// KeyPackage it holds (marmot#565, "Link conformance cases").
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refreshed_primary_publication_leaves_the_held_link_to_complete() {
+    let (relay, group, [mut phone, _laptop, mut tablet]) =
+        pq_device_group_and_new_devices::<3>().await;
+    tablet.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await; // request in, answer out
+    tablet.step(&relay).await; // answer in, reveal out
+    let prompt = phone.step(&relay).await; // reveal in: the code
+    let (prompt_id, _) = prompt_code(&prompt, &tablet.slot_hex());
+    tablet.op(DeviceLinkOp::ConfirmMatch).await;
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Tablet"),
+        })
+        .await;
+
+    boxed(|| tablet.client.rotate_key_package()).await.unwrap();
+    tablet.step(&relay).await; // phone's confirm in, its own out
+    phone.step(&relay).await; // that confirm in: the commit
+    join_then_linked(&relay, &mut phone, &mut tablet).await;
+    assert_eq!(tablet.client.trusted_device_group().unwrap(), Some(group));
+}
+
 #[cfg(feature = "pq-ciphersuites-experimental")]
 async fn multi_suite_phone_with_fetcher(
     relay: &Arc<ScriptedPushRelayClient>,

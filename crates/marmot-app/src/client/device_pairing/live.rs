@@ -1279,14 +1279,14 @@ impl AppClient {
             None => None,
         };
         let supported_ciphersuites = self.runtime.supported_ciphersuite_ids();
-        let required = match &device_group {
-            Some((group_id, _)) => self
-                .stored_group(group_id)?
-                .map(|group| group.required_capabilities)
-                .unwrap_or_default(),
-            None => device_group_founding_profile(device_group_founding_ciphersuite(
-                &supported_ciphersuites,
-            )),
+        let (required, profile_gap) = match &device_group {
+            Some((group_id, _)) => self.device_group_requirements(group_id)?,
+            None => (
+                device_group_founding_profile(device_group_founding_ciphersuite(
+                    &supported_ciphersuites,
+                )),
+                Vec::new(),
+            ),
         };
         let roster = device_group.map(|(_, roster)| roster);
         let Some(found) = self
@@ -1298,7 +1298,7 @@ impl AppClient {
         else {
             return Ok(());
         };
-        let rejected_here = self.rejected_sign_in_here(&found.published_slot, &found.slot)?;
+        let rejected = self.link_rejected(roster.as_ref(), &found.published_slot, &found.slot)?;
         let Some(prompt) = self.device_pairing.prompt_mut(session_id) else {
             return Ok(());
         };
@@ -1325,21 +1325,18 @@ impl AppClient {
             }
             return Ok(());
         }
-        let refusal = if roster
-            .as_ref()
-            .is_some_and(|roster| roster.devices.contains_key(&found.slot))
-        {
+        let refusal = if roster.as_ref().is_some_and(|roster| {
+            link_slots(found.slot, &found.published_slot)
+                .any(|slot| roster.devices.contains_key(&slot))
+        }) {
             // Already linked; the prompt shows who added it.
             return Ok(());
-        } else if rejected_here
-            || roster
-                .as_ref()
-                .is_some_and(|roster| roster.rejected_slots.contains_key(&found.slot))
-        {
-            // This device rejected the slot itself, or the roster rejects it.
+        } else if rejected {
+            // This device or the roster rejects either slot.
             Some(Stage::Rejected)
         } else {
-            let mut missing = missing_capabilities(&required, &metadata);
+            let mut missing = profile_gap;
+            missing.extend(missing_capabilities(&required, &metadata));
             if let Some(refusal) = ciphersuite_refusal(
                 existing_group_ciphersuite,
                 &supported_ciphersuites,
@@ -1457,32 +1454,29 @@ impl AppClient {
             })
             .ok_or(AppError::DeviceGroupRefused("unknown_prompt"))?;
         let slot = canonical_slot.ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
-        let device_group = self.trusted_device_roster()?;
-        let roster = device_group.as_ref().map(|(_, roster)| roster);
-        if roster.is_some_and(|roster| roster.devices.contains_key(&slot)) {
-            return Err(AppError::DeviceGroupRefused("device_already_linked"));
-        }
         // Rejected since this device answered: refuse the link as the answer
         // would have been refused, so a rejected slot never reaches a link.
-        if self.rejected_sign_in_here(&published_slot, &slot)?
-            || roster.is_some_and(|roster| roster.rejected_slots.contains_key(&slot))
-        {
-            if let Some(prompt) = self.device_pairing.prompt_mut(&session_id) {
-                prompt.stage = Stage::Rejected;
-                prompt.updated_at = now;
+        if let Err(error) = self.recheck_link(&published_slot, &slot) {
+            if matches!(error, AppError::DeviceGroupRefused("sign_in_rejected")) {
+                if let Some(prompt) = self.device_pairing.prompt_mut(&session_id) {
+                    prompt.stage = Stage::Rejected;
+                    prompt.updated_at = now;
+                }
+                // The new device was answered: end its session as Not now does.
+                if let Some(cancel) = self
+                    .device_pairing
+                    .existing
+                    .as_mut()
+                    .and_then(|existing| existing.cancel(&session_id))
+                {
+                    self.device_pairing
+                        .send(PairingMessage::Cancel(cancel), now);
+                }
             }
-            // The new device was answered: end its session as Not now does.
-            if let Some(cancel) = self
-                .device_pairing
-                .existing
-                .as_mut()
-                .and_then(|existing| existing.cancel(&session_id))
-            {
-                self.device_pairing
-                    .send(PairingMessage::Cancel(cancel), now);
-            }
-            return Err(AppError::DeviceGroupRefused("sign_in_rejected"));
+            return Err(error);
         }
+        let device_group = self.trusted_device_roster()?;
+        let roster = device_group.as_ref().map(|(_, roster)| roster);
         if roster.is_some_and(|roster| roster.devices.len() >= MAX_LEAVES_PER_ACCOUNT) {
             return Err(AppError::DeviceGroupRefused("too_many_devices"));
         }
@@ -1608,9 +1602,16 @@ impl AppClient {
         };
         let choices = choices.clone();
         let key_package = found.key_package.clone();
+        let published_slot = found.published_slot.clone();
         // Past the new device's Welcome wait, a link would add a device that
-        // no longer waits for it.
-        let result = if now < approval.retry_until {
+        // no longer waits for it. Before its commit, the link is checked
+        // again against what this device now knows: a rejection may have
+        // arrived since Confirm.
+        let result = if now >= approval.retry_until {
+            Err(AppError::DeviceGroupRefused("link_expired"))
+        } else if let Err(error) = self.recheck_link(&published_slot, &slot) {
+            Err(error)
+        } else {
             self.add_linked_device(
                 &approval.link,
                 slot,
@@ -1620,8 +1621,6 @@ impl AppClient {
                 approval.wait_ends,
             )
             .await
-        } else {
-            Err(AppError::DeviceGroupRefused("link_expired"))
         };
         let session_id = approval.link.session_id;
         match result {
@@ -1677,11 +1676,72 @@ impl AppClient {
                     now,
                 );
                 if let Some(prompt) = self.device_pairing.prompt_mut(&session_id) {
-                    prompt.stage = Stage::Ended(DeviceLinkEndReason::LinkFailed);
+                    prompt.stage =
+                        if matches!(error, AppError::DeviceGroupRefused("sign_in_rejected")) {
+                            Stage::Rejected
+                        } else {
+                            Stage::Ended(DeviceLinkEndReason::LinkFailed)
+                        };
                     prompt.updated_at = now;
                 }
             }
         }
+    }
+
+    /// Whether the user rejected the sign-in in either slot a link names,
+    /// on this device or, through the roster, on another. A secondary
+    /// KeyPackage rejected as a standalone sign-in before its primary was
+    /// visible stays rejected once a link resolves that primary (marmot#565,
+    /// "Before answering").
+    fn link_rejected(
+        &self,
+        roster: Option<&DeviceRosterV1>,
+        published_slot: &str,
+        slot: &DeviceSlotId,
+    ) -> Result<bool, AppError> {
+        Ok(self.rejected_sign_in_here(published_slot, slot)?
+            || roster.is_some_and(|roster| {
+                link_slots(*slot, published_slot)
+                    .any(|slot| roster.rejected_slots.contains_key(&slot))
+            }))
+    }
+
+    /// Check an answered link again before confirming it and before
+    /// committing it, against this device's current state only (marmot#565,
+    /// "Before answering"): neither slot it names is a device or rejected, and
+    /// the device group, if any, still requires its suite's link profile.
+    fn recheck_link(&mut self, published_slot: &str, slot: &DeviceSlotId) -> Result<(), AppError> {
+        let Some((group_id, roster)) = self.trusted_device_roster()? else {
+            return if self.link_rejected(None, published_slot, slot)? {
+                Err(AppError::DeviceGroupRefused("sign_in_rejected"))
+            } else {
+                Ok(())
+            };
+        };
+        if link_slots(*slot, published_slot).any(|slot| roster.devices.contains_key(&slot)) {
+            return Err(AppError::DeviceGroupRefused("device_already_linked"));
+        }
+        if self.link_rejected(Some(&roster), published_slot, slot)? {
+            return Err(AppError::DeviceGroupRefused("sign_in_rejected"));
+        }
+        if !self.device_group_requirements(&group_id)?.1.is_empty() {
+            return Err(AppError::DeviceGroupRefused("missing_capabilities"));
+        }
+        Ok(())
+    }
+
+    /// The device group's required capabilities, and what they lack of the
+    /// link profile at its suite ([`link_profile_gap`]).
+    fn device_group_requirements(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(GroupCapabilities, Vec<String>), AppError> {
+        let required = self
+            .stored_group(group_id)?
+            .map(|group| group.required_capabilities)
+            .unwrap_or_default();
+        let gap = link_profile_gap(&required, self.runtime.group_ciphersuite_id(group_id)?);
+        Ok((required, gap))
     }
 
     /// Add the confirmed device by the link commit, or by creating the device
@@ -2918,6 +2978,31 @@ fn ciphersuite_refusal(
     }
 }
 
+/// What a device group requiring `required` at `ciphersuite` lacks of that
+/// suite's link profile, by name. A post-quantum device group that doesn't
+/// require `0x8011` and `0x800d` takes no new link until it does (marmot#565,
+/// "Link profile").
+fn link_profile_gap(required: &GroupCapabilities, ciphersuite: u16) -> Vec<String> {
+    device_group_founding_profile(ciphersuite)
+        .app_components
+        .missing_from(&required.app_components)
+        .ids
+        .iter()
+        .map(|id| format!("device_group:app_component:{id:#06x}"))
+        .collect()
+}
+
+/// The slots a link names: the primary slot the roster records the device
+/// under, and the slot its KeyPackage was published in when that is another,
+/// a secondary's derived slot (marmot#565, "Before answering").
+fn link_slots(slot: DeviceSlotId, published_slot: &str) -> impl Iterator<Item = DeviceSlotId> {
+    std::iter::once(slot).chain(
+        device_slot(published_slot)
+            .ok()
+            .filter(|published| *published != slot),
+    )
+}
+
 fn parse_mls_ciphersuite_tag(raw: &str) -> Option<u16> {
     let hex_digits = raw
         .trim()
@@ -3092,5 +3177,45 @@ mod tests {
                 missing("0x0020")
             );
         }
+    }
+
+    /// An existing post-quantum device group takes a new link only while it
+    /// requires the whole link profile; a classical one only needs the
+    /// roster and routing it always requires (marmot#565, "Link profile",
+    /// mdk#4292).
+    #[cfg(feature = "pq-ciphersuites-experimental")]
+    #[test]
+    fn a_device_group_takes_a_link_only_while_it_requires_its_link_profile() {
+        use cgka_traits::app_components::{
+            ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
+        };
+        let requiring = |ids: &[u16]| GroupCapabilities {
+            app_components: AppComponentSet::new(ids.iter().copied()),
+            ..GroupCapabilities::default()
+        };
+        let device_group = [NOSTR_ROUTING_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID];
+
+        assert!(link_profile_gap(&requiring(&device_group), 0x0001).is_empty());
+        assert_eq!(
+            link_profile_gap(&requiring(&device_group), 0x0020),
+            [
+                "device_group:app_component:0x800d",
+                "device_group:app_component:0x8011"
+            ]
+        );
+        let without_v3: Vec<u16> = device_group
+            .into_iter()
+            .chain([ACCOUNT_DEVICES_COMPONENT_ID])
+            .collect();
+        assert_eq!(
+            link_profile_gap(&requiring(&without_v3), 0x0020),
+            ["device_group:app_component:0x8011"]
+        );
+        let whole: Vec<u16> = without_v3
+            .into_iter()
+            .chain([ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID])
+            .collect();
+        assert!(link_profile_gap(&requiring(&whole), 0x0020).is_empty());
     }
 }
