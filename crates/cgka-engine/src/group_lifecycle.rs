@@ -2928,7 +2928,7 @@ impl<S: StorageProvider> Engine<S> {
         consumed_key_package_ref: Vec<u8>,
         welcome_created_at: Option<Timestamp>,
         sibling_record: Option<&cgka_traits::storage::IssuedPrivateKeyPackage>,
-        reinit_expected_group_id: Option<&GroupId>,
+        reinit: Option<ReInitWelcomeTarget<'_>>,
         inspect_at: Timestamp,
     ) -> Result<RatchetTreeFetchInspection, EngineError> {
         // Rule R1: reject deliveries that carry both a reference and an inline tree.
@@ -2949,8 +2949,8 @@ impl<S: StorageProvider> Engine<S> {
                 .as_slice()
                 .to_vec(),
         );
-        if let Some(expected_new_gid) = reinit_expected_group_id
-            && &group_id != expected_new_gid
+        if let Some(reinit) = &reinit
+            && &group_id != reinit.successor
         {
             return Ok(RatchetTreeFetchInspection::Rejected(
                 EngineError::ReInitPredecessorMismatch,
@@ -3043,6 +3043,7 @@ impl<S: StorageProvider> Engine<S> {
             group_id,
             tree_key,
             consumed_key_package_ref,
+            reinit_predecessor: reinit.map(|reinit| reinit.predecessor.clone()),
         })
     }
 
@@ -3354,7 +3355,10 @@ impl<S: StorageProvider> Engine<S> {
                         consumed_key_package_ref,
                         reset_cutoff_welcome_time,
                         None,
-                        Some(&tombstone.new_group_id),
+                        Some(ReInitWelcomeTarget {
+                            predecessor: &psk_old_group_id,
+                            successor: &tombstone.new_group_id,
+                        }),
                         inspect_at,
                     )
                 }
@@ -5209,6 +5213,8 @@ pub enum RatchetTreeFetchInspection {
         group_id: GroupId,
         tree_key: RatchetTreeBlobKey,
         consumed_key_package_ref: Vec<u8>,
+        /// The group a `ReInit` Welcome succeeds; `None` for any other Welcome.
+        reinit_predecessor: Option<GroupId>,
     },
     /// This wrapper or Welcome content has already been settled.
     AlreadyProcessed { not_addressed_to_this_device: bool },
@@ -5217,6 +5223,13 @@ pub enum RatchetTreeFetchInspection {
     SiblingHeld { group_id: GroupId },
     /// Delivery failed a pre-fetch check and should settle only its wrapper.
     Rejected(EngineError),
+}
+
+/// The group a `ReInit` Welcome succeeds and the successor id its tombstone
+/// expects.
+struct ReInitWelcomeTarget<'a> {
+    predecessor: &'a GroupId,
+    successor: &'a GroupId,
 }
 
 struct ReadOnlyWelcomeInspectProvider<'a> {

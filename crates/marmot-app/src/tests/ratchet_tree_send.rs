@@ -811,11 +811,17 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     blossom_group_a.set_return_bin_descriptor_url(true);
     blossom_group_b.set_return_bin_descriptor_url(true);
 
+    // The group's servers are deployment servers too, so Carol's device may
+    // fetch her invite's tree from them.
     let app = app_with_send_config(
         &dir,
         relay.clone(),
         Some(fetcher.clone()),
-        vec![blossom_inviter.base_url.clone()],
+        vec![
+            blossom_inviter.base_url.clone(),
+            blossom_group_a.base_url.clone(),
+            blossom_group_b.base_url.clone(),
+        ],
         &[],
     );
     let home = app.account_home();
