@@ -2221,9 +2221,10 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let blossom = TestBlossomServer::start();
-    // Bob never accepts the group, so neither the Welcome nor its automatic
-    // rejoin retry may dial a host outside his deployment, even listed first
-    // (mdk#4224).
+    // Bob accepts the group, yet neither the re-add Welcome nor its automatic
+    // rejoin retry may dial a host outside his deployment, even listed first:
+    // until its tree arrives, the group a Welcome names is only its sender's
+    // claim (mdk#4224).
     let inviters_host = TestBlossomServer::start();
     let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
@@ -2261,6 +2262,7 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
         }
     }
     assert!(bob.runtime.group_record(&group_id).is_ok());
+    bob.accept_group_invite(&group_id).unwrap();
 
     let bob_kp3 = publish_kp_with_source(&mut bob, &relay).await;
     let alice_storage = app.account_storage("alice").unwrap();

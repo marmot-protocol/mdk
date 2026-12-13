@@ -629,8 +629,10 @@ fetching a group image is refused. Nothing falls back to White Noise's servers.
 These endpoints are also the only hosts an invitation's ratchet tree is fetched from. When a Welcome carries its tree by
 reference, the recipient fetches the tree before the user accepts the invite, so MDK fetches it automatically only from
 the recipient's own deployment servers: an invite whose tree is on any other host, chosen by its sender or the group's
-admins, is dropped without contacting that host, and so never appears. A `ReInit` successor or a rejoin of a group the
-user accepted may use any locator. Removing a server from this list stops invites into groups that still upload there.
+admins, is dropped without contacting that host, and so never appears. Re-add and rejoin Welcomes follow the same rule,
+since the group a Welcome names is only its sender's claim until the tree arrives; a `ReInit` successor of a group the
+user accepted may use any locator, because only a member of that group can send it. Removing a server from this list
+stops invites into groups that still upload there.
 
 The endpoint list is embedded in the signed `marmot.group.encrypted-media.v1` component. Changing application defaults
 does not rewrite existing group state. An active group admin can migrate an existing group with

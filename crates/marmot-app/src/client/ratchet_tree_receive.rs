@@ -10,7 +10,9 @@
 //! sender chose the locators, and a request to a host of the sender's choosing
 //! would tell that host the recipient's address and when it is online before
 //! the user accepts (mdk#4224). A delivery with no such locator is discarded
-//! without a validity claim, as one with no usable locator is.
+//! without a validity claim, as one with no usable locator is. Re-add and
+//! rejoin Welcomes follow the same rule; only a `ReInit` successor of a group
+//! the user accepted may use any locator (see `tree_hosts`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -457,7 +459,7 @@ enum CachedBlobLookup {
 #[derive(Clone, Copy)]
 enum TreeHosts {
     /// Any usable locator: the Welcome comes from the account's own devices,
-    /// or joins again or succeeds a group the user accepted.
+    /// or is a `ReInit` Welcome succeeding a group the user accepted.
     Any,
     /// Only the deployment's own Blossom servers: the Welcome is an invitation
     /// whose sender chose its locators, so dialing them would tell a host of the
@@ -466,16 +468,22 @@ enum TreeHosts {
     Deployment,
 }
 
-/// The hosts a Welcome's tree may come from automatically when it joins again
-/// or succeeds `group`: any locator once the user accepted that group,
-/// otherwise only the deployment's own servers. A first invitation has no
-/// such group.
+/// The hosts a Welcome's tree may come from automatically: any locator when
+/// it is a `ReInit` Welcome succeeding a group the user accepted, otherwise
+/// only the deployment's own servers.
+///
+/// Only a `ReInit` predecessor counts. Its Welcome decrypts only with that
+/// group's resumption PSK, so its sender is a member of a group the user
+/// accepted. Any other Welcome's group id is the sender's unverified claim until
+/// the tree arrives, and anyone who knows a group's id could name it; so a
+/// rejoin or re-add Welcome is held to the deployment's servers like an
+/// invitation.
 fn tree_hosts(
     app: &crate::MarmotApp,
     label: &str,
-    group: Option<&GroupId>,
+    reinit_predecessor: Option<&GroupId>,
 ) -> Result<TreeHosts, AppError> {
-    let Some(group) = group else {
+    let Some(group) = reinit_predecessor else {
         return Ok(TreeHosts::Deployment);
     };
     let accepted = app
@@ -1170,13 +1178,13 @@ impl AppClient {
                     .runtime
                     .inspect_rejoin_welcome_for_ratchet_tree_fetch(transport_message, peeled)?
                 {
-                    RatchetTreeFetchInspection::Ready {
-                        tree_key, group_id, ..
-                    } => Ok(HeldPayloadInspection::Ready {
-                        reference: reference.clone(),
-                        tree_key,
-                        hosts: tree_hosts(&self.app, &self.state.label, Some(&group_id))?,
-                    }),
+                    RatchetTreeFetchInspection::Ready { tree_key, .. } => {
+                        Ok(HeldPayloadInspection::Ready {
+                            reference: reference.clone(),
+                            tree_key,
+                            hosts: TreeHosts::Deployment,
+                        })
+                    }
                     _ => Ok(HeldPayloadInspection::DropHeld),
                 }
             }
@@ -1775,7 +1783,7 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let now = unix_now_seconds();
         let budgets = self.ratchet_tree_receive.budgets.clone();
-        let (app, label) = (&self.app, &self.state.label);
+        let app = &self.app;
         let mut expired_notices: Vec<(String, String, u64)> = Vec::new();
         let mut to_hold: Vec<HeldRatchetTreeWelcome> = Vec::new();
 
@@ -1793,10 +1801,8 @@ impl AppClient {
                     if reference.validate().is_err() {
                         return Ok(RejoinRatchetTreeResolution::RejectDeliveryOnly);
                     }
-                    let (tree_key, group_id) = match inspection {
-                        Some(RatchetTreeFetchInspection::Ready {
-                            tree_key, group_id, ..
-                        }) => (tree_key, group_id),
+                    let tree_key = match inspection {
+                        Some(RatchetTreeFetchInspection::Ready { tree_key, .. }) => tree_key,
                         Some(RatchetTreeFetchInspection::AlreadyProcessed { .. })
                         | Some(RatchetTreeFetchInspection::Rejected(_)) => {
                             return Ok(RejoinRatchetTreeResolution::RejectDeliveryOnly);
@@ -1833,10 +1839,8 @@ impl AppClient {
                         CachedBlobLookup::MissOrCorrupt => {}
                     }
 
-                    let hosts = tree_hosts(app, label, Some(group_id))
-                        .map_err(|err| EngineError::Backend(err.to_string()))?;
                     if reference.blob_size > budgets.max_blob_size_bytes
-                        || ratchet_tree_fetch_urls(app, reference, hosts).is_empty()
+                        || ratchet_tree_fetch_urls(app, reference, TreeHosts::Deployment).is_empty()
                     {
                         return Ok(RejoinRatchetTreeResolution::Retire);
                     }
