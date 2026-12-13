@@ -2825,6 +2825,7 @@ impl MarmotApp {
             observed_account_slot_ciphersuites: Default::default(),
             compromise_warning_changed: true,
             peer_pq_key_alerts_changed: false,
+            ended_pq_key_groups_swept: false,
             compromise_warning_gather_due: true,
             device_link_changed: true,
             link_chat_progress: Box::default(),

@@ -28,6 +28,7 @@ use storage_sqlite::{DeviceGroupTrust, DeviceLinkOutcome};
 mod account_pq_seed;
 mod device_group_moves;
 mod linked_device_chats;
+mod sibling_pq_keys;
 mod three_device_journeys;
 
 /// One of Alice's devices, with its own cursor over the shared relay.

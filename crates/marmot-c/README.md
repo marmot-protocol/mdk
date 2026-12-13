@@ -800,8 +800,8 @@ the [shared contract](../marmot-uniffi/README.md#compromise-warning).
 alerts as an owned `MarmotPeerPqKeyAlertList`; free it with `marmot_peer_pq_key_alert_list_free`. `source` is a
 `MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`. While a `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` alert stands,
 `marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED`. `marmot_confirm_peer_pq_key` accepts
-the key seen; `marmot_dismiss_peer_pq_key_alert` hides the alert and keeps the pin. Re-read on
-`MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#peer-key-alerts).
+the key seen, adding it to the account's pinned keys; `marmot_dismiss_peer_pq_key_alert` hides the alert and keeps the
+pins. Re-read on `MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#peer-key-alerts).
 
 ## Linking a new device
 

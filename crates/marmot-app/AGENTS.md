@@ -361,8 +361,14 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (`Join`) or changed (`Commit`; a group's first `Commit` scan is a silent baseline), and the four KeyPackage
   selection sites (create, invite, invite-plan batches, invite recovery) pass their picks through
   `check_selected_pq_keys`. Keep both seams on every new selection or apply path. `accept_group_invite` refuses with
-  `PeerPqKeyUnconfirmed` while a leaf conflicts with a pin. This account's own leaves and KeyPackages are never
-  pinned: its devices share one key only once the seed reaches them (mdk#4174).
+  `PeerPqKeyUnconfirmed` while a leaf carries a key outside its account's pinned set. A pin is a set of keys
+  (marmot#562): a peer's devices each show their own key until they share the account's seed, and nothing a peer
+  sees tells a sibling's key from a substituted one, so first contact pins every key that one observation shows,
+  confirming adds a key, and a key a leaf moves off to another pinned key leaves once no scanned leaf carries it. Never
+  accept a new key without the user's confirmation. A group whose copy here ended (`Group::is_terminal`) is forgotten
+  on the batch that ended it and, for copies that ended earlier, at each client's first maintenance pass
+  (`forget_ended_pq_key_groups`). This account's own leaves and KeyPackages are never pinned: its devices share one
+  key only once the seed reaches them (mdk#4174).
 - The compromise warning (`src/client/compromise_warning.rs`, mdk#2628 3.7a and 3.7b, D53) is storage's
   (`account_compromise_warning_items`): every `not_me` slot in the trusted roster, plus this device's own rejected
   sign-ins, gathered with insert-or-ignore so a seen mark survives branch selection dropping and restoring an item,

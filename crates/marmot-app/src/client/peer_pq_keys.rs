@@ -2,26 +2,34 @@
 //! `account-identity-proof-v3.md`, "Pre-compromise peer pinning").
 //!
 //! A `0x8011` proof protects an account against a live `secp256k1` forger
-//! only if peers remember the account's `ML-DSA-44` key from before. This
-//! device pins each peer account to the first key it verifies for it, then:
+//! only if peers remember the account's `ML-DSA-44` key from before. An
+//! account's devices share one key only once the seed reaches them over a
+//! post-quantum device group (mdk#4174); until then each shows its own, and
+//! nothing a peer sees tells a sibling's key from a substituted one. So this
+//! device pins each peer account to a set of keys (marmot#562): every key it
+//! verifies for the account in its first observation of it (one KeyPackage
+//! selection or one group's leaves), then:
 //!
-//! - **KeyPackages.** A selected KeyPackage whose key differs from the pin, or
+//! - **KeyPackages.** A selected KeyPackage whose key is outside the set, or
 //!   that has no `0x8011` while pinned, is not used and raises an alert. An
 //!   account left with none reports `MemberResolutionStatus::InvalidKeyPackage`,
 //!   or, under the atomic policy, fails the call with
 //!   `AppError::PeerPqKeyUnconfirmed`.
 //! - **Invites.** Accepting an invite whose group holds such a leaf is
 //!   refused with `AppError::PeerPqKeyUnconfirmed` until the user confirms
-//!   the key. The invite stays pending.
+//!   the key. The invite stays pending, and is judged on the group's leaves
+//!   as they stand.
 //! - **Commits.** A Commit is applied as always; a leaf it adds or replaces
-//!   with another key, or without the `0x8011` it carried, raises an alert
-//!   naming the group and leaf, until the leaf goes.
+//!   with a key outside the set, or without the `0x8011` it carried, raises
+//!   an alert naming the group and leaf, until the leaf goes.
 //!
-//! Confirming accepts the key seen and re-pins the account; dismissing hides
-//! the alert and keeps the pin. This account's own leaves are never pinned:
-//! its devices share one key only once the seed reaches them (mdk#4174).
-//! The pins, alerts and scanned leaves live in storage-sqlite
-//! (`app::peer_pq_keys`).
+//! Confirming adds the key seen to the set; dismissing hides the alert and
+//! keeps the set. A key a leaf moves off to another key of the set, as a
+//! device does when it takes the account's seed, leaves the set once no
+//! scanned leaf carries it. A group that is no longer live here (left,
+//! removed, disbanded or replaced by a ReInit) drops its alerts and scanned
+//! leaves. This account's own leaves are never pinned. The pins, alerts and
+//! scanned leaves live in storage-sqlite (`app::peer_pq_keys`).
 
 use cgka_traits::GroupId;
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, pq_pubkey_hash};
@@ -47,16 +55,20 @@ pub enum PeerPqKeyAlertSource {
     Commit,
 }
 
-/// A peer account seen with another post-quantum key than the one this
-/// device pinned for it, or without `0x8011` while pinned: a possible key
-/// substitution or downgrade, or a contact who lost their key.
+/// A peer account seen with a post-quantum key outside those this device
+/// pinned for it, or without `0x8011` while pinned: a possible key
+/// substitution or downgrade, a contact who lost their key, or another of
+/// the contact's devices that does not hold its account's key yet.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerPqKeyAlert {
     pub account_id_hex: String,
     /// SHA-256 of the key seen, lowercase hex; `None` when the KeyPackage or
     /// leaf carried no `0x8011`.
     pub observed_pq_key_hash_hex: Option<String>,
-    /// SHA-256 of the key pinned for the account, lowercase hex.
+    /// SHA-256 of the key most recently pinned for the account, lowercase
+    /// hex. The account may have other pinned keys: one per device seen at
+    /// first contact, and each the user confirmed. `None` once no key is
+    /// pinned.
     pub pinned_pq_key_hash_hex: Option<String>,
     /// The group the leaf is in; `None` for a KeyPackage.
     pub group_id_hex: Option<String>,
@@ -102,17 +114,25 @@ impl AppClient {
     }
 
     /// Scan the groups a batch the engine applied joined, created or
-    /// changed. A failure is logged: the next change rescans.
+    /// changed, and forget those it ended here. A failure is logged: the
+    /// next change rescans.
     pub(crate) fn note_peer_pq_keys(&mut self, effects: &marmot_session::AccountDeviceEffects) {
         let mut scans: Vec<(GroupId, GroupPqKeyScan)> = Vec::new();
         for event in &effects.events {
             let (group_id, scan) = match event {
-                GroupEvent::GroupJoined { group_id, .. } => (group_id, GroupPqKeyScan::Join),
+                // A copy restored after it ended was forgotten then, so
+                // every leaf in it is checked as new, like a join.
+                GroupEvent::GroupJoined { group_id, .. }
+                | GroupEvent::LocalGroupCopyRestored { group_id, .. } => {
+                    (group_id, GroupPqKeyScan::Join)
+                }
                 GroupEvent::GroupCreated { group_id }
                 | GroupEvent::EpochChanged { group_id, .. }
                 | GroupEvent::CommitRolledBack { group_id, .. }
                 | GroupEvent::GroupStateInvalidated { group_id, .. }
-                | GroupEvent::GroupStateRevalidated { group_id, .. } => {
+                | GroupEvent::GroupStateRevalidated { group_id, .. }
+                | GroupEvent::GroupStateChanged { group_id, .. }
+                | GroupEvent::LocalGroupCopyTerminated { group_id, .. } => {
                     (group_id, GroupPqKeyScan::Commit)
                 }
                 _ => continue,
@@ -140,11 +160,19 @@ impl AppClient {
         group_id: &GroupId,
         scan: GroupPqKeyScan,
     ) -> Result<(), AppError> {
-        // A group the batch left or wiped has nothing to scan.
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        // A copy that ended here keeps no conflicts: its leaves never change
+        // again, and an invite to it can no longer be accepted.
+        if self.pq_key_group_ended(group_id) {
+            if storage.forget_group_pq_keys(&hex::encode(group_id.as_slice()))? {
+                self.peer_pq_key_alerts_changed = true;
+            }
+            return Ok(());
+        }
+        // A group the batch wiped has nothing to scan.
         let Ok(leaves) = self.peer_pq_leaves(group_id) else {
             return Ok(());
         };
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
         if storage.record_group_pq_keys(
             &hex::encode(group_id.as_slice()),
             &leaves,
@@ -156,8 +184,51 @@ impl AppClient {
         Ok(())
     }
 
-    /// Drop the selected KeyPackages whose key conflicts with their account's
-    /// pin, pinning accounts seen for the first time. An account left with
+    /// Whether this device's copy of `group_id` ended: it left or was
+    /// removed, or the group was disbanded or replaced by a ReInit. A group
+    /// it cannot read is not taken for ended.
+    fn pq_key_group_ended(&self, group_id: &GroupId) -> bool {
+        self.runtime
+            .group_record(group_id)
+            .is_ok_and(|group| group.is_terminal())
+    }
+
+    /// Forget every scanned group whose copy here ended, once per client:
+    /// groups that ended before this build forgot them on the change that
+    /// ended them (marmot#562).
+    pub(crate) fn forget_ended_pq_key_groups(&mut self) {
+        if std::mem::replace(&mut self.ended_pq_key_groups_swept, true) {
+            return;
+        }
+        let result = (|| -> Result<bool, AppError> {
+            let storage = self.app.account_storage(&self.state.label)?.app_storage();
+            let mut changed = false;
+            for group_hex in storage.pq_key_scanned_groups()? {
+                let Ok(bytes) = hex::decode(&group_hex) else {
+                    continue;
+                };
+                if self.pq_key_group_ended(&GroupId::new(bytes)) {
+                    changed |= storage.forget_group_pq_keys(&group_hex)?;
+                }
+            }
+            Ok(changed)
+        })();
+        match result {
+            Ok(changed) => self.peer_pq_key_alerts_changed |= changed,
+            Err(error) => {
+                self.ended_pq_key_groups_swept = false;
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "forget_ended_pq_key_groups",
+                    error_kind = error.privacy_safe_kind(),
+                    "could not forget the post-quantum keys of ended groups"
+                );
+            }
+        }
+    }
+
+    /// Drop the selected KeyPackages whose key is outside their account's
+    /// pinned set, pinning accounts seen for the first time. An account left with
     /// none is reported as `InvalidKeyPackage`. Returns whether any account
     /// was left with none.
     pub(crate) fn check_selected_pq_keys(
@@ -222,7 +293,7 @@ impl AppClient {
     }
 
     /// Refuse to accept an invite to `group_id` while a peer leaf in it
-    /// conflicts with its account's pin, raising the alerts if a scan has
+    /// conflicts with its account's pins, raising the alerts if a scan has
     /// not yet. Accepting is served before startup hydration finishes, so
     /// the group is hydrated here; one whose leaves cannot be read is
     /// refused, never accepted unchecked.
@@ -242,7 +313,7 @@ impl AppClient {
         Err(AppError::PeerPqKeyUnconfirmed)
     }
 
-    /// Whether a peer leaf in `group_id` conflicts with its account's pin.
+    /// Whether a peer leaf in `group_id` conflicts with its account's pins.
     /// Fails when the leaves cannot be read, so nothing accepts unchecked.
     pub(crate) fn has_peer_pq_key_conflicts(&self, group_id: &GroupId) -> Result<bool, AppError> {
         let leaves = self.peer_pq_leaves(group_id)?;
@@ -274,8 +345,9 @@ impl AppClient {
             .collect())
     }
 
-    /// Accept the key `observed_pq_key_hash_hex` for `account_id_hex` (or,
-    /// for `None`, its having no `0x8011`), dropping its alerts.
+    /// Accept the key `observed_pq_key_hash_hex` for `account_id_hex`,
+    /// adding it to the account's pinned set (or, for `None`, accept its
+    /// having no `0x8011`, clearing the set), and drop its alerts.
     pub(crate) fn confirm_peer_pq_key(
         &mut self,
         account_id_hex: &str,
@@ -293,7 +365,7 @@ impl AppClient {
     }
 
     /// Hide the alerts for `observed_pq_key_hash_hex` on `account_id_hex`,
-    /// keeping the pin.
+    /// keeping the pinned set.
     pub(crate) fn dismiss_peer_pq_key_alert(
         &mut self,
         account_id_hex: &str,

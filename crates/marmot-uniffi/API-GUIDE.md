@@ -726,19 +726,19 @@ Dismiss the compromise warning on this device: everything it gathers now is mark
 
 **Current.**
 
-List the peer key alerts on this device, the earliest first (mdk#4157). This device pins each peer account to the first post-quantum (`ML-DSA-44`) key it verifies for it; an alert names a peer account later seen with another key, or with none while pinned. That may be someone holding the peer's signing key, or a contact who lost their key and made a new one: ask the user to check with them. `source` says where: `KeyPackage` (a KeyPackage chosen to invite the account, which was not used), `Welcome` (a leaf of a group this device was invited to; `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed) or `Commit` (a leaf another member added or replaced in a group this device is in; the change applied). `group_id_hex` and `leaf_index` name the leaf, and are `None` for a KeyPackage. Key hashes are SHA-256 in lowercase hex; `observed_pq_key_hash_hex` is `None` when the KeyPackage or leaf carried no post-quantum proof. A group alert leaves once its leaf does. Read from local state with no network I/O. Refresh on `MarmotEventFfi::PeerPqKeyAlertsChanged`. Runs on the account worker.
+List the peer key alerts on this device, the earliest first (mdk#4157). This device pins each peer account to every post-quantum (`ML-DSA-44`) key it verifies for it on first contact, and each key the user confirms since; an alert names a peer account later seen with another key, or with none while pinned. That may be someone holding the peer's signing key, a contact who lost their key and made a new one, or another of the contact's devices that does not hold its account's key yet: ask the user to check with them. `source` says where: `KeyPackage` (a KeyPackage chosen to invite the account, which was not used), `Welcome` (a leaf of a group this device was invited to; `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed) or `Commit` (a leaf another member added or replaced in a group this device is in; the change applied). `group_id_hex` and `leaf_index` name the leaf, and are `None` for a KeyPackage. Key hashes are SHA-256 in lowercase hex; `observed_pq_key_hash_hex` is `None` when the KeyPackage or leaf carried no post-quantum proof. `pinned_pq_key_hash_hex` is the key most recently pinned; the account may have others. A group alert leaves once its leaf does, or once this device's copy of the group ends. Read from local state with no network I/O. Refresh on `MarmotEventFfi::PeerPqKeyAlertsChanged`. Runs on the account worker.
 
 ### `Marmot::confirm_peer_pq_key`
 
 **Current.**
 
-Accept the key an alert observed for `peer_account_id_hex`: pass its `observed_pq_key_hash_hex`, or `None` when it carried none (which forgets the pin until the account shows a key again). Pins that key, drops the account's alerts for it, and lets the account's KeyPackages with that key be invited. A held invite can be accepted once every leaf of that account in it carries the pinned key; when its leaves carry more than one key, which an account whose devices share one key never shows, only `None` releases it. Raises `PeerPqKeyAlertsChanged` when an alert was dropped. Runs on the account worker.
+Accept the key an alert observed for `peer_account_id_hex`: pass its `observed_pq_key_hash_hex`, or `None` when it carried none (which forgets the account's pins until it shows a key again). Adds that key to the account's pinned keys, drops the account's alerts for it, and lets the account's KeyPackages with that key be invited. A held invite can be accepted once every leaf of that account in it carries a pinned key. Raises `PeerPqKeyAlertsChanged` when an alert was dropped. Runs on the account worker.
 
 ### `Marmot::dismiss_peer_pq_key_alert`
 
 **Current.**
 
-Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without accepting the key. The pin stays, so a held invite stays refused and KeyPackages with that key stay unused. Raises `PeerPqKeyAlertsChanged` when an alert was hidden. Runs on the account worker.
+Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without accepting the key. The pins stay, so a held invite stays refused and KeyPackages with that key stay unused. Raises `PeerPqKeyAlertsChanged` when an alert was hidden. Runs on the account worker.
 
 </details>
 
