@@ -55,8 +55,11 @@ Anything that parses attacker bytes without a tap runs in memory-safe code, in a
 keys and has no network, or on a format from R3's allowlist. Native parsers on the receive path are fuzzed
 continuously.
 
-MDK's share: its own parsers of received message content and attachment metadata are Rust, except the Markdown parser
-(`crates/marmot-markdown`, Odin, built with bounds checks on), which runs on every received message. MDK reads image headers, never pixels: avatars and group images pass
+MDK's share: its own parsers of received message content and attachment metadata are Rust, with one exception. The
+Markdown parser (`crates/marmot-markdown`) is native Odin code linked into the app process, and it parses every received
+message with no tap. It is built with bounds checks on, which turn an out-of-range access into a crash, but that does
+not make it memory-safe, and it is neither isolated nor limited to an R3 format. Nightly fuzzing is what limits that
+exposure today, and no open issue tracks removing the exception. MDK reads image headers, never pixels: avatars and group images pass
 `media::avatar::validate` (PNG, JPEG, GIF or WebP by signature, at most 10 MiB and 4096 px per side) before they are
 cached, and attachment type checks read a bounded header ([R2](#r2-type-comes-from-the-bytes)). The nightly fuzz job
 ([`fuzz/`](../../../fuzz/README.md)) runs the receive-path targets `marmot_markdown`, `image_headers`,
@@ -155,7 +158,9 @@ Every fetch to a host another person chose (an attachment locator, a `picture` U
 locator) follows one MDK-owned policy. Scrolling never overrides it, nothing goes to an inviter's host before the user
 accepts, and web link previews stay off by default. Dial safety still applies to every fetch the policy allows.
 
-What MDK enforces on `master` and what is still open: [Fetch policy](#fetch-policy).
+This is the target, and `master` does not meet all of it yet: an invite's ratchet tree is still fetched from the
+inviter's locators before acceptance, and there is no per-sender policy. What MDK enforces today and what is open:
+[Fetch policy](#fetch-policy).
 
 ### R8. Display-safe names
 
