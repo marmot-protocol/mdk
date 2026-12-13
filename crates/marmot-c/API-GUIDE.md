@@ -999,6 +999,8 @@ Delete one on-disk audit-log file. Free with `marmot_audit_log_delete_result_fre
 ### `marmot_download_profile_image`
 
 Fetch a profile image by URL, refusing anything over `max_bytes`. Free the buffer with `marmot_bytes_free`.
+`profile_account_id_hex` is the account whose kind:0 named `url`; while `account_ref` blocks it nothing is dialed and
+the call returns `MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdownload_profile_image)
 
@@ -1029,6 +1031,8 @@ Deterministic cosmetic display name for a canonical hex account id. Free with `m
 ### `marmot_download_media`
 
 Download, verify, and decrypt one attachment. Free with `marmot_media_download_result_free`.
+`message_id_hex` is the message that carries `reference`. While the account blocks its sender nothing is dialed and
+the call returns `MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdownload_media)
 

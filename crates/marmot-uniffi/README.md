@@ -1374,7 +1374,8 @@ A blocked account's pictures are never fetched while the block stands: a blocked
 whose peer is blocked, and `downloadProfileImage` for a URL from a blocked account's kind:0. The block list is read
 when the fetch would start, so a request made before the block stops too; a fetch already running when the block
 lands may finish. Avatar assets report the `HeldForBlockedAccount` acquisition state and `downloadProfileImage`
-fails with `HeldForBlockedAccount`; show a placeholder. Bytes already held still read. Unblocking restores fetching.
+fails with `HeldForBlockedAccount`; show a placeholder. Bytes already held still read. Unblocking restores fetching;
+request a member's own avatar again to refetch it.
 
 Keep host persistent caches until migration and device validation are complete. See
 [the avatar contract](../../docs/marmot-architecture/further-context/avatar-cache-storage.md)

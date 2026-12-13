@@ -36,16 +36,17 @@ macro_rules! avatar_chat_held {
 /// MDK never fetches it: the claim skips it and the schedule does not wait for
 /// it, so a request made before a block, or a host's request that raced one,
 /// cannot fetch or refresh it. It is read from the block list at each claim,
-/// so an unblock releases the work with no write.
+/// so an unblock releases the work with no write. An identity avatar matches
+/// by its owner key (`identity:<chat>:<member>`), not its request
+/// registration, which capacity eviction can drop while the work stays.
 macro_rules! blocked_avatar_owner {
     () => {
-        " AND NOT EXISTS(SELECT 1 FROM avatar_assets ba WHERE ba.token = q.token AND ba.owner_key IN (
-            SELECT i.owner_key FROM avatar_identity_demand i
-                JOIN user_blocks b ON b.public_key = i.member_id_hex
-            UNION ALL
+        " AND NOT EXISTS(SELECT 1 FROM avatar_assets ba WHERE ba.token = q.token AND (
+            EXISTS(SELECT 1 FROM user_blocks b WHERE ba.owner_key GLOB ('identity:*:' || b.public_key))
+            OR ba.owner_key IN (
             SELECT 'chat:' || lower(hex(r.presentation_row_epoch)) FROM user_blocks b
                 JOIN chat_presentation_dependencies d ON d.member_id_hex = b.public_key AND (d.roles & 2) != 0
-                JOIN chat_list_rows r ON r.group_id_hex = d.group_id_hex))"
+                JOIN chat_list_rows r ON r.group_id_hex = d.group_id_hex)))"
     };
 }
 

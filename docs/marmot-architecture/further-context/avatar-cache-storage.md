@@ -87,9 +87,12 @@ RemoteImage fetch, held or not.
 
 A blocked account's pictures are not fetched at all while the block stands, whatever the host asks (mdk#4230): a
 blocked member's registered identity avatar and the avatar of a direct chat whose peer is blocked. The claim and the
-work schedule skip any job whose token belongs to such an owner, reading `user_blocks` in the claim statement, so work
-queued or requested before the block never starts, and unblocking releases it with no re-queue. A fetch already running
-when the block lands may finish: it has already shown the server this device's address.
+work schedule skip any job whose token belongs to such an owner, reading `user_blocks` in the claim statement (an
+identity avatar matches by its owner key, so it stays held after its registration is evicted), so work queued or
+requested before the block never starts. A fetch already running when the block lands may finish: it has already shown
+the server this device's address. The block also deletes queued work for those owners (migration 0253's
+`avatar_peer_blocked`). Unblocking admits retained work again and wakes the pass, which re-queues chat avatars; a
+member's own avatar is fetched again once the host requests it.
 Presentations report `HeldForBlockedAccount`; held bytes still read. `download_profile_image` takes the viewing account
 and the profile owner and refuses while the owner is blocked.
 

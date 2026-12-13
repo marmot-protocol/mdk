@@ -1445,7 +1445,10 @@ c_cmd! {
     async fn marmot_login_recovering_incomplete_setup(nsec: str, default_relays/default_relays_len: str_arr, bootstrap_relays/bootstrap_relays_len: str_arr, acknowledge_possible_key_package_orphan: flag, inbox_relays/inbox_relays_len: str_arr) -> rec(MarmotAccountSummary) = login_recovering_incomplete_setup;
 
     /// Fetch a profile image by URL, refusing anything over `max_bytes`.
-    /// Free the buffer with `marmot_bytes_free`.
+    /// Free the buffer with `marmot_bytes_free`. `profile_account_id_hex`
+    /// is the account whose kind:0 named `url`; while `account_ref` blocks
+    /// it nothing is dialed and the call returns
+    /// `MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT` (mdk#4230).
     async fn marmot_download_profile_image(account_ref: str, profile_account_id_hex: str, url: str, max_bytes: val u64) -> bytes = download_profile_image;
 
     /// The durable chat-list row for one group; writes NULL with

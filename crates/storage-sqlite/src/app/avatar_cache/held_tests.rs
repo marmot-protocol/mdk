@@ -345,3 +345,34 @@ fn host_requests_never_fetch_a_blocked_accounts_avatar() {
     }
     assert!(fetched.contains(&remote("peer")) && fetched.contains(&remote("member")));
 }
+
+/// mdk#4230: the hold follows the block list, not the identity's request
+/// registration. Registrations and assets are evicted by separate recency
+/// (a read refreshes the asset only), so a registration can be dropped while
+/// its asset and queued refresh stay.
+#[test]
+fn a_blocked_members_avatar_stays_held_without_its_registration() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store, false);
+    let version = ChatPresentationVersion {
+        store_epoch: vec![3; 16],
+        revision: 1,
+    };
+    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
+        .unwrap();
+    let conn = store.lock().unwrap();
+    conn.execute("DELETE FROM avatar_identity_demand", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+        [peer()],
+    )
+    .unwrap();
+    drop(conn);
+    assert!(
+        app.claim_avatar_acquisition(u64::MAX >> 2)
+            .unwrap()
+            .is_none()
+    );
+}

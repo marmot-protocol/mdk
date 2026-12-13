@@ -10377,10 +10377,17 @@ async fn download_media_refuses_a_blocked_senders_message() {
         .await
         .unwrap();
     assert_eq!(downloaded.plaintext, plaintext);
+    // Bob's own message cannot vouch for Alice's attachment.
+    let own = runtime
+        .send_message(b, &group, b"not the carrier".to_vec())
+        .await
+        .unwrap()
+        .message_ids[0]
+        .clone();
 
     runtime.block_user(b, a).await.unwrap();
     let gets = blossom.ledger.gets.load(Ordering::SeqCst);
-    for message in [Some(id.as_str()), None] {
+    for message in [Some(id.as_str()), Some(own.as_str()), None] {
         assert!(matches!(
             runtime
                 .download_media(b, &group, message, reference.clone())
