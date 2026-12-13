@@ -12,13 +12,18 @@
 //! is made again. With no device group, publication runs as before.
 
 use cgka_traits::engine::SendIntent;
-use cgka_traits::{DEFAULT_CIPHERSUITE_ID, GroupId, TransportAdapter};
+use cgka_traits::{DEFAULT_CIPHERSUITE_ID, GroupId, Timestamp, TransportAdapter};
 
 use super::device_roster::{DeviceRosterEdit, DeviceRosterEditBlocked};
 use super::{AccountDeviceEffects, AccountDeviceRuntime, TRACE_TARGET};
 use crate::error::{AccountError, AccountResult};
 use crate::key_package::KeyPackagePublisher;
 use crate::routing::TransportRoutingPolicy;
+
+/// How long, in seconds, a device holds its first KeyPackage in a suite
+/// after its own device-group leaf starts advertising that suite
+/// ([`AccountDeviceRuntime::secondary_advertisement_dwell_ends`]).
+pub(super) const SECONDARY_ADVERTISEMENT_DWELL_SECS: u64 = 15 * 60;
 
 impl<A, R, K> AccountDeviceRuntime<A, R, K>
 where
@@ -80,10 +85,70 @@ where
         if self.session.ensure_group_hydrated(&group_id).is_err() {
             return Ok(false);
         }
-        Ok(self
+        Ok(self.secondary_advertisement_settled(&group_id, ciphersuite))
+    }
+
+    /// Whether this device's own leaf in device group `group_id` advertises
+    /// `ciphersuite` and siblings have had time to learn it
+    /// ([`Self::secondary_advertisement_dwell_ends`]).
+    pub(super) fn secondary_advertisement_settled(
+        &self,
+        group_id: &GroupId,
+        ciphersuite: u16,
+    ) -> bool {
+        let advertised = self
             .session
-            .own_leaf_advertises_ciphersuite_id(&group_id, ciphersuite)
-            .unwrap_or(false))
+            .own_leaf_advertises_ciphersuite_id(group_id, ciphersuite)
+            .unwrap_or(false);
+        advertised
+            && self
+                .secondary_advertisement_dwell_ends(group_id, ciphersuite)
+                .is_none()
+    }
+
+    /// When the wait before this device's first KeyPackage in `ciphersuite`
+    /// ends, while its own leaf in device group `group_id` advertises the
+    /// suite and the wait is not over; `None` once it is, or when this device
+    /// has published in the suite before.
+    ///
+    /// A sibling takes this device's KeyPackage in the suite's derived slot
+    /// as its own only once the sibling's copy of the device group shows this
+    /// device's leaf advertising the suite. Before then it lists the slot as
+    /// an unrecognized sign-in, and a sibling on an older build decides that
+    /// with its own code, so only this order protects it. The leaf
+    /// advertises the suite from the commit that refreshed it; the wait lets
+    /// that commit reach siblings ahead of the KeyPackage (#3973).
+    pub(super) fn secondary_advertisement_dwell_ends(
+        &self,
+        group_id: &GroupId,
+        ciphersuite: u16,
+    ) -> Option<Timestamp> {
+        let key = (group_id.clone(), ciphersuite);
+        let mut seen = self
+            .secondary_advertised_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let advertised = self
+            .session
+            .own_leaf_advertises_ciphersuite_id(group_id, ciphersuite)
+            .unwrap_or(false);
+        // An unreadable lifecycle waits, as one never published does.
+        let published_before = self
+            .session
+            .key_package_lifecycle_for(ciphersuite)
+            .ok()
+            .flatten()
+            .is_some_and(|lifecycle| {
+                lifecycle.authored_event_id.is_some() || lifecycle.current_key_package_ref.is_some()
+            });
+        if !advertised || published_before {
+            seen.remove(&key);
+            return None;
+        }
+        let now = self.wall_clock.now();
+        let since = *seen.entry(key).or_insert(now);
+        let ends = Timestamp(since.0.saturating_add(SECONDARY_ADVERTISEMENT_DWELL_SECS));
+        (now < ends).then_some(ends)
     }
 
     /// Maintenance's second KeyPackage step while a device group is set: ensure

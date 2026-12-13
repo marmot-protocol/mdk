@@ -400,8 +400,15 @@ async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
     fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
+    let mut app = MarmotApp::with_relay_and_config(
+        directory.path(),
+        DIRECTORY,
+        // This device's one slot; the session owns withdrawing the
+        // derived post-quantum slot with it.
+        MarmotAppConfig::default()
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    )
+    .with_test_relay_client(relay.clone());
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay.clone(),
@@ -466,8 +473,15 @@ async fn wipe_deletes_no_key_package_this_device_did_not_publish() {
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let relay = Arc::new(ScriptedPushRelayClient::default());
     fetcher.serve_relay_lists_published_through(relay.clone());
-    let mut app =
-        MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
+    let mut app = MarmotApp::with_relay_and_config(
+        directory.path(),
+        DIRECTORY,
+        // This device's one slot; the session owns withdrawing the
+        // derived post-quantum slot with it.
+        MarmotAppConfig::default()
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    )
+    .with_test_relay_client(relay.clone());
     app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay.clone(),

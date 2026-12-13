@@ -103,20 +103,47 @@ pub(super) fn own_slot(client: &AppClient) -> String {
 }
 
 /// The link `creator` confirms for `key_package`, naming device group
-/// `group`, whose Welcome comes from `creator`'s leaf.
+/// `group`, whose Welcome comes from `creator`'s leaf in the KeyPackage's
+/// suite.
 pub(super) fn link_for(
     key_package: &cgka_traits::KeyPackage,
     group: u8,
     creator: &AppClient,
 ) -> ConfirmedDeviceLink {
+    let suite = marmot_session::key_package_metadata(key_package)
+        .unwrap()
+        .ciphersuite;
     ConfirmedDeviceLink {
         key_package_event_id_hex: hex::encode(
             key_package.source.as_ref().unwrap().event_id.as_slice(),
         ),
         key_package_ref_hex: key_package_ref(key_package),
         device_group_id: GroupId::new(vec![group; 16]),
-        welcome_sender_key: creator.runtime.own_signature_key(),
+        welcome_sender_key: creator
+            .runtime
+            .own_signature_key_for_ciphersuite(suite)
+            .unwrap(),
     }
+}
+
+/// The KeyPackage `client` links with: its published one in the suite its
+/// device group would found at, `0x0020` on the shipped default (mdk#4237).
+pub(super) fn link_key_package(client: &AppClient) -> cgka_traits::KeyPackage {
+    let suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &client.app.inner.config.supported_ciphersuites,
+    );
+    let lifecycle = client
+        .app
+        .account_storage(&client.state.label)
+        .unwrap()
+        .key_package_lifecycle(suite)
+        .unwrap()
+        .expect("the linking suite's KeyPackage was published");
+    let mut key_package = lifecycle.current_key_package.unwrap();
+    key_package.source = Some(cgka_traits::engine::KeyPackageSource {
+        event_id: lifecycle.authored_event_id.unwrap(),
+    });
+    key_package
 }
 
 fn key_package_ref(key_package: &cgka_traits::KeyPackage) -> String {
@@ -350,7 +377,7 @@ async fn a_copy_of_this_devices_key_package_never_rejects_it() {
             .unwrap();
     }
 
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -433,7 +460,7 @@ async fn a_copy_of_another_devices_key_package_rejects_only_its_slot() {
     assert_eq!(report.slots[&copy_slot], SlotOutcome::Rejected);
     assert_eq!(report.slots[&tablet_slot], SlotOutcome::Unrecognized);
 
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     let group = phone.dev_create_device_group(link).await.unwrap();
     let founded = roster(&phone, &group);
     assert_eq!(
@@ -616,7 +643,7 @@ async fn a_rejection_before_any_device_group_founds_the_roster() {
         .unwrap();
     assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
 
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     let group = phone.dev_create_device_group(link).await.unwrap();
     let roster = roster(&phone, &group);
     let tablet_slot_id: [u8; 32] = hex::decode(&tablet_slot).unwrap().try_into().unwrap();
@@ -655,7 +682,7 @@ async fn a_rejection_in_the_device_group_reaches_every_sibling() {
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -779,7 +806,7 @@ async fn a_rejection_the_roster_loses_is_committed_again() {
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -850,7 +877,7 @@ async fn a_link_dropped_before_the_next_pass_asks_again() {
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -952,7 +979,7 @@ async fn rejections_made_at_once_both_reach_the_roster() {
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -1019,7 +1046,7 @@ async fn a_rejected_slot_write_never_replaces_a_roster_entry() {
     published_key_package(&mut phone, relay).await;
     let mut laptop = account.open(1).await;
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -1112,7 +1139,7 @@ async fn a_superseded_roster_update_tells_the_host_sign_ins_changed() {
     published_key_package(&mut phone, relay).await;
     let mut laptop = account.open(1).await;
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     let group = phone.dev_create_device_group(link).await.unwrap();
     let chat = phone
         .create_group("chat", &[])
@@ -1563,7 +1590,7 @@ async fn a_key_package_it_made_before_its_device_group_does_not_warn() {
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -2695,7 +2722,7 @@ mod pq_sign_ins {
             .unwrap();
         let laptop_pq_slot = hex::encode(derive_suite_slot(&laptop_primary, PQ_ID));
 
-        let link = link_for(&laptop_kp, 0x5c, &phone);
+        let link = link_for(&link_key_package(&laptop), 0x5c, &phone);
         laptop
             .dev_record_confirmed_device_link(link.clone())
             .unwrap();
@@ -2751,6 +2778,131 @@ mod pq_sign_ins {
             phone.unrecognized_sign_ins().unwrap().is_empty(),
             "once sibling's device-group leaf advertises 0x0020, Condition 2 must suppress {laptop_pq_slot}"
         );
+    }
+
+    /// A device in a classical device group that picks up the shipped
+    /// default turns post-quantum on. Its sibling, reading the relay at any
+    /// point in between, never lists its new `0x0020` slot as an
+    /// unrecognized sign-in: the slot's KeyPackage goes out only once the
+    /// device-group leaf the sibling already holds advertises `0x0020`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sibling_turning_post_quantum_on_is_never_an_unrecognized_sign_in() {
+        let dir0 = tempfile::tempdir().unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir0.path());
+        let alice_id = home.create_account("alice").unwrap().account_id_hex;
+        let keys = home.load_signing_keys("alice").unwrap();
+        AccountHome::open(dir1.path())
+            .import_account("alice", &keys.secret_key().to_secret_hex())
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+
+        let classical = [DEFAULT_CIPHERSUITE_ID];
+        // The phone takes KeyPackages the laptop's moved clock dates ahead.
+        let phone_app = MarmotApp::with_relay_and_config(
+            dir0.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0)
+                .with_supported_ciphersuites(classical)
+                .with_directory_max_future_skew(std::time::Duration::from_secs(60 * 60)),
+        )
+        .with_test_relay_client(relay.clone());
+        let laptop_app = sign_in_app_with_suites(&dir1, relay.clone(), &classical);
+        for app in [&phone_app, &laptop_app] {
+            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+        }
+        let mut phone = phone_app.client("alice").await.unwrap();
+        published_key_package(&mut phone, &relay).await;
+        phone.check_sign_ins().await.unwrap();
+        let mut laptop = laptop_app.client("alice").await.unwrap();
+        let laptop_kp = published_key_package(&mut laptop, &relay).await;
+        let laptop_primary: DeviceSlotId =
+            hex::decode(own_slot(&laptop)).unwrap().try_into().unwrap();
+        let laptop_pq_slot = hex::encode(derive_suite_slot(&laptop_primary, PQ_ID));
+        let link = link_for(&link_key_package(&laptop), 0x5d, &phone);
+        laptop
+            .dev_record_confirmed_device_link(link.clone())
+            .unwrap();
+        let group = phone.dev_create_device_group(link).await.unwrap();
+        let mut phone_cursor = relay.published_events.lock().unwrap().len();
+        let mut laptop_cursor = 0;
+        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
+        laptop.sync().await.unwrap();
+        laptop.run_due_maintenance().await.unwrap();
+        deliver_new(&mut phone, &relay, &mut phone_cursor).await;
+        phone.sync().await.unwrap();
+        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
+        laptop.sync().await.unwrap();
+        assert_eq!(
+            laptop.runtime.group_ciphersuite_id(&group).unwrap(),
+            DEFAULT_CIPHERSUITE_ID,
+            "a classical device group"
+        );
+        drop(laptop);
+
+        // The laptop updates to the shipped default.
+        let laptop_app = MarmotApp::with_relay_and_config(
+            dir1.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0),
+        )
+        .with_test_relay_client(relay.clone());
+        remember_test_member_inbox(&laptop_app, &alice_id, "wss://relay.example");
+        let mut laptop = laptop_app.client("alice").await.unwrap();
+        // The laptop's clock, which the rounds move on.
+        let clock = Arc::new(super::super::welcome_routes::TestClock(
+            std::sync::atomic::AtomicU64::new(unix_now_seconds()),
+        ));
+        *laptop.runtime = laptop.runtime.with_maintenance_sources(
+            clock.clone(),
+            Arc::new(marmot_session::SystemMonotonicClock::default()),
+            Arc::new(marmot_session::OsEntropy),
+        );
+        let assert_never_listed = |phone: &mut AppClient, step: &str| {
+            let listed = listed(phone);
+            assert!(
+                listed.iter().all(|(slot, _, _)| *slot != laptop_pq_slot),
+                "{step}: the laptop's own 0x0020 slot is listed as a sign-in: {listed:?}"
+            );
+        };
+        // The phone reads the relay after each step and before it receives
+        // what the step sent, as a sibling whose device-group sync lags the
+        // relay would. Each round moves the laptop's clock 8 minutes on.
+        let mut first_pq_round = None;
+        for round in 0..4 {
+            laptop.publish_key_package().await.unwrap();
+            phone.check_sign_ins().await.unwrap();
+            assert_never_listed(&mut phone, &format!("round {round}, after publish"));
+            laptop.run_due_maintenance().await.unwrap();
+            phone.check_sign_ins().await.unwrap();
+            assert_never_listed(&mut phone, &format!("round {round}, after maintenance"));
+            if first_pq_round.is_none() && relay_serves_slot(&relay, &laptop_pq_slot) {
+                first_pq_round = Some(round);
+            }
+            deliver_new(&mut phone, &relay, &mut phone_cursor).await;
+            phone.sync().await.unwrap();
+            phone.check_sign_ins().await.unwrap();
+            assert_never_listed(&mut phone, &format!("round {round}, after delivery"));
+            deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
+            laptop.sync().await.unwrap();
+            clock
+                .0
+                .fetch_add(8 * 60, std::sync::atomic::Ordering::SeqCst);
+        }
+        // The commit advertising 0x0020 went out in round 0; the KeyPackage
+        // waited out the 15 minutes after it.
+        assert_eq!(
+            first_pq_round,
+            Some(2),
+            "the laptop's first 0x0020 KeyPackage"
+        );
+        let report = phone.check_sign_ins().await.unwrap();
+        assert_eq!(report.slots[&laptop_pq_slot], SlotOutcome::KnownDevice);
+        assert!(phone.unrecognized_sign_ins().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

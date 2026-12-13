@@ -1976,6 +1976,62 @@ impl AppClient {
     }
 
     async fn publish_key_package_from_lifecycle(&mut self) -> Result<KeyPackage, AppError> {
+        let primary = self.publish_primary_key_package_from_lifecycle().await?;
+        self.publish_missing_secondary_key_packages().await;
+        Ok(primary)
+    }
+
+    /// Publish a usable KeyPackage in each configured secondary suite (the
+    /// post-quantum `0x0020`, #3973) that has none once the primary is out.
+    /// Maintenance publishes them in a pass after the primary; a caller that
+    /// publishes on purpose, or links this device, wants them out now. A suite
+    /// that cannot go out yet, for example while its announcement is pending,
+    /// is left to maintenance.
+    pub(crate) async fn publish_missing_secondary_key_packages(&mut self) {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
+            lifecycle.authored_event_id.is_some()
+                && lifecycle.current_key_package_ref.is_some()
+                && lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref
+        };
+        for suite in self.runtime.supported_ciphersuite_ids() {
+            if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
+            let due = self
+                .app
+                .account_storage(&self.state.label)
+                .and_then(|storage| {
+                    Ok(storage
+                        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+                        .is_some_and(|primary| primary.authored_event_id.is_some())
+                        && !storage
+                            .key_package_lifecycle(suite)?
+                            .is_some_and(|lifecycle| published(&lifecycle)))
+                });
+            let result = match due {
+                Ok(true) => self
+                    .runtime
+                    .publish_fresh_key_package_for(suite)
+                    .await
+                    .map(drop)
+                    .map_err(AppError::from),
+                Ok(false) => continue,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::debug!(
+                    target: "marmot_app::client",
+                    method = "publish_missing_secondary_key_packages",
+                    ciphersuite = suite,
+                    error_kind = error.privacy_safe_kind(),
+                    "secondary key package publication left to maintenance"
+                );
+            }
+        }
+    }
+
+    async fn publish_primary_key_package_from_lifecycle(&mut self) -> Result<KeyPackage, AppError> {
         let lifecycle = self.runtime.key_package_maintenance_status()?;
         if lifecycle.as_ref().is_some_and(|lifecycle| {
             lifecycle.pending_replacement.is_some() || lifecycle.current_key_package.is_none()

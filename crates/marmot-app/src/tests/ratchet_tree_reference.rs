@@ -240,29 +240,37 @@ fn app_at_loopback(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>)
     .with_test_relay_client(relay)
 }
 
+/// Publish `client`'s KeyPackages and return the one in its strongest suite
+/// (`0x0020` on the default suites), the one a creator adds it by, with its
+/// published event as the source.
 fn publish_kp_with_source<'a>(
     client: &'a mut AppClient,
     relay: &'a ScriptedPushRelayClient,
 ) -> impl std::future::Future<Output = KeyPackage> + 'a {
     crate::client::boxed(move || async move {
-        let mut kp = client.publish_key_package().await.unwrap();
-        let account = client
+        client.publish_key_package().await.unwrap();
+        let suite =
+            marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())
+                [0];
+        let lifecycle = client
             .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        let event = relay
-            .published_events
-            .lock()
+            .account_storage(&client.state.label)
             .unwrap()
-            .iter()
-            .rev()
-            .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
+            .key_package_lifecycle(suite)
             .unwrap()
-            .clone();
-        kp.source = Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(hex::decode(event.id).unwrap()),
-        });
+            .expect("the KeyPackage was published");
+        let event_id = lifecycle.authored_event_id.expect("published");
+        assert!(
+            relay
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == 30443
+                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
+        );
+        let mut kp = lifecycle.current_key_package.expect("current KeyPackage");
+        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
         kp
     })
 }
@@ -420,7 +428,7 @@ fn commit_treeless_add(
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_group.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let signer_ref = signer.signer(provider.crypto());
@@ -516,7 +524,7 @@ fn commit_remove_member_raw(
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_group.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let leaf_index = mls_group
@@ -919,7 +927,7 @@ async fn external_ratchet_tree_welcome_joins_and_exchanges_messages_through_runt
     let alice_signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        alice_mls.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let mls_out = alice_mls
@@ -1659,7 +1667,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     let signer_inline = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_inline,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        bob_inline_storage_mls.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let signer_ref_inline = signer_inline.signer(provider_inline.crypto());
@@ -3232,7 +3240,7 @@ async fn held_welcome_rejected_before_fetch_settles_wrapper_without_dialing() {
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_g2.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let MlsMessageBodyIn::KeyPackage(kp_in) = MlsMessageIn::tls_deserialize_exact(bob_kp.bytes())

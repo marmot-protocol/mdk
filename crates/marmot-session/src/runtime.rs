@@ -972,6 +972,12 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// publishes them (mdk#2628 3.4). The host sets it; `None` publishes as
     /// a device with no device group does.
     key_package_announcement_group: Option<GroupId>,
+    /// When this runtime first saw its own device-group leaf advertise a
+    /// secondary suite it has never published a KeyPackage in, per device
+    /// group and suite (#3973). Its first KeyPackage there waits
+    /// `SECONDARY_ADVERTISEMENT_DWELL_SECS` from then; see
+    /// `runtime/slot_announcement.rs`. A restart waits again.
+    secondary_advertised_since: std::sync::Mutex<HashMap<(GroupId, u16), Timestamp>>,
     /// Every publication of this device's own at or before this time is to
     /// be replaced, per ciphersuite: the slot served a newer one it did not
     /// make (mdk#2628 3.4). See `runtime/own_slot.rs`.
@@ -1145,6 +1151,7 @@ where
             prepared_welcome_seals: HashMap::new(),
             key_package_slot_withdrawn: false,
             key_package_announcement_group: None,
+            secondary_advertised_since: std::sync::Mutex::new(HashMap::new()),
             slot_superseded_through: BTreeMap::new(),
             disabled_secondary_withdrawal_retry: BTreeMap::new(),
             device_self_report: DeviceSelfReport::default(),
@@ -3867,15 +3874,9 @@ where
         if !self.primary_lifecycle_advertises_ciphersuite(primary, ciphersuite) {
             return false;
         }
-        !self
-            .key_package_announcement_group
+        self.key_package_announcement_group
             .as_ref()
-            .is_some_and(|group| {
-                !self
-                    .session
-                    .own_leaf_advertises_ciphersuite_id(group, ciphersuite)
-                    .unwrap_or(false)
-            })
+            .is_none_or(|group| self.secondary_advertisement_settled(group, ciphersuite))
     }
 
     pub fn key_package_maintenance_requires_catch_up(&self) -> AccountResult<bool> {

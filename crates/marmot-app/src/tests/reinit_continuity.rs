@@ -2597,7 +2597,6 @@ mod pq_e2e {
     use super::*;
     use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE, EngineBuilder};
     use cgka_traits::engine::{CgkaEngine as _, GroupStateChange, SendIntent, SendResult};
-    use cgka_traits::types::MessageId;
     use transport_nostr_peeler::NostrTransportEvent;
 
     async fn publish_kp(
@@ -2605,22 +2604,8 @@ mod pq_e2e {
         relay: &ScriptedPushRelayClient,
     ) -> cgka_traits::KeyPackage {
         let mut kp = client.publish_key_package().await.unwrap();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        let event = relay
-            .published_events
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
-            .unwrap()
-            .clone();
         kp.source = Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(hex::decode(event.id).unwrap()),
+            event_id: crate::tests::key_package_event_id(relay, &kp),
         });
         kp
     }

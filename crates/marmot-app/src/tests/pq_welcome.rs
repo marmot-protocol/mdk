@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner,
 };
@@ -666,7 +665,7 @@ fn commit_treeless_add_local(
     let signer = SignatureKeyPair::read(
         storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_group.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let signer_ref = signer.signer(provider.crypto());

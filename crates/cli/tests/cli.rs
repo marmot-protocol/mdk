@@ -3651,12 +3651,17 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         current.url(),
         &["--account", &account_id, "keys", "list"],
     );
-    let older_id = listed["keys"]
+    // The classical primary slot's key, the smaller of the two (an X-Wing +
+    // ML-DSA-44 KeyPackage runs to kilobytes): `keys rotate` replaces only it.
+    let older = listed["keys"]
         .as_array()
         .expect("keys array")
         .iter()
-        .find(|key| key["relay"] == true)
-        .expect("startup relay-visible key package")["key_package_event_id"]
+        .filter(|key| key["relay"] == true)
+        .min_by_key(|key| key["key_package_bytes"].as_u64())
+        .expect("startup relay-visible key package")
+        .clone();
+    let older_id = older["key_package_event_id"]
         .as_str()
         .expect("older event id")
         .to_owned();
@@ -3703,7 +3708,7 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
     let keys = listed["keys"].as_array().expect("keys array");
     let relay_rows = keys
         .iter()
-        .filter(|key| key["relay"] == true)
+        .filter(|key| key["relay"] == true && key["key_package_id"] == older["key_package_id"])
         .collect::<Vec<_>>();
     assert_eq!(
         relay_rows.len(),
@@ -6791,16 +6796,21 @@ fn unavailable_create_is_noop() {
         relay_url,
         &["--account", &bob, "keys", "list"],
     );
-    let event_id = listed["keys"][0]["key_package_event_id"]
-        .as_str()
-        .expect("Bob's published KeyPackage event id")
-        .to_owned();
-    let deleted = run_json_with_relay(
-        bob_home.path(),
-        relay_url,
-        &["--account", &bob, "keys", "delete", &event_id],
-    );
-    assert_eq!(deleted["deleted"], true);
+    // Both of Bob's KeyPackages: the classical and the post-quantum one.
+    for key in listed["keys"]
+        .as_array()
+        .expect("Bob's published KeyPackages")
+    {
+        let event_id = key["key_package_event_id"]
+            .as_str()
+            .expect("Bob's published KeyPackage event id");
+        let deleted = run_json_with_relay(
+            bob_home.path(),
+            relay_url,
+            &["--account", &bob, "keys", "delete", event_id],
+        );
+        assert_eq!(deleted["deleted"], true);
+    }
 
     let alice = create_account_with_real_relay(alice_home.path(), relay_url);
     let result = run_json_with_relay(

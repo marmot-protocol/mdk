@@ -498,7 +498,13 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
         &dir,
         relay.clone(),
         &[(SMALL, SMALL_LIMIT), (LARGE, 2 * 1024 * 1024)],
-        MarmotAppConfig::white_noise().with_device_groups(device_groups),
+        // Classical founding, as with older peers or a device held off
+        // post-quantum (#4236): a two-member `0x0020` Welcome already passes
+        // 64 KiB, so no post-quantum roster fits inline; `pq_wire_sizes` owns
+        // those sizes (mdk#4238).
+        MarmotAppConfig::white_noise()
+            .with_device_groups(device_groups)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
     );
     let mut keys = std::collections::HashMap::new();
     let mut invitees = Vec::new();

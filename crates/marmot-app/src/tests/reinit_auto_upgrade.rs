@@ -1,6 +1,6 @@
 //! The app's automatic `ReInit` upgrade policy (mdk#3976 PR 2.3c-2): the
-//! tiers each account runtime is given, and `0x8010` advertised only behind
-//! the post-quantum rollout gate (#3973). The runtime's own scheduling is
+//! tiers each account runtime is given, and `0x8010` advertised only by a
+//! device configured for a post-quantum suite (the default since #3973). The runtime's own scheduling is
 //! `marmot-session`'s; the whole upgrade is the simulator's
 //! `public_app_reinit_auto_upgrade` journey.
 
@@ -15,26 +15,40 @@ fn app(dir: &tempfile::TempDir, config: MarmotAppConfig) -> MarmotApp {
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
 }
 
-/// With the gate off (the default `[0x0001]`), a device advertises no
-/// `0x8010`, so no group can find its leaf ready for an upgrade, and its
-/// runtime has no suite to upgrade to. Both tiers default on, so the gate
-/// alone decides whether anything upgrades.
+/// The default configuration operates `0x0020` (#3973), so a device
+/// advertises `0x8010` and its runtime can upgrade to that suite; a device
+/// configured for `[0x0001]` alone advertises no `0x8010`, so no group finds
+/// its leaf ready for an upgrade. Both tiers default on, so the configured
+/// suites alone decide whether anything upgrades.
 #[tokio::test]
-async fn the_default_config_advertises_no_reinit_component_and_enables_both_tiers() {
+async fn the_default_config_advertises_the_reinit_component_and_enables_both_tiers() {
     let dir = tempfile::tempdir().unwrap();
-    let app = app(&dir, MarmotAppConfig::white_noise());
+    let default_app = app(&dir, MarmotAppConfig::white_noise());
     assert!(
-        !app.supported_app_component_ids()
+        default_app
+            .supported_app_component_ids()
             .contains(&GROUP_REINIT_COMPONENT_ID)
     );
-    let client = app.client("alice").await.unwrap();
+    let client = default_app.client("alice").await.unwrap();
     assert_eq!(
         client.runtime.supported_ciphersuite_ids(),
-        vec![cgka_traits::DEFAULT_CIPHERSUITE_ID]
+        vec![cgka_traits::DEFAULT_CIPHERSUITE_ID, 0x0020]
     );
     assert_eq!(
         client.runtime.reinit_auto_upgrade_tiers(),
         ReInitAutoUpgradeTiers::all()
+    );
+
+    let classical_dir = tempfile::tempdir().unwrap();
+    let classical = app(
+        &classical_dir,
+        MarmotAppConfig::white_noise()
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    );
+    assert!(
+        !classical
+            .supported_app_component_ids()
+            .contains(&GROUP_REINIT_COMPONENT_ID)
     );
 }
 

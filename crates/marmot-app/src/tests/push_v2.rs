@@ -230,20 +230,11 @@ impl PushV2Device {
 
 fn published_key_package_with_source(
     relay: &ScriptedPushRelayClient,
-    account_id_hex: &str,
+    _account_id_hex: &str,
     mut kp: cgka_traits::KeyPackage,
 ) -> cgka_traits::KeyPackage {
-    let event = relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|event| event.kind == 30443 && event.pubkey == account_id_hex)
-        .unwrap()
-        .clone();
     kp.source = Some(cgka_traits::engine::KeyPackageSource {
-        event_id: MessageId::new(hex::decode(event.id).unwrap()),
+        event_id: crate::tests::key_package_event_id(relay, &kp),
     });
     kp
 }

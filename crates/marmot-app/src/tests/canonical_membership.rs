@@ -524,23 +524,23 @@ pub(super) fn published_key_package<'a>(
 ) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
     crate::client::boxed(move || async move {
         let mut kp = client.publish_key_package().await.unwrap();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        let event = relay
-            .published_events
-            .lock()
+        // The primary's own event: the post-quantum KeyPackage goes out
+        // after it, into its own slot.
+        let event_id = client
+            .key_package_maintenance_status()
             .unwrap()
-            .iter()
-            .rev()
-            .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
-            .unwrap()
-            .clone();
-        kp.source = Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(hex::decode(event.id).unwrap()),
-        });
+            .and_then(|lifecycle| lifecycle.authored_event_id)
+            .expect("the primary KeyPackage was published");
+        assert!(
+            relay
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == 30443
+                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
+        );
+        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
         kp
     })
 }

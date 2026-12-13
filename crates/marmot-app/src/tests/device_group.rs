@@ -140,11 +140,17 @@ pub(super) fn phone_and_laptop() -> impl std::future::Future<Output = Devices> {
     boxed(|| phone_and_laptop_on(MarmotDeployment::white_noise()))
 }
 
-/// [`phone_and_laptop`] under `deployment`.
+/// [`phone_and_laptop`] under `deployment`, on the default suites: the link
+/// confirms the laptop's KeyPackage at the suite the phone founds with,
+/// `0x0020` since #3973.
 pub(super) fn phone_and_laptop_on(
     deployment: MarmotDeployment,
 ) -> impl std::future::Future<Output = Devices> {
-    phone_and_laptop_with(device_group_config(deployment), DEFAULT_CIPHERSUITE_ID)
+    let config = device_group_config(deployment);
+    let link_suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &config.supported_ciphersuites,
+    );
+    phone_and_laptop_with(config, link_suite)
 }
 
 /// [`phone_and_laptop_on`] with post-quantum (`0x0020`) support on both
@@ -200,24 +206,17 @@ fn phone_and_laptop_with(
                     phone.runtime.own_signature_key(),
                 )
             } else {
-                let fresh = laptop
-                    .runtime
-                    .session_mut()
-                    .fresh_key_package_for_ciphersuite(link_suite)
-                    .unwrap();
-                let slot =
-                    cgka_traits::app_components::derive_suite_slot(&slot_of(&laptop), link_suite);
-                let (_, event_id, key_package_ref) = sign_and_publish_key_package_event(
-                    &laptop_app,
-                    "alice",
-                    &relay,
-                    fresh,
-                    slot,
-                    unix_now_seconds(),
-                );
+                // The KeyPackage `publish_key_package` put out in the
+                // secondary slot next to the primary.
+                let lifecycle = laptop_app
+                    .account_storage("alice")
+                    .unwrap()
+                    .key_package_lifecycle(link_suite)
+                    .unwrap()
+                    .expect("the secondary KeyPackage was published");
                 (
-                    hex::encode(event_id),
-                    hex::encode(key_package_ref),
+                    hex::encode(lifecycle.authored_event_id.unwrap().as_slice()),
+                    hex::encode(lifecycle.current_key_package_ref.unwrap()),
                     phone
                         .runtime
                         .own_signature_key_for_ciphersuite(link_suite)

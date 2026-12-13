@@ -8966,6 +8966,27 @@ pub(crate) fn v5_audit_rows(app: &MarmotApp, account: &str) -> Vec<serde_json::V
 /// (kind `478`, mdk#4174). Pinning (mdk#4157) treats an account's devices
 /// with different keys as a key change, and default builds' classical device
 /// groups never carry the key. Call before `to`'s client opens.
+/// The id of the KeyPackage event `relay` holds for `kp`: its content is the
+/// KeyPackage in base64. A device publishes one per suite, so the last event
+/// of the account need not be `kp`'s.
+pub(crate) fn key_package_event_id(
+    relay: &ScriptedPushRelayClient,
+    kp: &cgka_traits::KeyPackage,
+) -> MessageId {
+    use base64::Engine as _;
+    let content = base64::engine::general_purpose::STANDARD.encode(kp.bytes());
+    let event = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| event.kind == 30443 && event.content == content)
+        .expect("the KeyPackage's event was published")
+        .clone();
+    MessageId::new(hex::decode(event.id).unwrap())
+}
+
 pub(crate) fn share_account_pq_key(from: &AccountHome, to: &AccountHome, label: &str) {
     let seed = from.ensure_pq_identity_seed(label).unwrap();
     to.replace_pq_identity_seed(label, &seed).unwrap();

@@ -4,7 +4,7 @@
 //! devices that were here first without rejecting them.
 
 use super::canonical_membership::{deliver_new, published_key_package};
-use super::sign_ins::{Account, commit_roster, link_for, own_slot, roster};
+use super::sign_ins::{Account, commit_roster, link_for, link_key_package, own_slot, roster};
 use super::*;
 use crate::{CompromiseWarningItem, CompromiseWarningReason, SignInResponse};
 use cgka_traits::app_components::{DeviceRosterOperationV1, RejectedSlotReasonV1, RejectedSlotV1};
@@ -100,7 +100,7 @@ async fn a_rejection_warns_every_device_until_each_dismisses_it() {
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -199,7 +199,7 @@ async fn rejections_in_a_devices_first_roster_count_as_seen() {
         .await
         .unwrap();
 
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -253,7 +253,7 @@ async fn a_removed_slot_does_not_warn() {
     let laptop_key_package = published_key_package(&mut laptop, relay).await;
     phone.check_sign_ins().await.unwrap();
     laptop.check_sign_ins().await.unwrap();
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
@@ -311,7 +311,7 @@ async fn a_rejected_sign_in_the_user_links_leaves_the_warning() {
         [(CompromiseWarningReason::RejectedSignIn, laptop_slot.clone())]
     );
 
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     let group = phone.dev_create_device_group(link).await.unwrap();
     assert!(
         roster(&phone, &group)
@@ -391,7 +391,7 @@ async fn starting_fresh_puts_off_the_devices_here_first() {
     expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(state(&mut laptop), expected);
 
-    let link = link_for(&laptop_key_package, 0x5a, &phone);
+    let link = link_for(&link_key_package(&laptop), 0x5a, &phone);
     laptop
         .dev_record_confirmed_device_link(link.clone())
         .unwrap();
