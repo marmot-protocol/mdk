@@ -1687,8 +1687,8 @@ File-backed uploads have no fixed worker-response timeout; per-endpoint network 
 Fetch an encrypted media blob and decrypt it using the group's encrypted media component secret. The result's `verification` says what the returned bytes really are, as for a local asset.
 Pass the id of the message that carries the reference. MDK checks its sender against the block list right before the
 fetch starts: while the account blocks the sender it fetches nothing and fails with `HeldForBlockedAccount`, which a
-host shows as a placeholder rather than an error. A blocked sender's reference named with another message is refused
-too. A fetch already running when the block lands may finish. A message no hop of the chat stores is
+host shows as a placeholder rather than an error. A message whose tags do not carry the reference is refused as
+`MediaUnfetchable`. A fetch already running when the block lands may finish. A message no hop of the chat stores is
 `MediaUnfetchable`.
 
 ### `Marmot::list_media`

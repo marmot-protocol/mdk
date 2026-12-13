@@ -89,22 +89,38 @@ impl SqliteAppStorage {
     }
 
     /// Whether this account blocked the author of `message_id_hex`, found in
-    /// whichever hop of `group_id_hex`'s ReInit lineage stores it (mdk#4230).
-    /// `None` when no hop stores the message.
-    pub fn message_author_blocked(
+    /// whichever hop of `group_id_hex`'s ReInit lineage stores it, as the
+    /// carrier of the attachment `ciphertext_sha256_hex` from `source_epoch`
+    /// (mdk#4230). `None` unless that stored message, of any kind, has an
+    /// `imeta` tag naming the ciphertext and (when it records one) the epoch,
+    /// so a message cannot vouch for an attachment it does not carry.
+    pub fn message_carrier_author_blocked(
         &self,
         group_id_hex: &str,
         message_id_hex: &str,
+        source_epoch: u64,
+        ciphertext_sha256_hex: &str,
     ) -> StorageResult<Option<bool>> {
         let message_id_hex = message_id_hex.to_ascii_lowercase();
         let Some(origin) = self.message_origin_group_id_hex(group_id_hex, &message_id_hex)? else {
             return Ok(None);
         };
+        let epoch = crate::u64_to_i64(source_epoch)?;
+        let field = format!(
+            "ciphertext_sha256 {}",
+            ciphertext_sha256_hex.to_ascii_lowercase()
+        );
         self.connection.with_read_only(|conn| {
             conn.query_row(
-                "SELECT sender IN (SELECT public_key FROM user_blocks) FROM app_events
-                 WHERE group_id_hex=?1 AND message_id_hex=?2",
-                params![origin, message_id_hex],
+                "SELECT a.sender IN (SELECT public_key FROM user_blocks) FROM app_events a
+                 WHERE a.group_id_hex=?1 AND a.message_id_hex=?2
+                   AND (a.source_epoch IS NULL OR a.source_epoch=?3)
+                   AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(a.tags_json)
+                                AND json_type(a.tags_json)='array' THEN a.tags_json ELSE '[]' END) t,
+                            json_each(CASE WHEN t.type='array' THEN t.value ELSE '[]' END) f
+                        WHERE json_extract(t.value,'$[0]')='imeta' AND f.key>0
+                          AND f.type='text' AND lower(f.value)=?4)",
+                params![origin, message_id_hex, epoch, field],
                 |r| r.get(0),
             )
             .optional()

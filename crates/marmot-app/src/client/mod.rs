@@ -7782,13 +7782,12 @@ impl AppClient {
 
     /// Refuse a one-shot media fetch with [`AppError::HeldForBlockedAccount`]
     /// while this account blocks the author of the message carrying
-    /// `reference` (mdk#4230): `message_id_hex` when the caller names it, or
-    /// any message of the chat whose attachment history names the reference's
-    /// ciphertext, so a blocked sender's reference paired with another
-    /// message is refused too. Fails closed as `MediaUnfetchable` when the
-    /// named message, or (unnamed) any carrier, is not stored, since then its
-    /// author cannot be checked. Reads the block list now: callers check
-    /// right before the fetch starts.
+    /// `reference` (mdk#4230): `message_id_hex` when the caller names it,
+    /// which must be a stored message whose tags carry the reference, or
+    /// otherwise any message of the chat whose attachment history names the
+    /// reference's ciphertext. Fails closed as `MediaUnfetchable` when no such
+    /// carrier is stored, since then its author cannot be checked. Reads the
+    /// block list now: callers check right before the fetch starts.
     pub(crate) fn ensure_media_author_not_blocked(
         &self,
         group_id: &GroupId,
@@ -7798,16 +7797,18 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?;
         let app = storage.app_storage();
         let group_id_hex = hex::encode(group_id.as_slice());
-        let carrier = app.attachment_ciphertext_author_blocked(
-            &group_id_hex,
-            reference.source_epoch,
-            &reference.ciphertext_sha256,
-        )?;
         let blocked = match message_id_hex {
-            Some(message) => app
-                .message_author_blocked(&group_id_hex, message)?
-                .map(|author| author || carrier == Some(true)),
-            None => carrier,
+            Some(message) => app.message_carrier_author_blocked(
+                &group_id_hex,
+                message,
+                reference.source_epoch,
+                &reference.ciphertext_sha256,
+            )?,
+            None => app.attachment_ciphertext_author_blocked(
+                &group_id_hex,
+                reference.source_epoch,
+                &reference.ciphertext_sha256,
+            )?,
         };
         match blocked {
             Some(false) => Ok(()),

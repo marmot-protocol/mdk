@@ -10310,8 +10310,9 @@ async fn new_groups_omit_the_retired_agent_text_stream_component() {
 
 /// mdk#4230: a host can hold a reference from before a block. Once the
 /// sender is blocked, `download_media` for that message fetches nothing,
-/// whether the caller names the message or only the reference (an agent), and
-/// a reference no stored message carries cannot vouch for its author.
+/// whether the caller names the message (of any kind) or only the reference
+/// (an agent). A message that does not carry the reference, or a reference no
+/// stored message carries, cannot vouch for its author.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn download_media_refuses_a_blocked_senders_message() {
     let dir = tempfile::tempdir().unwrap();
@@ -10377,7 +10378,25 @@ async fn download_media_refuses_a_blocked_senders_message() {
         .await
         .unwrap();
     assert_eq!(downloaded.plaintext, plaintext);
-    // Bob's own message cannot vouch for Alice's attachment.
+    // A custom kind carries the same attachment; attachment history does
+    // not index it, its stored tags do.
+    let imeta = runtime
+        .build_media_imeta_tag(a, &group, reference.clone())
+        .await
+        .unwrap();
+    let custom = runtime
+        .send_custom_event(a, &group, 30078, vec![imeta], String::new())
+        .await
+        .unwrap()
+        .message_ids[0]
+        .clone();
+    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == b && m.message.message_id_hex == custom)).await;
+    let downloaded = runtime
+        .download_media(b, &group, Some(&custom), reference.clone())
+        .await
+        .unwrap();
+    assert_eq!(downloaded.plaintext, plaintext);
+    // Bob's own message does not carry Alice's attachment.
     let own = runtime
         .send_message(b, &group, b"not the carrier".to_vec())
         .await
@@ -10387,7 +10406,7 @@ async fn download_media_refuses_a_blocked_senders_message() {
 
     runtime.block_user(b, a).await.unwrap();
     let gets = blossom.ledger.gets.load(Ordering::SeqCst);
-    for message in [Some(id.as_str()), Some(own.as_str()), None] {
+    for message in [Some(id.as_str()), Some(custom.as_str()), None] {
         assert!(matches!(
             runtime
                 .download_media(b, &group, message, reference.clone())
@@ -10397,7 +10416,11 @@ async fn download_media_refuses_a_blocked_senders_message() {
     }
     let mut unstored = reference.clone();
     unstored.ciphertext_sha256 = "cd".repeat(32);
-    for (message, reference) in [(Some("ab".repeat(32)), reference.clone()), (None, unstored)] {
+    for (message, reference) in [
+        (Some("ab".repeat(32)), reference.clone()),
+        (Some(own), reference.clone()),
+        (None, unstored),
+    ] {
         assert!(matches!(
             runtime
                 .download_media(b, &group, message.as_deref(), reference)
