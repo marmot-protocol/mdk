@@ -18,12 +18,12 @@ c_enum! {
 }
 
 c_mirror! {
-    /// A peer account seen with another post-quantum key than the one pinned
-    /// for it, or with none while pinned. `source` is a
+    /// A peer account seen with a post-quantum key outside those pinned for
+    /// it, or with none while pinned. `source` is a
     /// `MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`.
     /// `observed_pq_key_hash_hex` (NULL when the KeyPackage or leaf carried
-    /// no proof) and `pinned_pq_key_hash_hex` are SHA-256 hashes in
-    /// lowercase hex. `group_id_hex` and `leaf_index` are unset for a
+    /// no proof) and `pinned_pq_key_hash_hex` (the key most recently pinned;
+    /// the account may have others) are SHA-256 hashes in lowercase hex. `group_id_hex` and `leaf_index` are unset for a
     /// KeyPackage. `first_seen_at` is in Unix seconds.
     MarmotPeerPqKeyAlert from PeerPqKeyAlertFfi,
     list(MarmotPeerPqKeyAlertList, marmot_peer_pq_key_alert_list_free) {

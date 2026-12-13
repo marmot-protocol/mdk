@@ -2144,17 +2144,20 @@ which carries no device or group identities and, with device groups on, also fir
 ## Peer key alerts
 
 `peer_pq_key_alerts(account_ref)` returns the peer key alerts on this device as `PeerPqKeyAlertFfi` records, the
-earliest first. This device pins each peer account to the first post-quantum key it verifies for it; an alert names a
-peer later seen with another key, or with none while pinned. That may be someone holding the peer's signing key, or a
-contact who lost their key, so ask the user to check with them:
+earliest first. This device pins each peer account to every post-quantum key it verifies for it on first contact, and
+each key the user confirms since; an alert names a peer later seen with another key, or with none while pinned. That may
+be someone holding the peer's signing key, a contact who lost their key, or another of the contact's devices that does
+not hold its account's key yet, so ask the user to check with them:
 
 - `KeyPackage`: the KeyPackage was not used to invite; an account left with none reports `InvalidKeyPackage`.
 - `Welcome`: `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed; the
   invite stays pending.
-- `Commit`: another member added or replaced the leaf; the change applied. The alert leaves with the leaf.
-- `confirm_peer_pq_key(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)` accepts the key seen and drops the
-  account's alerts for it. A held invite whose leaves for the account carry more than one key stays held until the key is
-  confirmed as `None`. `dismiss_peer_pq_key_alert` hides them and keeps the old key pinned.
+- `Commit`: another member added or replaced the leaf; the change applied. The alert leaves with the leaf, or with the
+  group when this device's copy of it ends.
+- `confirm_peer_pq_key(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)` adds the key seen to the account's
+  pinned keys and drops the account's alerts for it; a held invite is accepted once each of its keys is pinned.
+  `dismiss_peer_pq_key_alert` hides them and keeps the pins. A key the contact's devices all moved off is unpinned by
+  itself.
 - Re-read on `MarmotEventFfi::PeerPqKeyAlertsChanged`, which carries no peer or group.
 
 ## Linking a new device

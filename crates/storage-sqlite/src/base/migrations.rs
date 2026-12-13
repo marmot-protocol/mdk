@@ -503,6 +503,8 @@ mod migration_0255_sign_in_pq_key;
 mod migration_0256_leaf_pq_key_incarnation;
 #[path = "migrations/0257_leaf_pq_key_held.rs"]
 mod migration_0257_leaf_pq_key_held;
+#[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
+mod migration_0258_peer_pq_key_pin_sets;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1899,6 +1901,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0257_leaf_pq_key_held",
         suspend_foreign_keys: &[],
         apply: migration_0257_leaf_pq_key_held::apply,
+    },
+    Migration {
+        version: 258,
+        name: "0258_peer_pq_key_pin_sets",
+        suspend_foreign_keys: &[],
+        apply: migration_0258_peer_pq_key_pin_sets::apply,
     },
 ];
 

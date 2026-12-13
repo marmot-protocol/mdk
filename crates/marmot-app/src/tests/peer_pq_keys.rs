@@ -3,7 +3,7 @@
 //! joins his group. Someone else then signs in with Bob's `nsec` and mints a
 //! new key, as a forger or a Bob who lost his seed would: Alice does not
 //! invite that key, holds its invite, and flags a Commit that adds it, until
-//! she confirms it.
+//! she confirms it, which adds it to the keys she pinned for Bob.
 
 use super::invite_plans::deliver_new;
 use super::*;
@@ -169,25 +169,9 @@ async fn a_changed_peer_key_is_not_invited_and_holds_its_invite_until_confirmed(
         .confirm_peer_pq_key(&fixture.bob_id, Some(&changed))
         .unwrap();
     assert!(alice.take_peer_pq_key_alerts_changed());
-    // The groups where Bob's leaf holds the old key now conflict instead.
-    let stale: Vec<_> = alice
-        .peer_pq_key_alerts()
-        .unwrap()
-        .into_iter()
-        .map(|alert| {
-            (
-                alert.source,
-                alert.observed_pq_key_hash_hex,
-                alert.group_id_hex,
-            )
-        })
-        .collect();
-    assert_eq!(stale.len(), 2, "{stale:?}");
-    assert!(stale.iter().all(|(source, observed, group)| {
-        *source == PeerPqKeyAlertSource::Commit
-            && observed.as_deref() == Some(&*pinned)
-            && group.is_some()
-    }));
+    // Confirming adds the new key to Bob's set: his leaves with the old key
+    // stay unflagged (marmot#562).
+    assert!(alice.peer_pq_key_alerts().unwrap().is_empty());
     alice.accept_group_invite(&held).unwrap();
 }
 
@@ -266,15 +250,18 @@ async fn a_commit_adding_a_changed_peer_key_raises_an_alert_until_dismissed() {
         .dismiss_peer_pq_key_alert(&fixture.bob_id, observed.as_deref())
         .unwrap();
     assert!(alice.peer_pq_key_alerts().unwrap().is_empty());
+    let pins: Vec<_> = alice
+        .app
+        .account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .peer_pq_key_pins(&fixture.bob_id)
+        .unwrap()
+        .into_iter()
+        .map(hex::encode)
+        .collect();
     assert_eq!(
-        alice
-            .app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .peer_pq_key_pin(&fixture.bob_id)
-            .unwrap()
-            .map(hex::encode),
-        alert.pinned_pq_key_hash_hex
+        Some(pins),
+        alert.pinned_pq_key_hash_hex.clone().map(|pin| vec![pin])
     );
 }

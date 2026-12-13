@@ -1,21 +1,27 @@
 //! Pre-compromise peer post-quantum key pins and the alerts they raise
 //! (mdk#4157; `account-identity-proof-v3.md`, "Pre-compromise peer pinning").
-//! See migrations 0254, 0256 and 0257 for the columns.
+//! See migrations 0254, 0256, 0257 and 0258 for the columns.
 //!
-//! A peer account is pinned to the first `ML-DSA-44` key this device verifies
-//! for it, from a KeyPackage it selects or a leaf of a group it is in. While
-//! pinned, a KeyPackage or leaf with another key, or without `0x8011`, raises
-//! an alert until the user confirms the new key or dismisses it. A group's
-//! alerts are its current conflicts: a scan drops one whose leaf is gone.
-//! Keys are stored as their SHA-256 (`pq_pubkey_hash`). This device's own
-//! account is never passed in.
+//! A peer account is pinned to a set of `ML-DSA-44` keys (marmot#562): every
+//! key this device verifies for it in its first observation of the account
+//! (one KeyPackage selection or one group scan), since an account whose
+//! devices have not yet converged on one key shows a key per device. While
+//! pinned, a KeyPackage or leaf with a key outside the set, or without
+//! `0x8011`, raises an alert until the user confirms the key, which adds it
+//! to the set, or dismisses it. A key a leaf moves off to another key of the
+//! set is superseded, and leaves the set once no scanned leaf carries it.
+//! A group's alerts are its current conflicts: a scan drops one whose leaf
+//! is gone, and a group no longer live drops them all. An account's
+//! KeyPackage alerts go when a later selection of its KeyPackages conflicts
+//! no more. Keys are stored as their SHA-256 (`pq_pubkey_hash`). This
+//! device's own account is never passed in.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::{SqliteAppStorage, SqliteResultExt, i64_to_u64, u64_to_i64};
 use cgka_traits::storage::{StorageError, StorageResult};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 /// SHA-256 of an `ML-DSA-44` `pq_pubkey`.
 pub type PqKeyHash = [u8; 32];
@@ -58,7 +64,8 @@ impl PeerPqKeyAlertSource {
 /// Why a group's leaves are scanned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupPqKeyScan {
-    /// This device joined from a Welcome: every leaf is new to it.
+    /// This device joined from a Welcome, or its copy was restored after it
+    /// ended and was forgotten: every leaf is new to it.
     Join,
     /// The group changed, or this device created it. A group never scanned
     /// before takes its leaves as they are, without downgrade alerts.
@@ -97,23 +104,30 @@ pub struct PeerPqKeyAlertRecord {
     pub first_seen_at: u64,
 }
 
+/// Each account's pinned keys, as one observation reads them.
+type Pins = HashMap<String, BTreeSet<PqKeyHash>>;
+
 impl SqliteAppStorage {
-    /// The key `account_id_hex` is pinned to.
-    pub fn peer_pq_key_pin(&self, account_id_hex: &str) -> StorageResult<Option<PqKeyHash>> {
+    /// The keys `account_id_hex` is pinned to, in order.
+    pub fn peer_pq_key_pins(&self, account_id_hex: &str) -> StorageResult<Vec<PqKeyHash>> {
         let conn = self.lock()?;
-        load_pin(&conn, &account_id_hex.to_ascii_lowercase())
+        Ok(load_pins(&conn, &account_id_hex.to_ascii_lowercase())?
+            .into_iter()
+            .collect())
     }
 
-    /// Record a scan of `group_id_hex`'s peer leaves at `now`: pin accounts
-    /// seen with `0x8011` for the first time, then replace the group's alerts
-    /// with its conflicts. A leaf conflicts when its account is pinned and it
-    /// carries another key, or carries no `0x8011` and is new
-    /// ([`GroupPqKeyScan::Join`], or not the slot's baseline: the leaf, with
-    /// the same account and incarnation, that the slot's earlier scans
-    /// accepted) or the baseline carried one. A leaf that never carried
-    /// `0x8011` does not conflict. A leaf that conflicts for being new does
-    /// not replace the baseline, so a reorg back to it raises nothing
-    /// (mdk#4272). Returns whether the alerts the user sees changed.
+    /// Record a scan of `group_id_hex`'s peer leaves at `now`: pin every
+    /// key seen with `0x8011` for an account seen for the first time, then
+    /// replace the group's alerts with its conflicts. A leaf conflicts when
+    /// its account is pinned and it carries a key outside the set, or carries
+    /// no `0x8011` and is new ([`GroupPqKeyScan::Join`], or not the slot's
+    /// baseline: the leaf, with the same account and incarnation, that the
+    /// slot's earlier scans accepted) or the baseline carried one. A leaf
+    /// that never carried `0x8011` does not conflict. A leaf that conflicts
+    /// for being new does not replace the baseline, so a reorg back to it
+    /// raises nothing (mdk#4272). A baseline whose key the leaf replaced
+    /// with another pinned key supersedes that key. Returns whether the
+    /// alerts the user sees changed.
     pub fn record_group_pq_keys(
         &self,
         group_id_hex: &str,
@@ -155,7 +169,7 @@ impl SqliteAppStorage {
                     Baseline {
                         account,
                         incarnation,
-                        carried: hash.is_some(),
+                        key: hash,
                         downgraded,
                         held,
                         signature_key,
@@ -186,18 +200,21 @@ impl SqliteAppStorage {
             params![group.as_ref()],
         )
         .storage()?;
-        let mut pins = HashMap::new();
         // Pin first, so no leaf order lets a leaf skip the check.
-        for leaf in leaves {
-            let account = leaf.account_id_hex.to_ascii_lowercase();
-            pin_or_first(&tx, &mut pins, &account, leaf.pq_key_hash, now)?;
-        }
+        let pins = pin_first_contact(
+            &tx,
+            leaves
+                .iter()
+                .map(|leaf| (leaf.account_id_hex.to_ascii_lowercase(), leaf.pq_key_hash)),
+            now,
+        )?;
         let mut conflicts = BTreeMap::new();
+        let mut superseded = Vec::new();
         for leaf in leaves {
             let account = leaf.account_id_hex.to_ascii_lowercase();
             let index = i64::from(leaf.leaf_index);
             let incarnation = u64_to_i64(leaf.incarnation_epoch)?;
-            let pin = pin_or_first(&tx, &mut pins, &account, leaf.pq_key_hash, now)?;
+            let pin = &pins[&account];
             let baseline = baselines.get(&index);
             // The baseline, updated since. While the group holds it, a row
             // scanned before incarnations were recorded counts as the same.
@@ -213,17 +230,31 @@ impl SqliteAppStorage {
                             && was.signature_key.as_deref() == Some(&leaf.signature_key_hash[..])
                     }
             });
-            let downgraded = match (leaf.pq_key_hash, pin) {
-                (None, Some(_)) if !first_scan => match (scan, baseline) {
+            let downgraded = match leaf.pq_key_hash {
+                None if !first_scan && !pin.is_empty() => match (scan, baseline) {
                     (GroupPqKeyScan::Commit, Some(was)) if continues => {
-                        was.carried || was.downgraded
+                        was.key.is_some() || was.downgraded
                     }
                     _ => true,
                 },
                 _ => false,
             };
-            let mismatch =
-                matches!((leaf.pq_key_hash, pin), (Some(seen), Some(pin)) if seen != pin);
+            let mismatch = leaf
+                .pq_key_hash
+                .is_some_and(|seen| !pin.is_empty() && !pin.contains(&seen));
+            // The leaf moved off a pinned key to another: its device took
+            // the account's key.
+            if continues
+                && let (Some(was), Some(seen)) = (
+                    baseline.and_then(|was| was.key.as_deref()),
+                    leaf.pq_key_hash,
+                )
+                && was != seen
+                && pin.contains(&seen)
+                && pin.iter().any(|key| key.as_slice() == was)
+            {
+                superseded.push((account.clone(), was.to_vec(), seen.to_vec()));
+            }
             if mismatch || downgraded {
                 let observed = leaf
                     .pq_key_hash
@@ -254,6 +285,23 @@ impl SqliteAppStorage {
             )
             .storage()?;
         }
+        // The key a leaf moved to is current again, so a leaf moving back
+        // never leaves both keys superseded.
+        for (account, was, seen) in &superseded {
+            tx.execute_cached(
+                "UPDATE peer_pq_key_pins SET superseded = (pq_key_hash = ?2)
+                 WHERE account_id_hex = ?1 AND pq_key_hash IN (?2, ?3)",
+                params![account, was, seen],
+            )
+            .storage()?;
+        }
+        // Accounts whose leaf left the group count too: that leaf may have
+        // been the last to carry a superseded key.
+        let retiring: BTreeSet<&String> = pins
+            .keys()
+            .chain(baselines.values().map(|baseline| &baseline.account))
+            .collect();
+        retire_superseded_pins(&tx, retiring)?;
         let mut changed = false;
         let existing = group_alerts(&tx, group.as_ref())?;
         for ((account, observed), dismissed) in &existing {
@@ -294,10 +342,12 @@ impl SqliteAppStorage {
     }
 
     /// Check KeyPackages selected at `now`, each by its account and key:
-    /// an unpinned account with `0x8011` is pinned to it, and one whose key
-    /// differs from its pin, or that has no `0x8011` while pinned, is refused
-    /// and raises an alert. Returns which are accepted, in order, and whether
-    /// the alerts the user sees changed.
+    /// an unpinned account is pinned to every key its packages carry, and a
+    /// package whose key is outside its account's set, or that has no
+    /// `0x8011` while pinned, is refused and raises an alert. An account all
+    /// of whose packages are accepted drops its earlier KeyPackage alerts:
+    /// it no longer offers those keys. Returns which are accepted, in order,
+    /// and whether the alerts the user sees changed.
     pub fn check_key_package_pq_keys(
         &self,
         packages: &[(String, Option<PqKeyHash>)],
@@ -306,18 +356,22 @@ impl SqliteAppStorage {
         let now = u64_to_i64(now)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction().storage()?;
-        let mut pins = HashMap::new();
         // Pin first, so no order lets a package skip the check.
-        for (account, hash) in packages {
-            pin_or_first(&tx, &mut pins, &account.to_ascii_lowercase(), *hash, now)?;
-        }
+        let pins = pin_first_contact(
+            &tx,
+            packages
+                .iter()
+                .map(|(account, hash)| (account.to_ascii_lowercase(), *hash)),
+            now,
+        )?;
         let mut accepted = Vec::with_capacity(packages.len());
+        let mut refused_accounts = BTreeSet::new();
         let mut changed = false;
         for (account, hash) in packages {
             let account = account.to_ascii_lowercase();
-            let pin = pin_or_first(&tx, &mut pins, &account, *hash, now)?;
-            let ok = pin.is_none() || *hash == pin;
+            let ok = admits(&pins[&account], *hash);
             if !ok {
+                refused_accounts.insert(account.clone());
                 let observed = hash.map(|hash| hash.to_vec()).unwrap_or_default();
                 let exists: bool = tx
                     .query_row_cached(
@@ -343,34 +397,109 @@ impl SqliteAppStorage {
             }
             accepted.push(ok);
         }
+        for account in pins
+            .keys()
+            .filter(|account| !refused_accounts.contains(*account))
+        {
+            let shown = tx
+                .execute_cached(
+                    "DELETE FROM peer_pq_key_alerts
+                     WHERE account_id_hex = ?1 AND group_id_hex = '' AND dismissed_at IS NULL",
+                    params![account],
+                )
+                .storage()?;
+            tx.execute_cached(
+                "DELETE FROM peer_pq_key_alerts WHERE account_id_hex = ?1 AND group_id_hex = ''",
+                params![account],
+            )
+            .storage()?;
+            changed |= shown != 0;
+        }
         changed |= prune(&tx)?;
         tx.commit().storage()?;
         Ok((accepted, changed))
     }
 
-    /// The leaves among `leaves` whose account is pinned and that carry
-    /// another key or no `0x8011`. Reads only.
+    /// The leaves among `leaves` whose account is pinned and that carry a
+    /// key outside its set or no `0x8011`. Reads only.
     pub fn pq_key_conflicts(&self, leaves: &[PeerPqKeyLeaf]) -> StorageResult<Vec<PeerPqKeyLeaf>> {
         let conn = self.lock()?;
         let mut conflicts = Vec::new();
         for leaf in leaves {
-            let pin = load_pin(&conn, &leaf.account_id_hex.to_ascii_lowercase())?;
-            if pin.is_some() && leaf.pq_key_hash != pin {
+            let pins = load_pins(&conn, &leaf.account_id_hex.to_ascii_lowercase())?;
+            if !admits(&pins, leaf.pq_key_hash) {
                 conflicts.push(leaf.clone());
             }
         }
         Ok(conflicts)
     }
 
+    /// The groups scanned here, lowercase hex.
+    pub fn pq_key_scanned_groups(&self) -> StorageResult<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached("SELECT group_id_hex FROM group_pq_key_scans ORDER BY group_id_hex")
+            .storage()?;
+        stmt.query_map([], |row| row.get(0))
+            .storage()?
+            .collect::<Result<_, _>>()
+            .storage()
+    }
+
+    /// Forget `group_id_hex`, which is no longer live here (left, removed,
+    /// disbanded or replaced by a ReInit): its alerts, its scanned leaves
+    /// and its scan, then the superseded keys only its leaves carried.
+    /// Returns whether the alerts the user sees changed.
+    pub fn forget_group_pq_keys(&self, group_id_hex: &str) -> StorageResult<bool> {
+        let group = canonical_group_id_hex(group_id_hex);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().storage()?;
+        let accounts: Vec<String> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT DISTINCT account_id_hex FROM group_leaf_pq_keys WHERE group_id_hex = ?1",
+                )
+                .storage()?;
+            stmt.query_map(params![group.as_ref()], |row| row.get(0))
+                .storage()?
+                .collect::<Result<_, _>>()
+                .storage()?
+        };
+        let shown = tx
+            .execute_cached(
+                "DELETE FROM peer_pq_key_alerts WHERE group_id_hex = ?1 AND dismissed_at IS NULL",
+                params![group.as_ref()],
+            )
+            .storage()?;
+        for table in [
+            "peer_pq_key_alerts",
+            "group_leaf_pq_keys",
+            "group_pq_key_scans",
+        ] {
+            tx.execute_cached(
+                &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+                params![group.as_ref()],
+            )
+            .storage()?;
+        }
+        retire_superseded_pins(&tx, accounts.iter())?;
+        tx.commit().storage()?;
+        Ok(shown != 0)
+    }
+
     /// The alerts the user has not dismissed, the earliest first.
     pub fn peer_pq_key_alerts(&self) -> StorageResult<Vec<PeerPqKeyAlertRecord>> {
         let conn = self.lock()?;
+        // The pin shown is the account's latest key still in use.
         let mut stmt = conn
             .prepare_cached(
-                "SELECT a.account_id_hex, a.observed_pq_key_hash, p.pq_key_hash, a.group_id_hex,
-                        a.leaf_index, a.source, a.first_seen_at
+                "SELECT a.account_id_hex, a.observed_pq_key_hash,
+                        (SELECT p.pq_key_hash FROM peer_pq_key_pins p
+                         WHERE p.account_id_hex = a.account_id_hex
+                         ORDER BY p.superseded ASC, p.pinned_at DESC, p.pq_key_hash ASC
+                         LIMIT 1),
+                        a.group_id_hex, a.leaf_index, a.source, a.first_seen_at
                  FROM peer_pq_key_alerts a
-                 LEFT JOIN peer_pq_key_pins p ON p.account_id_hex = a.account_id_hex
                  WHERE a.dismissed_at IS NULL
                  ORDER BY a.first_seen_at ASC, a.account_id_hex ASC, a.group_id_hex ASC,
                           a.observed_pq_key_hash ASC",
@@ -415,11 +544,11 @@ impl SqliteAppStorage {
         Ok(records)
     }
 
-    /// Accept `observed` for `account_id_hex` at `now`: pin it, or, for
-    /// `None` (no `0x8011`), clear the pin so the account is pinned again at
-    /// its next `0x8011`. Drops the alerts for that key, and raises one for
-    /// each scanned leaf that holds another. Returns whether the pin or the
-    /// alerts the user sees changed.
+    /// Accept `observed` for `account_id_hex` at `now`: add it to the
+    /// account's set, or, for `None` (no `0x8011`), clear the set so the
+    /// account is pinned again at its next `0x8011`. Drops the account's
+    /// alerts for that key. Returns whether the pins or the alerts the user
+    /// sees changed.
     pub fn confirm_peer_pq_key(
         &self,
         account_id_hex: &str,
@@ -435,9 +564,9 @@ impl SqliteAppStorage {
                 .execute_cached(
                     "INSERT INTO peer_pq_key_pins (account_id_hex, pq_key_hash, pinned_at)
                      VALUES (?1, ?2, ?3)
-                     ON CONFLICT(account_id_hex) DO UPDATE
-                     SET pq_key_hash = excluded.pq_key_hash, pinned_at = excluded.pinned_at
-                     WHERE pq_key_hash != excluded.pq_key_hash",
+                     ON CONFLICT(account_id_hex, pq_key_hash) DO UPDATE
+                     SET superseded = 0, pinned_at = excluded.pinned_at
+                     WHERE superseded",
                     params![account, key.to_vec(), now],
                 )
                 .storage()?,
@@ -448,49 +577,6 @@ impl SqliteAppStorage {
                 )
                 .storage()?,
         } != 0;
-        if let Some(key) = observed {
-            // Leaves already scanned with another key now conflict.
-            let stale: Vec<(String, i64, Vec<u8>)> = {
-                let mut stmt = tx
-                    .prepare_cached(
-                        "SELECT leaf.group_id_hex, leaf.leaf_index, leaf.pq_key_hash
-                         FROM group_leaf_pq_keys AS leaf
-                         WHERE leaf.account_id_hex = ?1 AND leaf.held
-                           AND leaf.pq_key_hash IS NOT NULL AND leaf.pq_key_hash != ?2",
-                    )
-                    .storage()?;
-                stmt.query_map(params![account, key.to_vec()], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
-                .storage()?
-                .collect::<Result<_, _>>()
-                .storage()?
-            };
-            for (group, leaf_index, observed) in stale {
-                // One alert per key and group, as a scan raises.
-                let exists: bool = tx
-                    .query_row_cached(
-                        "SELECT EXISTS(SELECT 1 FROM peer_pq_key_alerts
-                         WHERE account_id_hex = ?1 AND observed_pq_key_hash = ?2
-                           AND group_id_hex = ?3)",
-                        params![account, observed, group],
-                        |row| row.get(0),
-                    )
-                    .storage()?;
-                if !exists {
-                    insert_alert(
-                        &tx,
-                        &account,
-                        &observed,
-                        &group,
-                        Some(leaf_index),
-                        PeerPqKeyAlertSource::Commit,
-                        now,
-                    )?;
-                    changed = true;
-                }
-            }
-        }
         changed |= tx
             .execute_cached(
                 "DELETE FROM peer_pq_key_alerts
@@ -502,7 +588,6 @@ impl SqliteAppStorage {
             )
             .storage()?
             != 0;
-        changed |= prune(&tx)?;
         tx.commit().storage()?;
         Ok(changed)
     }
@@ -537,7 +622,8 @@ impl SqliteAppStorage {
 struct Baseline {
     account: String,
     incarnation: Option<i64>,
-    carried: bool,
+    /// The key it carried, if any.
+    key: Option<Vec<u8>>,
     downgraded: bool,
     held: bool,
     signature_key: Option<Vec<u8>>,
@@ -548,45 +634,78 @@ fn hash(bytes: Vec<u8>) -> StorageResult<PqKeyHash> {
         .map_err(|_| StorageError::Backend("stored post-quantum key hash is not 32 bytes".into()))
 }
 
-fn load_pin(conn: &rusqlite::Connection, account: &str) -> StorageResult<Option<PqKeyHash>> {
-    conn.query_row_cached(
-        "SELECT pq_key_hash FROM peer_pq_key_pins WHERE account_id_hex = ?1",
-        params![account],
-        |row| row.get::<_, Vec<u8>>(0),
-    )
-    .optional()
-    .storage()?
-    .map(hash)
-    .transpose()
+fn load_pins(conn: &rusqlite::Connection, account: &str) -> StorageResult<BTreeSet<PqKeyHash>> {
+    let mut stmt = conn
+        .prepare_cached("SELECT pq_key_hash FROM peer_pq_key_pins WHERE account_id_hex = ?1")
+        .storage()?;
+    let rows = stmt
+        .query_map(params![account], |row| row.get::<_, Vec<u8>>(0))
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    rows.into_iter().map(hash).collect()
 }
 
-/// `account`'s pin, pinning it to `seen` when it has none and `seen` is a
-/// key.
-fn pin_or_first(
+/// Whether a key set admits `seen`: an unpinned account admits anything, a
+/// pinned one only a key in its set.
+fn admits(pins: &BTreeSet<PqKeyHash>, seen: Option<PqKeyHash>) -> bool {
+    pins.is_empty() || seen.is_some_and(|seen| pins.contains(&seen))
+}
+
+/// The pinned keys of each account in one observation's `seen` (account and
+/// key pairs), pinning every key seen for an account that has none.
+fn pin_first_contact(
     tx: &rusqlite::Connection,
-    pins: &mut HashMap<String, Option<PqKeyHash>>,
-    account: &str,
-    seen: Option<PqKeyHash>,
+    seen: impl IntoIterator<Item = (String, Option<PqKeyHash>)>,
     now: i64,
-) -> StorageResult<Option<PqKeyHash>> {
-    let pin = match pins.get(account) {
-        Some(pin) => *pin,
-        None => load_pin(tx, account)?,
-    };
-    let pin = match (pin, seen) {
-        (None, Some(seen)) => {
-            tx.execute_cached(
-                "INSERT INTO peer_pq_key_pins (account_id_hex, pq_key_hash, pinned_at)
-                 VALUES (?1, ?2, ?3)",
-                params![account, seen.to_vec(), now],
-            )
-            .storage()?;
-            Some(seen)
+) -> StorageResult<Pins> {
+    let mut observed: BTreeMap<String, BTreeSet<PqKeyHash>> = BTreeMap::new();
+    for (account, key) in seen {
+        let keys = observed.entry(account).or_default();
+        keys.extend(key);
+    }
+    let mut pins = Pins::with_capacity(observed.len());
+    for (account, keys) in observed {
+        let mut pinned = load_pins(tx, &account)?;
+        if pinned.is_empty() {
+            for key in &keys {
+                tx.execute_cached(
+                    "INSERT INTO peer_pq_key_pins (account_id_hex, pq_key_hash, pinned_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![account, key.to_vec(), now],
+                )
+                .storage()?;
+            }
+            pinned = keys;
         }
-        (pin, _) => pin,
-    };
-    pins.insert(account.to_owned(), pin);
-    Ok(pin)
+        pins.insert(account, pinned);
+    }
+    Ok(pins)
+}
+
+/// Drop each of `accounts`' superseded keys that no scanned leaf the group
+/// holds carries any more, keeping every account at least one key that is
+/// not superseded.
+fn retire_superseded_pins<'a>(
+    tx: &rusqlite::Connection,
+    accounts: impl IntoIterator<Item = &'a String>,
+) -> StorageResult<()> {
+    for account in accounts {
+        tx.execute_cached(
+            "DELETE FROM peer_pq_key_pins
+             WHERE account_id_hex = ?1 AND superseded
+               AND NOT EXISTS (
+                   SELECT 1 FROM group_leaf_pq_keys AS leaf
+                   WHERE leaf.account_id_hex = peer_pq_key_pins.account_id_hex
+                     AND leaf.pq_key_hash = peer_pq_key_pins.pq_key_hash AND leaf.held)
+               AND EXISTS (
+                   SELECT 1 FROM peer_pq_key_pins AS kept
+                   WHERE kept.account_id_hex = ?1 AND NOT kept.superseded)",
+            params![account],
+        )
+        .storage()?;
+    }
+    Ok(())
 }
 
 /// `group`'s alerts, by account and observed key, with whether each is
@@ -736,23 +855,183 @@ mod tests {
         )));
     }
 
-    /// Confirming a new key flags the scanned leaves that still hold the old
-    /// one.
+    /// An account's first observation pins every key in it, as each of its
+    /// devices shows its own until they converge (marmot#562). A key seen
+    /// later alerts until confirmed, which adds it to the set and leaves the
+    /// other keys' leaves alone.
     #[test]
-    fn confirming_a_key_flags_leaves_with_the_old_one() {
+    fn first_contact_pins_every_key_and_confirming_adds_one() {
+        const K3: PqKeyHash = [3; 32];
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        store
-            .record_group_pq_keys("g1", &[leaf(0, "aa", Some(K1))], GroupPqKeyScan::Join, 1)
-            .unwrap();
+        assert_eq!(
+            store
+                .check_key_package_pq_keys(&[("aa".into(), Some(K2)), ("aa".into(), Some(K1))], 1)
+                .unwrap(),
+            (vec![true, true], false)
+        );
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1, K2]);
+        assert!(
+            !store
+                .record_group_pq_keys(
+                    "g1",
+                    &[leaf(0, "bb", Some(K1)), leaf(1, "bb", Some(K2))],
+                    GroupPqKeyScan::Join,
+                    2,
+                )
+                .unwrap()
+        );
+        assert_eq!(store.peer_pq_key_pins("bb").unwrap(), [K1, K2]);
+        assert!(
+            store
+                .record_group_pq_keys(
+                    "g1",
+                    &[
+                        leaf(0, "bb", Some(K1)),
+                        leaf(1, "bb", Some(K2)),
+                        leaf(2, "bb", Some(K3))
+                    ],
+                    GroupPqKeyScan::Commit,
+                    3,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            alerts(&store),
+            [(
+                "bb".into(),
+                Some(K3),
+                Some("g1".into()),
+                PeerPqKeyAlertSource::Commit
+            )]
+        );
+        assert!(store.confirm_peer_pq_key("bb", Some(K3), 4).unwrap());
+        assert_eq!(store.peer_pq_key_pins("bb").unwrap(), [K1, K2, K3]);
         assert!(alerts(&store).is_empty());
-        assert!(store.confirm_peer_pq_key("aa", Some(K2), 2).unwrap());
+        assert!(
+            store
+                .pq_key_conflicts(&[leaf(0, "bb", Some(K1)), leaf(2, "bb", Some(K3))])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A leaf that moves off a pinned key to another pinned key, as a device
+    /// taking the account's seed does, supersedes the old key, which leaves
+    /// the set once no scanned leaf carries it; a later leaf with it alerts.
+    /// A group forgotten takes its alerts and leaves with it.
+    #[test]
+    fn a_key_its_leaves_moved_off_leaves_the_set() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
+            store
+                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
+                .unwrap()
+        };
+        assert!(!scan(
+            "g1",
+            &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]
+        ));
+        assert!(!scan(
+            "g2",
+            &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]
+        ));
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1, K2]);
+        // The device behind leaf 1 took K1, and refreshed its leaf in g1
+        // only: g2 still holds K2.
+        assert!(!scan(
+            "g1",
+            &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K1))]
+        ));
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1, K2]);
+        assert!(!scan(
+            "g2",
+            &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K1))]
+        ));
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1]);
+        // A leaf with the retired key is a key change again.
+        assert!(scan(
+            "g3",
+            &[PeerPqKeyLeaf {
+                incarnation_epoch: 9,
+                ..leaf(0, "aa", Some(K2))
+            }]
+        ));
+        assert_eq!(alerts(&store).len(), 1);
+        assert!(store.forget_group_pq_keys("g3").unwrap());
+        assert!(alerts(&store).is_empty());
+        assert!(!store.forget_group_pq_keys("g3").unwrap());
+        assert_eq!(store.pq_key_scanned_groups().unwrap(), ["g1", "g2"]);
+    }
+
+    /// A superseded key stays while a held leaf still carries it, and goes
+    /// once the last such leaf's group is forgotten or the leaf leaves.
+    #[test]
+    fn forgetting_a_group_or_a_leaf_leaving_retires_the_keys_only_it_carried() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
+            store
+                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
+                .unwrap()
+        };
+        scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]);
+        scan("g2", &[leaf(1, "aa", Some(K2))]);
+        scan("g3", &[leaf(1, "aa", Some(K2))]);
+        scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K1))]);
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1, K2]);
+        assert!(!store.forget_group_pq_keys("g2").unwrap());
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1, K2]);
+        // The account's only leaf in g3 leaves.
+        scan("g3", &[]);
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1]);
+    }
+
+    /// A leaf that moves back to the key it moved off leaves that key
+    /// current, so the set still converges on the key every leaf ends on.
+    #[test]
+    fn a_leaf_moving_back_keeps_the_set_converging() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
+            store
+                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
+                .unwrap()
+        };
+        scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]);
+        scan("g2", &[leaf(1, "aa", Some(K2))]);
+        scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K1))]);
+        scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K2))]);
+        scan("g1", &[leaf(0, "aa", Some(K1)), leaf(1, "aa", Some(K1))]);
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1, K2]);
+        scan("g2", &[leaf(1, "aa", Some(K1))]);
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1]);
+    }
+
+    /// A group forgotten when its copy ended and scanned again as a join
+    /// when the copy is restored still alerts on a leaf without `0x8011`.
+    #[test]
+    fn a_restored_copy_is_checked_like_a_join() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let downgraded = [leaf(1, "aa", None)];
+        store
+            .record_group_pq_keys("g1", &[leaf(1, "aa", Some(K1))], GroupPqKeyScan::Join, 1)
+            .unwrap();
+        assert!(
+            store
+                .record_group_pq_keys("g1", &downgraded, GroupPqKeyScan::Commit, 2)
+                .unwrap()
+        );
+        assert!(store.forget_group_pq_keys("g1").unwrap());
+        assert!(
+            store
+                .record_group_pq_keys("g1", &downgraded, GroupPqKeyScan::Join, 3)
+                .unwrap()
+        );
         assert_eq!(
             alerts(&store),
             [(
                 "aa".into(),
-                Some(K1),
+                None,
                 Some("g1".into()),
-                PeerPqKeyAlertSource::Commit
+                PeerPqKeyAlertSource::Welcome
             )]
         );
     }
@@ -785,7 +1064,8 @@ mod tests {
 
     /// The first key seen for an account is its pin. A KeyPackage with
     /// another key, or with none, is refused and raises an alert until the
-    /// user confirms it, and confirming moves the pin.
+    /// user confirms it, and confirming adds it to the set. A later selection
+    /// with no conflict drops the account's KeyPackage alerts.
     #[test]
     fn a_key_package_with_another_key_is_refused_until_confirmed() {
         use PeerPqKeyAlertSource::KeyPackage;
@@ -796,7 +1076,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(check(Some(K1)), (vec![true], false));
-        assert_eq!(store.peer_pq_key_pin("aa").unwrap(), Some(K1));
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1]);
         assert_eq!(check(Some(K2)), (vec![false], true));
         assert_eq!(check(None), (vec![false], true));
         // Seen again: still refused, no new alert.
@@ -809,16 +1089,19 @@ mod tests {
             ]
         );
         assert!(store.confirm_peer_pq_key("aa", Some(K2), 20).unwrap());
-        assert_eq!(store.peer_pq_key_pin("aa").unwrap(), Some(K2));
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1, K2]);
         assert_eq!(alerts(&store), [("aa".into(), None, None, KeyPackage)]);
-        assert_eq!(check(Some(K2)), (vec![true], false));
-        // Accepting a KeyPackage without 0x8011 clears the pin; the next key
+        // The account offers no KeyPackage without 0x8011 any more.
+        assert_eq!(check(Some(K2)), (vec![true], true));
+        assert!(alerts(&store).is_empty());
+        // Accepting a KeyPackage without 0x8011 clears the pins; the next key
         // pins again.
+        assert_eq!(check(None), (vec![false], true));
         assert!(store.confirm_peer_pq_key("aa", None, 30).unwrap());
         assert!(alerts(&store).is_empty());
         assert_eq!(check(None), (vec![true], false));
         assert_eq!(check(Some(K1)), (vec![true], false));
-        assert_eq!(store.peer_pq_key_pin("aa").unwrap(), Some(K1));
+        assert_eq!(store.peer_pq_key_pins("aa").unwrap(), [K1]);
     }
 
     /// A group leaf of a pinned account conflicts when it carries another
@@ -843,7 +1126,7 @@ mod tests {
             ],
             Commit
         ));
-        assert_eq!(store.peer_pq_key_pin("cc").unwrap(), None);
+        assert!(store.peer_pq_key_pins("cc").unwrap().is_empty());
         // A group first scanned holds an old leaf of "aa" without 0x8011: no alert.
         assert!(!scan("g2", &[leaf(0, "aa", None)], Commit));
         // Routine updates of that leaf raise none either.
@@ -902,7 +1185,7 @@ mod tests {
             alerts(&store),
             [("aa".into(), None, Some("g3".into()), Welcome)]
         );
-        assert_eq!(store.peer_pq_key_pin("bb").unwrap(), Some(K1));
+        assert_eq!(store.peer_pq_key_pins("bb").unwrap(), [K1]);
     }
 
     /// A Commit that removes a pinned account's leaf without `0x8011` and adds
@@ -969,7 +1252,7 @@ mod tests {
     /// A leaf filled at any other epoch, on a branch that wins, keeps the
     /// alert through its Updates, and so does another leaf filled at the same
     /// epoch on a competing branch. A slot's earlier leaf is remembered while
-    /// it is gone, but confirming a key flags only leaves the group holds.
+    /// it is gone.
     #[test]
     fn a_reorg_back_to_the_earlier_leaf_drops_its_alert() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
@@ -1025,8 +1308,7 @@ mod tests {
         assert!(!scan("g1", &[at(9)]));
         assert!(!scan("g1", &[at(9)]));
         assert_eq!(shown(&store), std::slice::from_ref(&downgrade));
-        // A leaf with the old key, replaced by one without 0x8011, is not
-        // flagged when the user confirms a new key.
+        // Confirming a new key flags no leaf: the old key stays pinned.
         assert!(!scan("g2", &[leaf(0, "aa", Some(K1))]));
         assert!(scan(
             "g2",
@@ -1060,6 +1342,6 @@ mod tests {
             store.pq_key_conflicts(&leaves).unwrap(),
             [leaves[0].clone(), leaves[2].clone()]
         );
-        assert_eq!(store.peer_pq_key_pin("bb").unwrap(), None);
+        assert!(store.peer_pq_key_pins("bb").unwrap().is_empty());
     }
 }

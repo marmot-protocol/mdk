@@ -1317,6 +1317,9 @@ pub struct AppClient {
     /// confirmation or a dismissal. The same seams drain it into one
     /// `PeerPqKeyAlertsChanged` (mdk#4157).
     pub(crate) peer_pq_key_alerts_changed: bool,
+    /// Whether this client forgot the post-quantum keys of the scanned
+    /// groups that ended before it opened (marmot#562).
+    pub(crate) ended_pq_key_groups_swept: bool,
     /// The roster changed, or this device rejected a sign-in, since the
     /// warning last gathered; set at open. The next seam or host read
     /// gathers.
@@ -2160,6 +2163,7 @@ impl AppClient {
         self.invitation_decisions_changed = false;
         let app_passes =
             self.maintenance_step(crate::RuntimePerformanceOperation::WorkerMaintenanceAppPasses);
+        self.forget_ended_pq_key_groups();
         boxed(|| self.drive_sign_ins()).await;
         boxed(|| self.drive_small_state()).await;
         boxed(|| self.drive_invitation_decisions()).await;

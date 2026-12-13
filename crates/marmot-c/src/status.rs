@@ -261,9 +261,9 @@ pub enum MarmotStatus {
     /// is still registered: check it and retry later instead of registering it
     /// again.
     ExternalSignerUnanswered = 137,
-    /// A peer in the group, or a KeyPackage chosen to invite one, shows
-    /// another post-quantum key than the one this device pinned for it, or
-    /// none while pinned. Confirm it from `marmot_peer_pq_key_alerts` before
+    /// A peer in the group, or a KeyPackage chosen to invite one, shows a
+    /// post-quantum key outside those this device pinned for it, or none
+    /// while pinned. Confirm it from `marmot_peer_pq_key_alerts` before
     /// trying again; an invite stays pending.
     PeerPqKeyUnconfirmed = 138,
 }
