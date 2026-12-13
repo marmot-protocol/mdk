@@ -912,7 +912,9 @@ fn nip19_references_corpus_replays_and_seeds_decode_as_named() {
 /// ZIP directory.
 #[test]
 fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
-    use marmot_app::{AttachmentKind as K, AttachmentOpenClass as C, AttachmentVerification};
+    use marmot_app::{
+        AttachmentKind as K, AttachmentOpenClass as C, AttachmentVerification, display_file_name,
+    };
     use marmot_fuzz::targets::attachment_sniff::{decode_input, sniff_reads, sniff_stopping};
 
     let report = replay_corpus(TargetId::AttachmentSniff, &corpus_root())
@@ -976,6 +978,31 @@ fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
         ("51", K::Zip, C::RunsCode, None),
         ("52", K::Executable, C::RunsCode, None),
         ("53", K::Apk, C::RunsCode, None),
+        ("54", K::Jpeg, C::Media, Some("photo.jpg")),
+        ("55", K::Zip, C::RunsCode, Some("report.docx")),
+        ("56", K::Zip, C::Archive, Some("bundle.zip")),
+        ("57", K::Zip, C::Archive, None),
+        ("58", K::Zip, C::Archive, None),
+        ("59", K::Zip, C::Archive, None),
+        ("60", K::Ogg, C::Media, Some("recording.ogg")),
+        ("61", K::Ogg, C::Media, Some("song.oga")),
+        ("62", K::Ogg, C::Media, Some("voice.ogg")),
+        ("63", K::Unknown, C::Document, Some("clip.ogv")),
+        ("64", K::Unknown, C::Document, Some("clip.bin")),
+        ("65", K::Unknown, C::Document, Some("voice.ogg")),
+        ("66", K::Pdf, C::Document, Some("invoice.pdf.pdf")),
+        (
+            "67",
+            K::Jpeg,
+            C::Media,
+            Some("photo.jpg.abcdefghijklmnopq.jpg"),
+        ),
+        ("68", K::Unknown, C::Document, Some("data.abcdefghijklmnop")),
+        ("69", K::Unknown, C::RunsCode, Some("reportfdp.exe")),
+        ("70", K::PlainText, C::RunsCode, Some("SETUP.exe")),
+        ("71", K::PlainText, C::Document, None),
+        ("72", K::Executable, C::RunsCode, Some("run.exe")),
+        ("73", K::Unknown, C::RunsCode, Some("game.apk")),
     ];
     // Reads with each served whole: head, tail and directory for a ZIP whose
     // directory is scanned; head and tail for one whose record is ambiguous,
@@ -991,6 +1018,12 @@ fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
         ("27", 2),
         ("28", 3),
         ("37", 2),
+        ("54", 1),
+        ("55", 3),
+        ("56", 2),
+        ("57", 3),
+        ("58", 3),
+        ("59", 2),
     ];
     let seeds = seed_files("attachment_sniff");
     let regressions = std::fs::read_dir(corpus_root().join("attachment_sniff/regressions"))
@@ -1015,6 +1048,9 @@ fn attachment_sniff_corpus_replays_and_seeds_reach_their_branches() {
         }
         if name.contains("name_over_128") {
             assert_eq!(verdict.file_name.len(), 128, "{name}");
+        }
+        if name.contains("fake_extension") {
+            assert_eq!(display_file_name(&input.name), "a".repeat(120), "{name}");
         }
         if name.contains("over_scan_limit") || name.contains("long_comment") {
             assert!(input.body.len() > MAX_INPUT_BYTES, "{name} widens its body");

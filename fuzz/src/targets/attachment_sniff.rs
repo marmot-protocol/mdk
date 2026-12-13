@@ -8,14 +8,23 @@
 //! plus a declared type and a file name. Each input checks that:
 //!
 //! - `sniff` through a reader that returns short reads agrees with
-//!   `sniff_bytes` on the whole body, and never asks for a byte outside it
-//!   or for more than its documented head, tail and directory budget;
+//!   `sniff_bytes` on the whole body, and never asks for a byte outside it,
+//!   for more than a head, a tail and a directory read, or for more than
+//!   each one's documented limit;
 //! - a reader that stops partway, at an offset or at its Nth read (so a stop
 //!   can land in the ZIP tail or directory read, not only the head), gives
 //!   either no verdict or the same one;
 //! - `AttachmentVerification::of_bytes` names a recognized kind only from its
 //!   signature, never writes an image, audio, video or PDF under a name that
-//!   runs code, and always produces a bounded, display-safe file name.
+//!   runs code, and always produces a bounded, display-safe file name;
+//! - the verdict is the same on every call and whatever the declared type,
+//!   apart from the declared type itself and whether it matches;
+//! - a ZIP's directory scan only raises its open class: a ZIP or APK never
+//!   opens as less than a ZIP with an empty directory under the same name;
+//! - a written name's extension is the verified kind's own, or the sender's
+//!   when that names the kind or opens as code. Unrecognized bytes keep the
+//!   sender's only when it claims no kind the bytes would have been
+//!   recognized as.
 
 use marmot_app::{
     AttachmentDeclaredMatch, AttachmentKind, AttachmentOpenClass, AttachmentVerification, Sniffed,
@@ -25,11 +34,17 @@ use marmot_app::{
 use crate::MAX_INPUT_BYTES;
 use crate::cursor::BoundedCursor;
 
-/// The sniffer's read budget: a 4 KiB head, then for a ZIP its tail (the
-/// 22-byte end record plus the longest comment) and a central directory of at
-/// most 256 KiB. A non-ZIP body reads only its head and a 4-byte probe of the
-/// last 512 bytes, which stays under this.
-const MAX_SNIFF_READ: u64 = 4096 + 22 + 0xFFFF + 256 * 1024;
+/// The sniffer's head read.
+const HEAD_READ: usize = 4096;
+/// A ZIP's tail read: the 22-byte end record plus the longest comment. A
+/// non-ZIP body's second read, a 4-byte probe of its last 512 bytes, stays
+/// under this.
+const TAIL_READ: usize = 22 + 0xFFFF;
+/// The largest central directory a ZIP's third read scans.
+const DIRECTORY_READ: usize = 256 * 1024;
+/// The sniffer's read budget: a head, then for a ZIP its tail and its
+/// central directory.
+const MAX_SNIFF_READ: u64 = (HEAD_READ + TAIL_READ + DIRECTORY_READ) as u64;
 /// The widest zero run inserted into a body: past the 256 KiB directory limit
 /// plus the longest ZIP comment.
 const MAX_GAP: usize = 256 * 1024 + 0xFFFF + 1024;
@@ -120,6 +135,7 @@ pub fn fuzz_attachment_sniff(raw: &[u8]) {
     let input = decode_input(raw);
     let whole = sniff_bytes(&input.body);
     check_streamed(&input.body, input.chunk, whole);
+    check_read_limits(&input.body);
     check_stopped(&input, whole);
     check_verdict(&input.body, &input.declared, &input.name);
     check_display_name(&input.name);
@@ -172,6 +188,28 @@ pub fn sniff_reads(body: &[u8]) -> Vec<ReadRequest> {
         Ok::<_, std::convert::Infallible>(Some(read_into(body, offset, out, 0)))
     });
     reads
+}
+
+/// Each read the sniffer asks for stays within its own limit, whatever
+/// sizes and offsets the body's records claim: the head, then a tail or
+/// trailer probe, then a ZIP directory.
+fn check_read_limits(body: &[u8]) {
+    let reads = sniff_reads(body);
+    assert!(
+        reads.len() <= 3,
+        "the sniffer reads a head, a tail and a directory at most"
+    );
+    // An empty body has no head to read.
+    if !body.is_empty() {
+        assert_eq!(
+            reads.first(),
+            Some(&(0, body.len().min(HEAD_READ))),
+            "the sniffer first reads the head"
+        );
+    }
+    for (&(_, len), limit) in reads.iter().zip([HEAD_READ, TAIL_READ, DIRECTORY_READ]) {
+        assert!(len <= limit, "each read stays within its limit");
+    }
 }
 
 /// Sniffs the body through a reader that stops being available (`None`) or
@@ -286,6 +324,105 @@ fn check_verdict(body: &[u8], declared: &str, name: &str) {
     assert!(
         (1..=16).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric()),
         "a written name's extension is 1 to 16 ASCII letters or digits"
+    );
+
+    let again = AttachmentVerification::of_bytes(body, "", name);
+    assert_eq!(
+        (again.kind, again.open_class, &again.file_name),
+        (verdict.kind, verdict.open_class, &verdict.file_name),
+        "the same bytes and name give the same verdict, whatever the declared type"
+    );
+
+    if matches!(verdict.kind, AttachmentKind::Zip | AttachmentKind::Apk) {
+        let unscanned = AttachmentVerification::of_bytes(EMPTY_ZIP, declared, name).open_class;
+        assert!(
+            caution(verdict.open_class) >= caution(unscanned),
+            "a ZIP's directory scan only raises its open class"
+        );
+    }
+
+    check_written_extension(body, declared, name, &verdict, extension);
+}
+
+/// A ZIP with an empty central directory: the kind with nothing found in it.
+const EMPTY_ZIP: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// How much opening a class can do, least first.
+fn caution(class: AttachmentOpenClass) -> u8 {
+    match class {
+        AttachmentOpenClass::Media | AttachmentOpenClass::Document => 0,
+        AttachmentOpenClass::Archive => 1,
+        AttachmentOpenClass::RunsCode => 2,
+    }
+}
+
+/// Extensions whose kinds the sniffer always recognizes from the bytes, so
+/// unrecognized bytes named with one are lying about what they are. Not
+/// every name a recognized kind goes by: a password-protected `.docx` is not
+/// a ZIP, and UTF-16 `.csv` is not read as text.
+const RECOGNIZED_KIND_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "mp4", "m4v", "mov", "m4a", "aac",
+    "mp3", "ogg", "oga", "opus", "wav", "wave", "pdf", "txt", "zip", "apk",
+];
+
+/// The extensions a kind's bytes go by.
+fn kind_extensions(kind: AttachmentKind) -> &'static [&'static str] {
+    match kind {
+        AttachmentKind::Jpeg => &["jpg", "jpeg"],
+        AttachmentKind::Png => &["png"],
+        AttachmentKind::Gif => &["gif"],
+        AttachmentKind::Webp => &["webp"],
+        AttachmentKind::Heic => &["heic", "heif"],
+        AttachmentKind::Avif => &["avif"],
+        AttachmentKind::Mp4 => &["mp4", "m4v", "mov"],
+        AttachmentKind::M4a => &["m4a", "aac"],
+        AttachmentKind::Mp3 => &["mp3"],
+        AttachmentKind::Ogg => &["ogg", "oga", "opus"],
+        AttachmentKind::Wave => &["wav", "wave"],
+        AttachmentKind::Pdf => &["pdf"],
+        AttachmentKind::PlainText => &[
+            "txt", "text", "md", "markdown", "csv", "tsv", "log", "json", "yaml", "yml", "srt",
+            "vtt",
+        ],
+        AttachmentKind::Zip => &[
+            "zip", "docx", "xlsx", "pptx", "odt", "ods", "odp", "epub", "pages", "numbers", "key",
+        ],
+        AttachmentKind::Apk => &["apk"],
+        AttachmentKind::Executable | AttachmentKind::Unknown => &[],
+    }
+}
+
+/// A written name carries the extension the kind's bytes get with no name
+/// to go by, or the sender's own, kept only when it names the kind, opens as
+/// code, or on unrecognized bytes claims no kind the sniffer would have
+/// recognized (an Ogg stream that is not audio keeps an Ogg name).
+fn check_written_extension(
+    body: &[u8],
+    declared: &str,
+    name: &str,
+    verdict: &AttachmentVerification,
+    extension: &str,
+) {
+    let unnamed = AttachmentVerification::of_bytes(body, declared, "");
+    if unnamed.file_name.ends_with(&format!(".{extension}")) {
+        return;
+    }
+    assert!(
+        display_file_name(name)
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{extension}")),
+        "a written name's extension is the kind's own or the sender's"
+    );
+    let ogg_name = verdict.kind == AttachmentKind::Unknown
+        && body.starts_with(b"OggS\0")
+        && ["ogg", "oga", "ogv"].contains(&extension);
+    assert!(
+        kind_extensions(verdict.kind).contains(&extension)
+            || verdict.open_class == AttachmentOpenClass::RunsCode
+            || ogg_name
+            || (verdict.kind == AttachmentKind::Unknown
+                && !RECOGNIZED_KIND_EXTENSIONS.contains(&extension)),
+        "the sender's extension is kept only when it names the kind, opens as code, or claims no recognized kind"
     );
 }
 
