@@ -1,6 +1,6 @@
 //! Pre-compromise peer post-quantum key pins and the alerts they raise
 //! (mdk#4157; `account-identity-proof-v3.md`, "Pre-compromise peer pinning").
-//! See migrations 0254 and 0256 for the columns.
+//! See migrations 0254, 0256 and 0257 for the columns.
 //!
 //! A peer account is pinned to the first `ML-DSA-44` key this device verifies
 //! for it, from a KeyPackage it selects or a leaf of a group it is in. While
@@ -77,6 +77,9 @@ pub struct PeerPqKeyLeaf {
     /// join. An Update keeps it, so a leaf removed and added again at the
     /// same index in one Commit shows a new one.
     pub incarnation_epoch: u64,
+    /// SHA-256 of the leaf's MLS signature key, which tells a leaf restored
+    /// by a reorg from another filled at the same epoch.
+    pub signature_key_hash: [u8; 32],
 }
 
 /// An alert the user has not dismissed.
@@ -105,10 +108,12 @@ impl SqliteAppStorage {
     /// seen with `0x8011` for the first time, then replace the group's alerts
     /// with its conflicts. A leaf conflicts when its account is pinned and it
     /// carries another key, or carries no `0x8011` and is new
-    /// ([`GroupPqKeyScan::Join`], or a leaf the last scan did not hold at its
-    /// index with the same account and incarnation) or held one at the last
-    /// scan. A leaf that never carried `0x8011` does not
-    /// conflict. Returns whether the alerts the user sees changed.
+    /// ([`GroupPqKeyScan::Join`], or not the slot's baseline: the leaf, with
+    /// the same account and incarnation, that the slot's earlier scans
+    /// accepted) or the baseline carried one. A leaf that never carried
+    /// `0x8011` does not conflict. A leaf that conflicts for being new does
+    /// not replace the baseline, so a reorg back to it raises nothing
+    /// (mdk#4272). Returns whether the alerts the user sees changed.
     pub fn record_group_pq_keys(
         &self,
         group_id_hex: &str,
@@ -120,11 +125,12 @@ impl SqliteAppStorage {
         let now = u64_to_i64(now)?;
         let mut conn = self.lock()?;
         let tx = conn.transaction().storage()?;
-        let mut last = HashMap::new();
+        let mut baselines = HashMap::new();
         {
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT leaf_index, account_id_hex, pq_key_hash, downgraded, incarnation_epoch
+                    "SELECT leaf_index, account_id_hex, pq_key_hash, downgraded, incarnation_epoch,
+                            held, signature_key_hash
                      FROM group_leaf_pq_keys WHERE group_id_hex = ?1",
                 )
                 .storage()?;
@@ -136,14 +142,24 @@ impl SqliteAppStorage {
                         row.get::<_, Option<Vec<u8>>>(2)?,
                         row.get::<_, bool>(3)?,
                         row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, bool>(5)?,
+                        row.get::<_, Option<Vec<u8>>>(6)?,
                     ))
                 })
                 .storage()?;
             for row in rows {
-                let (leaf_index, account, hash, downgraded, incarnation) = row.storage()?;
-                last.insert(
+                let (leaf_index, account, hash, downgraded, incarnation, held, signature_key) =
+                    row.storage()?;
+                baselines.insert(
                     leaf_index,
-                    (account, incarnation, hash.is_some(), downgraded),
+                    Baseline {
+                        account,
+                        incarnation,
+                        carried: hash.is_some(),
+                        downgraded,
+                        held,
+                        signature_key,
+                    },
                 );
             }
         }
@@ -164,8 +180,9 @@ impl SqliteAppStorage {
             GroupPqKeyScan::Join => PeerPqKeyAlertSource::Welcome,
             GroupPqKeyScan::Commit => PeerPqKeyAlertSource::Commit,
         };
+        // A baseline the scan does not replace below is not held now.
         tx.execute_cached(
-            "DELETE FROM group_leaf_pq_keys WHERE group_id_hex = ?1",
+            "UPDATE group_leaf_pq_keys SET held = 0 WHERE group_id_hex = ?1",
             params![group.as_ref()],
         )
         .storage()?;
@@ -181,15 +198,25 @@ impl SqliteAppStorage {
             let index = i64::from(leaf.leaf_index);
             let incarnation = u64_to_i64(leaf.incarnation_epoch)?;
             let pin = pin_or_first(&tx, &mut pins, &account, leaf.pq_key_hash, now)?;
+            let baseline = baselines.get(&index);
+            // The baseline, updated since. While the group holds it, a row
+            // scanned before incarnations were recorded counts as the same.
+            // One not held (the slot emptied, or filled by a leaf that raised
+            // an alert) must also show the same signature key: a competing
+            // branch can fill the slot again at the same epoch.
+            let continues = baseline.is_some_and(|was| {
+                was.account == account
+                    && if was.held {
+                        was.incarnation.is_none_or(|was| was == incarnation)
+                    } else {
+                        was.incarnation == Some(incarnation)
+                            && was.signature_key.as_deref() == Some(&leaf.signature_key_hash[..])
+                    }
+            });
             let downgraded = match (leaf.pq_key_hash, pin) {
-                (None, Some(_)) if !first_scan => match (scan, last.get(&index)) {
-                    // The same leaf, updated since. A row scanned before
-                    // incarnations were recorded counts as the same.
-                    (GroupPqKeyScan::Commit, Some((was, was_incarnation, carried, downgraded)))
-                        if *was == account
-                            && was_incarnation.is_none_or(|was| was == incarnation) =>
-                    {
-                        *carried || *downgraded
+                (None, Some(_)) if !first_scan => match (scan, baseline) {
+                    (GroupPqKeyScan::Commit, Some(was)) if continues => {
+                        was.carried || was.downgraded
                     }
                     _ => true,
                 },
@@ -206,18 +233,23 @@ impl SqliteAppStorage {
                     .entry((account.clone(), observed))
                     .or_insert(index);
             }
+            // A new leaf without `0x8011` keeps the baseline it replaced.
+            if downgraded && baseline.is_some() && !continues {
+                continue;
+            }
             tx.execute_cached(
-                "INSERT INTO group_leaf_pq_keys
+                "INSERT OR REPLACE INTO group_leaf_pq_keys
                      (group_id_hex, leaf_index, account_id_hex, pq_key_hash, downgraded,
-                      incarnation_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                      incarnation_epoch, held, signature_key_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
                 params![
                     group.as_ref(),
                     index,
                     account,
                     leaf.pq_key_hash.map(|hash| hash.to_vec()),
                     downgraded,
-                    incarnation
+                    incarnation,
+                    leaf.signature_key_hash.to_vec()
                 ],
             )
             .storage()?;
@@ -423,7 +455,7 @@ impl SqliteAppStorage {
                     .prepare_cached(
                         "SELECT leaf.group_id_hex, leaf.leaf_index, leaf.pq_key_hash
                          FROM group_leaf_pq_keys AS leaf
-                         WHERE leaf.account_id_hex = ?1
+                         WHERE leaf.account_id_hex = ?1 AND leaf.held
                            AND leaf.pq_key_hash IS NOT NULL AND leaf.pq_key_hash != ?2",
                     )
                     .storage()?;
@@ -499,6 +531,16 @@ impl SqliteAppStorage {
             .storage()?;
         Ok(changed != 0)
     }
+}
+
+/// A slot's baseline leaf, as stored in `group_leaf_pq_keys`.
+struct Baseline {
+    account: String,
+    incarnation: Option<i64>,
+    carried: bool,
+    downgraded: bool,
+    held: bool,
+    signature_key: Option<Vec<u8>>,
 }
 
 fn hash(bytes: Vec<u8>) -> StorageResult<PqKeyHash> {
@@ -637,6 +679,7 @@ mod tests {
             account_id_hex: account.into(),
             pq_key_hash: key,
             incarnation_epoch: 1,
+            signature_key_hash: [0; 32],
         }
     }
 
@@ -866,40 +909,136 @@ mod tests {
     /// another for the same account at the same index adds a leaf, though the
     /// scan sees the same account there before and after (mdk#4240). An
     /// Update keeps the slot's incarnation and raises nothing, and a leaf
-    /// scanned before incarnations were recorded counts as the same leaf.
+    /// scanned before incarnations were recorded counts as the same leaf
+    /// while the group holds it.
     #[test]
     fn a_leaf_added_again_at_its_index_without_a_proof_raises_an_alert() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         store
             .check_key_package_pq_keys(&[("aa".into(), Some(K1))], 1)
             .unwrap();
-        let scan = |incarnation_epoch| {
-            let leaves = [PeerPqKeyLeaf {
-                incarnation_epoch,
-                ..leaf(1, "aa", None)
-            }];
+        let scan = |group: &str, incarnation: Option<u64>| {
+            let leaves: Vec<_> = incarnation
+                .map(|incarnation_epoch| PeerPqKeyLeaf {
+                    incarnation_epoch,
+                    ..leaf(1, "aa", None)
+                })
+                .into_iter()
+                .collect();
             store
-                .record_group_pq_keys("g1", &leaves, GroupPqKeyScan::Commit, 2)
+                .record_group_pq_keys(group, &leaves, GroupPqKeyScan::Commit, 2)
                 .unwrap()
         };
-        // The baseline, scanned before migration 0256, then an Update.
-        assert!(!scan(3));
+        // The baselines, scanned before migration 0256, then an Update.
+        assert!(!scan("g1", Some(3)));
+        assert!(!scan("g2", Some(3)));
         store
             .lock()
             .unwrap()
             .execute_batch("UPDATE group_leaf_pq_keys SET incarnation_epoch = NULL")
             .unwrap();
-        assert!(!scan(3));
-        assert!(!scan(3));
-        assert!(scan(7));
+        assert!(!scan("g1", Some(3)));
+        assert!(!scan("g1", Some(3)));
+        assert!(scan("g1", Some(7)));
+        // Once such a leaf is gone, its account added back is new.
+        assert!(!scan("g2", None));
+        assert!(scan("g2", Some(3)));
         assert_eq!(
             alerts(&store),
-            [(
-                "aa".into(),
-                None,
-                Some("g1".into()),
-                PeerPqKeyAlertSource::Commit
-            )]
+            [
+                (
+                    "aa".into(),
+                    None,
+                    Some("g1".into()),
+                    PeerPqKeyAlertSource::Commit
+                ),
+                (
+                    "aa".into(),
+                    None,
+                    Some("g2".into()),
+                    PeerPqKeyAlertSource::Commit
+                )
+            ]
+        );
+    }
+
+    /// A fork's losing branch that removes a pinned account's leaf without
+    /// `0x8011` and adds another for it at the same index raises an alert,
+    /// whether the Remove and Add share a Commit or not. A reorg back to the
+    /// earlier leaf drops it, and Updates of that leaf raise none (mdk#4272).
+    /// A leaf filled at any other epoch, on a branch that wins, keeps the
+    /// alert through its Updates, and so does another leaf filled at the same
+    /// epoch on a competing branch. A slot's earlier leaf is remembered while
+    /// it is gone, but confirming a key flags only leaves the group holds.
+    #[test]
+    fn a_reorg_back_to_the_earlier_leaf_drops_its_alert() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        store
+            .check_key_package_pq_keys(&[("aa".into(), Some(K1))], 1)
+            .unwrap();
+        let scan = |group: &str, leaves: &[PeerPqKeyLeaf]| {
+            store
+                .record_group_pq_keys(group, leaves, GroupPqKeyScan::Commit, 2)
+                .unwrap()
+        };
+        let at = |incarnation_epoch| PeerPqKeyLeaf {
+            incarnation_epoch,
+            ..leaf(1, "aa", None)
+        };
+        let shown = |store: &SqliteAppStorage| {
+            alerts(store)
+                .into_iter()
+                .map(|(account, observed, group, _)| (account, observed, group))
+                .collect::<Vec<_>>()
+        };
+        let downgrade = ("aa".to_owned(), None, Some("g1".to_owned()));
+        // The group's first scan holds an old leaf of "aa" without 0x8011.
+        assert!(!scan("g1", &[at(3)]));
+        // Separate Commits on the losing branch: a Remove, then an Add.
+        assert!(!scan("g1", &[]));
+        assert!(scan("g1", &[at(7)]));
+        assert_eq!(shown(&store), std::slice::from_ref(&downgrade));
+        // The reorg restores the earlier leaf; its Updates stay quiet.
+        assert!(scan("g1", &[at(3)]));
+        assert!(!scan("g1", &[at(3)]));
+        assert!(shown(&store).is_empty());
+        // The same in one Commit (mdk#4271).
+        assert!(scan("g1", &[at(8)]));
+        assert!(scan("g1", &[at(3)]));
+        assert!(shown(&store).is_empty());
+        // A competing branch's own leaf filled at the same epoch shows
+        // another signature key, and alerts after a Remove or an Add.
+        let rival = PeerPqKeyLeaf {
+            signature_key_hash: [9; 32],
+            ..at(3)
+        };
+        assert!(!scan("g1", &[]));
+        assert!(scan("g1", std::slice::from_ref(&rival)));
+        assert!(scan("g1", &[at(3)]));
+        assert!(scan("g1", &[at(8)]));
+        assert!(!scan("g1", std::slice::from_ref(&rival)));
+        assert_eq!(shown(&store), std::slice::from_ref(&downgrade));
+        assert!(scan("g1", &[at(3)]));
+        // A branch that fills the slot at another epoch and wins keeps the
+        // alert through later Updates.
+        assert!(scan("g1", &[at(9)]));
+        assert!(!scan("g1", &[at(9)]));
+        assert!(!scan("g1", &[at(9)]));
+        assert_eq!(shown(&store), std::slice::from_ref(&downgrade));
+        // A leaf with the old key, replaced by one without 0x8011, is not
+        // flagged when the user confirms a new key.
+        assert!(!scan("g2", &[leaf(0, "aa", Some(K1))]));
+        assert!(scan(
+            "g2",
+            &[PeerPqKeyLeaf {
+                incarnation_epoch: 5,
+                ..leaf(0, "aa", None)
+            }]
+        ));
+        assert!(store.confirm_peer_pq_key("aa", Some(K2), 3).unwrap());
+        assert_eq!(
+            shown(&store),
+            [downgrade, ("aa".into(), None, Some("g2".into()))]
         );
     }
 

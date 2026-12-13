@@ -26,6 +26,7 @@
 use cgka_traits::GroupId;
 use cgka_traits::app_components::{ML_DSA_44_PUBLIC_KEY_LEN, pq_pubkey_hash};
 use cgka_traits::engine::{GroupEvent, KeyPackage};
+use sha2::{Digest, Sha256};
 use storage_sqlite::{GroupPqKeyScan, PeerPqKeyLeaf, PqKeyHash};
 
 use super::AppClient;
@@ -95,6 +96,7 @@ impl AppClient {
                 account_id_hex: hex::encode(leaf.member_id.as_slice()),
                 pq_key_hash: key_hash(leaf.pq_pubkey.as_deref()),
                 incarnation_epoch: leaf.incarnation_epoch,
+                signature_key_hash: Sha256::digest(&leaf.signature_key).into(),
             })
             .collect())
     }
