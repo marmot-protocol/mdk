@@ -100,6 +100,8 @@ use openmls::prelude::{
     CredentialWithKey, KeyPackage as MlsKeyPackage, LeafNode, LeafNodeParameters, MlsMessageBodyIn,
     MlsMessageIn, MlsMessageOut, ProtocolVersion,
 };
+#[cfg(feature = "pq-ciphersuites-experimental")]
+use openmls::treesync::LeafNodeSource;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider as _;
 #[cfg(feature = "pq-ciphersuites-experimental")]
@@ -607,18 +609,11 @@ fn creation_and_capability_negotiation_for_v3() {
     let wire_v2 = seal_and_bind(&mut alice, &v2_welcomes);
     assert_eq!(join_raw(&mut carol, wire_v2[0].clone()).unwrap(), gid_v2);
 
-    // 4. Dual Carol mints a fresh KeyPackage, then reopens as v3_only and receives a {0x8009} Welcome:
-    // v3_only receiver must reject {0x8009} Welcome with MissingRequiredCapabilities.
-    let dave_kp = dave.fresh_key_package().unwrap();
-    let dave_kp_parsed = parse_wire_kp(&dave_kp);
-    let dave_dict = dave_kp_parsed
-        .leaf_node()
-        .extensions()
-        .app_data_dictionary()
-        .unwrap()
-        .dictionary();
-    assert!(!dave_dict.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
-    assert!(dave_dict.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+    // 4. A v3_only engine issues no KeyPackage: every KeyPackage carries 0x8009 (mdk#4291).
+    assert!(matches!(
+        dave.fresh_key_package(),
+        Err(EngineError::InvalidAccountIdentityProof(_))
+    ));
 
     // v3_only creator + dual/v3 invitee advertises {0x8011} without 0x8009 in constructable
     // capabilities and succeeds with {0x8011}; v3_only creator + v2_only invitee fails.
@@ -752,40 +747,17 @@ fn creation_and_capability_negotiation_for_v3() {
     let kp_reqs_exp = alice_explicit
         .create_key_package_requirements(&exp_req)
         .unwrap();
-    let v3_only_for_exp = dave.fresh_key_package().unwrap();
     kp_reqs_exp.validate(&exp_req.members[0]).unwrap();
-    let kp_reqs_err = kp_reqs_exp.validate(&v3_only_for_exp).unwrap_err();
+    let exp_required = kp_reqs_exp.required_app_components();
     assert!(
-        matches!(
-            kp_reqs_err,
-            EngineError::MissingRequiredCapabilities { ref required, .. }
-                if required
-                    .app_components
-                    .contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
-                    && !required
-                        .app_components
-                        .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
-        ),
-        "explicit 0x8009 requirement must remain in create_key_package_requirements, got {kp_reqs_err:?}"
+        exp_required.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+            && !exp_required.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        "explicit 0x8009 requirement must remain in create_key_package_requirements"
     );
     let (gid_exp_v2, _) = alice_explicit.create_group(exp_req).unwrap();
     let req_exp_v2 = required_component_set(&alice_explicit, &gid_exp_v2);
     assert!(req_exp_v2.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
     assert!(!req_exp_v2.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
-    let exp_reject_v3_only = alice_explicit
-        .create_group(CreateGroupRequest {
-            name: "explicit-v2-rejects-v3only".into(),
-            description: String::new(),
-            members: vec![v3_only_for_exp],
-            required_features: vec![Feature("explicit-v2-proof")],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap_err();
-    assert!(matches!(
-        exp_reject_v3_only,
-        EngineError::MissingRequiredCapabilities { .. }
-    ));
 
     // 5. Legacy leaf refresh with a v3 signer attached does NOT leak 0x8011 onto 0xf2f1 leaves.
     let legacy_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -4196,4 +4168,282 @@ fn opaque_v3_group_context_entry_and_activation_strip() {
             None
         );
     }
+}
+
+/// `extensions` without the leaf's `0x8009` advertisement and proof entry.
+fn without_v2(extensions: &Extensions<LeafNode>) -> Extensions<LeafNode> {
+    let mut dict = extensions
+        .app_data_dictionary()
+        .unwrap()
+        .dictionary()
+        .clone();
+    dict.remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    let mut advertised =
+        decode_components_list(dict.get(&APP_COMPONENTS_COMPONENT_ID).unwrap()).unwrap();
+    advertised.remove(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+    dict.insert(
+        APP_COMPONENTS_COMPONENT_ID,
+        encode_components_list(&advertised),
+    );
+    let mut out = extensions.clone();
+    out.add_or_replace(Extension::AppDataDictionary(
+        AppDataDictionaryExtension::new(dict),
+    ))
+    .unwrap();
+    out
+}
+
+/// Every current-profile KeyPackage advertises and carries a valid `0x8009`
+/// proof, even when the group requires only `0x8011`; Update and UpdatePath
+/// leaves may omit it (`account-identity-proof-v2.md`, "Negotiation and
+/// presence" and "Placement cases"). Regression: master accepted an Add of a
+/// v3-only KeyPackage into a `{0x8011}` group, locally and from a peer's
+/// Commit (mdk#4291).
+#[test]
+fn v3_only_group_rejects_a_key_package_without_v2() {
+    let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);
+    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let engine = |seed: &[u8], storage: &SqliteAccountStorage| {
+        build_engine(
+            seed,
+            storage.clone(),
+            ProofMode::Dual,
+            default_group_components(),
+            base_registry(),
+            clock.clone(),
+        )
+    };
+    let mut alice = engine(b"kp-v2-alice", &alice_storage);
+    let mut bob = engine(b"kp-v2-bob", &bob_storage);
+    let mut carol = engine(b"kp-v2-carol", &carol_storage);
+    let (gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "v3-only".into(),
+            description: String::new(),
+            members: vec![bob.fresh_key_package().unwrap()],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![bob.self_id()],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    join_raw(&mut bob, seal_and_bind(&mut alice, &welcomes)[0].clone()).unwrap();
+    let required = required_component_set(&alice, &gid);
+    assert!(required.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+    assert!(!required.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
+
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let carol_leaf_exts = parse_wire_kp(&carol_kp).leaf_node().extensions().clone();
+    let carol_id = carol.self_id();
+    let v3_only_kp = rebuild_kp_with_extensions(
+        &carol_storage,
+        &carol_id,
+        &carol_kp,
+        without_v2(&carol_leaf_exts),
+        None,
+    );
+    let dual_kp =
+        rebuild_kp_with_extensions(&carol_storage, &carol_id, &carol_kp, carol_leaf_exts, None);
+
+    // Negative control: neither selection nor a peer's Commit admits it.
+    let metadata_err = cgka_engine::key_package::key_package_metadata(&v3_only_kp).unwrap_err();
+    assert!(
+        matches!(metadata_err, EngineError::InvalidAccountIdentityProof(_)),
+        "got {metadata_err:?}"
+    );
+    let invite_err = alice
+        .send(SendIntent::Invite {
+            group_id: gid.clone(),
+            key_packages: vec![v3_only_kp.clone()],
+            initial_admins: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        matches!(invite_err, EngineError::InvalidAccountIdentityProof(_)),
+        "got {invite_err:?}"
+    );
+    let bob_id = bob.self_id();
+    let add_v3_only = raw_commit(
+        &bob_storage,
+        &bob_id,
+        &gid,
+        vec![parse_wire_kp(&v3_only_kp)],
+        vec![],
+        None,
+        false,
+    );
+    expect_commit_dropped(&mut alice, &gid, add_v3_only);
+
+    // An UpdatePath leaf may omit both.
+    let bob_leaf_exts = load_mls_group(&bob_storage, &gid)
+        .own_leaf_node()
+        .unwrap()
+        .extensions()
+        .clone();
+    let update_path = raw_commit(
+        &bob_storage,
+        &bob_id,
+        &gid,
+        vec![],
+        vec![],
+        Some(without_v2(&bob_leaf_exts)),
+        true,
+    );
+    deliver_commit(&mut alice, &gid, update_path);
+
+    // Positive control: the same package with its v2 proof is admitted.
+    cgka_engine::key_package::key_package_metadata(&dual_kp).unwrap();
+    let add_dual = raw_commit(
+        &bob_storage,
+        &bob_id,
+        &gid,
+        vec![parse_wire_kp(&dual_kp)],
+        vec![],
+        None,
+        true,
+    );
+    deliver_commit(&mut alice, &gid, add_dual);
+}
+
+/// A creator's initial leaf has source `key_package` without any KeyPackage
+/// being issued, so a v3-only one is valid in a `{0x8011}` group: ReInit
+/// builds `G_new` without an UpdatePath, and the joiner accepts that tree at
+/// join and when reopening re-validates it (`account-identity-proof-v2.md`,
+/// "Placement cases"). Regression: a v2 check keyed on the leaf source would
+/// reject it (mdk#4291).
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[test]
+fn v3_only_reinit_creator_leaf_survives_welcome_and_reopen() {
+    const PQ_SUITE: Ciphersuite =
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+    let now_secs = SystemWallClock.now().0;
+    let clock = FixedClock::at(now_secs);
+    let mut comps = default_group_components();
+    comps.insert(NOSTR_ROUTING_COMPONENT_ID);
+    comps.insert(GROUP_REINIT_COMPONENT_ID);
+    let build = |seed: &[u8], storage: &SqliteAccountStorage, v3_only: bool| {
+        let mut builder = EngineBuilder::new(storage.clone())
+            .identity(pad32(seed))
+            .protocol_profile(ProtocolProfile::Current)
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+            .feature_registry(base_registry())
+            .supported_app_components(comps.clone())
+            .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
+            .peeler(Box::new(MockPeeler))
+            .account_identity_proof_v3_signer(v3_proof_signer(seed));
+        builder = if v3_only {
+            builder.account_identity_proof_v3_only()
+        } else {
+            builder.account_identity_proof_signer(proof_signer(seed))
+        };
+        builder.build().unwrap()
+    };
+    let dave_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut dave = build(b"v3-creator-dave", &dave_storage, true);
+    let mut bob = build(b"v3-creator-bob", &bob_storage, false);
+
+    let (old_gid, created) = dave
+        .create_group(CreateGroupRequest {
+            name: "v3-only creator".into(),
+            description: String::new(),
+            members: vec![bob.fresh_key_package().unwrap()],
+            required_features: vec![],
+            app_components: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: encode_nostr_routing_v1(
+                    &NostrRoutingV1::new([0x61; 32], vec!["wss://relay.reinit".to_owned()])
+                        .unwrap(),
+                )
+                .unwrap(),
+            }],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    join_raw(&mut bob, seal_and_bind(&mut dave, &welcomes)[0].clone()).unwrap();
+
+    let request = MarmotAppEvent::new(
+        hex::encode(dave.self_id().as_slice()),
+        now_secs,
+        KIND_REINIT_KEY_PACKAGE_REQUEST,
+        Vec::new(),
+        ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "d".repeat(64))
+            .unwrap()
+            .encode()
+            .unwrap(),
+    );
+    let plan = bob
+        .handle_inbound_reinit_request(&old_gid, 0, &dave.self_id(), &request)
+        .unwrap()
+        .expect("offer plan");
+    let SendResult::ApplicationMessage { msg: offer, .. } = bob
+        .send_reinit_key_package_offer(&old_gid, plan.offer_content_base64)
+        .unwrap()
+    else {
+        panic!("expected ApplicationMessage");
+    };
+    assert_eq!(dave.ingest(offer).unwrap(), IngestOutcome::Processed);
+    let SendResult::GroupEvolution { msg, pending, .. } = dave
+        .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution");
+    };
+    dave.confirm_published(pending).unwrap();
+    assert!(matches!(
+        bob.ingest(msg).unwrap(),
+        IngestOutcome::Processed | IngestOutcome::Buffered { .. }
+    ));
+    bob.converge_stored_openmls_messages_at(&old_gid, now_secs.saturating_mul(1_000) + 60_000)
+        .unwrap();
+    dave.converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+        .unwrap();
+    let phase2 = dave.complete_reinit_phase2(&old_gid).unwrap();
+    let new_gid = phase2.new_group_id.clone();
+    let required = required_component_set(&dave, &new_gid);
+    assert!(required.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+    assert!(!required.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
+
+    let creator_leaf = load_mls_group(&dave_storage, &new_gid)
+        .own_leaf_node()
+        .unwrap()
+        .clone();
+    assert!(matches!(
+        creator_leaf.leaf_node_source(),
+        LeafNodeSource::KeyPackage(_)
+    ));
+    let creator_dict = creator_leaf
+        .extensions()
+        .app_data_dictionary()
+        .unwrap()
+        .dictionary()
+        .clone();
+    assert!(!creator_dict.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
+    assert!(creator_dict.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
+
+    let wire = seal_and_bind(&mut dave, &phase2.welcomes);
+    assert_eq!(join_raw(&mut bob, wire[0].clone()).unwrap(), new_gid);
+
+    // Reopen with a stale tree marker so the whole tree is validated again.
+    drop(bob);
+    bob_storage
+        .put_validated_tree_marker(&new_gid, &[0xde, 0xad])
+        .unwrap();
+    let mut bob = build(b"v3-creator-bob", &bob_storage, false);
+    bob.hydrate_all_stored_groups().unwrap();
+    assert_ne!(
+        bob_storage
+            .validated_tree_marker(&new_gid)
+            .unwrap()
+            .as_deref(),
+        Some(&[0xde, 0xad][..]),
+        "reopen must re-validate and accept the v3-only creator leaf"
+    );
 }

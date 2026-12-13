@@ -51,7 +51,6 @@ use nostr::prelude::{
 use openmls::extensions::{Extension, ExtensionType, Extensions, UnknownExtension};
 use openmls::group::{GroupContext as OpenMlsGroupContext, MlsGroup, StagedCommit};
 use openmls::prelude::{BasicCredential, LeafNode, Proposal, QueuedProposal, SignatureScheme};
-use openmls::treesync::LeafNodeSource;
 use openmls_traits::types::Ciphersuite;
 use zeroize::Zeroizing;
 
@@ -666,6 +665,15 @@ impl AccountProofSet {
         (!required.v2 || self.v2) && (!required.v3 || self.v3)
     }
 
+    /// What an actual KeyPackage must carry: `self` plus `0x8009`, which every
+    /// current-profile KeyPackage carries whatever its group requires
+    /// (`account-identity-proof-v2.md`, "Negotiation and presence"). Only a
+    /// KeyPackage gets this: a tree leaf whose source is `key_package` may be
+    /// a creator's initial leaf, which no KeyPackage introduced.
+    pub(crate) const fn for_key_package(self) -> Self {
+        Self { v2: true, ..self }
+    }
+
     pub(crate) fn apply_to(self, components: &mut cgka_traits::app_components::AppComponentSet) {
         if self.v2 {
             components.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
@@ -803,14 +811,6 @@ fn validate_leaf_proof_structure<'a>(
                 .into(),
         ));
     }
-    if advertised.contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
-        && v2_raw.is_none()
-        && matches!(leaf.leaf_node_source(), LeafNodeSource::KeyPackage(_))
-    {
-        return Err(EngineError::InvalidAccountIdentityProof(
-            "KeyPackage advertises 0x8009 without carrying 0x8009 proof data".into(),
-        ));
-    }
 
     Ok(LeafProofLayout {
         profile: ProtocolProfile::Current,
@@ -863,6 +863,24 @@ pub(crate) fn validate_leaf_carries_required_account_proofs_structure(
         context,
     )?;
     Ok(())
+}
+
+/// Verify every proof a KeyPackage's `leaf` carries, for local trust, and that
+/// a current-profile KeyPackage carries `0x8009`
+/// ([`AccountProofSet::for_key_package`]).
+pub(crate) fn validate_key_package_account_identity_proof(
+    leaf: &LeafNode,
+    ciphersuite: Ciphersuite,
+) -> Result<ProtocolProfile, EngineError> {
+    let (profile, carried) = validate_leaf_account_identity_proof_details(leaf, ciphersuite)?;
+    ensure_leaf_satisfies_required_proofs(
+        profile,
+        profile,
+        carried,
+        AccountProofSet::default().for_key_package(),
+        "KeyPackage",
+    )?;
+    Ok(profile)
 }
 
 /// Verify every proof `leaf` carries, for local trust ([`ProofScope::Local`]).
@@ -1390,7 +1408,7 @@ pub(crate) fn validate_staged_commit_account_identity_proofs(
             leaf,
             key_package.ciphersuite(),
             profile,
-            resulting_proofs,
+            resulting_proofs.for_key_package(),
             ProofScope::Shared,
             "Add proposal",
         )?;
@@ -1455,7 +1473,7 @@ pub(crate) fn validate_standalone_proposal_account_identity_proof(
                 leaf,
                 key_package.ciphersuite(),
                 profile,
-                required_proofs,
+                required_proofs.for_key_package(),
                 ProofScope::Shared,
                 "standalone Add proposal",
             )?;

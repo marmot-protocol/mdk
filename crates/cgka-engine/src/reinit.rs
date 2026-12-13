@@ -606,7 +606,7 @@ pub(crate) fn apply_commit_incarnations_and_evict_offers(
                 leaf,
                 parsed_kp.ciphersuite(),
                 profile,
-                required_proofs,
+                required_proofs.for_key_package(),
                 crate::account_identity_proof::ProofScope::Local,
                 "retained reinit offer",
             )
@@ -1306,7 +1306,7 @@ fn validate_reinit_offer_key_package(
         leaf,
         target_suite,
         ProtocolProfile::Current,
-        required_proofs,
+        required_proofs.for_key_package(),
         crate::account_identity_proof::ProofScope::Local,
         "kind 463 KeyPackage",
     )?;
@@ -2084,7 +2084,7 @@ impl<S: StorageProvider> Engine<S> {
                     retained_leaf,
                     target_suite,
                     group_profile,
-                    proofs_now,
+                    proofs_now.for_key_package(),
                     crate::account_identity_proof::ProofScope::Local,
                     "retained reinit offer",
                 )
