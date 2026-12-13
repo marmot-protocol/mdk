@@ -496,8 +496,8 @@ invitee's inbox relays fails the same way before anything is created or sent.
 `pushServerKems` lists each push server's `marmot-push-v2` key (`0x647a`) as the server publishes it: its Nostr
 pubkey, KEM public key and key id, in hex. A key that does not hash to its key id is dropped. A device registered
 with a listed server encrypts its token to that key with no `setPushServerKemPublicKey` call; a key set that way wins
-(see [push v2](#push-v2-server-kem-configuration)). The White Noise preset lists its staging push server only, until its production
-server serves push v2. A post-quantum group takes push v2 only, so while native push is registered with a server the
+(see [push v2](#push-v2-server-kem-configuration)). The White Noise preset lists its staging and production push
+servers. A post-quantum group takes push v2 only, so while native push is registered with a server the
 device has no key for, the device founds new groups on a classical suite and holds its automatic post-quantum
 upgrades, logging the reason `push_v2_server_kem_missing`.
 

@@ -152,7 +152,7 @@ impl From<MarmotDeploymentFfi> for MarmotDeployment {
 /// White Noise's deployment: its recovery relays, discovery indexers, media
 /// and image servers, Vertex Open Ranking, moderation label namespace,
 /// keychain service `com.marmot.whitenoise`, its relays' 2 MiB event
-/// limit and its staging push server's `marmot-push-v2` key.
+/// limit and its staging and production push servers' `marmot-push-v2` keys.
 /// White Noise apps pass it to every constructor.
 #[uniffi::export]
 pub fn marmot_deployment_white_noise() -> MarmotDeploymentFfi {
