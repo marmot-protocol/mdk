@@ -14,6 +14,11 @@ pub enum AvatarAcquisitionStateFfi {
     Fetching,
     RetryScheduled,
     Blocked,
+    /// A blocked account's picture (mdk#4230): a blocked member's own, or a
+    /// direct chat's whose peer is blocked. MDK neither fetches nor refreshes
+    /// it, whatever `requestAvatarAssets` asks, until the account is
+    /// unblocked. Show a placeholder; bytes MDK already holds still read.
+    HeldForBlockedAccount,
 }
 #[derive(Clone, uniffi::Record)]
 pub struct AvatarAssetFfi {
@@ -57,6 +62,7 @@ impl From<app::AvatarAcquisitionState> for AvatarAcquisitionStateFfi {
             app::AvatarAcquisitionState::Fetching => Self::Fetching,
             app::AvatarAcquisitionState::RetryScheduled => Self::RetryScheduled,
             app::AvatarAcquisitionState::Blocked => Self::Blocked,
+            app::AvatarAcquisitionState::HeldForBlockedAccount => Self::HeldForBlockedAccount,
         }
     }
 }

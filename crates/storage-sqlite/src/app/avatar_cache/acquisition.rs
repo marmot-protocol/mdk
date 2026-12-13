@@ -30,6 +30,25 @@ macro_rules! avatar_chat_held {
     };
 }
 
+/// The avatar acquisition `q` is for a blocked account (mdk#4230): a blocked
+/// member's own picture, or a chat whose avatar is a blocked peer's picture
+/// (the owners migration 0253's `avatar_peer_blocked` trigger drops work for).
+/// MDK never fetches it: the claim skips it and the schedule does not wait for
+/// it, so a request made before a block, or a host's request that raced one,
+/// cannot fetch or refresh it. It is read from the block list at each claim,
+/// so an unblock releases the work with no write.
+macro_rules! blocked_avatar_owner {
+    () => {
+        " AND NOT EXISTS(SELECT 1 FROM avatar_assets ba WHERE ba.token = q.token AND ba.owner_key IN (
+            SELECT i.owner_key FROM avatar_identity_demand i
+                JOIN user_blocks b ON b.public_key = i.member_id_hex
+            UNION ALL
+            SELECT 'chat:' || lower(hex(r.presentation_row_epoch)) FROM user_blocks b
+                JOIN chat_presentation_dependencies d ON d.member_id_hex = b.public_key AND (d.roles & 2) != 0
+                JOIN chat_list_rows r ON r.group_id_hex = d.group_id_hex))"
+    };
+}
+
 macro_rules! encrypted_avatar_only {
     () => {
         " AND CASE WHEN json_valid(CAST(q.descriptor AS TEXT))
@@ -52,6 +71,11 @@ pub enum AvatarAcquisitionState {
     Fetching,
     RetryScheduled,
     Blocked,
+    /// The avatar is a blocked account's picture (mdk#4230): a blocked
+    /// member's own, or a direct chat's whose peer is blocked. MDK does not
+    /// fetch or refresh it until the account is unblocked; bytes it already
+    /// holds still read.
+    HeldForBlockedAccount,
 }
 
 /// One claimed attempt. Private fencing fields prevent a superseded worker from
@@ -241,12 +265,16 @@ impl SqliteAppStorage {
         include_public: bool,
     ) -> StorageResult<(Option<u64>, bool)> {
         let sql = if include_public {
-            "SELECT (SELECT MIN(due) FROM avatar_acquisition WHERE due IS NOT NULL),
-                    EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
+            concat!(
+                "SELECT (SELECT MIN(due) FROM avatar_acquisition q WHERE due IS NOT NULL",
+                blocked_avatar_owner!(),
+                "), EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
+            )
         } else {
             concat!(
                 "SELECT (SELECT MIN(due) FROM avatar_acquisition q WHERE due IS NOT NULL",
                 encrypted_avatar_only!(),
+                blocked_avatar_owner!(),
                 "), EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
             )
         };
@@ -313,11 +341,16 @@ impl SqliteAppStorage {
     ) -> StorageResult<Option<AvatarAcquisition>> {
         let now = u64_to_i64(now)?;
         let due_sql = if include_public {
-            "SELECT EXISTS(SELECT 1 FROM avatar_acquisition WHERE due <= ?1)"
+            concat!(
+                "SELECT EXISTS(SELECT 1 FROM avatar_acquisition q WHERE due <= ?1",
+                blocked_avatar_owner!(),
+                ")"
+            )
         } else {
             concat!(
                 "SELECT EXISTS(SELECT 1 FROM avatar_acquisition q WHERE due <= ?1",
                 encrypted_avatar_only!(),
+                blocked_avatar_owner!(),
                 ")"
             )
         };
@@ -335,6 +368,7 @@ impl SqliteAppStorage {
                      FROM avatar_acquisition q JOIN avatar_assets a USING(token)
                      CROSS JOIN chat_presentation_meta m
                      WHERE q.due <= ?1 AND m.id = 1",
+                    blocked_avatar_owner!(),
                     $($filter,)?
                     " ORDER BY q.priority DESC, q.due, q.token LIMIT 1"
                 )

@@ -694,7 +694,7 @@ impl AgentConnector {
         let reference = media_ref_to_reference(media);
         let result = self
             .runtime
-            .download_media(&account.label, &group_id, reference)
+            .download_media(&account.label, &group_id, None, reference)
             .await?;
         // Derive a unique, stable-per-blob subdir from the connector-computed
         // hash of the decrypted bytes (never the sender-supplied

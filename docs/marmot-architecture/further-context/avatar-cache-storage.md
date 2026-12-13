@@ -65,7 +65,8 @@ batches of 64. It is consumed durably, so restart and unrelated title changes do
 ### Held chats
 
 A chat is **held** while it is a pending invitation, after this account's membership ended (declined, left or
-removed), or while its avatar is a blocked peer's picture. Someone the user has not accepted chose those pictures: a
+removed), or while its avatar is a blocked peer's picture (see [blocked accounts](#blocked-accounts) for the stronger
+rule those follow). Someone the user has not accepted chose those pictures: a
 direct invitation's avatar is the inviter's kind:0 `picture`, a URL the inviter controls. Fetching it unasked would show
 that server the device's address and when it is active. So for a held chat, presentation maintenance, the bootstrap
 pass and identity maintenance bind the selected source (RemoteImage and EncryptedGroupImage alike) without queuing
@@ -81,6 +82,16 @@ migration also drops work already queued for held chats' avatars, so chats that 
 refreshing too. A registered identity in an accepted chat whose source changed while the chat was held is queued by the
 host's next visible request, not by the acceptance. `disable_public_avatar_acquisition` is unchanged: it stops every
 RemoteImage fetch, held or not.
+
+### Blocked accounts
+
+A blocked account's pictures are not fetched at all while the block stands, whatever the host asks (mdk#4230): a
+blocked member's registered identity avatar and the avatar of a direct chat whose peer is blocked. The claim and the
+work schedule skip any job whose token belongs to such an owner, reading `user_blocks` in the claim statement, so work
+queued or requested before the block never starts, and unblocking releases it with no re-queue. A fetch already running
+when the block lands may finish: it has already shown the server this device's address.
+Presentations report `HeldForBlockedAccount`; held bytes still read. `download_profile_image` takes the viewing account
+and the profile owner and refuses while the owner is blocked.
 
 `MarmotApp::request_identity_avatar` explicitly registers a conversation identity using local profile evidence.
 Maintenance revisits at most 64 registered identities per batch after shared profile versions change, never historical

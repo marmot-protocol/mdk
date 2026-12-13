@@ -312,6 +312,8 @@ Upload a public raster profile image to Blossom with the account's signer. The r
 **Compatibility.** Prefer avatar asset request/read for visible screen metadata.
 
 Fetch one untrusted kind:0 profile `picture` URL with MDK dial-safe HTTPS policy, address pinning, and bounded streaming.
+Pass the viewing account and the account whose kind:0 carried the URL. While the viewing account blocks that account,
+MDK dials nothing and fails with `HeldForBlockedAccount`.
 
 </details>
 
@@ -548,7 +550,9 @@ Delete one local JSONL audit log file (e.g. behind a "clear audit log" button).
 **Current.**
 
 Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP. This is the only way a held chat's
-avatar (a pending invitation, an ended membership, a blocked direct-chat peer) is fetched before the hold ends.
+avatar (a pending invitation, an ended membership) is fetched before the hold ends. A blocked account's picture (a
+blocked member's own, or a direct chat's whose peer is blocked) is never fetched while the block stands, whatever is
+requested: its asset reports `HeldForBlockedAccount` until the account is unblocked.
 
 ### `Marmot::read_avatar_assets`
 
@@ -1681,6 +1685,10 @@ File-backed uploads have no fixed worker-response timeout; per-endpoint network 
 **Compatibility.** Prefer retained local access plus transfer controls for received chat media. Explicit one-shot fetch remains supported.
 
 Fetch an encrypted media blob and decrypt it using the group's encrypted media component secret. The result's `verification` says what the returned bytes really are, as for a local asset.
+Pass the id of the message that carries the reference. MDK checks its sender against the block list right before the
+fetch starts: while the account blocks the sender it fetches nothing and fails with `HeldForBlockedAccount`, which a
+host shows as a placeholder rather than an error. A fetch already running when the block lands may finish. A message
+no hop of the chat stores is `MediaUnfetchable`.
 
 ### `Marmot::list_media`
 

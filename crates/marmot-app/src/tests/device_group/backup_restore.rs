@@ -651,7 +651,8 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
                     thumbhash: None,
                 }],
                 caption: None,
-                send: false,
+                // Sent, so a stored message vouches for its author (mdk#4230).
+                send: true,
                 blossom_server: Some(blossom.url.clone()),
                 message_tags: Vec::new(),
             },
@@ -659,6 +660,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
         .await
         .unwrap();
     let media_reference = uploaded.attachments[0].reference.clone();
+    let media_message = uploaded.sent.expect("sent").message_ids[0].clone();
     let Devices {
         _dirs,
         relay,
@@ -681,9 +683,10 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
         let download_runtime = runtime.clone();
         let group = media_chat.clone();
         let reference = media_reference.clone();
+        let message = media_message.clone();
         downloads.push(tokio::spawn(async move {
             download_runtime
-                .download_media("alice", &group, reference)
+                .download_media("alice", &group, Some(&message), reference)
                 .await
         }));
         tokio::time::timeout(Duration::from_secs(5), held.entered())

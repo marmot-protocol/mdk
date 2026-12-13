@@ -5002,14 +5002,23 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Fetch and decrypt one encrypted-media reference. MDK refuses the fetch
+    /// with [`AppError::HeldForBlockedAccount`] while this account blocks the
+    /// author of the message carrying it, reading the block list right before
+    /// the transfer starts (mdk#4230); a transfer already running when the
+    /// block lands may finish. `message_id_hex` names that message; `None`
+    /// (an agent's request) finds it by the reference's ciphertext in the
+    /// chat's attachment history. A reference no stored message carries fails
+    /// with [`AppError::MediaUnfetchable`].
     pub async fn download_media(
         &self,
         account_ref: &str,
         group_id: &GroupId,
+        message_id_hex: Option<&str>,
         reference: MediaAttachmentReference,
     ) -> Result<MediaDownloadResult, AppError> {
         self.accounts
-            .download_media(account_ref, group_id, reference)
+            .download_media(account_ref, group_id, message_id_hex, reference)
             .await
     }
 
@@ -6138,6 +6147,37 @@ impl MarmotAppRuntime {
             .directory()
             .remember_directory_profile(&account.account_id_hex, &profile)?;
         Ok(profile)
+    }
+
+    /// Fetch `profile_account_id_hex`'s kind:0 `picture` URL with MDK's
+    /// dial-safe HTTPS policy, address pinning and bounded streaming, as the
+    /// viewing account `account_ref`. While that account blocks the profile's
+    /// owner MDK refuses with [`AppError::HeldForBlockedAccount`] and dials
+    /// nothing (mdk#4230): the URL is the blocked account's choice. The block
+    /// list is read right before the fetch starts.
+    pub async fn download_profile_image(
+        &self,
+        account_ref: &str,
+        profile_account_id_hex: &str,
+        url: String,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let owner = crate::parse_account_id_hex(profile_account_id_hex)?;
+        let app = self.accounts.app.clone();
+        let blocked = blocking_app_task(move || {
+            Ok::<_, AppError>(
+                app.account_storage(&account.label)?
+                    .app_storage()
+                    .is_user_blocked(&owner)?,
+            )
+        })
+        .await?;
+        if blocked {
+            return Err(AppError::HeldForBlockedAccount);
+        }
+        crate::media::download_profile_image(url, max_bytes).await
     }
 
     pub async fn upload_profile_image(

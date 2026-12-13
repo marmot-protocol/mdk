@@ -1,5 +1,7 @@
-//! A held chat's avatars (a pending invitation, an ended membership, a blocked
-//! peer's picture) are fetched only once the host asks for one or the hold ends.
+//! A held chat's avatars (a pending invitation, an ended membership) are
+//! fetched only once the host asks for one or the hold ends. A blocked
+//! account's (a blocked peer's picture, a blocked member's own) are fetched
+//! only once the account is unblocked, whatever the host asks (mdk#4230).
 use super::*;
 use crate::{
     ChatListAvatar, ConversationPresentation, PresentationResolution, PresentationSource,
@@ -278,4 +280,68 @@ fn bootstrap_and_identity_maintenance_queue_nothing_for_a_pending_invitation() {
         .unwrap();
     assert!(app.avatar_reference(&identity.owner).unwrap().is_some());
     assert!(claimable(&app).is_none());
+}
+
+/// mdk#4230: a host's view of the block list can be stale, so its request for
+/// a blocked account's avatar, made before or after the block, fetches nothing
+/// and refreshes nothing until the account is unblocked.
+#[test]
+fn host_requests_never_fetch_a_blocked_accounts_avatar() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store, false);
+    select(&app, remote("peer"), 1);
+    let version = ChatPresentationVersion {
+        store_epoch: vec![3; 16],
+        revision: 1,
+    };
+    let block = || {
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+                [peer()],
+            )
+            .unwrap();
+    };
+    // Fetched and due for refresh before the block.
+    let job = app.claim_avatar_acquisition(0).unwrap().unwrap();
+    assert!(app.settle_avatar_acquisition(&job, Some(5)).unwrap());
+    block();
+    // A stale screen asks again for the peer's picture and its own avatar.
+    host_request(&app, &remote("peer"));
+    app.request_identity_avatar_acquisition(GROUP, &peer(), &remote("member"), &version)
+        .unwrap();
+    assert!(
+        app.claim_avatar_acquisition(u64::MAX >> 2)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(app.avatar_work_schedule().unwrap(), (None, false));
+    for member in [None, Some(peer())] {
+        let avatar = if member.is_some() {
+            remote("member")
+        } else {
+            remote("peer")
+        };
+        let presentation = app
+            .avatar_target_presentation(GROUP, member.as_deref(), &avatar, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            presentation.acquisition,
+            Some(AvatarAcquisitionState::HeldForBlockedAccount)
+        );
+    }
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM user_blocks", [])
+        .unwrap();
+    let mut fetched = Vec::new();
+    while let Some(job) = app.claim_avatar_acquisition(0).unwrap() {
+        fetched.push(job.descriptor);
+    }
+    assert!(fetched.contains(&remote("peer")) && fetched.contains(&remote("member")));
 }

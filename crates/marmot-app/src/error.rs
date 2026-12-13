@@ -381,6 +381,13 @@ pub enum AppError {
     /// timeouts, ciphertext/plaintext hash mismatches, and AEAD failures.
     #[error("encrypted media download failed: {0}")]
     MediaDownloadFailed(String),
+    /// MDK refused a fetch made for an account this account blocked
+    /// (mdk#4230): media a blocked sender sent, or a blocked account's
+    /// profile picture. Fetching it would show a server that account chose
+    /// that this device is online. Nothing was dialed; unblocking the account
+    /// allows the fetch again.
+    #[error("fetch held for a blocked account")]
+    HeldForBlockedAccount,
     #[error("blob store request failed: {0}")]
     BlobStore(String),
     /// Uploading a ratchet tree blob failed across all candidate Blossom endpoints
@@ -858,6 +865,7 @@ impl AppError {
             Self::MediaAttachmentRejected(_) => "media_attachment_rejected",
             Self::MediaUnfetchable(_) => "media_unfetchable",
             Self::MediaDownloadFailed(_) => "media_download_failed",
+            Self::HeldForBlockedAccount => "held_for_blocked_account",
             Self::BlobStore(_) => "blob_store",
             Self::RatchetTreeBlobUploadFailed => "ratchet_tree_blob_upload_failed",
             Self::MediaUploadTimedOut => "media_upload_timed_out",

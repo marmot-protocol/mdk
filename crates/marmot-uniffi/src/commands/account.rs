@@ -766,12 +766,20 @@ impl Marmot {
 
     /// Fetch one untrusted kind:0 profile `picture` URL with MDK dial-safe
     /// HTTPS policy, address pinning, and bounded streaming.
+    /// `profile_account_id_hex` owns the profile the URL came from. While
+    /// `account_ref` blocks that account MDK dials nothing and fails with
+    /// `HeldForBlockedAccount` (mdk#4230).
     pub async fn download_profile_image(
         &self,
+        account_ref: String,
+        profile_account_id_hex: String,
         url: String,
         max_bytes: u64,
     ) -> Result<Vec<u8>, MarmotKitError> {
-        Ok(marmot_app::download_profile_image(url, max_bytes).await?)
+        Ok(self
+            .runtime
+            .download_profile_image(&account_ref, &profile_account_id_hex, url, max_bytes)
+            .await?)
     }
 }
 

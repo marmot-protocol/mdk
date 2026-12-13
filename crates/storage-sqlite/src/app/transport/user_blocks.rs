@@ -88,6 +88,30 @@ impl SqliteAppStorage {
         self.lock()?.query_row("SELECT NOT EXISTS(SELECT 1 FROM user_blocks WHERE public_key=?1) AND NOT EXISTS(SELECT 1 FROM blocked_pending_invites WHERE group_id_hex=?2)",params![sender,group_id_hex.as_ref()],|r|r.get(0)).storage()
     }
 
+    /// Whether this account blocked the author of `message_id_hex`, found in
+    /// whichever hop of `group_id_hex`'s ReInit lineage stores it (mdk#4230).
+    /// `None` when no hop stores the message.
+    pub fn message_author_blocked(
+        &self,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> StorageResult<Option<bool>> {
+        let message_id_hex = message_id_hex.to_ascii_lowercase();
+        let Some(origin) = self.message_origin_group_id_hex(group_id_hex, &message_id_hex)? else {
+            return Ok(None);
+        };
+        self.connection.with_read_only(|conn| {
+            conn.query_row(
+                "SELECT sender IN (SELECT public_key FROM user_blocks) FROM app_events
+                 WHERE group_id_hex=?1 AND message_id_hex=?2",
+                params![origin, message_id_hex],
+                |r| r.get(0),
+            )
+            .optional()
+            .storage()
+        })
+    }
+
     pub fn is_user_blocked(&self, public_key: &str) -> StorageResult<bool> {
         self.connection.with_read_only(|conn| {
             conn.query_row(

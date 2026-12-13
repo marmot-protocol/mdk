@@ -1365,11 +1365,16 @@ budget. Ready or stale images can render offline. Decode and render on the
 host, caching decoded images by reference plus content revision. Screen subscriptions update metadata when acquisition
 completes. `clearAvatarCache` clears durable bytes and demand. Later visible requests can acquire eligible avatars again.
 
-MDK does not fetch a held chat's avatars on its own: a pending invitation, a chat the account declined, left or was
-removed from, or a direct chat whose peer is blocked. Their `avatarAsset` stays without bytes until the host passes that
-target to `requestAvatarAssets`, which fetches it as usual. Accepting the invitation (or rejoining, or unblocking)
-restores automatic fetching. A host that loads such pictures only on the user's click should hold their targets back
-from `requestAvatarAssets` until then.
+MDK does not fetch a held chat's avatars on its own: a pending invitation, or a chat the account declined, left or was
+removed from. Their `avatarAsset` stays without bytes until the host passes that target to `requestAvatarAssets`, which
+fetches it as usual. Accepting the invitation (or rejoining) restores automatic fetching. A host that loads such
+pictures only on the user's click should hold their targets back from `requestAvatarAssets` until then.
+
+A blocked account's pictures are never fetched while the block stands: a blocked member's own avatar, a direct chat's
+whose peer is blocked, and `downloadProfileImage` for a URL from a blocked account's kind:0. The block list is read
+when the fetch would start, so a request made before the block stops too; a fetch already running when the block
+lands may finish. Avatar assets report the `HeldForBlockedAccount` acquisition state and `downloadProfileImage`
+fails with `HeldForBlockedAccount`; show a placeholder. Bytes already held still read. Unblocking restores fetching.
 
 Keep host persistent caches until migration and device validation are complete. See
 [the avatar contract](../../docs/marmot-architecture/further-context/avatar-cache-storage.md)

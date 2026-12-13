@@ -1446,7 +1446,7 @@ c_cmd! {
 
     /// Fetch a profile image by URL, refusing anything over `max_bytes`.
     /// Free the buffer with `marmot_bytes_free`.
-    async fn marmot_download_profile_image(url: str, max_bytes: val u64) -> bytes = download_profile_image;
+    async fn marmot_download_profile_image(account_ref: str, profile_account_id_hex: str, url: str, max_bytes: val u64) -> bytes = download_profile_image;
 
     /// The durable chat-list row for one group; writes NULL with
     /// `MARMOT_STATUS_OK` when the group has no row. Free with
@@ -2667,6 +2667,10 @@ pub unsafe extern "C" fn marmot_abandon_uploaded_media(
 /// Download, verify, and decrypt one attachment. Free with
 /// `marmot_media_download_result_free`.
 ///
+/// `message_id_hex` is the message that carries `reference`. While the
+/// account blocks its sender nothing is dialed and the call returns
+/// `MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT` (mdk#4230).
+///
 /// # Safety
 /// `client` must be a live handle; strings valid; `reference` a valid
 /// borrowed struct; `out` valid.
@@ -2675,6 +2679,7 @@ pub unsafe extern "C" fn marmot_download_media(
     client: *const MarmotClient,
     account_ref: *const c_char,
     group_id_hex: *const c_char,
+    message_id_hex: *const c_char,
     reference: *const MarmotMediaAttachmentReference,
     out: *mut *mut MarmotMediaDownloadResult,
 ) -> MarmotStatus {
@@ -2683,15 +2688,17 @@ pub unsafe extern "C" fn marmot_download_media(
         let client = try_arg!(unsafe { client_ref(client) });
         let account_ref = try_arg!(unsafe { required_str(account_ref) });
         let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let message_id_hex = try_arg!(unsafe { required_str(message_id_hex) });
         let reference = try_arg!(unsafe { borrowed(reference) });
         let reference = try_arg!(unsafe { reference.to_ffi() });
         unsafe {
             deliver(
-                client.block_on(
-                    client
-                        .marmot
-                        .download_media(account_ref, group_id_hex, reference),
-                ),
+                client.block_on(client.marmot.download_media(
+                    account_ref,
+                    group_id_hex,
+                    message_id_hex,
+                    reference,
+                )),
                 out,
             )
         }

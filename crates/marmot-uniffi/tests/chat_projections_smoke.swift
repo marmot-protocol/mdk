@@ -63,7 +63,7 @@ struct ChatProjectionsSmoke {
             precondition(outcomeCopy == outcome)
         }
         for state in [AvatarAvailabilityFfi.missing, .ready, .stale, .invalidated] {
-            for acquisition in [AvatarAcquisitionStateFfi.idle, .queued, .fetching, .retryScheduled, .blocked] {
+            for acquisition in [AvatarAcquisitionStateFfi.idle, .queued, .fetching, .retryScheduled, .blocked, .heldForBlockedAccount] {
                 let asset = AvatarAssetFfi(target: "opaque-target", reference: "opaque-reference", availability: state, acquisition: acquisition, contentRevision: 7, byteCount: 4)
                 let copy = try FfiConverterTypeAvatarAssetFfi.lift(FfiConverterTypeAvatarAssetFfi.lower(asset))
                 precondition(copy == asset)

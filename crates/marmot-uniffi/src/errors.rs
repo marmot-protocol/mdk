@@ -237,6 +237,12 @@ pub enum MarmotKitError {
     /// bytes or the epoch secret do not match the reference).
     #[error("media download failed: {details}")]
     MediaDownloadFailed { details: String },
+    // Not a `///` doc: this enum's docs fill UniFFI's metadata buffer. MDK
+    // refused a fetch for an account this account blocked (mdk#4230): media
+    // from a blocked sender's message, or a blocked account's profile picture.
+    // Nothing was dialed; the fetch works again once the account is unblocked.
+    #[error("fetch held for a blocked account")]
+    HeldForBlockedAccount,
     #[error("invalid hex: {details}")]
     InvalidHex { details: String },
     #[error("invalid nostr identity: {details}")]
@@ -798,6 +804,7 @@ impl From<&AppError> for MarmotKitError {
             AppError::MediaDownloadFailed(details) => Self::MediaDownloadFailed {
                 details: details.clone(),
             },
+            AppError::HeldForBlockedAccount => Self::HeldForBlockedAccount,
             AppError::UnsafeMediaFetch(details) => Self::InvalidMediaReference {
                 details: details.clone(),
             },
@@ -1222,11 +1229,14 @@ mod tests {
     #[test]
     fn media_and_publication_refusals_keep_distinct_host_choices() {
         type Expected = fn(&MarmotKitError) -> bool;
-        let cases: [(AppError, Expected); 3] = [
+        let cases: [(AppError, Expected); 4] = [
             (
                 AppError::MediaUnfetchable("no usable file media locator".into()),
                 |e| matches!(e, MarmotKitError::MediaUnfetchable { .. }),
             ),
+            (AppError::HeldForBlockedAccount, |e| {
+                matches!(e, MarmotKitError::HeldForBlockedAccount)
+            }),
             (
                 AppError::MediaDownloadFailed("media ciphertext hash mismatch".into()),
                 |e| matches!(e, MarmotKitError::MediaDownloadFailed { .. }),

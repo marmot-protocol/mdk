@@ -7780,6 +7780,39 @@ impl AppClient {
             .await
     }
 
+    /// Refuse a one-shot media fetch with [`AppError::HeldForBlockedAccount`]
+    /// while this account blocks the author of the message carrying
+    /// `reference` (mdk#4230): `message_id_hex` when the caller names it,
+    /// otherwise any message of the chat whose attachment history names the
+    /// reference's ciphertext. Fails closed as `MediaUnfetchable` when no
+    /// stored message carries it, since then its author cannot be checked.
+    /// Reads the block list now: callers check right before the fetch starts.
+    pub(crate) fn ensure_media_author_not_blocked(
+        &self,
+        group_id: &GroupId,
+        message_id_hex: Option<&str>,
+        reference: &MediaAttachmentReference,
+    ) -> Result<(), AppError> {
+        let storage = self.app.account_storage(&self.state.label)?;
+        let app = storage.app_storage();
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let blocked = match message_id_hex {
+            Some(message) => app.message_author_blocked(&group_id_hex, message)?,
+            None => app.attachment_ciphertext_author_blocked(
+                &group_id_hex,
+                reference.source_epoch,
+                &reference.ciphertext_sha256,
+            )?,
+        };
+        match blocked {
+            Some(false) => Ok(()),
+            Some(true) => Err(AppError::HeldForBlockedAccount),
+            None => Err(AppError::MediaUnfetchable(
+                "the attachment's message is not stored in this chat".into(),
+            )),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn prepare_background_attachment_download(
         &self,
