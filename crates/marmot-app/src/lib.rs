@@ -3063,6 +3063,10 @@ impl MarmotApp {
                     "key package generator upgrade remains retryable"
                 );
             }
+            // The secondary-suite KeyPackages go out with the primary rather
+            // than on a later maintenance pass, so the device is reachable in
+            // every suite it operates once its open returns.
+            client.publish_missing_secondary_key_packages().await;
         }
     }
 

@@ -151,7 +151,15 @@ where
         if entry == current {
             return Ok(DeviceRosterEdit::Unchanged);
         }
-        if !self.device_group_takes_commit(group_id, held)? {
+        if let Some(blocker) = self.device_group_commit_blocker(group_id, held)? {
+            // A device-entry edit that keeps waiting here holds back what it
+            // carries, such as a KeyPackage announcement, so say why.
+            tracing::debug!(
+                target: TRACE_TARGET,
+                method = "edit_device_roster_entry",
+                blocker,
+                "the device group takes no commit from this device yet"
+            );
             return Ok(DeviceRosterEdit::Blocked(DeviceRosterEditBlocked::Busy));
         }
         let intent = SendIntent::ReplaceDeviceEntry {
@@ -261,23 +269,52 @@ where
         group_id: &GroupId,
         held: &[GroupId],
     ) -> AccountResult<bool> {
-        Ok(matches!(
+        Ok(self.device_group_commit_blocker(group_id, held)?.is_none())
+    }
+
+    /// What stops this device committing in the device group `group_id`
+    /// now ([`Self::device_group_takes_commit`]), as a privacy-safe reason,
+    /// or `None` when nothing does.
+    pub(super) fn device_group_commit_blocker(
+        &mut self,
+        group_id: &GroupId,
+        held: &[GroupId],
+    ) -> AccountResult<Option<&'static str>> {
+        if !matches!(
             self.session.epoch_state(group_id),
             Some(EpochState::Stable { .. })
-        ) && !(held.contains(group_id)
-            || self
-                .session
-                .quarantined_groups()
-                .iter()
-                .any(|(quarantined, _)| quarantined == group_id)
-            || self.session.has_pending_convergence_inputs(group_id)?
-            || self.session.has_queued_outbound_intents(group_id)?
-            || self.session.owes_superseded_own_commit_reissue(group_id)?
-            || self
-                .session
-                .outbound_fanouts_for_group(group_id)?
-                .iter()
-                .any(|fanout| matches!(fanout.mls_state(), FanoutMlsState::Pending(_)))))
+        ) {
+            return Ok(Some("not_stable"));
+        }
+        if held.contains(group_id) {
+            return Ok(Some("held"));
+        }
+        if self
+            .session
+            .quarantined_groups()
+            .iter()
+            .any(|(quarantined, _)| quarantined == group_id)
+        {
+            return Ok(Some("quarantined"));
+        }
+        if self.session.has_pending_convergence_inputs(group_id)? {
+            return Ok(Some("convergence_pending"));
+        }
+        if self.session.has_queued_outbound_intents(group_id)? {
+            return Ok(Some("intent_queued"));
+        }
+        if self.session.owes_superseded_own_commit_reissue(group_id)? {
+            return Ok(Some("reissue_owed"));
+        }
+        if self
+            .session
+            .outbound_fanouts_for_group(group_id)?
+            .iter()
+            .any(|fanout| matches!(fanout.mls_state(), FanoutMlsState::Pending(_)))
+        {
+            return Ok(Some("commit_unconfirmed"));
+        }
+        Ok(None)
     }
 
     /// `group_id`'s roster as its merged state holds it, or `None` when it

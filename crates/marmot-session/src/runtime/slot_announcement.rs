@@ -331,7 +331,17 @@ where
     /// Whether [`Self::republish_key_package`] would publish a fresh
     /// KeyPackage rather than the current one, so the host announces that
     /// one instead ([`Self::announce_fresh_key_package_holding`]).
+    ///
+    /// It does while this device's tag signature key is unsettled: this
+    /// device's next Commit in its device group makes its link, and every
+    /// untagged KeyPackage is stale from then on. Announcing the current one
+    /// would make that Commit and leave nothing announced to publish, so the
+    /// host stages a fresh one instead, which waits for the key (mdk#2628
+    /// 3.1d).
     pub fn key_package_republish_falls_back(&mut self) -> AccountResult<bool> {
+        if !self.device_tag_key_settled()? {
+            return Ok(true);
+        }
         let Some(lifecycle) = self.session.key_package_lifecycle()? else {
             return Ok(true);
         };
