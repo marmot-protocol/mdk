@@ -474,10 +474,11 @@ fn decoded_key_package_metadata_inner(
     // is correct only while the engine is single-ciphersuite; deriving it from
     // the KeyPackage keeps these directory helpers consistent with the invite
     // path the instant a second ciphersuite is supported.
-    let protocol_profile = crate::account_identity_proof::validate_leaf_account_identity_proof(
-        key_package.leaf_node(),
-        key_package.ciphersuite(),
-    )?;
+    let protocol_profile =
+        crate::account_identity_proof::validate_key_package_account_identity_proof(
+            key_package.leaf_node(),
+            key_package.ciphersuite(),
+        )?;
     ensure_key_package_profile(kp, protocol_profile)?;
     let advertised_ciphersuites = crate::capabilities::advertised_ciphersuites_from_caps(
         key_package.leaf_node().capabilities(),
@@ -543,10 +544,11 @@ pub fn is_last_resort_key_package(kp: &KeyPackage) -> Result<bool, EngineError> 
     crate::identity::validated_member_id_of_leaf(key_package.leaf_node())?;
     // See `key_package_metadata`: validate against the KeyPackage's own
     // ciphersuite, not `DEFAULT_CIPHERSUITE` (mdk#747).
-    let protocol_profile = crate::account_identity_proof::validate_leaf_account_identity_proof(
-        key_package.leaf_node(),
-        key_package.ciphersuite(),
-    )?;
+    let protocol_profile =
+        crate::account_identity_proof::validate_key_package_account_identity_proof(
+            key_package.leaf_node(),
+            key_package.ciphersuite(),
+        )?;
     ensure_key_package_profile(kp, protocol_profile)?;
     Ok(key_package.last_resort())
 }
@@ -1221,6 +1223,18 @@ impl<S: StorageProvider> Engine<S> {
             reinit_leaf_proof,
             None,
         )?;
+        // Every current-profile KeyPackage carries `0x8009`, so an engine
+        // built with `account_identity_proof_v3_only` cannot issue one.
+        if self.new_protocol_profile == ProtocolProfile::Current
+            && !leaf_extensions.app_data_dictionary().is_some_and(|ext| {
+                ext.dictionary()
+                    .contains(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+            })
+        {
+            return Err(EngineError::InvalidAccountIdentityProof(
+                "a current-profile KeyPackage requires a 0x8009 account identity proof".into(),
+            ));
+        }
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
         let signer = self.signer_for_ciphersuite(ciphersuite)?;
         let credential_with_key = self.credential_with_key_for_ciphersuite(ciphersuite)?;
@@ -1467,10 +1481,11 @@ fn parse_invitation_key_package(
     // identity is not a valid Marmot account identity. This single gate
     // covers both the create-group and invite invitee paths.
     let member = crate::identity::validated_member_id_of_leaf(key_package.leaf_node())?;
-    let protocol_profile = crate::account_identity_proof::validate_leaf_account_identity_proof(
-        key_package.leaf_node(),
-        key_package.ciphersuite(),
-    )?;
+    let protocol_profile =
+        crate::account_identity_proof::validate_key_package_account_identity_proof(
+            key_package.leaf_node(),
+            key_package.ciphersuite(),
+        )?;
     ensure_key_package_profile(kp, protocol_profile)?;
     if require_wrap_key_when_advertised {
         let capabilities =

@@ -753,8 +753,12 @@ impl<S: StorageProvider> EngineBuilder<S> {
         self
     }
 
-    /// Emit `{0x8011}`-only KeyPackages and leaves without minting `0x8009` proofs.
+    /// Emit `{0x8011}`-only leaves without minting `0x8009` proofs.
     /// Requires [`Self::account_identity_proof_v3_signer`] and `ProtocolProfile::Current`.
+    ///
+    /// Such an engine issues no KeyPackages: every current-profile KeyPackage
+    /// must carry `0x8009`, so building one fails with
+    /// `EngineError::InvalidAccountIdentityProof`.
     ///
     /// Cutover note: enabling this removes `0x8009` from the engine's supported
     /// capabilities (`self_supported_capabilities`), so Welcomes for groups that
