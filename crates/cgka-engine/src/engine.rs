@@ -80,6 +80,10 @@ pub struct GroupLeafPqKeyInfo {
     /// join. An Update keeps it; a Commit that removes the leaf and adds
     /// another at the same index starts a new one.
     pub incarnation_epoch: u64,
+    /// The leaf's MLS signature public key. Only its own private key signs
+    /// a leaf with it, so two Adds at the same index and epoch on competing
+    /// branches show different ones unless they are the same device's.
+    pub signature_key: Vec<u8>,
 }
 
 /// Default ciphersuite. MLS-1.0 mandatory-to-implement; TLS-ish naming.
@@ -1459,6 +1463,7 @@ impl<S: StorageProvider> Engine<S> {
                         &record,
                         leaf_index.u32(),
                     ),
+                    signature_key: leaf.signature_key().as_slice().to_vec(),
                 });
             }
             Ok(leaves)

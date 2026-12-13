@@ -112,7 +112,7 @@ only telemetry, a closed operation and timing metadata, never a client or storag
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
 | `peer_pq_key_pins` | One row per peer account this device verified a post-quantum key for: bounded by the accounts it shares groups or invites with. | Replaced when the user confirms another key; deleted when the user confirms an account having none. Kept across group wipes, as a pin's purpose is to outlast them. |
-| `group_leaf_pq_keys` | One row per leaf of another account in each live group this device scanned. | Rewritten at each scan of the group; deleted with a group wipe. |
+| `group_leaf_pq_keys` | One row per leaf slot another account's leaf filled in each live group this device scanned: the slot's baseline leaf, kept while the slot is empty or holds a new leaf that raised an alert. | Updated at each scan of the group, at most one row per slot; deleted with a group wipe. |
 | `group_pq_key_scans` | One row per group this device scanned. | Deleted with a group wipe. |
 | `peer_pq_key_alerts` | At most 1,024 rows (`PEER_PQ_KEY_ALERT_CAP`): one per peer account, key seen and group (or KeyPackage). | A group's alerts go when a scan finds the leaf gone or agreeing, and with a group wipe; an account's alerts for a key go when the user confirms it. Past the cap the oldest go, dismissed ones first. |
 

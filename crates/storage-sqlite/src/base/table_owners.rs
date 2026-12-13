@@ -246,7 +246,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("encrypted_media_epoch_secret_retirement_watermarks", Side::App, TableClass::Ledger),
     ("encrypted_media_epoch_secrets", Side::App, TableClass::Ledger),
     ("expired_ratchet_tree_invites", Side::App, TableClass::Ledger),
-    // Peer leaves as last scanned, for telling a lost `0x8011` from one never carried.
+    // Each slot's baseline peer leaf, for telling a lost `0x8011` from one never carried.
     ("group_leaf_pq_keys", Side::App, TableClass::Ledger),
     // Groups scanned at least once, so an empty scan still sets the baseline.
     ("group_pq_key_scans", Side::App, TableClass::Ledger),
