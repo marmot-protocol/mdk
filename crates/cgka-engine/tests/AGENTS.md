@@ -311,7 +311,8 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     across encrypted SQLite restart (including both inline and `join_welcome_with_ratchet_tree` PQ joins and
     `device-tag-v1` coexistence), and unconfigured-suite refusals without consuming KeyPackages or poisoning
     `WelcomeContentId` (`#3974` Phase A2); also covers `0x0020` `ML-DSA-44` `PushSignedRecordV2` signing/verification
-    and `0x0001 -> 0x0020` `ReInit` `0x8013` freshness/isolation behind `pq-ciphersuites-experimental` (`#4159`)
+    and `0x0001 -> 0x0020` `ReInit` `0x8013` freshness/isolation behind `pq-ciphersuites-experimental` (`#4159`);
+    also that a `0x0020` link's Welcome joins only a device group requiring `0x8011` and `0x800d` (mdk#4292)
 
 - **File:** `engine/push_v2.rs`
   - **Owns:** `0x8013` (`LeafInstanceV1`) omission in `kind 30443` / `kind 460` KeyPackages, Epoch-0 / post-join

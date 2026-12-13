@@ -1056,7 +1056,7 @@ On a device already signed in, Not now for the prompt `prompt_id`. Free the snap
 
 ### `marmot_device_link_snapshot`
 
-Linking as this device shows it now, changing nothing. `new_device` is NULL unless this device asked to be linked; `prompts` lists the sign-ins it can link. The states are C tagged unions: `Comparing` carries `code`/`code_len` emoji, `CannotLink` carries `missing`/`missing_len` strings, `UpdateNewDevice` and `UpdateThisDevice` name the device whose app must update for post-quantum linking, and `AddedElsewhere` carries both labels. Re-read on `MARMOT_EVENT_DEVICE_LINK_CHANGED`. Free with `marmot_device_link_snapshot_free`. The snapshot's `chat_progress` gives the approver's remaining Adds or, on the new device, the remaining local joins among the reported chats. An absent entry means unavailable.
+Linking as this device shows it now, changing nothing. `new_device` is NULL unless this device asked to be linked; `prompts` lists the sign-ins it can link. The states are C tagged unions: `Comparing` carries `code`/`code_len` emoji, `CannotLink` carries `missing`/`missing_len` strings (a `device_group:` entry names a requirement an older post-quantum device group lacks), `UpdateNewDevice` and `UpdateThisDevice` name the device whose app must update for post-quantum linking, and `AddedElsewhere` carries both labels. Re-read on `MARMOT_EVENT_DEVICE_LINK_CHANGED`. Free with `marmot_device_link_snapshot_free`. The snapshot's `chat_progress` gives the approver's remaining Adds or, on the new device, the remaining local joins among the reported chats. An absent entry means unavailable.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdevice_link_snapshot)
 

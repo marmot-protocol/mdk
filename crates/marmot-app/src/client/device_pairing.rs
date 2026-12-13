@@ -121,7 +121,8 @@ pub enum DeviceLinkPromptState {
         retry_at: u64,
     },
     /// The sign-in's client can't join the device group. `missing` names
-    /// what it lacks.
+    /// what it lacks, and with a `device_group:` prefix what an older
+    /// post-quantum device group's rules lack of the link profile (mdk#4292).
     CannotLink {
         missing: Vec<String>,
     },
