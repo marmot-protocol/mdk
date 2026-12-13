@@ -27,8 +27,9 @@ pub enum AttachmentKind {
     /// HEIC or another HEIF image.
     Heic,
     Avif,
-    /// MP4 or QuickTime video: an ISO base media file that is neither an
-    /// image nor MPEG-4 audio, or a classic QuickTime movie.
+    /// An MP4 or QuickTime container: an ISO base media file that is neither
+    /// an image nor branded as MPEG-4 audio, or a classic QuickTime movie.
+    /// Its tracks are not read, so it may hold video, audio only, or both.
     Mp4,
     /// MPEG-4 audio (M4A) or a raw AAC (ADTS) stream.
     M4a,
@@ -204,23 +205,31 @@ const FALLBACK_STEM: &str = "attachment";
 /// The sender's file name made safe to show: its last path component, with
 /// control, bidirectional-formatting and invisible characters and `:`
 /// removed, whitespace and edge dots trimmed, and at most 128 UTF-8 bytes
-/// (a long name is cut in its stem, keeping its extension). `attachment` when
-/// nothing is left. The extension is still the sender's: write files under
+/// (a long name is cut in its stem, keeping its extension; a name with no
+/// extension is never cut to one that reads as having one). `attachment`
+/// when nothing is left. The extension is still the sender's: write files under
 /// [`AttachmentVerification::file_name`] instead.
 pub fn display_file_name(file_name: &str) -> String {
     let name = sanitize_file_name(file_name);
     let (stem, extension) = split_extension(&name);
     match extension {
         Some(extension) => with_extension(stem, extension),
-        None => truncate_stem(
-            if name.is_empty() {
-                FALLBACK_STEM
-            } else {
-                &name
-            },
-            0,
-        )
-        .to_owned(),
+        None => {
+            let mut shown = truncate_stem(
+                if name.is_empty() {
+                    FALLBACK_STEM
+                } else {
+                    &name
+                },
+                0,
+            );
+            // A cut can end on what reads as an extension the name does not
+            // have (`….command` of `….command-notes`): cut that off too.
+            while let (stem, Some(_)) = split_extension(shown) {
+                shown = stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+            }
+            shown.to_owned()
+        }
     }
 }
 
@@ -304,8 +313,11 @@ fn handoff_extension<'a>(sniffed: &'a Sniffed, sender: Option<&'a str>) -> &'a s
     if let Some(sender) = sender {
         let names_kind = match sniffed.kind {
             // Unrecognized bytes keep a name unless it claims a kind the
-            // bytes would have been recognized as.
-            AttachmentKind::Unknown => !RECOGNIZED_EXTENSIONS.contains(&sender),
+            // bytes would have been recognized as, or one their signature
+            // names (an Ogg stream that is not audio keeps `.ogg`).
+            AttachmentKind::Unknown => {
+                sniffed.aliases.contains(&sender) || !RECOGNIZED_EXTENSIONS.contains(&sender)
+            }
             _ => sniffed.aliases.contains(&sender),
         };
         if names_kind || (sniffed.kind.can_carry_code() && RUNS_CODE_EXTENSIONS.contains(&sender)) {

@@ -471,6 +471,12 @@ fn verdicts_take_type_and_extension_from_the_bytes() {
     concatenated.extend(zip(&[("Evil.app/file", b"x")], b""));
     let macho = with_tail(&[0xCF, 0xFA, 0xED, 0xFE], 64);
     let binary = with_tail(&[0x00, 0x01, 0x02], 64);
+    let opus = ogg(b"OpusHead\x01\x02");
+    let vorbis = ogg(b"\x01vorbis\0\0\0\0");
+    let theora = ogg(b"\x80theora\x03\x02");
+    // An Ogg page in front of a disk image's trailer.
+    let mut ogg_dmg = with_tail(&theora, 4096);
+    ogg_dmg[4096 - 512..4096 - 508].copy_from_slice(b"koly");
     let text = b"plain words\n".to_vec();
     let apk_type = "application/vnd.android.package-archive";
     let cases: &[VerdictCase] = &[
@@ -689,6 +695,65 @@ fn verdicts_take_type_and_extension_from_the_bytes() {
             RunsCode,
             "profile.mobileconfig",
         ),
+        // Ogg Opus and Ogg Vorbis are both `Ogg`, but only Opus keeps
+        // `.opus`.
+        (
+            &opus,
+            "audio/ogg",
+            "voice.opus",
+            AttachmentKind::Ogg,
+            Matches,
+            Media,
+            "voice.opus",
+        ),
+        (
+            &vorbis,
+            "audio/ogg",
+            "recording.opus",
+            AttachmentKind::Ogg,
+            Matches,
+            Media,
+            "recording.ogg",
+        ),
+        // An Ogg stream that is not audio is not judged, but keeps an Ogg
+        // name; it still may not claim another recognized kind.
+        (
+            &theora,
+            "video/ogg",
+            "clip.ogg",
+            AttachmentKind::Unknown,
+            Unrecognized,
+            Document,
+            "clip.ogg",
+        ),
+        (
+            &theora,
+            "video/ogg",
+            "clip.oga",
+            AttachmentKind::Unknown,
+            Unrecognized,
+            Document,
+            "clip.oga",
+        ),
+        (
+            &theora,
+            "audio/ogg",
+            "clip.opus",
+            AttachmentKind::Unknown,
+            Unrecognized,
+            Document,
+            "clip.bin",
+        ),
+        // An Ogg head does not hide a disk image's trailer.
+        (
+            &ogg_dmg,
+            "video/ogg",
+            "clip.ogg",
+            AttachmentKind::Executable,
+            Differs,
+            RunsCode,
+            "clip.dmg",
+        ),
         // An image never keeps a name that runs.
         (
             &jpeg,
@@ -774,6 +839,18 @@ fn names_are_made_safe_to_show_and_to_write() {
         display_file_name(&"y".repeat(300)).len(),
         MAX_FILE_NAME_BYTES
     );
+    // A name with no extension is shown with none, wherever the cap cuts
+    // it: `….command` of `….command-notes` would read as one.
+    for pad in 100..=130 {
+        for suffix in [".command-notes", ".exe.command-notes"] {
+            let name = format!("{}{suffix}", "a".repeat(pad));
+            let shown = display_file_name(&name);
+            assert!(
+                shown.len() <= MAX_FILE_NAME_BYTES && split_extension(&shown).1.is_none(),
+                "{name:?} shown as {shown:?}"
+            );
+        }
+    }
     let jpeg = with_tail(&[0xFF, 0xD8, 0xFF], 64);
     let written = verify(&jpeg, "image/jpeg", &format!("{}.jpeg", "é".repeat(200))).file_name;
     assert!(written.len() <= MAX_FILE_NAME_BYTES && written.ends_with(".jpeg"));
