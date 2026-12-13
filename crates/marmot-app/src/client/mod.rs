@@ -1989,6 +1989,8 @@ impl AppClient {
         finish_maintenance_step(app_passes, marmot_observability::Outcome::Success);
         let session =
             self.maintenance_step(crate::RuntimePerformanceOperation::WorkerMaintenanceSession);
+        let pq_hold = self.post_quantum_push_hold();
+        self.runtime.set_post_quantum_upgrade_hold(pq_hold);
         let effects = boxed(|| self.runtime.run_due_maintenance_holding(&held)).await;
         finish_maintenance_step(
             session,

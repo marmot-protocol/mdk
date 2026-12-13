@@ -34,8 +34,8 @@ mod commands;
 mod deployment;
 pub use commands::user_blocks::{BlockListSnapshotFfi, BlockListSubscription, BlockedUserFfi};
 pub use deployment::{
-    MarmotDeploymentFfi, OpenRankingProviderFfi, RelayEventLimitFfi, marmot_deployment_neutral,
-    marmot_deployment_white_noise,
+    MarmotDeploymentFfi, OpenRankingProviderFfi, PushServerKemFfi, RelayEventLimitFfi,
+    marmot_deployment_neutral, marmot_deployment_white_noise,
 };
 // Public: `marmot-c` builds its `#[repr(C)]` mirrors from these modules so
 // the C ABI can never drift from the Swift/Kotlin surface.

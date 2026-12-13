@@ -1005,6 +1005,9 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// Which groups this device upgrades with an automatic `ReInit`
     /// (`runtime/reinit_auto_upgrade.rs`). The host sets it; off by default.
     reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers,
+    /// Why the host holds automatic upgrades to a post-quantum suite, if it
+    /// does (`runtime/reinit_auto_upgrade.rs`). In memory only.
+    post_quantum_upgrade_hold: Option<&'static str>,
     /// The latest received `kind 462` per group that this device owes a
     /// `kind 463` answer to. In memory only: the admin asks again.
     reinit_offers_owed: HashMap<GroupId, reinit_auto_upgrade::OwedReInitOffer>,
@@ -1153,6 +1156,7 @@ where
             account_devices_auto_activation: false,
             account_devices_activation_due: HashMap::new(),
             reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::default(),
+            post_quantum_upgrade_hold: None,
             reinit_offers_owed: HashMap::new(),
             reinit_phase2_owed,
             reinit_phase2_by_host: false,

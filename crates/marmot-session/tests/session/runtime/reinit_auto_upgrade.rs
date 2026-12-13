@@ -896,6 +896,62 @@ mod reinit_auto_upgrade {
         assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
     }
 
+    /// A host's post-quantum hold (mdk#4236) keeps a ready direct message on
+    /// its suite, and the next recheck after the hold lifts schedules it.
+    #[tokio::test]
+    async fn a_post_quantum_hold_keeps_a_ready_group_until_it_lifts() {
+        let mut fixture = upgradable_direct_message(V3Accounts::default()).await;
+        fixture
+            .alice
+            .runtime
+            .set_post_quantum_upgrade_hold(Some("push_v2_server_kem_missing"));
+        assert_no_upgrade(&mut fixture).await;
+
+        let group_id = fixture.group_id.clone();
+        fixture.alice.runtime.set_post_quantum_upgrade_hold(None);
+        let noticed = REINIT_START + 20 * REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+        assert_eq!(schedule.target_ciphersuite, REINIT_PQ_SUITE);
+    }
+
+    /// A held member (mdk#4236) leaves another admin's request toward a
+    /// post-quantum suite unanswered, so the group cannot be upgraded under
+    /// it; once the hold lifts, the admin's next request is answered.
+    #[tokio::test]
+    async fn a_held_member_does_not_offer_until_its_hold_lifts() {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+        let mut fixture = upgradable_direct_message(V3Accounts::default()).await;
+        fixture
+            .bob
+            .runtime
+            .set_post_quantum_upgrade_hold(Some("push_v2_server_kem_missing"));
+        let group_id = fixture.group_id.clone();
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.exchange().await;
+        fixture.run_at(noticed + REINIT_DELAY_SECS).await;
+        let (to_bob, _) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        fixture.run_at(noticed + 2 * REINIT_DELAY_SECS).await;
+        let (_, to_alice) = fixture.exchange().await;
+        assert!(to_alice.is_empty(), "held Bob sends no offer");
+        let schedule = fixture.alice.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::RequestOffers);
+
+        // Lifted: Alice asks again a day on, and Bob answers.
+        fixture.bob.runtime.set_post_quantum_upgrade_hold(None);
+        // `REINIT_OFFER_REREQUEST_SECS`, a day while the epoch holds.
+        let reasked = noticed + REINIT_DELAY_SECS + 24 * 60 * 60;
+        fixture.run_at(reasked).await;
+        let (to_bob, _) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+        fixture.run_at(reasked).await;
+        let (_, to_alice) = fixture.exchange().await;
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
+    }
+
     /// The countdown is durable: a device restarted mid-countdown keeps its
     /// due time and sends the request then, not a new delay later.
     #[tokio::test]

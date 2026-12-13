@@ -300,7 +300,8 @@ keychain service and relay event limits. Create one with `marmot_deployment_whit
 `marmot_deployment_free`; the client keeps its own copy. A NULL deployment returns `MARMOT_STATUS_NULL_POINTER`
 before anything opens. White Noise hosts pass `marmot_deployment_white_noise()`. The
 [shared contract](../marmot-uniffi/README.md#deployment) covers what neutral means, the keychain caveat and how
-`marmot_deployment_set_relay_event_limits` limits apply.
+`marmot_deployment_set_relay_event_limits` limits apply. C hosts keep the preset's push-server keys; there is no
+setter for them.
 
 For private integration fixtures, `marmot_client_new_with_options` accepts
 an explicit loopback relay policy and an optional host secret-store vtable.
