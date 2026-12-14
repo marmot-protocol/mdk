@@ -232,12 +232,27 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
             .windows(2)
             .any(|pair| pair == ["--user", "0:0"])
     }));
-    assert_eq!(
-        partition
-            .iter()
-            .filter(|command| command.purpose == "record_network_partition_peer_address")
-            .count(),
-        1
+    let inbound = partition
+        .iter()
+        .find(|command| command.purpose == "partition_network_inbound")
+        .unwrap();
+    let outbound = partition
+        .iter()
+        .find(|command| command.purpose == "partition_network_outbound")
+        .unwrap();
+    assert!(
+        inbound
+            .args
+            .windows(2)
+            .any(|pair| pair == ["-s", "{relay_ip}"]),
+        "inbound partition must match resolved numeric relay IP with NET_ADMIN only"
+    );
+    assert!(
+        outbound
+            .args
+            .windows(2)
+            .any(|pair| pair == ["-d", "{relay_ip}"]),
+        "outbound partition must match resolved numeric relay IP with NET_ADMIN only"
     );
     let heal = fault_commands(&plan, "heal");
     assert!(
@@ -249,7 +264,6 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
             .all(|command| command.success_exit_codes != [0, 1, 2])
     );
     for purpose in [
-        "reset_network_partition_peer_set",
         "reset_network_partition_chain",
         "partition_network_inbound",
         "partition_network_outbound",
@@ -275,7 +289,6 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
         "heal_outbound_network_partition",
         "flush_network_partition_chain",
         "remove_network_partition_chain",
-        "remove_network_partition_peer_set",
     ] {
         assert_eq!(
             heal.iter()
@@ -290,7 +303,6 @@ fn container_plan_covers_network_restart_disk_and_contention_without_shell() {
         "verify_inbound_partition_healed",
         "verify_outbound_partition_healed",
         "verify_network_partition_chain_removed",
-        "verify_network_partition_peer_set_removed",
     ] {
         assert_eq!(
             heal.iter()

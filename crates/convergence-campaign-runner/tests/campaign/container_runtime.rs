@@ -516,11 +516,81 @@ async fn mixed_classical_and_pq_containers_converge_on_classical_under_faults_an
 struct DockerResourcesGuard {
     network: String,
     containers: Vec<String>,
+    cleaned: bool,
+}
+
+#[cfg(feature = "test-policy-overrides")]
+impl DockerResourcesGuard {
+    async fn cleanup_and_verify(mut self) {
+        let budget = convergence_campaign_runner::INFRASTRUCTURE_COMMAND_TIMEOUT;
+        for container in &self.containers {
+            let output = tokio::time::timeout(
+                budget,
+                tokio::process::Command::new("docker")
+                    .args(["rm", "--force", container])
+                    .output(),
+            )
+            .await
+            .expect("docker rm timed out")
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() || stderr.contains("No such container"),
+                "failed to remove container {container}: {stderr}"
+            );
+            let inspect = tokio::time::timeout(
+                budget,
+                tokio::process::Command::new("docker")
+                    .args(["inspect", container])
+                    .output(),
+            )
+            .await
+            .expect("docker inspect timed out")
+            .unwrap();
+            assert!(
+                !inspect.status.success(),
+                "container {container} still exists after cleanup"
+            );
+        }
+        let output = tokio::time::timeout(
+            budget,
+            tokio::process::Command::new("docker")
+                .args(["network", "rm", &self.network])
+                .output(),
+        )
+        .await
+        .expect("docker network rm timed out")
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() || stderr.contains("not found"),
+            "failed to remove network {}: {stderr}",
+            self.network
+        );
+        let inspect = tokio::time::timeout(
+            budget,
+            tokio::process::Command::new("docker")
+                .args(["network", "inspect", &self.network])
+                .output(),
+        )
+        .await
+        .expect("docker network inspect timed out")
+        .unwrap();
+        assert!(
+            !inspect.status.success(),
+            "network {} still exists after cleanup",
+            self.network
+        );
+        self.cleaned = true;
+    }
 }
 
 #[cfg(feature = "test-policy-overrides")]
 impl Drop for DockerResourcesGuard {
     fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
         for container in &self.containers {
             let _ = std::process::Command::new("docker")
                 .args(["rm", "--force", container])
@@ -636,7 +706,7 @@ async fn rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor
     );
     let network = format!("{token}-net");
     let relay_name = format!("{token}-relay");
-    let _guard = DockerResourcesGuard {
+    let guard = DockerResourcesGuard {
         network: network.clone(),
         containers: vec![
             format!("{token}-bob-pq"),
@@ -645,6 +715,7 @@ async fn rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor
             format!("{token}-alice-phase1"),
             relay_name.clone(),
         ],
+        cleaned: false,
     };
 
     let status = tokio::process::Command::new("docker")
@@ -703,4 +774,5 @@ async fn rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor
         |participant, classical_only, phase| env.spawn(participant, classical_only, phase),
     )
     .await;
+    guard.cleanup_and_verify().await;
 }
