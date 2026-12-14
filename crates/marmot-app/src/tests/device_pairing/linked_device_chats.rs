@@ -2581,7 +2581,9 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
             .unwrap()
     );
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        // About three post-quantum rounds of five seconds each in a debug
+        // build; a loaded CI runner needs more than 30 s.
+        tokio::time::timeout(Duration::from_secs(90), async {
             while !joined(&target, &chats[1]) {
                 passes(&relay, &mut [&mut high, &mut target], 1).await;
                 for client in [&mut high.client, &mut target.client] {
