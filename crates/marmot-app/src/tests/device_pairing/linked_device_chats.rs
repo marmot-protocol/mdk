@@ -938,7 +938,10 @@ async fn await_account_departure(
     chat: &GroupId,
 ) {
     let mut bob_cursor = 0;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    // A post-quantum demotion and two leaves take about five rounds of
+    // several seconds each in a debug build (about 16 s alone); a loaded CI
+    // runner needs more than 30 s.
+    tokio::time::timeout(Duration::from_secs(90), async {
         loop {
             for device in [&mut *phone, &mut *laptop] {
                 deliver_new(&mut device.client, relay, &mut device.cursor).await;
