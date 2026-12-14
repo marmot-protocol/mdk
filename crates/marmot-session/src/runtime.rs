@@ -87,6 +87,17 @@ use crate::time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
 };
 
+/// Controls whether KeyPackage publication may stage fresh private material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyPackagePreparationMode {
+    /// Reuse a usable staged replacement, or stage fresh private material if
+    /// none is staged or the staged replacement is obsolete.
+    PrepareIfNeeded,
+    /// Publish only an already-staged, non-obsolete replacement; return
+    /// `Ok(None)` without staging fresh private material otherwise.
+    PreparedOnly,
+}
+
 mod account_devices_activation;
 mod device_roster;
 pub use device_roster::{DeviceRosterEdit, DeviceRosterEditBlocked, DeviceSelfReport};
@@ -2768,8 +2779,15 @@ where
         ciphersuite: u16,
         endpoints: Vec<TransportEndpoint>,
     ) -> AccountResult<KeyPackage> {
-        self.prepare_key_package_replacement_for(ciphersuite, endpoints, false)
-            .await
+        Ok(self
+            .prepare_key_package_replacement_for(
+                ciphersuite,
+                endpoints,
+                false,
+                KeyPackagePreparationMode::PrepareIfNeeded,
+            )
+            .await?
+            .expect("PrepareIfNeeded always stages a KeyPackage"))
     }
 
     /// [`Self::prepare_fresh_key_package`]. With `supersede_pending`, a
@@ -2781,12 +2799,15 @@ where
         endpoints: Vec<TransportEndpoint>,
         supersede_pending: bool,
     ) -> AccountResult<KeyPackage> {
-        self.prepare_key_package_replacement_for(
-            DEFAULT_CIPHERSUITE_ID,
-            endpoints,
-            supersede_pending,
-        )
-        .await
+        Ok(self
+            .prepare_key_package_replacement_for(
+                DEFAULT_CIPHERSUITE_ID,
+                endpoints,
+                supersede_pending,
+                KeyPackagePreparationMode::PrepareIfNeeded,
+            )
+            .await?
+            .expect("PrepareIfNeeded always stages a KeyPackage"))
     }
 
     async fn prepare_key_package_replacement_for(
@@ -2794,7 +2815,8 @@ where
         ciphersuite: u16,
         endpoints: Vec<TransportEndpoint>,
         supersede_pending: bool,
-    ) -> AccountResult<KeyPackage> {
+        mode: KeyPackagePreparationMode,
+    ) -> AccountResult<Option<KeyPackage>> {
         tracing::debug!(
             target: TRACE_TARGET,
             method = "prepare_fresh_key_package",
@@ -2803,13 +2825,34 @@ where
             "preparing fresh key package for later publication"
         );
         self.ensure_key_package_slot_not_withdrawn()?;
+        let now = self.wall_clock.now();
+        if mode == KeyPackagePreparationMode::PreparedOnly {
+            let usable = self
+                .session
+                .key_package_lifecycle_for(ciphersuite)?
+                .is_some_and(|lifecycle| {
+                    lifecycle
+                        .pending_replacement
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            !self.pending_replacement_obsolete_for(
+                                ciphersuite,
+                                &lifecycle,
+                                pending,
+                                now,
+                            )
+                        })
+                });
+            if !usable {
+                return Ok(None);
+            }
+        }
         // A KeyPackage staged while this device's tag signature key is due
         // would go out untagged once the key is set (mdk#2628 3.1d), so it
         // waits for the key, as publication waits for its announcement.
         if !self.device_tag_key_settled()? {
             return Err(AccountError::KeyPackageAnnouncementPending);
         }
-        let now = self.wall_clock.now();
         let (mut lifecycle, primary_slot_withdrawn_at) = if ciphersuite == DEFAULT_CIPHERSUITE_ID {
             let lifecycle = match self.session.key_package_lifecycle_for(ciphersuite)? {
                 Some(state) => state,
@@ -2866,6 +2909,9 @@ where
                     self.pending_replacement_obsolete_for(ciphersuite, &lifecycle, pending, now)
                 })
         {
+            if mode == KeyPackagePreparationMode::PreparedOnly {
+                return Ok(None);
+            }
             if endpoints.is_empty() {
                 return Err(crate::key_package::KeyPackagePublishError::unexposed(
                     "no KeyPackage publication endpoints are configured",
@@ -2961,16 +3007,27 @@ where
                 .put_key_package_lifecycle_for(ciphersuite, &lifecycle)?;
         }
 
-        Ok(lifecycle
-            .pending_replacement
-            .as_ref()
-            .expect("prepared replacement exists")
-            .key_package
-            .clone())
+        Ok(Some(
+            lifecycle
+                .pending_replacement
+                .as_ref()
+                .expect("prepared replacement exists")
+                .key_package
+                .clone(),
+        ))
     }
 
     pub async fn publish_fresh_key_package(&mut self) -> AccountResult<KeyPackage> {
         self.publish_fresh_key_package_for(DEFAULT_CIPHERSUITE_ID)
+            .await
+    }
+
+    /// Retry publication of an already-staged, non-obsolete primary KeyPackage
+    /// replacement without staging fresh private material. Returns `Ok(None)`
+    /// when no usable prepared replacement is staged (including if it expired
+    /// before preparation ran).
+    pub async fn publish_prepared_key_package(&mut self) -> AccountResult<Option<KeyPackage>> {
+        self.publish_prepared_key_package_for(DEFAULT_CIPHERSUITE_ID)
             .await
     }
 
@@ -2979,6 +3036,28 @@ where
         &mut self,
         ciphersuite: u16,
     ) -> AccountResult<KeyPackage> {
+        Ok(self
+            .publish_key_package_for_mode(ciphersuite, KeyPackagePreparationMode::PrepareIfNeeded)
+            .await?
+            .expect("PrepareIfNeeded always prepares a KeyPackage"))
+    }
+
+    /// Retry publication of an already-staged, non-obsolete KeyPackage
+    /// replacement for `ciphersuite` without staging fresh private material.
+    /// Returns `Ok(None)` when no usable prepared replacement is staged.
+    pub async fn publish_prepared_key_package_for(
+        &mut self,
+        ciphersuite: u16,
+    ) -> AccountResult<Option<KeyPackage>> {
+        self.publish_key_package_for_mode(ciphersuite, KeyPackagePreparationMode::PreparedOnly)
+            .await
+    }
+
+    async fn publish_key_package_for_mode(
+        &mut self,
+        ciphersuite: u16,
+        mode: KeyPackagePreparationMode,
+    ) -> AccountResult<Option<KeyPackage>> {
         tracing::debug!(
             target: TRACE_TARGET,
             method = "publish_fresh_key_package",
@@ -2989,12 +3068,18 @@ where
         let endpoints = self.routing.key_package_endpoints().to_vec();
         let mut supersede_pending = false;
         let (mut lifecycle, artifact, publication, receipt) = loop {
-            self.prepare_key_package_replacement_for(
-                ciphersuite,
-                endpoints.clone(),
-                supersede_pending,
-            )
-            .await?;
+            if self
+                .prepare_key_package_replacement_for(
+                    ciphersuite,
+                    endpoints.clone(),
+                    supersede_pending,
+                    mode,
+                )
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
             let mut lifecycle = self
                 .session
                 .key_package_lifecycle_for(ciphersuite)?
@@ -3047,6 +3132,7 @@ where
             // bundle per attempt. Paused maintenance only finishes prepared
             // work, so it leaves the replacement for resume.
             if error.artifact_unusable
+                && mode == KeyPackagePreparationMode::PrepareIfNeeded
                 && !self.maintenance_paused
                 && may_replace_unusable_artifact(&lifecycle)
             {
@@ -3201,7 +3287,7 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(suite, _), _| *suite != ciphersuite);
-        Ok(replacement.key_package)
+        Ok(Some(replacement.key_package))
     }
 
     pub fn key_package_maintenance_status(
@@ -3227,6 +3313,32 @@ where
         &self,
     ) -> AccountResult<cgka_engine::key_package::OwnedKeyPackages> {
         Ok(self.session.durably_owned_key_packages_with_validity()?)
+    }
+
+    /// Whether `ciphersuite` already has a non-obsolete prepared replacement
+    /// staged for publication retry, so retrying its exact bytes does not
+    /// prepare fresh private material while maintenance is paused.
+    pub fn has_prepared_key_package_replacement_for(
+        &self,
+        ciphersuite: u16,
+    ) -> AccountResult<bool> {
+        let now = self.wall_clock.now();
+        Ok(self
+            .session
+            .key_package_lifecycle_for(ciphersuite)?
+            .is_some_and(|lifecycle| {
+                lifecycle
+                    .pending_replacement
+                    .as_ref()
+                    .is_some_and(|pending| {
+                        !self.pending_replacement_obsolete_for(
+                            ciphersuite,
+                            &lifecycle,
+                            pending,
+                            now,
+                        )
+                    })
+            }))
     }
 
     /// Whether account activation owes a generator-policy upgrade. A pending
@@ -4565,26 +4677,19 @@ where
             // Paused maintenance may finish existing publication intent, but an
             // obsolete pending replacement requires fresh private material and
             // therefore waits for resume like every other new preparation.
-            let key_package_now = self.wall_clock.now();
-            let key_package_prepared = self
-                .session
-                .key_package_lifecycle_for(ciphersuite)?
-                .is_some_and(|lifecycle| {
-                    lifecycle
-                        .pending_replacement
-                        .as_ref()
-                        .is_some_and(|pending| {
-                            !self.pending_replacement_obsolete_for(
-                                ciphersuite,
-                                &lifecycle,
-                                pending,
-                                key_package_now,
-                            )
-                        })
-                });
+            let key_package_prepared =
+                self.has_prepared_key_package_replacement_for(ciphersuite)?;
             if key_package_due && (!self.maintenance_paused || key_package_prepared) {
                 let started = self.monotonic_clock.elapsed();
-                match self.publish_fresh_key_package_for(ciphersuite).await {
+                let mode = if self.maintenance_paused {
+                    KeyPackagePreparationMode::PreparedOnly
+                } else {
+                    KeyPackagePreparationMode::PrepareIfNeeded
+                };
+                match self.publish_key_package_for_mode(ciphersuite, mode).await {
+                    // The prepared replacement became obsolete before staging
+                    // ran while paused; leave fresh preparation for resume.
+                    Ok(None) => {}
                     // Nothing went out: the announcement/capability update
                     // above is not confirmed yet, and a later pass publishes.
                     Err(AccountError::KeyPackageAnnouncementPending) => tracing::debug!(
