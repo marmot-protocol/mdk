@@ -472,40 +472,12 @@ mod tests {
         assert_eq!(url_of("[x](npub1qqqqqq)"), "npub1qqqqqq");
     }
 
-    /// The verdict for `[label](destination)` with a plain-text label. The
-    /// parser turns a label that starts with a bare URL into an autolink that
-    /// runs on through `](` (a separate parser bug), so URL-shaped labels are
-    /// built directly.
-    fn labelled(label: &str, destination: &str) -> LinkVerdict {
-        markdown_link_verdict(
-            destination,
-            marmot_markdown::classify_link_destination(destination),
-            &[Inline::Text(label.into())],
-        )
-    }
-
-    fn labelled_reasons(label: &str, destination: &str) -> Vec<LinkConfirmationReason> {
-        match labelled(label, destination) {
-            LinkVerdict::External {
-                confirmation_reasons,
-                ..
-            } => confirmation_reasons,
-            other => panic!("[{label}]({destination}) is not external: {other:?}"),
-        }
-    }
-
     /// The worm that spread through Primal hid a script behind a `//https://`
     /// comment so the link read as a web address.
     #[test]
     fn javascript_with_an_embedded_https_url_stays_inert() {
-        assert_eq!(
-            labelled(
-                "https://primal.net",
-                "javascript:fetch(1)//https://primal.net"
-            ),
-            LinkVerdict::Inert
-        );
         for markdown in [
+            "[https://primal.net](javascript:fetch(1)//https://primal.net)",
             "<javascript:fetch(1)//https://primal.net>",
             "[x]( JavaScript:fetch(1)//https://primal.net)",
         ] {
@@ -525,16 +497,13 @@ mod tests {
             "[`example.com`](https://example.com)",
             "[example.com](http://example.com)",
             "[alice@example.com](mailto:alice@example.com)",
+            "[https://example.com/a](https://example.com/a)",
+            "[HTTPS://Example.COM](https://example.com/)",
+            "[ https://example.com/a?b ](https://example.com/a?b)",
+            "[www.example.com](https://www.example.com)",
+            "[mailto:alice@example.com](mailto:alice@example.com)",
         ] {
             assert_eq!(reasons(markdown), [], "{markdown}");
-        }
-        for (label, destination) in [
-            ("https://example.com/a", "https://example.com/a"),
-            ("HTTPS://Example.COM", "https://example.com/"),
-            (" https://example.com/a?b ", "https://example.com/a?b"),
-            ("mailto:alice@example.com", "mailto:alice@example.com"),
-        ] {
-            assert_eq!(labelled_reasons(label, destination), [], "{label}");
         }
     }
 
@@ -552,20 +521,13 @@ mod tests {
             "[<t:1791280800>](https://example.com)",
             "[Contact us](mailto:alice@example.com)",
             "[](https://example.com)",
+            "[http://example.com](https://example.com)",
+            "[https://good.example](https://evil.example)",
+            "[www.good.example](https://evil.example)",
+            "[https://example.com/a](https://example.com/a?b)",
+            "[https://exa\tmple.com](https://example.com)",
         ] {
             assert_eq!(reasons(markdown), [LabelNotUrl], "{markdown}");
-        }
-        for (label, destination) in [
-            ("http://example.com", "https://example.com"),
-            ("https://good.example", "https://evil.example"),
-            ("https://example.com/a", "https://example.com/a?b"),
-            ("https://exa\tmple.com", "https://example.com"),
-        ] {
-            assert_eq!(
-                labelled_reasons(label, destination),
-                [LabelNotUrl],
-                "{label}"
-            );
         }
     }
 

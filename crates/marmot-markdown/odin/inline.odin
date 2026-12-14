@@ -443,6 +443,16 @@ inline_close :: proc(
 	ds^[op].active = false; inline_bracket_state(ds^[:], last, count)
 	return i, false
 }
+inline_flatten_autolinks :: proc(items: []Inline) {
+	for &item in items {
+		#partial switch item.tag {
+		case .Autolink:
+			item = Inline{tag = .Text, text = item.text}
+		case .Emph, .Strong, .Strikethrough:
+			inline_flatten_autolinks(item.children)
+		}
+	}
+}
 inline_absorb :: proc(
 	out: ^[dynamic]Inline,
 	ds: ^[dynamic]InlineDelim,
@@ -457,6 +467,7 @@ inline_absorb :: proc(
 	owned: [dynamic]Inline; non_zero_reserve(&owned, len(children)); push(&owned, ..children)
 	resize(out, d.out_pos)
 	tag: InlineKind = .Link; if d.kind == '!' {tag = .Image}
+	if tag == .Link {inline_flatten_autolinks(owned[:])}
 	push(
 		out,
 		Inline {
@@ -617,8 +628,13 @@ inline_bare :: proc(s: string, i: int) -> (Inline, int, bool) {
 	if !left_boundary_ok(s, i) || (i > 0 && s[i - 1] == '<') {return {}, i, false}
 	n, kind := inline_bare_prefix(s[i:len(s)])
 	if n == 0 {return {}, i, false}
-	start := i + n; j := start; opens, closes := 0, 0
+	start := i + n; j := start; opens, closes, sq_depth := 0, 0, 0
 	for j < len(s) && s[j] > 32 && s[j] != 127 && s[j] != '<' && s[j] != '>' {
+		if s[j] == '[' {sq_depth += 1}
+		if s[j] == ']' {
+			if sq_depth == 0 {break}
+			sq_depth -= 1
+		}
 		if s[j] == '(' {opens += 1}; if s[j] == ')' {closes += 1}; j += 1
 	}
 	for j > start {
