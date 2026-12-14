@@ -135,13 +135,17 @@ promote a verified RC directly via `.github/workflows/promote-release.yml` (`jus
   Breaking changes target `0.(X+1).0-rc.N`; compatible changes target `0.X.(Y+1)-rc.N`. Counter `N` (`>= 1`) increments
   monotonically across all tracks and deleted tag names are never reused. No version change is committed on
   `master` for an RC.
-- **Four-gate publication (all or none).** `simulator-nightly` and `convergence-hardening` run first on the exact
-  `origin/canary` commit before acquiring the shared macOS `release-lane`. Once both verification gates pass, `MarmotKit`
-  and `Marmot C` build in parallel and stage verified draft pre-releases (`<track>-v<rc>`). The `publish`
-  job runs ONLY when all four gates succeed, publishing both immutable pre-releases (`make_latest: false`) before
-  advancing `rc-meta`. If a build or gate fails before `publish` starts, `cleanup-drafts` drops unpublished drafts so
-  retries start clean; if `publish` fails mid-way, remaining drafts are preserved so re-running `publish` resumes
-  atomically.
+- **Publication gates.** `simulator-nightly` and `convergence-hardening` run on the exact `origin/canary` commit
+  before acquiring the shared macOS `release-lane`. MarmotKit and Marmot C then build in parallel and stage draft
+  pre-releases. After the C bundle is ready, the upgrade gate pins the latest published Stable and uses the candidate
+  Linux library to open its encrypted accounts. It checks queued delivery, sealed and unsealed Welcomes, and a commit
+  the relay stored without acknowledging it to the writer. The publish job requires the upgrade result for the exact
+  draft C archive before publishing both pre-releases and advancing `rc-meta`.
+  The unsealed Welcome case uses a loopback NIP-46 signer. If the candidate asks for new permissions, the fixture
+  approves them through the public signer API without replacing the stored pairing or retrying the invitation.
+- **Failed publication.** If a gate or build fails before publication starts, `cleanup-drafts` drops unpublished
+  drafts. Start a new workflow run after cleanup. If publication fails partway through, rerun the publish job;
+  the remaining drafts stay in place.
 - **`rc-meta` branch.** After publishing, `rc_release.py publish` writes a GitHub-signed commit to the orphan `rc-meta`
   branch containing `rc/latest.json`, `rc/signature_delta.json`, `rc/impact_report.json`, `rc/integration-notes.md`, and
   `rc/releases/<rc_version>.json`. Client repositories consume `rc/latest.json` and `rc/signature_delta.json` for
@@ -159,6 +163,25 @@ Rehearse with a manual dispatch; a publishing dispatch must run from `master`:
 gh workflow run rc-releases.yml --ref master -f dry_run=true     # plan, 3-layer impact report, and signature delta only
 gh workflow run rc-releases.yml --ref master -f build_only=true  # build both tracks without hardening gates or publish
 ```
+
+To rerun an upgrade case, download `upgrade-inputs.json` from the run's `rc-upgrade` artifact and get the matching Stable
+and candidate Linux C bundles with their `.sha256` files. Use the workflow run's revision.
+Select `queued-send`, `owed-welcome`, `owed-unsealed-welcome`, or `unsettled-commit`:
+
+```sh
+python3 scripts/rc_release.py verify-upgrade-inputs \
+  --upgrade-inputs "$PLAN/upgrade-inputs.json" --stable-bundle "$STABLE_BUNDLE" --candidate-bundle "$CANDIDATE_BUNDLE"
+cargo build --locked -p convergence-campaign-runner --bin cgka-conformance-relay
+python3 -m venv "$VENV"
+"$VENV/bin/python" -m pip install websockets==15.0.1 nostr-sdk==0.44.0
+RUST_MIN_STACK=4194304 "$VENV/bin/python" scripts/rc-upgrade/run.py \
+  --stable-bundle "$STABLE_BUNDLE" --candidate-bundle "$CANDIDATE_BUNDLE" \
+  --stable-sha "$STABLE_SHA" --candidate-sha "$CANDIDATE_SHA" \
+  --relay-bin target/debug/cgka-conformance-relay --evidence "$EVIDENCE" --case owed-welcome
+```
+
+Use the two SHAs from `upgrade-inputs.json` and a new path for `$EVIDENCE`. Omit `--case` to run every case and
+control. A filtered result cannot authorize publication. The workflow uploads only the sanitized verdict.
 
 ### One-click Stable promotion
 

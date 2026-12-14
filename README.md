@@ -311,10 +311,9 @@ The root and crate `CHANGELOG.md` files list changes by release. Changes not yet
 `changelog.d/`, one Markdown file per change, so pull requests never edit the same changelog lines. The release PR folds
 them into `CHANGELOG.md` with `just changelog-release <version>`; `just changelog-gate` checks them.
 
-SemVer Release Candidates such as `marmotkit-v0.20.0-rc.1` are built every day from the verified `canary` branch tip
-once `simulator-nightly`, `convergence-hardening`, and both binding tracks pass, publishing `rc/latest.json` and
-`rc/signature_delta.json` on `rc-meta`. Promote a verified RC to a formal Stable cohort with
-`just promote-rc <rc-version>`. See [daily release candidates](release.md#daily-release-candidates).
+Daily release candidates are built from the verified `canary` tip. Publication requires simulator and convergence
+checks, both binding tracks, and a recovery test that opens a Stable account with the candidate. Promote a
+verified RC with `just promote-rc <rc-version>`. See [daily release candidates](release.md#daily-release-candidates).
 
 ## License
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -740,15 +741,25 @@ class RcReleasePolicyTests(unittest.TestCase):
         })
         self.assertEqual([run["id"] for run in busy], [1, 3, 7])
 
-    def test_rc_workflow_gates_publish_on_all_four_parallel_lanes_and_owns_concurrency(self):
+    def test_rc_workflow_requires_tracks_and_all_gates_before_publish_and_owns_concurrency(self):
         workflow = (ROOT / ".github/workflows/rc-releases.yml").read_text()
         self.assertIn(
-            "    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc]\n",
+            "    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, stable-upgrade]\n",
             workflow,
         )
         self.assertIn("needs.lane.outputs.lane_free == 'true'", workflow)
         self.assertIn("needs.simulator-nightly.result == 'success'", workflow)
         self.assertIn("needs.convergence-hardening.result == 'success'", workflow)
+        upgrade_job = workflow.split("\n  stable-upgrade:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        publish_job = workflow.split("\n  publish:\n", 1)[1].split("\n  cleanup-drafts:\n", 1)[0]
+        self.assertIn("    needs: [plan, marmotc]\n", upgrade_job)
+        self.assertIn("    if: success() && !inputs.build_only && !inputs.dry_run\n", upgrade_job)
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n", upgrade_job)
+        self.assertIn("          name: marmot-c-linux\n", upgrade_job)
+        self.assertLess(upgrade_job.index("pin-upgrade-inputs"), upgrade_job.index("gh release download"))
+        self.assertNotIn("pin-upgrade-inputs", workflow.split("\n  stable-upgrade:\n", 1)[0])
+        self.assertIn('--upgrade-inputs "$RUNNER_TEMP/rc-upgrade/upgrade-inputs.json"', publish_job)
+        self.assertIn("needs.stable-upgrade.result == 'success'", publish_job)
         # Hardening/simulator gates run before acquiring the shared macOS release lane.
         self.assertIn("    needs: [plan, simulator-nightly, convergence-hardening]\n", workflow)
         self.assertEqual(workflow.count("    if: success() && needs.lane.outputs.lane_free == 'true'\n"), 2)
@@ -759,6 +770,7 @@ class RcReleasePolicyTests(unittest.TestCase):
         # cleanup-drafts runs only when publish was skipped, never deleting drafts after publish starts.
         cleanup_block = workflow.split("\n  cleanup-drafts:\n", 1)[1].split("\n  retention:\n", 1)[0]
         self.assertIn("needs.publish.result == 'skipped'", cleanup_block)
+        self.assertIn("marmotkit, marmotc, stable-upgrade, publish]\n", cleanup_block)
         # Never gate runner.temp uploads with hashFiles() (which only matches GITHUB_WORKSPACE).
         self.assertNotIn("hashFiles(", workflow)
         self.assertIn("uses: ./.github/workflows/simulator-nightly.yml", workflow)
@@ -976,6 +988,7 @@ class FakeRcGitHub:
     """In-memory stand-in for the GitHub calls that publish_rc makes."""
 
     SHA = "a" * 40
+    C_ARCHIVE_SHA = "c" * 64
 
     def __init__(self, version: str, *, verified: bool = True):
         self.repository = "o/r"
@@ -995,6 +1008,13 @@ class FakeRcGitHub:
                 "prerelease": True, "target_commitish": self.SHA, "immutable": False,
                 "assets": [{"name": f"{prefix}.zip", "size": 1, "digest": "sha256:" + "c" * 64}],
             }
+        archive = f"marmot-c-linux-x86_64-{version}.zip"
+        checksum = f"{self.C_ARCHIVE_SHA}  {archive}\n".encode("ascii")
+        self.releases[f"marmotc-v{version}"]["assets"] = [
+            {"name": archive, "size": 1, "digest": f"sha256:{self.C_ARCHIVE_SHA}"},
+            {"name": f"{archive}.sha256", "size": len(checksum),
+             "digest": f"sha256:{hashlib.sha256(checksum).hexdigest()}"},
+        ]
 
     def repo(self, suffix):
         return f"repos/o/r/{suffix}"
@@ -1071,12 +1091,82 @@ class RcPublishTests(unittest.TestCase):
     VERSION = "0.20.0-rc.1"
     DAY = dt.date(2026, 11, 26)
 
+    def setUp(self):
+        stable = {"version": "0.19.0", "sha": "b" * 40, "bundle_sha256": "d" * 64}
+        candidate = {"version": self.VERSION, "sha": FakeRcGitHub.SHA}
+        self.upgrade_inputs = {
+            "stable": {**stable, "checksum_sha256": "e" * 64},
+            "candidate": {**candidate, "workspace_version": "0.20.0-dev"},
+        }
+        self.upgrade_evidence = {
+            "schema": 1, "status": "passed",
+            "stable": stable,
+            "candidate": {**candidate, "bundle_sha256": FakeRcGitHub.C_ARCHIVE_SHA},
+            "results": [
+                {"case": case, "mode": mode, "status": "passed"}
+                for case in ("queued-send", "owed-welcome", "owed-unsealed-welcome", "unsettled-commit")
+                for mode in ("upgrade", "same-version")
+            ] + [{"case": "owed-welcome", "mode": "resume-disabled", "status": "rejected"}],
+        }
+
     def publish(self, gh, *, impact=None, delta=None, notes=None):
         with unittest.mock.patch.object(rc_release.time, "sleep"):
             return rc_release.publish_rc(
                 gh, self.VERSION, FakeRcGitHub.SHA, "https://run",
+                upgrade_inputs=self.upgrade_inputs, upgrade_evidence=self.upgrade_evidence,
                 impact_report=impact, signature_delta=delta, integration_notes=notes, today=self.DAY,
             )
+
+    def test_incomplete_or_unbound_upgrade_verdict_publishes_nothing(self):
+        for field, key, replacement, message in (
+            ("status", None, "failed", "verdict did not pass"),
+            ("results", 4, {"case": "owed-unsealed-welcome", "mode": "upgrade", "status": "skipped"},
+             "does not cover every required case"),
+            ("stable", "bundle_sha256", "f" * 64, "does not match the pinned stable archive"),
+            ("candidate", "sha", "f" * 40, "does not match the planned candidate version and SHA"),
+            ("candidate", "bundle_sha256", "f" * 64, "release assets do not match the tested candidate archive"),
+        ):
+            with self.subTest(field=field, key=key):
+                gh = FakeRcGitHub(self.VERSION)
+                target, index = (self.upgrade_evidence, field) if key is None else (self.upgrade_evidence[field], key)
+                old, target[index] = target[index], replacement
+                try:
+                    with self.assertRaisesRegex(rc_release.ReleaseError, message):
+                        self.publish(gh)
+                finally:
+                    target[index] = old
+                self.assertEqual(gh.tags, {})
+                self.assertIsNone(gh.read_latest_rc())
+
+    def test_publish_rechecks_the_c_draft_after_publishing_marmotkit(self):
+        gh = FakeRcGitHub(self.VERSION)
+        c_tag = f"marmotc-v{self.VERSION}"
+        c_draft = gh.releases[c_tag]
+        replacement = {**c_draft, "assets": [
+            {**c_draft["assets"][0], "digest": "sha256:" + "f" * 64}, c_draft["assets"][1],
+        ]}
+        get = gh.get
+
+        def substitute_c_draft(path, **kwargs):
+            if path == gh.repo(f"releases/{c_draft['id']}"):
+                return replacement
+            return get(path, **kwargs)
+
+        with (
+            unittest.mock.patch.object(gh, "get", side_effect=substitute_c_draft),
+            self.assertRaisesRegex(rc_release.ReleaseError, "release assets do not match the tested candidate archive"),
+        ):
+            self.publish(gh)
+        self.assertEqual(gh.tags, {f"marmotkit-v{self.VERSION}": FakeRcGitHub.SHA})
+        self.assertIsNone(gh.read_latest_rc())
+
+    def test_substituted_staged_checksum_publishes_nothing(self):
+        gh = FakeRcGitHub(self.VERSION)
+        gh.releases["marmotc-v" + self.VERSION]["assets"][1]["digest"] = "sha256:" + "f" * 64
+        with self.assertRaisesRegex(rc_release.ReleaseError, "release assets do not match the tested candidate archive"):
+            self.publish(gh)
+        self.assertEqual(gh.tags, {})
+        self.assertIsNone(gh.read_latest_rc())
 
     def test_publishes_both_tracks_then_rc_meta_files_on_orphan_branch(self):
         gh = FakeRcGitHub(self.VERSION)
@@ -1119,8 +1209,7 @@ class RcPublishTests(unittest.TestCase):
         with self.assertRaisesRegex(rc_release.ReleaseError, "Published so far: marmotkit-v"):
             self.publish(gh)
         self.assertEqual(gh.read_latest_rc(), {"version": "0.19.1-rc.1"})
-        # Workflow cleanup-drafts runs after publish fails: since marmotkit is already
-        # published, cleanup MUST preserve marmotc draft so re-run resumes.
+        self.assertTrue(gh.releases["marmotkit-v" + self.VERSION]["immutable"])
         self.assertEqual(rc_release.cleanup_unpublished_drafts(gh, self.VERSION), [])
         self.publish(gh)
         self.assertTrue(all(not r["draft"] for r in gh.releases.values()))
@@ -1165,12 +1254,13 @@ class RcPublishTests(unittest.TestCase):
             {"name": lane, "status": "completed", "conclusion": "success"},
             {"name": "MarmotKit / Build Apple libraries", "status": "in_progress", "conclusion": None},
         ]))
-        # Once all packaging tracks finish, publish/retention on Ubuntu do not hold the macOS lane.
+        # Once packaging finishes, the Ubuntu upgrade gate and publish do not hold the macOS lane.
         self.assertFalse(building([
             {"name": lane, "status": "completed", "conclusion": "success"},
             {"name": "MarmotKit / Create GitHub release", "status": "completed", "conclusion": "success"},
             {"name": "Marmot C / Publish Marmot C", "status": "completed", "conclusion": "success"},
-            {"name": "Publish SemVer RC and rc-meta", "status": "in_progress", "conclusion": None},
+            {"name": "Stable-to-candidate upgrade gate", "status": "in_progress", "conclusion": None},
+            {"name": "Publish SemVer RC and rc-meta", "status": "queued", "conclusion": None},
         ]))
         workflow = (ROOT / ".github/workflows/rc-releases.yml").read_text()
         self.assertIn(f"    name: {lane}\n", workflow)
