@@ -490,6 +490,13 @@ pub enum MarmotEvent {
         account_id_hex: *mut c_char,
         account_label: *mut c_char,
     },
+    /// The account's consent-pending external ratchet-tree invites may have
+    /// changed; re-read `marmot_pending_external_tree_invites`. Carries no
+    /// host, sender, or group identities, and may fire with no visible change.
+    PendingExternalTreeInvitesChanged {
+        account_id_hex: *mut c_char,
+        account_label: *mut c_char,
+    },
 }
 
 impl From<MarmotEventFfi> for MarmotEvent {
@@ -644,6 +651,13 @@ impl From<MarmotEventFfi> for MarmotEvent {
                 account_id_hex: owned_c_string(account_id_hex),
                 account_label: owned_c_string(account_label),
             },
+            F::PendingExternalTreeInvitesChanged {
+                account_id_hex,
+                account_label,
+            } => Self::PendingExternalTreeInvitesChanged {
+                account_id_hex: owned_c_string(account_id_hex),
+                account_label: owned_c_string(account_label),
+            },
             F::DeviceLinkChanged {
                 account_id_hex,
                 account_label,
@@ -737,6 +751,10 @@ impl CFree for MarmotEvent {
                     account_label,
                 }
                 | Self::PeerPqKeyAlertsChanged {
+                    account_id_hex,
+                    account_label,
+                }
+                | Self::PendingExternalTreeInvitesChanged {
                     account_id_hex,
                     account_label,
                 }

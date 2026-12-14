@@ -111,8 +111,12 @@ pub(crate) mod ratchet_tree_custody;
 pub(crate) use ratchet_tree_custody::RatchetTreeCustodyOutcome;
 pub(crate) mod ratchet_tree_receive;
 pub(crate) use ratchet_tree_receive::{
-    ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult, PreparedConfirmRejoinFetch,
-    PreparedConfirmRejoinFinish, RatchetTreeFetchOutcome,
+    AcceptExternalTreeInviteStep, ConfirmRejoinStep, DeferredRatchetTreeWelcomeResult,
+    PreparedAcceptExternalTreeInviteFetch, PreparedAcceptExternalTreeInviteFinish,
+    PreparedConfirmRejoinFetch, PreparedConfirmRejoinFinish, RatchetTreeFetchOutcome,
+};
+pub use ratchet_tree_receive::{
+    ExternalTreeInviteAcceptOutcome, ExternalTreeInviteHost, PendingExternalTreeInvite,
 };
 pub(crate) mod read_state;
 mod receipts;
@@ -1317,6 +1321,11 @@ pub struct AppClient {
     /// confirmation or a dismissal. The same seams drain it into one
     /// `PeerPqKeyAlertsChanged` (mdk#4157).
     pub(crate) peer_pq_key_alerts_changed: bool,
+    /// Consent-pending external ratchet-tree invites may have changed since
+    /// hosts last heard: a Welcome arrived with external-only locators, was
+    /// promoted, accepted, declined, or expired. Drained into one
+    /// `PendingExternalTreeInvitesChanged` (mdk#4312).
+    pub(crate) pending_external_tree_invites_changed: bool,
     /// Whether this client forgot the post-quantum keys of the scanned
     /// groups that ended before it opened (marmot#562).
     pub(crate) ended_pq_key_groups_swept: bool,

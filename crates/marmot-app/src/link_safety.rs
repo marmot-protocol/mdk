@@ -321,7 +321,7 @@ fn is_public_domain(domain: &str) -> bool {
         && !domain.ends_with(".home.arpa")
 }
 
-fn display_host(host: &Host<String>) -> LinkDisplayHost {
+pub(crate) fn display_host(host: &Host<String>) -> LinkDisplayHost {
     let ascii = host.to_string();
     let unicode = match host {
         Host::Domain(domain) => url::quirks::domain_to_unicode(domain)

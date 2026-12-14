@@ -273,6 +273,9 @@ pub use cgka_traits::{
 pub use client::AppClient;
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use client::AppClient;
+pub use client::{
+    ExternalTreeInviteAcceptOutcome, ExternalTreeInviteHost, PendingExternalTreeInvite,
+};
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -2825,6 +2828,7 @@ impl MarmotApp {
             observed_account_slot_ciphersuites: Default::default(),
             compromise_warning_changed: true,
             peer_pq_key_alerts_changed: false,
+            pending_external_tree_invites_changed: false,
             ended_pq_key_groups_swept: false,
             compromise_warning_gather_due: true,
             device_link_changed: true,

@@ -2384,6 +2384,53 @@ impl AccountManager {
         account_worker_response(response).await
     }
 
+    pub async fn pending_external_tree_invites(
+        &self,
+        account_ref: &str,
+    ) -> Result<Vec<crate::PendingExternalTreeInvite>, AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::PendingExternalTreeInvites { respond })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
+    pub async fn accept_external_tree_invite(
+        &self,
+        account_ref: &str,
+        delivery_id_hex: &str,
+    ) -> Result<crate::ExternalTreeInviteAcceptOutcome, AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::AcceptExternalTreeInvite {
+                delivery_id_hex: delivery_id_hex.to_owned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
+    pub async fn decline_external_tree_invite(
+        &self,
+        account_ref: &str,
+        delivery_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        let command = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        command
+            .send(AccountWorkerCommand::DeclineExternalTreeInvite {
+                delivery_id_hex: delivery_id_hex.to_owned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub async fn accept_group_invite(
         &self,
         account_ref: &str,

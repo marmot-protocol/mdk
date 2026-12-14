@@ -14,11 +14,12 @@ use crate::conversions::{
     AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppExpiredInvitationFfi, AppGroupMemberIdsFfi,
     AppGroupMemberRecordFfi, AppGroupMlsStateFfi, AppGroupRecordFfi, AppInvitePlanFfi,
     AppQuarantinedGroupFfi, DetailedGroupCreationResultFfi, DisbandRequestFfi,
-    GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupConversationSnapshotFfi,
-    GroupCreationResultFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi, GroupInviteResultFfi,
-    GroupMaintenanceStatusFfi, GroupManagementStateFfi, GroupMemberActionStateFfi,
-    GroupMutationResultFfi, GroupRosterFfi, InviteMembersResultFfi, InviteMembersWithPlanResultFfi,
-    KeyPackageMaintenanceStatusFfi, MaintenanceRunSummaryFfi, MemberRefFfi,
+    ExternalTreeInviteAcceptOutcomeFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi,
+    GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
+    GroupInviteDeclineResultFfi, GroupInviteResultFfi, GroupMaintenanceStatusFfi,
+    GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMutationResultFfi, GroupRosterFfi,
+    InviteMembersResultFfi, InviteMembersWithPlanResultFfi, KeyPackageMaintenanceStatusFfi,
+    MaintenanceRunSummaryFfi, MemberRefFfi, PendingExternalTreeInviteFfi,
     PeriodicMaintenancePolicyFfi, SendSummaryFfi, group_conversation_snapshot_ffi,
     group_details_from_conversation_snapshot_ffi, group_id_from_hex, group_management_state_ffi,
     group_roster_ffi, normalize_member_ref_ffi,
@@ -1393,6 +1394,52 @@ impl Marmot {
         Ok(self
             .runtime
             .decline_group_rejoin(&account_ref, &welcome_id)
+            .await?)
+    }
+
+    /// List incoming invites whose external ratchet tree is hosted only outside
+    /// the deployment's media servers and therefore await explicit user consent
+    /// before any external host is contacted. Refresh on
+    /// `PendingExternalTreeInvitesChanged`.
+    pub async fn pending_external_tree_invites(
+        &self,
+        account_ref: String,
+    ) -> Result<Vec<PendingExternalTreeInviteFfi>, MarmotKitError> {
+        Ok(self
+            .runtime
+            .pending_external_tree_invites(&account_ref)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Consent to fetch the external ratchet tree for `delivery_id_hex` from
+    /// its external host(s) and complete the MLS join. Call only after showing
+    /// the invite's `external_hosts` and warning that group metadata cannot be
+    /// MLS-authenticated until the fetch succeeds.
+    pub async fn accept_external_tree_invite(
+        &self,
+        account_ref: String,
+        delivery_id_hex: String,
+    ) -> Result<ExternalTreeInviteAcceptOutcomeFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .accept_external_tree_invite(&account_ref, &delivery_id_hex)
+            .await?
+            .into())
+    }
+
+    /// Decline a consent-pending external ratchet-tree invite without
+    /// contacting any external host or consuming any KeyPackage.
+    pub async fn decline_external_tree_invite(
+        &self,
+        account_ref: String,
+        delivery_id_hex: String,
+    ) -> Result<bool, MarmotKitError> {
+        Ok(self
+            .runtime
+            .decline_external_tree_invite(&account_ref, &delivery_id_hex)
             .await?)
     }
 

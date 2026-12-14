@@ -3028,6 +3028,18 @@ impl<S: StorageProvider> Engine<S> {
                 }
             }
         }
+        let unverified_group_profile = crate::app_components::app_component_bytes_of_extensions(
+            group_context_exts,
+            cgka_traits::app_components::GROUP_PROFILE_COMPONENT_ID,
+        )
+        .and_then(|bytes| crate::app_components::decode_group_profile(bytes).ok());
+        let (unverified_group_name, unverified_group_description) = match unverified_group_profile {
+            Some((name, description)) => (
+                (!name.is_empty()).then_some(name),
+                (!description.is_empty()).then_some(description),
+            ),
+            None => (None, None),
+        };
         let exported = processed
             .export_secret(
                 &self.crypto,
@@ -3044,6 +3056,8 @@ impl<S: StorageProvider> Engine<S> {
             tree_key,
             consumed_key_package_ref,
             reinit_predecessor: reinit.map(|reinit| reinit.predecessor.clone()),
+            unverified_group_name,
+            unverified_group_description,
         })
     }
 
@@ -5215,6 +5229,12 @@ pub enum RatchetTreeFetchInspection {
         consumed_key_package_ref: Vec<u8>,
         /// The group a `ReInit` Welcome succeeds; `None` for any other Welcome.
         reinit_predecessor: Option<GroupId>,
+        /// Unverified group name decoded from `GroupContext`'s `marmot.group.profile.v1`
+        /// before the ratchet tree is fetched and MLS-authenticated.
+        unverified_group_name: Option<String>,
+        /// Unverified group description decoded from `GroupContext`'s `marmot.group.profile.v1`
+        /// before the ratchet tree is fetched and MLS-authenticated.
+        unverified_group_description: Option<String>,
     },
     /// This wrapper or Welcome content has already been settled.
     AlreadyProcessed { not_addressed_to_this_device: bool },

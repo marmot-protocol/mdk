@@ -20,6 +20,7 @@ per feature.
 - [NIP-46 accounts](#nip-46-accounts)
 - Feature notes: [runtime construction](#runtime-construction),
   [device groups](#device-groups), [peer key alerts](#peer-key-alerts),
+  [external ratchet-tree invite consent](#external-ratchet-tree-invite-consent),
   [discarding a failed send](#discarding-a-failed-send), [local sends](#local-sends),
   [attachment handoff leases](#attachment-handoff-leases), [attachment storage](#attachment-storage),
   [custom reaction artwork](#custom-reaction-artwork), [sticker pack sharing](#sticker-pack-sharing),
@@ -802,6 +803,10 @@ alerts as an owned `MarmotPeerPqKeyAlertList`; free it with `marmot_peer_pq_key_
 `marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED`. `marmot_confirm_peer_pq_key` accepts
 the key seen, adding it to the account's pinned keys; `marmot_dismiss_peer_pq_key_alert` hides the alert and keeps the
 pins. Re-read on `MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#peer-key-alerts).
+
+## External ratchet-tree invite consent
+
+`marmot_pending_external_tree_invites` blocks on the account worker, performs no network I/O, and writes an owned `MarmotPendingExternalTreeInviteList`; free it with `marmot_pending_external_tree_invite_list_free`. Each entry carries `external_hosts` (`MarmotExternalTreeInviteHost` with `ascii` and `unicode` strings) and nullable unverified metadata strings (`unverified_group_id_hex`, `unverified_group_name`, `unverified_group_description`). `marmot_accept_external_tree_invite` performs the consent-approved Blossom fetch and returns an owned tagged union `MarmotExternalTreeInviteAcceptOutcome` (`JOINED`, `REJOIN_OFFER_CREATED`, or `ALREADY_PROCESSED`); free it with `marmot_external_tree_invite_accept_outcome_free`. `marmot_decline_external_tree_invite` declines without network I/O or KeyPackage consumption. Re-read on `MARMOT_EVENT_PENDING_EXTERNAL_TREE_INVITES_CHANGED`. See the [shared contract](../marmot-uniffi/README.md#external-ratchet-tree-invite-consent).
 
 ## Linking a new device
 

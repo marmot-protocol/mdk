@@ -262,7 +262,7 @@ R7 is MDK's to enforce, so every client gets the same answer. Each fetch it allo
 | --- | --- | --- |
 | Attachment bodies | The sender (`imeta` locators); the group's blob servers are the fallback | `NativeAutomatic` (the default `AttachmentAcquisitionMode`) acquires every received attachment automatically, within the account's size and disk limits, unless its `AttachmentDownloadPolicy.automatic` is off; MDK applies no network or category gate in this mode. `HostManaged` needs both host demand (`requestAutomaticAttachment`) and a runtime-only per-category grant (`AttachmentAutomaticPermission`: images, videos, audio, files) that starts denied. Candidates are the sender's locators first, then the group's configured servers (`encrypted_media_fetch_candidates` in `crates/marmot-app/src/media/mod.rs`). A tap (an explicit request) is not subject to the automatic gates. Binding detail: [Host-managed automatic acquisition](../../../crates/marmot-uniffi/ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104). |
 | Avatars and group images | The member, for a `picture` URL; a group image comes from the deployment's group-image server | Held, with no fetch until the host requests it (`requestAvatarAssets`), while a chat is a pending invitation, after a decline, leave or removal, and for a blocked person's picture. Otherwise a chat's own avatar (its group image, or a direct chat's peer picture) is fetched automatically, and any other picture when the host requests it. |
-| An invite's ratchet tree, when the Welcome carries it by reference | The inviter | When the Welcome names its sender, a blocked sender's Welcome is dismissed with no fetch. Any other is fetched when it arrives, from the inviter's locators, before the user accepts. |
+| An invite's ratchet tree, when the Welcome carries it by reference | The inviter | When the Welcome names its sender, a blocked sender's Welcome is dismissed with no fetch. Automatic fetches use only the deployment's own media servers (`MarmotDeployment::new_group_media_endpoints`); an invite whose usable locators lie only on other hosts is persisted without contacting them and surfaced via `pending_external_tree_invites` until the user explicitly consents (`accept_external_tree_invite`) or declines (`decline_external_tree_invite`). A `ReInit` successor of an accepted group and explicit `confirm_group_rejoin` may use any usable locator. |
 | Event previews (`note`, `nevent`, `naddr` in a message) | The sender (relay hints) | A refresh queries the reference's relay hints with the directory relays, under the relay safety policy (`crates/nostr-directory/src/previews.rs`). |
 | `downloadProfileImage` | Whoever published the URL | Fetched when the host calls it. It takes only a URL, so MDK can't apply sender policy. |
 
@@ -273,10 +273,6 @@ hide their IP address from every fetch can route through SOCKS5 ([SOCKS5 routing
 
 Update this section as each lands.
 
-- **Invite trees before acceptance** ([mdk#4224](https://github.com/marmot-protocol/mdk/issues/4224), PR
-  [#4301](https://github.com/marmot-protocol/mdk/pull/4301), open). Before acceptance, fetch the tree only from the
-  deployment's own media servers (`MarmotDeployment::new_group_media_endpoints`), and drop an invite whose tree is only
-  elsewhere without contacting that host. After the user accepts, a later Welcome for the group may use any locator.
 - **Blocked senders at the network call** ([mdk#4230](https://github.com/marmot-protocol/mdk/issues/4230), in
   progress). Refuse, or hold until the host explicitly asks, every fetch made for a blocked account, checked at the
   moment of the network call: attachment downloads, avatar requests and profile images. A fetch already running when

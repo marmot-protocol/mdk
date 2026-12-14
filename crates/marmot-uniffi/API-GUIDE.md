@@ -1362,6 +1362,24 @@ Call only after explicit user consent to replace the active copy. Show the offer
 
 Decline a proposed recovery rejoin.
 
+### `Marmot::pending_external_tree_invites`
+
+**Current.**
+
+List incoming invites whose external ratchet tree is hosted only outside the deployment's configured media servers (`new_group_media_endpoints`) and therefore await explicit user consent before any external host is contacted (`mdk#4312`). Each `PendingExternalTreeInviteFfi` carries `delivery_id_hex`, optional `transport_sender_hex` (`None` for identity-free post-quantum Welcomes), unverified group metadata (`unverified_group_id_hex`, `unverified_group_name`, `unverified_group_description`), deduplicated display-safe `external_hosts` (`ascii` and `unicode`; show both when they differ), `blob_size`, `received_at`, and `available_until`. Expired or blocked invites are pruned locally with no network I/O. Refresh on `MarmotEventFfi::PendingExternalTreeInvitesChanged`. Runs on the account worker.
+
+### `Marmot::accept_external_tree_invite`
+
+**Current.**
+
+Consent to download the external ratchet tree for `delivery_id_hex` from its external host(s) and complete the MLS Welcome ingest (`mdk#4312`). Call only after showing the user the invite's `external_hosts` and explaining that the group metadata cannot be MLS-authenticated until the fetch succeeds. Runs the Blossom fetch off the account worker under dial safety and download budgets; returns `ExternalTreeInviteAcceptOutcomeFfi` (`Joined`, `RejoinOfferCreated`, or `AlreadyProcessed`). On transient fetch failure, leaves the invite pending and retryable; on expiry, retires it and records an expired-invite notice.
+
+### `Marmot::decline_external_tree_invite`
+
+**Current.**
+
+Decline a consent-pending external ratchet-tree invite by `delivery_id_hex` without contacting any external host or consuming any KeyPackage (`mdk#4312`). Marks only the delivery wrapper rejected so relay resync does not re-surface the same delivery, and raises `MarmotEventFfi::PendingExternalTreeInvitesChanged`. Returns `true` if a pending invite was declined, `false` if none matched. Runs on the account worker.
+
 ### `Marmot::accept_group_invite`
 
 **Current.**

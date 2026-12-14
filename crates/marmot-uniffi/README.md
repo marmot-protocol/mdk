@@ -13,6 +13,7 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   selection, lifecycle, snapshots, diagnostics and compatibility
 - Runtime setup: [runtime options and client label](#runtime-options-and-client-label),
   [device groups](#device-groups), [peer key alerts](#peer-key-alerts),
+  [external ratchet-tree invite consent](#external-ratchet-tree-invite-consent),
   [exclusive root ownership](#exclusive-root-ownership), [threading model](#threading-model),
   [service endpoint defaults](#service-endpoint-defaults)
 - Accounts and identity: [interactive account onboarding](#interactive-account-onboarding),
@@ -2165,6 +2166,15 @@ not hold its account's key yet, so ask the user to check with them:
   `dismiss_peer_pq_key_alert` hides them and keeps the pins. A key the contact's devices all moved off is unpinned by
   itself.
 - Re-read on `MarmotEventFfi::PeerPqKeyAlertsChanged`, which carries no peer or group.
+
+## External ratchet-tree invite consent
+
+When an incoming Welcome carries its ratchet tree by reference and none of its locators belong to the deployment's own media servers (`MarmotDeployment::new_group_media_endpoints`), MDK does not contact those external hosts automatically. Instead, it persists the invite without consuming any KeyPackage and surfaces it for explicit user consent:
+
+- `pending_external_tree_invites(account_ref)` returns the consent-pending invites as `PendingExternalTreeInviteFfi` records, oldest first, with no network I/O. Each record includes `delivery_id_hex`, `transport_sender_hex` (when sender-identified), unverified group metadata (`unverified_group_id_hex`, `unverified_group_name`, `unverified_group_description`), deduplicated display-safe `external_hosts` (show `unicode` beside `ascii` when they differ), `blob_size`, `received_at`, and `available_until`.
+- Before calling `accept_external_tree_invite(account_ref, delivery_id_hex)`, show the user the `external_hosts` that will be contacted and explain that the group metadata cannot be MLS-authenticated until the fetch succeeds. On success, MDK fetches and verifies the ratchet tree off the account worker and returns `ExternalTreeInviteAcceptOutcomeFfi` (`Joined`, `RejoinOfferCreated`, or `AlreadyProcessed`). On transient network failure, the invite remains pending and retryable; if expired, MDK removes it and records an expired-invite notice.
+- `decline_external_tree_invite(account_ref, delivery_id_hex)` removes the pending invite and marks only its delivery wrapper rejected without contacting any external host or consuming any KeyPackage.
+- Re-read on `MarmotEventFfi::PendingExternalTreeInvitesChanged`, which carries no host, sender, or group.
 
 ## Linking a new device
 

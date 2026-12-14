@@ -8,7 +8,8 @@ use marmot_app::{
     AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberIds,
     AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
     AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
-    AppQuarantinedGroup, AppReInitSuccessorStatus, CreatedGroup, GroupInviteDeclineResult,
+    AppQuarantinedGroup, AppReInitSuccessorStatus, CreatedGroup, ExternalTreeInviteAcceptOutcome,
+    ExternalTreeInviteHost, GroupInviteDeclineResult, PendingExternalTreeInvite,
     account_id_hex_from_ref, npub_for_account_id,
 };
 
@@ -1354,6 +1355,81 @@ impl From<GroupInviteDeclineResult> for GroupInviteDeclineResultFfi {
         Self {
             group: value.group.into(),
             summary: value.summary.into(),
+        }
+    }
+}
+
+/// Display-safe host an external ratchet-tree invite would contact if accepted.
+/// Show `unicode` beside `ascii` when they differ.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ExternalTreeInviteHostFfi {
+    pub ascii: String,
+    pub unicode: String,
+}
+
+impl From<ExternalTreeInviteHost> for ExternalTreeInviteHostFfi {
+    fn from(value: ExternalTreeInviteHost) -> Self {
+        Self {
+            ascii: value.ascii,
+            unicode: value.unicode,
+        }
+    }
+}
+
+/// Incoming invite whose external ratchet tree is hosted only outside the
+/// deployment's media servers and awaits explicit user consent before any
+/// external host is contacted.
+///
+/// The `unverified_*` fields cannot be MLS-authenticated until the ratchet tree
+/// is fetched and verified.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PendingExternalTreeInviteFfi {
+    pub delivery_id_hex: String,
+    pub transport_sender_hex: Option<String>,
+    pub unverified_group_id_hex: Option<String>,
+    pub unverified_group_name: Option<String>,
+    pub unverified_group_description: Option<String>,
+    pub external_hosts: Vec<ExternalTreeInviteHostFfi>,
+    pub blob_size: u32,
+    pub received_at: u64,
+    pub available_until: u64,
+}
+
+impl From<PendingExternalTreeInvite> for PendingExternalTreeInviteFfi {
+    fn from(value: PendingExternalTreeInvite) -> Self {
+        Self {
+            delivery_id_hex: value.delivery_id_hex,
+            transport_sender_hex: value.transport_sender_hex,
+            unverified_group_id_hex: value.unverified_group_id_hex,
+            unverified_group_name: value.unverified_group_name,
+            unverified_group_description: value.unverified_group_description,
+            external_hosts: value.external_hosts.into_iter().map(Into::into).collect(),
+            blob_size: value.blob_size,
+            received_at: value.received_at,
+            available_until: value.available_until,
+        }
+    }
+}
+
+/// Outcome of consenting to fetch an external ratchet-tree invite and
+/// completing the MLS Welcome ingest.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ExternalTreeInviteAcceptOutcomeFfi {
+    Joined { group_id_hex: String },
+    RejoinOfferCreated { group_id_hex: String },
+    AlreadyProcessed,
+}
+
+impl From<ExternalTreeInviteAcceptOutcome> for ExternalTreeInviteAcceptOutcomeFfi {
+    fn from(value: ExternalTreeInviteAcceptOutcome) -> Self {
+        match value {
+            ExternalTreeInviteAcceptOutcome::Joined { group_id_hex } => {
+                Self::Joined { group_id_hex }
+            }
+            ExternalTreeInviteAcceptOutcome::RejoinOfferCreated { group_id_hex } => {
+                Self::RejoinOfferCreated { group_id_hex }
+            }
+            ExternalTreeInviteAcceptOutcome::AlreadyProcessed => Self::AlreadyProcessed,
         }
     }
 }

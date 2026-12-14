@@ -505,6 +505,8 @@ mod migration_0256_leaf_pq_key_incarnation;
 mod migration_0257_leaf_pq_key_held;
 #[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
 mod migration_0258_peer_pq_key_pin_sets;
+#[path = "migrations/0259_external_tree_invite_consent.rs"]
+mod migration_0259_external_tree_invite_consent;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1907,6 +1909,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0258_peer_pq_key_pin_sets",
         suspend_foreign_keys: &[],
         apply: migration_0258_peer_pq_key_pin_sets::apply,
+    },
+    Migration {
+        version: 259,
+        name: "0259_external_tree_invite_consent",
+        suspend_foreign_keys: &[],
+        apply: migration_0259_external_tree_invite_consent::apply,
     },
 ];
 
