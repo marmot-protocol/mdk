@@ -53,9 +53,6 @@ CLEAN = {
     "crates/marmot-markdown/Cargo.toml": '[package]\nname = "marmot-markdown"\n[dependencies]\nmarmot-markdown-ast.workspace = true\n'
     '[dev-dependencies]\nserde_json.workspace = true\n',
     "crates/marmot-markdown-ast/Cargo.toml": '[package]\nname = "marmot-markdown-ast"\n[dependencies]\nserde.workspace = true\n',
-    "crates/marmot-markdown/src/lib.rs": "pub use marmot_markdown_ast as ast;\n#[expect(\n    unsafe_code,\n    reason = \"r\"\n)]\nmod native;\n",
-    "crates/marmot-markdown/odin/maps.odin": "package md\n// no map[string]int here\nRefMap :: struct { entries: []Entry }\n",
-    "crates/marmot-markdown/odin/maps_test.odin": "package md\nm: map[string]int\n",
     "crates/marmot-uniffi/README.md": "# K\n\n## Contents\n\n- [Kotlin / Android](#kotlin--android)\n\n"
     "## Kotlin / Android\n\nThe call returns rows.\n\n```sh\n## not a heading\n```\n",
     "crates/marmot-c/README.md": "# C\n\n## Contents\n\n- [Build](#build)\n\n## Build\n\nBuild it.\n",
@@ -164,22 +161,6 @@ class G6RulesTest(unittest.TestCase):
         args = CLEAN["crates/cli/src/args.rs"].replace("pub(crate) nsec_stdin: bool,", "pub(crate) nsec: Option<String>,")
         readme = CLEAN["crates/cli/README.md"] + "--nsec\n"
         self.assert_rule({"crates/cli/src/args.rs": args, "crates/cli/README.md": readme}, "cli-secret-not-argv")
-
-    def test_markdown_unsafe_scope(self):
-        self.assert_rule({"crates/marmot-markdown/src/lib.rs": "#[allow(unsafe_code)]\nmod parser;\nmod native;\n"},
-                         "markdown-unsafe-scope")
-        self.assert_rule({"crates/marmot-markdown/src/lib.rs": "#[expect(unsafe_code, reason = \"r\")]\nmod parser;\n"},
-                         "markdown-unsafe-scope")
-        self.assert_rule({"crates/marmot-markdown/src/lib.rs": "#[expect(\n    unsafe_code,\n    reason = \"r\"\n)]\nmod parser;\n"},
-                         "markdown-unsafe-scope")
-        self.assert_rule({"crates/marmot-markdown/src/lib.rs": "#[expect(dead_code, unsafe_code, reason = \"r (x)\")]\nmod parser;\n"},
-                         "markdown-unsafe-scope")
-        self.assert_rule({"crates/marmot-markdown/src/lib.rs": "#![expect(unsafe_code, reason = \"r\")]\nmod native;\n"},
-                         "markdown-unsafe-scope")
-
-    def test_markdown_odin_bans(self):
-        for code in ("m: map[string]int", 'import "core:math/rand"', "info := type_info_of(T)"):
-            self.assert_rule({"crates/marmot-markdown/odin/maps.odin": f"package md\n{code}\n"}, "markdown-odin-bans")
 
 
 if __name__ == "__main__":

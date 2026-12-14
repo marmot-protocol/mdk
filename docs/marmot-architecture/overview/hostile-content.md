@@ -55,15 +55,13 @@ Anything that parses attacker bytes without a tap runs in memory-safe code, in a
 keys and has no network, or on a format from R3's allowlist. Native parsers on the receive path are fuzzed
 continuously.
 
-MDK's share: its own parsers of received message content and attachment metadata are Rust, with one exception. The
-Markdown parser (`crates/marmot-markdown`) is native Odin code linked into the app process, and it parses every received
-message with no tap. It is built with bounds checks on, which turn an out-of-range access into a crash, but that does
-not make it memory-safe, and it is neither isolated nor limited to an R3 format. Nightly fuzzing is what limits that
-exposure today, and no open issue tracks removing the exception. MDK reads image headers, never pixels: avatars and group images pass
+MDK's share: its own parsers of received message content and attachment metadata are pure Rust, including the Markdown
+parser (`crates/marmot-markdown`, `#![forbid(unsafe_code)]`), which parses every received message with no tap. MDK reads
+image headers, never pixels: avatars and group images pass
 `media::avatar::validate` (PNG, JPEG, GIF or WebP by signature, at most 10 MiB and 4096 px per side) before they are
 cached, and attachment type checks read a bounded header ([R2](#r2-type-comes-from-the-bytes)). The nightly fuzz job
 ([`fuzz/`](../../../fuzz/README.md)) runs the receive-path targets `marmot_markdown`, `image_headers`,
-`nip19_references` and `attachment_sniff` alongside the MLS, peeler and media-event targets. Whether a parser crash on
+`nip19_references` and `attachment_sniff` alongside the MLS, peeler and media-event targets. Whether a parser failure on
 a stored message should be contained (for example, rendering it as plain text after a restart) is undecided
 ([mdk#4221](https://github.com/marmot-protocol/mdk/issues/4221)).
 

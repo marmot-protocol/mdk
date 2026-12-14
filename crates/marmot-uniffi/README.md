@@ -2503,10 +2503,6 @@ source in `MarmotKit.swift`; Kotlin needs no matching adapter.
 - `./crates/marmot-uniffi/kotlin-bindings.sh` builds `output/android/kotlin/dev/ipf/marmotkit/marmot_uniffi.kt` plus
   Android `jniLibs` shared libraries.
 
-Building from source also requires Odin `dev-2026-10` at the pinned revision, because Markdown parsing is compiled from
-Odin. Install it with `bash scripts/install-odin.sh <dir>` and set `ODIN` to the compiler, as the
-[workspace README](../../README.md#development) shows. Published artifacts already contain the compiled parser.
-
 The generated Swift file is platform-independent: `output/MarmotKit.swift` and `output/macos/MarmotKit.swift` are the
 same UniFFI surface, and releases publish it once. The Kotlin binding is generated from the same host library metadata,
 so it exposes the same `Marmot` object, subscription objects, records, enums, and error variants.

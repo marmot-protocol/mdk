@@ -31,6 +31,17 @@ fn corpus() -> Vec<Case> {
         id: "chat/unicode",
         source: "こんにちは、世界 🌍! **مرحبا بالعالم** — café, naïve, e\u{301}.\n\n> Привет 👩🏽‍💻\n\n[日本語](https://example.org/東京) and `λ → ∑`\n".repeat(8),
     });
+    cases.push(Case {
+        id: "chat/nostr-mentions-timestamps",
+        source: concat!(
+            "Hey @npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6, ",
+            "join the call at <t:1791280800:F> (<t:1791280800:R>)!\n\n",
+            "Context: nostr:nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gpp4mhxue69uhhytnc9e3k7mgpz4mhxue69uhkg6nzv9ejuumpv34kytnrdaksjlyr9p ",
+            "and note1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsk7n8v.\n",
+            "Docs at https://example.org/marmot/spec_(v2). Check `nostr:npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6` too.\n",
+        )
+        .repeat(4),
+    });
     let mixed = include_str!("../tests/golden/kitchen_sink.md").to_owned()
         + "\n"
         + include_str!("../tests/golden/details.md")
@@ -41,9 +52,41 @@ fn corpus() -> Vec<Case> {
         id: "document/mixed-large",
         source: mixed.repeat(64),
     });
+    let tech_section = concat!(
+        "# Architecture Overview\n\n",
+        "The **MDK** engine separates [block parsing][blk] from *inline tokenization* and ",
+        "keeps `StorageProvider` transport-agnostic. See <https://example.org/docs> and <t:1791280800:f>.\n\n",
+        "## State Transitions\n\n",
+        "1. Validate input frame against `MAX_CONTAINER_DEPTH`.\n",
+        "   - [x] Verify epoch monotonicity\n",
+        "   - [ ] Flush pending *outbound* ~~stale~~ proposals\n",
+        "2. Persist snapshot atomically:\n\n",
+        "```rust\n",
+        "pub fn commit_epoch(epoch: u64, payload: &[u8]) -> Result<(), Error> {\n",
+        "    if payload.is_empty() { return Err(Error::Empty); }\n",
+        "    Ok(())\n",
+        "}\n",
+        "```\n\n",
+        "> **Note:** Indented code blocks below stay verbatim:\n>\n",
+        ">     let x = a + b;\n",
+        ">     assert_eq!(x, 42);\n\n",
+        "| Stage | Complexity | Allocation |\n",
+        "| :--- | :---: | ---: |\n",
+        "| Block scan | $O(n)$ | Borrowed `Cow` |\n",
+        "| Inline pass | $O(n)$ | Reused scratch |\n\n",
+        "[blk]: https://example.org/block \"Block parser spec\"\n\n",
+    );
+    cases.push(Case {
+        id: "document/technical-long",
+        source: tech_section.repeat(48),
+    });
     cases.push(Case {
         id: "adversarial/delimiters",
         source: "*_~`[![a]((\\*___~~`` unmatched ".repeat(512),
+    });
+    cases.push(Case {
+        id: "adversarial/unmatched-brackets-angles",
+        source: "<t:abc <https://broken <a@b- ![x [y **z __w ~~q <not-a-tag ".repeat(256),
     });
     cases.push(Case {
         id: "adversarial/details",
