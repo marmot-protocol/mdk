@@ -436,13 +436,6 @@ pub enum MarmotEvent {
         account_id_hex: *mut c_char,
         account_label: *mut c_char,
     },
-    /// The account's consent-pending external ratchet-tree invites may have
-    /// changed; re-read `marmot_pending_external_tree_invites`. Carries no
-    /// host, sender, or group identities, and may fire with no visible change.
-    PendingExternalTreeInvitesChanged {
-        account_id_hex: *mut c_char,
-        account_label: *mut c_char,
-    },
     /// Linking a new device may have changed as this device shows it;
     /// re-read `marmot_device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -494,6 +487,13 @@ pub enum MarmotEvent {
     /// say) announces nothing, so read the query when the account starts and
     /// when the relay screen opens.
     RelayHealthChanged {
+        account_id_hex: *mut c_char,
+        account_label: *mut c_char,
+    },
+    /// The account's consent-pending external ratchet-tree invites may have
+    /// changed; re-read `marmot_pending_external_tree_invites`. Carries no
+    /// host, sender, or group identities, and may fire with no visible change.
+    PendingExternalTreeInvitesChanged {
         account_id_hex: *mut c_char,
         account_label: *mut c_char,
     },
