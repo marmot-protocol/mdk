@@ -4043,15 +4043,21 @@ async fn connector_socket_publishes_key_package() {
     };
     assert_eq!(account_id_hex, account.account_id_hex);
     assert!(key_package_bytes > 0);
-    let fetched = app
-        .directory()
-        .fetch_latest_key_package_for_account_id(
-            &account.account_id_hex,
+    // The connector publishes a post-quantum KeyPackage beside the reported
+    // primary one, often in the same second, so "latest" can be either.
+    let published = app
+        .account_key_package_relay_events(
+            &account.label,
             vec![crate::validation::endpoint(&relay_url)],
         )
         .await
         .unwrap();
-    assert_eq!(key_package_bytes, fetched.key_package.bytes().len());
+    assert!(
+        published
+            .iter()
+            .any(|event| event.key_package_bytes == key_package_bytes),
+        "the reported KeyPackage is on the relay"
+    );
 
     server.await.unwrap().unwrap();
 }
