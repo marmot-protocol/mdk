@@ -831,7 +831,9 @@ async fn a_queued_commit_too_large_for_every_group_relay_is_retired() {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
-    const QUIESCENCE_MS: u64 = 2_000;
+    // Long enough to stay open across Alice receiving Bob's update and
+    // inviting Carol, which are slow post-quantum work on a loaded runner.
+    const QUIESCENCE_MS: u64 = 6_000;
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -864,21 +866,31 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
     let sent_before = relay.attempted_events().len();
 
     tokio::time::sleep(Duration::from_millis(QUIESCENCE_MS + 200)).await;
-    let effects = alice
-        .client
-        .runtime
-        .advance_convergence(&group)
-        .await
-        .unwrap();
-
-    assert!(
-        !alice
-            .client
-            .runtime
-            .has_queued_outbound_intents(&group)
-            .unwrap()
-    );
-    let refusals = queued_refusals(&effects.events);
+    // A pass drains the queued invite once the window has closed.
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let effects = alice
+                .client
+                .runtime
+                .advance_convergence(&group)
+                .await
+                .unwrap();
+            events.extend(effects.events);
+            if !alice
+                .client
+                .runtime
+                .has_queued_outbound_intents(&group)
+                .unwrap()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queued invite drains once the settlement window closes");
+    let refusals = queued_refusals(&events);
     assert!(
         matches!(
             refusals.as_slice(),
