@@ -475,9 +475,8 @@ struct Participant {
     cached_members: BTreeMap<String, Vec<String>>,
     cached_epochs: BTreeMap<String, u64>,
     offline_observation: Option<AppRuntimeObservationV1>,
-    /// Configured for the post-quantum suite, upgrading these tiers; kept
-    /// across reopens.
-    post_quantum: Option<ReInitAutoUpgradeTiers>,
+    /// The suites this client is configured for; kept across reopens.
+    suites: ClientSuites,
     // Drop the child handles before removing its database directory.
     root: TempDir,
 }
@@ -543,6 +542,23 @@ impl AppRuntimeHarness {
         Self::new_with_policy(clients, Some(1_000), Some(MaintenanceTiming::immediate())).await
     }
 
+    /// [`Self::new_with_immediate_maintenance`] with every client on
+    /// `0x0001` alone, as a build from before #3973 runs, until
+    /// [`Self::reopen_post_quantum`] turns the post-quantum suite on.
+    pub async fn new_classical_with_immediate_maintenance(
+        clients: &[String],
+    ) -> Result<Self, SubjectError> {
+        Self::new_with_execution(
+            clients,
+            Some(1_000),
+            Some(MaintenanceTiming::immediate()),
+            true,
+            Topology::default(),
+            true,
+        )
+        .await
+    }
+
     /// Whether this build can honor maintenance timing overrides at all.
     pub const fn honors_maintenance_timing_override() -> bool {
         cfg!(feature = "test-policy-overrides")
@@ -559,13 +575,14 @@ impl AppRuntimeHarness {
             maintenance_timing,
             true,
             Topology::default(),
+            false,
         )
         .await
     }
 
     /// Explicit resource-contention/component diagnostic; acceptance defaults to processes.
     pub async fn new_in_process_stress(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_execution(clients, None, None, false, Topology::default()).await
+        Self::new_with_execution(clients, None, None, false, Topology::default(), false).await
     }
 
     /// Production-policy measurement layout: every participant uses both
@@ -580,7 +597,7 @@ impl AppRuntimeHarness {
             relay_pair: true,
             in_process: in_process.iter().cloned().collect(),
         };
-        Self::new_with_execution(clients, None, None, true, topology).await
+        Self::new_with_execution(clients, None, None, true, topology, false).await
     }
 
     async fn new_with_execution(
@@ -589,7 +606,13 @@ impl AppRuntimeHarness {
         maintenance_timing: Option<MaintenanceTiming>,
         participant_processes: bool,
         topology: Topology,
+        classical: bool,
     ) -> Result<Self, SubjectError> {
+        let initial_suites = if classical {
+            ClientSuites::Classical
+        } else {
+            ClientSuites::Shipped
+        };
         // Opt-in scheduling experiment; ordinary acceptance keeps its serial order.
         let catch_up_parallelism = match std::env::var("MDK_APP_CATCH_UP_PARALLELISM") {
             Ok(value) => value.parse::<usize>().ok().filter(|n| (1..=8).contains(n)),
@@ -621,7 +644,7 @@ impl AppRuntimeHarness {
                 &relay_urls,
                 settlement_quiescence_ms,
                 maintenance_timing,
-                None,
+                initial_suites,
                 Seat::new(in_process),
                 true,
             )
@@ -648,7 +671,7 @@ impl AppRuntimeHarness {
                     cached_members: BTreeMap::new(),
                     cached_epochs: BTreeMap::new(),
                     offline_observation: None,
-                    post_quantum: None,
+                    suites: initial_suites,
                 },
             );
         }
@@ -1202,7 +1225,7 @@ impl AppRuntimeHarness {
         client: &str,
         tiers: ReInitAutoUpgradeTiers,
     ) -> Result<(), SubjectError> {
-        self.participant_mut(client)?.post_quantum = Some(tiers);
+        self.participant_mut(client)?.suites = ClientSuites::PostQuantum(tiers);
         self.reopen(client).await
     }
 
@@ -1258,7 +1281,7 @@ impl AppRuntimeHarness {
             &relay_urls,
             settlement_quiescence_ms,
             maintenance_timing,
-            participant.post_quantum,
+            participant.suites,
             seat,
             false,
         )
@@ -2892,12 +2915,23 @@ const POST_QUANTUM_CIPHERSUITE_ID: u16 = 0x0020;
 /// relays' limit.
 const HARNESS_RELAY_MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
 
+/// The ciphersuites a participant's app is configured for.
+#[derive(Clone, Copy)]
+enum ClientSuites {
+    /// What `MarmotAppConfig::white_noise()` ships with.
+    Shipped,
+    /// `0x0001` alone, as a build from before #3973 runs.
+    Classical,
+    /// `0x0001` and the post-quantum suite, upgrading these tiers by `ReInit`.
+    PostQuantum(ReInitAutoUpgradeTiers),
+}
+
 fn app_for_root(
     root: &Path,
     relay_urls: &[String],
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
-    post_quantum: Option<ReInitAutoUpgradeTiers>,
+    suites: ClientSuites,
 ) -> MarmotApp {
     // The harness relays take events as large as the operated relays do, so
     // a post-quantum Welcome (the shipped default since #3973) goes inline:
@@ -2916,13 +2950,19 @@ fn app_for_root(
     let mut config = MarmotAppConfig::white_noise()
         .with_deployment(deployment)
         .with_allow_loopback_relay_endpoints(true);
-    if let Some(tiers) = post_quantum {
-        config = config
-            .with_supported_ciphersuites([
-                cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                POST_QUANTUM_CIPHERSUITE_ID,
-            ])
-            .with_reinit_auto_upgrade_tiers(tiers);
+    match suites {
+        ClientSuites::Shipped => {}
+        ClientSuites::Classical => {
+            config = config.with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]);
+        }
+        ClientSuites::PostQuantum(tiers) => {
+            config = config
+                .with_supported_ciphersuites([
+                    cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                    POST_QUANTUM_CIPHERSUITE_ID,
+                ])
+                .with_reinit_auto_upgrade_tiers(tiers);
+        }
     }
     if let Some(ms) = settlement_quiescence_ms {
         config = config.with_dev_settlement_quiescence_ms(ms);
@@ -3421,7 +3461,7 @@ async fn make_participant(
     relay_urls: &[String],
     settlement_ms: Option<u64>,
     maintenance: Option<MaintenanceTiming>,
-    post_quantum: Option<ReInitAutoUpgradeTiers>,
+    suites: ClientSuites,
     seat: Seat,
     create_identity: bool,
 ) -> Result<
@@ -3443,15 +3483,20 @@ async fn make_participant(
                     extra_relay_urls: relay_urls[1..].to_vec(),
                     settlement_ms,
                     immediate_maintenance: maintenance.is_some(),
-                    post_quantum: post_quantum
-                        .map(|tiers| (tiers.direct_messages, tiers.multi_member_groups)),
+                    post_quantum: match suites {
+                        ClientSuites::PostQuantum(tiers) => {
+                            Some((tiers.direct_messages, tiers.multi_member_groups))
+                        }
+                        ClientSuites::Shipped | ClientSuites::Classical => None,
+                    },
+                    classical: matches!(suites, ClientSuites::Classical),
                     create_identity,
                 })
                 .await?;
             return Ok((app, runtime, None, account));
         }
     }
-    let app = app_for_root(root, relay_urls, settlement_ms, maintenance, post_quantum);
+    let app = app_for_root(root, relay_urls, settlement_ms, maintenance, suites);
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.start().await?;
     let account = if create_identity {

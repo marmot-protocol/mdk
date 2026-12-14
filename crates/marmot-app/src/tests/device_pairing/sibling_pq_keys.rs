@@ -95,7 +95,10 @@ fn self_update<'a>(device: &'a mut Device, group: &'a GroupId) -> impl Future<Ou
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_contact_of_a_multi_device_account_accepts_its_invites() {
     boxed(|| async {
-        let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+        // Classical pin: the subject is a classical device group, whose
+        // devices each keep their own key. A post-quantum one hands every
+        // device the account key when it links.
+        let (relay, [mut phone, mut laptop]) = classical_alice_devices::<2>().await;
         let alice = phone
             .app
             .account_home()

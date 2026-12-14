@@ -412,7 +412,9 @@ async fn check() {
         .unwrap();
     fs_private::create_dir_all_private(artifacts.path()).unwrap();
     let clients = labels(&["alice", "bob", "carol"]);
-    let mut subject = AppRuntimeHarness::new_with_immediate_maintenance(&clients)
+    // Classical pin: every client starts on 0x0001 alone, as before an
+    // upgrade, and turns post-quantum on when the scenario reopens it.
+    let mut subject = AppRuntimeHarness::new_classical_with_immediate_maintenance(&clients)
         .await
         .expect("public runtime setup");
     let result = match tokio::time::timeout(

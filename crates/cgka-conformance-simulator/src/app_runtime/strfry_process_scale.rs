@@ -52,6 +52,7 @@ async fn launch(root: PathBuf, relay: &str, create_identity: bool) -> Participan
                 settlement_ms: None,
                 immediate_maintenance: false,
                 post_quantum: None,
+                classical: false,
                 create_identity,
             })
             .unwrap(),
