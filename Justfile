@@ -2,13 +2,6 @@ set shell := ["bash", "-cu"]
 
 diagnostics-features := "marmot-app/otlp-export,marmot-uniffi/otlp-export,marmot-c/otlp-export,wn-cli/otlp-export,marmot-app/product-analytics-export,marmot-uniffi/product-analytics-export,marmot-c/product-analytics-export,wn-cli/product-analytics-export,marmot-app/app-performance-telemetry,marmot-uniffi/app-performance-telemetry,marmot-c/app-performance-telemetry,wn-cli/app-performance-telemetry"
 test-features := "wn-cli/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks"
-# The post-quantum feature on every crate whose tests it gates, with the
-# Canary's test features that apply to them and the app's device-pairing
-# harness. The engine's feature is on by default since #3973; the session's
-# and app's only turn on their PQ-gated tests, which run separately from
-# `test-features`.
-pq-test-features := "cgka-engine/pq-ciphersuites-experimental,marmot-session/pq-ciphersuites-experimental,marmot-app/pq-ciphersuites-experimental,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks,marmot-app/test-policy-overrides"
-pq-simulator-filter := "test(/::pq_simulator::/)"
 simulator-dedicated-filter := "not (binary(convergence_verification) & not test(/^route_assurance::/) & not test(/^semantic_reduction::/)) and not binary(process_orchestrator)"
 simulator-smoke-filter := simulator-dedicated-filter + " and not (binary(simulator) & (test(=canonical_scenarios::convergence_chaos_family_generates_specs_with_semantic_expectations) | test(=canonical_scenarios::convergence_chaos_family_seed_changes_scenarios) | test(=canonical_scenarios::convergence_e2e_delivery_family_runs_generated_variants) | test(=canonical_scenarios::bounded_convergence_pressure_family_settles_every_seeded_permutation)))"
 
@@ -135,10 +128,9 @@ checkout-hygiene-contract:
 flake-stress package filter count="40" *args:
     cargo nextest run -p {{quote(package)}} -E {{quote(filter)}} --stress-count {{quote(count)}} --retries 0 --no-fail-fast --test-threads "${FLAKE_STRESS_THREADS:-num-cpus}" {{args}}
 
-# Test every crate changed since `base` and every crate depending on one, with the Canary's test features;
-# when a changed file names the PQ feature, also run the PQ crates among them with `pq-test-features`.
+# Test every crate changed since `base` and every crate depending on one, with the Canary's test features.
 dependents-nextest base="origin/master":
-    python3 scripts/dependents_nextest.py --base {{quote(base)}} --features {{test-features}} --pq-features {{pq-test-features}}
+    python3 scripts/dependents_nextest.py --base {{quote(base)}} --features {{test-features}}
 
 # Fail when a test file gains real-time waits (sleeps, or timeouts of a second
 # or less) over scripts/test_timing_baseline.json. After removing waits, run
@@ -290,7 +282,7 @@ simulator-fast-maintenance:
 # A direct message and a group, two co-admins firing together, upgrade to the
 # post-quantum suite through the public app runtime (mdk#3976).
 simulator-pq-auto-upgrade:
-    cargo nextest run -p cgka-conformance-simulator --features pq-ciphersuites-experimental,test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor)'
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor)'
 
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:
@@ -640,16 +632,10 @@ campaign-toolchain-gate:
 test-convergence-policy-pin:
     cargo test -p cgka-engine --test convergence_policy_pin --locked
 
-# Run every test gated on a `pq-ciphersuites-experimental` feature (mdk#3974;
-# the engine's is default, the session's and app's are not): the whole engine,
-# session and app suites with it on, so
-# a new gated test cannot be missed by a name filter (mdk#4233), and the
-# simulator's PQ module. Builds first, then runs in a verify slot. CI's
-# `pq-ciphersuites` job runs the same commands in slices.
-test-pq-ciphersuites-experimental:
-    nice -n 10 cargo nextest run --locked --no-run -p cgka-engine -p marmot-session -p marmot-app --features {{pq-test-features}}
-    nice -n 10 cargo nextest run --locked --no-run -p cgka-conformance-simulator --features pq-ciphersuites-experimental --test simulator
-    python3 scripts/with_verify_lock.py --label pq-ciphersuites -- bash -euo pipefail -c 'status=0; cargo nextest run --locked --profile ci --no-fail-fast -p cgka-engine -p marmot-session -p marmot-app --features "$1" || status=1; cargo nextest run --locked --profile ci -p cgka-conformance-simulator --features pq-ciphersuites-experimental --test simulator -E "$2" || status=1; exit "$status"' _ {{pq-test-features}} {{quote(pq-simulator-filter)}}
+# Check that `cgka-engine` still compiles cleanly without default features
+# (classical-only build with `pq-ciphersuites-experimental` disabled).
+check-engine-no-default-features:
+    cargo check -p cgka-engine --no-default-features --all-targets --locked
 
 apple-privacy-gate:
     python3 crates/marmot-uniffi/test-apple-privacy.py
@@ -661,6 +647,6 @@ release-profile-gate:
 # passes, and the release pin proof. Run it once for shared build-input or
 # workflow changes; ordinary pushes use the scoped checks in AGENTS.md.
 # GitHub CI invokes the static gates directly and runs the full test matrix.
-fast-ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental
+fast-ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy check-engine-no-default-features test-convergence-policy-pin
 
-ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test-pq-ciphersuites-experimental test
+ci: fmt-check naming-gate test-hygiene-gate lint-escape-gate agent-rules-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy check-engine-no-default-features test-convergence-policy-pin test

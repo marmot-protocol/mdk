@@ -1430,7 +1430,6 @@ async fn slot_withdrawal_reaches_every_usable_relay_on_its_own() {
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_key_package_inventory_tracks_primary_and_secondary_ciphersuite_lifecycles() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;

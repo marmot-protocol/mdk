@@ -5,13 +5,10 @@ Team PRs compile nothing in CI, so this is the local stand-in for the Canary's
 workspace tests, scoped to what the change can break. It uses the Canary's
 feature set and runs `marmot-app-tests`' `relay_runtime` suite too. When `wn-cli` is
 affected it then runs `wn-cli`'s subprocess-heavy `cli` binary on its own, as
-CI's `CLI e2e` job does. When a changed file names the experimental
-post-quantum feature, it also runs the suites of the selected crates that
-declare it with `--pq-features`, as `just test-pq-ciphersuites-experimental`
-does. It leaves out `cgka-conformance-simulator` (the land-change smoke and
-`just simulator-smoke` cover it).
+CI's `CLI e2e` job does. It leaves out `cgka-conformance-simulator` (the
+land-change smoke and `just simulator-smoke` cover it).
 
-Usage: python3 scripts/dependents_nextest.py --features <pkg/feat,...> [--pq-features <pkg/feat,...>] [--base origin/master] [--print]
+Usage: python3 scripts/dependents_nextest.py --features <pkg/feat,...> [--base origin/master] [--print]
 """
 
 from __future__ import annotations
@@ -30,8 +27,6 @@ ROOT = Path(__file__).resolve().parent.parent
 SHARED_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "vendor/", ".config/nextest.toml")
 EXCLUDED_PACKAGES = frozenset({"cgka-conformance-simulator"})
 TEST_FILTER = "not (package(wn-cli) & binary(cli))"
-# Code gated on this feature runs only in a build that enables it (#4233).
-PQ_FEATURE = "pq-ciphersuites-experimental"
 
 
 def workspace_graph(metadata: dict) -> tuple[dict[str, Path], dict[str, set[str]]]:
@@ -77,13 +72,8 @@ def closure(start: set[str], edges: dict[str, set[str]]) -> set[str]:
     return seen
 
 
-def nextest_commands(
-    files: list[str], metadata: dict, features: list[str], pq_features: list[str] | None = None
-) -> list[list[str]]:
-    """Return the nextest commands for a change, empty when it touches no testable crate.
-
-    A non-empty `pq_features` adds a run of the selected crates it names with those features.
-    """
+def nextest_commands(files: list[str], metadata: dict, features: list[str]) -> list[list[str]]:
+    """Return the nextest commands for a change, empty when it touches no testable crate."""
     dirs, deps = workspace_graph(metadata)
     rdeps: dict[str, set[str]] = {name: set() for name in deps}
     for name, its_deps in deps.items():
@@ -105,22 +95,7 @@ def nextest_commands(
     commands = [run(selected) + ["-E", TEST_FILTER]]
     if "wn-cli" in selected:
         commands.append(run(["wn-cli"]) + ["--test", "cli"])
-    pq_features = pq_features or []
-    pq_packages = sorted({f.split("/", 1)[0] for f in pq_features} & set(selected))
-    if pq_packages:
-        commands.append(run(pq_packages, pq_features))
     return commands
-
-
-def names_pq_feature(files: list[str]) -> bool:
-    """Whether a changed file that still exists mentions the PQ feature, so its code or tests may be gated on it."""
-    for file in files:
-        try:
-            if PQ_FEATURE in (ROOT / file).read_text(errors="ignore"):
-                return True
-        except OSError:
-            continue
-    return False
 
 
 def build_command(command: list[str]) -> list[str]:
@@ -152,11 +127,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--base", default="origin/master")
     parser.add_argument("--features", default="", help="Comma-separated `pkg/feature` list (the Canary's test features)")
-    parser.add_argument(
-        "--pq-features",
-        default="",
-        help="Comma-separated `pkg/feature` list for the PQ run, used when a changed file names the PQ feature",
-    )
     parser.add_argument("--print", action="store_true", help="Print the command instead of running it")
     args = parser.parse_args(argv)
 
@@ -171,8 +141,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     features = [f for f in args.features.split(",") if f]
     files = git_changed_files(args.base)
-    pq_features = [f for f in args.pq_features.split(",") if f] if names_pq_feature(files) else []
-    commands = nextest_commands(files, metadata, features, pq_features)
+    commands = nextest_commands(files, metadata, features)
     if not commands:
         print(f"dependents-nextest: no testable crate changed since {args.base}")
         return 0

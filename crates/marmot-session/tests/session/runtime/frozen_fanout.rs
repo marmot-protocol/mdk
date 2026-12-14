@@ -3114,7 +3114,6 @@ async fn recovery_one_admin_device() {
 /// as its leaf there, so its own engine signs the grant and the coordinator
 /// re-adds it. While that suite's slot may not publish, the grant waits
 /// without failing the recovery turn.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn recovery_in_pq_group() {
     const PQ_ID: u16 = 0x0020;

@@ -3159,38 +3159,34 @@ mod tests {
             missing("0x0020")
         );
 
-        #[cfg(feature = "pq-ciphersuites-experimental")]
-        {
-            // A post-quantum device founds only at 0x0020.
-            let both = [CLASSICAL, PQ];
-            assert_eq!(resolve_link_ciphersuite(None, &both, PQ), Some(PQ));
-            assert_eq!(resolve_link_ciphersuite(None, &both, CLASSICAL), None);
-            assert_eq!(
-                ciphersuite_refusal(None, &both, CLASSICAL),
-                Some(CiphersuiteRefusal::UpdateNewDevice)
-            );
-            // An existing device group keeps its suite.
-            assert_eq!(
-                resolve_link_ciphersuite(Some(CLASSICAL), &both, CLASSICAL),
-                Some(CLASSICAL)
-            );
-            assert_eq!(
-                ciphersuite_refusal(Some(CLASSICAL), &both, PQ),
-                missing("0x0001")
-            );
-            assert_eq!(resolve_link_ciphersuite(Some(PQ), &both, PQ), Some(PQ));
-            assert_eq!(
-                ciphersuite_refusal(Some(PQ), &both, CLASSICAL),
-                missing("0x0020")
-            );
-        }
+        // A post-quantum device founds only at 0x0020.
+        let both = [CLASSICAL, PQ];
+        assert_eq!(resolve_link_ciphersuite(None, &both, PQ), Some(PQ));
+        assert_eq!(resolve_link_ciphersuite(None, &both, CLASSICAL), None);
+        assert_eq!(
+            ciphersuite_refusal(None, &both, CLASSICAL),
+            Some(CiphersuiteRefusal::UpdateNewDevice)
+        );
+        // An existing device group keeps its suite.
+        assert_eq!(
+            resolve_link_ciphersuite(Some(CLASSICAL), &both, CLASSICAL),
+            Some(CLASSICAL)
+        );
+        assert_eq!(
+            ciphersuite_refusal(Some(CLASSICAL), &both, PQ),
+            missing("0x0001")
+        );
+        assert_eq!(resolve_link_ciphersuite(Some(PQ), &both, PQ), Some(PQ));
+        assert_eq!(
+            ciphersuite_refusal(Some(PQ), &both, CLASSICAL),
+            missing("0x0020")
+        );
     }
 
     /// An existing post-quantum device group takes a new link only while it
     /// requires the whole link profile; a classical one only needs the
     /// roster and routing it always requires (marmot#565, "Link profile",
     /// mdk#4292).
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn a_device_group_takes_a_link_only_while_it_requires_its_link_profile() {
         use cgka_traits::app_components::{

@@ -2926,11 +2926,10 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
         DEFAULT_CIPHERSUITE_ID
     );
 
-    // When `pq-ciphersuites-experimental` is unified ON (e.g. --all-features), opening
-    // with [0x0001, 0x0020] works and supports 0x0020 chosen-id creation + signature keys;
-    // otherwise it fails closed before touching SQLite (#3973).
+    // Opening with [0x0001, 0x0020] supports 0x0020 chosen-id creation,
+    // signature keys, and PQ history sealing (#3973).
     let pq_path = dir.path().join("pq.sqlite");
-    match AccountDeviceSession::open(
+    let mut pq_session = AccountDeviceSession::open(
         SessionConfig::new(
             &pq_path,
             SqlCipherKey::new(key.as_secret_str()).unwrap(),
@@ -2940,87 +2939,78 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
         )
         .account_identity_proof_signer(proof_signer)
         .supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, 0x0020]),
-    ) {
-        Ok(mut pq_session) => {
-            assert_eq!(
-                pq_session.supported_ciphersuite_ids(),
-                vec![DEFAULT_CIPHERSUITE_ID, 0x0020]
-            );
-            let pq_key = pq_session
-                .own_signature_key_for_ciphersuite(0x0020)
-                .unwrap();
-            assert!(pq_key.len() > 255);
-            let pq_gid = GroupId::new(vec![0xc2; 16]);
-            pq_session
-                .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                    CreateGroupRequest {
-                        name: String::new(),
-                        description: String::new(),
-                        members: Vec::new(),
-                        required_features: Vec::new(),
-                        app_components: Vec::new(),
-                        initial_admins: Vec::new(),
-                    },
-                    pq_gid.clone(),
-                    0x0020,
-                    None,
-                    Timestamp(u64::MAX),
-                    Default::default(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(pq_session.group_ciphersuite_id(&pq_gid).unwrap(), 0x0020);
+    )
+    .unwrap();
+    assert_eq!(
+        pq_session.supported_ciphersuite_ids(),
+        vec![DEFAULT_CIPHERSUITE_ID, 0x0020]
+    );
+    let pq_key = pq_session
+        .own_signature_key_for_ciphersuite(0x0020)
+        .unwrap();
+    assert!(pq_key.len() > 255);
+    let pq_gid = GroupId::new(vec![0xc2; 16]);
+    pq_session
+        .create_group_with_chosen_id_and_ciphersuite_and_audit_context(
+            CreateGroupRequest {
+                name: String::new(),
+                description: String::new(),
+                members: Vec::new(),
+                required_features: Vec::new(),
+                app_components: Vec::new(),
+                initial_admins: Vec::new(),
+            },
+            pq_gid.clone(),
+            0x0020,
+            None,
+            Timestamp(u64::MAX),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pq_session.group_ciphersuite_id(&pq_gid).unwrap(), 0x0020);
 
-            let classical_hk = pq_session
-                .history_public_key_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
-                .unwrap();
-            assert_eq!(classical_hk.len(), 32);
-            let pq_hk = pq_session
-                .history_public_key_for_ciphersuite(0x0020)
-                .unwrap();
-            assert_eq!(pq_hk.len(), 1_216);
-            assert_eq!(
-                pq_session
-                    .history_public_key_for_ciphersuite(0x0020)
-                    .unwrap(),
-                pq_hk
-            );
+    let classical_hk = pq_session
+        .history_public_key_for_ciphersuite(DEFAULT_CIPHERSUITE_ID)
+        .unwrap();
+    assert_eq!(classical_hk.len(), 32);
+    let pq_hk = pq_session
+        .history_public_key_for_ciphersuite(0x0020)
+        .unwrap();
+    assert_eq!(pq_hk.len(), 1_216);
+    assert_eq!(
+        pq_session
+            .history_public_key_for_ciphersuite(0x0020)
+            .unwrap(),
+        pq_hk
+    );
 
-            let context = b"session history test context";
-            let plaintext = [0x5a; 64];
-            let pq_sealed = pq_session
-                .seal_history_for_ciphersuite(&pq_hk, context, &plaintext, 0x0020)
-                .unwrap()
-                .unwrap();
-            assert_eq!(pq_sealed.len(), 1_204);
-            assert_eq!(
-                pq_session
-                    .open_history_for_ciphersuite(context, &pq_sealed, 0x0020)
-                    .unwrap()
-                    .as_deref(),
-                Some(plaintext.as_slice())
-            );
-            assert_eq!(
-                pq_session
-                    .open_history_for_ciphersuite(b"wrong context", &pq_sealed, 0x0020)
-                    .unwrap(),
-                None
-            );
-            assert_eq!(
-                pq_session
-                    .open_history_for_ciphersuite(context, &pq_sealed, DEFAULT_CIPHERSUITE_ID)
-                    .unwrap(),
-                None
-            );
-        }
-        Err(err) => {
-            assert!(matches!(
-                err.as_engine_error(),
-                EngineError::UnsupportedCiphersuite { got: 0x0020, .. }
-            ));
-            assert!(!pq_path.exists());
-        }
-    }
+    let context = b"session history test context";
+    let plaintext = [0x5a; 64];
+    let pq_sealed = pq_session
+        .seal_history_for_ciphersuite(&pq_hk, context, &plaintext, 0x0020)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pq_sealed.len(), 1_204);
+    assert_eq!(
+        pq_session
+            .open_history_for_ciphersuite(context, &pq_sealed, 0x0020)
+            .unwrap()
+            .as_deref(),
+        Some(plaintext.as_slice())
+    );
+    assert_eq!(
+        pq_session
+            .open_history_for_ciphersuite(b"wrong context", &pq_sealed, 0x0020)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        pq_session
+            .open_history_for_ciphersuite(context, &pq_sealed, DEFAULT_CIPHERSUITE_ID)
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

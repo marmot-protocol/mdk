@@ -701,7 +701,6 @@ impl RecordingAdapter {
 
     /// Raise the limit of each relay [`Self::refuse_welcomes_as_too_large`]
     /// names to `max_event_bytes`, so only larger Welcomes are over it.
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     fn limit_welcomes_to(&self, max_event_bytes: usize) {
         *self.inner.welcome_limit.lock().unwrap() = max_event_bytes;
     }

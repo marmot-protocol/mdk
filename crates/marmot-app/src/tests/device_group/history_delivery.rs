@@ -2393,7 +2393,6 @@ async fn a_blossom_history_reads_receiving_then_retrying_then_imported() {
 /// ciphertexts (`1,608` base64 chars), delivers bundles up to the `22 KiB`
 /// (`22,528` B) PQ inline budget within `32,768` B, and dynamically falls back
 /// to Blossom when an event pushes inline `kind 473` over budget.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_or_blossom() {
     use base64::Engine as _;

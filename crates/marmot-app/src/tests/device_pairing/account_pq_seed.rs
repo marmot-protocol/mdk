@@ -227,7 +227,6 @@ async fn a_classical_device_group_never_carries_the_account_seed() {
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod post_quantum {
     use super::*;
 

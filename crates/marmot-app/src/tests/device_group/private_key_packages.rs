@@ -3601,7 +3601,6 @@ async fn a_pre_welcome_decline_survives_a_failed_join_projection_checkpoint() {
     assert!(account.leave_request(&chat).unwrap().is_some());
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 async fn pq_tagging_devices() -> (Devices, GroupId) {
     const PQ_SUITE: u16 = 0x0020;
 
@@ -3700,7 +3699,6 @@ async fn pq_tagging_devices() -> (Devices, GroupId) {
 /// single-ciphersuite `kind 460` batching cap across multiple hand-offs for `0x0020`, and
 /// scope chat Add admission by the chat's ciphersuite (never falling back across suites or to
 /// public KeyPackages).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_chat_add() {
     const PQ_SUITE: u16 = 0x0020;
@@ -4042,7 +4040,6 @@ async fn pq_kind459_v2_and_28_kib_kind460_batching_scope_private_stock_and_pq_ch
 /// Classical-only (`[0x0001]`) siblings refuse/ignore `kind 459` v2 requests for unsupported
 /// suites (`0x0020`) without answering, and atomically drop `kind 460` hand-offs carrying any
 /// unsupported `0x0020` KeyPackage (even alongside valid `0x0001` packages).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_off() {
     const PQ_SUITE: u16 = 0x0020;

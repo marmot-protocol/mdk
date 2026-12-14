@@ -1,7 +1,4 @@
-// Every test here proposes a ReInit to `0x0020`, which is an upgrade only where this build
-// operates it (`pq-ciphersuites-experimental`, #4234). `just test-pq-ciphersuites-experimental`
-// runs them by the `pq_simulator` module name.
-#![cfg(feature = "pq-ciphersuites-experimental")]
+// Multi-client ReInit to `0x0020` simulator tests (#4234).
 
 use cgka_conformance_simulator::{ClientBuilder, TransportBus};
 use cgka_engine::Ciphersuite;

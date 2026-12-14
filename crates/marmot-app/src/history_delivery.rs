@@ -400,7 +400,6 @@ mod tests {
     fn pq_mlkem768_22_kib_inline_bundle_with_1204_byte_sealed_fits_budget() {
         let pq_ceiling = INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519;
         assert_eq!(pq_ceiling, 22_528);
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         assert_eq!(
             inline_bundle_max_plaintext_for_ciphersuite(u16::from(
                 cgka_engine::Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44

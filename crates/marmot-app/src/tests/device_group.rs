@@ -158,7 +158,6 @@ pub(super) fn phone_and_laptop_on(
 /// [`phone_and_laptop_on`] with post-quantum (`0x0020`) support on both
 /// devices; the link confirms the laptop's `0x0020` KeyPackage, so the device
 /// group the phone founds with it is post-quantum.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 pub(super) fn pq_phone_and_laptop_on(
     deployment: MarmotDeployment,
 ) -> impl std::future::Future<Output = Devices> {
@@ -3422,22 +3421,7 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         remember_test_member_inbox(app, &alice_id, "wss://relay.example");
     }
 
-    let mut phone = match boxed(|| phone_app.client("alice")).await {
-        Ok(client) => client,
-        Err(error) => {
-            assert!(
-                matches!(
-                    error.as_engine_error(),
-                    Some(cgka_traits::error::EngineError::UnsupportedCiphersuite {
-                        got: PQ_SUITE,
-                        ..
-                    })
-                ),
-                "unexpected error without pq-ciphersuites-experimental: {error:?}"
-            );
-            return;
-        }
-    };
+    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
     let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
     boxed(|| published_key_package(&mut phone, &relay)).await;
     boxed(|| published_key_package(&mut laptop, &relay)).await;
@@ -3560,7 +3544,6 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
     assert!(link_made(&phone, &group_id, &d_primary));
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 pub(super) struct LimitAndCompletionDirectoryFetcher {
     relay: Arc<ScriptedPushRelayClient>,
     hidden_event_ids: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -3568,7 +3551,6 @@ pub(super) struct LimitAndCompletionDirectoryFetcher {
     key_package_fetch_count: std::sync::atomic::AtomicUsize,
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 impl LimitAndCompletionDirectoryFetcher {
     pub(super) fn new(relay: Arc<ScriptedPushRelayClient>) -> Self {
         Self {
@@ -3667,7 +3649,6 @@ impl LimitAndCompletionDirectoryFetcher {
     }
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[async_trait::async_trait]
 impl transport_nostr::DirectoryRelayFetcher for LimitAndCompletionDirectoryFetcher {
     async fn fetch_directory_events(
@@ -3685,7 +3666,6 @@ impl transport_nostr::DirectoryRelayFetcher for LimitAndCompletionDirectoryFetch
     }
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 pub(super) fn remember_test_member_relay_lists(app: &MarmotApp, account_id_hex: &str, relay: &str) {
     let mut relay_lists = AccountRelayListStatus::empty();
     relay_lists.nip65.created_at = 1;
@@ -3698,7 +3678,6 @@ pub(super) fn remember_test_member_relay_lists(app: &MarmotApp, account_id_hex: 
         .unwrap();
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery() {
     const PQ_SUITE: u16 = 0x0020;

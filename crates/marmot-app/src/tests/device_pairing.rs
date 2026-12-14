@@ -3692,22 +3692,7 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
             .with_test_relay_client(relay.clone());
     remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
 
-    let phone_client = match boxed(|| phone_app.client("alice")).await {
-        Ok(client) => client,
-        Err(error) => {
-            assert!(
-                matches!(
-                    error.as_engine_error(),
-                    Some(cgka_traits::error::EngineError::UnsupportedCiphersuite {
-                        got: PQ_SUITE,
-                        ..
-                    })
-                ),
-                "unexpected error without pq-ciphersuites-experimental: {error:?}"
-            );
-            return;
-        }
-    };
+    let phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
     let mut phone = Device {
         _dir: phone_dir,
         app: phone_app,
@@ -3930,7 +3915,6 @@ async fn default_config_device_pairing_selects_post_quantum_ciphersuite() {
 }
 
 /// A new account for Alice: its directory, account id and secret key.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 fn new_alice_account() -> (tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
@@ -3943,7 +3927,6 @@ fn new_alice_account() -> (tempfile::TempDir, String, String) {
     (dir, alice_id, secret)
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 async fn multi_suite_alice_device(
     relay: &Arc<ScriptedPushRelayClient>,
     dir: tempfile::TempDir,
@@ -3965,7 +3948,6 @@ async fn multi_suite_alice_device(
 
 /// Open Alice's account in `dir`, configured for `supported_ciphersuites`,
 /// and publish its KeyPackages.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 async fn open_alice_device(
     relay: &Arc<ScriptedPushRelayClient>,
     dir: tempfile::TempDir,
@@ -3997,7 +3979,6 @@ async fn open_alice_device(
 /// `0x0020` and requires the whole device-group profile: the v3 account proof
 /// (`0x8011`), account-devices (`0x800d`) and the roster (`0x800e`)
 /// (mdk#4237, marmot#562 §1).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_device_pairing_founds_pq_device_group_from_start() {
     use cgka_traits::app_components::{
@@ -4045,7 +4026,6 @@ async fn pq_device_pairing_founds_pq_device_group_from_start() {
 /// A post-quantum device founds no classical device group: a sign-in that
 /// offers only a `0x0001` KeyPackage is told to update, and the refusal
 /// creates no group and leaves that KeyPackage unused (mdk#4237).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_first_link_refuses_a_classical_only_sign_in_and_names_it_to_update() {
     const PQ_SUITE: u16 = 0x0020;
@@ -4110,7 +4090,6 @@ async fn pq_first_link_refuses_a_classical_only_sign_in_and_names_it_to_update()
 /// (marmot#562 §1): a device without `0x0020` names itself to update, the new
 /// device is told to update the other one, and no device group is founded
 /// (mdk#4237).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_sign_in_does_not_fall_back_to_classical_when_the_approver_lacks_pq() {
     const PQ_SUITE: u16 = 0x0020;
@@ -4171,7 +4150,6 @@ async fn pq_sign_in_does_not_fall_back_to_classical_when_the_approver_lacks_pq()
 /// working once its device enables it: that device still links a
 /// classical-only device into it, and refuses a post-quantum sign-in instead
 /// of letting it fall back (marmot#562 §2 relinks such groups) (mdk#4237).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_classical_device_group_keeps_linking_after_its_device_enables_pq() {
     const PQ_SUITE: u16 = 0x0020;
@@ -4248,7 +4226,6 @@ async fn a_classical_device_group_keeps_linking_after_its_device_enables_pq() {
     assert_eq!(phone.client.trusted_device_group().unwrap(), Some(group));
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_new_device_pairing_joins_existing_pq_device_group() {
     const PQ_SUITE: u16 = 0x0020;
@@ -4322,7 +4299,6 @@ async fn pq_new_device_pairing_joins_existing_pq_device_group() {
 
 /// Alice's devices supporting `0x0020`, the first two linked into a
 /// post-quantum device group.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 async fn pq_device_group_and_new_devices<const N: usize>()
 -> (Arc<ScriptedPushRelayClient>, GroupId, [Device; N]) {
     let both = [cgka_traits::DEFAULT_CIPHERSUITE_ID, 0x0020];
@@ -4350,7 +4326,6 @@ async fn pq_device_group_and_new_devices<const N: usize>()
 
 /// `sibling` records in the device group's roster that the user said the
 /// sign-in in `slot` was not them, as answering it Reject there does.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 async fn reject_in_roster(sibling: &mut Device, group: &GroupId, slot: [u8; 32]) {
     use cgka_traits::app_components::{
         AppComponentData, DeviceRosterUpdateV1, RejectedSlotReasonV1, RejectedSlotV1,
@@ -4386,7 +4361,6 @@ async fn reject_in_roster(sibling: &mut Device, group: &GroupId, slot: [u8; 32])
 
 /// The derived `0x0020` slot a device publishes its post-quantum
 /// KeyPackage in, which a standalone sign-in of it names.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 fn pq_secondary_slot(device: &Device) -> [u8; 32] {
     let primary: [u8; 32] = hex::decode(device.slot_hex()).unwrap().try_into().unwrap();
     cgka_traits::app_components::derive_suite_slot(&primary, 0x0020)
@@ -4397,7 +4371,6 @@ fn pq_secondary_slot(device: &Device) -> [u8; 32] {
 /// a link request resolving to it is still refused: the approver checks the
 /// published slot as well as the primary (marmot#565, "Before answering",
 /// mdk#4292).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_siblings_rejection_of_a_secondary_slot_refuses_the_link_request() {
     let (relay, group, [mut phone, mut laptop, mut tablet]) =
@@ -4424,7 +4397,6 @@ async fn a_siblings_rejection_of_a_secondary_slot_refuses_the_link_request() {
 /// device confirmed the link stops it before its commit: the device is not
 /// added and the prompt ends rejected (marmot#565, "Before answering",
 /// mdk#4292).
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejection_after_confirm_stops_the_link_before_its_commit() {
     let (relay, group, [mut phone, mut laptop, mut tablet]) =
@@ -4458,7 +4430,6 @@ async fn a_rejection_after_confirm_stops_the_link_before_its_commit() {
 /// A routine refresh of the new device's primary publication while its link
 /// waits does not stop the link: the approver adds the confirmed secondary
 /// KeyPackage it holds (marmot#565, "Link conformance cases").
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refreshed_primary_publication_leaves_the_held_link_to_complete() {
     let (relay, group, [mut phone, _laptop, mut tablet]) =
@@ -4483,7 +4454,6 @@ async fn a_refreshed_primary_publication_leaves_the_held_link_to_complete() {
     assert_eq!(tablet.client.trusted_device_group().unwrap(), Some(group));
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 async fn multi_suite_phone_with_fetcher(
     relay: &Arc<ScriptedPushRelayClient>,
 ) -> (
@@ -4536,7 +4506,6 @@ async fn multi_suite_phone_with_fetcher(
     )
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 fn advance_pq_pairing_to_new_confirm<'a>(
     relay: &'a ScriptedPushRelayClient,
     existing: &'a mut Device,
@@ -4576,7 +4545,6 @@ fn advance_pq_pairing_to_new_confirm<'a>(
     })
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_device_pairing_resolves_primary_outside_initial_12_event_page() {
     const PQ_SUITE: u16 = 0x0020;
@@ -4686,7 +4654,6 @@ async fn pq_device_pairing_resolves_primary_outside_initial_12_event_page() {
     assert!(!roster.devices.contains_key(&d_s));
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_device_pairing_retries_incomplete_primary_discovery_on_prompt_and_refuses_completed_missing()
  {
@@ -4797,7 +4764,6 @@ async fn pq_device_pairing_retries_incomplete_primary_discovery_on_prompt_and_re
     .await;
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_device_pairing_retries_incomplete_primary_discovery_during_founding_and_expires_at_deadline()
  {

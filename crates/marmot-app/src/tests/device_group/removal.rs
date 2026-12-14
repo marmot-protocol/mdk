@@ -2487,7 +2487,6 @@ async fn a_removed_devices_leftover_leaf_is_still_read_past_30_days() {
     assert_eq!(phone.removed_device_leftover_chats().unwrap(), 1);
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_restart() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;

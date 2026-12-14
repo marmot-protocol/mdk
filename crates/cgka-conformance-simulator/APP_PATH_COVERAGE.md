@@ -418,7 +418,7 @@ unread counts and confirmation state as before the upgrades; no timeline holds k
 sent through the original ids reach every member. Its first run found the device that runs Phase 2 kept the
 predecessor chat, and then left the successor unsubscribed, until it reopened.
 
-It needs `pq-ciphersuites-experimental` and `test-policy-overrides`: `just simulator-pq-auto-upgrade`, also part of
+It needs `test-policy-overrides`: `just simulator-pq-auto-upgrade`, also part of
 `just convergence-nightly-lane`. Evidence (`before-upgrades.json`, `direct-upgraded.json`, `group-upgraded.json`,
 `after-upgrades.json`) is kept only when the journey fails.
 
