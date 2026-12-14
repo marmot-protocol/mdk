@@ -41,9 +41,9 @@ use crate::{
     AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord, AppGroupRoster, AppMessageQuery,
     AppMessageRecord, AppProjectionUpdate, AppQuarantinedGroup, AuditLogDeleteOutcome,
     AuditLogFile, AuditLogRetention, AuditLogSettings, AuditLogSource, AuditLogTrackerUpdateResult,
-    BackgroundNotificationCollection, BackupSettings, ChatListRow, ChatNotificationSettings,
-    ChatPinState, ExistingDirectConversation, GroupInviteDeclineResult, GroupPushDebugInfo,
-    MAX_SEEN_EVENT_IDS, MarmotApp, MarmotRelayPlane, MarmotServiceEndpoints,
+    BackgroundNotificationCollection, BackupSettings, ChatListRow, ChatNotificationMode,
+    ChatNotificationSettings, ChatPinState, ExistingDirectConversation, GroupInviteDeclineResult,
+    GroupPushDebugInfo, MAX_SEEN_EVENT_IDS, MarmotApp, MarmotRelayPlane, MarmotServiceEndpoints,
     MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
     MessageDraft, MessageDraftAttachment, MessageDraftSummary, NotificationCollectionStatus,
     NotificationSettings, NotificationUpdate, NotificationWakeSource, PendingWelcomeDelivery,
@@ -4662,6 +4662,22 @@ impl MarmotAppRuntime {
             Ok(settings)
         };
         observed.run(work, marmot_observability::success_or_failure)
+    }
+
+    /// Set a chat's notification mode (mdk#4318). `All` is stored too, so a
+    /// later `ReInit` stitch cannot replace it; the mute is left as it is.
+    /// Chat-list rows do not carry the mode, so no chat-list update is
+    /// published.
+    pub fn set_chat_notification_mode(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        mode: ChatNotificationMode,
+    ) -> Result<ChatNotificationSettings, AppError> {
+        let account = self.accounts.resolve(account_ref)?;
+        self.accounts
+            .app
+            .set_chat_notification_mode(&account.label, group_id_hex, mode)
     }
 
     pub async fn set_native_push_enabled(

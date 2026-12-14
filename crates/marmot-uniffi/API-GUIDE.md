@@ -642,7 +642,7 @@ Atomically replace the order of the current pinned set. The input must contain e
 
 **Current.**
 
-Read the current MDK timed/indefinite mute state for one chat.
+Read the current MDK timed/indefinite mute state and notification mode for one chat.
 
 ### `Marmot::set_chat_muted`
 
@@ -656,6 +656,13 @@ Ordinary notification updates stay suppressed, while direct mentions of the rece
 **Current.**
 
 Clear either a finite or indefinite MDK chat mute.
+
+### `Marmot::set_chat_notification_mode`
+
+**Current.**
+
+Set which messages in one chat should notify: `All` (the default) or `DirectMentionsOnly`. An explicit `All` is kept, so a later ReInit cannot bring back an earlier chat's mode. The mode is independent of the mute: muting, unmuting and mute expiry leave it unchanged, and changing it does not move `updated_at_ms`. It is kept on this device only and follows the chat across a ReInit.
+MDK does not filter by mode. Notification updates still arrive for every message that passes the mute check; in `DirectMentionsOnly`, hosts post only updates with `NotificationUpdateFfi.is_mention = true`. Unread counts are unchanged.
 
 </details>
 

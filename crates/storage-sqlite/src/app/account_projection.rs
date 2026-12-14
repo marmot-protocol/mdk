@@ -442,12 +442,42 @@ pub struct AccountNotificationSettings {
     pub native_push_enabled: bool,
 }
 
+/// Which messages in a chat may notify (mdk#4318). Independent of mute: a
+/// mute silences the chat whatever its mode, and changing the mode never
+/// touches the mute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountChatNotificationMode {
+    /// Every message may notify. A chat with no stored mode has this one.
+    #[default]
+    All,
+    /// Only messages that mention this account directly may notify.
+    DirectMentionsOnly,
+}
+
+impl AccountChatNotificationMode {
+    fn to_db(self) -> i64 {
+        match self {
+            Self::All => 0,
+            Self::DirectMentionsOnly => 1,
+        }
+    }
+
+    fn from_db(value: i64) -> Self {
+        match value {
+            1 => Self::DirectMentionsOnly,
+            _ => Self::All,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountChatNotificationSettings {
     pub group_id_hex: String,
     pub muted: bool,
     pub muted_until_ms: Option<i64>,
+    /// When the mute last changed; the mode's changes do not move it.
     pub updated_at_ms: i64,
+    pub mode: AccountChatNotificationMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2675,16 +2705,29 @@ impl SqliteAppStorage {
         now_ms: i64,
     ) -> StorageResult<AccountChatNotificationSettings> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        let row = self
+        // One statement, so the mute and the mode come from one snapshot.
+        let (row, mode) = self
             .lock()?
             .query_row_cached(
-                "SELECT muted_until_ms, updated_at_ms
-                 FROM chat_notification_settings
-                 WHERE group_id_hex = ?1",
+                "SELECT mute.group_id_hex IS NOT NULL, mute.muted_until_ms, mute.updated_at_ms,
+                        (SELECT mode FROM chat_notification_modes WHERE group_id_hex = chat.id)
+                 FROM (SELECT ?1 AS id) AS chat
+                 LEFT JOIN chat_notification_settings AS mute ON mute.group_id_hex = chat.id",
                 params![group_id_hex.as_ref()],
-                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+                |row| {
+                    let mute = row
+                        .get::<_, bool>(0)?
+                        .then(|| -> rusqlite::Result<_> {
+                            Ok((row.get::<_, Option<i64>>(1)?, row.get::<_, i64>(2)?))
+                        })
+                        .transpose()?;
+                    let mode = row.get::<_, Option<i64>>(3)?.map_or_else(
+                        AccountChatNotificationMode::default,
+                        AccountChatNotificationMode::from_db,
+                    );
+                    Ok((mute, mode))
+                },
             )
-            .optional()
             .storage()?;
         // Missing rows are unmuted. `None` means "muted forever", so the
         // absent-row default must be a timestamp that is already expired.
@@ -2695,6 +2738,7 @@ impl SqliteAppStorage {
             muted: chat_mute_is_effective(row_exists, muted_until_ms, now_ms),
             muted_until_ms,
             updated_at_ms,
+            mode,
         })
     }
 
@@ -2741,6 +2785,37 @@ impl SqliteAppStorage {
                 conn.execute_cached(
                     "DELETE FROM chat_notification_settings WHERE group_id_hex = ?1",
                     params![&head],
+                )
+                .storage()?;
+                head
+            };
+            self.chat_notification_settings(&head)
+        })
+    }
+
+    /// Set a chat's notification mode, by any id of its `ReInit` chain, as
+    /// [`Self::set_chat_muted`]. `All` is stored as mode 0 rather than deleted,
+    /// so it wins a later upstream `ReInit` stitch; a chat with no row also
+    /// reads as `All`. The mute is left as it is.
+    pub fn set_chat_notification_mode(
+        &self,
+        group_id_hex: &str,
+        mode: AccountChatNotificationMode,
+    ) -> StorageResult<AccountChatNotificationSettings> {
+        self.connection.with_transaction(|| {
+            let head = {
+                let conn = self.lock()?;
+                let head =
+                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
+                // An explicit `All` keeps its row so a later upstream `ReInit`
+                // stitch cannot replace it with a predecessor's mode.
+                conn.execute_cached(
+                    "INSERT INTO chat_notification_modes (group_id_hex, mode, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(group_id_hex) DO UPDATE SET
+                        mode = excluded.mode,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![&head, mode.to_db(), unix_now_ms()],
                 )
                 .storage()?;
                 head

@@ -548,6 +548,8 @@ register_migrations! {
     mod migration_0263_openmls_values_v3;
     #[path = "migrations/0264_binary_group_fanout_records.rs"]
     mod migration_0264_binary_group_fanout_records;
+    #[path = "migrations/0265_chat_notification_modes.rs"]
+    mod migration_0265_chat_notification_modes;
 }
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,

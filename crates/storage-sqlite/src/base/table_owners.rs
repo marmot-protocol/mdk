@@ -212,6 +212,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("chat_list_unread_dirty_messages", Side::App, TableClass::Cache),
     ("chat_list_unread_messages", Side::App, TableClass::Cache),
     ("chat_list_unread_ready_groups", Side::App, TableClass::Cache),
+    ("chat_notification_modes", Side::App, TableClass::LocalState),
     ("chat_notification_settings", Side::App, TableClass::LocalState),
     ("chat_pin_positions", Side::App, TableClass::LocalState),
     ("chat_presentation_checkpoint", Side::App, TableClass::Ledger),
