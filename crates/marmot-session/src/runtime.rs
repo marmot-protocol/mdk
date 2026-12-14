@@ -1299,6 +1299,15 @@ where
         self.forget_group_chain_local(group_id, &[])
     }
 
+    /// Make detached Welcome starts wait asynchronously while the blocking
+    /// writer holds the session's Welcome map. Keep this guard through
+    /// [`Self::forget_group_chain_local`] and drop it before any other await:
+    /// native selection and detached retries need the same gate.
+    #[doc(hidden)]
+    pub async fn pause_welcome_starts_for_forget(&mut self) -> futures::lock::OwnedMutexGuard<()> {
+        self.session.lock_welcome_selection().await
+    }
+
     /// Abandon a group and any extra wiped lineage hops locally in one durable
     /// wipe, collecting obligation, fanout, and Welcome ids across all hops
     /// before mutating storage so follow-up cleanup is infallible.

@@ -5170,24 +5170,34 @@ impl AppClient {
     /// group id in a stitched `ReInit` lineage chain resolves to the head and
     /// forgets the entire chain locally.
     pub async fn forget_group_local(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
-        let group_id = &self
-            .app
-            .resolve_reinit_lineage_head_group_id_rw(&self.state.label, group_id)?;
-        let chain_ordered = self.resolve_group_chain_hex(group_id)?;
-        let chain_hex = chain_ordered.iter().cloned().collect::<HashSet<_>>();
-        let mut chain_ids = Vec::with_capacity(chain_ordered.len());
-        chain_ids.push(group_id.clone());
-        for hop_hex in chain_ordered.iter().rev() {
-            if let Ok(bytes) = hex::decode(hop_hex) {
-                let hop = GroupId::new(bytes);
-                if &hop != group_id && !chain_ids.contains(&hop) {
-                    chain_ids.push(hop);
+        let slot = Arc::clone(&self.app.inner.forget_slots)
+            .acquire_owned()
+            .await
+            .expect("forget slots are never closed");
+        let selection = self.runtime.pause_welcome_starts_for_forget().await;
+        let (changed, chain_ids, chain_hex) = crate::runtime::run_blocking_in_place(|| {
+            let head = self
+                .app
+                .resolve_reinit_lineage_head_group_id_rw(&self.state.label, group_id)?;
+            let chain_ordered = self.resolve_group_chain_hex(&head)?;
+            let mut chain_ids = Vec::with_capacity(chain_ordered.len());
+            chain_ids.push(head);
+            for hop_hex in chain_ordered.iter().rev() {
+                if let Ok(bytes) = hex::decode(hop_hex) {
+                    let hop = GroupId::new(bytes);
+                    if !chain_ids.contains(&hop) {
+                        chain_ids.push(hop);
+                    }
                 }
             }
-        }
-        let changed = self
-            .runtime
-            .forget_group_chain_local(group_id, &chain_ids[1..])?;
+            let chain_hex = chain_ordered.into_iter().collect::<HashSet<_>>();
+            let changed = self
+                .runtime
+                .forget_group_chain_local(&chain_ids[0], &chain_ids[1..])?;
+            Ok::<_, AppError>((changed, chain_ids, chain_hex))
+        })?;
+        drop(selection);
+        drop(slot);
         self.state
             .groups
             .retain(|group| !chain_hex.contains(&group.group_id_hex));

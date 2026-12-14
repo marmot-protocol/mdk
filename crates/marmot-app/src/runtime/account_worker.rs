@@ -3,6 +3,9 @@
 
 mod attachments;
 mod fanout_tails;
+#[cfg(test)]
+#[path = "account_worker/tests/isolation_tests.rs"]
+pub(crate) mod isolation_tests;
 mod read_queue;
 pub(crate) mod recovery_credits;
 mod relay_checks;
@@ -2139,7 +2142,10 @@ async fn run_app_runtime_account_worker(
         let native_progress = match if !admission_retry.ready() {
             Ok(false)
         } else {
-            admission_retry.admit_native_turn(&mut client, &unit).await
+            let turn = admission_retry.admit_native_turn(&mut client, &unit);
+            #[cfg(test)]
+            let turn = isolation_tests::observe_native_turn(&shared, turn);
+            turn.await
         } {
             // Only admitted input (or a failed turn) wrote anything: a turn
             // that found no ready frame marks nothing (mdk#3805). Admitted
@@ -3277,6 +3283,9 @@ async fn run_app_runtime_account_worker(
                         delivery.source.subscription_id.as_ref(),
                     )
                 {
+                    if let Some(probe) = shared.isolation_probe.get() {
+                        probe.delivery(&account_label, event_id);
+                    }
                     let drop_this = shared
                         .ordinary_drop_once
                         .lock()
@@ -6460,7 +6469,9 @@ async fn handle_startup_hydration_command(
         AccountWorkerCommand::ForgetGroupLocal { group_id, respond } => {
             wait.take_up();
             let storage_permit = shared.observer.product().permit();
-            let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+            let resolved = crate::runtime::run_blocking_in_place(|| {
+                client.resolve_group_id(&group_id).unwrap_or(group_id)
+            });
             let result = client.forget_group_local(&resolved).await;
             if matches!(result, Ok(true)) {
                 publish_app_runtime_group_state_updated(
@@ -9173,7 +9184,14 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::ForgetGroupLocal { group_id, respond } => {
             crate::client::boxed(move || async move {
-                let resolved = client.resolve_group_id(&group_id).unwrap_or(group_id);
+                #[cfg(test)]
+                let taken = Instant::now();
+                let resolved = crate::runtime::run_blocking_in_place(|| {
+                    client.resolve_group_id(&group_id).unwrap_or(group_id)
+                });
+                #[cfg(test)]
+                let result = isolation_tests::forget(shared, client, &resolved, taken).await;
+                #[cfg(not(test))]
                 let result = client.forget_group_local(&resolved).await;
                 if result.is_ok() {
                     scheduled_convergence.note_success(&resolved);

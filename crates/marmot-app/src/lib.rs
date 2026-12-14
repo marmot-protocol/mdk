@@ -813,6 +813,8 @@ pub(crate) struct MarmotAppInner {
     /// Account setup and signer handoff share one guard across runtime handles.
     pub(crate) onboarding_transactions:
         Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    /// Bound blocking wipes per app without making one account wait behind another.
+    pub(crate) forget_slots: Arc<tokio::sync::Semaphore>,
     /// Latched as soon as [`MarmotApp::close_storage`] starts. Every database
     /// accessor checks it so a late call cannot silently reopen a database
     /// while terminal close is in progress or after it completes.
@@ -2200,6 +2202,7 @@ impl MarmotApp {
                 root,
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
+                forget_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 storage_closed: Arc::new(AtomicBool::new(false)),
                 storage_close_completed: Arc::new(AtomicBool::new(false)),
                 storage_lifecycle: Arc::new(RwLock::new(())),
@@ -2341,6 +2344,7 @@ impl MarmotApp {
                 root: root.as_ref().to_path_buf(),
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
+                forget_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 storage_closed: Arc::new(AtomicBool::new(false)),
                 storage_close_completed: Arc::new(AtomicBool::new(false)),
                 storage_lifecycle: Arc::new(RwLock::new(())),

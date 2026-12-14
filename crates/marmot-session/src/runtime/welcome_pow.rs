@@ -226,7 +226,12 @@ pub(super) struct PowRetryArgs {
 }
 
 impl PowRetryArgs {
-    fn is_blocked(&self, wall_clock: &dyn WallClock) -> bool {
+    async fn lock_selection(&self) -> Option<futures::lock::MutexGuard<'_, ()>> {
+        Some(self.selection.as_ref()?.lock().await)
+    }
+
+    async fn is_blocked(&self, wall_clock: &dyn WallClock) -> bool {
+        let _selection = self.lock_selection().await;
         if self
             .deliver_until
             .is_some_and(|deliver_until| wall_clock.now() >= deliver_until)
@@ -254,10 +259,7 @@ impl PowRetryArgs {
         wall_clock: &dyn WallClock,
         retry_request: TransportPublishRequest,
     ) -> Option<Result<TransportPublishReport, TransportAdapterError>> {
-        let mut selection = match &self.selection {
-            Some(selection) => Some(selection.lock().await),
-            None => None,
-        };
+        let mut selection = self.lock_selection().await;
         let mut request = Some(retry_request);
         let mut publishing: Option<
             futures::future::BoxFuture<'_, Result<TransportPublishReport, TransportAdapterError>>,
@@ -418,7 +420,7 @@ pub(super) async fn publish_welcome_with_pow_retry<A: TransportAdapter + ?Sized>
         // resolved synchronously on `PreparedWelcomePublish::publish`'s first
         // poll, its caller still holds those locks until the first poll yields.
         tokio::task::yield_now().await;
-        if args.is_blocked(wall_clock) {
+        if args.is_blocked(wall_clock).await {
             break;
         }
 

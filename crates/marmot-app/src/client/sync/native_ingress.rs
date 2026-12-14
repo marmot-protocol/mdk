@@ -296,6 +296,11 @@ impl AppClient {
         let Some(delivery) = batch.delivery() else {
             return Ok((false, None));
         };
+        #[cfg(test)]
+        crate::runtime::account_worker::isolation_tests::native_delivery(
+            &self.state.label,
+            delivery,
+        );
         let timestamp = delivery.message.timestamp.0;
         let result = async {
             let started = PerformanceTimer::start();

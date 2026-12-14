@@ -494,6 +494,9 @@ pub struct RuntimeSharedServices {
     #[cfg(test)]
     pub(crate) fail_live_receipt_check_once: Arc<StdMutex<Option<LiveReceiptFaultTarget>>>,
     #[cfg(test)]
+    pub(crate) isolation_probe:
+        Arc<std::sync::OnceLock<Arc<account_worker::isolation_tests::Probe>>>,
+    #[cfg(test)]
     pub(crate) ordinary_drop_witness: Arc<StdMutex<Option<String>>>,
     #[cfg(test)]
     pub(crate) ordinary_delivery_dropped: Arc<Notify>,
@@ -617,6 +620,8 @@ impl Default for RuntimeSharedServices {
             #[cfg(test)]
             fail_live_receipt_check_once: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            isolation_probe: Default::default(),
+            #[cfg(test)]
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             ordinary_delivery_dropped: Arc::new(Notify::new()),
@@ -725,6 +730,8 @@ impl RuntimeSharedServices {
             ordinary_drop_once: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             fail_live_receipt_check_once: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            isolation_probe: Default::default(),
             #[cfg(test)]
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]

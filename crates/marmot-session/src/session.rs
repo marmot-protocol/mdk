@@ -430,6 +430,8 @@ pub struct AccountDeviceSession {
     founding_welcomes_unfinished: bool,
     #[cfg(feature = "test-support")]
     fail_next_founding_welcome_ref_lookup: bool,
+    #[cfg(feature = "test-support")]
+    forget_engine_window: Option<(std::time::Instant, std::time::Instant, bool)>,
     maintenance_key_package_read: Arc<std::sync::Mutex<Option<KeyPackagePassRead>>>,
     pub(super) detached_welcome_publishes: HashSet<MessageId>,
     pub(super) detached_welcome_holds: DetachedWelcomeHolds,
@@ -771,6 +773,8 @@ impl AccountDeviceSession {
             founding_welcomes_unfinished: true,
             #[cfg(feature = "test-support")]
             fail_next_founding_welcome_ref_lookup: false,
+            #[cfg(feature = "test-support")]
+            forget_engine_window: None,
             maintenance_key_package_read: Arc::new(std::sync::Mutex::new(None)),
             detached_welcome_publishes: HashSet::new(),
             detached_welcome_holds: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1314,6 +1318,13 @@ impl AccountDeviceSession {
         self.forget_group_chain_local(group_id, &[])
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn take_forget_engine_window_for_test(
+        &mut self,
+    ) -> Option<(std::time::Instant, std::time::Instant, bool)> {
+        self.forget_engine_window.take()
+    }
+
     /// Abandon a group and all extra wiped lineage hops locally in one durable
     /// wipe, capturing detached Welcome holds across every hop before mutating storage.
     pub fn forget_group_chain_local(
@@ -1321,6 +1332,10 @@ impl AccountDeviceSession {
         primary_group_id: &GroupId,
         extra_wiped_hops: &[GroupId],
     ) -> SessionResult<bool> {
+        #[cfg(feature = "test-support")]
+        {
+            self.forget_engine_window = None;
+        }
         let mut all_hops = Vec::with_capacity(1 + extra_wiped_hops.len());
         all_hops.push(primary_group_id.clone());
         for hop in extra_wiped_hops {
@@ -1342,9 +1357,16 @@ impl AccountDeviceSession {
                 Err(error) => return Err(error.into()),
             }
         }
+        #[cfg(feature = "test-support")]
+        let started = std::time::Instant::now();
         let result = self
             .engine
             .forget_group_chain_local(primary_group_id, extra_wiped_hops);
+        #[cfg(feature = "test-support")]
+        {
+            let returned = std::time::Instant::now();
+            self.forget_engine_window = Some((started, returned, result.is_ok()));
+        }
         if result.is_ok() {
             for id in forgotten {
                 *holds.entry(id.clone()).or_insert(None) = Some(WelcomeHold::Withdrawn);
@@ -1449,10 +1471,17 @@ impl AccountDeviceSession {
         Ok(self.engine.stored_outbound_welcome_outcomes(ids, now)?)
     }
 
+    /// Detached starts and PoW retries take selection before the hold map.
+    /// Forget can use this gate without staging temporary holds: its write
+    /// and the corresponding hold updates run without yielding.
+    pub(super) async fn lock_welcome_selection(&self) -> futures::lock::OwnedMutexGuard<()> {
+        self.welcome_selection.clone().lock_owned().await
+    }
+
     /// Native selection may yield or be cancelled after changing stored state.
     /// Until it returns, queued attempts must not use their earlier permit.
     async fn pause_welcome_publishes(&self) -> futures::lock::OwnedMutexGuard<()> {
-        let selection = self.welcome_selection.clone().lock_owned().await;
+        let selection = self.lock_welcome_selection().await;
         self.hold_welcome_publishes();
         selection
     }
