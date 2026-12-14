@@ -87,7 +87,11 @@ for file in "$context_file" "$notes_file"; do
 done
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-guidelines=("$script_dir/../karpathy-guidelines.md" "$script_dir/../simplicity-guidelines.md")
+guidelines=(
+  "$script_dir/../review-checks.md"
+  "$script_dir/../karpathy-guidelines.md"
+  "$script_dir/../simplicity-guidelines.md"
+)
 repo_root="$(git rev-parse --show-toplevel)"
 # Name the repository from its remote: worktree directories have arbitrary names.
 repo_url="$(git remote get-url origin 2>/dev/null || echo "$repo_root")"
@@ -96,6 +100,11 @@ repo_name="$(basename "${repo_url%/}" .git)"
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "uncommitted or untracked files; commit (or remove) them first:" >&2
   git status --short >&2
+  exit 1
+fi
+shallow="$(git rev-parse --is-shallow-repository)"
+if [[ "$shallow" == true ]]; then
+  echo "shallow checkout: run 'git fetch --unshallow origin' against a complete origin, then retry" >&2
   exit 1
 fi
 if [[ -z "$context_file" ]]; then
@@ -126,6 +135,11 @@ if [[ "$base" == "$head_sha" ]]; then
   exit 1
 fi
 
+commit_diff=(--no-patch)
+if [[ "$(git rev-list --count "$base..$head_sha")" -gt 1 ]]; then
+  commit_diff=(-p --diff-merges=first-parent -M -C)
+fi
+
 tmp_root="${TMPDIR:-/tmp}"
 tmp_root="${tmp_root%/}"
 # Resolve symlinks (macOS: /var -> /private/var) so every path in the prompt
@@ -140,7 +154,9 @@ for seat in "${seats[@]}"; do
   git worktree add --quiet --detach "$review_dir/$seat" "$head_sha"
   input="$review_dir/$seat-input"
   mkdir "$input"
-  git diff "$base" "$head_sha" > "$input/change.diff"
+  git diff --no-ext-diff --no-textconv -M -C "$base" "$head_sha" > "$input/change.diff"
+  git log --reverse --format=fuller --no-ext-diff --no-textconv \
+    "${commit_diff[@]}" "$base..$head_sha" > "$input/commits.txt"
   cp "${guidelines[@]}" "$input/"
   if [[ -n "$context_file" ]]; then
     cp "$context_file" "$input/context.md"
@@ -150,49 +166,28 @@ for seat in "${seats[@]}"; do
     cat <<EOF
 Review a change to the $repo_name repository before it is merged. Your
 working directory is a checkout of the head commit. The change is the diff in
-$input/change.diff (base $base, head $head_sha).
+$input/change.diff (base $base, head $head_sha). Read $input/commits.txt for
+the commit messages and, for a series, the patch for each commit.
 EOF
     if [[ -n "$context_file" ]]; then
       echo "What the change is for (the issue or request) is in $input/context.md."
     fi
     cat <<EOF
 
-Read the repository's agent instructions (AGENTS.md or CLAUDE.md at the root,
-and the nearest one for every file the diff touches), then read the
-surrounding code you need. Do not edit files, commit, push or post anything.
+Read $input/review-checks.md and apply every relevant check before giving a
+verdict. Read $input/karpathy-guidelines.md and $input/simplicity-guidelines.md
+when judging the design. Do not edit files, build or run the reviewed code,
+commit, push, or post anything.
 
-1. Question the need first. Should this change land at all? Is it needed now,
-   or speculative? Does it treat a symptom where a root-cause fix would be
-   better? Is there a simpler or smaller change, including doing nothing? If
-   the context lists the designs the author considered, say whether the
-   chosen one is the simpler. If the premise is weak, that can be the main
-   finding.
-
-2. Then review the code. Report real defects: wrong behavior, broken
-   documented invariants, missing or wrong tests for changed behavior, torn
-   multi-step state changes, unsafe logging of private data, security
-   problems. Also check release-impact classification in the commit or context:
-   flag as should-fix if a breaking public API, binding, storage-migration, or
-   protocol change is labeled none/patch instead of minor, lacks a matching
-   changelog.d/ fragment with a \`### Breaking changes\` heading, or omits a
-   changelog.d/ fragment when user-facing. Also flag as should-fix a change to
-   behavior a formal model under formal/ makes claims about (convergence
-   lifecycle, fairness, freeze/settle, restart rehydration, device linking,
-   pairing, selector policy) that neither updates the model nor says in the
-   context why the model still matches.
-
-3. Judge simplicity as a defect class, not a style nit. Use
-   $input/karpathy-guidelines.md and $input/simplicity-guidelines.md.
-   Fewer lines is better and net deletions are a win.
-   Flag unnecessary abstractions, duplication of existing code, dead code,
-   speculative flexibility, and drive-by changes outside the change's scope.
-
-Skip pure style preferences. Every finding must be actionable and worth the
-author's time. For each give severity, file:line, a concrete failure scenario
-or cost, and a suggested fix. Severities:
+Skip pure style preferences. Lead with the verdict and put required findings
+before minor ones, most severe first. Give each finding a severity, file:line,
+a concrete failure or cost, and a suggested fix. If the approach is wrong,
+lead with why and skip nits on code that should go. Severities:
 
 - blocker: the change should not land as built. It is wrong, unsafe, breaks
-  a documented invariant, or should not exist.
+  a documented invariant, or should not exist. If missing evidence prevents
+  a decision on a material risk, name the gap as a blocker without claiming
+  a defect.
 - should-fix: a real defect that normal use or a normal caller will hit, or
   a rare one whose damage is severe or cannot be undone: data loss or
   corruption, a security or privacy hole, state that cannot recover.
@@ -206,9 +201,9 @@ block a merge. Say VERDICT: changes-needed only for a blocker or a
 should-fix.
 EOF
     if [[ -n "$notes_file" ]]; then
-      printf '\nThis is a later round. The previous findings and the author'"'"'s answers\n'
-      printf 'follow. Say whether each is resolved, and answer each rejection.\n\n'
-      cat "$notes_file"
+      printf '\nLater round: use the previous head and findings in %s to recheck the change.\n' \
+        "$input/notes.md"
+      cp "$notes_file" "$input/notes.md"
     fi
     printf '\nEnd with exactly one line: VERDICT: merge or VERDICT: changes-needed\n'
   } > "$input/prompt.md"
