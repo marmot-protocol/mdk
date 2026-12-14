@@ -7,7 +7,7 @@ bounded selector-policy model; it is not stretched into a scheduler or crash/res
 
 ## What is modeled
 
-`ConvergenceLifecycle.tla` (correspondence pinned at MDK `e9ff4bf6f907740a88a1ffede141ae50101fbbe2`) models unequal histories, eventual input closure, freeze/settle, a durable frozen revision plus a crash-lost volatile staged revision that is rehydrated on restart, backwards wall-clock fail-closed rebasing (`RestartWithBackwardClock`), replay slice yielding (`YieldSlice`, bounded by `MaxSliceYields = 1`), bounded pass-failure parking and explicit retry/new-input reopen (`PassAttemptFail`, `ExplicitRetryParkedPass`, `ReopenParkedOnNewInput`, with `MaxPassFailures = 2` scaling production `CONVERGENCE_PASS_PARK_AFTER_FAILURES = 12`), temporary resource failure, a pending privileged administrative change with bounded supersession re-issue (`SettlePassSupersedesAdmin`, `MaxOwnCommitReissues = 2` matching `MAX_OWN_COMMIT_REISSUE_ATTEMPTS = 2` literally), unbounded member self-updates while input remains open and before the collecting cutoff (`SelfUpdate`, cycling finite `revision \in {1, 2}` with no `selfUpdates < 3` step cap), pending `SelfRemove` wake preservation across settlement (`RequestSelfRemove`, `DriveSelfRemoveWake`), `Group.removed` realization and supersession (`RealizeDirectRemoval`, `SupersedeRemoval`), and a joiner stranded on a losing branch. The only modeled repair for that joiner is a fresh-state rejoin; consumed signature state is not reused.
+`ConvergenceLifecycle.tla` (correspondence pinned at MDK `ef619c9b5b2e31cc69f7effdcffc877fa16f5a4d`) models unequal histories, eventual input closure, freeze/settle, a durable frozen revision plus a crash-lost volatile staged revision that is rehydrated on restart, backwards wall-clock fail-closed rebasing (`RestartWithBackwardClock`), replay slice yielding (`YieldSlice`, bounded by `MaxSliceYields = 1`), bounded pass-failure parking and explicit retry/new-input reopen (`PassAttemptFail`, `ExplicitRetryParkedPass`, `ReopenParkedOnNewInput`, with `MaxPassFailures = 2` scaling production `CONVERGENCE_PASS_PARK_AFTER_FAILURES = 12`), temporary resource failure, a pending privileged administrative change with bounded supersession re-issue (`SettlePassSupersedesAdmin`, `MaxOwnCommitReissues = 2` matching `MAX_OWN_COMMIT_REISSUE_ATTEMPTS = 2` literally, plus a dedicated `MaxOwnCommitReissues = 0` configuration for losing `ReInit` commits), unbounded member self-updates while input remains open and before the collecting cutoff (`SelfUpdate`, cycling finite `revision \in {1, 2}` with no `selfUpdates < 3` step cap), pending `SelfRemove` wake preservation across settlement (`RequestSelfRemove`, `DriveSelfRemoveWake`), `Group.removed` realization and supersession (`RealizeDirectRemoval`, `SupersedeRemoval`), terminal `ReInit` Phase 1 -> Phase 2 successor handoff and next-checkpoint continuity stitching (`SettleReInitPass`, `CompleteReInitPhase2`, `StitchReInitContinuity`), and a joiner stranded on a losing branch. The only modeled repair for that joiner is a fresh-state rejoin; consumed signature state is not reused.
 
 TLC is authoritative for temporal claims because fairness assumptions are explicit and infinite stuttering executions are part of the state space.
 
@@ -15,18 +15,19 @@ TLC is authoritative for temporal claims because fairness assumptions are explic
 | --- | --- |
 | `ConvergenceLifecycle.tla` | The specification. |
 | `ConvergenceLifecycle.fair.cfg` | Fair configuration (`FairRun = TRUE`, `MaxPassFailures = 2`, `MaxSliceYields = 1`, `MaxOwnCommitReissues = 2`); must satisfy every invariant and temporal property. |
+| `ConvergenceLifecycle.reinit-losing.cfg` | Fair `ReInit` losing-commit configuration (`FairRun = TRUE`, `MaxPassFailures = 2`, `MaxSliceYields = 1`, `MaxOwnCommitReissues = 0`); must satisfy every invariant and temporal property with immediate abandonment on first supersession. |
 | `ConvergenceLifecycle.unfair.cfg` | Fairness omitted (`FairRun = FALSE`); must produce an administrative-progress counterexample (`AdminEventuallyResolves`). |
-| `verify_convergence_lifecycle.py` | Runs the fair check, unfair counterexample, 8 defect mutants (7 safety + 1 temporal liveness), and 8 reachability witnesses on `ConvergenceLifecycle.tla` (wired into `just tla-liveness`). |
+| `verify_convergence_lifecycle.py` | Runs both fair checks (`positive`, `positive-reinit-losing`), unfair counterexample, 12 defect mutants (10 safety + 2 temporal liveness), and 11 reachability witnesses on `ConvergenceLifecycle.tla` (wired into `just tla-liveness`). |
 | `counterexamples/admin-starvation.scenario.json` | Committed Scenario IR witness projected from the core `lifecycle_model.rs` base subset (see [`## Rust mirror`](#rust-mirror) below); `ConvergenceLifecycle.unfair.cfg` checks `AdminEventuallyResolves` on the extended TLC model. |
 
-The fair configuration checks eight invariants (`TypeOK`, `FrozenRevisionPartitioned`, `SettledHistoriesEqual`, `ParkedPassRequiresBudget`, `BackwardClockFailsClosed`, `OwnCommitReissueBounded`, `SelfRemoveWakePreserved`, `NoFrozenPassWhileRemoved`) and five temporal properties (`InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, `StrandedJoinerCanRepair`, `FrozenCrashRecovers`, `PendingLeaveEventuallyDrives`), assuming:
+The fair configurations check ten invariants (`TypeOK`, `FrozenRevisionPartitioned`, `SettledHistoriesEqual`, `ParkedPassRequiresBudget`, `BackwardClockFailsClosed`, `OwnCommitReissueBounded`, `SelfRemoveWakePreserved`, `NoFrozenPassWhileRemoved`, `NoFrozenPassWhileReinitialized`, `ReInitContinuityRequiresTerminalPredecessor`) and six temporal properties (`InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, `StrandedJoinerCanRepair`, `FrozenCrashRecovers`, `PendingLeaveEventuallyDrives`, `ReInitSuccessorEventuallyStitches`), assuming:
 
 - convergence-relevant input eventually closes;
 - input closure, delivery, restart, resource recovery, freeze, settle, joiner repair, and armed `SelfRemove` wake are strongly fair
-  (if repeatedly enabled, they are eventually scheduled despite recurrent crash/resource/supersession interference);
+  (if repeatedly enabled, they are eventually scheduled despite recurrent crash/resource/supersession interference), and app continuity stitching (`StitchReInitContinuity`) is weakly fair once Phase 2 has committed the successor;
 - retained inputs remain available through crash and temporary exhaustion.
 
-Note that `InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, and `PendingLeaveEventuallyDrives` explicitly terminate at `passParked` or `removed` (unless `SupersedeRemoval` clears `removed`): a permanently failing batch parked at `MaxPassFailures` or a removed group copy is intentionally quiescent until an explicit retry, new selection input, or removal supersession arrives. `verify_convergence_lifecycle.py` checks 8 reachability witnesses (`fair-settlement`, `parked-pass`, `removal`, `admin-abandoned`, `backward-clock`, `slice-yield`, `superseded-removal`, `self-remove-wake`) proving that non-parked fair settlement as well as every modeled failure/recovery/removal branch is genuinely reachable, plus 8 named defect mutants: 7 safety mutants (`skip-rehydrate-on-restart`, `settle-without-synced-history`, `park-before-budget`, `omit-backward-clock-cutoff`, `allow-extra-reissue`, `drop-self-remove-wake-on-settle`, `allow-direct-removal-while-frozen`), one per non-trivial domain invariant, and 1 temporal liveness mutant (`drop-self-remove-fairness`, removing `SF_vars(DriveSelfRemoveWake)` to violate `PendingLeaveEventuallyDrives`).
+Note that `InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, and `PendingLeaveEventuallyDrives` explicitly terminate at `passParked`, `removed`, or (for `PendingLeaveEventuallyDrives`) `Reinitialized` (unless `SupersedeRemoval` clears `removed`): a permanently failing batch parked at `MaxPassFailures`, a removed group copy, or a terminal `Reinitialized` predecessor (`settle_reinit_after_convergence` clears pending leave requests) is intentionally quiescent until an explicit retry, new selection input, or removal supersession arrives. `verify_convergence_lifecycle.py` checks 11 reachability witnesses (`fair-settlement`, `parked-pass`, `removal`, `admin-abandoned`, `reinit-losing-abandoned`, `backward-clock`, `slice-yield`, `superseded-removal`, `self-remove-wake`, `reinit-phase2-stitched`, `reinit-crash-before-stitch`) proving that non-parked fair settlement as well as every modeled failure, recovery, removal, immediate `ReInit` abandonment, and Phase 1 -> Phase 2 -> continuity-stitch branch (including crash before stitch) is genuinely reachable, plus 12 named defect mutants: 10 safety mutants (`skip-rehydrate-on-restart`, `settle-without-synced-history`, `park-before-budget`, `omit-backward-clock-cutoff`, `allow-extra-reissue`, `drop-self-remove-wake-on-settle`, `allow-direct-removal-while-frozen`, `allow-reinit-reissue`, `keep-frozen-pass-on-reinit`, `phase2-before-reinit-terminal`), covering every non-trivial domain invariant, and 2 temporal liveness mutants (`drop-self-remove-fairness` violating `PendingLeaveEventuallyDrives`, and `drop-reinit-stitch-fairness` violating `ReInitSuccessorEventuallyStitches`).
 
 The unfair configuration omits fairness. Unbounded valid self-updates while `inputOpen = TRUE` violate eventual input closure; an enabled administrative action that is never chosen violates fair scheduling. Marmot v1 makes no progress guarantee in either execution.
 
@@ -41,6 +42,8 @@ The unfair configuration omits fairness. Unbounded valid self-updates while `inp
 | `SettlePassSupersedesAdmin`, `reissueAttempts`, `adminAbandoned` | `MAX_OWN_COMMIT_REISSUE_ATTEMPTS` (2), `Engine::reissue_superseded_own_commit`, `SupersededIntentOutcome::Abandoned` (`crates/cgka-engine/src/own_commit_intent.rs`) | `superseded_profile_edit_is_reissued_when_the_winner_left_the_field_alone`, `superseded_invite_reissues_with_every_device_of_the_invited_account` (`distributed_convergence.rs`) |
 | `RequestSelfRemove`, `selfRemoveWakeArmed`, `DriveSelfRemoveWake` | `load_leave_request_state`, `leaving_groups`, `schedule_pending_convergence_group` (`distributed_convergence.rs:2627-2645`) | `a_restored_leave_request_that_owes_a_self_remove_wakes_its_group`, `selfremove_leave_request_reproposes_when_later_epoch_keeps_member` (`invite_leave.rs`) |
 | `RealizeDirectRemoval`, `SupersedeRemoval`, `removed`, `NoFrozenPassWhileRemoved` | `Group.removed`, `prepare_convergence_cutoff_delay_ms`, `emit_convergence_events` (`distributed_convergence.rs:1-23, 334-339`) | `a_host_advance_never_converges_a_removed_copy_again`, `superseded_self_removal_clears_removed_marker_and_restores_send` (`distributed_convergence.rs`) |
+| `MaxOwnCommitReissues = 0` (`ConvergenceLifecycle.reinit-losing.cfg`) | `Engine::settle_reinit_after_convergence` clearing losing `ReInit` staging without reissue (`crates/cgka-engine/src/reinit.rs:2893-2974`), `reinit_auto_upgrade.rs` | `co_admins_committing_at_once_settle_on_one_successor` (`crates/marmot-session/tests/session/runtime/reinit_auto_upgrade.rs`), `reinit_concurrent_co_admin_race_and_remove_unblock` (`crates/cgka-engine/tests/engine/multi_suite.rs`) |
+| `SettleReInitPass`, `CompleteReInitPhase2`, `StitchReInitContinuity`, `NoFrozenPassWhileReinitialized`, `ReInitContinuityRequiresTerminalPredecessor`, `ReInitSuccessorEventuallyStitches` | `Engine::settle_reinit_after_convergence` (`crates/cgka-engine/src/reinit.rs:2893-3110`), `Group::is_terminal` (`crates/traits/src/group.rs:229-231`), `prepare_convergence_cutoff_delay_ms` (`distributed_convergence.rs:334-339`), `AppClient::stitch_reinit_continuity_and_sync` (`crates/marmot-app/src/client/projection.rs:1085`) | `reinit_3_member_inline_and_external_ratchet_tree_0x0001_to_0x0020`, `reinit_terminal_wipe_retains_lineage_guard_and_rejects_old_branch_welcome` (`crates/cgka-engine/tests/engine/multi_suite.rs`), `reinit_lifecycle_projection_capabilities_and_offline_snapshot_across_reopen`, `locally_created_reinit_successor_crash_between_membership_restore_and_checkpoint_stays_pending` (`crates/marmot-app/src/tests/reinit_lifecycle.rs`), `reinit_premature_protocol_edge_keeps_live_predecessor_healthy`, `reinit_pq_e2e_commit_welcome_sibling_auto_accept_and_push_rotation` (`crates/marmot-app/src/tests/reinit_continuity.rs`) |
 
 Bounds and exclusions: `MaxPassFailures = 2` scales production `12` (`CONVERGENCE_PASS_PARK_AFTER_FAILURES`) and `MaxSliceYields = 1` bounds slice yields per frozen pass to keep TLC's temporal tableau compact; `MaxOwnCommitReissues = 2` matches production `MAX_OWN_COMMIT_REISSUE_ATTEMPTS = 2` literally. At most one crash, one resource failure, one direct removal, one removal supersession, and one explicit parked-pass retry occur per trace; numeric exponential backoff curves, multi-epoch graph replay, and storage byte limits remain outside this model.
 
@@ -106,18 +109,20 @@ also sits above the modeled layer and adds no engine state or epoch transition. 
 `kind 463` offers are application messages, outside the model. Its Commit is the engine's existing
 `prepare_reinit_commit_with_account_proof_transition`, with the account-proof transition a read-only plan picks first
 (`reinit_upgrade_account_proof_transition`, mdk#4235): staging corresponds to `adminPending = TRUE` and a winning
-settlement to `SettlePass`. A
-losing `ReInit` is never re-issued (`settle_reinit_after_convergence` clears its staging): it is
+settlement to `SettlePass`. A losing `ReInit` is never re-issued (`settle_reinit_after_convergence` clears its staging): it is
 `SettlePassSupersedesAdmin` in the model instantiated with `MaxOwnCommitReissues = 0`, where the first supersession
-abandons. The checked configs use `MaxOwnCommitReissues = 2`, so TLC does not check this instance separately; with
-the bound at 0 the re-issue branch is never enabled, and `OwnCommitReissueBounded` holds with `reissueAttempts = 0`.
+abandons. `ConvergenceLifecycle.reinit-losing.cfg` (checked by `verify_convergence_lifecycle.py` as
+`positive-reinit-losing`, alongside `witness-reinit-losing-abandoned` and `mutant-allow-reinit-reissue`) mechanically
+verifies this `MaxOwnCommitReissues = 0` instance across all invariants (`OwnCommitReissueBounded` with
+`reissueAttempts = 0`) and temporal properties (`AdminEventuallyResolves`).
 The scheduler's later attempt, after a fresh random delay and a fresh readiness read, is a new administrative change,
 as if a user had asked again. Before staging, the Commit step measures its Phase 2 in a storage savepoint it rolls back
 (`measure_reinit_phase2_before_commit`, mdk#4199); when Phase 2 could not reach every member nothing is staged,
 `adminPending` stays `FALSE`, and the step waits for that later attempt. At most one automatic upgrade step is sent per maintenance pass
 (`MAX_REINIT_AUTO_UPGRADE_SENDS_PER_PASS`), behind the same `device_group_takes_commit` gate as other maintenance
 commits. Its due time is durable in `GroupMaintenanceState`, and nothing frozen depends on it. Phase 2 creates
-`G_new` from a settled, terminal `G_old` and runs no convergence in `G_old`.
+`G_new` from a settled, terminal `G_old` (`SettleReInitPass` -> `CompleteReInitPhase2` -> `StitchReInitContinuity`),
+and `NoFrozenPassWhileReinitialized` verifies that a `Reinitialized` predecessor runs no further convergence pass.
 
 `Engine::enable_account_identity_proof_v3` ([`crates/cgka-engine/src/engine.rs`](../../crates/cgka-engine/src/engine.rs)) and its convergence/queue preflight [`Engine::preflight_settled_outbound_for_activation`](../../crates/cgka-engine/src/message_processor/mod.rs) also preserve `ConvergenceLifecycle.tla` without modifying the TLA+ model or `formal/tamarin/`:
 
@@ -125,20 +130,21 @@ commits. Its due time is durable in `GroupMaintenanceState`, and nothing frozen 
 - **Accepted activation path:** once settled, `enable_account_identity_proof_v3` reads the settled group state, constructs the `APP_COMPONENTS` update requiring `0x8011` (and optionally dropping `0x8009`), and delegates to `accept_send_with_audit_context(SendIntent::UpdateAppComponents { ... }, None, SendAcceptance::PrepareWithoutQueueingAtState { .. }, OutboundRatchetTreeMode::Inline)`. That enters the existing `UpdateAppComponents` administrative-commit lifecycle modeled by `ConvergenceLifecycle.tla`: staging/publishing corresponds to `adminPending = TRUE`, winning settlement corresponds to `SettlePass` (`adminApplied = TRUE`), and concurrent-commit supersession corresponds to `SettlePassSupersedesAdmin` bounded by `MaxOwnCommitReissues = 2` (`MAX_OWN_COMMIT_REISSUE_ATTEMPTS`) via `OwnCommitBaseline::AppComponents`, terminating cleanly as `SupersededIntentOutcome::Conflict` (if the winning branch altered `APP_COMPONENTS`), `QueuedIntentRefused` (if the winner added a leaf lacking `0x8011`), or `SupersededIntentOutcome::Abandoned` (`adminAbandoned = TRUE`, preserving `OwnCommitReissueBounded` and `AdminEventuallyResolves`).
 
 App-layer MLS `ReInit` continuity ([`crates/marmot-app/src/client/projection.rs`](../../crates/marmot-app/src/client/projection.rs)
-`stitch_reinit_continuity_and_sync`) likewise sits strictly above the single-group state machines in
-`ConvergenceLifecycle.tla` and introduces no new engine lifecycle transitions or Tamarin protocol states: stitching runs
-only *after* `Engine` has committed the successor and its checkpoint (`save_state_and_ack` /
+`stitch_reinit_continuity_and_sync`) is modeled at the Phase 1 -> Phase 2 -> continuity-stitch boundary by
+`SettleReInitPass`, `CompleteReInitPhase2`, and `StitchReInitContinuity` in `ConvergenceLifecycle.tla`: stitching runs
+only *after* `Engine` has settled the terminal predecessor and committed the successor (`save_state_and_ack` /
 `reconcile_hydrated_account_state`), either by cryptographically verifying a `ReInit` Welcome and joining via resumption
-PSK, or by creating the successor locally from a settled, terminal predecessor in Phase 2. Each stitched edge commits
+PSK, or by creating the successor locally from a settled, terminal predecessor in Phase 2
+(`ReInitContinuityRequiresTerminalPredecessor`). Each stitched edge commits
 its continuity row, the predecessor's `reinitialized` flag and push-state retirement, and the head's push-registration
 share in one transaction. The remaining post-stitch `pending_stitch_*` work (in-memory push caches, head refresh) is
 held in memory for immediate retry on the live client and is not rebuilt from the continuity rows after a restart,
-where those caches start empty. Stitching is not a lifecycle
-action of its own: an edge recorded while a client is idle stitches at that client's next sync, save, open, or catch-up
-checkpoint, so its continuity is eventual under the same fairness that drives those checkpoints, with no separate
-retry timer. Explicit convergence retry redirection (`AppClient::resolve_group_id`) targets only joined, stitched
-successors (keeping unjoined `Reinitialized` predecessors terminal on exact-hop inspection), and retiring a predecessor
-preserves `NoFrozenPassWhileRemoved` and `SelfRemoveWakePreserved` on the active successor head.
+where those caches start empty. An edge recorded while a client is idle or before a crash stitches at that client's
+next sync, save, open, or catch-up checkpoint (`ReInitSuccessorEventuallyStitches`, exercised across crash/restart by
+`witness-reinit-crash-before-stitch`), with no separate retry timer. Explicit convergence retry redirection
+(`AppClient::resolve_group_id`) targets only joined, stitched successors (keeping unjoined `Reinitialized` predecessors
+terminal on exact-hop inspection), and retiring a predecessor preserves `NoFrozenPassWhileReinitialized`,
+`NoFrozenPassWhileRemoved`, and `SelfRemoveWakePreserved`.
 
 ## Rust mirror
 
@@ -183,9 +189,17 @@ attempts/KeyPackageRefs, at most one crash of the new device, and at most one
 rewind-restore quarantine fault (`RewindRestoreFailed`). Peer confirmations,
 Adds and emitted Welcomes are retained per attempt: local retry does not cancel
 peer work or erase old traffic, while `ExpireWelcomeDeadline(ref)` enforces the
-#3708 / D40 delivery deadline so expired Welcomes are never released. Incoming
-Welcomes explore both refs, groups, signers, roster key-binding states
-(`"none"`, `"unbound"`, `"bound"`), and pre-reset-cutoff timestamps (`preCutoff`).
+#3708 / D40 delivery deadline so expired Welcomes are never released. Incoming Welcomes explore both refs, groups, signers, roster/link-profile states
+(`"none"`, `"unbound"`, `"missing_link_profile"`, `"bound"`), and pre-reset-cutoff
+timestamps (`preCutoff`). A `0x0020` Welcome missing required `0x8011`/`0x800d`
+(`"missing_link_profile"`, `marmot#565`) is refused with
+`lastRefusal = "missing_link_profile"` without consuming the waiting link or
+reserved KeyPackage. After trust promotion (`PromoteTrust` or `CommitMoveMade`),
+`seedHold` models the `SEED_HOLD_SECS` finite hold (`account_pq_seed.rs`,
+`private_key_packages.rs`): private KeyPackage issuance (`IssuePrivateKp`) is
+blocked while `seedHold = "held"` until either `AdoptPqSeed` (valid `kind 478`
+from `linked_by`) or finite hold expiry (`ExpireSeedHold`) releases it; the hold
+survives `Crash`/`Restart`.
 `TryOtherGroupWelcome(ref)` checks D41 cross-group KeyPackage reservation by
 refusing any currently expected, non-expired KeyPackage (`s.expectedRef`) while
 allowing unused, unreserved refs (`ref \notin (s.consumedByOther \cup s.consumedByJoin)`)
@@ -212,8 +226,8 @@ track join, cross-group, and ordinary-join outcomes across attempts.
 
 The fair configuration checks confirmation order (`OrderedConfirm`), recording
 the durable wait before publishing the new confirmation
-(`DurableBeforeNewConfirm`), current-ref/group/signer/key-bound-roster admission
-(`WelcomeBound`, requiring `rosterState = "bound"` per `marmot#521`), atomic
+(`DurableBeforeNewConfirm`), current-ref/group/signer/key-bound-roster/link-profile admission
+(`WelcomeBound`, requiring `rosterState = "bound"` per `marmot#521` and `marmot#565`), atomic
 expectation consumption (`ExpectationConsumed`), trust following a recorded join
 (`TrustRequiresJoined`), Move original-trust retention until Made
 (`MoveKeepsOriginalTrustUntilMade`, `MoveCutRequiresFirstCommit`), Made
@@ -224,22 +238,27 @@ cancel marker protection (`DurableCancelBlocksAdmission`), D41 cross-group
 exclusivity (`D41CrossGroupReserved`, asserting `(s.expected /\ ~s.expired) => s.expectedRef \notin s.consumedByOther`),
 rewind-restore quarantine blocking (`QuarantineBlocksWelcome`), reset-cutoff
 enforcement (`ResetCutoffEnforced == s.ordinaryJoin # "pre"`, while `TryWelcome`
-retains `AwaitedByLink(ref, group)` for link repair across a reset cutoff), and
-Welcome delivery-deadline gating (`NoWelcomeReleasedPastDeadline`).
+retains `AwaitedByLink(ref, group)` for link repair across a reset cutoff),
+Welcome delivery-deadline gating (`NoWelcomeReleasedPastDeadline`), and
+private KeyPackage hold enforcement during `SEED_HOLD_SECS` (`SeedHoldBlocksPrivateKp`).
 
-The temporal property `WaitingEventuallyResolved == s.waiting ~> ~s.waiting`
-verifies that every pending Welcome wait—including a joined Device-Group Move
-awaiting its first destination Commit or pre-Made failure—eventually resolves.
-It assumes strongly fair restart, expiry, withdrawal, orphan-row cleanup,
+The temporal properties `WaitingEventuallyResolved == s.waiting ~> ~s.waiting`
+and `SeedHoldEventuallyReleases == (s.seedHold = "held") ~> (s.seedHold # "held")`
+verify that every pending Welcome wait—including a joined Device-Group Move
+awaiting its first destination Commit or pre-Made failure—eventually resolves
+and that every post-link account PQ seed hold releases finitely (even without
+assuming `kind 478` delivery, via `WF_vars(ExpireSeedHold)`).
+They assume strongly fair restart, expiry, withdrawal, orphan-row cleanup,
 join recording, trust promotion, `CommitMoveMade`, and
-`FailJoinedMoveBeforeMade`. This means time eventually crosses the deadline
-and the required local writes eventually succeed. It makes no delivery guarantee
-during an indefinite outage. The unfair configuration must produce a
-pending-wait counterexample; it is not counted as a model defect.
+`FailJoinedMoveBeforeMade`, plus weakly fair `ExpireSeedHold`. This means time
+eventually crosses the deadline and `SEED_HOLD_SECS` and the required local
+writes eventually succeed. It makes no delivery guarantee during an indefinite
+outage. The unfair configuration must produce a pending-wait counterexample; it
+is not counted as a model defect.
 
 ### Implementation correspondence and limits
 
-The correspondence baseline is MDK `e9ff4bf6f907740a88a1ffede141ae50101fbbe2`.
+The correspondence baseline is MDK `ef619c9b5b2e31cc69f7effdcffc877fa16f5a4d`.
 Each successful store operation is abstracted as atomic only where the real
 store/engine provides that boundary. The two initial writes, the Move join vs.
 atomic `commit_device_group_move_made` cut, and the app trust promotion are
@@ -252,7 +271,8 @@ group the app has not promoted yet.
 | `Answer`, `Reveal`, comparison and ordered confirmations | `marmot-pairing` role methods; app `on_new_device_linked` | `pairing_confirmations_go_in_a_fixed_order`; [`pairing_generated_schedules_preserve_confirmation_authority`](https://github.com/marmot-protocol/mdk/blob/5542e9cbdc761aa4a792746806cf9dd9f7ab65b8/crates/marmot-pairing/tests/lifecycle.rs#L32) |
 | `RecordAwaiting`, `RecordExpectation`, `PrepareMove`, `PublishNewConfirm` | `AppClient::record_confirmed_device_link`, `AccountDeviceSession::prepare_device_group_move`, then `on_new_device_linked` sends | `a_waiting_row_left_without_its_expectation_is_dropped`, `a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen` |
 | Per-attempt `DeliverNewConfirm`, `ConfirmAdd`, `ExpireWelcomeDeadline`, `ReleaseWelcome` | app `approve_link`, `link_device_into_group`, `follow_link_publications`; engine `welcome_deadline.rs` (`#3708`/D40) | `a_link_commit_that_failed_in_transit_links_once_it_lands`, `a_first_links_undelivered_welcome_is_published_again_until_it_lands`, `a_founding_welcome_keeps_its_delivery_deadline`, `a_links_welcome_keeps_its_delivery_deadline` |
-| `TryWelcome` (`rosterState = "bound"`, `preCutoff`, `AwaitedByLink`), `TryOrdinaryWelcome`, `TryOtherGroupWelcome` (`D41`) | engine `group_lifecycle.rs::do_join_welcome` + `roster_key_binding.rs` (`marmot#521`, `D41`, `awaited_by_a_link`) | `the_link_welcome_joins_and_consumes_its_expectation`, `a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused`, `receivers_hold_a_device_group_commit_to_key_binding`, `a_waiting_links_key_package_joins_no_other_group`, `a_device_that_forgot_its_device_group_joins_it_through_the_next_link` |
+| `TryWelcome` (`rosterState = "bound"` vs. `"missing_link_profile"`, `preCutoff`, `AwaitedByLink`), `TryOrdinaryWelcome`, `TryOtherGroupWelcome` (`D41`) | engine `group_lifecycle.rs::validate_welcome_device_group_expectation` / `do_join_welcome` + `roster_key_binding.rs` (`marmot#521`, `marmot#565`, `D41`, `awaited_by_a_link`) | `the_link_welcome_joins_and_consumes_its_expectation`, `a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused`, `pq_device_group_welcome_requires_the_link_profile`, `receivers_hold_a_device_group_commit_to_key_binding`, `a_waiting_links_key_package_joins_no_other_group`, `a_device_that_forgot_its_device_group_joins_it_through_the_next_link` |
+| `AdoptPqSeed`, `ExpireSeedHold`, `IssuePrivateKp`, `SeedHoldBlocksPrivateKp`, `SeedHoldEventuallyReleases` | app `account_pq_seed.rs` (`SEED_HOLD_SECS`, `account_pq_seed_hold`, `receive_account_pq_seed`, `adopt_account_pq_seed`) + `private_key_packages.rs` (`receive_key_package_request`, `try_sibling_key_package_upkeep`) | `a_linked_device_takes_the_account_key_and_peers_see_one_key`, `a_seed_sent_while_the_linked_device_is_closed_is_taken_after_it_reopens`, `conflicting_and_malformed_seeds_are_refused` (`crates/marmot-app/src/tests/device_pairing/account_pq_seed.rs`) |
 | `FailRewindRestore`, `quarantined` | engine `distributed_convergence.rs` / `snapshot_guard.rs` / `group_lifecycle.rs::do_join_welcome` (`RewindRestoreFailed` quarantine `#3281`/`#3395`) | `a_failed_restore_refuses_a_rejoin_until_the_next_open`, `a_failed_restore_hides_a_rejoin_offer_until_the_next_open` |
 | `Cancel`, `cancelMarker`, `WithdrawExpectation`, `CleanWaitingRow`, `Restart` | app `withdraw_confirmed_device_link`, `end_welcome_waits`, `reconcile_pending_device_link_cancel` (`.device-link-cancel.json`, `#3946`), startup reconciliation | `an_expired_or_withdrawn_link_joins_no_welcome`, `a_waiting_row_left_without_its_expectation_is_dropped`, `cancelling_while_joining_survives_withdrawal_failure_and_restart`, `cancel_marker_after_admission_does_not_roll_back_joined_device_group`, `cancelling_after_restart_while_awaiting_welcome_refuses_late_welcome`, `cancelling_after_restart_while_move_waiting_refuses_late_welcome` |
 | `RecordJoin`, `PromoteTrust` | app `settle_held_device_group` writes the join record before changing trust | `a_join_the_app_never_saw_settles`, `a_restart_that_settles_trust_announces_it` |
@@ -287,10 +307,11 @@ Crypto-valid code comparison and matching-session authentication are assumed.
 its capacity/duplicate/removal checks. Those checks, including the approver's
 recheck of both slots and the link profile just before the commit (`marmot#565`,
 `a_rejection_after_confirm_stops_the_link_before_its_commit`), can only keep
-`ConfirmAdd` from happening, which the model already allows: it carries no
-fairness, and the new device's wait still ends through `Expire`. Likewise the
-engine's `0x0020` link-profile refusal is one more refusing `TryWelcome`
-outcome that leaves the expectation in place. `Reset` means an already-admitted
+`ConfirmAdd` to be skipped, which the model already allows: it carries no
+fairness, and the new device's wait still ends through `Expire`. The engine's
+`0x0020` link-profile refusal (`marmot#565`, `pq_device_group_welcome_requires_the_link_profile`)
+is modeled directly by `rosterState = "missing_link_profile"`, leaving the
+waiting link and KeyPackage reservation intact while preserving `WaitingEventuallyResolved`. `Reset` means an already-admitted
 explicit local reset: its busy, live-pairing, native-work and Move guards
 remain assumptions owned by runtime tests. `SelectFirstCommit` abstracts the
 real stable, quiet, selected matching-tag evidence; it does not verify the
@@ -317,17 +338,20 @@ and then:
 python3 formal/liveness/verify_device_linking.py --out target/device-linking
 ```
 
-It requires the fair result, the unfair temporal counterexample, nineteen named
+It requires the fair result, the unfair temporal counterexample, twenty-two named
 model-mutant failures (order, durable-before-send, signer, fresh ref, roster,
-roster key-binding, D41 cross-group steal, Move promoting on Join, cancel marker
-lost on crash, ingest skipping cancel reconciliation, quarantine admitting
-Welcome, Welcome released past deadline, omitting the reset cutoff on ordinary Welcomes, withdrawal,
-restart re-arming, restart clearing expiry, withdrawal retaining an expectation,
-stale-ref recording, blocked cleanup), and eleven expected-failure reachability
-probes (join, fresh same-group join, partial-record crash, old peer work
-surviving local retry, Move made, durable cancel crash, reset cutoff bypass,
-quarantine restart join, D41 cross-group refusal, unreserved other-group KP
-consumption, post-cutoff ordinary join).
+roster key-binding, `0x0020` link-profile, private KP during `SEED_HOLD_SECS`,
+D41 cross-group steal, Move promoting on Join, cancel marker lost on crash,
+ingest skipping cancel reconciliation, quarantine admitting Welcome, Welcome
+released past deadline, omitting the reset cutoff on ordinary Welcomes,
+withdrawal, restart re-arming, restart clearing expiry, withdrawal retaining an
+expectation, stale-ref recording, blocked cleanup, unbounded `SEED_HOLD_SECS`
+without expiry fairness), and fifteen expected-failure reachability probes
+(join, fresh same-group join, partial-record crash, old peer work surviving
+local retry, Move made, durable cancel crash, reset cutoff bypass, quarantine
+restart join, D41 cross-group refusal, `0x0020` missing-link-profile refusal,
+unreserved other-group KP consumption, post-cutoff ordinary join, PQ seed
+adoption, `SEED_HOLD_SECS` hold expiry, post-release private KP issuance).
 Every run uses a fresh output directory and preserves source/config hashes,
 commands, state counts, exit status and logs, including incomplete runs.
 The per-case ceiling is 300 seconds; changing that budget changes no model
