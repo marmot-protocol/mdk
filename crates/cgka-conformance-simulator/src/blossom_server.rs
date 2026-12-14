@@ -269,7 +269,8 @@ fn validate_blossom_auth(
     let exp = found_exp.ok_or("missing BUD-02 expiration")?;
     let created = event.created_at.as_secs();
     let now = Timestamp::now().as_secs();
-    if exp <= created
+    if created > now
+        || exp <= created
         || exp <= now
         || exp > created.saturating_add(BUD02_MAX_EXPIRATION_WINDOW_SECS)
     {
@@ -485,6 +486,10 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<BlossomState>>
                 write_empty_response(&mut stream, "500 Internal Server Error").await;
                 return;
             }
+            let uploaded = Timestamp::now().as_secs();
+            let blob_type = content_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_owned());
             {
                 let mut st = state.lock().expect("blossom state lock");
                 st.blobs.insert(sha_hex.clone(), body.clone());
@@ -502,6 +507,8 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<BlossomState>>
                 "url": url,
                 "sha256": sha_hex,
                 "size": body.len(),
+                "type": blob_type,
+                "uploaded": uploaded,
             })
             .to_string();
             let response = format!(
@@ -743,6 +750,8 @@ mod tests {
         let desc: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(desc["sha256"].as_str(), Some(sha_hex.as_str()));
         assert_eq!(desc["size"].as_u64(), Some(payload.len() as u64));
+        assert_eq!(desc["type"].as_str(), Some("application/octet-stream"));
+        assert!(desc["uploaded"].as_u64().is_some_and(|ts| ts > 0));
         assert_eq!(
             desc["url"].as_str(),
             Some(format!("{}/{sha_hex}", server.url()).as_str())
@@ -843,6 +852,31 @@ mod tests {
         .into_bytes();
         expired_put.extend_from_slice(&payload);
         let (status, _) = raw_http(server.url(), &expired_put).await;
+        assert_eq!(status, 401);
+        assert!(!server.has_blob(&sha_hex));
+
+        // PUT with future-created BUD-02 token (created_at > now) must return 401.
+        let future_created = now.saturating_add(86_400);
+        let future_event = EventBuilder::new(Kind::Custom(BUD02_AUTH_KIND), "future upload")
+            .custom_created_at(Timestamp::from(future_created))
+            .tags([
+                Tag::parse(["t", "upload"]).unwrap(),
+                Tag::parse(["x", &sha_hex]).unwrap(),
+                Tag::parse(["expiration", &(future_created + 300).to_string()]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let future_auth = format!(
+            "Nostr {}",
+            encode_base64_url_safe_no_pad(serde_json::to_string(&future_event).unwrap().as_bytes())
+        );
+        let mut future_put = format!(
+            "PUT /upload HTTP/1.1\r\nHost: localhost\r\nAuthorization: {future_auth}\r\nContent-Type: application/octet-stream\r\nX-SHA-256: {sha_hex}\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        future_put.extend_from_slice(&payload);
+        let (status, _) = raw_http(server.url(), &future_put).await;
         assert_eq!(status, 401);
         assert!(!server.has_blob(&sha_hex));
 

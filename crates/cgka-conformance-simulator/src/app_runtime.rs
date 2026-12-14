@@ -88,25 +88,23 @@ pub fn expected_default_app_ciphersuite_id() -> u16 {
 /// post-quantum suite is negotiated, and reports a valid leaf count.
 pub fn assert_default_protocol_projection_pq(projection: &AppRuntimeProtocolProjectionV1) {
     let expected = expected_default_app_ciphersuite_id();
+    assert!(
+        cgka_engine::provider::is_post_quantum_ciphersuite_id(expected),
+        "MarmotAppConfig::default() must negotiate a post-quantum ciphersuite, got 0x{:04x}",
+        expected
+    );
     assert_eq!(
         projection.ciphersuite, expected,
         "default-config group ciphersuite silently downgraded or drifted (got 0x{:04x}, expected 0x{:04x})",
         projection.ciphersuite, expected
     );
-    if cgka_engine::provider::is_post_quantum_ciphersuite_id(expected) {
-        assert!(
-            cgka_engine::provider::is_post_quantum_ciphersuite_id(projection.ciphersuite),
-            "expected post-quantum ciphersuite, got 0x{:04x}",
-            projection.ciphersuite
-        );
-        assert!(
-            projection
-                .required_app_components
-                .contains(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
-            "post-quantum group must require 0x8011 (account-identity-proof-v3): {:?}",
-            projection.required_app_components
-        );
-    }
+    assert!(
+        projection
+            .required_app_components
+            .contains(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+        "post-quantum group must require 0x8011 (account-identity-proof-v3): {:?}",
+        projection.required_app_components
+    );
     assert!(
         projection.leaf_count >= u32::try_from(projection.member_count).unwrap_or(u32::MAX),
         "leaf_count ({}) must be at least member_count ({})",
@@ -130,8 +128,11 @@ pub struct AppRuntimeProtocolProjectionV1 {
     pub member_count: usize,
     #[serde(default)]
     pub leaf_count: u32,
-    /// SHA-256 over the canonical JSON encoding of the preceding public facts.
-    /// This is an opaque comparison value, not an MLS secret or engine dump.
+    /// SHA-256 over the canonical JSON encoding of the stable v1 public facts
+    /// (`epoch`, `member_identities`, `admin_identities`, `group_name`,
+    /// `group_description`, `member_count`) so mixed-build campaigns comparing
+    /// baseline and current nodes produce identical commitments for the same
+    /// settled group. This is an opaque comparison value, not an MLS secret.
     pub state_commitment_sha256: String,
 }
 
@@ -516,6 +517,7 @@ struct CachedMlsProtocolState {
     epoch: u64,
     ciphersuite: u16,
     required_app_components: Vec<u16>,
+    member_count: usize,
     leaf_count: u32,
 }
 
@@ -1855,6 +1857,7 @@ impl AppRuntimeHarness {
                     epoch: state.epoch,
                     ciphersuite: state.ciphersuite,
                     required_app_components: state.required_app_components,
+                    member_count: state.member_count as usize,
                     leaf_count: state.leaf_count,
                 },
             );
@@ -1955,10 +1958,14 @@ impl AppRuntimeHarness {
         let required_app_components = cached
             .map(|mls| mls.required_app_components.clone())
             .unwrap_or_default();
-        let member_count = group.member_count.unwrap_or_default() as usize;
-        let leaf_count = cached.map_or(u32::try_from(member_count).unwrap_or(u32::MAX), |mls| {
-            mls.leaf_count
-        });
+        let live_member_count = group.member_count.unwrap_or_default() as usize;
+        let (member_count, leaf_count) = match cached {
+            Some(mls) => (mls.member_count, mls.leaf_count),
+            None => (
+                live_member_count,
+                u32::try_from(live_member_count).unwrap_or(u32::MAX),
+            ),
+        };
         let protocol = public_protocol_projection(
             epoch,
             ciphersuite,
@@ -3188,25 +3195,19 @@ pub(crate) fn public_protocol_projection(
     #[derive(Serialize)]
     struct Commitment<'a> {
         epoch: u64,
-        ciphersuite: u16,
-        required_app_components: &'a [u16],
         member_identities: &'a [String],
         admin_identities: &'a [String],
         group_name: &'a str,
         group_description: &'a str,
         member_count: usize,
-        leaf_count: u32,
     }
     let encoded = serde_json::to_vec(&Commitment {
         epoch,
-        ciphersuite,
-        required_app_components: &required_app_components,
         member_identities: &member_identities,
         admin_identities: &admin_identities,
         group_name: &group_name,
         group_description: &group_description,
         member_count,
-        leaf_count,
     })
     .expect("public convergence commitment is serializable");
     AppRuntimeProtocolProjectionV1 {
