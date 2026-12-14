@@ -129,11 +129,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
 }
 
 impl<R: DirectoryResources> Directory<R> {
-    pub fn public_event_query_relays_for_test(
-        &self,
-        hints: Vec<TransportEndpoint>,
-    ) -> Vec<TransportEndpoint> {
-        self.public_event_query_relays(hints)
+    pub fn public_event_query_relays_for_test(&self) -> Vec<TransportEndpoint> {
+        self.public_event_query_relays()
     }
 
     pub fn public_event_supplementary_relays_for_test(

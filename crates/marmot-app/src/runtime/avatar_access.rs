@@ -36,6 +36,7 @@ impl MarmotAppRuntime {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
         let app = self.accounts.app.clone();
+        let permissions = self.shared.attachment_permissions.clone();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let work = blocking_app_task(move || {
             if app.account_home().account(&account.label)?.account_id_hex != account.account_id_hex
@@ -43,6 +44,14 @@ impl MarmotAppRuntime {
                 return Err(marmot_account::AccountHomeError::AccountIdMismatch.into());
             }
             let storage = app.account_storage(&account.label)?.app_storage();
+            let store_identity = storage.attachment_store_identity()?;
+            let fetch_policy = storage.automatic_fetch_policy()?;
+            let avatar_filter = permissions.avatar_work_filter(
+                &store_identity,
+                &account.account_id_hex,
+                &app.inner.config,
+                fetch_policy,
+            );
             let mut changed = false;
             let mut requested = false;
             let result = targets
@@ -77,8 +86,24 @@ impl MarmotAppRuntime {
                         &selected,
                         now,
                     )?;
-                    let after =
+                    let mut after =
                         storage.request_avatar_target(&target, &selected, version.as_ref(), now)?;
+                    if let storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. } = selected
+                        && after.acquisition
+                            != Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
+                        && !storage.avatar_remote_image_allowed(
+                            &group,
+                            target.member(),
+                            url,
+                            &avatar_filter,
+                        )?
+                    {
+                        if let Some(reference) = after.reference.as_ref() {
+                            storage.set_avatar_policy_held(reference, true, now)?;
+                        }
+                        after.acquisition =
+                            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy);
+                    }
                     if after.status.availability != storage_sqlite::AvatarAvailability::Invalidated
                     {
                         requested = true;

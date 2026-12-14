@@ -95,6 +95,8 @@ pub struct AttachmentTransferStatus {
     /// Source MIME for automatic policy evaluation; None for explicit requests.
     pub automatic_media_type: Option<String>,
     pub state: AttachmentTransferState,
+    /// Typed reason when `state == AttachmentTransferState::PolicyBlocked`; `None` otherwise.
+    pub policy_block_reason: Option<crate::PolicyBlockReason>,
     /// Changes on claim and later HTTP-body restarts (including locator fallback).
     pub attempt: u64,
     pub received: u64,
@@ -107,6 +109,9 @@ pub struct AttachmentTransferStatus {
 pub struct AttachmentTransferFrame {
     pub store_epoch: Vec<u8>,
     pub rows: Vec<Option<AttachmentTransferStatus>>,
+    /// Authenticated sender pubkey per target slot (parallel to `rows`), for
+    /// policy evaluation in `marmot-app`. Never exposed directly in FFI status DTOs.
+    pub row_senders: Vec<Option<String>>,
     pub next_expiry: Option<u64>,
 }
 
@@ -147,7 +152,22 @@ impl SqliteAppStorage {
         now: u64,
         allowed_categories: [bool; 4],
     ) -> StorageResult<usize> {
-        if !allowed_categories.into_iter().any(|allowed| allowed) {
+        self.resume_permitted_attachments_with_policy(now, allowed_categories, false, "", true)
+    }
+
+    /// Readmit at most one bounded page of permission-paused jobs that satisfy
+    /// category, sender-audience (`TrustedOnly`), and host-endpoint eligibility,
+    /// so blocked rows stay parked at `state = 5` without readmit/re-park churn
+    /// or starvation of permitted jobs.
+    pub fn resume_permitted_attachments_with_policy(
+        &self,
+        now: u64,
+        allowed_categories: [bool; 4],
+        trusted_only: bool,
+        own_account_id_hex: &str,
+        host_allowed: bool,
+    ) -> StorageResult<usize> {
+        if !host_allowed || !allowed_categories.into_iter().any(|allowed| allowed) {
             return Ok(0);
         }
         // The common worker tick stays read-only. A concurrent pause after this
@@ -159,19 +179,62 @@ impl SqliteAppStorage {
         if !paused {
             return Ok(0);
         }
+        let own_lower = own_account_id_hex.to_ascii_lowercase();
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             let mut tokens = Vec::new();
             for (category, allowed) in allowed_categories.into_iter().enumerate() {
-                if !allowed { continue; }
-                let mut stmt = conn.prepare("SELECT token FROM attachment_acquisition
-                    WHERE permission_paused=1 AND state=5 AND permission_category=?1 ORDER BY token LIMIT ?2").storage()?;
-                let selected = stmt.query_map(params![category as i64,(ATTACHMENT_ACQUISITION_BATCH_LIMIT-tokens.len()) as i64], |r| r.get::<_,Vec<u8>>(0)).storage()?;
-                tokens.extend(selected.collect::<Result<Vec<_>,_>>().storage()?);
+                if !allowed {
+                    continue;
+                }
+                let remaining = (ATTACHMENT_ACQUISITION_BATCH_LIMIT - tokens.len()) as i64;
+                if remaining <= 0 {
+                    break;
+                }
+                if trusted_only {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT q.token FROM attachment_acquisition q
+                             JOIN attachment_history h
+                               ON h.group_id_hex = q.group_id_hex
+                              AND h.message_id_hex = q.message_id_hex
+                              AND h.attachment_index = q.attachment_index
+                             WHERE q.permission_paused=1 AND q.state=5 AND q.permission_category=?1
+                               AND h.sender <> ''
+                               AND (lower(h.sender) = ?3
+                                 OR EXISTS(SELECT 1 FROM trusted_fetch_senders t WHERE t.public_key = lower(h.sender)))
+                             ORDER BY q.token LIMIT ?2",
+                        )
+                        .storage()?;
+                    let selected = stmt
+                        .query_map(params![category as i64, remaining, &own_lower], |r| {
+                            r.get::<_, Vec<u8>>(0)
+                        })
+                        .storage()?;
+                    tokens.extend(selected.collect::<Result<Vec<_>, _>>().storage()?);
+                } else {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT token FROM attachment_acquisition
+                             WHERE permission_paused=1 AND state=5 AND permission_category=?1
+                             ORDER BY token LIMIT ?2",
+                        )
+                        .storage()?;
+                    let selected = stmt
+                        .query_map(params![category as i64, remaining], |r| {
+                            r.get::<_, Vec<u8>>(0)
+                        })
+                        .storage()?;
+                    tokens.extend(selected.collect::<Result<Vec<_>, _>>().storage()?);
+                }
             }
             for token in &tokens {
-                conn.execute("UPDATE attachment_acquisition SET state=0,due=max(?2,retry_not_before),permission_paused=0
-                    WHERE token=?1", params![token,u64_to_i64(now)?]).storage()?;
+                conn.execute(
+                    "UPDATE attachment_acquisition SET state=0,due=max(?2,retry_not_before),permission_paused=0
+                     WHERE token=?1",
+                    params![token, u64_to_i64(now)?],
+                )
+                .storage()?;
             }
             Ok(tokens.len())
         })
@@ -297,6 +360,29 @@ impl SqliteAppStorage {
         now: u64,
         policy: (&AttachmentDownloadPolicy, bool),
     ) -> StorageResult<(Option<AttachmentTransferStatus>, bool, bool)> {
+        let block_reason = (!policy.1).then_some(crate::PolicyBlockReason::NetworkOrCategory);
+        self.request_automatic_attachment_with_reason(
+            group,
+            selected,
+            digest,
+            now,
+            policy.0,
+            block_reason,
+        )
+    }
+
+    /// Like [`Self::request_automatic_attachment`], carrying a typed
+    /// [`crate::PolicyBlockReason`] when runtime/account automatic fetch policy
+    /// denies admission.
+    pub fn request_automatic_attachment_with_reason(
+        &self,
+        group: &str,
+        selected: &crate::AttachmentHistoryEntry,
+        digest: [u8; 32],
+        now: u64,
+        download_policy: &AttachmentDownloadPolicy,
+        block_reason: Option<crate::PolicyBlockReason>,
+    ) -> StorageResult<(Option<AttachmentTransferStatus>, bool, bool)> {
         let group = canonical_group_id_hex(group);
         let group = group.as_ref();
         let index = u32::try_from(selected.attachment_index)
@@ -320,7 +406,13 @@ impl SqliteAppStorage {
             self.lock()?.execute("UPDATE attachment_acquisition SET automatic_history=1
                 WHERE group_id_hex=?1 AND message_id_hex=?2 AND source_message_id_hex=?3 AND attachment_index=?4 AND automatic_history=0",
                 params![group,selected.message_id_hex,selected.source_message_id_hex,index]).storage()?;
-            let automatic = policy.1 && self.attachment_download_policy(policy.0)?.automatic;
+            let durable_automatic = self.attachment_download_policy(download_policy)?.automatic;
+            let effective_block_reason = if !durable_automatic {
+                Some(crate::PolicyBlockReason::Disabled)
+            } else {
+                block_reason
+            };
+            let automatic = effective_block_reason.is_none();
             let status = self.attachment_transfer_status(
                 group,
                 &selected.message_id_hex,
@@ -348,11 +440,12 @@ impl SqliteAppStorage {
                 let paused: bool = self.lock()?.query_row("SELECT permission_paused FROM attachment_acquisition WHERE token=?1", [&reference.token], |r| r.get(0)).storage()?;
                 if paused { return Ok((status, false, false)); }
             }
-            if !automatic {
+            if let Some(reason) = effective_block_reason {
                 return Ok((
                     status.map(|mut s| {
                         if s.state == AttachmentTransferState::NotRequested {
                             s.state = AttachmentTransferState::PolicyBlocked;
+                            s.policy_block_reason = Some(reason);
                         }
                         s
                     }),
@@ -406,23 +499,25 @@ impl SqliteAppStorage {
         self.connection.with_deferred_read(|conn| {
             let identity = epoch(conn)?;
             let mut next_expiry = None;
-            let rows = targets
-                .iter()
-                .map(|target| {
-                    transfer_status(
-                        conn,
-                        &identity,
-                        group,
-                        *target,
-                        now,
-                        automatic,
-                        &mut next_expiry,
-                    )
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
+            let mut rows = Vec::with_capacity(targets.len());
+            let mut row_senders = Vec::with_capacity(targets.len());
+            for target in targets {
+                let (status, sender) = transfer_status_with_sender(
+                    conn,
+                    &identity,
+                    group,
+                    *target,
+                    now,
+                    automatic,
+                    &mut next_expiry,
+                )?;
+                rows.push(status);
+                row_senders.push(sender);
+            }
             Ok(AttachmentTransferFrame {
                 store_epoch: identity,
                 rows,
+                row_senders,
                 next_expiry,
             })
         })
@@ -475,7 +570,7 @@ impl SqliteAppStorage {
         }
         // Cancelling clears the storage-park marker and streak, so the kept
         // prefix expires and is pruned like any other cancelled checkpoint.
-        Ok(conn.execute("UPDATE attachment_acquisition SET cancelled=1,state=4,due=NULL,attempt=NULL,explicit_request=0,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0
+        Ok(conn.execute("UPDATE attachment_acquisition SET cancelled=1,state=4,due=NULL,attempt=NULL,explicit_request=0,untrusted_host_blocked=0,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0
             WHERE token=?1 AND state<>3",[&reference.token]).storage()?==1)
     }
 
@@ -497,11 +592,11 @@ impl SqliteAppStorage {
                 .execute(
                     &format!(
                         "UPDATE attachment_acquisition AS q SET
-                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,
-                    state=CASE WHEN state=5 THEN 0 ELSE state END,
-                    due=CASE WHEN state=5 THEN max(?2,retry_not_before) ELSE due END
+                    explicit_request=1,priority_at=?2,keep_from=?2,permission_paused=0,untrusted_host_blocked=0,
+                    state=CASE WHEN state=5 OR (state=4 AND untrusted_host_blocked=1) THEN 0 ELSE state END,
+                    due=CASE WHEN state=5 OR (state=4 AND untrusted_host_blocked=1) THEN max(?2,retry_not_before) ELSE due END
                     WHERE token=?1 AND explicit_request=0 AND cancelled=0
-                    AND (state IN (0,1,2) OR (state=5 AND permission_paused=1))
+                    AND (state IN (0,1,2) OR (state=5 AND permission_paused=1) OR (state=4 AND untrusted_host_blocked=1))
                     AND body_completed=0 AND size_blocked_max IS NULL
                     AND (state=1 OR automatic_history=0 OR (acquisition_attempts<4 AND network_attempts<64))
                     AND {SOURCE_MATCH} AND {ACCEPTED}
@@ -599,7 +694,7 @@ impl SqliteAppStorage {
             let conn=self.lock()?;
             if !matches_store(&conn,reference)? {return Ok(false);}
             let parked = partial::storage_parked(&conn, &reference.token)?;
-            let retried = conn.execute(&format!("UPDATE attachment_acquisition AS q SET cancelled=0,state=CASE WHEN state=1 THEN 1 ELSE 0 END,due=CASE WHEN state=1 THEN due ELSE ?2 END,attempt=CASE WHEN state=1 THEN attempt ELSE NULL END,explicit_request=1,keep_from=?2,size_blocked_max=NULL,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0,permission_paused=0,retry_not_before=0,preparation_deferrals=0,acquisition_attempts=CASE WHEN state=1 THEN acquisition_attempts ELSE 0 END,network_attempts=CASE WHEN state=1 THEN network_attempts ELSE 0 END,body_completed=CASE WHEN state=1 THEN body_completed ELSE 0 END
+            let retried = conn.execute(&format!("UPDATE attachment_acquisition AS q SET cancelled=0,state=CASE WHEN state=1 THEN 1 ELSE 0 END,due=CASE WHEN state=1 THEN due ELSE ?2 END,attempt=CASE WHEN state=1 THEN attempt ELSE NULL END,explicit_request=1,keep_from=?2,size_blocked_max=NULL,untrusted_host_blocked=0,storage_blocked_headroom=NULL,storage_park_count=0,storage_readmitted=0,permission_paused=0,retry_not_before=0,preparation_deferrals=0,acquisition_attempts=CASE WHEN state=1 THEN acquisition_attempts ELSE 0 END,network_attempts=CASE WHEN state=1 THEN network_attempts ELSE 0 END,body_completed=CASE WHEN state=1 THEN body_completed ELSE 0 END
                 WHERE token=?1 AND (state IN(0,1,2,4,5) OR (state=3 AND NOT {RETAINED_BODY})) AND {SOURCE_MATCH} AND {ACCEPTED} AND (expires_at IS NULL OR expires_at>?2)"),
                 params![reference.token,u64_to_i64(now)?]).storage()?==1;
             if retried && parked {
@@ -715,6 +810,46 @@ impl SqliteAppStorage {
         )
         .storage()?;
         Ok(())
+    }
+
+    /// Park an automatic attachment whose blob was not found on any trusted
+    /// deployment endpoint while untrusted group/sender locators exist. An
+    /// explicit tap or switching host policy to `AllowSenderLocators` clears
+    /// the marker and re-admits the download.
+    pub fn block_attachment_untrusted_host(
+        &self,
+        job: &AttachmentAcquisition,
+        now: u64,
+    ) -> StorageResult<()> {
+        let conn = self.lock()?;
+        if !matches_store(&conn, &job.reference)? {
+            return Ok(());
+        }
+        conn.execute(
+            "UPDATE attachment_acquisition SET
+            state=CASE WHEN explicit_request=1 THEN 0 ELSE 4 END,
+            due=CASE WHEN explicit_request=1 THEN ?3 ELSE NULL END,
+            attempt=NULL,
+            untrusted_host_blocked=CASE WHEN explicit_request=1 THEN 0 ELSE 1 END
+            WHERE token=?1 AND state=1 AND attempt=?2",
+            params![job.reference.token, job.attempt, u64_to_i64(now)?],
+        )
+        .storage()?;
+        Ok(())
+    }
+
+    /// Re-admit automatic rows parked for `UntrustedHost` after the account
+    /// switches to `AutoFetchHostPolicy::AllowSenderLocators`.
+    pub fn resume_untrusted_host_attachments(&self, now: u64) -> StorageResult<usize> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE attachment_acquisition SET
+            untrusted_host_blocked=0,state=0,due=max(?1,retry_not_before)
+            WHERE untrusted_host_blocked=1 AND state=4 AND cancelled=0
+            AND body_completed=0 AND size_blocked_max IS NULL",
+            [u64_to_i64(now)?],
+        )
+        .storage()
     }
 
     /// Park a live attempt whose publication disk reserve the device cannot
@@ -1046,15 +1181,27 @@ fn transfer_status(
     automatic: bool,
     next_expiry: &mut Option<u64>,
 ) -> StorageResult<Option<AttachmentTransferStatus>> {
+    Ok(transfer_status_with_sender(conn, identity, group, target, now, automatic, next_expiry)?.0)
+}
+
+fn transfer_status_with_sender(
+    conn: &rusqlite::Connection,
+    identity: &[u8],
+    group: &str,
+    target: (&str, &str, u32),
+    now: u64,
+    automatic: bool,
+    next_expiry: &mut Option<u64>,
+) -> StorageResult<(Option<AttachmentTransferStatus>, Option<String>)> {
     let (message, source, index) = target;
     let group = crate::app::reinit_lineage::message_hop_or_group_hex_tx(conn, group, message)?;
     let group = group.as_str();
-    let source_row: Option<(Option<i64>,String)> = conn.query_row("SELECT a.retention_expires_at,CASE WHEN length(CAST(h.slot_json AS BLOB))<=16384 THEN h.slot_json ELSE '[]' END
+    let source_row: Option<(Option<i64>,String,String)> = conn.query_row("SELECT a.retention_expires_at,CASE WHEN length(CAST(h.slot_json AS BLOB))<=16384 THEN h.slot_json ELSE '[]' END,h.sender
         FROM attachment_history h JOIN app_events a USING(group_id_hex,message_id_hex)
         WHERE h.group_id_hex=?1 AND h.message_id_hex=?2 AND h.source_message_id_hex=?3 AND h.attachment_index=?4 AND h.visible=1
-        AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?5)",params![group,message,source,index,u64_to_i64(now)?],|r|Ok((r.get(0)?,r.get(1)?))).optional().storage()?;
-    let Some((expiry, slot)) = source_row else {
-        return Ok(None);
+        AND (a.retention_expires_at IS NULL OR a.retention_expires_at>?5)",params![group,message,source,index,u64_to_i64(now)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().storage()?;
+    let Some((expiry, slot, sender)) = source_row else {
+        return Ok((None, None));
     };
     if let Some(expiry) = expiry {
         let expiry = expiry as u64;
@@ -1062,13 +1209,14 @@ fn transfer_status(
     }
 
     let removed:Option<i64>=conn.query_row("SELECT reason FROM attachment_removal_suppression WHERE group_id_hex=?1 AND message_id_hex=?2 AND attachment_index=?3",params![group,message,index],|r|r.get(0)).optional().storage()?;
-    let status=conn.query_row(&format!("SELECT token,state,cancelled,explicit_request,size_blocked_max,progress_epoch,progress_received,progress_total,progress_phase,due,body_completed,network_attempts,{RETAINED_BODY},acquisition_attempts,automatic_history,permission_paused,storage_blocked_headroom
+    let status=conn.query_row(&format!("SELECT token,state,cancelled,explicit_request,size_blocked_max,progress_epoch,progress_received,progress_total,progress_phase,due,body_completed,network_attempts,{RETAINED_BODY},acquisition_attempts,automatic_history,permission_paused,storage_blocked_headroom,untrusted_host_blocked
                 FROM attachment_acquisition q WHERE group_id_hex=?1 AND message_id_hex=?2 AND source_message_id_hex=?3 AND attachment_index=?4 AND {SOURCE_MATCH}"),params![group,message,source,index],|r| {
                 let stored_state = r.get::<_,u8>(1)?;
                 let cancelled = r.get::<_,bool>(2)?;
                 let explicit = r.get::<_,bool>(3)?;
                 let size_blocked = r.get::<_,Option<i64>>(4)?.is_some();
                 let storage_blocked = r.get::<_,Option<i64>>(16)?.is_some();
+                let untrusted_host_blocked = r.get::<_,bool>(17)?;
                 let phase = r.get::<_,u8>(8)?;
                 let state = match stored_state {
                     3 if !r.get::<_,bool>(12)? => AttachmentTransferState::PreviouslyAcquiredUnavailable,
@@ -1077,6 +1225,7 @@ fn transfer_status(
                     4 if storage_blocked => AttachmentTransferState::StorageBlocked,
                     _ if r.get::<_,bool>(14)? && r.get::<_,bool>(10)? && stored_state!=1 => AttachmentTransferState::CompletedUnretained,
                     _ if size_blocked => AttachmentTransferState::PolicyBlocked,
+                    _ if untrusted_host_blocked => AttachmentTransferState::PolicyBlocked,
                     _ if r.get::<_,bool>(14)? && (nonnegative(r,11)? >= 64 || nonnegative(r,13)? >= 4) && stored_state!=1 => AttachmentTransferState::RetryExhausted,
                     _ if r.get::<_,bool>(15)? && !r.get::<_,bool>(10)? => AttachmentTransferState::Paused,
                     4 => AttachmentTransferState::Failed,
@@ -1092,14 +1241,23 @@ fn transfer_status(
                     5 => AttachmentTransferState::Paused,
                     _ => AttachmentTransferState::Failed,
                 };
+                let policy_block_reason = if state == AttachmentTransferState::PolicyBlocked {
+                    Some(if size_blocked {
+                        crate::PolicyBlockReason::SizeLimit
+                    } else {
+                        crate::PolicyBlockReason::UntrustedHost
+                    })
+                } else {
+                    None
+                };
                 Ok((
-                    r.get::<_,Vec<u8>>(0)?, state, nonnegative(r,5)?, nonnegative(r,6)?,
+                    r.get::<_,Vec<u8>>(0)?, state, policy_block_reason, nonnegative(r,5)?, nonnegative(r,6)?,
                     r.get::<_,Option<i64>>(7)?.map(|v|v as u64),
                     r.get::<_,Option<i64>>(9)?.map(|v|v as u64),explicit,
                 ))
             }).optional().storage()?;
-    Ok(Some(match status {
-        Some((token, state, attempt, received, total, retry_at, explicit)) => {
+    let status_out = match status {
+        Some((token, state, policy_block_reason, attempt, received, total, retry_at, explicit)) => {
             AttachmentTransferStatus {
                 reference: Some(AttachmentAssetRef {
                     store_epoch: identity.to_vec(),
@@ -1107,6 +1265,7 @@ fn transfer_status(
                 }),
                 automatic_media_type: (!explicit).then(|| slot_media_type(&slot)),
                 state,
+                policy_block_reason,
                 attempt,
                 received,
                 total,
@@ -1127,12 +1286,14 @@ fn transfer_status(
                 Some(_) => AttachmentTransferState::Removed,
                 None => AttachmentTransferState::NotRequested,
             },
+            policy_block_reason: None,
             attempt: 0,
             received: 0,
             total: None,
             retry_at: None,
         },
-    }))
+    };
+    Ok((Some(status_out), Some(sender)))
 }
 
 /// Read only the MIME field needed for policy; the acquisition parser remains

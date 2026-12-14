@@ -5316,8 +5316,18 @@ async fn work_created_without_a_wake_is_counted_and_run_by_the_watchdog() {
     assert!(count(RuntimeOp::WorkerMaintenance) >= 2 && passes > 0);
     assert_eq!(count(RuntimeOp::WatchdogMissedWakeAvatarPass), 0);
 
-    app.account_storage("alice")
-        .expect("alice's storage")
+    let alice_storage = app.account_storage("alice").expect("alice's storage");
+    alice_storage
+        .app_storage()
+        .set_automatic_fetch_policy(
+            &storage_sqlite::AutomaticFetchPolicy {
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..Default::default()
+            },
+            crate::unix_now_seconds(),
+        )
+        .expect("policy");
+    alice_storage
         .app_storage()
         .request_avatar_acquisition(
             "owner",

@@ -747,7 +747,10 @@ fn stored_file(conn: &Connection, token: &[u8]) -> StorageResult<Option<StoredFi
 mod tests;
 
 mod acquisition;
-pub use acquisition::{AvatarAcquisition, AvatarAcquisitionState, AvatarIdentityDemand};
+pub use acquisition::{
+    AvatarAcquisition, AvatarAcquisitionState, AvatarIdentityDemand, AvatarWorkFilter,
+    url_matches_trusted_origins,
+};
 
 pub(crate) mod access;
 pub use access::{AvatarAssetPresentation, AvatarAssetTarget};

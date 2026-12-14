@@ -11164,8 +11164,9 @@ mod tests;
 pub use cgka_traits::reporting::ReportReason;
 pub use runtime::{LocalAvatarRead, MAX_AVATAR_BATCH_BYTES, MAX_AVATAR_BATCH_ITEMS};
 pub use storage_sqlite::{
+    AutoFetchHostPolicy, AutoFetchNetworkRule, AutoFetchSenderAudience, AutomaticFetchPolicy,
     AvatarAcquisitionState, AvatarAssetPresentation, AvatarAssetRef, AvatarAssetStatus,
-    AvatarAssetTarget, AvatarAvailability,
+    AvatarAssetTarget, AvatarAvailability, PolicyBlockReason, RuntimeNetworkClass,
 };
 pub use storage_sqlite::{ContentReport, ContentReportPage, ReportDismissal, ReportDismissalPage};
 

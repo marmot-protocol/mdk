@@ -80,13 +80,17 @@ pub use app::attachment_history::{
     AttachmentHistoryCursor, AttachmentHistoryEntry, AttachmentHistoryError, AttachmentHistoryPage,
     AttachmentHistoryVersion, MAX_ATTACHMENT_HISTORY_PAGE,
 };
+pub use app::automatic_fetch_policy::{
+    AutoFetchHostPolicy, AutoFetchNetworkRule, AutoFetchSenderAudience, AutomaticFetchPolicy,
+    PolicyBlockReason, RuntimeNetworkClass, canonical_fetch_sender_pubkey,
+};
 pub use app::avatar_cache::{
     AVATAR_IDENTITY_BATCH_LIMIT, AvatarAcquisition, AvatarAcquisitionState,
     AvatarAssetPresentation, AvatarAssetRead, AvatarAssetRef, AvatarAssetStatus, AvatarAssetTarget,
     AvatarAvailability, AvatarCacheUsage, AvatarFileImage, AvatarIdentityDemand, AvatarImage,
-    AvatarImageFormat, AvatarPublication, AvatarPublishResult, AvatarStoredFile, DatabaseAvatar,
-    DatabaseAvatarBody, MAX_AVATAR_BYTES, MAX_AVATAR_CACHE_BYTES, MAX_AVATAR_CACHE_ENTRIES,
-    MAX_AVATAR_DIMENSION,
+    AvatarImageFormat, AvatarPublication, AvatarPublishResult, AvatarStoredFile, AvatarWorkFilter,
+    DatabaseAvatar, DatabaseAvatarBody, MAX_AVATAR_BYTES, MAX_AVATAR_CACHE_BYTES,
+    MAX_AVATAR_CACHE_ENTRIES, MAX_AVATAR_DIMENSION, url_matches_trusted_origins,
 };
 pub use app::backup_ledger::{BackupRun, BackupRunHead, BackupSchedule, CondemnedBackupBlob};
 pub use app::backup_restore::BackupRestoreArchive;

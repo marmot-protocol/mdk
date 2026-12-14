@@ -75,6 +75,15 @@ async fn fixture(
         )
         .unwrap();
     let now = crate::unix_now_seconds();
+    let permissive = storage_sqlite::AutomaticFetchPolicy {
+        files: storage_sqlite::AutoFetchNetworkRule::Always,
+        host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+        ..Default::default()
+    };
+    storage
+        .app_storage()
+        .set_automatic_fetch_policy(&permissive, now)
+        .unwrap();
     admit_demands(&storage.app_storage(), now, true).unwrap();
     let asset = storage
         .app_storage()
@@ -574,8 +583,8 @@ async fn interrupted_download_retries_with_its_checkpoint_credited() {
     fixture.publish_memory(&plain).await;
     assert_eq!(
         requests.load(Ordering::SeqCst),
-        3,
-        "the interrupted request, its failed fallback, and one Range request"
+        4,
+        "group fallback 404 + interrupted request, then group fallback 404 + one Range request"
     );
     server.abort();
 }

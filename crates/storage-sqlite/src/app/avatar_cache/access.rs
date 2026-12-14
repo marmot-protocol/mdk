@@ -215,7 +215,8 @@ pub(crate) fn target_presentation(
                 CASE WHEN ?2 IS NOT NULL THEN EXISTS(SELECT 1 FROM user_blocks WHERE public_key = ?2)
                 ELSE EXISTS(SELECT 1 FROM chat_presentation_dependencies d
                     JOIN user_blocks b ON b.public_key = d.member_id_hex
-                    WHERE d.group_id_hex = r.group_id_hex AND (d.roles & 2) != 0) END
+                    WHERE d.group_id_hex = r.group_id_hex AND (d.roles & 2) != 0) END,
+                coalesce(q.policy_held, 0)
          FROM chat_list_rows r CROSS JOIN chat_presentation_meta m
          LEFT JOIN avatar_assets a ON a.owner_key =
              CASE WHEN ?2 IS NULL THEN 'chat:' || lower(hex(r.presentation_row_epoch))
@@ -234,6 +235,7 @@ pub(crate) fn target_presentation(
         // A blocked account's avatar is never fetched (mdk#4230), whatever
         // work a request queued for it.
         let held: bool = r.get(7)?;
+        let policy_held: bool = r.get(8)?;
         Ok(AvatarAssetPresentation {
             target: AvatarAssetTarget {
                 epoch: epoch.clone(),
@@ -248,6 +250,8 @@ pub(crate) fn target_presentation(
             status,
             acquisition: if held {
                 Some(AvatarAcquisitionState::HeldForBlockedAccount)
+            } else if policy_held {
+                Some(AvatarAcquisitionState::HeldForPolicy)
             } else {
                 acquisition.map(|state| match state {
                     0 => AvatarAcquisitionState::Idle,

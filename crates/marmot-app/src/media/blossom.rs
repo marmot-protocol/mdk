@@ -1212,6 +1212,7 @@ pub(crate) async fn fetch_blossom_blob_with_transport(
 /// which is all the disk it takes; one without a validator stages into one
 /// private file. Either way the ciphertext is returned once its digest
 /// matches, for verification and publication to read in place (mdk#2314).
+#[cfg(test)]
 pub(crate) async fn fetch_blossom_file_with_transport(
     url: &str,
     transport: &BlossomHttpTransport,
@@ -1220,6 +1221,33 @@ pub(crate) async fn fetch_blossom_file_with_transport(
     max_bytes: u64,
     control: Arc<super::file_transfer::MediaFileTransferControl>,
     observation: Arc<super::attachment_resume::AttachmentResume>,
+) -> Result<super::file_transfer::DownloadedCiphertext, AttachmentDownloadFailure> {
+    fetch_blossom_file_with_transport_and_origins(
+        url,
+        transport,
+        directory,
+        expected_hash,
+        max_bytes,
+        control,
+        observation,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file-backed resumable Blossom download carries transport, sink, hash, limits, control, resume, and optional trusted-origin redirect constraint"
+)]
+pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
+    url: &str,
+    transport: &BlossomHttpTransport,
+    directory: &std::path::Path,
+    expected_hash: [u8; 32],
+    max_bytes: u64,
+    control: Arc<super::file_transfer::MediaFileTransferControl>,
+    observation: Arc<super::attachment_resume::AttachmentResume>,
+    trusted_origins: Option<&[String]>,
 ) -> Result<super::file_transfer::DownloadedCiphertext, AttachmentDownloadFailure> {
     use super::file_transfer::{CiphertextSource, DownloadedCiphertext, PrivateMediaFile};
     use sha2::{Digest, Sha256};
@@ -1297,6 +1325,13 @@ pub(crate) async fn fetch_blossom_file_with_transport(
                 .join(location)
                 .map_err(|_| AppError::BlobStore("invalid file redirect".into()))?;
             validate_blossom_redirect_target(&current, &next, transport.allow_loopback_http)?;
+            if let Some(origins) = trusted_origins
+                && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+            {
+                return Err(AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
+                    "attachment redirect target is outside trusted deployment origins".into(),
+                )));
+            }
             redirects += 1;
             current = next;
             continue;
@@ -1637,18 +1672,20 @@ pub(super) struct FetchedBlob {
     pub content_type: Option<String>,
 }
 
-pub(super) async fn fetch_blossom_blob_classified_until(
+pub(super) async fn fetch_blossom_blob_classified_until_with_origins(
     url: &str,
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
     deadline: tokio::time::Instant,
+    trusted_origins: Option<Vec<String>>,
 ) -> Result<FetchedBlob, AttachmentDownloadFailure> {
-    fetch_blossom_blob_bounded_classified(
+    fetch_blossom_blob_bounded_classified_with_origins(
         url,
         transport,
         telemetry,
         deadline,
         transport.download_limit,
+        trusted_origins,
     )
     .await
 }
@@ -1660,10 +1697,31 @@ pub(super) async fn fetch_blossom_blob_bounded_classified(
     deadline: tokio::time::Instant,
     max_bytes: u64,
 ) -> Result<FetchedBlob, AttachmentDownloadFailure> {
+    fetch_blossom_blob_bounded_classified_with_origins(
+        url, transport, telemetry, deadline, max_bytes, None,
+    )
+    .await
+}
+
+pub(super) async fn fetch_blossom_blob_bounded_classified_with_origins(
+    url: &str,
+    transport: &BlossomHttpTransport,
+    telemetry: Option<&PerformanceRecorder>,
+    deadline: tokio::time::Instant,
+    max_bytes: u64,
+    trusted_origins: Option<Vec<String>>,
+) -> Result<FetchedBlob, AttachmentDownloadFailure> {
     let current = Url::parse(url)
         .map_err(|_| AppError::InvalidEncryptedMedia("media URL is invalid".into()))?;
     validate_blossom_fetch_url(&current, transport.allow_loopback_http)
         .map_err(|err| AppError::UnsafeMediaFetch(format!("unsafe Blossom URL: {err}")))?;
+    if let Some(origins) = trusted_origins.as_deref()
+        && !storage_sqlite::url_matches_trusted_origins(current.as_str(), origins)
+    {
+        return Err(AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
+            "attachment URL is outside trusted deployment origins".into(),
+        )));
+    }
     fetch_http_resumable(
         current,
         max_bytes,
@@ -1680,6 +1738,13 @@ pub(super) async fn fetch_blossom_blob_bounded_classified(
                 AppError::BlobStore("redirect Location header is not a valid URL".into())
             })?;
             validate_blossom_redirect_target(current, &next, transport.allow_loopback_http)?;
+            if let Some(origins) = trusted_origins.as_deref()
+                && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+            {
+                return Err(AppError::UnsafeMediaFetch(
+                    "attachment redirect target is outside trusted deployment origins".into(),
+                ));
+            }
             Ok(next)
         },
     )
@@ -1693,21 +1758,26 @@ pub(crate) async fn fetch_profile_image(url: &str, max_bytes: u64) -> Result<Vec
         url,
         max_bytes,
         &UNPOOLED_PROFILE_MEDIA_HTTP,
+        None,
     ))
     .await
 }
 
 /// Fetch an account's profile picture through that account's transport, so
-/// its connections and TLS sessions are never another account's (mdk#3805).
-pub(crate) async fn fetch_profile_image_with_transport(
+/// its connections and TLS sessions are never another account's (mdk#3805),
+/// enforcing that every initial URL and redirect hop stays within
+/// `trusted_origins` when `Some(...)` (mdk#4225, Decision 3A).
+pub(crate) async fn fetch_profile_image_with_transport_and_origins(
     url: &str,
     max_bytes: u64,
     transport: &BlossomHttpTransport,
+    trusted_origins: Option<Vec<String>>,
 ) -> Result<Vec<u8>, AppError> {
     profile_operation_timeout(fetch_profile_image_impl(
         url,
         max_bytes,
         &transport.inner.clients,
+        trusted_origins,
     ))
     .await
 }
@@ -1765,8 +1835,16 @@ async fn fetch_profile_image_impl(
     url: &str,
     max_bytes: u64,
     clients: &SharedMediaClients,
+    trusted_origins: Option<Vec<String>>,
 ) -> Result<Vec<u8>, AppError> {
     let current = parse_profile_image_fetch_url(url).map_err(AppError::UnsafeMediaFetch)?;
+    if let Some(origins) = trusted_origins.as_deref()
+        && !storage_sqlite::url_matches_trusted_origins(current.as_str(), origins)
+    {
+        return Err(AppError::UnsafeMediaFetch(
+            "avatar URL is outside trusted deployment origins".into(),
+        ));
+    }
     fetch_http_with_bounded_redirects(
         current,
         max_bytes,
@@ -1775,7 +1853,16 @@ async fn fetch_profile_image_impl(
         None,
         move |url| async move { media_http_client_for_profile(&url, clients).await },
         move |current, location| {
-            parse_profile_image_redirect_url(current, location).map_err(AppError::UnsafeMediaFetch)
+            let next = parse_profile_image_redirect_url(current, location)
+                .map_err(AppError::UnsafeMediaFetch)?;
+            if let Some(origins) = trusted_origins.as_deref()
+                && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+            {
+                return Err(AppError::UnsafeMediaFetch(
+                    "avatar redirect target is outside trusted deployment origins".into(),
+                ));
+            }
+            Ok(next)
         },
     )
     .await

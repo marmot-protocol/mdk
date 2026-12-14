@@ -1807,6 +1807,113 @@ fn media_fetch_candidates_deduplicate_non_adjacent_fallback_urls() {
 }
 
 #[test]
+fn encrypted_media_fetch_candidates_with_policy_enforces_trusted_servers_only_and_explicit_order() {
+    let mut reference = blossom_reference();
+    let sender_url = format!("https://sender.example/{}.bin", reference.ciphertext_sha256);
+    reference.locators = vec![MediaLocator {
+        kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        value: sender_url.clone(),
+    }];
+    let trusted = [crate::AppBlobEndpoint {
+        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        base_url: "https://trusted.example".to_owned(),
+    }];
+    let group_fallback = [crate::AppBlobEndpoint {
+        locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+        base_url: "https://group.example".to_owned(),
+    }];
+
+    // Automatic under TrustedServersOnly (allow_untrusted_locators = false):
+    // ONLY deployment-trusted endpoints by hash; zero group or sender locators.
+    let auto_candidates =
+        encrypted_media_fetch_candidates_with_policy(&reference, &trusted, &group_fallback, false);
+    assert_eq!(
+        auto_candidates,
+        vec![format!(
+            "https://trusted.example/{}.bin",
+            reference.ciphertext_sha256
+        )]
+    );
+
+    // Explicit tap or AllowSenderLocators (allow_untrusted_locators = true):
+    // trusted first, then group fallback, then sender imeta locator last.
+    let explicit_candidates =
+        encrypted_media_fetch_candidates_with_policy(&reference, &trusted, &group_fallback, true);
+    assert_eq!(
+        explicit_candidates,
+        vec![
+            format!(
+                "https://trusted.example/{}.bin",
+                reference.ciphertext_sha256
+            ),
+            format!("https://group.example/{}.bin", reference.ciphertext_sha256),
+            sender_url,
+        ]
+    );
+}
+
+/// Regression for review-local R3 (`codex #1`): under `TrustedServersOnly`,
+/// an HTTP redirect from a trusted deployment server to an origin absent from
+/// `new_group_media_endpoints` (even on a different port of the same host)
+/// must be refused before dialing the redirect destination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_redirect_outside_trusted_origins_never_dials_target() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let untrusted = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let untrusted_port = untrusted.local_addr().unwrap().port();
+    let untrusted_hits = Arc::new(AtomicUsize::new(0));
+    let untrusted_hits_task = Arc::clone(&untrusted_hits);
+    let untrusted_server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = untrusted.accept().await {
+            untrusted_hits_task.fetch_add(1, Ordering::SeqCst);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        }
+    });
+
+    let trusted = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trusted_port = trusted.local_addr().unwrap().port();
+    let hash = "aa".repeat(32);
+    let redirect_target = format!("http://127.0.0.1:{untrusted_port}/{hash}.bin");
+    let trusted_server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = trusted.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let trusted_origin = format!("http://127.0.0.1:{trusted_port}");
+    let url = format!("{trusted_origin}/{hash}.bin");
+    let transport = blossom::BlossomHttpTransport::new(true);
+    let result = blossom::fetch_blossom_blob_classified_until_with_origins(
+        &url,
+        &transport,
+        None,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        Some(vec![trusted_origin]),
+    )
+    .await;
+    assert!(result.is_err(), "out-of-origin redirect must be rejected");
+    let _ = trusted_server.await;
+    untrusted_server.abort();
+    assert_eq!(
+        untrusted_hits.load(Ordering::SeqCst),
+        0,
+        "untrusted redirect target must receive zero connections"
+    );
+}
+
+#[test]
 fn outbound_validation_rejects_blossom_reference_when_policy_disallows_blossom() {
     // PR #328 review Finding 1: the sender MUST NOT emit a `blossom-v1`
     // reference to a group whose policy does not allow `blossom-v1`, since

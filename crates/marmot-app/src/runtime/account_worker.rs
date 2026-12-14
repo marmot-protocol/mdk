@@ -3874,7 +3874,8 @@ async fn run_app_runtime_account_worker(
                 avatar_due = false;
                 let step = shared.observer.performance().observe(RuntimeOp::WorkerAvatarPass);
                 let identities = avatar_identities.run(&client, &account_id_hex);
-                let acquisition = schedule_avatar_acquisition(&client, &media_http, &mut avatar_resumed);
+                let acquisition =
+                    schedule_avatar_acquisition(&client, &shared, &media_http, &mut avatar_resumed);
                 step.finish(if identities.is_ok() && acquisition.is_ok() {
                     TelemetryOutcome::Success
                 } else {
@@ -3888,7 +3889,7 @@ async fn run_app_runtime_account_worker(
                         "avatar maintenance failed; retrying in 15 s");
                 }
                 if !avatar_due {
-                    let (retry, wall) = avatar_pass_next_at(&client, failed);
+                    let (retry, wall) = avatar_pass_next_at(&client, &shared.attachment_permissions, failed);
                     schedule.arm_timed(
                         schedule::Job::AvatarPass,
                         retry,
@@ -3993,6 +3994,7 @@ async fn run_app_runtime_account_worker(
                             == LegacyMessagePromotionStatus::Pending,
                         relay_config_retry: relay_config_work == RelayConfigWork::Retry,
                         admission: &attachment_admission,
+                        permissions: &shared.attachment_permissions,
                     };
                     schedule::Job::ALL.map(|job| job_owed_now(job, &client, &flags))
                 };
@@ -4464,16 +4466,40 @@ async fn run_scheduled_post_join(
 /// the earliest acquisition `due`, which the schedule turns into 15 s for one
 /// already due that waits for a free slot; otherwise only on a wake (mdk#2923
 /// step B).
-fn avatar_pass_next_at(client: &AppClient, failed: bool) -> (Option<TokioInstant>, Option<u64>) {
+fn avatar_work_filter_for_client(
+    client: &AppClient,
+    permissions: &super::attachment_permission::Permissions,
+    storage: &storage_sqlite::SqliteAppStorage,
+) -> Result<storage_sqlite::AvatarWorkFilter, AppError> {
+    let store_identity = storage.attachment_store_identity()?;
+    let fetch_policy = storage.automatic_fetch_policy()?;
+    let own_account_id_hex = client
+        .app
+        .account_home()
+        .account(&client.state.label)?
+        .account_id_hex;
+    Ok(permissions.avatar_work_filter(
+        &store_identity,
+        &own_account_id_hex,
+        &client.app.inner.config,
+        fetch_policy,
+    ))
+}
+
+fn avatar_pass_next_at(
+    client: &AppClient,
+    permissions: &super::attachment_permission::Permissions,
+    failed: bool,
+) -> (Option<TokioInstant>, Option<u64>) {
     let retry = TokioInstant::now() + schedule::RETRY_WHILE_OWED;
     let Ok((due, bootstrap)) =
         client
             .app
             .account_storage(&client.state.label)
             .and_then(|storage| {
-                Ok(storage
-                    .app_storage()
-                    .avatar_work_schedule_for(client.app.inner.config.acquire_public_avatars)?)
+                let app_storage = storage.app_storage();
+                let filter = avatar_work_filter_for_client(client, permissions, &app_storage)?;
+                Ok(app_storage.avatar_work_schedule_filtered(&filter)?)
             })
     else {
         return (Some(retry), None);
@@ -4486,14 +4512,17 @@ fn avatar_pass_next_at(client: &AppClient, failed: bool) -> (Option<TokioInstant
 }
 
 /// The watchdog's read: whether the avatar pass has work due now.
-fn avatar_pass_owed_now(client: &AppClient) -> bool {
+fn avatar_pass_owed_now(
+    client: &AppClient,
+    permissions: &super::attachment_permission::Permissions,
+) -> bool {
     client
         .app
         .account_storage(&client.state.label)
         .and_then(|storage| {
-            Ok(storage
-                .app_storage()
-                .avatar_work_schedule_for(client.app.inner.config.acquire_public_avatars)?)
+            let app_storage = storage.app_storage();
+            let filter = avatar_work_filter_for_client(client, permissions, &app_storage)?;
+            Ok(app_storage.avatar_work_schedule_filtered(&filter)?)
         })
         .map_or(true, |(due, bootstrap)| {
             bootstrap || due.is_some_and(|at| at <= crate::unix_now_seconds())
@@ -4633,6 +4662,7 @@ struct WatchdogFlags<'a> {
     legacy_promotion_pending: bool,
     relay_config_retry: bool,
     admission: &'a attachments::Admission,
+    permissions: &'a super::attachment_permission::Permissions,
 }
 
 /// The watchdog's read of whether `job` has work due now (mdk#2923 step B).
@@ -4643,7 +4673,9 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
         schedule::Job::Recovery => client.recovery_owed(),
         schedule::Job::PostJoin => client.post_join_owed(),
         schedule::Job::AttachmentPass => attachments::pass_owed_now(client, flags.admission),
-        schedule::Job::AvatarPass => !flags.avatar_due && avatar_pass_owed_now(client),
+        schedule::Job::AvatarPass => {
+            !flags.avatar_due && avatar_pass_owed_now(client, flags.permissions)
+        }
         schedule::Job::PresentationPass => {
             !flags.presentation_due && presentation_pass_owed_now(client)
         }
@@ -7061,26 +7093,107 @@ enum MediaHttpCompletion {
 
 fn schedule_avatar_acquisition(
     client: &AppClient,
+    shared: &RuntimeSharedServices,
     media_http: &MediaHttpContext,
     resumed: &mut bool,
 ) -> Result<bool, AppError> {
     let storage = client.app.account_storage(&client.state.label)?;
+    let app_storage = storage.app_storage();
+    let store_identity = app_storage.attachment_store_identity()?;
+    let policy_epoch = shared
+        .attachment_permissions
+        .revocation_epoch(&store_identity);
+    let fetch_policy = app_storage.automatic_fetch_policy()?;
+    let own_account_id_hex = client
+        .app
+        .account_home()
+        .account(&client.state.label)?
+        .account_id_hex;
+    let filter = shared.attachment_permissions.avatar_work_filter(
+        &store_identity,
+        &own_account_id_hex,
+        &client.app.inner.config,
+        fetch_policy,
+    );
+    app_storage.sync_avatar_policy_holds(crate::unix_now_seconds(), &filter)?;
     let transport = client.blossom_http_transport.clone();
     // Unset, encrypted group images can't load; profile pictures still do.
     let group_image_server = client.app.deployment().group_image_endpoint.clone();
+    let permissions = shared.attachment_permissions.clone();
+    let cancellations = shared.attachment_cancellations.clone();
+    let mode = client.app.inner.config.attachment_acquisition_mode;
+    let trusted_origins = filter.trusted_origins.clone();
+    let host_policy = filter.host_policy;
     let mut dispatched = false;
-    let result = dispatch_avatar_acquisition(
-        &storage.app_storage(),
+    let result = dispatch_avatar_acquisition_filtered(
+        &app_storage,
         media_http,
-        client.app.inner.config.acquire_public_avatars,
+        &filter,
         resumed,
         &mut dispatched,
         move |descriptor| {
             let transport = transport.clone();
             let group_image_server = group_image_server.clone();
+            let permissions = permissions.clone();
+            let store_identity = store_identity.clone();
+            let trusted_origins = trusted_origins.clone();
+            let mut cancel_rx = cancellations.subscribe();
             async move {
-                crate::media::avatar::fetch(&descriptor, group_image_server.as_deref(), &transport)
+                if let storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. } = descriptor {
+                    let Some(lease) = permissions.avatar_lease_if_unchanged(
+                        &store_identity,
+                        mode,
+                        fetch_policy,
+                        policy_epoch,
+                    ) else {
+                        return Err(AppError::BlobStore(
+                            "avatar fetch paused by automatic fetch policy".into(),
+                        ));
+                    };
+                    if !lease.allowed() {
+                        return Err(AppError::BlobStore(
+                            "avatar fetch paused by automatic fetch policy".into(),
+                        ));
+                    }
+                    // When TrustedServersOnly admitted this avatar because its
+                    // initial URL was on a deployment-trusted origin, enforce
+                    // that every redirect hop stays within those origins too.
+                    let redirect_origins = (host_policy
+                        == storage_sqlite::AutoFetchHostPolicy::TrustedServersOnly
+                        && storage_sqlite::url_matches_trusted_origins(url, &trusted_origins))
+                    .then_some(trusted_origins);
+                    let fetch_fut = crate::media::avatar::fetch_with_origins(
+                        &descriptor,
+                        group_image_server.as_deref(),
+                        &transport,
+                        redirect_origins,
+                    );
+                    let revoked = async move {
+                        loop {
+                            if !lease.allowed() {
+                                return;
+                            }
+                            if cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        () = revoked => Err(AppError::BlobStore(
+                            "avatar fetch paused by automatic fetch policy".into(),
+                        )),
+                        result = fetch_fut => result,
+                    }
+                } else {
+                    crate::media::avatar::fetch_with_origins(
+                        &descriptor,
+                        group_image_server.as_deref(),
+                        &transport,
+                        None,
+                    )
                     .await
+                }
             }
         },
     );
@@ -7095,10 +7208,33 @@ fn schedule_avatar_acquisition(
     result
 }
 
+#[cfg(test)]
 fn dispatch_avatar_acquisition<F, Fut>(
     storage: &storage_sqlite::SqliteAppStorage,
     media_http: &MediaHttpContext,
     include_public: bool,
+    resumed: &mut bool,
+    dispatched: &mut bool,
+    fetch: F,
+) -> Result<bool, AppError>
+where
+    F: Fn(storage_sqlite::SelectedAvatar) -> Fut,
+    Fut: std::future::Future<Output = Result<storage_sqlite::AvatarImage, AppError>>
+        + Send
+        + 'static,
+{
+    let filter = if include_public {
+        storage_sqlite::AvatarWorkFilter::allow_all_public()
+    } else {
+        storage_sqlite::AvatarWorkFilter::encrypted_only()
+    };
+    dispatch_avatar_acquisition_filtered(storage, media_http, &filter, resumed, dispatched, fetch)
+}
+
+fn dispatch_avatar_acquisition_filtered<F, Fut>(
+    storage: &storage_sqlite::SqliteAppStorage,
+    media_http: &MediaHttpContext,
+    filter: &storage_sqlite::AvatarWorkFilter,
     resumed: &mut bool,
     dispatched: &mut bool,
     fetch: F,
@@ -7125,7 +7261,7 @@ where
             break;
         };
         let Some(job) =
-            storage.claim_avatar_acquisition_for(crate::unix_now_seconds(), include_public)?
+            storage.claim_avatar_acquisition_filtered(crate::unix_now_seconds(), filter)?
         else {
             break;
         };
@@ -15163,6 +15299,7 @@ mod tests {
             .operation
             .expect("no members to resolve");
         let admission = attachments::Admission::default();
+        let permissions = crate::runtime::attachment_permission::Permissions::default();
         let flags = WatchdogFlags {
             avatar_due: false,
             presentation_due: false,
@@ -15170,6 +15307,7 @@ mod tests {
             legacy_promotion_pending: false,
             relay_config_retry: false,
             admission: &admission,
+            permissions: &permissions,
         };
         assert!(!job_owed_now(schedule::Job::Push, &client, &flags));
         app.record_group_push_announce_owed(

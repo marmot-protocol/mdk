@@ -274,13 +274,17 @@ impl MarmotAppRuntime {
     ) -> Result<storage_sqlite::AttachmentTransferFrame, AppError> {
         super::attachment_access::validate_targets(&mut targets)?;
         let group = hex::encode(group.as_slice());
-        let fallback = default_policy(&self.accounts.app.inner.config);
-        let frozen = self.accounts.app.inner.config.cursor_persistence == CursorPersistence::Frozen;
-        let host_managed = self.accounts.app.inner.config.attachment_acquisition_mode
-            == crate::AttachmentAcquisitionMode::HostManaged;
+        let config = self.accounts.app.inner.config.clone();
+        let fallback = default_policy(&config);
+        let frozen = config.cursor_persistence == CursorPersistence::Frozen;
         let permissions = self.shared.attachment_permissions.clone();
+        let app = self.accounts.app.clone();
+        let account_reference = account_ref.to_owned();
         self.attachment_read(account_ref, move |s, _| {
-            let policy = s.app_storage().attachment_download_policy(&fallback)?;
+            let account = app.account_home().account(&account_reference)?;
+            let app_storage = s.app_storage();
+            let policy = app_storage.attachment_download_policy(&fallback)?;
+            let fetch_policy = app_storage.automatic_fetch_policy()?;
             let targets = targets
                 .iter()
                 .map(|t| {
@@ -291,15 +295,34 @@ impl MarmotAppRuntime {
                     )
                 })
                 .collect::<Vec<_>>();
-            let mut frame = s.app_storage().attachment_transfer_snapshot(
+            let mut frame = app_storage.attachment_transfer_snapshot(
                 &group,
                 &targets,
                 crate::unix_now_seconds(),
                 policy.automatic && !frozen,
             )?;
-            if host_managed {
-                for status in frame.rows.iter_mut().flatten() {
-                    if matches!(
+            for (slot, sender) in frame.rows.iter_mut().zip(frame.row_senders.iter()) {
+                let Some(status) = slot.as_mut() else {
+                    continue;
+                };
+                let Some(mime) = status.automatic_media_type.as_deref() else {
+                    continue;
+                };
+                let sender = sender.as_deref().unwrap_or("");
+                let block_reason = permissions.evaluate_automatic_attachment(
+                    &app_storage,
+                    &frame.store_epoch,
+                    &account.account_id_hex,
+                    &config,
+                    policy.automatic,
+                    fetch_policy,
+                    mime,
+                    sender,
+                )?;
+                if let Some(reason) = block_reason {
+                    if status.state == AttachmentTransferState::Paused {
+                        status.policy_block_reason = Some(reason);
+                    } else if matches!(
                         status.state,
                         AttachmentTransferState::Queued
                             | AttachmentTransferState::RetryScheduled
@@ -307,12 +330,9 @@ impl MarmotAppRuntime {
                             | AttachmentTransferState::VerifyingCiphertext
                             | AttachmentTransferState::Decrypting
                             | AttachmentTransferState::VerifyingPlaintext
-                    ) && status
-                        .automatic_media_type
-                        .as_ref()
-                        .is_some_and(|mime| !permissions.allows(&frame.store_epoch, mime))
-                    {
+                    ) {
                         status.state = AttachmentTransferState::Paused;
+                        status.policy_block_reason = Some(reason);
                         status.retry_at = None;
                     }
                 }
@@ -358,6 +378,7 @@ impl MarmotAppRuntime {
             store_epoch: identity,
             rows,
             next_expiry,
+            ..
         } = self
             .attachment_transfer_frame(account_ref, group, targets.clone())
             .await?;
@@ -557,6 +578,7 @@ impl RuntimeAttachmentTransferSubscription {
                 store_epoch: identity,
                 rows,
                 next_expiry,
+                ..
             } = self.read_frame(&mut state.reading).await?;
             if identity != self.identity
                 || *closed.borrow()
@@ -654,6 +676,7 @@ impl RuntimeAttachmentTransferSubscription {
                 store_epoch: identity,
                 rows,
                 next_expiry,
+                ..
             } = self.read_frame(&mut state.reading).await?;
             if identity != self.identity
                 || *closed.borrow()
@@ -747,6 +770,7 @@ mod tests {
                 reference: None,
                 automatic_media_type: None,
                 state,
+                policy_block_reason: None,
                 attempt: 1,
                 received,
                 total: Some(100),
@@ -773,6 +797,7 @@ mod tests {
             reference: None,
             automatic_media_type: None,
             state: AttachmentTransferState::Ready,
+            policy_block_reason: None,
             attempt: 0,
             received: 0,
             total: None,

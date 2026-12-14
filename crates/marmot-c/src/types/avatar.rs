@@ -2,7 +2,7 @@
 use crate::macros::{c_enum, c_mirror};
 use marmot_uniffi::conversions::*;
 c_enum! { MarmotAvatarAvailability from AvatarAvailabilityFfi { Missing, Ready, Stale, Invalidated, } }
-c_enum! { #[derive(Default)] MarmotAvatarAcquisitionState from AvatarAcquisitionStateFfi { #[default] Idle, Queued, Fetching, RetryScheduled, Blocked, HeldForBlockedAccount, } }
+c_enum! { #[derive(Default)] MarmotAvatarAcquisitionState from AvatarAcquisitionStateFfi { #[default] Idle, Queued, Fetching, RetryScheduled, Blocked, HeldForBlockedAccount, HeldForPolicy, } }
 c_mirror! { MarmotAvatarAsset from AvatarAssetFfi, free marmot_avatar_asset_free, list(MarmotAvatarAssetList, marmot_avatar_asset_list_free) {
     str target,
     opt_str reference,

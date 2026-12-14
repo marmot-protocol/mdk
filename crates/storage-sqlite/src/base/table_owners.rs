@@ -180,6 +180,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("attachment_retention_usage", Side::App, TableClass::Ledger),
     // Derived from the view `attachment_worker_eligible`, except its generation.
     ("attachment_worker_demand", Side::App, TableClass::Ledger),
+    ("automatic_fetch_policy", Side::App, TableClass::LocalState),
     ("avatar_access", Side::App, TableClass::Ledger),
     ("avatar_acquisition", Side::App, TableClass::Ledger),
     ("avatar_acquisition_bootstrap", Side::App, TableClass::Ledger),
@@ -309,6 +310,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side, TableClass)] = &[
     ("transport_reconciliation_items", Side::App, TableClass::Ledger),
     ("transport_reconciliation_route_state", Side::App, TableClass::Ledger),
     ("transport_reconciliation_scheduler", Side::App, TableClass::Ledger),
+    ("trusted_fetch_senders", Side::App, TableClass::LocalState),
     ("user_block_list", Side::App, TableClass::LocalState),
     ("user_block_publication", Side::App, TableClass::LocalState),
     // Derived from `user_block_list`, except `created_at_ms`.

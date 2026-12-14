@@ -69,11 +69,165 @@ pub enum AttachmentTransferStateFfi {
     /// `Removed`.
     CleanedBySetting,
 }
+/// Typed reason an attachment transfer is in `AttachmentTransferStateFfi::PolicyBlocked`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PolicyBlockReasonFfi {
+    NetworkOrCategory,
+    UntrustedSender,
+    UntrustedHost,
+    SizeLimit,
+    Disabled,
+}
+impl From<app::PolicyBlockReason> for PolicyBlockReasonFfi {
+    fn from(reason: app::PolicyBlockReason) -> Self {
+        match reason {
+            app::PolicyBlockReason::NetworkOrCategory => Self::NetworkOrCategory,
+            app::PolicyBlockReason::UntrustedSender => Self::UntrustedSender,
+            app::PolicyBlockReason::UntrustedHost => Self::UntrustedHost,
+            app::PolicyBlockReason::SizeLimit => Self::SizeLimit,
+            app::PolicyBlockReason::Disabled => Self::Disabled,
+        }
+    }
+}
+
+/// Per-category network rule for automatic fetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AutoFetchNetworkRuleFfi {
+    Never,
+    UnmeteredOnly,
+    Always,
+}
+impl From<app::AutoFetchNetworkRule> for AutoFetchNetworkRuleFfi {
+    fn from(rule: app::AutoFetchNetworkRule) -> Self {
+        match rule {
+            app::AutoFetchNetworkRule::Never => Self::Never,
+            app::AutoFetchNetworkRule::UnmeteredOnly => Self::UnmeteredOnly,
+            app::AutoFetchNetworkRule::Always => Self::Always,
+        }
+    }
+}
+impl From<AutoFetchNetworkRuleFfi> for app::AutoFetchNetworkRule {
+    fn from(rule: AutoFetchNetworkRuleFfi) -> Self {
+        match rule {
+            AutoFetchNetworkRuleFfi::Never => Self::Never,
+            AutoFetchNetworkRuleFfi::UnmeteredOnly => Self::UnmeteredOnly,
+            AutoFetchNetworkRuleFfi::Always => Self::Always,
+        }
+    }
+}
+
+/// Which group members' attachments/avatars may be fetched automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AutoFetchSenderAudienceFfi {
+    AllMembers,
+    TrustedOnly,
+}
+impl From<app::AutoFetchSenderAudience> for AutoFetchSenderAudienceFfi {
+    fn from(audience: app::AutoFetchSenderAudience) -> Self {
+        match audience {
+            app::AutoFetchSenderAudience::AllMembers => Self::AllMembers,
+            app::AutoFetchSenderAudience::TrustedOnly => Self::TrustedOnly,
+        }
+    }
+}
+impl From<AutoFetchSenderAudienceFfi> for app::AutoFetchSenderAudience {
+    fn from(audience: AutoFetchSenderAudienceFfi) -> Self {
+        match audience {
+            AutoFetchSenderAudienceFfi::AllMembers => Self::AllMembers,
+            AutoFetchSenderAudienceFfi::TrustedOnly => Self::TrustedOnly,
+        }
+    }
+}
+
+/// Which hosts automatic fetches may contact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AutoFetchHostPolicyFfi {
+    TrustedServersOnly,
+    AllowSenderLocators,
+}
+impl From<app::AutoFetchHostPolicy> for AutoFetchHostPolicyFfi {
+    fn from(policy: app::AutoFetchHostPolicy) -> Self {
+        match policy {
+            app::AutoFetchHostPolicy::TrustedServersOnly => Self::TrustedServersOnly,
+            app::AutoFetchHostPolicy::AllowSenderLocators => Self::AllowSenderLocators,
+        }
+    }
+}
+impl From<AutoFetchHostPolicyFfi> for app::AutoFetchHostPolicy {
+    fn from(policy: AutoFetchHostPolicyFfi) -> Self {
+        match policy {
+            AutoFetchHostPolicyFfi::TrustedServersOnly => Self::TrustedServersOnly,
+            AutoFetchHostPolicyFfi::AllowSenderLocators => Self::AllowSenderLocators,
+        }
+    }
+}
+
+/// Runtime-only OS network classification reported by the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RuntimeNetworkClassFfi {
+    Unknown,
+    Offline,
+    Metered,
+    Unmetered,
+    Restricted,
+}
+impl From<RuntimeNetworkClassFfi> for app::RuntimeNetworkClass {
+    fn from(class: RuntimeNetworkClassFfi) -> Self {
+        match class {
+            RuntimeNetworkClassFfi::Unknown => Self::Unknown,
+            RuntimeNetworkClassFfi::Offline => Self::Offline,
+            RuntimeNetworkClassFfi::Metered => Self::Metered,
+            RuntimeNetworkClassFfi::Unmetered => Self::Unmetered,
+            RuntimeNetworkClassFfi::Restricted => Self::Restricted,
+        }
+    }
+}
+
+/// Durable, account-scoped automatic fetch policy persisted in MDK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AutomaticFetchPolicyFfi {
+    pub images: AutoFetchNetworkRuleFfi,
+    pub videos: AutoFetchNetworkRuleFfi,
+    pub audio: AutoFetchNetworkRuleFfi,
+    pub files: AutoFetchNetworkRuleFfi,
+    pub remote_avatars: AutoFetchNetworkRuleFfi,
+    pub sender_audience: AutoFetchSenderAudienceFfi,
+    pub host_policy: AutoFetchHostPolicyFfi,
+}
+impl From<app::AutomaticFetchPolicy> for AutomaticFetchPolicyFfi {
+    fn from(p: app::AutomaticFetchPolicy) -> Self {
+        Self {
+            images: p.images.into(),
+            videos: p.videos.into(),
+            audio: p.audio.into(),
+            files: p.files.into(),
+            remote_avatars: p.remote_avatars.into(),
+            sender_audience: p.sender_audience.into(),
+            host_policy: p.host_policy.into(),
+        }
+    }
+}
+impl From<AutomaticFetchPolicyFfi> for app::AutomaticFetchPolicy {
+    fn from(p: AutomaticFetchPolicyFfi) -> Self {
+        Self {
+            images: p.images.into(),
+            videos: p.videos.into(),
+            audio: p.audio.into(),
+            files: p.files.into(),
+            remote_avatars: p.remote_avatars.into(),
+            sender_audience: p.sender_audience.into(),
+            host_policy: p.host_policy.into(),
+        }
+    }
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct AttachmentTransferStatusFfi {
     /// Opaque job reference, usable before bytes are ready. Account/store/source-bound.
     pub reference: Option<String>,
     pub state: AttachmentTransferStateFfi,
+    /// Typed reason when `state == PolicyBlocked`; `None` otherwise.
+    pub policy_block_reason: Option<PolicyBlockReasonFfi>,
     /// A new HTTP body advances this generation; byte counters may then reset.
     pub attempt: u64,
     pub received: u64,
@@ -86,6 +240,7 @@ impl From<Option<app::AttachmentTransferStatus>> for AttachmentTransferStatusFfi
             None => Self {
                 reference: None,
                 state: AttachmentTransferStateFfi::Unavailable,
+                policy_block_reason: None,
                 attempt: 0,
                 received: 0,
                 total: None,
@@ -139,6 +294,7 @@ impl From<Option<app::AttachmentTransferStatus>> for AttachmentTransferStatusFfi
                         AttachmentTransferStateFfi::CleanedBySetting
                     }
                 },
+                policy_block_reason: v.policy_block_reason.map(Into::into),
                 attempt: v.attempt,
                 received: v.received,
                 total: v.total,
@@ -302,12 +458,22 @@ mod tests {
                     .then(|| app::AttachmentAssetRef::from_opaque(LOCATOR).unwrap()),
                 automatic_media_type: no_job.then(|| "image/png".into()),
                 state,
+                policy_block_reason: (state == app::AttachmentTransferState::PolicyBlocked)
+                    .then_some(app::PolicyBlockReason::UntrustedSender),
                 attempt: 0,
                 received: 0,
                 total: None,
                 retry_at: None,
             }));
             assert!(expected(value.state), "wrong host state for {state:?}");
+            if state == app::AttachmentTransferState::PolicyBlocked {
+                assert_eq!(
+                    value.policy_block_reason,
+                    Some(PolicyBlockReasonFfi::UntrustedSender)
+                );
+            } else {
+                assert_eq!(value.policy_block_reason, None);
+            }
         }
     }
 
@@ -317,6 +483,7 @@ mod tests {
             reference: Some(app::AttachmentAssetRef::from_opaque(LOCATOR).unwrap()),
             automatic_media_type: None,
             state: app::AttachmentTransferState::RetryScheduled,
+            policy_block_reason: None,
             attempt: 3,
             received: 23,
             total: Some(47),

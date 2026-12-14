@@ -376,3 +376,242 @@ fn a_blocked_members_avatar_stays_held_without_its_registration() {
             .is_none()
     );
 }
+
+/// mdk#4225 + mdk#2512 (Decision 3A): RemoteImage avatars are held by
+/// `AvatarWorkFilter` unless their host is deployment-trusted or their owner is
+/// in `trusted_fetch_senders` (or own account), while `EncryptedGroupImage`
+/// avatars remain claimable regardless of public-avatar host/sender policy.
+#[test]
+fn remote_image_avatars_respect_automatic_fetch_policy_filter() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store, false);
+    let version = ChatPresentationVersion {
+        store_epoch: vec![4; 16],
+        revision: 1,
+    };
+    let untrusted_peer = "44".repeat(32);
+    let trusted_peer = "55".repeat(32);
+    let own_account = "66".repeat(32);
+    let untrusted_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:untrusted".into(),
+        url: "https://attacker.example/avatar.png".into(),
+    };
+    let trusted_host_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:trusted-host".into(),
+        url: "https://media.trusted.example/avatar.png".into(),
+    };
+    let trusted_sender_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:trusted-sender".into(),
+        url: "https://other.example/avatar.png".into(),
+    };
+    app.request_identity_avatar_acquisition(GROUP, &untrusted_peer, &untrusted_remote, &version)
+        .unwrap();
+
+    let strict_filter = crate::AvatarWorkFilter {
+        include_public: true,
+        own_account_id_hex: Some(own_account.clone()),
+        sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+        host_policy: crate::AutoFetchHostPolicy::TrustedServersOnly,
+        trusted_origins: vec!["https://media.trusted.example".into()],
+    };
+    // Untrusted host + untrusted sender -> held (not scheduled, not claimed).
+    assert_eq!(
+        app.avatar_work_schedule_filtered(&strict_filter).unwrap(),
+        (None, false)
+    );
+    assert!(
+        app.claim_avatar_acquisition_filtered(u64::MAX >> 2, &strict_filter)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !app.avatar_remote_image_allowed(
+            GROUP,
+            Some(&untrusted_peer),
+            "https://attacker.example/avatar.png",
+            &strict_filter,
+        )
+        .unwrap()
+    );
+
+    // Deployment-trusted host under AllMembers + TrustedServersOnly -> allowed.
+    app.request_identity_avatar_acquisition(GROUP, &untrusted_peer, &trusted_host_remote, &version)
+        .unwrap();
+    assert!(
+        app.avatar_remote_image_allowed(
+            GROUP,
+            Some(&untrusted_peer),
+            "https://media.trusted.example/avatar.png",
+            &strict_filter,
+        )
+        .unwrap()
+    );
+    let claimed = app
+        .claim_avatar_acquisition_filtered(u64::MAX >> 2, &strict_filter)
+        .unwrap()
+        .unwrap();
+    assert!(claimed.descriptor == trusted_host_remote);
+
+    // Prefix lookalike host must NOT match trusted origin.
+    assert!(
+        !app.avatar_remote_image_allowed(
+            GROUP,
+            Some(&untrusted_peer),
+            "https://media.trusted.example.evil.com/avatar.png",
+            &strict_filter,
+        )
+        .unwrap()
+    );
+
+    // TrustedOnly: requires explicit sender trust (or own account), even on a trusted host.
+    let trusted_only_filter = crate::AvatarWorkFilter {
+        sender_audience: crate::AutoFetchSenderAudience::TrustedOnly,
+        ..strict_filter.clone()
+    };
+    assert!(
+        !app.avatar_remote_image_allowed(
+            GROUP,
+            Some(&untrusted_peer),
+            "https://media.trusted.example/avatar.png",
+            &trusted_only_filter,
+        )
+        .unwrap()
+    );
+    assert!(
+        app.avatar_remote_image_allowed(
+            GROUP,
+            Some(&own_account),
+            "https://attacker.example/own.png",
+            &trusted_only_filter,
+        )
+        .unwrap()
+    );
+
+    app.request_identity_avatar_acquisition(GROUP, &trusted_peer, &trusted_sender_remote, &version)
+        .unwrap();
+    assert!(
+        app.claim_avatar_acquisition_filtered(u64::MAX >> 2, &trusted_only_filter)
+            .unwrap()
+            .is_none()
+    );
+    app.set_trusted_fetch_sender(&trusted_peer, true, 10)
+        .unwrap();
+    let claimed_trusted = app
+        .claim_avatar_acquisition_filtered(u64::MAX >> 2, &trusted_only_filter)
+        .unwrap()
+        .unwrap();
+    assert!(claimed_trusted.descriptor == trusted_sender_remote);
+
+    // include_public = false (e.g. Restricted/Lockdown Mode or remote_avatars = Never):
+    // RemoteImage denied, EncryptedGroupImage still allowed.
+    let encrypted = SelectedAvatar::EncryptedGroupImage {
+        cache_key: "k:group-img".into(),
+        image: crate::ChatListAvatar {
+            image_hash_hex: "aa".repeat(32),
+            image_key_hex: "bb".repeat(32),
+            image_nonce_hex: "cc".repeat(12),
+            image_upload_key_hex: "dd".repeat(32),
+            media_type: Some("image/png".into()),
+        },
+    };
+    app.request_avatar_acquisition("chat:encrypted", &encrypted, true)
+        .unwrap();
+    let restricted_filter = crate::AvatarWorkFilter {
+        include_public: false,
+        ..trusted_only_filter
+    };
+    let claimed_group = app
+        .claim_avatar_acquisition_filtered(u64::MAX >> 2, &restricted_filter)
+        .unwrap()
+        .unwrap();
+    assert!(claimed_group.descriptor == encrypted);
+
+    // sync_avatar_policy_holds persists policy_held = 1 (due = NULL) so snapshots
+    // and subscriptions report HeldForPolicy and due-work scans skip held rows,
+    // then releases them back to Queued when the policy permits them.
+    let held_peer = "77".repeat(32);
+    app.request_identity_avatar_acquisition(GROUP, &held_peer, &untrusted_remote, &version)
+        .unwrap();
+    assert!(app.sync_avatar_policy_holds(20, &strict_filter).unwrap());
+    let held_view = app
+        .avatar_target_presentation(GROUP, Some(&held_peer), &untrusted_remote, 20)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held_view.acquisition,
+        Some(AvatarAcquisitionState::HeldForPolicy)
+    );
+    let allow_all_filter = crate::AvatarWorkFilter::allow_all_public();
+    assert!(app.sync_avatar_policy_holds(25, &allow_all_filter).unwrap());
+    let released_view = app
+        .avatar_target_presentation(GROUP, Some(&held_peer), &untrusted_remote, 25)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        released_view.acquisition,
+        Some(AvatarAcquisitionState::Queued)
+    );
+
+    // Regression for review-local R3 (`claude #1`): holding and releasing a
+    // cached idle avatar (state = 0, future refresh `due`) must preserve both
+    // `state = 0` and its original `due` timestamp instead of re-queueing it
+    // for immediate re-download.
+    let idle_peer = "88".repeat(32);
+    let idle_remote = SelectedAvatar::RemoteImage {
+        cache_key: "k:idle-refresh".into(),
+        url: "https://media.trusted.example/idle.png".into(),
+    };
+    app.request_identity_avatar_acquisition(GROUP, &idle_peer, &idle_remote, &version)
+        .unwrap();
+    let idle_ref = app
+        .avatar_target_presentation(GROUP, Some(&idle_peer), &idle_remote, 25)
+        .unwrap()
+        .unwrap()
+        .reference
+        .unwrap();
+    let future_refresh_due: i64 = 100_000;
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "UPDATE avatar_acquisition SET state = 0, due = ?2 WHERE token = ?1",
+            rusqlite::params![&idle_ref.token, future_refresh_due],
+        )
+        .unwrap();
+    }
+    let offline_filter = crate::AvatarWorkFilter {
+        include_public: false,
+        ..strict_filter.clone()
+    };
+    assert!(app.sync_avatar_policy_holds(30, &offline_filter).unwrap());
+    assert_eq!(
+        app.avatar_target_presentation(GROUP, Some(&idle_peer), &idle_remote, 30)
+            .unwrap()
+            .unwrap()
+            .acquisition,
+        Some(AvatarAcquisitionState::HeldForPolicy)
+    );
+    assert!(app.sync_avatar_policy_holds(35, &strict_filter).unwrap());
+    assert_eq!(
+        app.avatar_target_presentation(GROUP, Some(&idle_peer), &idle_remote, 35)
+            .unwrap()
+            .unwrap()
+            .acquisition,
+        Some(AvatarAcquisitionState::Idle)
+    );
+    let (state_after, due_after): (i64, Option<i64>) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state, due FROM avatar_acquisition WHERE token = ?1",
+            [&idle_ref.token],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state_after, 0, "idle avatar must stay Idle after release");
+    assert_eq!(
+        due_after,
+        Some(future_refresh_due),
+        "idle avatar refresh deadline must be preserved across hold/release"
+    );
+}

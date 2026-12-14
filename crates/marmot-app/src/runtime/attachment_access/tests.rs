@@ -1857,8 +1857,21 @@ async fn downloading_subscription(
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise(),
+    );
     let store = app.account_storage("alice").unwrap().app_storage();
+    store
+        .set_automatic_fetch_policy(
+            &storage_sqlite::AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                ..Default::default()
+            },
+            crate::unix_now_seconds(),
+        )
+        .unwrap();
     let job = seed_downloading(&store, bytes);
     let runtime = app.runtime();
     let group = GroupId::new(vec![0xab; 16]);
@@ -2302,8 +2315,21 @@ async fn downloading_subscriptions(
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise(),
+    );
     let store = app.account_storage("alice").unwrap().app_storage();
+    store
+        .set_automatic_fetch_policy(
+            &storage_sqlite::AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                ..Default::default()
+            },
+            crate::unix_now_seconds(),
+        )
+        .unwrap();
     let slots = (0..count)
         .map(|n| legacy_slot(0x40 + n as u8))
         .collect::<Vec<_>>();

@@ -594,6 +594,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
             Some(&comment),
             source.clone(),
             1024,
+            true,
         )
         .unwrap()
         .expect("the imported comment key permits acquisition");
@@ -620,6 +621,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
             Some(&photo),
             source.clone(),
             1024,
+            true,
         )
         .unwrap()
         .expect("the imported key opens the photo");
@@ -634,6 +636,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
             Some(&received),
             source.clone(),
             1024,
+            true,
         )
         .unwrap()
         .is_none()
@@ -657,6 +660,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
             Some(&photo),
             source.clone(),
             1024,
+            true,
         )
         .unwrap()
         .unwrap();

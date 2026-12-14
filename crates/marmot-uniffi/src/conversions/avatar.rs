@@ -19,6 +19,11 @@ pub enum AvatarAcquisitionStateFfi {
     /// it, whatever `requestAvatarAssets` asks, until the account is
     /// unblocked. Show a placeholder; bytes MDK already holds still read.
     HeldForBlockedAccount,
+    /// Held by the account's automatic fetch policy (mdk#4225, mdk#2512):
+    /// the `RemoteImage` avatar's host is not deployment-trusted, its sender is
+    /// not trusted under `TrustedOnly`, or the current network/category rule
+    /// denies remote avatar fetches. Show a placeholder; bytes already held still read.
+    HeldForPolicy,
 }
 #[derive(Clone, uniffi::Record)]
 pub struct AvatarAssetFfi {
@@ -63,6 +68,7 @@ impl From<app::AvatarAcquisitionState> for AvatarAcquisitionStateFfi {
             app::AvatarAcquisitionState::RetryScheduled => Self::RetryScheduled,
             app::AvatarAcquisitionState::Blocked => Self::Blocked,
             app::AvatarAcquisitionState::HeldForBlockedAccount => Self::HeldForBlockedAccount,
+            app::AvatarAcquisitionState::HeldForPolicy => Self::HeldForPolicy,
         }
     }
 }

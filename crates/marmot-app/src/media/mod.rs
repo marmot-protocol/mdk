@@ -25,6 +25,7 @@ use marmot_observability::PerformanceRecorder;
 mod blossom;
 pub(crate) mod crypto;
 #[cfg(test)]
+#[cfg(test)]
 pub(crate) use blossom::fetch_blossom_file_with_transport;
 #[cfg(test)]
 pub(crate) use crypto::{derive_media_file_key, media_aad};
@@ -142,9 +143,11 @@ impl MediaDownloadBenchmarkTransport {
             source_epoch: 0,
             source_epoch_identity: None,
         };
-        fetch_encrypted_media_blob_classified(
+        fetch_encrypted_media_blob_classified_with_policy(
             &reference,
             &[],
+            &[],
+            true,
             &[BLOSSOM_LOCATOR_KIND_V1.to_owned()],
             &self.0,
             Some(&telemetry),
@@ -1066,6 +1069,9 @@ pub(crate) enum AttachmentDownloadFailure {
     Retry(AppError),
     Stop(AppError),
     SizeLimit(AppError, u64),
+    /// Automatic fetch under `TrustedServersOnly` found no blob on any trusted
+    /// deployment endpoint, while untrusted group/sender locators exist.
+    UntrustedHost(AppError),
     /// Explicit acquisitions select a file sink before buffering a large body.
     FileRequired,
     /// Free disk cannot cover the publication reserve. `headroom` is the free
@@ -1083,7 +1089,10 @@ impl From<AppError> for AttachmentDownloadFailure {
 impl AttachmentDownloadFailure {
     pub(crate) fn into_error(self) -> AppError {
         match self {
-            Self::Retry(error) | Self::Stop(error) | Self::SizeLimit(error, _) => error,
+            Self::Retry(error)
+            | Self::Stop(error)
+            | Self::SizeLimit(error, _)
+            | Self::UntrustedHost(error) => error,
             Self::FileRequired => {
                 AppError::MediaDownloadFailed("file-backed download required".into())
             }
@@ -1096,6 +1105,7 @@ impl AttachmentDownloadFailure {
 
 /// Download, authenticate, decrypt, and verify one attachment while optionally
 /// recording only reviewed aggregate phase outcomes.
+#[cfg(test)]
 pub(crate) async fn download_encrypted_media_with_transport(
     reference: MediaAttachmentReference,
     key: MediaKey<'_>,
@@ -1116,10 +1126,38 @@ pub(crate) async fn download_encrypted_media_with_transport(
     .map_err(AttachmentDownloadFailure::into_error)
 }
 
+#[cfg(test)]
 pub(crate) async fn download_encrypted_media_classified(
     reference: MediaAttachmentReference,
     key: MediaKey<'_>,
     fallback_endpoints: &[crate::AppBlobEndpoint],
+    allowed_locator_kinds: &[String],
+    transport: &BlossomHttpTransport,
+    telemetry: Option<&PerformanceRecorder>,
+) -> Result<MediaDownloadResult, AttachmentDownloadFailure> {
+    download_encrypted_media_classified_with_policy(
+        reference,
+        key,
+        &[],
+        fallback_endpoints,
+        true,
+        allowed_locator_kinds,
+        transport,
+        telemetry,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "download pipeline takes trusted endpoints, fallback endpoints, and host policy explicitly"
+)]
+pub(crate) async fn download_encrypted_media_classified_with_policy(
+    reference: MediaAttachmentReference,
+    key: MediaKey<'_>,
+    trusted_endpoints: &[crate::AppBlobEndpoint],
+    fallback_endpoints: &[crate::AppBlobEndpoint],
+    allow_untrusted_locators: bool,
     allowed_locator_kinds: &[String],
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
@@ -1132,9 +1170,11 @@ pub(crate) async fn download_encrypted_media_classified(
         .map_err(|e| AttachmentDownloadFailure::Stop(e.into()))?;
     let version = EncryptedMediaVersion::parse(&reference.version)
         .map_err(AttachmentDownloadFailure::Stop)?;
-    let encrypted = fetch_encrypted_media_blob_classified(
+    let encrypted = fetch_encrypted_media_blob_classified_with_policy(
         &reference,
+        trusted_endpoints,
         fallback_endpoints,
+        allow_untrusted_locators,
         allowed_locator_kinds,
         transport,
         telemetry,
@@ -1286,9 +1326,31 @@ async fn fetch_encrypted_media_blob_with_observer(
     .map_err(AttachmentDownloadFailure::into_error)
 }
 
+#[cfg(test)]
 async fn fetch_encrypted_media_blob_classified(
     reference: &MediaAttachmentReference,
     fallback_endpoints: &[crate::AppBlobEndpoint],
+    allowed_locator_kinds: &[String],
+    transport: &BlossomHttpTransport,
+    telemetry: Option<&PerformanceRecorder>,
+) -> Result<Vec<u8>, AttachmentDownloadFailure> {
+    fetch_encrypted_media_blob_classified_with_policy(
+        reference,
+        &[],
+        fallback_endpoints,
+        true,
+        allowed_locator_kinds,
+        transport,
+        telemetry,
+    )
+    .await
+}
+
+async fn fetch_encrypted_media_blob_classified_with_policy(
+    reference: &MediaAttachmentReference,
+    trusted_endpoints: &[crate::AppBlobEndpoint],
+    fallback_endpoints: &[crate::AppBlobEndpoint],
+    allow_untrusted_locators: bool,
     allowed_locator_kinds: &[String],
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
@@ -1303,7 +1365,12 @@ async fn fetch_encrypted_media_blob_classified(
             AppError::MediaUnfetchable("media reference has no supported locators".into()).into(),
         );
     }
-    let mut candidates = encrypted_media_fetch_candidates(reference, fallback_endpoints);
+    let mut candidates = encrypted_media_fetch_candidates_with_policy(
+        reference,
+        trusted_endpoints,
+        fallback_endpoints,
+        allow_untrusted_locators,
+    );
     // Host safety is client destination policy, judged before any dial: a
     // loopback-HTTP candidate is valid component state but unusable in a
     // production build, and a private/link-local/special-use literal host is
@@ -1379,11 +1446,18 @@ async fn fetch_encrypted_media_blob_classified(
             index + 1 < candidate_count,
             transport.fallback_reserve(),
         );
-        let fetched = blossom::fetch_blossom_blob_classified_until(
+        let redirect_origins = (!allow_untrusted_locators).then(|| {
+            trusted_endpoints
+                .iter()
+                .map(|endpoint| endpoint.base_url.clone())
+                .collect::<Vec<_>>()
+        });
+        let fetched = blossom::fetch_blossom_blob_classified_until_with_origins(
             &candidate,
             transport,
             telemetry,
             candidate_deadline,
+            redirect_origins,
         )
         .await;
         match fetched {
@@ -1430,7 +1504,8 @@ async fn fetch_encrypted_media_blob_classified(
                     // cannot help, and its checkpoint must stay for readmission.
                     AttachmentDownloadFailure::StorageBlocked { .. } => return Err(err),
                     AttachmentDownloadFailure::SizeLimit(_, limit) => size_failure = Some(*limit),
-                    AttachmentDownloadFailure::Stop(_) => terminal_failure = true,
+                    AttachmentDownloadFailure::Stop(_)
+                    | AttachmentDownloadFailure::UntrustedHost(_) => terminal_failure = true,
                     AttachmentDownloadFailure::Retry(AppError::UnsafeMediaFetch(_)) => {}
                     AttachmentDownloadFailure::Retry(_) => retryable_failure = true,
                 }
@@ -1442,6 +1517,22 @@ async fn fetch_encrypted_media_blob_classified(
     let error =
         last_error.unwrap_or_else(|| AppError::MediaDownloadFailed("download failed".into()));
     if terminal_failure && !retryable_failure {
+        if !allow_untrusted_locators {
+            let mut all_candidates = encrypted_media_fetch_candidates_with_policy(
+                reference,
+                trusted_endpoints,
+                fallback_endpoints,
+                true,
+            );
+            all_candidates.retain(|candidate| {
+                url::Url::parse(candidate).is_ok_and(|url| {
+                    validate_blossom_fetch_url(&url, transport.allow_loopback_http).is_ok()
+                })
+            });
+            if all_candidates.len() > candidate_count {
+                return Err(AttachmentDownloadFailure::UntrustedHost(error));
+            }
+        }
         Err(AttachmentDownloadFailure::Stop(error))
     } else if let Some(limit) = size_failure.filter(|_| !terminal_failure && !retryable_failure) {
         Err(AttachmentDownloadFailure::SizeLimit(error, limit))
@@ -1537,22 +1628,48 @@ fn record_locator_failover_if_needed(
     }
 }
 
+#[cfg(test)]
 fn encrypted_media_fetch_candidates(
     reference: &MediaAttachmentReference,
     fallback_endpoints: &[crate::AppBlobEndpoint],
 ) -> Vec<String> {
-    let mut candidates = reference
-        .locators
+    encrypted_media_fetch_candidates_with_policy(reference, &[], fallback_endpoints, true)
+}
+
+/// Ordered candidate blob URLs under the unified automatic fetch host policy
+/// (mdk#4225, Decision 1A):
+/// - Deployment-trusted media endpoints (`trusted_endpoints`) are always tried first by hash.
+/// - When `allow_untrusted_locators` is `false` (automatic fetch under `TrustedServersOnly`),
+///   ONLY deployment-trusted endpoints are returned: neither group `default_blob_endpoints`
+///   nor sender-chosen `imeta` locators are contacted.
+/// - When `allow_untrusted_locators` is `true` (explicit user tap, or `AllowSenderLocators`),
+///   group `fallback_endpoints` follow trusted endpoints, and sender `imeta` locators are last.
+pub(crate) fn encrypted_media_fetch_candidates_with_policy(
+    reference: &MediaAttachmentReference,
+    trusted_endpoints: &[crate::AppBlobEndpoint],
+    fallback_endpoints: &[crate::AppBlobEndpoint],
+    allow_untrusted_locators: bool,
+) -> Vec<String> {
+    let mut candidates = trusted_endpoints
         .iter()
-        .filter(|locator| locator.kind == BLOSSOM_LOCATOR_KIND_V1)
-        .map(|locator| locator.value.clone())
+        .filter(|endpoint| endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1)
+        .map(|endpoint| blossom_blob_url(&endpoint.base_url, &reference.ciphertext_sha256))
         .collect::<Vec<_>>();
-    candidates.extend(
-        fallback_endpoints
-            .iter()
-            .filter(|endpoint| endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1)
-            .map(|endpoint| blossom_blob_url(&endpoint.base_url, &reference.ciphertext_sha256)),
-    );
+    if allow_untrusted_locators {
+        candidates.extend(
+            fallback_endpoints
+                .iter()
+                .filter(|endpoint| endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1)
+                .map(|endpoint| blossom_blob_url(&endpoint.base_url, &reference.ciphertext_sha256)),
+        );
+        candidates.extend(
+            reference
+                .locators
+                .iter()
+                .filter(|locator| locator.kind == BLOSSOM_LOCATOR_KIND_V1)
+                .map(|locator| locator.value.clone()),
+        );
+    }
     let mut seen = std::collections::HashSet::new();
     candidates.retain(|candidate| seen.insert(candidate.clone()));
     candidates

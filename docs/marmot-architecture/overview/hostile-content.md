@@ -156,8 +156,7 @@ Every fetch to a host another person chose (an attachment locator, a `picture` U
 locator) follows one MDK-owned policy. Scrolling never overrides it, nothing goes to an inviter's host before the user
 accepts, and web link previews stay off by default. Dial safety still applies to every fetch the policy allows.
 
-This is the target, and `master` does not meet all of it yet: an invite's ratchet tree is still fetched from the
-inviter's locators before acceptance, and there is no per-sender policy. What MDK enforces today and what is open:
+This is enforced across attachments, `RemoteImage` avatars, and event-preview refreshes; pre-accept invite ratchet trees are handled separately under [mdk#4224](https://github.com/marmot-protocol/mdk/issues/4224). What MDK enforces today and what is open:
 [Fetch policy](#fetch-policy).
 
 ### R8. Display-safe names
@@ -260,10 +259,10 @@ R7 is MDK's to enforce, so every client gets the same answer. Each fetch it allo
 
 | Fetch | Who chose the host | What MDK does |
 | --- | --- | --- |
-| Attachment bodies | The sender (`imeta` locators); the group's blob servers are the fallback | `NativeAutomatic` (the default `AttachmentAcquisitionMode`) acquires every received attachment automatically, within the account's size and disk limits, unless its `AttachmentDownloadPolicy.automatic` is off; MDK applies no network or category gate in this mode. `HostManaged` needs both host demand (`requestAutomaticAttachment`) and a runtime-only per-category grant (`AttachmentAutomaticPermission`: images, videos, audio, files) that starts denied. Candidates are the sender's locators first, then the group's configured servers (`encrypted_media_fetch_candidates` in `crates/marmot-app/src/media/mod.rs`). A tap (an explicit request) is not subject to the automatic gates. Binding detail: [Host-managed automatic acquisition](../../../crates/marmot-uniffi/ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104). |
-| Avatars and group images | The member, for a `picture` URL; a group image comes from the deployment's group-image server | Held, with no fetch until the host requests it (`requestAvatarAssets`), while a chat is a pending invitation, after a decline, leave or removal, and for a blocked person's picture. Otherwise a chat's own avatar (its group image, or a direct chat's peer picture) is fetched automatically, and any other picture when the host requests it. |
+| Attachment bodies | The deployment (`MarmotDeployment::new_group_media_endpoints`) for automatic fetches; group endpoints and sender `imeta` locators on explicit tap | MDK owns the durable per-account `AutomaticFetchPolicy` (`category × network × sender_audience × host_policy`) in SQLite; hosts report only `RuntimeNetworkClass` (`Unknown`, `Offline`, `Metered`, `Unmetered`, `Restricted` for R9 OS Lockdown Mode) via a single-use generation fence (`beginNetworkClassUpdate` / `setRuntimeNetworkClass`). Defaults: `images = Always`, `audio = Always`, `videos = UnmeteredOnly`, `files = Never`, `sender_audience = AllMembers` (opt-in `TrustedOnly` with private account-scoped `trusted_fetch_senders` allowlist), `host_policy = TrustedServersOnly`. Under `TrustedServersOnly`, automatic fetches dial only `MarmotDeployment::new_group_media_endpoints` by hash; sender `imeta` locators and non-deployment group endpoints are contacted only on explicit tap (`requestExplicitAttachment`, `Retry`, `downloadAttachmentAgain`). Blocked rows surface `PolicyBlocked` with typed `PolicyBlockReason` (`NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, `Disabled`). Enforced identically even under `NetworkPolicy::Required`. `setAttachmentAutomaticPermission` remains as a deprecated compatibility shim for category masks. |
+| Avatars and group images | The member, for a `picture` URL; a group image comes from the deployment's group-image server | `EncryptedGroupImage` avatars always fetch from `MarmotDeployment::group_image_endpoint`. `RemoteImage` avatars are held for blocked accounts (`HeldForBlockedAccount`) and pending/left/removed chats, and are gated by `AutomaticFetchPolicy` (`remote_avatars` × `RuntimeNetworkClass`, `sender_audience`, and `host_policy`): under `TrustedServersOnly`, a `RemoteImage` auto-fetches only when its host is deployment-trusted or its owner is in `trusted_fetch_senders` (or own account), reporting `HeldForPolicy` otherwise. |
 | An invite's ratchet tree, when the Welcome carries it by reference | The inviter | When the Welcome names its sender, a blocked sender's Welcome is dismissed with no fetch. Automatic fetches use only the deployment's own media servers (`MarmotDeployment::new_group_media_endpoints`); an invite whose usable locators lie only on other hosts is persisted without contacting them and surfaced via `pending_external_tree_invites` until the user explicitly consents (`accept_external_tree_invite`) or declines (`decline_external_tree_invite`). A `ReInit` successor of an accepted group and explicit `confirm_group_rejoin` may use any usable locator. |
-| Event previews (`note`, `nevent`, `naddr` in a message) | The sender (relay hints) | A refresh queries the reference's relay hints with the directory relays, under the relay safety policy (`crates/nostr-directory/src/previews.rs`). |
+| Event previews (`note`, `nevent`, `naddr` in a message) | Configured directory relays only | Automatic event-preview refreshes drop sender-supplied relay hints and query only configured directory relays (`crates/nostr-directory/src/previews.rs`). |
 | `downloadProfileImage` | Whoever published the URL | Fetched when the host calls it. It takes only a URL, so MDK can't apply sender policy. |
 
 Web link previews are not an MDK feature; a client that offers them keeps them off by default. A user who wants to
@@ -277,12 +276,6 @@ Update this section as each lands.
   progress). Refuse, or hold until the host explicitly asks, every fetch made for a blocked account, checked at the
   moment of the network call: attachment downloads, avatar requests and profile images. A fetch already running when
   the block lands may finish.
-- **Which hosts automatic fetches may reach** ([mdk#4225](https://github.com/marmot-protocol/mdk/issues/4225), design
-  pending). One policy, category × network × sender trust, that every client renders and none fetches outside. One
-  option is the group's configured servers for automatic fetches and the sender's host only on a tap.
-- **Trusted senders** ([mdk#2512](https://github.com/marmot-protocol/mdk/issues/2512), design pending). An
-  account-scoped option to acquire automatically only from explicitly trusted senders, evaluated against the
-  authenticated message sender. A tap on one attachment neither trusts the person nor releases their backlog.
 - **Host-set proxy policy** ([#4075](https://github.com/marmot-protocol/mdk/pull/4075), open). Lets a mobile host
   require SOCKS5 or Tor for every process; today routing is set by environment variables at startup.
 

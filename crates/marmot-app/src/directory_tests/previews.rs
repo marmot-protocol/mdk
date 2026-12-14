@@ -146,7 +146,11 @@ async fn public_event_preview_cache_round_trips_across_runtime_restart() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     home.create_account("bob").unwrap();
-    let app = app_with_indexers(dir.path(), vec![relay.url().await.to_string()], Vec::new());
+    let app = app_with_indexers(
+        dir.path(),
+        vec![relay.url().await.to_string(), stale.url().await.to_string()],
+        Vec::new(),
+    );
     let runtime = app.runtime();
 
     let note_ref = note.id.to_bech32().unwrap();
@@ -301,7 +305,11 @@ async fn deletion_follow_ups_reach_the_verified_author() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = app_with_indexers(dir.path(), vec![relay.url().await.to_string()], Vec::new());
+    let app = app_with_indexers(
+        dir.path(),
+        vec![relay.url().await.to_string(), stale.url().await.to_string()],
+        Vec::new(),
+    );
     let runtime = app.runtime();
     let hint = stale.url().await;
     let nevent = |id| {
@@ -354,26 +362,16 @@ async fn cached_reads_reject_oversized_batches() {
 }
 
 #[test]
-fn relay_hints_pass_the_discovered_endpoint_safety_rule() {
+fn automatic_preview_refresh_drops_sender_supplied_relay_hints() {
     let dir = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relays_and_config(
         dir.path(),
         vec!["wss://relay.example".to_owned()],
         crate::MarmotAppConfig::white_noise().with_open_ranking_provider(None, Vec::new()),
     );
-    let hints = [
-        "ws://127.0.0.1:7777",
-        "wss://10.0.0.1",
-        "ws://plaintext.example",
-        "wss://hint.example",
-        "wss://relay.example",
-        "wss://third.example",
-    ]
-    .map(|url| TransportEndpoint(url.to_owned()))
-    .to_vec();
     assert_eq!(
-        app.directory().public_event_query_relays_for_test(hints),
-        ["wss://hint.example", "wss://relay.example"]
+        app.directory().public_event_query_relays_for_test(),
+        ["wss://relay.example"]
             .map(|url| TransportEndpoint(RelayUrl::parse(url).unwrap().to_string()))
     );
 }
@@ -453,13 +451,6 @@ async fn hintless_references_resolve_from_discovery_indexers() {
         (by_note1.id.to_bech32().unwrap(), &by_note1),
         (by_hex.id.to_hex(), &by_hex),
         (on_operational.id.to_bech32().unwrap(), &on_operational),
-        (
-            Nip19Event::new(on_hint.id)
-                .relays([hint.url().await])
-                .to_bech32()
-                .unwrap(),
-            &on_hint,
-        ),
     ] {
         let resolved = runtime
             .resolve_public_event_preview("alice", &reference)
@@ -467,6 +458,18 @@ async fn hintless_references_resolve_from_discovery_indexers() {
             .unwrap();
         assert_eq!(&present_json(&resolved), expected, "{reference}");
     }
+    // Decision 3A (mdk#4225): sender-supplied relay hints are dropped from
+    // automatic preview refreshes, so `hint` is not dialed and the configured
+    // operational + indexer relays see no live copy of `on_hint`.
+    let hinted_ref = Nip19Event::new(on_hint.id)
+        .relays([hint.url().await])
+        .to_bech32()
+        .unwrap();
+    let hinted = runtime
+        .resolve_public_event_preview("alice", &hinted_ref)
+        .await
+        .unwrap();
+    assert_eq!(hinted.preview, PublicEventPreview::Missing);
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -537,22 +540,20 @@ async fn authors_route_lookups_to_their_write_relays() {
                 .unwrap()
         }
     };
-    assert_eq!(
-        present_json(&resolve(nevent_by(note.id, &author)).await),
-        note
-    );
-    assert_eq!(
-        present_json(&resolve(naddr(&coordinate(&author, 30023, "entry"))).await),
-        article
-    );
-    assert_eq!(
-        present_json(&resolve(nevent_by(cached_note.id, &cached_author)).await),
-        cached_note
-    );
-    assert_eq!(
-        present_json(&resolve(nevent_by(borrowed.id, &forger)).await),
-        borrowed
-    );
+    // mdk#4225 (Decision 3A): automatic event-preview refreshes never dial
+    // author-advertised NIP-65 write relays (whether from indexers or local
+    // cache), so events hosted only on external author relays stay Missing.
+    for reference in [
+        nevent_by(note.id, &author),
+        naddr(&coordinate(&author, 30023, "entry")),
+        nevent_by(cached_note.id, &cached_author),
+        nevent_by(borrowed.id, &forger),
+    ] {
+        assert_eq!(
+            resolve(reference).await.preview,
+            PublicEventPreview::Missing
+        );
+    }
     let absent = signed(&author, 1, base + 4, "never published", Vec::new());
     let reference = nevent_by(absent.id, &forger);
     assert_eq!(
@@ -669,13 +670,14 @@ async fn unfinished_supplementary_reads_leave_references_retryable() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
-/// A deletion on any queried relay suppresses the preview: the operational
-/// relays, an indexer or an author's write relay.
+/// A deletion on any queried configured relay suppresses the preview: the
+/// operational relays or a configured discovery indexer. Author-selected write
+/// relays are never dialed by automatic preview refreshes (mdk#4225).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deletions_count_across_every_queried_relay() {
     let operational = MockRelay::run().await.unwrap();
-    let indexer = MockRelay::run().await.unwrap();
-    let author_relay = MockRelay::run().await.unwrap();
+    let indexer_a = MockRelay::run().await.unwrap();
+    let indexer_b = MockRelay::run().await.unwrap();
     let author = Keys::generate();
     let base = Timestamp::now().as_secs() - 1_000;
     let deletes = |event: &Event| {
@@ -688,29 +690,21 @@ async fn deletions_count_across_every_queried_relay() {
         )
     };
     let deleted_on_operational = signed(&author, 1, base, "one", Vec::new());
-    let deleted_on_author_relay = signed(&author, 1, base + 1, "two", Vec::new());
+    let deleted_on_indexer = signed(&author, 1, base + 1, "two", Vec::new());
     publish(&operational, &[&deletes(&deleted_on_operational)]).await;
-    publish(
-        &indexer,
-        &[
-            &relay_list(&author, base, &url(&author_relay).await),
-            &deleted_on_operational,
-            &deleted_on_author_relay,
-        ],
-    )
-    .await;
-    publish(&author_relay, &[&deletes(&deleted_on_author_relay)]).await;
+    publish(&indexer_a, &[&deleted_on_operational, &deleted_on_indexer]).await;
+    publish(&indexer_b, &[&deletes(&deleted_on_indexer)]).await;
 
     let dir = alice_home();
     let app = app_with_indexers(
         dir.path(),
         vec![url(&operational).await],
-        vec![url(&indexer).await],
+        vec![url(&indexer_a).await, url(&indexer_b).await],
     );
     let runtime = app.runtime();
     for reference in [
         deleted_on_operational.id.to_hex(),
-        nevent_by(deleted_on_author_relay.id, &author),
+        nevent_by(deleted_on_indexer.id, &author),
     ] {
         let resolved = runtime
             .resolve_public_event_preview("alice", &reference)
@@ -743,7 +737,7 @@ fn supplementary_relays_put_indexers_first_within_the_cap() {
             .collect::<Vec<_>>()
     };
     let directory = app.directory();
-    let queried = directory.public_event_query_relays_for_test(endpoints(&["wss://hint.example"]));
+    let queried = directory.public_event_query_relays_for_test();
     let plan = |indexers: &[&str], authors: &[&str]| {
         directory.public_event_supplementary_relays_for_test(
             &queried,
@@ -775,10 +769,10 @@ fn supplementary_relays_put_indexers_first_within_the_cap() {
         canonical(&[
             "wss://index1.example",
             "wss://index2.example",
+            "wss://hint.example",
             "wss://write1.example",
             "wss://write2.example",
             "wss://write3.example",
-            "wss://write4.example",
         ])
     );
     let indexers = [
@@ -831,7 +825,7 @@ fn supplementary_relays_put_indexers_first_within_the_cap() {
                 "wss://index1.example/",
                 "wss://Index2.Example",
                 "wss://index3.example:443",
-                "wss://hint.example/",
+                "wss://relay.example/",
                 "wss://write1.example",
             ],
         ),
@@ -886,7 +880,11 @@ async fn relay_list_reads_hold_one_version_from_every_indexer() {
         .resolve_public_event_preview("alice", &nevent_by(note.id, &author))
         .await
         .unwrap();
-    assert_eq!(present_json(&resolved), note);
+    assert_eq!(
+        resolved.preview,
+        PublicEventPreview::Missing,
+        "automatic preview refreshes must never dial author-advertised write relays"
+    );
     runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -902,9 +900,7 @@ async fn neutral_deployments_never_dial_indexers() {
         MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true),
     );
     assert!(app.discovery_indexer_relays().is_empty());
-    let queried = app
-        .directory()
-        .public_event_query_relays_for_test(Vec::new());
+    let queried = app.directory().public_event_query_relays_for_test();
     assert!(
         app.directory()
             .public_event_supplementary_relays_for_test(
@@ -969,6 +965,10 @@ async fn future_dated_relay_lists_never_pick_the_write_relays() {
         .resolve_public_event_preview("alice", &nevent_by(note.id, &author))
         .await
         .unwrap();
-    assert_eq!(present_json(&resolved), note);
+    assert_eq!(
+        resolved.preview,
+        PublicEventPreview::Missing,
+        "automatic preview refreshes must never dial author-advertised write relays"
+    );
     runtime.shutdown_and_close().await.unwrap();
 }
