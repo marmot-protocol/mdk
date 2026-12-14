@@ -12494,15 +12494,19 @@ async fn nip30_emoji_media_and_reaction_reach_peer() {
 
     let dir = tempfile::tempdir().unwrap();
     let (_relay, url) = mock_relay().await;
+    let blossom = mock_blossom().await;
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         url.clone(),
         MarmotAppConfig::white_noise()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true)
-            .with_attachment_acquisition_mode(AttachmentAcquisitionMode::HostManaged),
+            .with_attachment_acquisition_mode(AttachmentAcquisitionMode::HostManaged)
+            .with_deployment(marmot_app::MarmotDeployment {
+                new_group_media_endpoints: vec![blossom.url.clone()],
+                ..marmot_app::MarmotDeployment::white_noise()
+            }),
     );
-    let blossom = mock_blossom().await;
     let runtime = MarmotAppRuntime::new(app.clone());
     let setup = AccountSetupRequest {
         default_relays: vec![endpoint(&url)],

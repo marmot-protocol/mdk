@@ -28,7 +28,86 @@ impl AttachmentTransferSubscription {
 #[marmot_uniffi_macros::on_tokio_runtime]
 #[uniffi::export]
 impl Marmot {
-    /// Revoke automatic permission before evaluating new host network policy.
+    /// Read the account's durable automatic fetch policy.
+    pub async fn automatic_fetch_policy(
+        &self,
+        account_ref: String,
+    ) -> Result<AutomaticFetchPolicyFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .automatic_fetch_policy(&account_ref)
+            .await?
+            .into())
+    }
+    /// Persist the account's durable automatic fetch policy. Revokes stale
+    /// in-flight automatic approvals and wakes attachment and avatar workers.
+    pub async fn set_automatic_fetch_policy(
+        &self,
+        account_ref: String,
+        policy: AutomaticFetchPolicyFfi,
+    ) -> Result<(), MarmotKitError> {
+        Ok(self
+            .runtime
+            .set_automatic_fetch_policy(&account_ref, policy.into())
+            .await?)
+    }
+    /// Revoke current runtime network approval and issue a single-use
+    /// generation token before evaluating OS network / Lockdown Mode state.
+    pub async fn begin_network_class_update(
+        &self,
+        account_ref: String,
+    ) -> Result<String, MarmotKitError> {
+        Ok(self
+            .runtime
+            .begin_network_class_update(&account_ref)
+            .await?)
+    }
+    /// Apply a runtime-only OS network classification for the current, unused
+    /// generation. Stale or replayed generations return false. Never persisted.
+    pub async fn set_runtime_network_class(
+        &self,
+        account_ref: String,
+        generation: String,
+        network_class: RuntimeNetworkClassFfi,
+    ) -> Result<bool, MarmotKitError> {
+        Ok(self
+            .runtime
+            .set_runtime_network_class(&account_ref, generation, network_class.into())
+            .await?)
+    }
+    /// List explicitly trusted sender public keys (lowercase 64-char hex) for
+    /// this account's automatic fetch policy.
+    pub async fn trusted_fetch_senders(
+        &self,
+        account_ref: String,
+    ) -> Result<Vec<String>, MarmotKitError> {
+        Ok(self.runtime.trusted_fetch_senders(&account_ref).await?)
+    }
+    /// Add (`trusted = true`) or remove (`trusted = false`) a sender public key
+    /// in this account's explicit trusted-sender allowlist.
+    pub async fn set_trusted_fetch_sender(
+        &self,
+        account_ref: String,
+        public_key_hex: String,
+        trusted: bool,
+    ) -> Result<bool, MarmotKitError> {
+        Ok(self
+            .runtime
+            .set_trusted_fetch_sender(&account_ref, public_key_hex, trusted)
+            .await?)
+    }
+    /// Clear all explicitly trusted sender public keys for this account.
+    pub async fn clear_trusted_fetch_senders(
+        &self,
+        account_ref: String,
+    ) -> Result<bool, MarmotKitError> {
+        Ok(self
+            .runtime
+            .clear_trusted_fetch_senders(&account_ref)
+            .await?)
+    }
+    /// Deprecated compatibility shim: revoke automatic permission before
+    /// evaluating new host network policy. Prefer `begin_network_class_update`.
     pub async fn begin_attachment_permission_update(
         &self,
         account_ref: String,
@@ -254,5 +333,120 @@ mod tests {
         stream.next().await.unwrap();
         kit.shutdown_and_close().await.unwrap();
         assert!(stream.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn automatic_fetch_policy_network_class_and_trusted_senders_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+        let kit = Marmot {
+            runtime: app.runtime(),
+            app,
+        };
+
+        let defaults = kit.automatic_fetch_policy("alice".into()).await.unwrap();
+        assert_eq!(defaults.images, AutoFetchNetworkRuleFfi::Always);
+        assert_eq!(defaults.videos, AutoFetchNetworkRuleFfi::UnmeteredOnly);
+        assert_eq!(defaults.audio, AutoFetchNetworkRuleFfi::Always);
+        assert_eq!(defaults.files, AutoFetchNetworkRuleFfi::Never);
+        assert_eq!(defaults.remote_avatars, AutoFetchNetworkRuleFfi::Always);
+        assert_eq!(
+            defaults.sender_audience,
+            AutoFetchSenderAudienceFfi::AllMembers
+        );
+        assert_eq!(
+            defaults.host_policy,
+            AutoFetchHostPolicyFfi::TrustedServersOnly
+        );
+
+        let updated = AutomaticFetchPolicyFfi {
+            images: AutoFetchNetworkRuleFfi::UnmeteredOnly,
+            videos: AutoFetchNetworkRuleFfi::Never,
+            audio: AutoFetchNetworkRuleFfi::UnmeteredOnly,
+            files: AutoFetchNetworkRuleFfi::Never,
+            remote_avatars: AutoFetchNetworkRuleFfi::Never,
+            sender_audience: AutoFetchSenderAudienceFfi::TrustedOnly,
+            host_policy: AutoFetchHostPolicyFfi::TrustedServersOnly,
+        };
+        kit.set_automatic_fetch_policy("alice".into(), updated)
+            .await
+            .unwrap();
+        assert_eq!(
+            kit.automatic_fetch_policy("alice".into()).await.unwrap(),
+            updated
+        );
+
+        let stale = kit
+            .begin_network_class_update("alice".into())
+            .await
+            .unwrap();
+        let current = kit
+            .begin_network_class_update("alice".into())
+            .await
+            .unwrap();
+        assert!(
+            !kit.set_runtime_network_class(
+                "alice".into(),
+                stale,
+                RuntimeNetworkClassFfi::Unmetered,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            kit.set_runtime_network_class(
+                "alice".into(),
+                current.clone(),
+                RuntimeNetworkClassFfi::Restricted,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !kit.set_runtime_network_class(
+                "alice".into(),
+                current,
+                RuntimeNetworkClassFfi::Unmetered,
+            )
+            .await
+            .unwrap()
+        );
+
+        let bob = "bb".repeat(32);
+        assert!(
+            kit.trusted_fetch_senders("alice".into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            kit.set_trusted_fetch_sender("alice".into(), bob.clone(), true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            kit.trusted_fetch_senders("alice".into()).await.unwrap(),
+            vec![bob.clone()]
+        );
+        assert!(
+            kit.set_trusted_fetch_sender("alice".into(), bob, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            kit.trusted_fetch_senders("alice".into())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !kit.clear_trusted_fetch_senders("alice".into())
+                .await
+                .unwrap()
+        );
+        kit.shutdown_and_close().await.unwrap();
     }
 }

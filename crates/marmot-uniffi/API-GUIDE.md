@@ -3073,9 +3073,37 @@ Wait for the next value; None means the observation ended. Bind one receive loop
 <details>
 <summary>Host-managed automatic attachment acquisition</summary>
 
+### `Marmot::automatic_fetch_policy`
+
+Read the account's durable `AutomaticFetchPolicyFfi` (`images`, `videos`, `audio`, `files`, `remote_avatars`, `sender_audience`, `host_policy`). Defaults to `Always` for images/audio/remote avatars, `UnmeteredOnly` for videos, `Never` for files, `AllMembers` sender audience, and `TrustedServersOnly` host policy.
+
+### `Marmot::set_automatic_fetch_policy`
+
+Persist the account's durable `AutomaticFetchPolicyFfi`. Immediately revokes stale in-flight automatic approvals, pauses affected automatic transfers, and wakes attachment and avatar workers.
+
+### `Marmot::begin_network_class_update`
+
+Revoke current runtime network approval and issue a single-use runtime/account generation token before evaluating OS network or Lockdown Mode state. Works in both `NativeAutomatic` and `HostManaged` modes. Do not persist the token or reuse it across callbacks.
+
+### `Marmot::set_runtime_network_class`
+
+Apply a runtime-only `RuntimeNetworkClassFfi` (`Unknown`, `Offline`, `Metered`, `Unmetered`, `Restricted`) for the current, unused generation. Stale or replayed generations return `false`. Never persisted to disk. `Restricted` denies all automatic fetches (OS Lockdown Mode, R9).
+
+### `Marmot::trusted_fetch_senders`
+
+List all explicitly trusted sender public keys (lowercase 64-character hex) for this account's automatic fetch policy. Private to the local account store; never published to Nostr.
+
+### `Marmot::set_trusted_fetch_sender`
+
+Add (`trusted = true`) or remove (`trusted = false`) a sender public key in this account's explicit trusted-sender allowlist. Returns whether membership changed. Removing trust immediately revokes in-flight automatic approvals while preserving already-ready local files.
+
+### `Marmot::clear_trusted_fetch_senders`
+
+Clear all explicitly trusted sender public keys for this account. Returns whether any entries were removed. Immediately revokes in-flight automatic approvals while preserving already-ready local files.
+
 ### `Marmot::begin_attachment_permission_update`
 
-Revoke automatic permission for this account before asynchronous network/preference evaluation. Returns a single-use runtime/account generation. Requires HostManaged construction; do not persist the token or mint a new one from a stale callback. See the [host-managed contract](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
+Deprecated compatibility shim: revoke automatic permission for this account before asynchronous network/preference evaluation. Prefer `begin_network_class_update` and `set_runtime_network_class`. Returns a single-use runtime/account generation. Requires HostManaged construction; do not persist the token or mint a new one from a stale callback. See the [host-managed contract](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
 
 ### `Marmot::request_automatic_attachment`
 

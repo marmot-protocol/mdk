@@ -41,9 +41,8 @@ use crate::groups::{
 use crate::ids::{admin_pubkey_from_account_id_hex, admin_pubkey_from_member_id};
 use crate::media::{
     BlossomHttpTransport, EncryptedMediaVersion, MediaOperationPolicy,
-    download_encrypted_media_with_transport, fetch_group_image_with_transport,
-    is_loopback_http_endpoint, prepare_group_image_upload, upload_encrypted_media,
-    upload_group_image, upload_prepared_group_image,
+    fetch_group_image_with_transport, is_loopback_http_endpoint, prepare_group_image_upload,
+    upload_encrypted_media, upload_group_image, upload_prepared_group_image,
 };
 use crate::messages::{
     AppMessageIntent, build_inner_event, build_inner_event_with_media_reply, encode_inner_event,
@@ -872,7 +871,9 @@ impl MediaDownloadKey {
 pub(crate) struct EncryptedMediaDownloadHttp {
     reference: MediaAttachmentReference,
     key: MediaDownloadKey,
+    trusted_blob_endpoints: Vec<AppBlobEndpoint>,
     default_blob_endpoints: Vec<AppBlobEndpoint>,
+    allow_untrusted_locators: bool,
     allowed_locator_kinds: Vec<String>,
     transport: BlossomHttpTransport,
 }
@@ -898,7 +899,9 @@ impl EncryptedMediaDownloadHttp {
     ) -> Result<AcquiredMediaBody, crate::media::AttachmentDownloadFailure> {
         let reference = self.reference.clone();
         let key = self.key.clone();
+        let trusted_endpoints = self.trusted_blob_endpoints.clone();
         let endpoints = self.default_blob_endpoints.clone();
+        let allow_untrusted = self.allow_untrusted_locators;
         let kinds = self.allowed_locator_kinds.clone();
         let transport = self.transport.clone();
         let directory = resume.directory.join("media-staging");
@@ -918,7 +921,9 @@ impl EncryptedMediaDownloadHttp {
                 let file = crate::media::file_transfer::download_file(
                     reference,
                     key.as_key(),
+                    &trusted_endpoints,
                     &endpoints,
+                    allow_untrusted,
                     &kinds,
                     &transport,
                     directory,
@@ -941,10 +946,12 @@ impl EncryptedMediaDownloadHttp {
     ) -> Result<MediaDownloadResult, crate::media::AttachmentDownloadFailure> {
         let resume = Arc::new(resume);
         let transport = self.transport.with_resume(resume.clone());
-        let result = crate::media::download_encrypted_media_classified(
+        let result = crate::media::download_encrypted_media_classified_with_policy(
             self.reference,
             self.key.as_key(),
+            &self.trusted_blob_endpoints,
             &self.default_blob_endpoints,
+            self.allow_untrusted_locators,
             &self.allowed_locator_kinds,
             &transport,
             None,
@@ -965,15 +972,18 @@ impl EncryptedMediaDownloadHttp {
         self,
         telemetry: Option<PerformanceRecorder>,
     ) -> Result<MediaDownloadResult, AppError> {
-        download_encrypted_media_with_transport(
+        crate::media::download_encrypted_media_classified_with_policy(
             self.reference,
             self.key.as_key(),
+            &self.trusted_blob_endpoints,
             &self.default_blob_endpoints,
+            self.allow_untrusted_locators,
             &self.allowed_locator_kinds,
             &self.transport,
             telemetry.as_ref(),
         )
         .await
+        .map_err(crate::media::AttachmentDownloadFailure::into_error)
     }
 }
 
@@ -7961,7 +7971,7 @@ impl AppClient {
         max_bytes: u64,
     ) -> Result<Option<EncryptedMediaDownloadHttp>, AppError> {
         self.prepare_background_attachment_download_for_message(
-            group_id, None, reference, max_bytes,
+            group_id, None, reference, max_bytes, true,
         )
     }
 
@@ -7992,12 +8002,25 @@ impl AppClient {
         Ok(head_group_id.clone())
     }
 
+    fn deployment_trusted_blob_endpoints(&self) -> Vec<AppBlobEndpoint> {
+        self.app
+            .deployment()
+            .new_group_media_endpoints
+            .iter()
+            .map(|base_url| AppBlobEndpoint {
+                locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                base_url: base_url.clone(),
+            })
+            .collect()
+    }
+
     pub(crate) fn prepare_background_attachment_download_for_message(
         &self,
         group_id: &GroupId,
         message_id_hex: Option<&str>,
         reference: MediaAttachmentReference,
         max_bytes: u64,
+        allow_untrusted_locators: bool,
     ) -> Result<Option<EncryptedMediaDownloadHttp>, AppError> {
         let group_id = &self.resolve_group_id(group_id)?;
         self.ensure_group(group_id)?;
@@ -8040,7 +8063,9 @@ impl AppClient {
         Ok(Some(EncryptedMediaDownloadHttp {
             reference,
             key,
+            trusted_blob_endpoints: self.deployment_trusted_blob_endpoints(),
             default_blob_endpoints: policy.default_blob_endpoints,
+            allow_untrusted_locators,
             allowed_locator_kinds: policy.allowed_locator_kinds,
             transport: self
                 .blossom_http_transport
@@ -8158,7 +8183,9 @@ impl AppClient {
         Ok(EncryptedMediaDownloadHttp {
             reference,
             key,
+            trusted_blob_endpoints: self.deployment_trusted_blob_endpoints(),
             default_blob_endpoints: policy.default_blob_endpoints,
+            allow_untrusted_locators: true,
             allowed_locator_kinds: policy.allowed_locator_kinds,
             transport: self.blossom_http_transport.clone(),
         })

@@ -3278,6 +3278,38 @@ Free a value of this type returned by this library. NULL is a no-op.
 <details>
 <summary>Host-managed automatic attachment acquisition</summary>
 
+### `marmot_automatic_fetch_policy`
+
+Read the account's durable `MarmotAutomaticFetchPolicy`. Free the returned record with `marmot_automatic_fetch_policy_free`.
+
+### `marmot_automatic_fetch_policy_free`
+
+Deep-free a `MarmotAutomaticFetchPolicy` returned by `marmot_automatic_fetch_policy`. NULL is a no-op.
+
+### `marmot_set_automatic_fetch_policy`
+
+Persist the account's durable automatic fetch policy from a borrowed `MarmotAutomaticFetchPolicyInput` (validated `u32` enum discriminants). Immediately revokes stale in-flight automatic approvals and wakes attachment and avatar workers.
+
+### `marmot_begin_network_class_update`
+
+Revoke current runtime network approval and issue a single-use generation token. Free the returned string with `marmot_string_free`. Call before asynchronous OS network or Lockdown Mode evaluation.
+
+### `marmot_set_runtime_network_class`
+
+Apply a runtime-only `MarmotRuntimeNetworkClass` discriminant (`u32`) for the current, unused generation. Writes `false` to `out` when the generation is stale or already consumed. Never persisted to disk.
+
+### `marmot_trusted_fetch_senders`
+
+List explicitly trusted sender public keys (lowercase 64-character hex) for this account. Free the returned list with `marmot_string_list_free`.
+
+### `marmot_set_trusted_fetch_sender`
+
+Add (nonzero `trusted`) or remove (`0`) a sender public key in this account's explicit trusted-sender allowlist. Writes whether membership changed to `out`. Removing trust immediately revokes in-flight automatic approvals while preserving ready local files.
+
+### `marmot_clear_trusted_fetch_senders`
+
+Clear all explicitly trusted sender public keys for this account. Writes whether any entries were removed to `out`.
+
 ### `marmot_automatic_attachment_request_free`
 
 Deep-free the returned automatic-request record and its nested status/reference. NULL is a no-op; do not free nested fields separately.

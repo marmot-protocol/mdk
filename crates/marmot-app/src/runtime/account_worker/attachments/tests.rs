@@ -250,6 +250,17 @@ async fn offline_fixture_with(
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let storage = app.account_storage("alice").unwrap();
+    storage
+        .app_storage()
+        .set_automatic_fetch_policy(
+            &storage_sqlite::AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..Default::default()
+            },
+            crate::unix_now_seconds(),
+        )
+        .unwrap();
     let (mut reference, _) = crate::media::tests::attachment_worker_fixture(plaintext);
     reference.locators = vec![crate::MediaLocator {
         kind: "blossom-v1".into(),
@@ -580,6 +591,17 @@ async fn download_without_engine_and_retain(
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let storage = app.account_storage("alice").unwrap();
+    storage
+        .app_storage()
+        .set_automatic_fetch_policy(
+            &storage_sqlite::AutomaticFetchPolicy {
+                files: storage_sqlite::AutoFetchNetworkRule::Always,
+                host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                ..Default::default()
+            },
+            crate::unix_now_seconds(),
+        )
+        .unwrap();
     seed_direction(&storage.app_storage(), &reference, true, direction);
     let projection = projection(&reference);
     client.state.groups.push(projection);
@@ -1076,6 +1098,17 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
         let mut client = app.client("alice").await.unwrap();
         let storage = app.account_storage("alice").unwrap();
+        storage
+            .app_storage()
+            .set_automatic_fetch_policy(
+                &storage_sqlite::AutomaticFetchPolicy {
+                    files: storage_sqlite::AutoFetchNetworkRule::Always,
+                    host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                    ..Default::default()
+                },
+                crate::unix_now_seconds(),
+            )
+            .unwrap();
         let group_id = client
             .create_group("retry media", &[])
             .await
@@ -1664,6 +1697,8 @@ async fn attachment_host_managed_requires_demand_and_fences_permission_generatio
         .attachment_permissions
         .lease(
             &storage.app_storage().attachment_store_identity().unwrap(),
+            crate::AttachmentAcquisitionMode::HostManaged,
+            storage.app_storage().automatic_fetch_policy().unwrap(),
             &reference.media_type,
         )
         .unwrap();
@@ -1845,7 +1880,12 @@ async fn promoted_attempt_survives_automatic_revocation_without_extending_lease(
     let permission = runtime
         .shared
         .attachment_permissions
-        .lease(&identity, "image/png")
+        .lease(
+            &identity,
+            crate::AttachmentAcquisitionMode::HostManaged,
+            app.automatic_fetch_policy().unwrap(),
+            "image/png",
+        )
         .unwrap();
     assert!(app.promote_attachment_demand(&asset, now).unwrap());
     runtime
@@ -2202,8 +2242,17 @@ async fn reuse_skips_download_gates(low_disk: bool) {
         crate::media::attachment_resume::test_free_space::set(dir.path(), 0);
     }
     let now = crate::unix_now_seconds();
-    admit_demands(&storage.app_storage(), now, false).unwrap();
     let shared = RuntimeSharedServices::default();
+    let permissive = storage_sqlite::AutomaticFetchPolicy {
+        files: storage_sqlite::AutoFetchNetworkRule::Always,
+        host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+        ..Default::default()
+    };
+    storage
+        .app_storage()
+        .set_automatic_fetch_policy(&permissive, now)
+        .unwrap();
+    admit_demands(&storage.app_storage(), now, false).unwrap();
     let (http, mut completions) = context();
     let mut admission = Admission::default();
     schedule(&client, &shared, &http, &mut admission).unwrap();
@@ -3028,6 +3077,17 @@ impl HeldBacklog {
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
         let mut client = app.client("alice").await.unwrap();
         let storage = app.account_storage("alice").unwrap();
+        storage
+            .app_storage()
+            .set_automatic_fetch_policy(
+                &storage_sqlite::AutomaticFetchPolicy {
+                    files: storage_sqlite::AutoFetchNetworkRule::Always,
+                    host_policy: storage_sqlite::AutoFetchHostPolicy::AllowSenderLocators,
+                    ..Default::default()
+                },
+                crate::unix_now_seconds(),
+            )
+            .unwrap();
         let mut first = None;
         for message in 0..=limit {
             let (mut reference, _) = crate::media::tests::attachment_worker_fixture(
@@ -3836,4 +3896,711 @@ async fn upload_staging_cancellation_after_reservation_releases_before_scope_end
         remaining_uploads, 0,
         "reserved upload must be released BEFORE WorkerTaskScope::end returns"
     );
+}
+
+/// mdk#4225 + mdk#2512 (Decisions 1A, 2A, 5A):
+/// - TrustedServersOnly blocks automatic fetches when no deployment server is
+///   configured (PolicyBlockReason::UntrustedHost, zero network polls).
+/// - TrustedOnly gates automatic fetches by authenticated message sender,
+///   exempts self-sent messages, fails closed on unknown/empty senders, and
+///   isolates trust per account with restart persistence.
+/// - Explicit one-item tap downloads without trusting the sender or releasing
+///   their other attachments.
+/// - RuntimeNetworkClass (including Restricted / R9 Lockdown Mode) enforces
+///   the category × network matrix with a single-use generation fence and
+///   immediate in-flight lease revocation on policy/trust/network tightening.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_automatic_fetch_policy_enforces_host_sender_network_and_revocation() {
+    use storage_sqlite::{
+        AutoFetchHostPolicy, AutoFetchNetworkRule, AutoFetchSenderAudience, AutomaticFetchPolicy,
+        PolicyBlockReason, RuntimeNetworkClass,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    AccountHome::open(dir.path()).create_account("bob").unwrap();
+
+    // Neutral deployment => empty `new_group_media_endpoints` => UntrustedHost under default policy.
+    let neutral_app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::HostManaged,
+            deployment: crate::MarmotDeployment::neutral(),
+            ..MarmotAppConfig::default()
+        },
+    );
+    let neutral_runtime = neutral_app.runtime();
+    let storage = neutral_app.account_storage("alice").unwrap();
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"image payload");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("https://media.example/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+
+    let group = GroupId::new(hex::decode(GROUP).unwrap());
+    // HostManaged starts Unknown -> NetworkOrCategory.
+    let before_net = neutral_runtime
+        .request_automatic_attachment("alice", &group, automatic_target())
+        .await
+        .unwrap();
+    assert!(!before_net.newly_queued);
+    let status = before_net.status.unwrap();
+    assert_eq!(
+        status.state,
+        storage_sqlite::AttachmentTransferState::PolicyBlocked
+    );
+    assert_eq!(
+        status.policy_block_reason,
+        Some(PolicyBlockReason::NetworkOrCategory)
+    );
+
+    // Report Unmetered -> images allowed, sender AllMembers, but neutral deployment has no trusted host.
+    let gen1 = neutral_runtime
+        .begin_network_class_update("alice")
+        .await
+        .unwrap();
+    assert!(
+        neutral_runtime
+            .set_runtime_network_class("alice", gen1, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let untrusted_host = neutral_runtime
+        .request_automatic_attachment("alice", &group, automatic_target())
+        .await
+        .unwrap();
+    assert!(!untrusted_host.newly_queued);
+    let status = untrusted_host.status.unwrap();
+    assert_eq!(
+        status.state,
+        storage_sqlite::AttachmentTransferState::PolicyBlocked
+    );
+    assert_eq!(
+        status.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedHost)
+    );
+
+    // Now test with a deployment-trusted media endpoint configured (white_noise()).
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig {
+            attachment_acquisition_mode: crate::AttachmentAcquisitionMode::HostManaged,
+            ..MarmotAppConfig::white_noise()
+        },
+    );
+    let runtime = app.runtime();
+
+    // Report Restricted (iOS/macOS Lockdown Mode, R9) -> denies images too.
+    let gen_r = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_r, RuntimeNetworkClass::Restricted)
+            .await
+            .unwrap()
+    );
+    let restricted = runtime
+        .request_automatic_attachment("alice", &group, automatic_target())
+        .await
+        .unwrap();
+    assert!(!restricted.newly_queued);
+    assert_eq!(
+        restricted.status.as_ref().unwrap().policy_block_reason,
+        Some(PolicyBlockReason::NetworkOrCategory)
+    );
+
+    // Switch to TrustedOnly and report Unmetered.
+    let trusted_only = AutomaticFetchPolicy {
+        sender_audience: AutoFetchSenderAudience::TrustedOnly,
+        host_policy: AutoFetchHostPolicy::TrustedServersOnly,
+        ..AutomaticFetchPolicy::default()
+    };
+    runtime
+        .set_automatic_fetch_policy("alice", trusted_only)
+        .await
+        .unwrap();
+    let gen_u = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_u, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+
+    // Sender "33..33" is not trusted -> UntrustedSender.
+    let untrusted = runtime
+        .request_automatic_attachment("alice", &group, automatic_target())
+        .await
+        .unwrap();
+    assert!(!untrusted.newly_queued);
+    let status = untrusted.status.unwrap();
+    assert_eq!(
+        status.state,
+        storage_sqlite::AttachmentTransferState::PolicyBlocked
+    );
+    assert_eq!(
+        status.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedSender)
+    );
+
+    // Explicit tap on the untrusted sender's attachment succeeds without trusting the sender.
+    let explicit_ref = runtime
+        .request_explicit_attachment("alice", &group, automatic_target())
+        .await
+        .unwrap();
+    assert!(explicit_ref.is_some());
+    assert!(
+        runtime
+            .trusted_fetch_senders("alice")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Trust sender "33..33" on alice: bob remains isolated (empty trusted list).
+    let sender = "33".repeat(32);
+    assert!(
+        runtime
+            .set_trusted_fetch_sender("alice", sender.clone(), true)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        runtime.trusted_fetch_senders("alice").await.unwrap(),
+        vec![sender.clone()]
+    );
+    assert!(
+        runtime
+            .trusted_fetch_senders("bob")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Lease captured before revocation is immediately revoked when sender trust is removed.
+    let store_id = storage.app_storage().attachment_store_identity().unwrap();
+    let lease = runtime
+        .shared
+        .attachment_permissions
+        .lease(
+            &store_id,
+            crate::AttachmentAcquisitionMode::HostManaged,
+            trusted_only,
+            "image/png",
+        )
+        .unwrap();
+    assert!(lease.allowed());
+    assert!(
+        runtime
+            .set_trusted_fetch_sender("alice", sender.clone(), false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !lease.allowed(),
+        "removing sender trust must immediately revoke in-flight automatic approval"
+    );
+
+    // Self-sent / own-device message is exempt even under TrustedOnly with empty allowlist.
+    let own_msg_id = "aa".repeat(32);
+    let tag = vec![
+        "imeta".into(),
+        format!("v {}", reference.version),
+        format!("locator blossom-v1 {}", reference.locators[0].value),
+        format!("ciphertext_sha256 {}", reference.ciphertext_sha256),
+        format!("plaintext_sha256 {}", reference.plaintext_sha256),
+        format!("nonce {}", reference.nonce_hex),
+        "m image/png".into(),
+        "filename own.png".into(),
+    ];
+    storage
+        .app_storage()
+        .record_app_event(&StoredAppEvent {
+            group_id_hex: GROUP.into(),
+            message_id_hex: own_msg_id.clone(),
+            source_message_id_hex: Some(own_msg_id.clone()),
+            source_epoch: Some(3),
+            direction: "received".into(),
+            sender: alice.account_id_hex.clone(),
+            plaintext: String::new(),
+            kind: 9,
+            tags: vec![tag],
+            recorded_at: 11,
+            received_at: 11,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+    let own_target = crate::AttachmentLocalTarget {
+        message_id_hex: own_msg_id.clone(),
+        source_message_id_hex: own_msg_id,
+        attachment_index: 0,
+    };
+    let own_req = runtime
+        .request_automatic_attachment("alice", &group, own_target)
+        .await
+        .unwrap();
+    assert!(
+        own_req.newly_queued,
+        "own-device messages must remain exempt under TrustedOnly"
+    );
+
+    // Restart persistence: a fresh runtime reads back the persisted policy.
+    let reopened = app.runtime();
+    assert_eq!(
+        reopened.automatic_fetch_policy("alice").await.unwrap(),
+        trusted_only
+    );
+    // Videos on Metered -> NetworkOrCategory (default UnmeteredOnly).
+    let video_policy = AutomaticFetchPolicy {
+        images: AutoFetchNetworkRule::Always,
+        videos: AutoFetchNetworkRule::UnmeteredOnly,
+        ..AutomaticFetchPolicy::default()
+    };
+    reopened
+        .set_automatic_fetch_policy("alice", video_policy)
+        .await
+        .unwrap();
+    let gen_m = reopened.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        reopened
+            .set_runtime_network_class("alice", gen_m, RuntimeNetworkClass::Metered)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !reopened
+            .shared
+            .attachment_permissions
+            .allows_remote_avatars(
+                &store_id,
+                crate::AttachmentAcquisitionMode::HostManaged,
+                AutomaticFetchPolicy {
+                    remote_avatars: AutoFetchNetworkRule::UnmeteredOnly,
+                    ..video_policy
+                },
+            )
+    );
+
+    // Stale-policy interleaving fence: if a policy/trust update bumps the
+    // revocation epoch after policy was read, lease_if_unchanged and
+    // avatar_lease_if_unchanged must refuse admission.
+    let gen_u2 = reopened.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        reopened
+            .set_runtime_network_class("alice", gen_u2, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let captured_epoch = reopened
+        .shared
+        .attachment_permissions
+        .revocation_epoch(&store_id);
+    let live_avatar_lease = reopened
+        .shared
+        .attachment_permissions
+        .avatar_lease_if_unchanged(
+            &store_id,
+            crate::AttachmentAcquisitionMode::HostManaged,
+            video_policy,
+            captured_epoch,
+        )
+        .expect("avatar lease allowed at captured epoch");
+    assert!(live_avatar_lease.allowed());
+    // Concurrent policy update bumps revocation_epoch.
+    reopened
+        .set_automatic_fetch_policy("alice", AutomaticFetchPolicy::default())
+        .await
+        .unwrap();
+    assert!(
+        !live_avatar_lease.allowed(),
+        "avatar lease must be revoked immediately on policy change"
+    );
+    assert!(
+        reopened
+            .shared
+            .attachment_permissions
+            .lease_if_unchanged(
+                &store_id,
+                crate::AttachmentAcquisitionMode::HostManaged,
+                video_policy,
+                "image/png",
+                captured_epoch,
+            )
+            .is_none(),
+        "stale epoch must refuse attachment lease acquisition"
+    );
+    assert!(
+        reopened
+            .shared
+            .attachment_permissions
+            .avatar_lease_if_unchanged(
+                &store_id,
+                crate::AttachmentAcquisitionMode::HostManaged,
+                video_policy,
+                captured_epoch,
+            )
+            .is_none(),
+        "stale epoch must refuse avatar lease acquisition"
+    );
+}
+
+/// Regression tests for review-local round 1 findings:
+/// 1. NativeAutomatic parks blocked demands (e.g. video on Metered) instead of
+///    discarding them, surfaces `PolicyBlockReason` in snapshots, and
+///    automatically readmits them when connectivity becomes `Unmetered`.
+/// 2. `block_attachment_untrusted_host` surfaces `PolicyBlocked(UntrustedHost)`
+///    in snapshots with zero retries, and explicit tap clears the block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_automatic_parks_blocked_demand_and_untrusted_host_stops_retries() {
+    use crate::{AutoFetchNetworkRule, PolicyBlockReason, RuntimeNetworkClass};
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let mut config = crate::MarmotAppConfig::white_noise();
+    config.allow_loopback_blob_endpoints = true;
+    config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::NativeAutomatic;
+    config.deployment.new_group_media_endpoints = vec!["http://127.0.0.1:9".into()];
+    let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+    let runtime = app.runtime();
+    let client = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let group = GroupId::new(hex::decode(GROUP).unwrap());
+
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"video payload");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "video/mp4".into();
+    seed(&storage, &reference, false);
+
+    // Report Metered: default videos = UnmeteredOnly blocks automatic admission.
+    let gen_m = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_m, RuntimeNetworkClass::Metered)
+            .await
+            .unwrap()
+    );
+    let store_id = app_storage.attachment_store_identity().unwrap();
+    let fetch_policy = app_storage.automatic_fetch_policy().unwrap();
+    assert_eq!(fetch_policy.videos, AutoFetchNetworkRule::UnmeteredOnly);
+    let now = crate::unix_now_seconds();
+    admit_demands_with_policy(
+        &client,
+        &runtime.shared,
+        &app_storage,
+        &store_id,
+        true,
+        fetch_policy,
+        now,
+        true,
+    )
+    .unwrap();
+    // Demand was parked (not discarded): snapshot shows Paused + NetworkOrCategory,
+    // and zero due candidates exist while Metered.
+    let video_target = automatic_target();
+    let snap_metered = runtime
+        .attachment_transfer_snapshot("alice", &group, vec![video_target.clone()])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(
+        snap_metered.state,
+        storage_sqlite::AttachmentTransferState::Paused
+    );
+    assert_eq!(
+        snap_metered.policy_block_reason,
+        Some(PolicyBlockReason::NetworkOrCategory)
+    );
+    assert!(
+        app_storage
+            .attachment_transfer_candidates(now, 8, true)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Switch to Unmetered: resume_permitted_attachments readmits the parked video
+    // with no explicit tap or new source event.
+    let gen_u = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_u, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+    let cats = runtime.shared.attachment_permissions.categories(
+        &store_id,
+        crate::AttachmentAcquisitionMode::NativeAutomatic,
+        fetch_policy,
+    );
+    app_storage
+        .resume_permitted_attachments(now + 1, cats)
+        .unwrap();
+    let candidates = app_storage
+        .attachment_transfer_candidates(now + 1, 8, true)
+        .unwrap();
+    assert_eq!(
+        candidates.len(),
+        1,
+        "parked video must readmit on Unmetered"
+    );
+
+    // Claim and park as UntrustedHost (as happens on trusted-server 404 when
+    // untrusted sender locators exist): snapshot reports PolicyBlocked(UntrustedHost)
+    // with zero further retries, and explicit tap re-queues it.
+    let job = app_storage
+        .claim_attachment_acquisition(&candidates[0], now + 1, now + 61)
+        .unwrap()
+        .unwrap();
+    app_storage
+        .block_attachment_untrusted_host(&job, now + 2)
+        .unwrap();
+    let snap_untrusted = runtime
+        .attachment_transfer_snapshot("alice", &group, vec![video_target.clone()])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(
+        snap_untrusted.state,
+        storage_sqlite::AttachmentTransferState::PolicyBlocked
+    );
+    assert_eq!(
+        snap_untrusted.policy_block_reason,
+        Some(PolicyBlockReason::UntrustedHost)
+    );
+    assert!(
+        app_storage
+            .attachment_transfer_candidates(now + 2, 8, true)
+            .unwrap()
+            .is_empty()
+    );
+    let explicit_ref = runtime
+        .request_explicit_attachment("alice", &group, video_target.clone())
+        .await
+        .unwrap();
+    assert!(explicit_ref.is_some());
+    let snap_explicit = runtime
+        .attachment_transfer_snapshot("alice", &group, vec![video_target])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    assert_eq!(
+        snap_explicit.state,
+        storage_sqlite::AttachmentTransferState::Queued
+    );
+    assert_eq!(snap_explicit.policy_block_reason, None);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Regression test for review-local round 2 (`claude S1` + `codex #3`):
+/// Under `TrustedOnly`, >= 64 parked attachments from untrusted senders stay
+/// parked at `state = 5` with zero readmit/re-park churn, and a lower-priority
+/// attachment from a trusted sender is still admitted without starvation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trusted_only_parked_backlog_does_not_busy_loop_or_starve_trusted_sender() {
+    use crate::{AutoFetchSenderAudience, AutomaticFetchPolicy, RuntimeNetworkClass};
+    let dir = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let mut config = crate::MarmotAppConfig::white_noise();
+    config.allow_loopback_blob_endpoints = true;
+    config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::NativeAutomatic;
+    config.deployment.new_group_media_endpoints = vec!["http://127.0.0.1:9".into()];
+    let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
+    let runtime = app.runtime();
+    let client = app.client("alice").await.unwrap();
+    let storage = app.account_storage("alice").unwrap();
+    let app_storage = storage.app_storage();
+    let (mut reference, _) = crate::media::tests::attachment_worker_fixture(b"img payload");
+    reference.locators = vec![crate::MediaLocator {
+        kind: "blossom-v1".into(),
+        value: format!("http://127.0.0.1:10/{}", reference.ciphertext_sha256),
+    }];
+    reference.media_type = "image/png".into();
+    seed(&storage, &reference, false);
+
+    let trusted_only = AutomaticFetchPolicy {
+        sender_audience: AutoFetchSenderAudience::TrustedOnly,
+        ..AutomaticFetchPolicy::default()
+    };
+    runtime
+        .set_automatic_fetch_policy("alice", trusted_only)
+        .await
+        .unwrap();
+    let gen_u = runtime.begin_network_class_update("alice").await.unwrap();
+    assert!(
+        runtime
+            .set_runtime_network_class("alice", gen_u, RuntimeNetworkClass::Unmetered)
+            .await
+            .unwrap()
+    );
+
+    let untrusted_sender = "44".repeat(32);
+    let trusted_sender = "55".repeat(32);
+    let now = crate::unix_now_seconds();
+    // Seed 70 untrusted-sender image attachments (more than ATTACHMENT_ACQUISITION_BATCH_LIMIT = 64).
+    for idx in 0..70u32 {
+        let msg_id = format!("{idx:064x}");
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: GROUP.into(),
+                message_id_hex: msg_id.clone(),
+                source_message_id_hex: Some(msg_id),
+                source_epoch: Some(3),
+                direction: "received".into(),
+                sender: untrusted_sender.clone(),
+                plaintext: String::new(),
+                kind: 9,
+                tags: vec![reference.imeta_tag()],
+                recorded_at: 20 + idx as u64,
+                received_at: 20 + idx as u64,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+    }
+    // Seed 1 trusted-sender image attachment at the end (lower priority).
+    let trusted_msg = format!("{:064x}", 999u32);
+    app_storage
+        .record_app_event(&StoredAppEvent {
+            group_id_hex: GROUP.into(),
+            message_id_hex: trusted_msg.clone(),
+            source_message_id_hex: Some(trusted_msg.clone()),
+            source_epoch: Some(3),
+            direction: "received".into(),
+            sender: trusted_sender.clone(),
+            plaintext: String::new(),
+            kind: 9,
+            tags: vec![reference.imeta_tag()],
+            recorded_at: 100,
+            received_at: 100,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+
+    let store_id = app_storage.attachment_store_identity().unwrap();
+    while admit_demands_with_policy(
+        &client,
+        &runtime.shared,
+        &app_storage,
+        &store_id,
+        true,
+        trusted_only,
+        now,
+        true,
+    )
+    .unwrap()
+    {}
+
+    // With no trusted senders yet, resume_permitted_attachments_with_policy returns 0
+    // (no readmit/re-park churn or busy loop despite >64 parked rows).
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments_with_policy(
+                now + 1,
+                [true, true, true, false],
+                true,
+                &alice.account_id_hex,
+                true,
+            )
+            .unwrap(),
+        0
+    );
+
+    // Trust only `trusted_sender`: exactly 1 row (trusted_msg) is readmitted,
+    // while all 70 untrusted-sender rows stay parked at state = 5.
+    runtime
+        .set_trusted_fetch_sender("alice", trusted_sender, true)
+        .await
+        .unwrap();
+    let resumed = app_storage
+        .resume_permitted_attachments_with_policy(
+            now + 2,
+            [true, true, true, false],
+            true,
+            &alice.account_id_hex,
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        resumed, 1,
+        "only the trusted sender's attachment must readmit"
+    );
+    // Second call returns 0 (no busy loop).
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments_with_policy(
+                now + 3,
+                [true, true, true, false],
+                true,
+                &alice.account_id_hex,
+                true,
+            )
+            .unwrap(),
+        0
+    );
+    // And when host_allowed == false (no deployment media endpoints), returns 0.
+    assert_eq!(
+        app_storage
+            .resume_permitted_attachments_with_policy(
+                now + 4,
+                [true, true, true, false],
+                false,
+                &alice.account_id_hex,
+                false,
+            )
+            .unwrap(),
+        0
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Regression for review-local R3 (`codex #2`): dropping/cancelling the outer
+/// async future of `set_automatic_fetch_policy`, `begin_network_class_update`,
+/// or `set_trusted_fetch_sender` once the blocking mutation has started must
+/// still broadcast the revocation wake on `attachment_cancellations`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_policy_mutation_still_broadcasts_revocation_wake() {
+    use crate::AutomaticFetchPolicy;
+    use std::task::Context;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let runtime = app.runtime();
+
+    let mut cancel_rx = runtime.shared.attachment_cancellations.subscribe();
+    let mut fut = Box::pin(runtime.set_automatic_fetch_policy(
+        "alice",
+        AutomaticFetchPolicy {
+            images: crate::AutoFetchNetworkRule::Never,
+            ..AutomaticFetchPolicy::default()
+        },
+    ));
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let _ = fut.as_mut().poll(&mut cx);
+    // Cancel the caller's outer async future immediately after spawning the blocking task.
+    drop(fut);
+    tokio::time::timeout(Duration::from_secs(5), cancel_rx.changed())
+        .await
+        .expect("revocation wake must still fire even when caller future is cancelled")
+        .unwrap();
+    runtime.shutdown_and_close().await.unwrap();
 }

@@ -77,6 +77,154 @@ pub enum AvatarAcquisitionState {
     /// fetch or refresh it until the account is unblocked; bytes it already
     /// holds still read.
     HeldForBlockedAccount,
+    /// Held by the account's automatic fetch policy (mdk#4225, mdk#2512):
+    /// the `RemoteImage` avatar's host is not deployment-trusted, its sender is
+    /// not trusted under `TrustedOnly`, or the current network/category rule
+    /// denies remote avatar fetches. Bytes already held still read.
+    HeldForPolicy,
+}
+
+/// Policy filter applied when scheduling or claiming `RemoteImage` avatar work.
+/// `EncryptedGroupImage` avatars always bypass public-avatar host/sender gates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AvatarWorkFilter {
+    pub include_public: bool,
+    pub own_account_id_hex: Option<String>,
+    pub sender_audience: crate::AutoFetchSenderAudience,
+    pub host_policy: crate::AutoFetchHostPolicy,
+    /// Normalized lowercase origins (`scheme://host[:non_default_port]`) of
+    /// deployment-trusted media/image endpoints.
+    pub trusted_origins: Vec<String>,
+}
+
+impl AvatarWorkFilter {
+    pub fn allow_all_public() -> Self {
+        Self {
+            include_public: true,
+            own_account_id_hex: None,
+            sender_audience: crate::AutoFetchSenderAudience::AllMembers,
+            host_policy: crate::AutoFetchHostPolicy::AllowSenderLocators,
+            trusted_origins: Vec::new(),
+        }
+    }
+
+    pub fn encrypted_only() -> Self {
+        Self {
+            include_public: false,
+            ..Self::default()
+        }
+    }
+
+    fn allows_all_unfiltered_public(&self) -> bool {
+        self.include_public
+            && self.sender_audience == crate::AutoFetchSenderAudience::AllMembers
+            && self.host_policy == crate::AutoFetchHostPolicy::AllowSenderLocators
+    }
+}
+
+/// Extract a canonical lowercase `scheme://host[:non_default_port]` origin for
+/// exact host-policy comparison. Rejects URLs with userinfo or missing host.
+pub(crate) fn normalized_url_origin(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let lower = authority.to_ascii_lowercase();
+    let stripped = match (
+        scheme.as_str(),
+        lower.strip_suffix(":443"),
+        lower.strip_suffix(":80"),
+    ) {
+        ("https", Some(host), _) if !host.is_empty() => host,
+        ("http", _, Some(host)) if !host.is_empty() => host,
+        _ => lower.as_str(),
+    };
+    Some(format!("{scheme}://{stripped}"))
+}
+
+/// Returns true if `url` shares scheme, host, and effective port with any
+/// configured trusted origin (e.g. `MarmotDeployment::new_group_media_endpoints`
+/// or `group_image_endpoint`).
+pub fn url_matches_trusted_origins(url: &str, trusted_origins: &[String]) -> bool {
+    let Some(origin) = normalized_url_origin(url) else {
+        return false;
+    };
+    trusted_origins.iter().any(|trusted| {
+        normalized_url_origin(trusted).as_deref() == Some(origin.as_str()) || trusted == &origin
+    })
+}
+
+fn owner_pubkey_for_owner_key(conn: &Connection, owner_key: &str) -> StorageResult<Option<String>> {
+    if let Some(rest) = owner_key.strip_prefix("identity:") {
+        return Ok(rest.rsplit_once(':').map(|(_, member)| member.to_owned()));
+    }
+    if owner_key.starts_with("chat:") {
+        return conn
+            .query_row(
+                "SELECT d.member_id_hex
+                 FROM chat_list_rows r
+                 JOIN chat_presentation_dependencies d ON d.group_id_hex = r.group_id_hex
+                 WHERE ('chat:' || lower(hex(r.presentation_row_epoch))) = ?1
+                   AND (d.roles & 2) != 0
+                 LIMIT 1",
+                [owner_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .storage();
+    }
+    Ok(None)
+}
+
+fn is_trusted_sender_conn(conn: &Connection, pubkey: &str) -> StorageResult<bool> {
+    let Ok(canonical) = crate::canonical_fetch_sender_pubkey(pubkey) else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trusted_fetch_senders WHERE public_key = ?1)",
+        [canonical],
+        |r| r.get(0),
+    )
+    .storage()
+}
+
+fn remote_image_allowed_conn(
+    conn: &Connection,
+    owner_pubkey: Option<&str>,
+    url: &str,
+    filter: &AvatarWorkFilter,
+) -> StorageResult<bool> {
+    if !filter.include_public {
+        return Ok(false);
+    }
+    let is_own = owner_pubkey.is_some_and(|pk| {
+        filter
+            .own_account_id_hex
+            .as_deref()
+            .is_some_and(|own| pk.eq_ignore_ascii_case(own))
+    });
+    let is_trusted_sender = if is_own {
+        true
+    } else if let Some(pk) = owner_pubkey {
+        is_trusted_sender_conn(conn, pk)?
+    } else {
+        false
+    };
+    if filter.sender_audience == crate::AutoFetchSenderAudience::TrustedOnly && !is_trusted_sender {
+        return Ok(false);
+    }
+    if filter.host_policy == crate::AutoFetchHostPolicy::TrustedServersOnly
+        && !is_trusted_sender
+        && !url_matches_trusted_origins(url, &filter.trusted_origins)
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// One claimed attempt. Private fencing fields prevent a superseded worker from
@@ -265,25 +413,108 @@ impl SqliteAppStorage {
         &self,
         include_public: bool,
     ) -> StorageResult<(Option<u64>, bool)> {
-        let sql = if include_public {
-            concat!(
-                "SELECT (SELECT MIN(due) FROM avatar_acquisition q WHERE due IS NOT NULL",
-                blocked_avatar_owner!(),
-                "), EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
-            )
+        let filter = if include_public {
+            AvatarWorkFilter::allow_all_public()
         } else {
-            concat!(
-                "SELECT (SELECT MIN(due) FROM avatar_acquisition q WHERE due IS NOT NULL",
-                encrypted_avatar_only!(),
-                blocked_avatar_owner!(),
-                "), EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
-            )
+            AvatarWorkFilter::encrypted_only()
         };
-        let (due, bootstrap): (Option<i64>, bool) = self
-            .lock()?
-            .query_row_cached(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        self.avatar_work_schedule_filtered(&filter)
+    }
+
+    /// Like [`Self::avatar_work_schedule_for`], applying the account's
+    /// automatic fetch policy (`sender_audience`, `host_policy`, trusted
+    /// origins) to `RemoteImage` rows while leaving `EncryptedGroupImage` rows
+    /// unaffected.
+    pub fn avatar_work_schedule_filtered(
+        &self,
+        filter: &AvatarWorkFilter,
+    ) -> StorageResult<(Option<u64>, bool)> {
+        if !filter.include_public || filter.allows_all_unfiltered_public() {
+            let sql = if filter.include_public {
+                concat!(
+                    "SELECT (SELECT MIN(due) FROM avatar_acquisition q WHERE due IS NOT NULL AND q.policy_held = 0",
+                    blocked_avatar_owner!(),
+                    "), EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
+                )
+            } else {
+                concat!(
+                    "SELECT (SELECT MIN(due) FROM avatar_acquisition q WHERE due IS NOT NULL AND q.policy_held = 0",
+                    encrypted_avatar_only!(),
+                    blocked_avatar_owner!(),
+                    "), EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)"
+                )
+            };
+            let (due, bootstrap): (Option<i64>, bool) = self
+                .lock()?
+                .query_row_cached(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .storage()?;
+            return Ok((due.map(|due| u64::try_from(due).unwrap_or(0)), bootstrap));
+        }
+
+        let conn = self.lock()?;
+        let bootstrap: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM avatar_acquisition_bootstrap)",
+                [],
+                |row| row.get(0),
+            )
             .storage()?;
-        Ok((due.map(|due| u64::try_from(due).unwrap_or(0)), bootstrap))
+        let mut stmt = conn
+            .prepare_cached(concat!(
+                "SELECT q.due, q.descriptor, a.owner_key
+                 FROM avatar_acquisition q JOIN avatar_assets a USING(token)
+                 WHERE q.due IS NOT NULL AND q.policy_held = 0",
+                blocked_avatar_owner!(),
+                " ORDER BY q.due ASC, q.token ASC"
+            ))
+            .storage()?;
+        let mut rows = stmt.query([]).storage()?;
+        while let Some(row) = rows.next().storage()? {
+            let due: i64 = row.get(0).storage()?;
+            let bytes: Vec<u8> = row.get(1).storage()?;
+            let owner_key: String = row.get(2).storage()?;
+            let allowed = match serde_json::from_slice::<DescriptorEnvelope>(&bytes) {
+                Ok(env) if env.format == 1 => match env.value {
+                    SelectedAvatar::EncryptedGroupImage { .. } => true,
+                    SelectedAvatar::RemoteImage { ref url, .. } => {
+                        let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
+                        remote_image_allowed_conn(&conn, pk.as_deref(), url, filter)?
+                    }
+                    SelectedAvatar::Placeholder { .. } => false,
+                },
+                _ => true, // let claim quarantine malformed rows
+            };
+            if allowed {
+                return Ok((Some(u64::try_from(due).unwrap_or(0)), bootstrap));
+            }
+        }
+        Ok((None, bootstrap))
+    }
+
+    /// Evaluate whether a `RemoteImage` avatar for `group`/`member` at `url` is
+    /// allowed to be fetched automatically under `filter`.
+    pub fn avatar_remote_image_allowed(
+        &self,
+        group: &str,
+        member: Option<&str>,
+        url: &str,
+        filter: &AvatarWorkFilter,
+    ) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        let owner_pubkey = if let Some(member) = member {
+            Some(member.to_owned())
+        } else {
+            let group = canonical_group_id_hex(group);
+            conn.query_row(
+                "SELECT member_id_hex FROM chat_presentation_dependencies
+                 WHERE group_id_hex = ?1 AND (roles & 2) != 0 LIMIT 1",
+                [group.as_ref()],
+                |r| r.get(0),
+            )
+            .optional()
+            .storage()?
+        };
+        remote_image_allowed_conn(&conn, owner_pubkey.as_deref(), url, filter)
     }
 
     /// One bounded upgrade pass. The durable bootstrap ledger is consumed once;
@@ -340,16 +571,144 @@ impl SqliteAppStorage {
         now: u64,
         include_public: bool,
     ) -> StorageResult<Option<AvatarAcquisition>> {
+        let filter = if include_public {
+            AvatarWorkFilter::allow_all_public()
+        } else {
+            AvatarWorkFilter::encrypted_only()
+        };
+        self.claim_avatar_acquisition_filtered(now, &filter)
+    }
+
+    /// Persist `policy_held` on an existing avatar acquisition row without
+    /// altering its `state` or `due` timestamp, so snapshots and subscriptions
+    /// report `HeldForPolicy`, due-work scans skip it, and release restores its
+    /// exact prior refresh/backoff schedule.
+    pub fn set_avatar_policy_held(
+        &self,
+        reference: &crate::AvatarAssetRef,
+        held: bool,
+        _now: u64,
+    ) -> StorageResult<bool> {
+        let conn = self.lock()?;
+        if held {
+            Ok(conn
+                .execute(
+                    "UPDATE avatar_acquisition SET policy_held = 1
+                     WHERE token = ?1 AND state IN (0, 1, 3) AND policy_held = 0",
+                    [&reference.token],
+                )
+                .storage()?
+                == 1)
+        } else {
+            Ok(conn
+                .execute(
+                    "UPDATE avatar_acquisition SET policy_held = 0
+                     WHERE token = ?1 AND policy_held = 1",
+                    [&reference.token],
+                )
+                .storage()?
+                == 1)
+        }
+    }
+
+    /// Synchronize `avatar_acquisition.policy_held` with `filter`, preserving
+    /// each row's `state` and `due` timestamp so network/policy transitions
+    /// never trigger immediate re-downloads of cached idle avatars or reset
+    /// retry backoff. Returns whether any row changed state.
+    pub fn sync_avatar_policy_holds(
+        &self,
+        _now: u64,
+        filter: &AvatarWorkFilter,
+    ) -> StorageResult<bool> {
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let mut to_hold: Vec<Vec<u8>> = Vec::new();
+            let mut to_release: Vec<Vec<u8>> = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT q.token, q.descriptor, a.owner_key, q.policy_held
+                         FROM avatar_acquisition q JOIN avatar_assets a USING(token)
+                         WHERE (q.policy_held = 0 AND q.state IN (0, 1, 3) AND q.due IS NOT NULL)
+                            OR q.policy_held = 1",
+                    )
+                    .storage()?;
+                let mut rows = stmt.query([]).storage()?;
+                while let Some(r) = rows.next().storage()? {
+                    let token: Vec<u8> = r.get(0).storage()?;
+                    let bytes: Vec<u8> = r.get(1).storage()?;
+                    let owner_key: String = r.get(2).storage()?;
+                    let policy_held: bool = r.get(3).storage()?;
+                    let Ok(env) = serde_json::from_slice::<DescriptorEnvelope>(&bytes) else {
+                        continue;
+                    };
+                    if env.format != 1 {
+                        continue;
+                    }
+                    let SelectedAvatar::RemoteImage { ref url, .. } = env.value else {
+                        if policy_held {
+                            to_release.push(token);
+                        }
+                        continue;
+                    };
+                    let allowed = if !filter.include_public {
+                        false
+                    } else if filter.allows_all_unfiltered_public() {
+                        true
+                    } else {
+                        let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
+                        remote_image_allowed_conn(&conn, pk.as_deref(), url, filter)?
+                    };
+                    if !allowed && !policy_held {
+                        to_hold.push(token);
+                    } else if allowed && policy_held {
+                        to_release.push(token);
+                    }
+                }
+            }
+            let mut changed = false;
+            for token in to_hold {
+                changed |= conn
+                    .execute(
+                        "UPDATE avatar_acquisition SET policy_held = 1 WHERE token = ?1",
+                        [&token],
+                    )
+                    .storage()?
+                    > 0;
+            }
+            for token in to_release {
+                changed |= conn
+                    .execute(
+                        "UPDATE avatar_acquisition SET policy_held = 0 WHERE token = ?1",
+                        [&token],
+                    )
+                    .storage()?
+                    > 0;
+            }
+            Ok(changed)
+        })
+    }
+
+    /// Claim at most one due attempt matching `filter`. `EncryptedGroupImage`
+    /// avatars are always eligible; `RemoteImage` avatars are subject to
+    /// `filter`'s network, sender-trust, and host-policy gates.
+    pub fn claim_avatar_acquisition_filtered(
+        &self,
+        now: u64,
+        filter: &AvatarWorkFilter,
+    ) -> StorageResult<Option<AvatarAcquisition>> {
         let now = u64_to_i64(now)?;
+        let include_public = filter.include_public;
+        let unfiltered_public = filter.allows_all_unfiltered_public();
         let due_sql = if include_public {
             concat!(
-                "SELECT EXISTS(SELECT 1 FROM avatar_acquisition q WHERE due <= ?1",
+                "SELECT EXISTS(SELECT 1 FROM avatar_acquisition q WHERE due <= ?1 AND q.policy_held = 0",
                 blocked_avatar_owner!(),
                 ")"
             )
         } else {
             concat!(
-                "SELECT EXISTS(SELECT 1 FROM avatar_acquisition q WHERE due <= ?1",
+                "SELECT EXISTS(SELECT 1 FROM avatar_acquisition q WHERE due <= ?1 AND q.policy_held = 0",
                 encrypted_avatar_only!(),
                 blocked_avatar_owner!(),
                 ")"
@@ -365,13 +724,13 @@ impl SqliteAppStorage {
         macro_rules! claim_sql {
             ($($filter:expr)?) => {
                 concat!(
-                    "SELECT a.token, q.descriptor, a.content_revision, m.store_epoch
+                    "SELECT a.token, q.descriptor, a.content_revision, m.store_epoch, a.owner_key
                      FROM avatar_acquisition q JOIN avatar_assets a USING(token)
                      CROSS JOIN chat_presentation_meta m
-                     WHERE q.due <= ?1 AND m.id = 1",
+                     WHERE q.due <= ?1 AND q.policy_held = 0 AND m.id = 1",
                     blocked_avatar_owner!(),
                     $($filter,)?
-                    " ORDER BY q.priority DESC, q.due, q.token LIMIT 1"
+                    " ORDER BY q.priority DESC, q.due, q.token"
                 )
             };
         }
@@ -382,21 +741,64 @@ impl SqliteAppStorage {
         };
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let row = conn.query_row_cached(claim_sql, [now], |r| {
-                Ok((r.get::<_,Vec<u8>>(0)?, r.get::<_,Vec<u8>>(1)?, r.get::<_,i64>(2)?, r.get::<_,Vec<u8>>(3)?))
-            }).optional().storage()?;
-            let Some((token, bytes, revision, store_epoch)) = row else { return Ok(None); };
-            let descriptor = match serde_json::from_slice::<DescriptorEnvelope>(&bytes) {
-                Ok(value) if value.format == 1 => value.value,
-                _ => {
-                    // A malformed derived job must not starve all later work.
-                    conn.execute("UPDATE avatar_acquisition SET state = 4, due = NULL, attempt = NULL WHERE token = ?1", [&token]).storage()?;
-                    return Ok(None);
+            let mut stmt = conn.prepare_cached(claim_sql).storage()?;
+            let mut rows = stmt.query([now]).storage()?;
+            let mut chosen = None;
+            while let Some(r) = rows.next().storage()? {
+                let token: Vec<u8> = r.get(0).storage()?;
+                let bytes: Vec<u8> = r.get(1).storage()?;
+                let revision: i64 = r.get(2).storage()?;
+                let store_epoch: Vec<u8> = r.get(3).storage()?;
+                let owner_key: String = r.get(4).storage()?;
+                let descriptor = match serde_json::from_slice::<DescriptorEnvelope>(&bytes) {
+                    Ok(value) if value.format == 1 => value.value,
+                    _ => {
+                        drop(rows);
+                        drop(stmt);
+                        // A malformed derived job must not starve all later work.
+                        conn.execute(
+                            "UPDATE avatar_acquisition SET state = 4, due = NULL, attempt = NULL WHERE token = ?1",
+                            [&token],
+                        )
+                        .storage()?;
+                        return Ok(None);
+                    }
+                };
+                if !unfiltered_public
+                    && let SelectedAvatar::RemoteImage { ref url, .. } = descriptor
+                {
+                    let pk = owner_pubkey_for_owner_key(&conn, &owner_key)?;
+                    if !remote_image_allowed_conn(&conn, pk.as_deref(), url, filter)? {
+                        continue;
+                    }
                 }
+                chosen = Some((token, descriptor, revision, store_epoch));
+                break;
+            }
+            drop(rows);
+            drop(stmt);
+            let Some((token, descriptor, revision, store_epoch)) = chosen else {
+                return Ok(None);
             };
-            conn.execute("UPDATE avatar_acquisition SET state = 2, due = ?2, attempt = randomblob(16) WHERE token = ?1", params![token, now.saturating_add(120)]).storage()?;
-            let attempt = conn.query_row("SELECT attempt FROM avatar_acquisition WHERE token = ?1", [&token], |r| r.get(0)).storage()?;
-            Ok(Some(AvatarAcquisition { reference: AvatarAssetRef { token, store_epoch }, descriptor, revision: u64::try_from(revision).map_err(|_| invalid("invalid avatar revision"))?, attempt }))
+            conn.execute(
+                "UPDATE avatar_acquisition SET state = 2, due = ?2, attempt = randomblob(16) WHERE token = ?1",
+                params![token, now.saturating_add(120)],
+            )
+            .storage()?;
+            let attempt = conn
+                .query_row(
+                    "SELECT attempt FROM avatar_acquisition WHERE token = ?1",
+                    [&token],
+                    |r| r.get(0),
+                )
+                .storage()?;
+            Ok(Some(AvatarAcquisition {
+                reference: AvatarAssetRef { token, store_epoch },
+                descriptor,
+                revision: u64::try_from(revision)
+                    .map_err(|_| invalid("invalid avatar revision"))?,
+                attempt,
+            }))
         })
     }
 

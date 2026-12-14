@@ -4,6 +4,7 @@ pub(crate) mod account_projection;
 pub(crate) mod account_recovery;
 pub(crate) mod attachment_acquisition;
 pub(crate) mod attachment_history;
+pub(crate) mod automatic_fetch_policy;
 pub(crate) mod avatar_cache;
 pub(crate) mod backup_ledger;
 pub(crate) mod backup_recovery_key;

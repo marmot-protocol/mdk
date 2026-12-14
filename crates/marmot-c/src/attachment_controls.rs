@@ -5,6 +5,7 @@ use crate::commands::{
 };
 use crate::macros::{CEnum, c_enum, c_mirror};
 use crate::memory::required_str;
+use crate::types::common::MarmotStringList;
 use crate::{MarmotClient, MarmotStatus, client_ref, ffi_guard, preflight_out, preflight_out_ptr};
 use marmot_uniffi::conversions::*;
 use std::ffi::c_char;
@@ -19,6 +20,68 @@ impl From<MarmotAttachmentAcquisitionMode> for AttachmentAcquisitionModeFfi {
 }
 c_enum! {MarmotAttachmentControl from AttachmentControlFfi {Cancel,Retry,Remove,}}
 c_enum! {MarmotAttachmentTransferState from AttachmentTransferStateFfi {Unavailable,NotRequested,Queued,Downloading,VerifyingCiphertext,Decrypting,VerifyingPlaintext,Ready,RetryScheduled,Failed,Cancelled,Paused,Removed,PolicyBlocked,PreviouslyAcquiredUnavailable,CompletedUnretained,RetryExhausted,StorageBlocked,CleanedBySetting,}}
+c_enum! { #[derive(Default)] MarmotPolicyBlockReason from PolicyBlockReasonFfi { #[default] NetworkOrCategory, UntrustedSender, UntrustedHost, SizeLimit, Disabled, } }
+c_enum! { MarmotAutoFetchNetworkRule from AutoFetchNetworkRuleFfi { Never, UnmeteredOnly, Always, } }
+impl From<MarmotAutoFetchNetworkRule> for AutoFetchNetworkRuleFfi {
+    fn from(rule: MarmotAutoFetchNetworkRule) -> Self {
+        match rule {
+            MarmotAutoFetchNetworkRule::Never => Self::Never,
+            MarmotAutoFetchNetworkRule::UnmeteredOnly => Self::UnmeteredOnly,
+            MarmotAutoFetchNetworkRule::Always => Self::Always,
+        }
+    }
+}
+c_enum! { MarmotAutoFetchSenderAudience from AutoFetchSenderAudienceFfi { AllMembers, TrustedOnly, } }
+impl From<MarmotAutoFetchSenderAudience> for AutoFetchSenderAudienceFfi {
+    fn from(audience: MarmotAutoFetchSenderAudience) -> Self {
+        match audience {
+            MarmotAutoFetchSenderAudience::AllMembers => Self::AllMembers,
+            MarmotAutoFetchSenderAudience::TrustedOnly => Self::TrustedOnly,
+        }
+    }
+}
+c_enum! { MarmotAutoFetchHostPolicy from AutoFetchHostPolicyFfi { TrustedServersOnly, AllowSenderLocators, } }
+impl From<MarmotAutoFetchHostPolicy> for AutoFetchHostPolicyFfi {
+    fn from(policy: MarmotAutoFetchHostPolicy) -> Self {
+        match policy {
+            MarmotAutoFetchHostPolicy::TrustedServersOnly => Self::TrustedServersOnly,
+            MarmotAutoFetchHostPolicy::AllowSenderLocators => Self::AllowSenderLocators,
+        }
+    }
+}
+c_enum! { MarmotRuntimeNetworkClass from RuntimeNetworkClassFfi { Unknown, Offline, Metered, Unmetered, Restricted, } }
+impl From<MarmotRuntimeNetworkClass> for RuntimeNetworkClassFfi {
+    fn from(class: MarmotRuntimeNetworkClass) -> Self {
+        match class {
+            MarmotRuntimeNetworkClass::Unknown => Self::Unknown,
+            MarmotRuntimeNetworkClass::Offline => Self::Offline,
+            MarmotRuntimeNetworkClass::Metered => Self::Metered,
+            MarmotRuntimeNetworkClass::Unmetered => Self::Unmetered,
+            MarmotRuntimeNetworkClass::Restricted => Self::Restricted,
+        }
+    }
+}
+c_mirror! { MarmotAutomaticFetchPolicy from AutomaticFetchPolicyFfi, free marmot_automatic_fetch_policy_free {
+    copy images: MarmotAutoFetchNetworkRule,
+    copy videos: MarmotAutoFetchNetworkRule,
+    copy audio: MarmotAutoFetchNetworkRule,
+    copy files: MarmotAutoFetchNetworkRule,
+    copy remote_avatars: MarmotAutoFetchNetworkRule,
+    copy sender_audience: MarmotAutoFetchSenderAudience,
+    copy host_policy: MarmotAutoFetchHostPolicy,
+}}
+/// Borrowed automatic fetch policy input. Each field is the `u32` discriminant
+/// of the corresponding `MarmotAutoFetch*` enum.
+#[repr(C)]
+pub struct MarmotAutomaticFetchPolicyInput {
+    pub images: u32,
+    pub videos: u32,
+    pub audio: u32,
+    pub files: u32,
+    pub remote_avatars: u32,
+    pub sender_audience: u32,
+    pub host_policy: u32,
+}
 c_mirror! {MarmotAttachmentDownloadPolicy from AttachmentDownloadPolicyFfi, free marmot_attachment_download_policy_free {
  copy automatic: bool, copy retained_bytes: u64, copy disk_reserve: u64, copy transfer_limit: u64,
 }}
@@ -31,7 +94,9 @@ pub struct MarmotAttachmentDownloadPolicyInput {
     pub transfer_limit: u64,
 }
 c_mirror! {MarmotAttachmentTransferStatus from AttachmentTransferStatusFfi {
- opt_str reference,copy state: MarmotAttachmentTransferState,copy attempt: u64,copy received: u64,
+ opt_str reference,copy state: MarmotAttachmentTransferState,
+ opt_copy has_policy_block_reason/policy_block_reason: MarmotPolicyBlockReason,
+ copy attempt: u64,copy received: u64,
  opt_copy has_total/total: u64,opt_copy has_retry_at/retry_at: u64,
 }}
 c_mirror! {MarmotAttachmentTransferSnapshot from AttachmentTransferSnapshotFfi, free marmot_attachment_transfer_snapshot_free {
@@ -275,6 +340,7 @@ mod tests {
                 items: vec![AttachmentTransferStatusFfi {
                     reference: Some("opaque".into()),
                     state: AttachmentTransferStateFfi::Downloading,
+                    policy_block_reason: None,
                     attempt: 2,
                     received: 9,
                     total: Some(10),
@@ -283,6 +349,7 @@ mod tests {
             });
             let item = &*snapshot.items;
             assert_eq!(item.received, 9);
+            assert!(!item.has_policy_block_reason);
             assert!(item.has_total);
             assert!(!item.has_retry_at);
             marmot_attachment_transfer_snapshot_free(boxed(snapshot));
@@ -323,7 +390,8 @@ mod tests {
                 newly_queued: false,
                 status: AttachmentTransferStatusFfi {
                     reference: Some("opaque reference".to_owned()),
-                    state: AttachmentTransferStateFfi::PreviouslyAcquiredUnavailable,
+                    state: AttachmentTransferStateFfi::PolicyBlocked,
+                    policy_block_reason: Some(PolicyBlockReasonFfi::UntrustedHost),
                     attempt: 1,
                     received: 0,
                     total: None,
@@ -332,10 +400,47 @@ mod tests {
             });
             assert_eq!(
                 result.status.state as u32,
-                MarmotAttachmentTransferState::PreviouslyAcquiredUnavailable as u32
+                MarmotAttachmentTransferState::PolicyBlocked as u32
+            );
+            assert!(result.status.has_policy_block_reason);
+            assert_eq!(
+                result.status.policy_block_reason as u32,
+                MarmotPolicyBlockReason::UntrustedHost as u32
             );
             marmot_automatic_attachment_request_free(boxed(result));
             marmot_automatic_attachment_request_free(std::ptr::null_mut());
+            let policy_c = MarmotAutomaticFetchPolicy::from(AutomaticFetchPolicyFfi {
+                images: AutoFetchNetworkRuleFfi::Always,
+                videos: AutoFetchNetworkRuleFfi::UnmeteredOnly,
+                audio: AutoFetchNetworkRuleFfi::Always,
+                files: AutoFetchNetworkRuleFfi::Never,
+                remote_avatars: AutoFetchNetworkRuleFfi::Always,
+                sender_audience: AutoFetchSenderAudienceFfi::TrustedOnly,
+                host_policy: AutoFetchHostPolicyFfi::TrustedServersOnly,
+            });
+            assert_eq!(
+                policy_c.files as u32,
+                MarmotAutoFetchNetworkRule::Never as u32
+            );
+            assert_eq!(
+                policy_c.sender_audience as u32,
+                MarmotAutoFetchSenderAudience::TrustedOnly as u32
+            );
+            marmot_automatic_fetch_policy_free(boxed(policy_c));
+            marmot_automatic_fetch_policy_free(std::ptr::null_mut());
+            // Invalid discriminant rejected cleanly before async dispatch.
+            let mut applied_net = true;
+            assert_eq!(
+                marmot_set_runtime_network_class(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    99,
+                    &mut applied_net
+                ),
+                MarmotStatus::InvalidArgument
+            );
+            assert!(!applied_net);
         }
         #[cfg(feature = "alloc-audit")]
         assert_eq!(audit::live_allocations(), before);
@@ -445,6 +550,185 @@ pub unsafe extern "C" fn marmot_set_attachment_automatic_permission(
         }
     })
 }
+/// Read the account's durable automatic fetch policy.
+/// # Safety
+/// Client and strings must be live, out writable. Free the returned record with
+/// `marmot_automatic_fetch_policy_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_automatic_fetch_policy(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    out: *mut *mut MarmotAutomaticFetchPolicy,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account = try_arg!(unsafe { required_str(account_ref) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.automatic_fetch_policy(account)),
+                out,
+            )
+        }
+    })
+}
+
+/// Persist the account's durable automatic fetch policy.
+/// # Safety
+/// Client, strings and policy must be live throughout this call. Inputs are borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_set_automatic_fetch_policy(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    policy: *const MarmotAutomaticFetchPolicyInput,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account = try_arg!(unsafe { required_str(account_ref) });
+        let Some(p) = (unsafe { policy.as_ref() }) else {
+            return MarmotStatus::NullPointer;
+        };
+        let policy = AutomaticFetchPolicyFfi {
+            images: try_arg!(MarmotAutoFetchNetworkRule::from_c(p.images)).into(),
+            videos: try_arg!(MarmotAutoFetchNetworkRule::from_c(p.videos)).into(),
+            audio: try_arg!(MarmotAutoFetchNetworkRule::from_c(p.audio)).into(),
+            files: try_arg!(MarmotAutoFetchNetworkRule::from_c(p.files)).into(),
+            remote_avatars: try_arg!(MarmotAutoFetchNetworkRule::from_c(p.remote_avatars)).into(),
+            sender_audience: try_arg!(MarmotAutoFetchSenderAudience::from_c(p.sender_audience))
+                .into(),
+            host_policy: try_arg!(MarmotAutoFetchHostPolicy::from_c(p.host_policy)).into(),
+        };
+        deliver_unit(client.block_on(client.marmot.set_automatic_fetch_policy(account, policy)))
+    })
+}
+
+/// Revoke current runtime network approval and issue a single-use generation token.
+/// # Safety
+/// Client and strings must be live, out writable. Free returned string with `marmot_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_begin_network_class_update(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    out: *mut *mut c_char,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account = try_arg!(unsafe { required_str(account_ref) });
+        unsafe {
+            deliver_string(
+                client.block_on(client.marmot.begin_network_class_update(account)),
+                out,
+            )
+        }
+    })
+}
+
+/// Apply a runtime-only OS network classification (`MarmotRuntimeNetworkClass` discriminant)
+/// for the current unused generation.
+/// # Safety
+/// Client and strings must be live, out writable. Inputs are borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_set_runtime_network_class(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    generation: *const c_char,
+    network_class: u32,
+    out: *mut bool,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { preflight_out(out) });
+        let network_class: RuntimeNetworkClassFfi =
+            try_arg!(MarmotRuntimeNetworkClass::from_c(network_class)).into();
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account = try_arg!(unsafe { required_str(account_ref) });
+        let generation = try_arg!(unsafe { required_str(generation) });
+        unsafe {
+            deliver_scalar(
+                client.block_on(client.marmot.set_runtime_network_class(
+                    account,
+                    generation,
+                    network_class,
+                )),
+                out,
+            )
+        }
+    })
+}
+
+/// List explicitly trusted sender public keys (lowercase 64-char hex) for this account.
+/// # Safety
+/// Client and strings must be live, out writable. Free returned list with `marmot_string_list_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_trusted_fetch_senders(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    out: *mut *mut MarmotStringList,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account = try_arg!(unsafe { required_str(account_ref) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.trusted_fetch_senders(account)),
+                out,
+            )
+        }
+    })
+}
+
+/// Add (nonzero `trusted`) or remove (`trusted == 0`) a sender pubkey in this account's allowlist.
+/// # Safety
+/// Client and strings must be live, out writable. Inputs are borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_set_trusted_fetch_sender(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    public_key_hex: *const c_char,
+    trusted: u8,
+    out: *mut bool,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { preflight_out(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account = try_arg!(unsafe { required_str(account_ref) });
+        let pubkey = try_arg!(unsafe { required_str(public_key_hex) });
+        unsafe {
+            deliver_scalar(
+                client.block_on(client.marmot.set_trusted_fetch_sender(
+                    account,
+                    pubkey,
+                    trusted != 0,
+                )),
+                out,
+            )
+        }
+    })
+}
+
+/// Clear all explicitly trusted sender public keys for this account.
+/// # Safety
+/// Client and strings must be live, out writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_clear_trusted_fetch_senders(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    out: *mut bool,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { preflight_out(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account = try_arg!(unsafe { required_str(account_ref) });
+        unsafe {
+            deliver_scalar(
+                client.block_on(client.marmot.clear_trusted_fetch_senders(account)),
+                out,
+            )
+        }
+    })
+}
+
 /// Idempotent automatic demand, preserving suppression, history and retry budget.
 /// # Safety
 /// Inputs must be live, target nonnull, out writable. Free the returned record.

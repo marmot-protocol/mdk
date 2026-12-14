@@ -93,6 +93,7 @@ mod tests {
         let status = AttachmentTransferStatusFfi {
             reference: Some("PRIVATE_TRANSFER_REFERENCE".into()),
             state: AttachmentTransferStateFfi::Ready,
+            policy_block_reason: None,
             attempt: 1,
             received: 3,
             total: Some(3),

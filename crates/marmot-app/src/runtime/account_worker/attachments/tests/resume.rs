@@ -27,6 +27,14 @@ async fn client_at_with_mode(
     if create {
         AccountHome::open(dir).create_account("alice").unwrap();
     }
+    let mut deployment = crate::MarmotDeployment::white_noise();
+    if let Some((base, _)) = reference
+        .locators
+        .first()
+        .and_then(|l| l.value.rsplit_once('/'))
+    {
+        deployment.new_group_media_endpoints = vec![base.to_owned()];
+    }
     let app = MarmotApp::with_relay_and_config(
         dir,
         "wss://relay.example",
@@ -34,6 +42,7 @@ async fn client_at_with_mode(
             attachment_acquisition_mode: mode,
             allow_loopback_blob_endpoints: true,
             attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
+            deployment,
             ..MarmotAppConfig::white_noise()
         },
     )
@@ -41,6 +50,16 @@ async fn client_at_with_mode(
     let mut client = app.client("alice").await.unwrap();
     let store = app.account_storage("alice").unwrap();
     if create {
+        store
+            .app_storage()
+            .set_automatic_fetch_policy(
+                &storage_sqlite::AutomaticFetchPolicy {
+                    files: storage_sqlite::AutoFetchNetworkRule::Always,
+                    ..Default::default()
+                },
+                crate::unix_now_seconds(),
+            )
+            .unwrap();
         seed(&store, reference, false);
     }
     client.state.groups.retain(|g| g.group_id_hex != GROUP);
@@ -2198,6 +2217,8 @@ async fn attachment_revocation_prevents_retry_and_old_approval_cannot_restore_it
     let mut resume = resume_context(&store, &job, dir.path(), &reference);
     resume.permission = runtime.shared.attachment_permissions.lease(
         &store.app_storage().attachment_store_identity().unwrap(),
+        crate::AttachmentAcquisitionMode::HostManaged,
+        store.app_storage().automatic_fetch_policy().unwrap(),
         &reference.media_type,
     );
     assert!(resume.permission.is_some());
@@ -2725,6 +2746,8 @@ async fn promoted_body_revocation_order(pause_first: bool) {
     let mut resume = resume_context(&store, &job, dir.path(), &reference);
     resume.permission = runtime.shared.attachment_permissions.lease(
         &store.app_storage().attachment_store_identity().unwrap(),
+        crate::AttachmentAcquisitionMode::HostManaged,
+        store.app_storage().automatic_fetch_policy().unwrap(),
         &reference.media_type,
     );
     let updates = crate::runtime::attachment_controls::AttachmentUpdates::default();

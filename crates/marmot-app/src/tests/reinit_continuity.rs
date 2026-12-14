@@ -373,6 +373,7 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
                 Some(&m1),
                 reference,
                 1024 * 1024,
+                true,
             )
             .unwrap();
         assert!(

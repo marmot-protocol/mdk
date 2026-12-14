@@ -507,6 +507,8 @@ mod migration_0257_leaf_pq_key_held;
 mod migration_0258_peer_pq_key_pin_sets;
 #[path = "migrations/0259_external_tree_invite_consent.rs"]
 mod migration_0259_external_tree_invite_consent;
+#[path = "migrations/0260_automatic_fetch_policy.rs"]
+mod migration_0260_automatic_fetch_policy;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1915,6 +1917,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0259_external_tree_invite_consent",
         suspend_foreign_keys: &[],
         apply: migration_0259_external_tree_invite_consent::apply,
+    },
+    Migration {
+        version: 260,
+        name: "0260_automatic_fetch_policy",
+        suspend_foreign_keys: &[],
+        apply: migration_0260_automatic_fetch_policy::apply,
     },
 ];
 

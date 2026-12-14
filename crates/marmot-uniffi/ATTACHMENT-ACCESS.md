@@ -406,7 +406,7 @@ cancellation, retry deadlines, progress, budgets and their opaque reference.
 | State | Automatic request behavior |
 | --- | --- |
 | Not previously requested and allowed | Queues one job; `newly_queued=true`. |
-| PolicyBlocked / Paused | No network permission; re-evaluate host/durable policy. |
+| PolicyBlocked / Paused | Blocked by policy (`policy_block_reason`: `NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, or `Disabled`). Explicit tap (`requestExplicitAttachment`) overrides automatic category, network, sender-audience, and host-policy blocks for that attachment alone. |
 | Queued / downloading / RetryScheduled | Returns existing work without restarting it. |
 | Ready | Uses retained verified local bytes. |
 | PreviouslyAcquiredUnavailable | Previously published bytes are gone; no automatic reacquisition. |
