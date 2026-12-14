@@ -1471,7 +1471,11 @@ fn inline_bare_prefix(s: &[u8]) -> Option<(usize, AutolinkKind)> {
             }
         }
         b'w' => {
-            if s.starts_with(b"www.") {
+            if s.starts_with(b"wss://") {
+                Some((6, AutolinkKind::Uri))
+            } else if s.starts_with(b"ws://") {
+                Some((5, AutolinkKind::Uri))
+            } else if s.starts_with(b"www.") {
                 Some((4, AutolinkKind::Www))
             } else if s.starts_with(b"whitenoise-staging://") {
                 Some((21, AutolinkKind::Uri))

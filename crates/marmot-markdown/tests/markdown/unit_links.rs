@@ -152,6 +152,20 @@ fn explicit_destinations_are_preserved_and_classified() {
 }
 
 #[test]
+fn explicit_websocket_destinations_are_preserved_and_classified() {
+    for destination in [
+        "ws://relay.example.com/path?relay=one",
+        "wss://relay.example.com/path?relay=one",
+    ] {
+        let input = format!("[relay]({destination})");
+        assert_eq!(
+            parse_inlines(&input),
+            vec![link(destination, None, vec![t("relay")])]
+        );
+    }
+}
+
+#[test]
 fn reference_destination_is_preserved_and_classified() {
     let blocks = parse_blocks("[verify][target]\n\n[target]: file:///etc/passwd");
     let Block::Paragraph { inlines } = &blocks[0] else {
