@@ -1007,6 +1007,24 @@ impl FiniteRequests {
             .await
     }
 
+    /// Like [`Self::fetch`], but cannot spend time beyond an outer deadline
+    /// shared with connection setup or earlier requests. Retains the verified
+    /// prefix if the read times out.
+    pub async fn fetch_until(
+        &self,
+        relay: &Relay,
+        filters: Vec<Filter>,
+        limits: FiniteLimits,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> FiniteReply {
+        let mut auth = self.watch_auth(relay);
+        let deadline = deadline.min(Instant::now() + limits.timeout);
+        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, deadline)
+            .await
+            .reply
+    }
+
     /// [`Self::fetch`], returning [`FiniteFetchOutcome`] so crate-internal
     /// callers can distinguish a clean zero-item post-AUTH retry from a reply
     /// that merged pre-AUTH and post-AUTH pages.
@@ -1020,7 +1038,8 @@ impl FiniteRequests {
         // Subscribed before the REQ, so an authentication the SDK finishes
         // while the relay answers is still in the stream.
         let mut auth = self.watch_auth(relay);
-        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth)
+        let deadline = Instant::now() + limits.timeout;
+        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth, deadline)
             .await
     }
 
@@ -1036,7 +1055,8 @@ impl FiniteRequests {
         cancel: &CancellationToken,
         auth: &mut Option<AuthWatch>,
     ) -> FiniteReply {
-        self.fetch_watching_outcome(relay, filters, limits, cancel, auth)
+        let deadline = Instant::now() + limits.timeout;
+        self.fetch_watching_outcome(relay, filters, limits, cancel, auth, deadline)
             .await
             .reply
     }
@@ -1048,10 +1068,9 @@ impl FiniteRequests {
         limits: FiniteLimits,
         cancel: &CancellationToken,
         auth: &mut Option<AuthWatch>,
+        deadline: Instant,
     ) -> FiniteFetchOutcome {
-        // One total deadline covers both local queue admission and wire
-        // execution (including any NIP-42 retry) so caller budgets never double.
-        let deadline = Instant::now() + limits.timeout;
+        // Admission, wire execution and any NIP-42 retry share this deadline.
         let first = self
             .request(relay, &filters, limits, deadline, cancel)
             .await;
@@ -1122,6 +1141,9 @@ impl FiniteRequests {
         }
         // Expiry before local queue admission reports `FiniteEnd::Busy` (never
         // a relay timeout); expiry after admission reports `FiniteEnd::TimedOut`.
+        if Instant::now() >= request_deadline {
+            return FiniteReply::ended(FiniteEnd::Busy);
+        }
         let permit = match &self.1 {
             Some(shared) => {
                 match shared
@@ -1148,6 +1170,9 @@ impl FiniteRequests {
                 }
             }
         };
+        if Instant::now() >= request_deadline {
+            return FiniteReply::ended(FiniteEnd::TimedOut);
+        }
         let mut deadline = std::pin::pin!(tokio::time::sleep_until(request_deadline));
         let id = format!(
             "{ID_PREFIX}{:x}",
@@ -1174,7 +1199,15 @@ impl FiniteRequests {
         let spawned = self.0.spawn_cleanup(&tokio::runtime::Handle::current(), {
             let relay = relay.clone();
             async move {
-                let _ = send_tx.send(relay.send_msg(req).await.is_ok());
+                let sent = if Instant::now() >= request_deadline {
+                    Err(FiniteEnd::TimedOut)
+                } else {
+                    relay
+                        .send_msg(req)
+                        .await
+                        .map_err(|_| FiniteEnd::SetupFailed)
+                };
+                let _ = send_tx.send(sent);
             }
         });
         let queued = if !spawned {
@@ -1194,17 +1227,11 @@ impl FiniteRequests {
                             () = cancel.cancelled() => Err(FiniteEnd::Cancelled),
                             () = &mut deadline => Err(FiniteEnd::TimedOut),
                             () = self.0.shutdown.cancelled() => Err(FiniteEnd::Disconnected),
-                            queued = &mut send_rx => match queued {
-                                Ok(true) => Ok(()),
-                                _ => Err(FiniteEnd::SetupFailed),
-                            },
+                            queued = &mut send_rx => queued.unwrap_or(Err(FiniteEnd::SetupFailed)),
                         }
                     }
                 }
-                queued = &mut send_rx => match queued {
-                    Ok(true) => Ok(()),
-                    _ => Err(FiniteEnd::SetupFailed),
-                },
+                queued = &mut send_rx => queued.unwrap_or(Err(FiniteEnd::SetupFailed)),
             }
         };
         // Whether the collector read the frame that ended the request. What
@@ -2590,6 +2617,28 @@ mod tests {
             .await
             .unwrap();
         (finite, client)
+    }
+
+    #[tokio::test]
+    async fn an_expired_outer_deadline_is_local_busy_before_admission() {
+        let relay = LocalRelay::builder().build();
+        relay.run().await.unwrap();
+        let url = relay.url().await;
+        let (finite, client) = client_on(None, &url).await;
+        let sdk_relay = client.relay(&url).await.unwrap().unwrap();
+        let reply = finite
+            .fetch_until(
+                &sdk_relay,
+                vec![Filter::new().kind(Kind::TextNote)],
+                limits(1, 1_500),
+                Instant::now(),
+                &CancellationToken::new(),
+            )
+            .await;
+        finite.shutdown().await;
+        client.shutdown().await;
+        assert_eq!(reply.end, FiniteEnd::Busy);
+        assert!(!reply.req_sent);
     }
 
     /// History replies never reach the SDK: no notification, before or after

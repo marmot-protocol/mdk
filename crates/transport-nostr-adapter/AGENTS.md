@@ -292,7 +292,8 @@ for reconnect/backoff and relay status mechanics.
   `reconnect(false)` pooled sockets, where the first connection close flips `is_single_connection_disconnected` and
   immediately ends/retires unsent requests as `Disconnected` while already-sent requests still drain their buffered
   frames); keep that surface to `install`, `install_single_connection`, `is_single_connection_disconnected`, `fetch`,
-  `fetch_watching` with `watch_auth` (an authentication watch started before the dial, with opt-in
+  `fetch_until` (when dial and requests share an outer deadline), `fetch_watching` with `watch_auth`
+  (an authentication watch started before the dial, with opt-in
   `AuthWatch::with_challenge_wait(AUTH_CHALLENGE_WAIT)` for one-shot directory inspection only so history sweeps keep
   their full timeout contract), `sharing`, `with_shared_budget` / `FiniteSharedBudget` (sharing one kept-event and
   queue-budget reservation across per-relay registries in one query), `shutdown` (retiring active slots to suppress

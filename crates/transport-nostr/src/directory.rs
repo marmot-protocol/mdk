@@ -388,15 +388,21 @@ pub struct DirectoryFetchRequest {
     /// Relay health's inbox check: classify the answer strictly (see
     /// [`Self::verifying_inbox`]).
     pub(crate) verify_inbox: bool,
-    /// Stop waiting for slow relays once one answered (see [`Self::settling`]).
-    pub(crate) settle: bool,
+    pub(crate) wait: DirectoryReadWait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DirectoryReadWait {
+    Complete,
+    AfterRecords,
+    Brief,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DirectoryFetchKey {
     endpoints: Vec<TransportEndpoint>,
     queries: Vec<DirectoryEventQuery>,
-    settle: bool,
+    wait: DirectoryReadWait,
 }
 
 #[derive(Clone)]
@@ -998,7 +1004,7 @@ impl DirectoryFetchRequest {
             queries,
             inspection_budget: None,
             verify_inbox: false,
-            settle: false,
+            wait: DirectoryReadWait::Complete,
         })
     }
 
@@ -1020,7 +1026,7 @@ impl DirectoryFetchRequest {
     /// but proves no absence. A relay that finished with nothing starts no
     /// grace, so an empty answer still waits for the others (mdk#1813).
     pub fn settling(mut self) -> Self {
-        self.settle = true;
+        self.wait = DirectoryReadWait::AfterRecords;
         self
     }
 
@@ -1035,7 +1041,7 @@ impl DirectoryFetchRequest {
         DirectoryFetchKey {
             endpoints: self.endpoints.clone(),
             queries: self.queries.clone(),
-            settle: self.settle,
+            wait: self.wait,
         }
     }
 }
@@ -2122,13 +2128,17 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
         let relay_urls = parsed_directory_relay_urls(&request.endpoints)?;
         // Discovered targets never enter the long-lived client pool.
         let key = STRICT_LOOKUP.try_with(Clone::clone).unwrap_or_default();
+        // Give the endpoint collectors the deadline so a relay that sent
+        // records without ending its reply does not lose the verified prefix.
+        let brief_deadline = (request.wait == DirectoryReadWait::Brief)
+            .then(|| Instant::now() + DIRECTORY_SETTLE_GRACE);
         let mut tasks = JoinSet::new();
         for relay_url in relay_urls.iter().cloned() {
             let queries = request.queries.clone();
             let task_cancel = cancel.clone();
             let key = key.clone();
             tasks.spawn(async move {
-                strict_fetch_endpoint(relay_url, queries, task_cancel, key).await
+                strict_fetch_endpoint(relay_url, queries, task_cancel, key, brief_deadline).await
             });
         }
 
@@ -2156,7 +2166,7 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
             };
             match result {
                 Ok(endpoint) => {
-                    if request.settle
+                    if request.wait == DirectoryReadWait::AfterRecords
                         && settle_by.is_none()
                         && endpoint.complete
                         && !endpoint.records.is_empty()
@@ -3013,11 +3023,14 @@ async fn strict_fetch_endpoint(
     queries: Vec<DirectoryEventQuery>,
     cancel: CancellationToken,
     key: Option<LookupSocketKey>,
+    brief_deadline: Option<Instant>,
 ) -> DirectoryFetchOutcome {
     if cancel.is_cancelled() {
         return DirectoryFetchOutcome::default();
     }
-    let deadline = Instant::now() + DIRECTORY_RELAY_CONNECT_WAIT + DIRECTORY_RELAY_FETCH_WAIT;
+    let deadline = brief_deadline.unwrap_or_else(|| {
+        Instant::now() + DIRECTORY_RELAY_CONNECT_WAIT + DIRECTORY_RELAY_FETCH_WAIT
+    });
     let cached = key
         .as_ref()
         .and_then(|key| {
@@ -3065,20 +3078,23 @@ async fn strict_fetch_endpoint(
             .zip(filters.chunks(DIRECTORY_MAX_FILTERS_PER_REQ))
             .enumerate()
         {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || brief_deadline.is_some_and(|at| Instant::now() >= at) {
                 complete = false;
                 break;
             }
-            let mut reply = connection
-                .client
-                .finite
-                .fetch(
-                    &connection.client.relays[0],
-                    filters.to_vec(),
-                    limits,
-                    &cancel,
-                )
-                .await;
+            let fetch = async |connection: &StrictConnection, deadline: Option<Instant>| {
+                let relay = &connection.client.relays[0];
+                let finite = &connection.client.finite;
+                let filters = filters.to_vec();
+                if let Some(deadline) = deadline {
+                    finite
+                        .fetch_until(relay, filters, limits, deadline, &cancel)
+                        .await
+                } else {
+                    finite.fetch(relay, filters, limits, &cancel).await
+                }
+            };
+            let mut reply = fetch(&connection, brief_deadline).await;
             if reused
                 && chunk == 0
                 && reply.fetched_bytes == 0
@@ -3099,20 +3115,7 @@ async fn strict_fetch_endpoint(
                     return DirectoryFetchOutcome::default();
                 };
                 connection = fresh;
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                reply = connection
-                    .client
-                    .finite
-                    .fetch(
-                        &connection.client.relays[0],
-                        filters.to_vec(),
-                        FiniteLimits {
-                            timeout: limits.timeout.min(remaining),
-                            ..limits
-                        },
-                        &cancel,
-                    )
-                    .await;
+                reply = fetch(&connection, Some(deadline)).await;
             }
             // Counted per REQ: an event an earlier chunk already returned still
             // fills this chunk's queries toward their limits. Only the returned
@@ -3224,6 +3227,7 @@ mod tests {
         /// until the client authenticates.
         Auth,
         Stalled,
+        DelayedHandshakeThenStalled,
     }
 
     async fn spawn_query_relay(
@@ -3238,7 +3242,14 @@ mod tests {
         let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
+            if matches!(completion, QueryRelayEnd::DelayedHandshakeThenStalled) {
+                // Spend part of the dial budget without sleeping on wall time.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(600)).await;
+                tokio::time::resume();
+            }
             let mut socket = accept_async(stream).await.unwrap();
+            let mut answered = false;
             while let Some(Ok(message)) = socket.next().await {
                 let request: serde_json::Value = match message {
                     Message::Text(text) => serde_json::from_str(&text).unwrap(),
@@ -3263,6 +3274,10 @@ mod tests {
                     .collect::<Vec<_>>();
                 match completion {
                     QueryRelayEnd::Eose => replies.push(serde_json::json!(["EOSE", request[1]])),
+                    QueryRelayEnd::DelayedHandshakeThenStalled if !answered => {
+                        replies.push(serde_json::json!(["EOSE", request[1]]));
+                    }
+                    QueryRelayEnd::DelayedHandshakeThenStalled => {}
                     QueryRelayEnd::More => {
                         replies.push(serde_json::json!(["EOSE", request[1], ["more"]]));
                     }
@@ -3280,6 +3295,7 @@ mod tests {
                         return;
                     }
                 }
+                answered = true;
             }
         });
         (endpoint, server)
@@ -3335,6 +3351,48 @@ mod tests {
             .collect::<Vec<_>>();
         actual.sort();
         assert_eq!(actual, expected);
+    }
+
+    // The relay advances Tokio time during the dial, which requires one worker.
+    #[tokio::test]
+    async fn a_brief_read_shares_its_deadline_with_dial_and_later_queries() {
+        use nostr_sdk::prelude::{EventBuilder, Keys};
+
+        let keys = Keys::generate();
+        let note = EventBuilder::new(Kind::from(4_u16), "second request")
+            .finalize(&keys)
+            .unwrap();
+        let (endpoint, server) = spawn_query_relay(
+            vec![note.clone()],
+            QueryRelayEnd::DelayedHandshakeThenStalled,
+        )
+        .await;
+        let mut request = DirectoryFetchRequest::new(
+            vec![endpoint],
+            (1..=4)
+                .map(|kind| DirectoryEventQuery::new(kind, vec![keys.public_key().to_hex()], 4))
+                .collect(),
+        )
+        .unwrap();
+        request.wait = DirectoryReadWait::Brief;
+        let result = timeout(
+            DIRECTORY_SETTLE_GRACE + Duration::from_millis(400),
+            NostrSdkDirectoryRelayFetcher::standalone()
+                .fetch_directory_events_with_completion(request),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+
+        let outcome = result
+            .expect("the dial must not restart the brief read budget")
+            .unwrap();
+        assert!(!outcome.complete);
+        assert!(outcome.complete_endpoints.is_empty());
+        let [record] = outcome.records.as_slice() else {
+            panic!("{:?}", outcome.records)
+        };
+        assert_eq!(record.event.id, note.id.to_hex());
     }
 
     // mdk#1813: a settling strict read ends a grace after a relay that

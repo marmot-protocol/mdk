@@ -9,6 +9,161 @@ use nostr_directory::{MemberResolutionOutcome, MemberResolutionPolicy, MemberRes
 use nostr_sdk::prelude::FinalizeEvent;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_batch_settles_with_a_stalled_handshake() {
+    resolve_with_stalled_relay(2, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_outbox_stall_does_not_hold_a_fresh_inbox() {
+    resolve_with_stalled_relay(1, false).await;
+}
+
+fn resolve_with_stalled_relay(
+    member_count: usize,
+    stall_handshake: bool,
+) -> impl Future<Output = ()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use futures::StreamExt;
+    use nostr_sdk::local_relay::MockRelay;
+    use nostr_sdk::prelude::{Client, EventBuilder, Kind, Tag};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST};
+
+    crate::client::boxed(move || async move {
+        let (home, fixture, accounts, fetcher) =
+            crate::tests::member_resolution_fixture(member_count, false).await;
+        let healthy = MockRelay::run().await.unwrap();
+        let healthy_url = healthy.url().await.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_url = format!("ws://{}", listener.local_addr().unwrap());
+        let events = {
+            let records = fetcher.events.lock().unwrap();
+            records
+                .iter()
+                .map(|record| {
+                    let account = accounts
+                        .iter()
+                        .find(|a| a.account_id_hex == record.pubkey)
+                        .unwrap();
+                    let keys = fixture
+                        .account_home()
+                        .load_signing_keys(&account.label)
+                        .unwrap();
+                    let mut tags = match record.kind {
+                        KIND_NIP65_RELAY_LIST => vec![Tag::parse(["r", &healthy_url]).unwrap()],
+                        KIND_MARMOT_INBOX_RELAY_LIST => {
+                            vec![Tag::parse(["relay", &healthy_url]).unwrap()]
+                        }
+                        _ => record
+                            .tags
+                            .iter()
+                            .map(|tag| Tag::parse(tag.clone()).unwrap())
+                            .collect(),
+                    };
+                    if record.kind == KIND_NIP65_RELAY_LIST && !stall_handshake {
+                        tags.push(Tag::parse(["r", &stalled_url]).unwrap());
+                    }
+                    EventBuilder::new(Kind::from(record.kind as u16), &record.content)
+                        .tags(tags)
+                        .finalize(&keys)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        fixture.close_storage().unwrap();
+        drop(fixture);
+        let publisher = Client::default();
+        publisher.add_relay(healthy_url.as_str()).await.unwrap();
+        publisher.connect_relay(healthy_url.as_str()).await.unwrap();
+        for event in &events {
+            publisher.send_event(event).await.unwrap();
+        }
+        publisher.shutdown().await;
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let server = tokio::spawn({
+            let attempted = attempted.clone();
+            async move {
+                let mut sockets = tokio::task::JoinSet::new();
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let attempted = attempted.clone();
+                    sockets.spawn(async move {
+                        if stall_handshake {
+                            attempted.store(true, Ordering::Relaxed);
+                            std::future::pending::<()>().await;
+                            drop(stream);
+                        } else if let Ok(mut socket) = accept_async(stream).await {
+                            while let Some(Ok(message)) = socket.next().await {
+                                let Message::Text(text) = message else {
+                                    continue;
+                                };
+                                let request: serde_json::Value =
+                                    serde_json::from_str(&text).unwrap();
+                                if request[0] == "REQ"
+                                    && request.as_array().unwrap()[2..].iter().any(|filter| {
+                                        filter["kinds"].as_array().is_some_and(|kinds| {
+                                            kinds.iter().any(|kind| kind == KIND_NIP65_RELAY_LIST)
+                                        })
+                                    })
+                                {
+                                    attempted.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        let mut discovery = vec![healthy_url];
+        if stall_handshake {
+            discovery.push(stalled_url);
+        }
+        let app = crate::MarmotApp::with_relays_and_config(
+            home.path(),
+            discovery,
+            crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let member_refs = accounts
+            .iter()
+            .map(|account| account.account_id_hex.as_str())
+            .collect::<Vec<_>>();
+        let directory = app.directory();
+        let started = Instant::now();
+        let packages = directory.resolve_member_key_packages(&member_refs).await;
+        let elapsed = started.elapsed();
+        server.abort();
+        let _ = server.await;
+        app.close_storage().unwrap();
+
+        assert!(
+            attempted.load(Ordering::Relaxed),
+            "the lookup never reached the stalled relay"
+        );
+        let packages = packages.unwrap();
+        let selected = packages
+            .iter()
+            .map(|package| {
+                cgka_engine::key_package::key_package_metadata(package)
+                    .unwrap()
+                    .credential_identity_hex
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            selected,
+            member_refs.into_iter().map(str::to_owned).collect()
+        );
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "lookup waited out the stalled relay: {elapsed:?}"
+        );
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_members_stay_fresh() {
     use nostr_directory::error::DirectoryError;
     use transport_nostr_adapter::{KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE};
