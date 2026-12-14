@@ -1013,6 +1013,30 @@ impl AccountHome {
         }
     }
 
+    /// Restore or remove an active onboarding checkpoint while rolling back an
+    /// uncommitted sign-in attempt. Only permitted while the account is signed
+    /// out so a live account can never lose its onboarding gate.
+    pub fn restore_account_onboarding(
+        &self,
+        account_ref: &str,
+        bytes: Option<&[u8]>,
+    ) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.signed_out {
+            return Err(AccountHomeError::AccountExists(account.label));
+        }
+        let path = self.account_dir(&account.label).join("onboarding.json");
+        match bytes {
+            Some(bytes) => write_private_bytes(path, bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            },
+        }
+    }
+
     /// Newest timestamp this device authored per replaceable record kind.
     /// Kinds are opaque to this layer; callers record a floor before signing
     /// so a later version is never authored behind one already published,

@@ -196,6 +196,12 @@ impl AccountSetup<'_> {
         let _worker_guard = if workers_already_locked {
             None
         } else {
+            // Cancel and settle any active NIP-46 adoption before acquiring
+            // `worker_transactions`, matching `deactivate_account_marking`,
+            // so adoption rollback cannot deadlock against the worker lock.
+            timeout(remaining(), self.manager.finish_nip46_account(account))
+                .await
+                .map_err(|_| AppError::AccountWorkerResponseTimedOut)?;
             Some(
                 timeout(remaining(), self.manager.lock_worker_transaction())
                     .await
@@ -240,6 +246,8 @@ impl AccountSetup<'_> {
                 budget.min(APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT),
             )
             .await?;
+            self.manager
+                .erase_nip46_session(&account.label, Nip46Removal::Recorded)?;
             self.app().drop_account_caches(&account.label);
             let setup = self
                 .app()

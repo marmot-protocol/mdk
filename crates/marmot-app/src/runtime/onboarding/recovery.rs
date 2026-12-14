@@ -181,12 +181,18 @@ impl AccountSetup<'_> {
             tasks.handles.push(tokio::spawn(async move {
                 let setup = AccountSetup::new(&state, &manager);
                 let result = async {
-                    let _workers = timeout(
-                        ONBOARDING_CANCELLATION_WAIT,
-                        setup.manager.lock_worker_transaction(),
-                    )
-                    .await
-                    .map_err(|_| AppError::AccountWorkerResponseTimedOut)?;
+                    let started = Instant::now();
+                    let remaining =
+                        || ONBOARDING_CANCELLATION_WAIT.saturating_sub(started.elapsed());
+                    // Cancel and settle any active NIP-46 adoption before
+                    // acquiring `worker_transactions`, matching
+                    // `deactivate_account_marking`.
+                    timeout(remaining(), setup.manager.finish_nip46_account(&account))
+                        .await
+                        .map_err(|_| AppError::AccountWorkerResponseTimedOut)?;
+                    let _workers = timeout(remaining(), setup.manager.lock_worker_transaction())
+                        .await
+                        .map_err(|_| AppError::AccountWorkerResponseTimedOut)?;
                     setup.finish_onboarding_recovery_locked(&account).await
                 }
                 .await;
@@ -233,6 +239,8 @@ impl AccountSetup<'_> {
         }
         self.await_tracked_worker_reap(&account.account_id_hex, ONBOARDING_CANCELLATION_WAIT)
             .await?;
+        self.manager
+            .erase_nip46_session(&account.label, Nip46Removal::Recorded)?;
         self.app().drop_account_caches(&account.label);
         let state = self.onboarding_state_lock(&account.account_id_hex);
         let _state = state.lock().unwrap_or_else(|p| p.into_inner());

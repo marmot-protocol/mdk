@@ -465,7 +465,7 @@ impl AccountSetup<'_> {
                             failure.endpoint_failures
                         }
                         Err(error) => {
-                            let app_error = AppError::from(error);
+                            let app_error = onboarding_transport_signer_error(&account, error);
                             if matches!(
                                 app_error,
                                 AppError::ExternalSignerUnavailable(_)

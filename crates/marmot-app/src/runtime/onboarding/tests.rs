@@ -14767,3 +14767,138 @@ async fn auto_inbox_superseded_by_newer_directory_declaration_verifies_effective
         runtime.shutdown_and_close().await.unwrap();
     }
 }
+
+#[test]
+fn nip46_error_variants_map_to_expected_onboarding_states() {
+    use crate::Nip46Error;
+
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+    let account = AccountSummary {
+        label: id.clone(),
+        account_id_hex: id.clone(),
+        local_signing: false,
+        external_signing: true,
+        signed_out: false,
+        unlinked: false,
+    };
+
+    for (nip46_error, expected_status, expected_issue) in [
+        (
+            Nip46Error::Rejected,
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerRejected,
+        ),
+        (
+            Nip46Error::Cancelled,
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerRejected,
+        ),
+        (
+            Nip46Error::Timeout,
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerUnavailable,
+        ),
+        (
+            Nip46Error::Unavailable,
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerUnavailable,
+        ),
+        (
+            Nip46Error::Disconnected,
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerUnavailable,
+        ),
+        (
+            Nip46Error::PermissionApprovalRequired,
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerUnavailable,
+        ),
+        (
+            Nip46Error::LoggedOut,
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerUnavailable,
+        ),
+        (
+            Nip46Error::RelayPublish,
+            OnboardingStatus::RetryableFailure,
+            OnboardingIssue::PublicationFailed,
+        ),
+    ] {
+        // 1. Repair / profile signing path (`onboarding_external_signer_error` -> `set_operation_error`).
+        let mut checkpoint = OnboardingCheckpoint::new(&account, options());
+        checkpoint.approved = true;
+        let mapped = onboarding_external_signer_error(
+            &account,
+            nip46_error.clone().signer_error(),
+            "repair",
+        );
+        set_operation_error(&mut checkpoint, OnboardingStep::Relays, &mapped);
+        let relays_state = &checkpoint.snapshot.steps[OnboardingStep::Relays.index()];
+        assert_eq!(
+            relays_state.status, expected_status,
+            "repair status for {nip46_error:?}"
+        );
+        assert_eq!(
+            relays_state.findings[0].issue, expected_issue,
+            "repair issue for {nip46_error:?}"
+        );
+        if expected_status == OnboardingStatus::WaitingForSigner {
+            assert!(
+                relays_state
+                    .actions
+                    .contains(&OnboardingAction::ReconnectSigner),
+                "repair actions should include ReconnectSigner for {nip46_error:?}"
+            );
+            assert!(relays_state.actions.contains(&OnboardingAction::Retry));
+        }
+
+        // 2. KeyPackage signing path (`AccountError::KeyPackage` without endpoint failures).
+        let mut kp_checkpoint = OnboardingCheckpoint::new(&account, options());
+        let kp_error = AppError::from(marmot_session::AccountError::KeyPackage(
+            marmot_session::KeyPackagePublishError::unexposed(
+                nip46_error.clone().signer_error().to_string(),
+            ),
+        ));
+        set_key_package_operation_error(&mut kp_checkpoint, account.external_signing, &kp_error);
+        let kp_state = &kp_checkpoint.snapshot.steps[OnboardingStep::KeyPackage.index()];
+        assert_eq!(
+            kp_state.status, expected_status,
+            "KeyPackage status for {nip46_error:?}"
+        );
+        assert_eq!(
+            kp_state.findings[0].issue, expected_issue,
+            "KeyPackage issue for {nip46_error:?}"
+        );
+        if expected_status == OnboardingStatus::WaitingForSigner {
+            assert!(
+                kp_state
+                    .actions
+                    .contains(&OnboardingAction::ReconnectSigner),
+                "KeyPackage actions should include ReconnectSigner for {nip46_error:?}"
+            );
+            assert!(kp_state.actions.contains(&OnboardingAction::Retry));
+        }
+
+        // 3. Transport NIP-42 AUTH signing path (`onboarding_transport_signer_error`).
+        let transport_error = onboarding_transport_signer_error(
+            &account,
+            TransportAdapterError::Publish(nip46_error.clone().signer_error().to_string()),
+        );
+        let mut transport_checkpoint = OnboardingCheckpoint::new(&account, options());
+        set_operation_error(
+            &mut transport_checkpoint,
+            OnboardingStep::InboxRelays,
+            &transport_error,
+        );
+        let inbox_state = &transport_checkpoint.snapshot.steps[OnboardingStep::InboxRelays.index()];
+        assert_eq!(
+            inbox_state.status, expected_status,
+            "transport status for {nip46_error:?}"
+        );
+        assert_eq!(
+            inbox_state.findings[0].issue, expected_issue,
+            "transport issue for {nip46_error:?}"
+        );
+    }
+}

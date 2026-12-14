@@ -104,6 +104,19 @@ impl Nip46Error {
     pub(crate) fn signer_error(self) -> MarmotSignerError {
         MarmotSignerError::new(self.signer_message())
     }
+    pub(crate) fn is_signer_unavailable_message(message: &str) -> bool {
+        message.contains(crate::EXTERNAL_SIGNER_UNANSWERED)
+            || message.contains("external signer unavailable")
+            || [
+                Self::Unavailable,
+                Self::Timeout,
+                Self::Disconnected,
+                Self::PermissionApprovalRequired,
+                Self::LoggedOut,
+            ]
+            .iter()
+            .any(|variant| message.contains(&variant.to_string()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

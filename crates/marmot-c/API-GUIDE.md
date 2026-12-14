@@ -1813,6 +1813,12 @@ Return durable client credentials and pinned identities as JSON. Store only in a
 
 Release only this C handle without cancelling the shared session, remote logout, or removing persisted credentials. MDK retains attached sessions, so account signing and other handles remain usable. An unbound session stops when its final owner drops. Explicit `marmot_nip46_cancel` remains terminal. Join all callers first and free before the creating client. NULL is a no-op.
 
+### `marmot_begin_nip46_onboarding`
+
+Adopt an already-verified `Ready` NIP-46 session into MDK's durable interactive onboarding flow without publishing relay lists or KeyPackages yet. Requires successful explicit `marmot_nip46_connect` first; other states, foreign-owner handles, unlinked accounts, and existing local-signing accounts are rejected without mutating account state. Pass `flags` as a bitmask of `MARMOT_ONBOARDING_*` constants (`0` for defaults) and `NULL, 0` for `inbox_relays` to reuse `default_relays`. Run off UI; free the returned snapshot with `marmot_onboarding_snapshot_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotbegin_nip46_onboarding)
+
 ### `marmot_nip46_login`
 
 Create or reopen an external account using the verified session signer. Requires successful explicit `marmot_nip46_connect` and an already-verified `Ready` session; other states are rejected without connecting, discovering relays, or creating an account. Run off UI; free the returned summary with `marmot_account_summary_free`.

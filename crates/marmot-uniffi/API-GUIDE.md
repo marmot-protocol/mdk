@@ -3508,7 +3508,17 @@ Create an offline MDK-owned session from a bunker URI, pairing config, or secret
 
 [Session lifecycle](README.md#nip-46-accounts)
 
+### `Marmot::begin_nip46_onboarding`
+
+**Current.**
+
+Adopt an already-verified `Ready` MDK-owned NIP-46 session into MDK's durable interactive onboarding flow without publishing relay lists or KeyPackages yet. Await successful `connect` first; other states, foreign-owner handles (`ExternalSignerMismatch`), unlinked accounts, and existing local-signing accounts are rejected without mutating account state. Persists the NIP-46 credentials and gates the account until `run_onboarding` reaches `snapshot.ready`. Cold restarts restore the NIP-46 session and keep the account gated; `nip46_resume` returns the live session during setup, and `cancel_onboarding` / `recover_onboarding` detach and erase the local pairing.
+
+[Session lifecycle](README.md#nip-46-accounts)
+
 ### `Marmot::nip46_login`
+
+**Compatibility.** Prefer `begin_nip46_onboarding` for an interactive imported-account workflow.
 
 Create or reopen the external account using the verified shared signer and persist its communication credentials through MDK's configured secret store. Requires a successful explicit `connect` and an already-verified `Ready` session; other states are rejected without connecting, discovering relays, or creating an account. Messaging relay-list discovery and default publication follow external-signer login. Empty inbox relays reuse defaults. A session from another Marmot object returns `ExternalSignerMismatch` before network work.
 
