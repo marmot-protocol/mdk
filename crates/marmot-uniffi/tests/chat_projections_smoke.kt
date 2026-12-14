@@ -86,10 +86,31 @@ fun main() {
         }
     }
     for (source in DeletionSourceFfi.entries) {
-        val preview = TimelineReplyPreviewFfi("deleted", "author", "", MarkdownDocumentFfi(emptyList(), false, byteArrayOf()),
-            9u, null, null, emptyList(), null, true, source, null)
+        val preview = TimelineReplyPreviewFfi(
+            messageIdHex = "deleted",
+            replyToMessageIdHex = "parent",
+            sender = "author",
+            plaintext = "",
+            contentTokens = MarkdownDocumentFfi(emptyList(), false, byteArrayOf()),
+            kind = 9u,
+            sticker = null,
+            mediaJson = null,
+            media = emptyList(),
+            deleted = true,
+            deletionSource = source,
+            invalidationStatus = null,
+            thread = TimelineThreadRefFfi("root", "parent"),
+            retentionSeconds = 300uL,
+            retentionExpiresAt = 350uL,
+        )
         val copy = FfiConverterTypeTimelineReplyPreviewFfi.lift(FfiConverterTypeTimelineReplyPreviewFfi.lower(preview))
-        check(copy.deletionSource == source && copy.deleted && copy.plaintext.isEmpty())
+        check(
+            copy.deletionSource == source && copy.deleted && copy.plaintext.isEmpty() &&
+                copy.replyToMessageIdHex == preview.replyToMessageIdHex &&
+                copy.thread == preview.thread &&
+                copy.retentionSeconds == preview.retentionSeconds &&
+                copy.retentionExpiresAt == preview.retentionExpiresAt,
+        )
     }
     val edit = TimelineEditSummaryFfi(3u, "edit", 17u)
     check(FfiConverterTypeTimelineEditSummaryFfi.lift(FfiConverterTypeTimelineEditSummaryFfi.lower(edit)) == edit)

@@ -92,9 +92,11 @@ struct ChatProjectionsSmoke {
             }
         }
         for source in [DeletionSourceFfi.author, .admin, .unknown] {
-            let preview = TimelineReplyPreviewFfi(messageIdHex: "deleted", sender: "author", plaintext: "",
+            let preview = TimelineReplyPreviewFfi(messageIdHex: "deleted", replyToMessageIdHex: "parent", sender: "author", plaintext: "",
                 contentTokens: MarkdownDocumentFfi(blocks: [], truncated: false, blankLinesBefore: Data()), kind: 9, sticker: nil,
-                mediaJson: nil, media: [], deleted: true, deletionSource: source, invalidationStatus: nil)
+                mediaJson: nil, media: [], deleted: true, deletionSource: source, invalidationStatus: nil,
+                thread: TimelineThreadRefFfi(rootMessageIdHex: "root", parentMessageIdHex: "parent"),
+                retentionSeconds: 300, retentionExpiresAt: 350)
             let copy = try FfiConverterTypeTimelineReplyPreviewFfi.lift(FfiConverterTypeTimelineReplyPreviewFfi.lower(preview))
             precondition(copy == preview && copy.deletionSource == source)
         }
