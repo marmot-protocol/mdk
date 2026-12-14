@@ -259,6 +259,7 @@ async def exchange(writer, peer, group_id, *, prefix="candidate"):
     await expect_message(peer, group_id, msg_a)
     await peer.call("send", group_id, f"{prefix}-reply", msg_b)
     await expect_message(writer, group_id, msg_b)
+    return (msg_a, msg_b)
 
 
 def _generate_nsec() -> tuple[object, str]:
@@ -488,13 +489,43 @@ async def upgrade_client(client_stack, target_bundle, root, relay, expected_acco
     return resumed
 
 
-async def run_two_peer_upgrade(stable, candidate, relay_bin, root, result, *, reinit_wait_secs=0):
+async def require_driver_capabilities(drivers: list[Driver], *, require_pq: bool) -> dict[str, bool]:
+    caps_list = await asyncio.gather(*(driver_capabilities(driver) for driver in drivers))
+    device_security = all(bool(caps.get("device_security_status")) for caps in caps_list)
+    reinit_fields = all(bool(caps.get("reinit_fields")) for caps in caps_list)
+    if require_pq:
+        require(device_security, "candidate driver is missing device_security_status capability")
+        require(reinit_fields, "candidate driver is missing ReInit group fields")
+    return {"device_security_status": device_security, "reinit_fields": reinit_fields}
+
+
+async def verify_preserved_messages(
+    driver, group_id: str, messages: list[str], label: str, *, timeout: float | None = None
+) -> None:
+    for text in messages:
+        async def check(t=text):
+            result = await driver.call("count", group_id, t, allow=TRANSIENT)
+            if result is None:
+                return False
+            count = int(result[0])
+            require(count <= 1, f"{label} projection contains duplicate pre-upgrade messages")
+            return count == 1
+
+        await observe(
+            check, bool,
+            f"{label} did not preserve pre-upgrade message history exactly once",
+            timeout=WAIT if timeout is None else timeout,
+        )
+
+
+async def run_two_peer_upgrade(stable, candidate, relay_bin, root, result, *, mode="upgrade", reinit_wait_secs=0):
     title = "two-peer upgrade group"
     writer_root = root / "writer"
     writer_root.mkdir(mode=0o700)
     peer_root = root / "peer"
     peer_root.mkdir(mode=0o700)
     peer_keys, peer_nsec = _generate_nsec()
+    require_pq = mode != "same-version"
 
     async with AsyncExitStack() as stack:
         relay = await stack.enter_async_context(Relay(relay_bin))
@@ -520,22 +551,27 @@ async def run_two_peer_upgrade(stable, candidate, relay_bin, root, result, *, re
             lambda pair: active(pair[0], title) and active(pair[1], title) and pair[0].epoch == pair[1].epoch,
             "initial group did not converge on stable",
         )
-        await exchange(writer, peer, group_id, prefix="stable-initial")
+        history = list(await exchange(writer, peer, group_id, prefix="stable-initial"))
 
         result["phase"] = "upgrade-writer-mixed"
         writer = await upgrade_client(writer_stack, candidate, writer_root, relay, writer_id)
+        await require_driver_capabilities([writer], require_pq=require_pq)
         await observe(
             lambda: asyncio.gather(group(writer, group_id), group(peer, group_id)),
             lambda pair: active(pair[0], title) and active(pair[1], title) and pair[0].epoch == pair[1].epoch,
             "group diverged after upgrading writer to candidate",
         )
-        await exchange(writer, peer, group_id, prefix="mixed-candidate-stable")
+        await verify_preserved_messages(writer, group_id, history, "upgraded writer")
+        history.extend(await exchange(writer, peer, group_id, prefix="mixed-candidate-stable"))
         result["mixed_interop"] = True
 
         result["phase"] = "upgrade-peer-dual-candidate"
         peer = await upgrade_client(peer_stack, candidate, peer_root, relay, peer_id)
+        caps = await require_driver_capabilities([writer, peer], require_pq=require_pq)
         await run_maintenance(writer)
         await run_maintenance(peer)
+        await verify_preserved_messages(peer, group_id, history, "upgraded peer")
+        await verify_preserved_messages(writer, group_id, history, "writer after peer upgrade")
         await exchange(writer, peer, group_id, prefix="dual-candidate")
         writer_mls, peer_mls = await observe(
             lambda: asyncio.gather(group_mls(writer, group_id), group_mls(peer, group_id)),
@@ -547,24 +583,32 @@ async def run_two_peer_upgrade(stable, candidate, relay_bin, root, result, *, re
             ),
             "dual-candidate peers disagreed on original group MLS state",
         )
-        reinit_triggered = bool(writer_mls.get("reinitialized") or peer_mls.get("reinitialized"))
-        successor_active = False
-        if reinit_wait_secs > 0 and writer_mls.get("reinitialized") is not None:
+
+        def reinit_converged(w_mls, p_mls):
+            w_succ = w_mls.get("successor_group_id_hex")
+            p_succ = p_mls.get("successor_group_id_hex")
+            if w_succ and p_succ:
+                require(w_succ == p_succ, "peers disagreed on ReInit successor group id")
+            return bool(w_mls.get("reinitialized") and p_mls.get("reinitialized") and w_succ and w_succ == p_succ)
+
+        both_reinitialized = reinit_converged(writer_mls, peer_mls)
+        if reinit_wait_secs > 0 and caps["reinit_fields"] and not both_reinitialized:
             deadline = time.monotonic() + reinit_wait_secs
-            while not reinit_triggered and time.monotonic() < deadline:
+            while not both_reinitialized and time.monotonic() < deadline:
                 await run_maintenance(writer)
                 await run_maintenance(peer)
                 writer_mls = await group_mls(writer, group_id) or writer_mls
                 peer_mls = await group_mls(peer, group_id) or peer_mls
-                reinit_triggered = bool(writer_mls.get("reinitialized") and peer_mls.get("reinitialized"))
-                if not reinit_triggered:
+                both_reinitialized = reinit_converged(writer_mls, peer_mls)
+                if not both_reinitialized:
                     await asyncio.sleep(0.5)
         writer_succ = writer_mls.get("successor_group_id_hex")
         peer_succ = peer_mls.get("successor_group_id_hex")
         if writer_succ and peer_succ:
             require(writer_succ == peer_succ, "peers disagreed on ReInit successor group id")
-        successor_id = writer_succ or peer_succ
-        if reinit_triggered and successor_id:
+        successor_id = writer_succ if both_reinitialized else (writer_succ or peer_succ)
+        successor_active = False
+        if reinit_wait_secs > 0 and both_reinitialized and successor_id:
             await observe(
                 lambda: asyncio.gather(group(writer, successor_id), group(peer, successor_id)),
                 lambda pair: active(pair[0], title) and active(pair[1], title) and pair[0].epoch == pair[1].epoch,
@@ -576,18 +620,14 @@ async def run_two_peer_upgrade(stable, candidate, relay_bin, root, result, *, re
             "epoch": writer_mls["epoch"],
             "member_count": writer_mls["member_count"],
             "required_app_components": writer_mls["required_app_components"],
-            "reinitialized": writer_mls.get("reinitialized"),
+            "reinitialized": bool(writer_mls.get("reinitialized") and peer_mls.get("reinitialized"))
+            if caps["reinit_fields"] else None,
             "has_successor": bool(successor_id),
             "successor_active": successor_active,
         }
 
         result["phase"] = "verify-pq-readiness-and-fresh-group"
-        writer_caps, peer_caps = await asyncio.gather(
-            driver_capabilities(writer), driver_capabilities(peer)
-        )
-        pq_supported = bool(
-            writer_caps.get("device_security_status") and peer_caps.get("device_security_status")
-        )
+        pq_supported = caps["device_security_status"]
         writer_sec = None
         peer_sec = None
         if pq_supported:
@@ -636,7 +676,7 @@ async def run_two_peer_upgrade(stable, candidate, relay_bin, root, result, *, re
     result["status"] = "passed"
 
 
-async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result):
+async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result, *, mode="upgrade"):
     title = "linked device upgrade chat"
     dev_a_root = root / "device-a"
     dev_a_root.mkdir(mode=0o700)
@@ -645,6 +685,7 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result):
     peer_root = root / "peer"
     peer_root.mkdir(mode=0o700)
     _, account_nsec = _generate_nsec()
+    require_pq = mode != "same-version"
 
     async with AsyncExitStack() as stack:
         relay = await stack.enter_async_context(Relay(relay_bin))
@@ -665,7 +706,7 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result):
         (account_id,) = await dev_a.call("login", account_nsec)
         (group_id,) = await dev_a.call("create", title, peer_id)
         await joined(peer, group_id, title)
-        await exchange(dev_a, peer, group_id, prefix="pre-link")
+        dev_a_history = list(await exchange(dev_a, peer, group_id, prefix="pre-link"))
 
         dev_b = await dev_b_stack.enter_async_context(client(stable, dev_b_root, relay))
         await dev_b.call("start")
@@ -731,21 +772,25 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result):
             lambda states: all(active(s, title) for s in states) and len({s.epoch for s in states}) == 1,
             "shared chat did not converge across both linked devices and peer on stable",
         )
-        await dev_b.call("send", group_id, "stable-dev-b", "hello from stable device B")
-        await expect_message(dev_a, group_id, "hello from stable device B")
-        await expect_message(peer, group_id, "hello from stable device B")
+        stable_dev_b_msg = "hello from stable device B"
+        await dev_b.call("send", group_id, "stable-dev-b", stable_dev_b_msg)
+        await expect_message(dev_a, group_id, stable_dev_b_msg)
+        await expect_message(peer, group_id, stable_dev_b_msg)
+        dev_a_history.append(stable_dev_b_msg)
+        dev_b_history = [stable_dev_b_msg]
 
         result["phase"] = "upgrade-device-a-mixed"
         dev_a = await upgrade_client(dev_a_stack, candidate, dev_a_root, relay, account_id)
+        caps_a = await require_driver_capabilities([dev_a], require_pq=require_pq)
         await run_maintenance(dev_a)
+        await verify_preserved_messages(dev_a, group_id, dev_a_history, "upgraded device A")
         await observe(
             lambda: asyncio.gather(linked_devices(dev_a), linked_devices(dev_b)),
             lambda pair: active_device_slots(pair[0]) == initial_slots and active_device_slots(pair[1]) == initial_slots,
             "linked device roster did not survive upgrading device A",
         )
-        caps_a = await driver_capabilities(dev_a)
         expected_device_group_id = None
-        if caps_a.get("device_security_status"):
+        if caps_a["device_security_status"]:
             sec_a_mixed = await wait_pq_key_packages_ready(dev_a, "device A")
             dg_mixed = sec_a_mixed.get("device_group")
             require(isinstance(dg_mixed, dict) and bool(dg_mixed.get("group_id_hex")),
@@ -756,64 +801,61 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result):
             )
             expected_device_group_id = dg_mixed["group_id_hex"]
 
-        await dev_a.call("send", group_id, "mixed-dev-a", "mixed message from candidate device A")
-        await expect_message(dev_b, group_id, "mixed message from candidate device A")
-        await expect_message(peer, group_id, "mixed message from candidate device A")
-        await dev_b.call("send", group_id, "mixed-dev-b", "mixed message from stable device B")
-        await expect_message(dev_a, group_id, "mixed message from stable device B")
-        await expect_message(peer, group_id, "mixed message from stable device B")
-        await peer.call("send", group_id, "mixed-peer", "mixed reply from stable peer")
-        await expect_message(dev_a, group_id, "mixed reply from stable peer")
-        await expect_message(dev_b, group_id, "mixed reply from stable peer")
+        mixed_msgs = [
+            ("mixed-dev-a", dev_a, "mixed message from candidate device A", (dev_b, peer)),
+            ("mixed-dev-b", dev_b, "mixed message from stable device B", (dev_a, peer)),
+            ("mixed-peer", peer, "mixed reply from stable peer", (dev_a, dev_b)),
+        ]
+        for token, sender, text, recipients in mixed_msgs:
+            await sender.call("send", group_id, token, text)
+            for recipient in recipients:
+                await expect_message(recipient, group_id, text)
+            dev_a_history.append(text)
+            dev_b_history.append(text)
         result["mixed_interop"] = True
 
         result["phase"] = "upgrade-device-b-dual-candidate"
         dev_b = await upgrade_client(dev_b_stack, candidate, dev_b_root, relay, account_id)
+        caps = await require_driver_capabilities([dev_a, dev_b], require_pq=require_pq)
         await run_maintenance(dev_a)
         await run_maintenance(dev_b)
+        await verify_preserved_messages(dev_b, group_id, dev_b_history, "upgraded device B")
+        await verify_preserved_messages(dev_a, group_id, dev_a_history, "device A after device B upgrade")
         await observe(
             lambda: asyncio.gather(linked_devices(dev_a), linked_devices(dev_b)),
             lambda pair: active_device_slots(pair[0]) == initial_slots and active_device_slots(pair[1]) == initial_slots,
             "linked device roster did not converge after upgrading device B",
         )
 
-        caps_a, caps_b = await asyncio.gather(
-            driver_capabilities(dev_a), driver_capabilities(dev_b)
-        )
         security_summary = {"supported": False}
-        if caps_a.get("device_security_status") and caps_b.get("device_security_status"):
+        if caps["device_security_status"]:
             await wait_pq_key_packages_ready(dev_a, "device A")
             await wait_pq_key_packages_ready(dev_b, "device B")
+            last_mismatch = "linked devices did not converge on device security status"
 
             async def read_converged_security():
+                nonlocal last_mismatch
                 cur_a, cur_b = await asyncio.gather(security_status(dev_a), security_status(dev_b))
-                if not (cur_a and cur_b and pq_key_package_slots_ready(cur_a) and pq_key_package_slots_ready(cur_b)):
+                if not (cur_a and cur_b):
                     return None
-                dg_a = cur_a.get("device_group")
-                dg_b = cur_b.get("device_group")
-                if not (isinstance(dg_a, dict) and isinstance(dg_b, dict)):
-                    return None
-                if dg_a.get("post_quantum"):
-                    account_hash = cur_a["account_pq_key_hash_hex"]
-                    slots_converged = (
-                        cur_b["account_pq_key_hash_hex"] == account_hash
-                        and all(s.get("account_pq_key_hash_hex") == account_hash for s in cur_a["key_package_slots"])
-                        and all(s.get("account_pq_key_hash_hex") == account_hash for s in cur_b["key_package_slots"])
+                try:
+                    return assert_device_security_converged(
+                        cur_a, cur_b, initial_slots, expected_device_group_id
                     )
-                    if not slots_converged:
-                        await dev_a.call("maintenance", allow=TRANSIENT)
-                        await dev_b.call("maintenance", allow=TRANSIENT)
-                        return None
-                return (cur_a, cur_b)
+                except ScenarioFailure as error:
+                    last_mismatch = str(error)
+                    await dev_a.call("maintenance", allow=TRANSIENT)
+                    await dev_b.call("maintenance", allow=TRANSIENT)
+                    return None
 
-            sec_a, sec_b = await observe(
-                read_converged_security, lambda pair: pair is not None,
-                "linked devices did not converge on device security status",
-            )
-            security_summary = {
-                "supported": True,
-                **assert_device_security_converged(sec_a, sec_b, initial_slots, expected_device_group_id),
-            }
+            try:
+                converged = await observe(
+                    read_converged_security, lambda summary: summary is not None,
+                    "linked devices did not converge on device security status",
+                )
+            except ScenarioFailure:
+                raise ScenarioFailure(last_mismatch) from None
+            security_summary = {"supported": True, **converged}
 
         await dev_a.call("send", group_id, "dual-dev-a", "post-upgrade from candidate device A")
         await expect_message(dev_b, group_id, "post-upgrade from candidate device A")
@@ -837,11 +879,11 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result):
 async def run_case(case, mode, stable, candidate, relay_bin, root, result, *, reinit_wait_secs=0):
     if case == "two-peer-upgrade":
         await run_two_peer_upgrade(
-            stable, candidate, relay_bin, root, result, reinit_wait_secs=reinit_wait_secs
+            stable, candidate, relay_bin, root, result, mode=mode, reinit_wait_secs=reinit_wait_secs
         )
         return
     if case == "linked-device-upgrade":
-        await run_linked_device_upgrade(stable, candidate, relay_bin, root, result)
+        await run_linked_device_upgrade(stable, candidate, relay_bin, root, result, mode=mode)
         return
     title = "release upgrade group"
     writer_root = root / "writer"

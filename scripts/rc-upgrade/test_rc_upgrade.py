@@ -409,6 +409,60 @@ class PqAndLinkedDeviceAssertionsTest(unittest.TestCase):
         with self.assertRaisesRegex(rc_run.ScenarioFailure, "linked device slots"):
             rc_run.assert_device_security_converged(pq_a, pq_b, {slot_a, "30" * 32})
 
+    def test_require_driver_capabilities_blocks_unsupported_candidate_and_allows_stable_control(self) -> None:
+        class FakeDriver:
+            def __init__(self, caps: dict[str, bool]):
+                self._caps = caps
+
+            async def call(self, name, *_args, **_kwargs):
+                assert name == "capabilities"
+                return [json.dumps(self._caps)]
+
+        full = FakeDriver({"device_security_status": True, "reinit_fields": True})
+        missing_sec = FakeDriver({"device_security_status": False, "reinit_fields": True})
+        missing_reinit = FakeDriver({"device_security_status": True, "reinit_fields": False})
+        old_stable = FakeDriver({"device_security_status": False, "reinit_fields": False})
+
+        self.assertEqual(
+            asyncio.run(rc_run.require_driver_capabilities([full], require_pq=True)),
+            {"device_security_status": True, "reinit_fields": True},
+        )
+        with self.assertRaisesRegex(rc_run.ScenarioFailure, "device_security_status"):
+            asyncio.run(rc_run.require_driver_capabilities([full, missing_sec], require_pq=True))
+        with self.assertRaisesRegex(rc_run.ScenarioFailure, "ReInit group fields"):
+            asyncio.run(rc_run.require_driver_capabilities([missing_reinit], require_pq=True))
+        self.assertEqual(
+            asyncio.run(rc_run.require_driver_capabilities([old_stable, old_stable], require_pq=False)),
+            {"device_security_status": False, "reinit_fields": False},
+        )
+
+    def test_verify_preserved_messages_rejects_loss_and_duplicates(self) -> None:
+        class FakeHistoryDriver:
+            def __init__(self, counts: dict[str, int]):
+                self._counts = counts
+
+            async def call(self, name, _group_id, text, **_kwargs):
+                assert name == "count"
+                return [str(self._counts.get(text, 0))]
+
+        asyncio.run(
+            rc_run.verify_preserved_messages(
+                FakeHistoryDriver({"m1": 1, "m2": 1}), "g", ["m1", "m2"], "writer"
+            )
+        )
+        with self.assertRaisesRegex(rc_run.ScenarioFailure, "duplicate"):
+            asyncio.run(
+                rc_run.verify_preserved_messages(
+                    FakeHistoryDriver({"m1": 2}), "g", ["m1"], "writer"
+                )
+            )
+        with self.assertRaisesRegex(rc_run.ScenarioFailure, "did not preserve pre-upgrade message history"):
+            asyncio.run(
+                rc_run.verify_preserved_messages(
+                    FakeHistoryDriver({"m1": 0}), "g", ["m1"], "writer", timeout=0.05
+                )
+            )
+
 
 class ReportSchemaCompatibilityTest(unittest.TestCase):
     def test_default_verify_report_accepted_by_rc_release_publish_gate(self) -> None:
