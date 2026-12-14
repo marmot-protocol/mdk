@@ -1,16 +1,8 @@
-//! The account worker's own deadlines (mdk#2923 step B). Every job the
-//! maintenance tick used to run, session maintenance included (mdk#3265),
-//! runs when an event wakes it or a deadline comes, not on every maintenance
-//! tick. Recovery and post-join re-arm at [`RETRY_WHILE_OWED`], the tick's
-//! old cadence, while they still have work, and with none they rest until a
-//! wake. A pass arms the deadline its data gives (see [`Schedule::arm`]).
-//!
-//! The 15 s tick stays only as a watchdog until a later PR removes it: a job
-//! that has work due with no wake pending and no deadline within 15 s is a
-//! missed wake, and so is session maintenance found due before its planned
-//! run. The watchdog counts it, logs once per job per worker ownership, and
-//! wakes the job for the worker's next turn, so a missed wake costs at most
-//! one tick, as before.
+//! The account worker's own deadlines (mdk#2923, mdk#3265). Every maintenance
+//! job, session maintenance included, runs when an event wakes it or a deadline
+//! comes; there is no fixed 15 s polling tick. Recovery and post-join re-arm
+//! at [`RETRY_WHILE_OWED`] while they still have work, and with none they rest
+//! until a wake. A pass arms the deadline its data gives (see [`Schedule::arm`]).
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -91,28 +83,6 @@ impl Job {
         Self::RelayConfig,
     ];
 
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Recovery => "recovery",
-            Self::PostJoin => "post_join",
-            Self::AttachmentPass => "attachment_pass",
-            Self::AvatarPass => "avatar_pass",
-            Self::PresentationPass => "presentation_pass",
-            Self::LocalSubmission => "local_submission",
-            Self::ContentBackfill => "content_backfill",
-            Self::LegacyPromotion => "legacy_promotion",
-            Self::DevicePairing => "device_pairing",
-            Self::Housekeeping => "housekeeping",
-            Self::KeyPackageCatchUp => "key_package_catch_up",
-            Self::Push => "push",
-            Self::HistoryDispatch => "history_dispatch",
-            Self::RatchetTreeFetch => "ratchet_tree_fetch",
-            Self::RatchetTreeCustody => "ratchet_tree_custody",
-            Self::SessionMaintenance => "session_maintenance",
-            Self::RelayConfig => "relay_config",
-        }
-    }
-
     const fn index(self) -> usize {
         self as usize
     }
@@ -128,8 +98,6 @@ struct JobState {
     /// is stored as wall time: the worker looks again at least every
     /// [`LONGEST_WALL_SLEEP`] and runs it once wall time reaches it.
     wall: Option<u64>,
-    /// A missed wake was logged for it under this worker.
-    missed_logged: bool,
 }
 
 /// The deadlines and pending wakes of one account worker's jobs.
@@ -263,47 +231,6 @@ impl Schedule {
         state.deadline = at;
         state.wall = wall;
     }
-
-    /// The watchdog's count for a job whose plan comes from its data:
-    /// `late` is the caller's finding that work came due which the plan
-    /// does not reach. A pending wake runs it anyway, so that is no miss.
-    /// Returns as [`Self::missed`] does.
-    pub(super) fn late(&mut self, job: Job, late: bool) -> Option<bool> {
-        let state = self.state(job);
-        if !late || state.woken {
-            return None;
-        }
-        Some(!std::mem::replace(&mut state.missed_logged, true))
-    }
-
-    /// The watchdog's check: `job` has work (`owed`), yet no wake is
-    /// pending and neither its deadline nor its wall time runs it within
-    /// [`RETRY_WHILE_OWED`]. A job that always arms some deadline (an hourly
-    /// floor, a backup pass) would otherwise hide a missed wake behind it. A
-    /// wall time compares with wall time, so one a suspend delayed is no
-    /// miss. Returns whether that is a missed wake, and whether it is the
-    /// first under this worker, which the caller logs.
-    pub(super) fn missed(
-        &mut self,
-        job: Job,
-        owed: bool,
-        now: Instant,
-        now_wall: u64,
-    ) -> Option<bool> {
-        let state = self.state(job);
-        if !owed
-            || state.woken
-            || state
-                .deadline
-                .is_some_and(|deadline| deadline <= now + RETRY_WHILE_OWED)
-            || state
-                .wall
-                .is_some_and(|wall| wall <= now_wall.saturating_add(RETRY_WHILE_OWED.as_secs()))
-        {
-            return None;
-        }
-        Some(!std::mem::replace(&mut state.missed_logged, true))
-    }
 }
 
 #[cfg(test)]
@@ -345,56 +272,6 @@ mod tests {
         assert!(schedule.due(Job::PostJoin, now, WALL));
     }
 
-    /// The watchdog counts a job with work and nothing pending to run it,
-    /// and logs only the first such miss per job; a pending wake or deadline
-    /// is not a miss, nor is a job with no work.
-    #[test]
-    fn a_missed_wake_is_owed_work_with_nothing_pending() {
-        let now = Instant::now();
-        let mut schedule = Schedule::opened();
-        assert_eq!(
-            schedule.missed(Job::Recovery, true, now, WALL),
-            None,
-            "woken"
-        );
-        schedule.ran(Job::Recovery, true, now);
-        assert_eq!(
-            schedule.missed(Job::Recovery, true, now, WALL),
-            None,
-            "armed"
-        );
-        schedule.ran(Job::Recovery, false, now);
-        assert_eq!(
-            schedule.missed(Job::Recovery, false, now, WALL),
-            None,
-            "no work"
-        );
-        assert_eq!(schedule.missed(Job::Recovery, true, now, WALL), Some(true));
-        assert_eq!(schedule.missed(Job::Recovery, true, now, WALL), Some(false));
-        assert_eq!(
-            schedule.missed(Job::PostJoin, true, now, WALL),
-            None,
-            "still woken"
-        );
-    }
-
-    /// Work due now behind a far deadline, such as an hourly floor, is a
-    /// missed wake: nothing runs it within 15 s. A deadline within 15 s is
-    /// not.
-    #[test]
-    fn owed_work_behind_a_far_deadline_is_a_missed_wake() {
-        let now = Instant::now() + Duration::from_secs(3600);
-        let mut schedule = Schedule::opened();
-        schedule.ran(Job::Recovery, true, now);
-        // Its retry is 15 s after `now`: an hour before, it is far off.
-        let hour_before = now - Duration::from_secs(3600);
-        assert_eq!(
-            schedule.missed(Job::Recovery, true, hour_before, WALL),
-            Some(true)
-        );
-        assert_eq!(schedule.missed(Job::Recovery, true, now, WALL), None);
-    }
-
     /// Work stored as wall time runs once wall time reaches it, not before,
     /// and the worker looks again at least every 15 minutes, so a suspend
     /// delays it by no more than that.
@@ -417,44 +294,14 @@ mod tests {
         assert_eq!(schedule.next_at(now, WALL), Some(now + RETRY_WHILE_OWED));
     }
 
-    /// The watchdog compares a wall time with wall time: work a suspend
-    /// delayed past its wall time is no missed wake, while owed work whose
-    /// wall time is far off is one.
+    /// Re-reading a job's due time moves its deadline without clearing a
+    /// pending wake.
     #[test]
-    fn a_suspend_delayed_wall_time_is_no_missed_wake() {
-        let now = Instant::now();
-        let mut schedule = Schedule::opened();
-        schedule.arm_wall(Job::AvatarPass, Some(WALL + 3_600), WALL, now);
-        // Woke an hour later by wall time, 15 minutes by the worker's clock.
-        assert_eq!(
-            schedule.missed(
-                Job::AvatarPass,
-                true,
-                now + LONGEST_WALL_SLEEP,
-                WALL + 3_600
-            ),
-            None
-        );
-        assert_eq!(
-            schedule.missed(Job::AvatarPass, true, now, WALL),
-            Some(true)
-        );
-    }
-
-    /// A late finding counts once per worker with a log on the first; a
-    /// pending wake runs the job anyway, so it is no miss, and a re-read
-    /// keeps that wake.
-    #[test]
-    fn a_late_finding_counts_unless_a_wake_is_pending() {
+    fn reschedule_preserves_a_pending_wake() {
         let now = Instant::now();
         let job = Job::SessionMaintenance;
         let mut schedule = Schedule::opened();
-        assert_eq!(schedule.late(job, true), None, "woken");
         schedule.reschedule(job, None, Some(WALL + 600));
         assert!(schedule.due(job, now, WALL), "a re-read keeps the wake");
-        schedule.arm(job, Some(now + Duration::from_secs(600)));
-        assert_eq!(schedule.late(job, false), None, "nothing late");
-        assert_eq!(schedule.late(job, true), Some(true), "first miss logs");
-        assert_eq!(schedule.late(job, true), Some(false));
     }
 }

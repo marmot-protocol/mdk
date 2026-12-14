@@ -80,15 +80,13 @@ impl Default for PushAnnounceTiming {
 }
 
 /// What a test sets for an account whose client the account worker owns, so
-/// it cannot set the client's own fields: the push fetch clock's time,
-/// whether the device can fetch, and whether the worker wakes its Push job
-/// on its own turn, which a test of the watchdog turns off.
+/// it cannot set the client's own fields: the push fetch clock's time and
+/// whether the device can fetch.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TestPushOverride {
     pub(crate) now_ms: i64,
     pub(crate) can_fetch: bool,
-    pub(crate) turn_wake: bool,
 }
 
 /// Overrides by account data directory, so tests in one process that reuse
@@ -140,12 +138,6 @@ impl AppClient {
             .unwrap()
             .get(&self.app.account_dir(&self.state.label))
             .copied()
-    }
-
-    /// Whether the worker wakes its Push job on its own turn; a test of the
-    /// watchdog turns it off.
-    pub(crate) fn test_push_turn_wake(&self) -> bool {
-        self.test_push_override().is_none_or(|over| over.turn_wake)
     }
 }
 

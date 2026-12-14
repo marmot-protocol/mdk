@@ -203,14 +203,6 @@ impl AppClient {
         self.ratchet_tree_fetch_changed
             .store(true, std::sync::atomic::Ordering::Release);
     }
-
-    /// Whether an app-owned local submission waits to be published.
-    pub(crate) fn local_submission_pending(&self) -> bool {
-        self.app
-            .account_storage(&self.state.label)
-            .and_then(|storage| Ok(storage.app_storage().next_local_submission()?))
-            .map_or(true, |next| next.is_some())
-    }
 }
 
 impl AppClient {

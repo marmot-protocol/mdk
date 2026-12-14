@@ -1,6 +1,5 @@
 //! When the account worker's attachment pass next has work, so the pass can
-//! sleep until then instead of running on every maintenance tick (mdk#2923
-//! step B).
+//! sleep until its next deadline instead of polling periodically (mdk#2923).
 use super::partial::{PARTIAL_TTL_SECONDS, STORAGE_PARKED_PREFIX_MAX_AGE_SECONDS};
 use super::*;
 use crate::SqliteAppStorage;
@@ -17,8 +16,6 @@ pub struct AttachmentWorkSchedule {
     /// staged upload (recovery, promotion and pruning advance it on each
     /// pass), or a row parked for free disk space, which nothing signals.
     pub polling: bool,
-    /// Event-created work waiting now: an admission demand.
-    pub pending_now: bool,
 }
 
 impl SqliteAppStorage {
@@ -72,20 +69,15 @@ impl SqliteAppStorage {
         .into_iter()
         .flatten()
         .min();
-        let (polling, pending_now): (bool, bool) = conn
+        let polling: bool = conn
             .query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM outgoing_attachment_uploads)
                      OR EXISTS(SELECT 1 FROM attachment_acquisition
-                         WHERE state=4 AND storage_blocked_headroom IS NOT NULL AND cancelled=0),
-                     EXISTS(SELECT 1 FROM attachment_worker_demand)",
+                         WHERE state=4 AND storage_blocked_headroom IS NOT NULL AND cancelled=0)",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )
             .storage()?;
-        Ok(AttachmentWorkSchedule {
-            next_at,
-            polling,
-            pending_now,
-        })
+        Ok(AttachmentWorkSchedule { next_at, polling })
     }
 }

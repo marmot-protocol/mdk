@@ -91,6 +91,41 @@ impl Drop for ProbeGuard {
     }
 }
 
+/// Counts account-worker loop turns recorded via [`record_turn`] for one
+/// account until dropped.
+pub(in crate::runtime) struct TurnObserver {
+    _guard: ProbeGuard,
+    probe: Arc<Probe>,
+}
+
+impl TurnObserver {
+    pub(in crate::runtime) fn install(account_id_hex: String) -> Self {
+        let probe = Arc::new(Probe {
+            observations: Mutex::new(Vec::new()),
+            tail_barrier: Mutex::new(None),
+            tail_delay: Duration::ZERO,
+        });
+        PROBES
+            .lock()
+            .unwrap()
+            .insert(account_id_hex.clone(), probe.clone());
+        Self {
+            _guard: ProbeGuard(account_id_hex),
+            probe,
+        }
+    }
+
+    pub(in crate::runtime) fn turns(&self) -> usize {
+        self.probe
+            .observations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|obs| matches!(obs, Observation::Turn { .. }))
+            .count()
+    }
+}
+
 /// Both queued commands and confirmed secondary retries precede this durable
 /// send. Overdue local passes must eventually give the durable owner a turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -659,7 +694,7 @@ async fn startup_drain_services_commands_before_due_session_maintenance() {
         .await
         .unwrap();
     timeout(Duration::from_secs(5), async {
-        let mut tick = interval(Duration::from_millis(10));
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
         while runtime
             .group_mls_state("alice", &maintenance_group)
             .await

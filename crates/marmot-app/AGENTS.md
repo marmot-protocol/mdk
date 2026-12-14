@@ -866,7 +866,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   at most `KEEP_MEDIA_SWEEP_BUDGET`, before the legacy move. Automatic demand goes through
   `request_automatic_acquisition` (which skips slots past the window); explicit requests never do.
 - `media/legacy_migration.rs` moves legacy database bodies into the media store (mdk#2314 step 6): one bounded batch per
-  maintenance tick, started by the account worker on the blocking pool after readiness. Each body is admitted with
+  housekeeping pass, started by the account worker on the blocking pool after readiness. Each body is admitted with
   `DiskPolicy::migration_need`, published, then its rows dropped; the smallest body that does not fit pauses the move
   (reported as `Paused { needed_bytes }`, never by deleting anything), and a body that fails its digest or is malformed
   as stored is dropped so its slot shows as unavailable with download-again allowed. The per-account
@@ -874,20 +874,20 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - `media/avatar_files.rs` keeps avatar and group-image bodies in the media store's cache category (mdk#2314 step 9),
   always on the blocking pool: a fetched image is admitted with `DiskPolicy::cache_need` and published with its
   attempt settled in the same commit (no room retries the fetch later); reads take file-backed images from the store
-  and report a missing or corrupt file so every owner sharing it refetches; and the maintenance tick moves images
+  and report a missing or corrupt file so every owner sharing it refetches; and the housekeeping pass moves images
   still held in the database into files after the attachment batch, smallest first. An identical ready file is
   attached at no space cost (the move verifies it first, since its commit drops the database copy). When the next
-  image needs a new file the disk cannot take, or free space cannot be measured, the batch stops and the next tick
-  tries again; never delete an owner to make room.
+  image needs a new file the disk cannot take, or free space cannot be measured, the batch stops and the next scheduled
+  pass tries again; never delete an owner to make room.
 - `media/storage_compaction.rs` returns the account database's freed pages to the filesystem (mdk#2314 step 6) on the
   blocking pool: the one-time compaction runs only through `compaction_gate` (a quarter of the file free, the reserve
   plus two live copies free on the volume, and a live database of at most 64 MiB: the `VACUUM` copy is built in
   memory, and its final write-back cannot be interrupted, so the cap bounds how long a close can wait for it; an
   account over the cap with no legacy bodies left is logged once per process, as a power-of-two MiB bucket), at most once per worker ownership (a rolled-back one is retried, at most three times), never while a
-  migration batch runs. The maintenance task (never awaited) checks the gates and only flags a due compaction: on
+  migration batch runs. The housekeeping task (never awaited) checks the gates and only flags a due compaction: on
   the first batch of each opened database, then hourly, never again once the database is incremental (mdk#2923
-  §4); the account worker awaits it from its maintenance tick only when flagged, so a tick with nothing due
-  costs the worker nothing and none of its synchronous storage calls park an async thread on the held connection, and
+  §4); the account worker awaits it from its housekeeping job only when flagged, so an idle worker with nothing due
+  costs nothing and none of its synchronous storage calls park an async thread on the held connection, and
   `Compacting` is served from a usage snapshot so hosts never wait on it. Afterwards `reclaim` runs with every
   housekeeping batch, settling any WAL truncate the storage records as owed; the first pass of each
   worker ownership truncates once on an incremental database, since a truncate owed when a process ended is recorded
@@ -897,7 +897,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   batch spawns only while a part is owed, and finished one-time work latches from the opened database's data (no
   legacy bodies or legacy uploads, no database-held avatars, the startup truncate, an incremental database), keyed to
   `connection_serial` so another opened database derives it again. Deferred outcomes never latch: keep-media `more`
-  reruns the batch on the next tick, an owed WAL truncate is retried hourly or after a media-row deletion
+  reruns the batch at the job's next deadline, an owed WAL truncate is retried hourly or after a media-row deletion
   (`media_cleanup_epoch`), and the compaction check runs on every batch while a migration is owed, otherwise hourly or
   after a deletion. The startup truncate runs on the first batch. The media sweep runs to completion at ownership, then
   only after a deletion on this connection, another connection's commit (`foreign_commit_version`), a failed
