@@ -462,13 +462,15 @@ impl RuntimeTelemetry {
             .iter()
             .map(|op| {
                 let state = self.operation(*op);
-                let observed = state.observed.lock().unwrap_or_else(|e| e.into_inner());
-                let mut snapshot = observed.snapshot(*op);
+                let (mut snapshot, observed_sum_us) = {
+                    let observed = state.observed.lock().unwrap_or_else(|e| e.into_inner());
+                    (observed.snapshot(*op), observed.duration.sum_us)
+                };
                 let sum_us = state
                     .recorded
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .add_to(&mut snapshot, observed.duration.sum_us);
+                    .add_to(&mut snapshot, observed_sum_us);
                 if let Some(sums) = sums.as_deref_mut() {
                     sums.insert(op.metric_names()[7], sum_us);
                 }

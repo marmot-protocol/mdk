@@ -956,12 +956,21 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
             },
         ],
     };
-    let (initial, start) =
-        exporter.since_baseline(batch(10, 5, vec![2, 3], 80), &Default::default(), &[]);
+    let no_app_histograms = std::collections::BTreeSet::new();
+    let (initial, start) = exporter.since_baseline(
+        batch(10, 5, vec![2, 3], 80),
+        &Default::default(),
+        &no_app_histograms,
+    );
+    assert!(start.precise_sums_us.is_empty());
+    assert!(start.omitted_sums.is_empty());
     assert_eq!(initial.points[3].value, ExportMetricValue::Counter(0));
-    let (later, later_start) =
-        exporter.since_baseline(batch(20, 7, vec![4, 4], 110), &Default::default(), &[]);
-    assert_eq!(start, later_start);
+    let (later, later_start) = exporter.since_baseline(
+        batch(20, 7, vec![4, 4], 110),
+        &Default::default(),
+        &no_app_histograms,
+    );
+    assert_eq!(start.started, later_start.started);
     assert_eq!(initial.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(later.points[2].value, ExportMetricValue::Gauge(0.2));
     assert_eq!(later.points[3].value, ExportMetricValue::Counter(10));
@@ -976,9 +985,12 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
         })
     );
     // Still above the original baseline, but below the previous sample: a source reset.
-    let (reset, reset_start) =
-        exporter.since_baseline(batch(15, 6, vec![3, 4], 100), &Default::default(), &[]);
-    assert!(reset_start.default >= later_start.default);
+    let (reset, reset_start) = exporter.since_baseline(
+        batch(15, 6, vec![3, 4], 100),
+        &Default::default(),
+        &no_app_histograms,
+    );
+    assert!(reset_start.started >= later_start.started);
     assert_eq!(reset.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(reset.points[3].value, ExportMetricValue::Counter(0));
     let mut next = batch(16, 6, vec![3, 5], 120);
@@ -988,7 +1000,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
         failure: None,
         value: ExportMetricValue::Counter(3),
     });
-    let (next, _) = exporter.since_baseline(next, &Default::default(), &[]);
+    let (next, _) = exporter.since_baseline(next, &Default::default(), &no_app_histograms);
     assert_eq!(
         next.points.last().unwrap().value,
         ExportMetricValue::Counter(0)
@@ -1034,18 +1046,20 @@ fn late_cumulative_sources_start_at_zero_and_retain_their_baseline_when_absent()
         ],
     };
     let empty = || RelayTelemetryExportBatch { points: vec![] };
-    let (_, start) = exporter.since_baseline(empty(), &Default::default(), &[]);
-    let (first, first_start) = exporter.since_baseline(batch(100), &Default::default(), &[]);
-    assert_eq!(start, first_start);
+    let no_app_histograms = std::collections::BTreeSet::new();
+    let (_, start) = exporter.since_baseline(empty(), &Default::default(), &no_app_histograms);
+    let (first, first_start) =
+        exporter.since_baseline(batch(100), &Default::default(), &no_app_histograms);
+    assert_eq!(start.started, first_start.started);
     assert_eq!(first.points[0].value, ExportMetricValue::Counter(0));
     assert_eq!(first.points[1].value, batch(0).points[1].value);
     assert_eq!(first.points[2].value, ExportMetricValue::Gauge(12.0));
-    exporter.since_baseline(empty(), &Default::default(), &[]);
-    let (next, _) = exporter.since_baseline(batch(103), &Default::default(), &[]);
+    exporter.since_baseline(empty(), &Default::default(), &no_app_histograms);
+    let (next, _) = exporter.since_baseline(batch(103), &Default::default(), &no_app_histograms);
     assert_eq!(next.points[0].value, ExportMetricValue::Counter(3));
     assert_eq!(next.points[1].value, batch(3).points[1].value);
-    exporter.since_baseline(empty(), &Default::default(), &[]);
-    let (reset, _) = exporter.since_baseline(batch(102), &Default::default(), &[]);
+    exporter.since_baseline(empty(), &Default::default(), &no_app_histograms);
+    let (reset, _) = exporter.since_baseline(batch(102), &Default::default(), &no_app_histograms);
     assert_eq!(reset.points[0].value, ExportMetricValue::Counter(0));
     assert_eq!(reset.points[1].value, batch(0).points[1].value);
 }
@@ -1182,14 +1196,15 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
             Some(&telemetry.snapshot()),
         )
     };
-    exporter.since_baseline(batch(), &Default::default(), &[]);
+    let no_app_histograms = std::collections::BTreeSet::new();
+    exporter.since_baseline(batch(), &Default::default(), &no_app_histograms);
     telemetry.record_runtime(
         Op::AccountStartupRetrySuppressed,
         std::time::Duration::ZERO,
         Outcome::NotReady,
     );
     let observation = telemetry.observe(Op::ConversationOpen);
-    let (active, _) = exporter.since_baseline(batch(), &Default::default(), &[]);
+    let (active, _) = exporter.since_baseline(batch(), &Default::default(), &no_app_histograms);
     let points: Vec<_> = active
         .points
         .iter()
@@ -1226,7 +1241,7 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
         ExportMetricValue::Gauge(1.0)
     );
     observation.finish(Outcome::Success);
-    let (finished, _) = exporter.since_baseline(batch(), &Default::default(), &[]);
+    let (finished, _) = exporter.since_baseline(batch(), &Default::default(), &no_app_histograms);
     assert_eq!(
         metric(&finished, "app_runtime_conversation_open_completed"),
         ExportMetricValue::Counter(1)
@@ -1260,8 +1275,11 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     ];
     #[cfg(feature = "otlp-export")]
     {
-        let (primed, _) =
-            exporter.since_baseline(exporter.build_batch(None).await, &Default::default(), &[]);
+        let (primed, _) = exporter.since_baseline(
+            exporter.build_batch(None).await,
+            &Default::default(),
+            &Default::default(),
+        );
         for (name, _) in expected {
             assert!(
                 primed.points.iter().any(|point| {
@@ -1304,14 +1322,15 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
         };
         use prost::Message;
 
-        let (delta, started) = exporter.since_baseline(batch, &Default::default(), &[]);
-        let start_ns = started
-            .default
+        let (delta, meta) =
+            exporter.since_baseline(batch, &Default::default(), &Default::default());
+        let start_ns = meta
+            .started
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
         let resource = exporter.config.resource.as_ref().expect("OTLP resource");
-        let request = otlp::to_request(&delta, resource, &started, start_ns.saturating_add(1));
+        let request = otlp::to_request(&delta, resource, &meta, start_ns.saturating_add(1));
         let decoded = ExportMetricsServiceRequest::decode(request.encode_to_vec().as_slice())
             .expect("prost round trip");
         for (name, count) in expected {
@@ -1532,18 +1551,21 @@ async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
             crate::product_analytics::test_permit(),
         )
         .unwrap();
+        let no_app_histograms = std::collections::BTreeSet::new();
         let (snapshot, sums) = telemetry.snapshot_for_export();
         let batch = exporter
             .build_batch_with_app_performance(None, Some(snapshot))
             .await;
-        exporter.since_baseline(batch, &sums, &[]);
-        for (sample_us, expected_count, expected_ms) in [(500, 1, 0), (500, 2, 1), (1_500, 3, 2)] {
+        exporter.since_baseline(batch, &sums, &no_app_histograms);
+        for (sample_us, expected_count, expected_ms, expected_us) in
+            [(500, 1, 0, 500), (500, 2, 1, 1_000), (1_500, 3, 2, 2_500)]
+        {
             record(sample_us);
             let (snapshot, sums) = telemetry.snapshot_for_export();
             let batch = exporter
                 .build_batch_with_app_performance(None, Some(snapshot))
                 .await;
-            let (delta, _) = exporter.since_baseline(batch, &sums, &[]);
+            let (delta, meta) = exporter.since_baseline(batch, &sums, &no_app_histograms);
             for name in [
                 metric_names::APP_START_DURATION,
                 RuntimePerformanceOperation::ConversationOpen.metric_names()[7],
@@ -1561,6 +1583,12 @@ async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
                     expected_count
                 );
                 assert_eq!(hist.sum_ms, expected_ms, "{name}, prior {prior_us} us");
+                assert_eq!(
+                    meta.precise_sums_us.get(name),
+                    Some(&expected_us),
+                    "{name}, prior {prior_us} us"
+                );
+                assert!(!meta.omitted_sums.contains(name));
             }
         }
     }
@@ -1628,11 +1656,11 @@ async fn precise_collection_period_handles_resets_and_absence() {
             overflow_count: 0,
             sum_ms: relay_total,
         });
-        let (delta, started) = exporter.since_baseline(batch, &sums, &[]);
+        let (delta, meta) = exporter.since_baseline(batch, &sums, &Default::default());
         if matches!(step, 0 | 1) {
-            period_start = Some(started.default);
+            period_start = Some(meta.started);
         }
-        assert_eq!(Some(started.default), period_start);
+        assert_eq!(Some(meta.started), period_start);
         // The whole-period reset at step 1 also rebaselines relay series.
         let expected_relay_delta = if step <= 1 { 0 } else { (step - 1) as u64 * 3 };
         let relay = delta
@@ -1680,7 +1708,7 @@ async fn precise_collection_period_handles_resets_and_absence() {
             let request = super::otlp::to_request(
                 &delta,
                 &runtime_config().resource.unwrap(),
-                &started,
+                &meta,
                 epoch_ns(std::time::SystemTime::now()),
             );
             let points = &request.resource_metrics[0].scope_metrics[0].metrics;
@@ -1718,6 +1746,6 @@ async fn precise_collection_period_handles_resets_and_absence() {
         absent
             .points
             .retain(|p| p.name != metric_names::CROSS_RELAY_SPREAD);
-        exporter.since_baseline(absent, &Default::default(), &[]);
+        exporter.since_baseline(absent, &Default::default(), &Default::default());
     }
 }
