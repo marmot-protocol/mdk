@@ -16,6 +16,13 @@ use crate::{
 };
 use cgka_traits::EpochId;
 
+/// Bound on a wait that drives device-group or chat convergence to an
+/// expected state. Post-quantum suite 0x0020 is on by default (mdk#4310), and
+/// its cryptography makes each round take seconds in a debug build, so a few
+/// rounds on a loaded runner overshoot 30 s. The bound only catches hangs; a
+/// passing wait returns as soon as its state appears.
+const CONVERGENCE_DEADLINE: Duration = Duration::from_secs(90);
+
 /// `count` chats `device` makes on its own.
 async fn chats(device: &mut Device, count: usize) -> Vec<GroupId> {
     let mut chats = Vec::with_capacity(count);
@@ -225,7 +232,7 @@ async fn hold_key_packages(
     // Direct clients have no account worker to advance scheduled convergence.
     // Drive that work too, and await the hand-off rather than assuming a fixed
     // number of maintenance passes settles every replay slice (mdk#2861).
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             boxed(|| deliver_new(&mut phone.client, relay, &mut phone.cursor)).await;
             // A device linked into a post-quantum device group issues its
@@ -831,7 +838,7 @@ async fn receive_account_choice(
     );
     // Direct clients have no worker. Await the real authenticated winner,
     // not a fixed count of convergence passes.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             boxed(|| {
                 converge_device_group(&mut source.client, relay, &mut source.cursor, &group, 1)
@@ -941,7 +948,7 @@ async fn await_account_departure(
     // A post-quantum demotion and two leaves take about five rounds of
     // several seconds each in a debug build (about 16 s alone); a loaded CI
     // runner needs more than 30 s.
-    tokio::time::timeout(Duration::from_secs(90), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             for device in [&mut *phone, &mut *laptop] {
                 deliver_new(&mut device.client, relay, &mut device.cursor).await;
@@ -1408,7 +1415,7 @@ async fn a_deferred_worker_attributes_an_accepted_sibling_departure() {
         }
     }
     if !held {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             loop {
                 match phone
                     .client
@@ -1474,7 +1481,7 @@ async fn a_deferred_worker_attributes_an_accepted_sibling_departure() {
     let runtime = MarmotAppRuntime::new(reopened.clone());
     runtime.reconcile_accounts().await.unwrap();
     let reopened_store = reopened.account_storage("alice").unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             let pending = reopened_store
                 .list_outbound_fanouts_for_group(&chat)
@@ -1532,7 +1539,7 @@ async fn a_delayed_accept_retires_only_its_disbanded_invitation_work() {
     );
 
     bob.disband_group(&chat).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             let effects = bob.runtime.advance_convergence(&chat).await.unwrap();
             bob.observe_drained_session_events(&effects).await.unwrap();
@@ -1869,7 +1876,7 @@ async fn a_declined_generation_holds_automatic_adds_until_a_later_accept() {
             let (generation, version, declined) = expected;
             // Direct clients have no worker to advance scheduled convergence.
             // Await the real replicated value, not a fixed number of passes.
-            tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::time::timeout(CONVERGENCE_DEADLINE, async {
                 loop {
                     boxed(|| source.client.drive_small_state()).await;
                     boxed(|| {
@@ -2338,7 +2345,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
     // Two hours on, the phone has not been heard from.
     laptop.client.sibling_chat_gaps.test_approver_clock_ahead =
         crate::client::device_heartbeats::APPROVER_ACTIVE_SECS;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while !chats.iter().all(|chat| joined(&tablet, chat)) {
             passes(&relay, &mut [&mut laptop, &mut tablet], 1).await;
             for client in [&mut laptop.client, &mut tablet.client] {
@@ -2466,7 +2473,7 @@ async fn a_sibling_fills_a_chat_its_active_approver_is_not_in() {
     // (mdk#4174).
     boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
     hold_key_packages(&relay, &mut laptop, &mut tablet).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while !joined(&tablet, &chat) {
             passes(&relay, &mut [&mut laptop, &mut tablet], 1).await;
             for client in [&mut laptop.client, &mut tablet.client] {
@@ -2519,7 +2526,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     // it has no private stock yet. Gap filling must request it, then a
     // hand-off must wake the waiting chat even with no membership change.
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             loop {
                 converge_device_group(&mut high.client, &relay, &mut high.cursor, &group, 1).await;
                 if high
@@ -2583,7 +2590,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     crate::client::boxed(|| {
         // About three post-quantum rounds of five seconds each in a debug
         // build; a loaded CI runner needs more than 30 s.
-        tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             while !joined(&target, &chats[1]) {
                 passes(&relay, &mut [&mut high, &mut target], 1).await;
                 for client in [&mut high.client, &mut target.client] {
@@ -2614,7 +2621,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     crate::client::boxed(|| hold_key_packages(&relay, &mut low, &mut target)).await;
     // The hand-off can arrive while the claimant still has device-group work.
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             while !low
                 .client
                 .runtime
@@ -2662,7 +2669,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     assert_eq!(held_from(&low, &target), stock);
 
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             while !joined(&target, &chats[0]) {
                 converge_device_group(&mut high.client, &relay, &mut high.cursor, &group, 1).await;
                 // Run the actual gap/Welcome paths without the separate removal
@@ -2721,7 +2728,7 @@ async fn a_terminal_gap_add_waits_for_its_existing_claim_before_retrying() {
         .blocked_publish_count
         .load(std::sync::atomic::Ordering::SeqCst);
     relay.block_next_publishes(2);
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         let mut selection = Default::default();
         tokio::join!(
             phone.client.fill_sibling_chat_gaps(&[], 2, &mut selection),
@@ -3061,7 +3068,7 @@ async fn a_pending_gap_add_does_not_claim_the_next_sibling() {
         .blocked_publish_count
         .load(std::sync::atomic::Ordering::SeqCst);
     relay.block_next_publishes(2);
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         let mut selection = Default::default();
         tokio::join!(
             phone.client.fill_sibling_chat_gaps(&[], 2, &mut selection),
@@ -4969,7 +4976,7 @@ async fn a_compatibility_miss_asks_the_sibling_for_stock_it_can_use() {
         "a request for the same need waits an hour"
     );
 
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while leaves_of(&phone, &laptop, &chat, &group) == 0 {
             deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
             laptop.client.run_due_maintenance().await.unwrap();
@@ -5173,7 +5180,7 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
         )
         .unwrap();
     send_heartbeat(&relay, &mut laptop, &mut phone, &group).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while !joined(&laptop, &chat) {
             phone.client.run_due_maintenance().await.unwrap();
             deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
@@ -5561,7 +5568,7 @@ async fn a_frozen_runtime_leaves_a_siblings_decline_owed() {
         .unwrap()
         .generation;
     let storage = account.app_storage();
-    let merged = tokio::time::timeout(Duration::from_secs(30), async {
+    let merged = tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         let mut look = tokio::time::interval(Duration::from_millis(10));
         while storage
             .invitation_decision(&chat_hex, &generation)
