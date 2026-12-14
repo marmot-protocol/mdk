@@ -293,6 +293,18 @@ impl PiEventParser {
                 .map(|id| ParsedEvent::Session(id.to_owned()))
                 .unwrap_or(ParsedEvent::Ignored));
         }
+        // `agent_end` fires after each low-level run; Pi may still retry,
+        // compact, or continue with queued follow-ups. Only `agent_settled`
+        // means the full run has no automatic work left.
+        if event_type == "agent_settled" {
+            return Ok(ParsedEvent::Completed);
+        }
+        // A settled extension may start another run in this process, e.g. a
+        // deferred `sendCustomMessage` with `triggerTurn`. That run reports its
+        // own idle time.
+        if event_type == "agent_start" {
+            return Ok(ParsedEvent::Started);
+        }
         if event_type != "message_end" {
             return Ok(ParsedEvent::Ignored);
         }
@@ -422,6 +434,41 @@ mod tests {
             parse_event_line(r#"{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"private output"}]}}"#)
                 .unwrap(),
             ParsedEvent::Ignored
+        );
+    }
+
+    #[test]
+    fn parser_marks_only_settled_agent_events() {
+        // A low-level run may still retry, compact, or continue after agent_end.
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end","willRetry":false}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end","willRetry":true}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_end"}"#).unwrap(),
+            ParsedEvent::Ignored
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled","aborted":false}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled","aborted":true}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_settled"}"#).unwrap(),
+            ParsedEvent::Completed
+        );
+        // Pi runs deferred settled actions after `agent_settled`; one that
+        // sends a message with `triggerTurn` starts a new run in this process.
+        assert_eq!(
+            parse_event_line(r#"{"type":"agent_start"}"#).unwrap(),
+            ParsedEvent::Started
         );
     }
 

@@ -333,6 +333,14 @@ pub enum ParsedEvent {
         /// Sanitized error classification.
         summary: String,
     },
+    /// The backend reported that its run is finished and no further automatic work
+    /// remains. The process may still be winding down, but no further liveness warning
+    /// is useful until the backend starts another run.
+    Completed,
+    /// The backend started another run inside the same process, so an earlier
+    /// `Completed` no longer describes what it is doing. Presentation-idle liveness
+    /// reporting applies to the new run again.
+    Started,
     /// The backend dropped or replaced an attachment it was given. The runner kills the
     /// process group at once, before the backend can act on the altered prompt, and fails
     /// the turn without retaining the session observed in this run.
@@ -368,6 +376,8 @@ impl fmt::Debug for ParsedEvent {
                 .field("session_present", &session_id.is_some())
                 .field("summary_len", &summary.len())
                 .finish(),
+            Self::Completed => formatter.write_str("Completed"),
+            Self::Started => formatter.write_str("Started"),
             Self::AttachmentNotProcessed => formatter.write_str("AttachmentNotProcessed"),
             Self::Ignored => formatter.write_str("Ignored"),
         }
@@ -465,6 +475,7 @@ where
     let mut no_side_effects_proven = false;
     let mut idle_deadline = Instant::now() + idle_timeout;
     let mut reported_liveness_unknown = false;
+    let mut turn_completed = false;
 
     let lifecycle_result = timeout_at(total_deadline, async {
         let mut records =
@@ -503,7 +514,7 @@ where
                 },
                 record = records.next_record() => Some(record),
                 _ = sleep_until(idle_deadline) => {
-                    if !reported_liveness_unknown {
+                    if !reported_liveness_unknown && !turn_completed {
                         tx.send(RunnerEvent::LivenessUnknown)
                             .await
                             .map_err(|_| HarnessError::BackendStream)?;
@@ -563,6 +574,8 @@ where
                         }
                         no_side_effects_proven = true;
                     }
+                    Ok(ParsedEvent::Completed) => turn_completed = true,
+                    Ok(ParsedEvent::Started) => turn_completed = false,
                     Ok(ParsedEvent::AttachmentNotProcessed) => {
                         // The session now holds a turn built on the altered prompt.
                         // Never offer it for resume; failure cleanup kills the group.
@@ -641,7 +654,7 @@ where
             tokio::select! {
                 result = &mut completion => break result?,
                 _ = sleep_until(idle_deadline) => {
-                    if !reported_liveness_unknown {
+                    if !reported_liveness_unknown && !turn_completed {
                         tx.send(RunnerEvent::LivenessUnknown)
                             .await
                             .map_err(|_| HarnessError::BackendStream)?;
