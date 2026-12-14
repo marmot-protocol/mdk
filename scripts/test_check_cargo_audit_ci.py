@@ -75,11 +75,70 @@ class CargoAuditCiPolicyTests(unittest.TestCase):
         )
 
     def test_rejects_error_masking(self) -> None:
-        self.assert_mutation_rejected(
-            "  rust-audit:\n",
-            "  rust-audit:\n    continue-on-error: true\n",
-            "continue-on-error",
+        job = "  rust-audit:\n"
+        step = "      - name: Audit Rust dependencies\n"
+        settings = (
+            "continue-on-error: true",
+            "continue-on-error: true # comment",
+            "continue-on-error: ${{ true }}",
+            '"continue-on-error": true',
+            "'continue-on-error': true",
+            "Continue-On-Error: true",
+            "continue-on-error: false",
         )
+        for setting in settings:
+            mutations = (
+                ("job", job, f"{job}    {setting}\n"),
+                ("step", step, f"{step}        {setting}\n"),
+                (
+                    "step first key",
+                    step,
+                    f"      - {setting}\n        name: Audit Rust dependencies\n",
+                ),
+            )
+            for scope, old, new in mutations:
+                with self.subTest(scope=scope, setting=setting):
+                    self.assert_mutation_rejected(old, new, "must not use continue-on-error")
+
+    def test_keeps_checking_audit_policy_after_tabbed_comments(self) -> None:
+        job = "  rust-audit:\n"
+        self.assert_mutation_rejected(
+            job,
+            job + "\t\n  \t# Audit settings\n    continue-on-error: false\n",
+            "must not use continue-on-error",
+        )
+
+    def test_rejects_unsupported_error_policy_syntax(self) -> None:
+        job = "  rust-audit:\n"
+        self.assert_mutation_rejected(
+            job,
+            job + r'    "continue\x2don-error": true' + "\n",
+            "block mappings with simple keys",
+        )
+        step = "      - name: Audit Rust dependencies\n"
+        self.assert_mutation_rejected(
+            step,
+            "      - {name: Synthetic step, continue-on-error: true}\n" + step,
+            "block mappings with simple keys",
+        )
+
+    def test_allows_continue_on_error_outside_audit_job_and_step_fields(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8").replace(
+            "  rust-wasm-check:\n",
+            "  rust-wasm-check:\n    continue-on-error: true\n",
+            1,
+        ).replace(
+            "      - name: Audit Rust dependencies\n",
+            "      - name: Audit Rust dependencies\n"
+            "        # continue-on-error: true\n"
+            "        env:\n"
+            '          continue-on-error: "a nested key, not a step setting"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "ci.yml"
+            fixture.write_text(workflow, encoding="utf-8")
+            validate(fixture, AUDIT_CONFIG)
 
     def test_rejects_job_level_condition(self) -> None:
         self.assert_mutation_rejected(
