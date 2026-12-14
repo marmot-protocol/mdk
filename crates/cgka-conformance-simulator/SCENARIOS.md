@@ -188,7 +188,7 @@ These are the scenarios another implementation should be able to load from JSON 
   `SelfRemove` (leaving exactly 20 Bob leaves), Alice activates `0x800d` and attempts to re-invite `bob-21`.
 - Pressure: exact enforcement of `MAX_LEAVES_PER_ACCOUNT = 20` on both activation and post-activation invitations.
 - Expected: activation with 21 leaves fails with `account_devices_activation_refused`; once `bob-21` departs to 20
-  leaves, activation succeeds; re-inviting `bob-21` as a 21st leaf is refused; Alice and `bob-01` reach exact canonical
+  leaves, activation succeeds; re-inviting `bob-21` as a 21st leaf is refused with `account_devices_leaf_limit_exceeded`; Alice and `bob-01` reach exact canonical
   equivalence at epoch 4 with 21 total leaves, `0x800d` required, and no pending work.
 
 ### `pq-native-founding-and-messaging/v1`

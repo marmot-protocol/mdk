@@ -45,6 +45,32 @@ pub struct ApplicationProfileContract {
     pub leaf_only_app_components: Vec<String>,
 }
 
+impl ApplicationProfileContract {
+    /// Standard `current` application profile contract (`0x8003` + `0x8009`).
+    pub fn current() -> Self {
+        Self {
+            name: "current".into(),
+            required_group_context_extensions: vec!["0x0006".into()],
+            required_proposals: vec!["0x0008".into()],
+            required_app_components: vec!["0x8003".into(), "0x8009".into()],
+            required_group_context_state_components: vec!["0x8003".into()],
+            leaf_only_app_components: vec!["0x8009".into()],
+        }
+    }
+
+    /// Post-quantum `current` application profile contract (`0x8003` + `0x8011`).
+    pub fn current_pq() -> Self {
+        Self {
+            name: "current".into(),
+            required_group_context_extensions: vec!["0x0006".into()],
+            required_proposals: vec!["0x0008".into()],
+            required_app_components: vec!["0x8003".into(), "0x8011".into()],
+            required_group_context_state_components: vec!["0x8003".into()],
+            leaf_only_app_components: vec!["0x8011".into()],
+        }
+    }
+}
+
 impl VectorFixture {
     pub fn compare_observed_trace(&self, observed: &ScenarioTrace) -> Vec<ExpectationFailure> {
         compare_trace_expectations(

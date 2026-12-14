@@ -177,7 +177,7 @@ impl GeneratedScenarioCase {
             vector_version: "1".into(),
             conformance_version: conformance_version.into(),
             seed: Some(self.seed),
-            application_profile: None,
+            application_profile: scenario_application_profile_contract(&self.scenario),
             scenario: self.scenario.clone(),
             expected_trace,
             expected_outcomes: self.expected_outcomes.clone(),
@@ -784,6 +784,32 @@ pub async fn run_generated_case_report_with_capture_on_subject(
     )
     .await;
     Ok((report, failure_capture))
+}
+
+pub(crate) fn scenario_application_profile_contract(
+    scenario: &ScenarioSpec,
+) -> Option<crate::ApplicationProfileContract> {
+    if scenario_protocol_profile(scenario) != ProtocolProfile::Current {
+        return None;
+    }
+    let uses_proof_v3 = scenario.steps.iter().any(|step| {
+        let mut s = step;
+        while let ScenarioStep::InGroup { action, .. } = s {
+            s = action.as_ref();
+        }
+        matches!(
+            s,
+            ScenarioStep::ConfigureClientCapabilities {
+                account_identity_proof_v3_supported: Some(true),
+                ..
+            }
+        )
+    });
+    if uses_proof_v3 {
+        Some(crate::ApplicationProfileContract::current_pq())
+    } else {
+        Some(crate::ApplicationProfileContract::current())
+    }
 }
 
 fn scenario_protocol_profile(scenario: &ScenarioSpec) -> ProtocolProfile {

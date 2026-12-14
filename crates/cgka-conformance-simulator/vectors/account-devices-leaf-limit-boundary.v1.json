@@ -630,7 +630,7 @@
         "invitees": [
           "bob-21"
         ],
-        "error": "other"
+        "error": "account_devices_leaf_limit_exceeded"
       },
       {
         "type": "observe_exact",
@@ -668,7 +668,7 @@
       "step_index": 41,
       "client": "alice",
       "operation": "invite_members",
-      "error": "other"
+      "error": "account_devices_leaf_limit_exceeded"
     },
     {
       "type": "client_state",

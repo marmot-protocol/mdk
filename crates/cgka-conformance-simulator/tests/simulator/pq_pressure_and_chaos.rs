@@ -4,16 +4,17 @@
 use std::collections::BTreeSet;
 
 use cgka_conformance_simulator::{
-    ClientBuilder, ConvergenceSubject as _, GeneratedSubjectKind, HarnessStorageMode,
-    POST_QUANTUM_CIPHERSUITE, PQ_LARGE_GROUP_PRESSURE_FAMILY, PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY,
-    RetainedRelaySubject, ScenarioAccountV2, ScenarioDeviceV2, ScenarioOutboundSelection,
-    ScenarioProcessV2, ScenarioRelaySyncModeV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep,
-    ScenarioStepStatus, ScenarioTopologyV2, SubjectCapability, SubjectOutboundOutcome,
-    TraceExpectation, TransportBus, compile_scenario, generate_family_case,
-    generate_pq_large_group_pressure_case, generate_pq_large_group_pressure_family,
-    generate_pq_offline_catchup_pressure_case, generate_pq_offline_catchup_pressure_family,
-    preflight_compiled_scenario, run_generated_case_report_with_storage_mode,
-    run_scenario_report_with_subject,
+    ApplicationProfileContract, ClientBuilder, ConvergenceSubject as _, GeneratedSubjectKind,
+    HarnessStorageMode, POST_QUANTUM_CIPHERSUITE, PQ_LARGE_GROUP_PRESSURE_FAMILY,
+    PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY, RetainedRelaySubject, ScenarioAccountV2, ScenarioDeviceV2,
+    ScenarioOutboundSelection, ScenarioProcessV2, ScenarioRelaySyncModeV2, ScenarioRelayV2,
+    ScenarioSpec, ScenarioStep, ScenarioStepStatus, ScenarioTopologyV2, SubjectCapability,
+    SubjectOutboundOutcome, TraceExpectation, TransportBus, VectorFixture, compile_scenario,
+    generate_family_case, generate_pq_large_group_pressure_case,
+    generate_pq_large_group_pressure_family, generate_pq_offline_catchup_pressure_case,
+    generate_pq_offline_catchup_pressure_family, preflight_compiled_scenario,
+    run_generated_case_report_with_storage_mode, run_scenario_report_with_subject,
+    run_vector_fixture_report,
 };
 use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::provider::is_post_quantum_ciphersuite;
@@ -1049,4 +1050,54 @@ async fn multi_device_retained_relay_sibling_mutual_removal_and_offline_reinit_c
         .await
         .expect("multi-device ReInit offline catch-up executes");
     assert_report_ok(&report_b);
+}
+
+#[tokio::test]
+async fn pq_generated_case_exported_vector_fixture_preserves_current_profile_and_replays() {
+    let case = generate_pq_large_group_pressure_case(7401, 0);
+    let direct_report = run_generated_case_report_with_storage_mode(
+        &case,
+        None,
+        HarnessStorageMode::InMemorySqlite,
+    )
+    .await
+    .expect("direct generated PQ large-group case executes");
+    assert_report_ok(&direct_report);
+
+    let fixture = case.to_vector_fixture(env!("CARGO_PKG_VERSION"), None);
+    assert_eq!(
+        fixture.application_profile,
+        Some(ApplicationProfileContract::current_pq()),
+        "exported PQ generated fixtures must preserve ProtocolProfile::Current with 0x8011"
+    );
+
+    let encoded = serde_json::to_string(&fixture).expect("exported PQ fixture serializes");
+    let decoded: VectorFixture =
+        serde_json::from_str(&encoded).expect("exported PQ fixture deserializes");
+    assert_eq!(
+        decoded.application_profile,
+        Some(ApplicationProfileContract::current_pq())
+    );
+
+    let replayed_report = run_vector_fixture_report(&decoded)
+        .await
+        .expect("replayed exported PQ fixture executes");
+    assert_report_ok(&replayed_report);
+    let observed_trace = replayed_report
+        .observed_trace
+        .as_ref()
+        .expect("replayed exported PQ fixture must record an observed trace");
+    assert!(
+        !observed_trace.group_ciphersuites.is_empty(),
+        "replayed exported PQ fixture must record ciphersuite observations"
+    );
+    assert!(
+        observed_trace.group_ciphersuites.iter().all(|obs| {
+            obs.is_post_quantum
+                && obs
+                    .required_app_components
+                    .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+        }),
+        "replayed exported PQ fixture must preserve native 0x0020 and required 0x8011"
+    );
 }

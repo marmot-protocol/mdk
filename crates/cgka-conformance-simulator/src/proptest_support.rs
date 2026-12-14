@@ -146,7 +146,7 @@ pub fn intent_seq(
 
 /// Multi-device intent alphabet including same-account device removals
 /// (`RemoveOwnAccountDevices`) alongside sends, self-updates, profile edits,
-/// promotions, invites, admin removes, and leaves.
+/// promotions, admin removes, and leaves.
 pub fn multi_device_intent_seq(
     n_clients: usize,
     len: std::ops::Range<usize>,

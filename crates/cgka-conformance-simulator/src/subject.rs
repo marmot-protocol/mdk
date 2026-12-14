@@ -2975,6 +2975,11 @@ fn observe_engine_error(error: &EngineError) -> String {
         EngineError::GroupNotHydrated(_) => "group_not_hydrated",
         EngineError::UnknownMember { .. } => "unknown_member",
         EngineError::NotAMember { .. } => "not_a_member",
+        EngineError::Other(message)
+            if message.contains("an account holds more than") && message.contains("leaves") =>
+        {
+            "account_devices_leaf_limit_exceeded"
+        }
         EngineError::Other(_) => "other",
         EngineError::Backend(_) => "backend",
         EngineError::Storage(_) => "storage",

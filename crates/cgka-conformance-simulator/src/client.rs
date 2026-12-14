@@ -3051,8 +3051,8 @@ impl HarnessClient {
             .ok_or_else(Self::missing_default_group)?;
         let mut responded = 0usize;
         let mut kept = Vec::with_capacity(self.pending_events.len());
-        let events = std::mem::take(&mut self.pending_events);
-        for event in events {
+        let mut events = std::mem::take(&mut self.pending_events).into_iter();
+        while let Some(event) = events.next() {
             let reinit_req = match &event {
                 GroupEvent::MessageReceived {
                     group_id,
@@ -3067,12 +3067,23 @@ impl HarnessClient {
                 _ => None,
             };
             if let Some((sender, leaf_index, app)) = reinit_req {
-                if let Some(SendResult::ApplicationMessage { msg, .. }) = self
+                match self
                     .engine_mut()
-                    .respond_to_reinit_request(&gid, leaf_index, &sender, &app)?
+                    .respond_to_reinit_request(&gid, leaf_index, &sender, &app)
                 {
-                    self.broadcast_transport(msg);
-                    responded += 1;
+                    Ok(Some(SendResult::ApplicationMessage { msg, .. })) => {
+                        self.broadcast_transport(msg);
+                        responded += 1;
+                    }
+                    Ok(_) => {
+                        kept.push(event);
+                    }
+                    Err(err) => {
+                        kept.push(event);
+                        kept.extend(events);
+                        self.pending_events = kept;
+                        return Err(err);
+                    }
                 }
             } else {
                 kept.push(event);
