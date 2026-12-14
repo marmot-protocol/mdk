@@ -198,8 +198,12 @@ reserved KeyPackage. After trust promotion (`PromoteTrust` or `CommitMoveMade`),
 `seedHold` models the `SEED_HOLD_SECS` finite hold (`account_pq_seed.rs`,
 `private_key_packages.rs`): private KeyPackage issuance (`IssuePrivateKp`) is
 blocked while `seedHold = "held"` until either `AdoptPqSeed` (valid `kind 478`
-from `linked_by`) or finite hold expiry (`ExpireSeedHold`) releases it; the hold
-survives `Crash`/`Restart`.
+from `linked_by`) or finite hold expiry (`ExpireSeedHold`) releases it. The hold
+survives `Crash`/`Restart` and `StartMove` (while the original device group
+remains trusted; `CommitMoveMade` re-arms `seedHold = "held"` if the move cuts
+trust to the destination group), and returns to `"none"` only on `Reset` (which
+discards the device-group copy and removes the trust condition that produced the
+hold) or `Retry` (a fresh untrusted attempt).
 `TryOtherGroupWelcome(ref)` checks D41 cross-group KeyPackage reservation by
 refusing any currently expected, non-expired KeyPackage (`s.expectedRef`) while
 allowing unused, unreserved refs (`ref \notin (s.consumedByOther \cup s.consumedByJoin)`)

@@ -127,6 +127,10 @@ the KeyPackage's `kp_init_pk`, `GroupInfo` signs `confirmation_tag` over
 binding `slot`, `KeyPackageRef`, and added leaf signature key), and
 `confirmation_tag` derives from `joiner_secret`. It assumes OpenMLS enforces
 that cryptographic linkage without modeling tree hashing or AEAD encryption.
+Likewise, `NewAcceptPqSeed` models the case where the linker's `0x8011` device-group
+leaf PQ public key is fixed at Welcome admission (`linker_pq_pk`); it does not model
+a transitive linker rotating its leaf PQ key after approving a downstream link while
+still awaiting its own upstream `kind 478` seed.
 Rust also checks expiry/delivery deadlines (`#3708`), rewind-restore quarantine
 (`#3281`/`#3395`), durable cancel markers (`#3946`), `awaited_by_a_link` reset
 cutoff bypass, and Move trust-cut timing; `formal/liveness/DeviceLinking.tla`

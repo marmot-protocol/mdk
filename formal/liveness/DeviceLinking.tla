@@ -257,7 +257,7 @@ StartMove == /\ Live /\ s.attempt = 1 /\ s.mode = "first" /\ s.trusted /\ s.trus
                  !.durableBeforeSend = FALSE,
                  !.expected = FALSE, !.expired = FALSE,
                  !.joined = FALSE, !.joinRecorded = FALSE,
-                 !.firstSelected = FALSE, !.made = FALSE, !.seedHold = "none",
+                 !.firstSelected = FALSE, !.made = FALSE,
                  !.cancel = FALSE, !.cancelMarker = FALSE, !.cancelPersisted = FALSE,
                  !.recordedRef = 0, !.retired = FALSE,
                  !.joinedWhileQuarantined = FALSE,
