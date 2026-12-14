@@ -496,8 +496,8 @@ invitee's inbox relays fails the same way before anything is created or sent.
 `pushServerKems` lists each push server's `marmot-push-v2` key (`0x647a`) as the server publishes it: its Nostr
 pubkey, KEM public key and key id, in hex. A key that does not hash to its key id is dropped. A device registered
 with a listed server encrypts its token to that key with no `setPushServerKemPublicKey` call; a key set that way wins
-(see [push v2](#push-v2-server-kem-configuration)). The White Noise preset lists its staging push server only, until its production
-server serves push v2. A post-quantum group takes push v2 only, so while native push is registered with a server the
+(see [push v2](#push-v2-server-kem-configuration)). The White Noise preset lists its staging and production push
+servers. A post-quantum group takes push v2 only, so while native push is registered with a server the
 device has no key for, the device founds new groups on a classical suite and holds its automatic post-quantum
 upgrades, logging the reason `push_v2_server_kem_missing`.
 
@@ -1875,6 +1875,21 @@ the device group this device trusts, for a Devices screen:
   device or group identities. With device groups on, it also fires once each time the account's worker opens or reconnects, so it may fire
   with no visible change.
 
+`device_security_status(account_ref)` returns a `DeviceSecurityStatusFfi` for a device-group security screen, so a
+user can check after each link that every device ended on the same post-quantum setup:
+
+- `device_group` is the device group this device trusts, `None` until it trusts one: its `group_id_hex`, MLS
+  `ciphersuite` (`0x0020` is post-quantum, also flagged by `post_quantum`), the `required_app_components` every member
+  must support, and each roster device's `account_pq_key_hash_hex`, verified against its leaf. A device has none until
+  its leaf is tagged with its slot. A newly linked device's leaf keeps the key it was linked with until that device
+  takes the account key and refreshes its leaf on a later maintenance pass, so the keys can differ for a while after a
+  link; its own `account_pq_key_hash_hex` and KeyPackage slots change first.
+- `account_pq_key_hash_hex` is the account post-quantum key this device's own proofs carry.
+- `key_package_slots` lists the primary (`0x0001`) slot first, then each configured secondary ciphersuite's slot, with
+  whether it is `published`, its event, `replacement_pending`, and the account key its current KeyPackage carries.
+- Keys are SHA-256 hashes in lowercase hex, as `peer_pq_key_alerts` shows them; show a short prefix side by side. The
+  read returns no secret. Re-read it on `LinkedDevicesChanged`; it is not otherwise evented.
+
 Chat history from another device: each imported `TimelineMessageRecordFfi` names its source in `imported_from`, and
 `chat_history_imports(account_ref)` lists each held chat's history as `Receiving` (`retrying` once an attempt to get its
 bundle failed) or `Imported`. Draw "Imported from <device>" where rows change from imported to live, and say "another device" for an empty
@@ -2129,17 +2144,20 @@ which carries no device or group identities and, with device groups on, also fir
 ## Peer key alerts
 
 `peer_pq_key_alerts(account_ref)` returns the peer key alerts on this device as `PeerPqKeyAlertFfi` records, the
-earliest first. This device pins each peer account to the first post-quantum key it verifies for it; an alert names a
-peer later seen with another key, or with none while pinned. That may be someone holding the peer's signing key, or a
-contact who lost their key, so ask the user to check with them:
+earliest first. This device pins each peer account to every post-quantum key it verifies for it on first contact, and
+each key the user confirms since; an alert names a peer later seen with another key, or with none while pinned. That may
+be someone holding the peer's signing key, a contact who lost their key, or another of the contact's devices that does
+not hold its account's key yet, so ask the user to check with them:
 
 - `KeyPackage`: the KeyPackage was not used to invite; an account left with none reports `InvalidKeyPackage`.
 - `Welcome`: `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed; the
   invite stays pending.
-- `Commit`: another member added or replaced the leaf; the change applied. The alert leaves with the leaf.
-- `confirm_peer_pq_key(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)` accepts the key seen and drops the
-  account's alerts for it. A held invite whose leaves for the account carry more than one key stays held until the key is
-  confirmed as `None`. `dismiss_peer_pq_key_alert` hides them and keeps the old key pinned.
+- `Commit`: another member added or replaced the leaf; the change applied. The alert leaves with the leaf, or with the
+  group when this device's copy of it ends.
+- `confirm_peer_pq_key(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)` adds the key seen to the account's
+  pinned keys and drops the account's alerts for it; a held invite is accepted once each of its keys is pinned.
+  `dismiss_peer_pq_key_alert` hides them and keeps the pins. A key the contact's devices all moved off is unpinned by
+  itself.
 - Re-read on `MarmotEventFfi::PeerPqKeyAlertsChanged`, which carries no peer or group.
 
 ## Linking a new device

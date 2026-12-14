@@ -97,9 +97,11 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     and no pending departure. A sent, failed, given-up or lost activation keeps no due time, so the group draws a new
     delay when a recheck finds it eligible and free again; a restart draws one too.
   - `runtime/reinit_auto_upgrade.rs` — automatic `ReInit` ciphersuite upgrade (mdk#3976, marmot#546), on only for
-    the tiers the host turns on (`set_reinit_auto_upgrade_tiers`: 1:1 DMs, multi-member groups). The target is the
-    strongest configured suite the group may upgrade to, so the default `[0x0001]` upgrades nothing. Single-account
-    (device) groups are in no tier. Unlike account-devices activation, the countdown is durable: it lives in
+    the tiers the host turns on (`set_reinit_auto_upgrade_tiers`: chats of one or two accounts, i.e. notes to self and
+    1:1 DMs; multi-member groups). The target is the strongest configured suite the group may upgrade to, so the
+    default `[0x0001]` upgrades nothing. The device group (roster `0x800e` required) is never scheduled, whatever the
+    tiers, and the engine refuses its `ReInit` too. A note to self on one device has no other leaf to offer, so it
+    goes straight to the Commit countdown. Unlike account-devices activation, the countdown is durable: it lives in
     `GroupMaintenanceState::reinit_auto_upgrade`, written before the `kind 462` goes out, and survives restart.
     The pure `next_reinit_auto_upgrade` owns the state machine: request offers a random delay after every leaf
     advertises the target, commit a new delay after every other leaf holds an offer, and restart or cancel when

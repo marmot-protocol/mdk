@@ -311,6 +311,7 @@ impl AccountWorkerCommand {
             Self::HoldMediaHttp { .. }
             | Self::UnhydratedGroupCount { .. }
             | Self::UnlinkDeviceForTest { .. }
+            | Self::ReInitForTest { .. }
             | Self::OverdueComponentRecheckForTest { .. }
             | Self::RecoveryRunnerPassForTest { .. }
             | Self::SubscribeReadStateForTest { .. } => false,
@@ -350,6 +351,7 @@ impl AccountWorkerCommand {
             | Self::RemoveLinkedDevice { .. }
             | Self::RemovedDeviceLeftoverChats { .. }
             | Self::ChatsClosedToLinkedDevices { .. }
+            | Self::DeviceSecurityStatus { .. }
             | Self::SignOutThroughSiblingsStep { .. }
             | Self::BeginRecoveryWords { .. }
             | Self::ConfirmRecoveryWords { .. }

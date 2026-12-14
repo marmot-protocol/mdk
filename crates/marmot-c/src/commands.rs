@@ -49,6 +49,7 @@ use crate::types::chat_list::{
 use crate::types::common::{MarmotMessageTag, MarmotStringArray, MarmotStringList};
 use crate::types::compromise_warning::MarmotCompromiseWarningItemList;
 use crate::types::device_link::{MarmotChatClosedToLinkedDevicesList, MarmotDeviceLinkSnapshot};
+use crate::types::device_security::MarmotDeviceSecurityStatus;
 use crate::types::directory::MarmotCachedIdentityProjectionList;
 use crate::types::directory::MarmotUserDirectorySearchResultList;
 use crate::types::draft::MarmotMessageDraftAttachmentInput;
@@ -1019,16 +1020,28 @@ c_cmd! {
     async fn marmot_dismiss_compromise_warning(account_ref: str) -> unit = dismiss_compromise_warning;
 
     /// List the peer key alerts on this device, the earliest first: each
-    /// peer account seen with another post-quantum key than the one pinned
-    /// for it on first contact, or with none while pinned. While an invite's
+    /// peer account seen with a post-quantum key outside those pinned for it
+    /// (every key seen on first contact, and each confirmed since), or with
+    /// none while pinned. While an invite's
     /// group holds such a key, `marmot_accept_group_invite` fails with
     /// `PeerPqKeyUnconfirmed`. Re-read on the `PeerPqKeyAlertsChanged`
     /// event. Free with `marmot_peer_pq_key_alert_list_free`.
     async fn marmot_peer_pq_key_alerts(account_ref: str) -> rec(MarmotPeerPqKeyAlertList) = peer_pq_key_alerts;
 
+    /// Read what a device-group security screen shows: the device group
+    /// this device trusts (its ciphersuite, required app components, and the
+    /// account post-quantum key each roster device's leaf carries), this
+    /// device's own account post-quantum key, and each of its KeyPackage
+    /// slots, primary first. Keys are SHA-256 hashes; nothing secret is
+    /// read. Fails with `DeviceGroupRefused` when the roster cannot be read.
+    /// Re-read on the `LinkedDevicesChanged` event. Free with
+    /// `marmot_device_security_status_free`.
+    async fn marmot_device_security_status(account_ref: str) -> rec(MarmotDeviceSecurityStatus) = device_security_status;
+
     /// Accept the key an alert observed for `peer_account_id_hex`
-    /// (`observed_pq_key_hash_hex`, or NULL when it carried none) and drop
-    /// the account's alerts for it. A held invite can then be accepted.
+    /// (`observed_pq_key_hash_hex`, or NULL when it carried none), adding it
+    /// to the keys pinned for the account, and drop the account's alerts for
+    /// it. A held invite can be accepted once each of its keys is.
     async fn marmot_confirm_peer_pq_key(account_ref: str, peer_account_id_hex: str, observed_pq_key_hash_hex: opt_str) -> unit = confirm_peer_pq_key;
 
     /// Hide the alerts for `observed_pq_key_hash_hex` on

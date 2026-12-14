@@ -350,6 +350,27 @@ impl AccountManager {
         response.await.map_err(|_| AppError::TransportClosed)?
     }
 
+    /// See [`AccountWorkerCommand::ReInitForTest`].
+    #[cfg(test)]
+    pub(crate) async fn reinit_for_test(
+        &self,
+        account_ref: &str,
+        old: &GroupId,
+        new: &GroupId,
+    ) -> Result<(), AppError> {
+        let commands = self.worker_commands(account_ref).await?;
+        let (respond, response) = oneshot::channel();
+        commands
+            .send(AccountWorkerCommand::ReInitForTest {
+                old: old.clone(),
+                new: new.clone(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        response.await.map_err(|_| AppError::TransportClosed)?
+    }
+
     #[cfg(test)]
     pub(super) async fn overdue_component_recheck_for_test(
         &self,
@@ -1980,6 +2001,18 @@ impl AccountManager {
         let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
         command
             .send(AccountWorkerCommand::ChatsClosedToLinkedDevices { respond })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        local_account_worker_response(response).await
+    }
+
+    pub async fn device_security_status(
+        &self,
+        account_ref: &str,
+    ) -> Result<crate::DeviceSecurityStatus, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
+        command
+            .send(AccountWorkerCommand::DeviceSecurityStatus { respond })
             .await
             .map_err(|_| AppError::TransportClosed)?;
         local_account_worker_response(response).await

@@ -58,7 +58,8 @@ const QUICKTIME: Sniffed = Sniffed::new(AttachmentKind::Mp4, "mov", &["mov", "mp
 const M4A: Sniffed = Sniffed::new(AttachmentKind::M4a, "m4a", &["m4a"]);
 const ADTS_AAC: Sniffed = Sniffed::new(AttachmentKind::M4a, "aac", &["aac"]);
 const MP3: Sniffed = Sniffed::new(AttachmentKind::Mp3, "mp3", &["mp3"]);
-const OGG: Sniffed = Sniffed::new(AttachmentKind::Ogg, "ogg", &["ogg", "oga", "opus"]);
+const OGG: Sniffed = Sniffed::new(AttachmentKind::Ogg, "ogg", &["ogg", "oga"]);
+const OGG_OPUS: Sniffed = Sniffed::new(AttachmentKind::Ogg, "ogg", &["ogg", "oga", "opus"]);
 const WAVE: Sniffed = Sniffed::new(AttachmentKind::Wave, "wav", &["wav", "wave"]);
 const PDF: Sniffed = Sniffed::new(AttachmentKind::Pdf, "pdf", &["pdf"]);
 const TEXT: Sniffed = Sniffed::new(
@@ -84,6 +85,9 @@ const INSTALLER: Sniffed = Sniffed::new(AttachmentKind::Executable, "pkg", &[]);
 const DISK_IMAGE: Sniffed = Sniffed::new(AttachmentKind::Executable, "dmg", &[]);
 const SHORTCUT: Sniffed = Sniffed::new(AttachmentKind::Executable, "lnk", &[]);
 const UNKNOWN: Sniffed = Sniffed::new(AttachmentKind::Unknown, "bin", &[]);
+/// An Ogg stream that is not audio (Theora video, say): of no kind this
+/// build judges, but an Ogg name is still the right one.
+const OGG_OTHER: Sniffed = Sniffed::new(AttachmentKind::Unknown, "bin", &["ogg", "oga", "ogv"]);
 
 const HEIF_BRANDS: &[&[u8; 4]] = &[
     b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1", b"msf1",
@@ -91,7 +95,8 @@ const HEIF_BRANDS: &[&[u8; 4]] = &[
 ];
 const AVIF_BRANDS: &[&[u8; 4]] = &[b"avif", b"avis"];
 const M4A_BRANDS: &[&[u8; 4]] = &[b"M4A ", b"M4B ", b"M4P "];
-/// ISO base media and 3GPP brands of ordinary video files.
+/// ISO base media and 3GPP brands. A brand names the container, not what
+/// its tracks hold: video, audio only, or both.
 const MP4_BRANDS: &[&[u8; 4]] = &[
     b"isom", b"iso2", b"iso3", b"iso4", b"iso5", b"iso6", b"iso7", b"iso8", b"iso9", b"mp41",
     b"mp42", b"mp71", b"avc1", b"M4V ", b"M4VH", b"M4VP", b"3gp4", b"3gp5", b"3gp6", b"3gp7",
@@ -140,7 +145,9 @@ pub fn sniff<E>(
             return Ok(Some(DISK_IMAGE));
         }
     }
-    Ok(Some(if is_text(&head, head.len() as u64 == len) {
+    Ok(Some(if head.starts_with(b"OggS\0") {
+        OGG_OTHER
+    } else if is_text(&head, head.len() as u64 == len) {
         TEXT
     } else {
         UNKNOWN
@@ -247,13 +254,17 @@ fn sniff_head(head: &[u8], len: u64) -> Option<Sniffed> {
         return Some(QUICKTIME);
     }
     // An Ogg page whose first packet opens an audio stream (Vorbis, Opus,
-    // FLAC, Speex); Ogg video such as Theora is not judged here.
+    // FLAC, Speex); any other Ogg stream is left to the disk-image check,
+    // then taken as `OGG_OTHER`.
     if head.starts_with(b"OggS\0") {
         let packet = head
             .get(26)
             .and_then(|segments| head.get(27 + usize::from(*segments)..))
             .unwrap_or_default();
-        if [&b"\x01vorbis"[..], b"OpusHead", b"\x7fFLAC", b"Speex   "]
+        if packet.starts_with(b"OpusHead") {
+            return Some(OGG_OPUS);
+        }
+        if [&b"\x01vorbis"[..], b"\x7fFLAC", b"Speex   "]
             .iter()
             .any(|codec| packet.starts_with(codec))
         {

@@ -14,15 +14,16 @@ pub enum PeerPqKeyAlertSourceFfi {
     Commit,
 }
 
-/// A peer account seen with another post-quantum key than the one pinned
-/// for it, or with none while pinned.
+/// A peer account seen with a post-quantum key outside those pinned for it,
+/// or with none while pinned.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PeerPqKeyAlertFfi {
     pub account_id_hex: String,
     /// SHA-256 of the key seen, 64 lowercase hex characters; `None` when the
     /// KeyPackage or leaf carried no post-quantum proof.
     pub observed_pq_key_hash_hex: Option<String>,
-    /// SHA-256 of the pinned key, 64 lowercase hex characters.
+    /// SHA-256 of the key most recently pinned for the account, 64 lowercase
+    /// hex characters; the account may have others pinned.
     pub pinned_pq_key_hash_hex: Option<String>,
     /// The group the leaf is in; `None` for a KeyPackage.
     pub group_id_hex: Option<String>,

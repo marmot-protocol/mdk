@@ -726,19 +726,19 @@ Dismiss the compromise warning on this device: everything it gathers now is mark
 
 **Current.**
 
-List the peer key alerts on this device, the earliest first (mdk#4157). This device pins each peer account to the first post-quantum (`ML-DSA-44`) key it verifies for it; an alert names a peer account later seen with another key, or with none while pinned. That may be someone holding the peer's signing key, or a contact who lost their key and made a new one: ask the user to check with them. `source` says where: `KeyPackage` (a KeyPackage chosen to invite the account, which was not used), `Welcome` (a leaf of a group this device was invited to; `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed) or `Commit` (a leaf another member added or replaced in a group this device is in; the change applied). `group_id_hex` and `leaf_index` name the leaf, and are `None` for a KeyPackage. Key hashes are SHA-256 in lowercase hex; `observed_pq_key_hash_hex` is `None` when the KeyPackage or leaf carried no post-quantum proof. A group alert leaves once its leaf does. Read from local state with no network I/O. Refresh on `MarmotEventFfi::PeerPqKeyAlertsChanged`. Runs on the account worker.
+List the peer key alerts on this device, the earliest first (mdk#4157). This device pins each peer account to every post-quantum (`ML-DSA-44`) key it verifies for it on first contact, and each key the user confirms since; an alert names a peer account later seen with another key, or with none while pinned. That may be someone holding the peer's signing key, a contact who lost their key and made a new one, or another of the contact's devices that does not hold its account's key yet: ask the user to check with them. `source` says where: `KeyPackage` (a KeyPackage chosen to invite the account, which was not used), `Welcome` (a leaf of a group this device was invited to; `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed) or `Commit` (a leaf another member added or replaced in a group this device is in; the change applied). `group_id_hex` and `leaf_index` name the leaf, and are `None` for a KeyPackage. Key hashes are SHA-256 in lowercase hex; `observed_pq_key_hash_hex` is `None` when the KeyPackage or leaf carried no post-quantum proof. `pinned_pq_key_hash_hex` is the key most recently pinned; the account may have others. A group alert leaves once its leaf does, or once this device's copy of the group ends. Read from local state with no network I/O. Refresh on `MarmotEventFfi::PeerPqKeyAlertsChanged`. Runs on the account worker.
 
 ### `Marmot::confirm_peer_pq_key`
 
 **Current.**
 
-Accept the key an alert observed for `peer_account_id_hex`: pass its `observed_pq_key_hash_hex`, or `None` when it carried none (which forgets the pin until the account shows a key again). Pins that key, drops the account's alerts for it, and lets the account's KeyPackages with that key be invited. A held invite can be accepted once every leaf of that account in it carries the pinned key; when its leaves carry more than one key, which an account whose devices share one key never shows, only `None` releases it. Raises `PeerPqKeyAlertsChanged` when an alert was dropped. Runs on the account worker.
+Accept the key an alert observed for `peer_account_id_hex`: pass its `observed_pq_key_hash_hex`, or `None` when it carried none (which forgets the account's pins until it shows a key again). Adds that key to the account's pinned keys, drops the account's alerts for it, and lets the account's KeyPackages with that key be invited. A held invite can be accepted once every leaf of that account in it carries a pinned key. Raises `PeerPqKeyAlertsChanged` when an alert was dropped. Runs on the account worker.
 
 ### `Marmot::dismiss_peer_pq_key_alert`
 
 **Current.**
 
-Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without accepting the key. The pin stays, so a held invite stays refused and KeyPackages with that key stay unused. Raises `PeerPqKeyAlertsChanged` when an alert was hidden. Runs on the account worker.
+Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without accepting the key. The pins stay, so a held invite stays refused and KeyPackages with that key stay unused. Raises `PeerPqKeyAlertsChanged` when an alert was hidden. Runs on the account worker.
 
 </details>
 
@@ -1611,6 +1611,17 @@ The chats this device is in that can't take any device of this account, each wit
 </details>
 
 <details>
+<summary>commands/device_security.rs</summary>
+
+### `Marmot::device_security_status`
+
+**Current.**
+
+What a device-group security screen shows, so a user can check by eye that every device of the account ended on the same post-quantum setup after linking. `device_group` is the device group this device trusts: its `group_id_hex`, MLS `ciphersuite` (`0x0001` classical, `0x0020` post-quantum) with `post_quantum`, the `required_app_components` every member must support, ascending, and one `DeviceGroupDeviceKeyFfi` per roster device (`slot_id_hex` as `linked_devices` names it, `is_this_device`, and `account_pq_key_hash_hex`, the account post-quantum key in that device's leaf, verified against the leaf, or `None` while the device has no leaf tagged with its slot or its leaf carries no valid proof). It is `None` until this device trusts a device group, and always unless the host turns device groups on. `account_pq_key_hash_hex` is the key this device's own proofs carry, for the device group's ciphersuite when it has one. `key_package_slots` has one `KeyPackageSlotStatusFfi` per configured ciphersuite, the primary (`0x0001`) slot first: `slot_id_hex` (`None` until the slot exists), `published` (a relay accepted its current KeyPackage and the slot was not withdrawn since) with that event's `event_id_hex` and `published_at`, `replacement_pending`, and the account key the current KeyPackage carries. Every key is shown as its SHA-256, 64 lowercase hex characters, the form `peer_pq_key_alerts` uses; show a short prefix for comparison by eye. Nothing secret is read or returned. A roster that cannot be read fails with `MarmotKitError::Runtime` (details `device group refused: roster_unavailable`). Reads local state with no network I/O; refresh on `LinkedDevicesChanged`, otherwise not evented. Runs on the account worker.
+
+</details>
+
+<details>
 <summary>commands/media.rs</summary>
 
 ### `parse_media_imeta_tag`
@@ -1649,7 +1660,7 @@ Backward-compatible single-attachment send helper. Prefer `send_media_attachment
 
 Encrypt plaintext attachments, upload the ciphertext blobs, and optionally send the resulting media references into the group. Upload references include local `source_epoch_identity`; preserve it unchanged when saving or sending them. Each body is first kept in the account's encrypted media store, so the sender reads its own attachments locally once the message is confirmed; a body the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull` before anything is uploaded.
 
-When the group has moved to another epoch or branch by the time an upload finishes, every upload call encrypts the stored bodies again at the current epoch and uploads them again, up to twice, before it returns or sends, under the same server rules as its first upload. A commit still held in convergence when the upload finishes is not seen then: admission can apply it and fail the same call with `MediaReferenceStaleEpoch`. A ReInit that replaces the group while the upload is in flight is not covered either: the bodies are not encrypted again for the successor group, and a send fails with `GroupDisbanding` before this device joins the successor and with `MediaReferenceStaleEpoch` after (mdk#4194). Each re-upload asks the account's signer for a new Blossom authorization per attachment and leaves the superseded blob on the server. If the group keeps moving through both re-uploads, the call fails with `MediaReferenceStaleEpoch` and releases the stored bodies; with `send = false` that error now comes from the upload call itself. `processed_bytes` keeps its maximum through a re-upload. A signer that does not answer the authorization fails the call with `ExternalSignerUnanswered`, as `register_external_signer` describes. Byte uploads (`upload_media` and its client-token form) allow up to 48 minutes for the outer worker-response wait (`AccountWorkerResponseTimedOut`) so up to two re-uploads fit within the deadline; waiting for a media admission slot keeps the 16-minute bound.
+When the group has moved to another epoch or branch by the time an upload finishes, every upload call encrypts the stored bodies again at the current epoch and uploads them again, up to twice, before it returns or sends, under the same server rules as its first upload. A commit still held in convergence when the upload finishes is not seen then: admission can apply it and fail the same call with `MediaReferenceStaleEpoch`. When a ReInit replaced the group while the upload was in flight and this device has joined the successor, the bodies are encrypted again for the successor at its current epoch, and the returned references and a sent message belong to the successor (mdk#4194). Each re-upload asks the account's signer for a new Blossom authorization per attachment and leaves the superseded blob on the server. If the group keeps moving through both re-uploads, the call fails with `MediaReferenceStaleEpoch` and releases the stored bodies; with `send = false` that error now comes from the upload call itself. `processed_bytes` keeps its maximum through a re-upload. A signer that does not answer the authorization fails the call with `ExternalSignerUnanswered`, as `register_external_signer` describes. Byte uploads (`upload_media` and its client-token form) allow up to 48 minutes for the outer worker-response wait (`AccountWorkerResponseTimedOut`) so up to two re-uploads fit within the deadline; waiting for a media admission slot keeps the 16-minute bound.
 
 ### `Marmot::upload_media_files`
 
@@ -3241,7 +3252,7 @@ A deployment with no services: recovery requires every relay on a route, onboard
 
 **Current free function.** Generated Swift/Kotlin name: `marmotDeploymentWhiteNoise`. **C:** `marmot_deployment_white_noise`.
 
-White Noise's deployment: its recovery relays, discovery indexers, media and image servers, Vertex Open Ranking, moderation label namespace, keychain service `com.marmot.whitenoise`, its relays' 2 MiB event limit and its staging push server's `marmot-push-v2` key. White Noise apps pass it to every constructor. Keep `keychain_service` unchanged for an existing install, or its account secrets are stranded.
+White Noise's deployment: its recovery relays, discovery indexers, media and image servers, Vertex Open Ranking, moderation label namespace, keychain service `com.marmot.whitenoise`, its relays' 2 MiB event limit and its staging and production push servers' `marmot-push-v2` keys. White Noise apps pass it to every constructor. Keep `keychain_service` unchanged for an existing install, or its account secrets are stranded.
 
 </details>
 

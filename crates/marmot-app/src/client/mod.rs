@@ -89,6 +89,7 @@ pub(crate) mod device_inactivity;
 pub(crate) mod device_pairing;
 mod device_removal;
 mod device_renames;
+pub(crate) mod device_security;
 mod history_delivery;
 pub(crate) mod history_imports;
 pub(crate) use backup_writer::BackupPassOutcome;
@@ -646,6 +647,9 @@ pub(crate) const MAX_EPOCH_REUPLOADS: u8 = 2;
 /// staged bodies with that epoch's media secret and fresh nonces, uploaded
 /// again and rebound. Runs off the account worker.
 pub(crate) struct StagedReupload {
+    /// The group the bodies are encrypted for again: a `ReInit` successor
+    /// when one replaced the upload's group (mdk#4194).
+    group_id_hex: String,
     source_epoch: u64,
     source_epoch_identity: String,
     media_secret: SecretBytes,
@@ -793,8 +797,9 @@ impl StagedReupload {
         for attachment in &mut result.attachments {
             attachment.reference.source_epoch_identity = Some(self.source_epoch_identity.clone());
         }
-        let (storage, source_epoch, descriptors, rebind_cancel) = (
+        let (storage, group_id_hex, source_epoch, descriptors, rebind_cancel) = (
             self.storage.clone(),
+            self.group_id_hex,
             self.source_epoch,
             result.clone(),
             tasks.token(),
@@ -805,9 +810,12 @@ impl StagedReupload {
                     return Err(AppError::TransportClosed);
                 }
                 let slots = crate::media::outgoing::upload_slots(&descriptors)?;
-                storage
-                    .app_storage()
-                    .rebind_attachment_uploads(&tokens, source_epoch, &slots)?;
+                storage.app_storage().rebind_attachment_uploads(
+                    &tokens,
+                    &group_id_hex,
+                    source_epoch,
+                    &slots,
+                )?;
                 Ok::<_, AppError>(())
             })
             .await
@@ -1309,6 +1317,9 @@ pub struct AppClient {
     /// confirmation or a dismissal. The same seams drain it into one
     /// `PeerPqKeyAlertsChanged` (mdk#4157).
     pub(crate) peer_pq_key_alerts_changed: bool,
+    /// Whether this client forgot the post-quantum keys of the scanned
+    /// groups that ended before it opened (marmot#562).
+    pub(crate) ended_pq_key_groups_swept: bool,
     /// The roster changed, or this device rejected a sign-in, since the
     /// warning last gathered; set at open. The next seam or host read
     /// gathers.
@@ -2273,6 +2284,7 @@ impl AppClient {
         self.invitation_decisions_changed = false;
         let app_passes =
             self.maintenance_step(crate::RuntimePerformanceOperation::WorkerMaintenanceAppPasses);
+        self.forget_ended_pq_key_groups();
         boxed(|| self.drive_sign_ins()).await;
         boxed(|| self.drive_small_state()).await;
         boxed(|| self.drive_invitation_decisions()).await;
@@ -7702,6 +7714,9 @@ impl AppClient {
     /// upload was on the network, its references would be refused as stale
     /// (mdk#2158). Prepare encrypting the staged bodies again at the current
     /// epoch, and point `finish` at it, up to [`MAX_EPOCH_REUPLOADS`] times.
+    /// When a `ReInit` replaced the group meanwhile, the current epoch is the
+    /// successor's, the chat's lineage head, and `finish` moves there with
+    /// the staging (mdk#4194).
     /// `None` when the references are still current. Once the bound is spent
     /// the upload fails as stale, so no caller gets references it cannot send.
     /// Once the caller stopped waiting (`caller_waiting` false), an
@@ -7717,7 +7732,7 @@ impl AppClient {
         if !caller_waiting && !finish.should_send {
             return Ok(None);
         }
-        let group_id = finish.group_id.clone();
+        let group_id = self.resolve_group_id(&finish.group_id)?;
         let Some(uploaded) = result
             .attachments
             .first()
@@ -7765,6 +7780,7 @@ impl AppClient {
         let signer = self.app.account_signer_for_summary(&account)?;
         let storage = self.app.account_storage(&self.state.label)?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
+        finish.group_id = group_id.clone();
         finish.source_epoch = source_epoch;
         finish.media_secret = media_secret.clone();
         finish.reuploads += 1;
@@ -7776,6 +7792,7 @@ impl AppClient {
             "upload overtaken by an epoch change; uploading again"
         );
         Ok(Some(StagedReupload {
+            group_id_hex: hex::encode(group_id.as_slice()),
             source_epoch,
             source_epoch_identity: hex::encode(source_pin.identity),
             media_secret,

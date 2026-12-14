@@ -322,6 +322,9 @@ pub use client::device_pairing::{
     DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot,
     LinkChatProgress, NewDeviceLinkState,
 };
+pub use client::device_security::{
+    DeviceGroupDeviceKey, DeviceGroupSecurity, DeviceSecurityStatus, KeyPackageSlotStatus,
+};
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
 pub use client::peer_pq_keys::{PeerPqKeyAlert, PeerPqKeyAlertSource};
 pub use client::sign_ins::{SignInResponse, UnrecognizedSignIn, UnrecognizedSignInState};
@@ -2822,6 +2825,7 @@ impl MarmotApp {
             observed_account_slot_ciphersuites: Default::default(),
             compromise_warning_changed: true,
             peer_pq_key_alerts_changed: false,
+            ended_pq_key_groups_swept: false,
             compromise_warning_gather_due: true,
             device_link_changed: true,
             link_chat_progress: Box::default(),

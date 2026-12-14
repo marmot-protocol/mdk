@@ -785,6 +785,13 @@ its KeyPackage slot (`slot_id_hex`, the handle device actions take), label, clie
 says to re-read. It also fires once each time the account's worker opens or reconnects, so it may fire with no visible
 change.
 
+`MarmotAppRuntime::device_security_status(account_ref)` returns a `DeviceSecurityStatus` for a device-group security
+screen: the trusted device group's ciphersuite, required app components and the account post-quantum key each roster
+device's leaf carries (`DeviceGroupSecurity`), this device's own account key, and one `KeyPackageSlotStatus` per
+configured ciphersuite, primary first, saying whether it is published and which account key it carries. Keys are
+SHA-256 hashes, as `PeerPqKeyAlert` shows them; the read returns no secret and changes nothing. Re-read it on
+`LinkedDevicesChanged`.
+
 Each device writes its own `client` and `platform`: `MarmotAppConfig::key_package_client_name` and
 `MarmotAppConfig::device_platform` (a short name such as `iOS`), trimmed, and empty when blank or over 64 bytes. It
 writes them with its next KeyPackage announcement in the device group.
@@ -1035,9 +1042,12 @@ groups on.
 
 ## Peer key alerts
 
-Each device pins every peer account to the first post-quantum (`ML-DSA-44`, `0x8011`) key it verifies for it, from a
-KeyPackage it invites or a leaf of a group it joins (mdk#4157). A peer seen later with another key, or with none while
-pinned, may be someone holding that peer's signing key, or a contact who lost their key and made a new one.
+Each device pins every peer account to the post-quantum (`ML-DSA-44`, `0x8011`) keys it verifies for it on first
+contact, from the KeyPackages it selects to invite the account or the leaves of a group it joins (mdk#4157): every key
+that one observation shows, since an account whose devices have not yet converged on one key shows a key per device
+(marmot#562). A peer seen later with another key, or with none while pinned, may be someone holding that peer's signing
+key, a contact who lost their key and made a new one, or another of the contact's devices that does not hold its
+account's key yet: nothing a contact sees tells these apart.
 `MarmotAppRuntime::peer_pq_key_alerts(account_ref)` lists those sightings as `PeerPqKeyAlert`s, the earliest first:
 
 - `KeyPackage`: a KeyPackage chosen to invite the account. It is not used; an account left with none reports
@@ -1047,9 +1057,13 @@ pinned, may be someone holding that peer's signing key, or a contact who lost th
 - `Commit`: a leaf another member added or replaced in a group this device is in. The change applies; the alert stays
   until the leaf goes or the user answers. A leaf that never carried `0x8011` does not raise one.
 
-`confirm_peer_pq_key` accepts the key seen and pins it (`None` forgets the pin), dropping the account's alerts for it;
-`dismiss_peer_pq_key_alert` hides them and keeps the pin. Key hashes are SHA-256 in lowercase hex.
-`MarmotAppEvent::PeerPqKeyAlertsChanged` says to re-read. This account's own devices are not pinned.
+`confirm_peer_pq_key` accepts the key seen and adds it to the account's pinned keys (`None` forgets them all), dropping
+the account's alerts for it; `dismiss_peer_pq_key_alert` hides them and keeps the pins. A pinned key that a leaf moves
+off to another pinned key, as a device taking its account's key does, is unpinned once no leaf carries it. A group that
+ended here (left, removed, disbanded or replaced by a ReInit) drops its alerts, and a later selection of an account's
+KeyPackages with no conflict drops that account's KeyPackage alerts. `pinned_pq_key_hash_hex` is the key most recently
+pinned. Key hashes are SHA-256 in lowercase hex. `MarmotAppEvent::PeerPqKeyAlertsChanged` says to re-read. This
+account's own devices are not pinned.
 
 ## Linking a new device
 

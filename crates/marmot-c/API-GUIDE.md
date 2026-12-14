@@ -915,7 +915,7 @@ On the new device, record that the user says both screens show the same emoji. F
 
 ### `marmot_confirm_peer_pq_key`
 
-Accept the key an alert observed for `peer_account_id_hex` (`observed_pq_key_hash_hex`, or NULL when it carried none), and drop the account's alerts for it; blocks on the account worker. A held invite can then be accepted once every leaf of that account in it carries the pinned key; when they carry more than one key, only NULL releases it.
+Accept the key an alert observed for `peer_account_id_hex` (`observed_pq_key_hash_hex`, or NULL when it carried none), adding it to the account's pinned keys, and drop the account's alerts for it; blocks on the account worker. A held invite can then be accepted once every leaf of that account in it carries a pinned key.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotconfirm_peer_pq_key)
 
@@ -950,7 +950,7 @@ Dismiss the compromise warning on this device: everything it gathers now is mark
 
 ### `marmot_dismiss_peer_pq_key_alert`
 
-Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without accepting the key; blocks on the account worker. The pin stays, so a held invite stays refused.
+Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without accepting the key; blocks on the account worker. The pins stay, so a held invite stays refused.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdismiss_peer_pq_key_alert)
 
@@ -1063,6 +1063,16 @@ Linking as this device shows it now, changing nothing. `new_device` is NULL unle
 ### `marmot_device_link_snapshot_free`
 
 Free a snapshot returned by this library, with every nested emoji, string and prompt. NULL is a no-op.
+
+### `marmot_device_security_status`
+
+Read what a device-group security screen shows; blocks on the account worker without network I/O. `device_group` is NULL until this device trusts a device group, and always while device groups are off; otherwise it carries the group's `group_id_hex`, `ciphersuite` (`0x0001` or `0x0020`) and `post_quantum`, the `required_app_components`/`required_app_components_len` array of `uint16_t` ids, ascending, and one `MarmotDeviceGroupDeviceKey` per roster device in `devices`/`devices_len`. `account_pq_key_hash_hex` is this device's own account post-quantum key. `key_package_slots`/`key_package_slots_len` holds one `MarmotKeyPackageSlotStatus` per configured ciphersuite, the primary slot first, with `published`, `event_id_hex`, `has_published_at`/`published_at` and `replacement_pending`. Every key is a SHA-256 in lowercase hex, NULL when there is none; nothing secret is returned. Fails with `MARMOT_STATUS_RUNTIME` (`device group refused: roster_unavailable`) when the roster cannot be read. Re-read on `MARMOT_EVENT_LINKED_DEVICES_CHANGED`. Free the result with `marmot_device_security_status_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdevice_security_status)
+
+### `marmot_device_security_status_free`
+
+Free a status returned by this library, with its device group, devices and slots. NULL is a no-op.
 
 </details>
 
@@ -1958,7 +1968,7 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 ### `marmot_peer_pq_key_alerts`
 
-List the peer key alerts on this device, the earliest first; blocks on the account worker without network I/O. Each `MarmotPeerPqKeyAlert` names a peer account seen with another post-quantum key than the one this device pinned for it, or with none while pinned. `source` is a `MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`: `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_KEY_PACKAGE` (not used to invite), `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` (`marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED` until confirmed) or `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_COMMIT` (another member added or replaced the leaf). Key hashes are SHA-256 in lowercase hex; `observed_pq_key_hash_hex` is NULL when no proof was carried, and `group_id_hex` and `has_leaf_index`/`leaf_index` are unset for a KeyPackage. Re-read on `MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. Free the list with `marmot_peer_pq_key_alert_list_free`.
+List the peer key alerts on this device, the earliest first; blocks on the account worker without network I/O. Each `MarmotPeerPqKeyAlert` names a peer account seen with a post-quantum key outside those this device pinned for it (every key seen on first contact, and each confirmed since), or with none while pinned. `source` is a `MarmotPeerPqKeyAlertSource` discriminant carried as `uint32_t`: `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_KEY_PACKAGE` (not used to invite), `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_WELCOME` (`marmot_accept_group_invite` fails with `MARMOT_STATUS_PEER_PQ_KEY_UNCONFIRMED` until confirmed) or `MARMOT_PEER_PQ_KEY_ALERT_SOURCE_COMMIT` (another member added or replaced the leaf). Key hashes are SHA-256 in lowercase hex; `observed_pq_key_hash_hex` is NULL when no proof was carried, and `group_id_hex` and `has_leaf_index`/`leaf_index` are unset for a KeyPackage. Re-read on `MARMOT_EVENT_PEER_PQ_KEY_ALERTS_CHANGED`. Free the list with `marmot_peer_pq_key_alert_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotpeer_pq_key_alerts)
 

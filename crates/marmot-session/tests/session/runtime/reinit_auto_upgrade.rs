@@ -356,10 +356,28 @@ mod reinit_auto_upgrade {
                 bob_admin,
                 bob_takes_trees_by_reference,
                 V3Accounts::default(),
+                b"bob",
             )
             .await
         }
 
+        /// A chat holding only Alice's account: her first device and, in the
+        /// `bob` seat, her second device, both admins as admin rights are her
+        /// account's. Both devices are configured for `suites`.
+        async fn note_to_self(suites: &[u16], tiers: ReInitAutoUpgradeTiers) -> Self {
+            Self::open(
+                suites,
+                suites,
+                tiers,
+                false,
+                false,
+                V3Accounts::default(),
+                b"alice",
+            )
+            .await
+        }
+
+        /// The device in the `bob` seat belongs to `bob_account`.
         async fn open(
             alice_suites: &[u16],
             bob_suites: &[u16],
@@ -367,6 +385,7 @@ mod reinit_auto_upgrade {
             bob_admin: bool,
             bob_takes_trees_by_reference: bool,
             v3: V3Accounts,
+            bob_account: &[u8],
         ) -> Self {
             let dir = relaxed_storage_dir().unwrap();
             let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
@@ -390,7 +409,7 @@ mod reinit_auto_upgrade {
             let mut bob = AccountDeviceSession::open(reinit_config(
                 dir.path().join("bob.sqlite"),
                 &key,
-                b"bob",
+                bob_account,
                 bob_suites,
                 bob_clock.clone(),
                 bob_takes_trees_by_reference,
@@ -546,7 +565,7 @@ mod reinit_auto_upgrade {
             direct_messages: true,
             multi_member_groups: false,
         };
-        ReInitFixture::open(&suites, &suites, tiers, false, false, v3).await
+        ReInitFixture::open(&suites, &suites, tiers, false, false, v3, b"bob").await
     }
 
     /// [`settle_upgrade`] of an [`upgradable_direct_message`] whose accounts
@@ -751,8 +770,7 @@ mod reinit_auto_upgrade {
     /// one successor from its Welcome.
     #[tokio::test]
     async fn co_admins_committing_at_once_settle_on_one_successor() {
-        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
-        let mut fixture = ReInitFixture::direct_message_with_admins(
+        let fixture = ReInitFixture::direct_message_with_admins(
             &BOTH_SUITES,
             &BOTH_SUITES,
             ReInitAutoUpgradeTiers::all(),
@@ -760,6 +778,14 @@ mod reinit_auto_upgrade {
             false,
         )
         .await;
+        co_admins_settle_on_one_successor(fixture).await;
+    }
+
+    /// Drive a group whose two devices are both admins through their
+    /// simultaneous `ReInit`s to the one successor both join, and return
+    /// it with the fixture.
+    async fn co_admins_settle_on_one_successor(mut fixture: ReInitFixture) -> (ReInitFixture, GroupId) {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
         let group_id = fixture.group_id.clone();
         let noticed = REINIT_START + REINIT_DELAY_SECS;
         fixture.recheck_at(noticed).await;
@@ -803,7 +829,9 @@ mod reinit_auto_upgrade {
         // Only the winner owes Phase 2; the other admin joins its successor.
         let alice_id = fixture.alice.runtime.session().self_id();
         let bob_id = fixture.bob.runtime.session().self_id();
-        let alice_won = tombstones[0].primary_creator == alice_id;
+        // By leaf, not account: both devices may hold one account.
+        let alice_won = tombstones[0].local_was_committer_leaf;
+        assert_ne!(alice_won, tombstones[1].local_was_committer_leaf);
         let (before_to_bob, before_to_alice) =
             (fixture.alice.welcomes_to(&bob_id), fixture.bob.welcomes_to(&alice_id));
         fixture.run_at(answered + REINIT_DELAY_SECS + 1).await;
@@ -824,6 +852,221 @@ mod reinit_auto_upgrade {
         });
         let joined = loser.join(welcome.expect("the G_new Welcome")).await;
         assert_eq!(joined, tombstones[0].new_group_id);
+        (fixture, joined)
+    }
+
+    /// A chat holding only one account's devices (notes to self)
+    /// upgrades like any other. Both devices are admins through their
+    /// account, so each asks the other for an offer and both commit at one
+    /// epoch; convergence keeps one `ReInit`, and the other device joins its
+    /// successor from the Welcome addressed to their own account.
+    #[tokio::test]
+    async fn a_note_to_self_across_one_accounts_devices_upgrades() {
+        let fixture = ReInitFixture::note_to_self(&BOTH_SUITES, ReInitAutoUpgradeTiers::all()).await;
+        let (fixture, successor) = co_admins_settle_on_one_successor(fixture).await;
+        for device in [&fixture.alice, &fixture.bob] {
+            assert_eq!(
+                device.runtime.session().group_ciphersuite_id(&successor).unwrap(),
+                REINIT_PQ_SUITE
+            );
+        }
+    }
+
+    /// A note to self on one device, made before the post-quantum gate was
+    /// on, upgrades once its leaf refreshes. With no other leaf to offer,
+    /// the device commits the `ReInit` a delay after it notices, with no
+    /// request, and creates the successor alone.
+    #[tokio::test]
+    async fn a_note_to_self_on_one_device_upgrades_without_a_request() {
+        let (_dir, mut device, group_id) = solo_group(Vec::new()).await;
+        device.refresh_leaf(&group_id).await;
+        let noticed = REINIT_START + 2 * REINIT_DELAY_SECS;
+        device.recheck_at(noticed).await;
+        let schedule = device.reinit.schedule(&group_id).expect("scheduled");
+        assert_eq!(schedule.step, ReInitAutoUpgradeStep::Commit);
+        assert_eq!(schedule.request, None);
+        assert_eq!(schedule.due_at, Timestamp(noticed + REINIT_DELAY_SECS));
+
+        device.run_at(noticed + REINIT_DELAY_SECS).await;
+        let maintenance = device
+            .reinit
+            .runtime
+            .session()
+            .group_maintenance(&group_id)
+            .unwrap()
+            .unwrap();
+        assert!(maintenance.reinit_request.is_some(), "the ReInit is committed");
+        assert!(
+            device.reinit.take_new().iter().all(|message| !matches!(
+                message.envelope,
+                TransportEnvelope::Welcome { .. }
+            )),
+            "and nothing but the Commit went out"
+        );
+        device.reinit.settle(&group_id).await;
+        let tombstone = device
+            .reinit
+            .runtime
+            .group_record(&group_id)
+            .unwrap()
+            .reinitialized
+            .expect("settled Reinitialized");
+        device.run_at(noticed + REINIT_DELAY_SECS + 1).await;
+        let session = device.reinit.runtime.session();
+        assert!(session.reinit_phase2_owed_group_ids().unwrap().is_empty());
+        assert_eq!(
+            session.group_ciphersuite_id(&tombstone.new_group_id).unwrap(),
+            REINIT_PQ_SUITE
+        );
+    }
+
+    /// The account's device group (`0x800e`) holds one account too, but is
+    /// never upgraded: the engine refuses its `ReInit`, so no tier may
+    /// schedule one, however ready its leaves.
+    #[tokio::test]
+    async fn the_device_group_is_never_scheduled() {
+        use cgka_traits::app_components::{
+            DEVICE_ROSTER_COMPONENT_ID, DeviceRosterV1, encode_device_roster_v1,
+        };
+        let roster = AppComponentData {
+            component_id: DEVICE_ROSTER_COMPONENT_ID,
+            data: encode_device_roster_v1(&DeviceRosterV1::default()).unwrap(),
+        };
+        let (_dir, mut device, group_id) = solo_group(vec![roster]).await;
+        assert!(
+            device
+                .reinit
+                .runtime
+                .group_record(&group_id)
+                .unwrap()
+                .required_capabilities
+                .app_components
+                .contains(DEVICE_ROSTER_COMPONENT_ID),
+            "a device group"
+        );
+        device.refresh_leaf(&group_id).await;
+        device.recheck_at(REINIT_START + 2 * REINIT_DELAY_SECS).await;
+        device.run_at(REINIT_START + 10 * REINIT_DELAY_SECS).await;
+        assert_eq!(device.reinit.schedule(&group_id), None);
+        assert_eq!(
+            device
+                .reinit
+                .runtime
+                .session()
+                .group_maintenance(&group_id)
+                .unwrap()
+                .and_then(|state| state.reinit_request),
+            None
+        );
+    }
+
+    /// One device of Alice's, alone in a group it created.
+    struct SoloDevice {
+        reinit: ReInitDevice,
+        wall: Arc<TestWallClock>,
+        monotonic: Arc<TestMonotonicClock>,
+    }
+
+    impl SoloDevice {
+        async fn recheck_at(&mut self, wall: u64) {
+            let elapsed = self.monotonic.elapsed() + Duration::from_secs(10 * 60);
+            self.monotonic
+                .set_millis(u64::try_from(elapsed.as_millis()).unwrap());
+            self.run_at(wall).await;
+        }
+
+        async fn run_at(&mut self, wall: u64) {
+            self.wall.set(wall);
+            self.reinit.runtime.run_due_maintenance().await.unwrap();
+        }
+
+        /// Refresh this device's leaf in `group_id` to advertise the
+        /// post-quantum gate: maintenance queues the self-update, which
+        /// goes out after its jitter.
+        async fn refresh_leaf(&mut self, group_id: &GroupId) {
+            let before = self.reinit.runtime.session().epoch(group_id).unwrap();
+            self.recheck_at(REINIT_START).await;
+            self.run_at(REINIT_START + REINIT_DELAY_SECS).await;
+            let after = self.reinit.runtime.session().epoch(group_id).unwrap();
+            assert_eq!(after.0, before.0 + 1, "the leaf refreshed");
+            assert_eq!(self.reinit.schedule(group_id), None);
+        }
+    }
+
+    /// Alice alone in a group with `app_components`, on a device configured
+    /// for [`BOTH_SUITES`] with every tier on that, like every MDK device,
+    /// supports the device roster.
+    async fn solo_group(
+        app_components: Vec<AppComponentData>,
+    ) -> (tempfile::TempDir, SoloDevice, GroupId) {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
+        let convergence = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+            0,
+            unix_now() * 1_000,
+        ));
+        // Made while the post-quantum gate was off: a leaf with neither
+        // `0x0020` nor `0x8010`.
+        let config = |suites: &[u16], reinit: bool| {
+            let mut components = default_group_components();
+            components.insert(cgka_traits::app_components::DEVICE_ROSTER_COMPONENT_ID);
+            if reinit {
+                components.insert(cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID);
+            }
+            reinit_config(
+                dir.path().join("alice.sqlite"),
+                &key,
+                b"alice",
+                suites,
+                convergence.clone(),
+                false,
+                false,
+            )
+            .supported_app_components(components)
+        };
+        let mut session =
+            AccountDeviceSession::open(config(&[DEFAULT_CIPHERSUITE_ID], false)).unwrap();
+        let created = session
+            .create_group(CreateGroupRequest {
+                name: "notes".into(),
+                description: String::new(),
+                members: Vec::new(),
+                required_features: Vec::new(),
+                app_components,
+                initial_admins: Vec::new(),
+            })
+            .await
+            .unwrap();
+        for work in created.effects.publish {
+            if let PublishWork::GroupCreated { pending, .. } = work {
+                session.confirm_published(pending).await.unwrap();
+            }
+        }
+        drop(session);
+        // The gate turns on.
+        let session = AccountDeviceSession::open(config(&BOTH_SUITES, true)).unwrap();
+        let group_id = created.group_id;
+        let wall = Arc::new(TestWallClock::new(REINIT_START));
+        let monotonic = Arc::new(TestMonotonicClock::default());
+        let peers = vec![session.self_id()];
+        let reinit = ReInitDevice::open(
+            session,
+            convergence,
+            &group_id,
+            wall.clone(),
+            monotonic.clone(),
+            ReInitAutoUpgradeTiers::all(),
+            &peers,
+        );
+        (
+            dir,
+            SoloDevice {
+                reinit,
+                wall,
+                monotonic,
+            },
+            group_id,
+        )
     }
 
     /// Run Alice's and Bob's passes well past every delay and assert Alice

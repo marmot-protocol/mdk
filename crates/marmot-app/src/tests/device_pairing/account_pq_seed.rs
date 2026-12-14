@@ -197,6 +197,20 @@ async fn a_classical_device_group_never_carries_the_account_seed() {
         phone.client.account_pq_seed.next_due().is_none(),
         "no seed went out to repeat"
     );
+    // The security status shows the classical suite and the two keys apart.
+    let status = phone.client.device_security_status().unwrap();
+    let device_group = status.device_group.unwrap();
+    assert_eq!(
+        (device_group.ciphersuite, device_group.post_quantum),
+        (SUITE, false)
+    );
+    let mut keys: Vec<_> = device_group
+        .devices
+        .into_iter()
+        .map(|device| device.account_pq_key_hash_hex.unwrap())
+        .collect();
+    keys.dedup();
+    assert_eq!(keys.len(), 2, "each device keeps its own key");
     let seed = stored_seed(&phone);
     send_seed_message(&mut phone, &group, seed_content(&laptop, &seed)).await;
     laptop.step(&relay).await;
@@ -408,6 +422,98 @@ mod post_quantum {
             alice_leaf_keys(&bob),
             [true, true],
             "Bob sees the account's key on both of Alice's devices"
+        );
+    }
+
+    /// The security status lets a user check a post-quantum device group by
+    /// eye (marmot#562). Both devices name the same `0x0020` group and its
+    /// required components and read the same verified key on each leaf: the
+    /// laptop's own until it refreshes its leaf. Once the laptop takes the
+    /// phone's seed, its own key and both published KeyPackage slots show the
+    /// account key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_security_status_shows_each_leaf_key_and_the_taken_account_key() {
+        use cgka_traits::app_components::{
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, pq_pubkey_hash,
+        };
+
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let hash = |key: [u8; ML_DSA_44_PUBLIC_KEY_LEN]| Some(hex::encode(pq_pubkey_hash(&key)));
+        let account_key = hash(own_pq_key(&phone, PQ_SUITE));
+        let laptop_key = hash(own_pq_key(&laptop, PQ_SUITE));
+        assert_ne!(laptop_key, account_key);
+        // Each device's leaf key by slot, from `device`'s status.
+        let leaf_keys = |device: &mut Device| -> BTreeMap<String, Option<String>> {
+            let status = device.client.device_security_status().unwrap();
+            let device_group = status.device_group.unwrap();
+            assert_eq!(device_group.group_id_hex, hex::encode(group.as_slice()));
+            assert_eq!(device_group.ciphersuite, PQ_SUITE);
+            assert!(device_group.post_quantum);
+            for component in [
+                ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+                DEVICE_ROSTER_COMPONENT_ID,
+            ] {
+                assert!(
+                    device_group.required_app_components.contains(&component),
+                    "{component:#06x}"
+                );
+            }
+            device_group
+                .devices
+                .into_iter()
+                .map(|entry| {
+                    assert_eq!(entry.is_this_device, entry.slot_id_hex == device.slot_hex());
+                    (entry.slot_id_hex, entry.account_pq_key_hash_hex)
+                })
+                .collect()
+        };
+        let expected = BTreeMap::from([
+            (phone.slot_hex(), account_key.clone()),
+            (laptop.slot_hex(), laptop_key.clone()),
+        ]);
+        assert_eq!(leaf_keys(&mut phone), expected);
+        assert_eq!(leaf_keys(&mut laptop), expected);
+        assert_eq!(
+            laptop
+                .client
+                .device_security_status()
+                .unwrap()
+                .account_pq_key_hash_hex,
+            laptop_key
+        );
+
+        passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
+        let status = laptop.client.device_security_status().unwrap();
+        assert_eq!(status.account_pq_key_hash_hex, account_key);
+        let slots: Vec<_> = status
+            .key_package_slots
+            .iter()
+            .map(|slot| {
+                (
+                    slot.ciphersuite,
+                    slot.primary,
+                    slot.published,
+                    slot.account_pq_key_hash_hex.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                (
+                    cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                    true,
+                    true,
+                    account_key.clone()
+                ),
+                (PQ_SUITE, false, true, account_key.clone()),
+            ]
+        );
+        assert_eq!(
+            status.key_package_slots[0].slot_id_hex.as_deref(),
+            Some(laptop.slot_hex().as_str())
         );
     }
 

@@ -1,16 +1,18 @@
 //! Automatic `ReInit` ciphersuite upgrade through the public app runtime
-//! (mdk#3976 PR 2.3c-2): a 1:1 direct message and a three-member group move
-//! from `0x0001` to the post-quantum `0x0020` on their own once every device
-//! has the post-quantum gate (#3973) on. Real local relay, one participant
-//! process and SQLCipher database each, public commands and projections only.
+//! (mdk#3976 PR 2.3c-2): a 1:1 direct message, Alice's notes to self and a
+//! three-member group move from `0x0001` to the post-quantum `0x0020` on
+//! their own once every device has the post-quantum gate (#3973) on. Real
+//! local relay, one participant process and SQLCipher database each, public
+//! commands and projections only.
 //!
 //! Alice and Carol turn the gate on first and Bob last, as a fleet updates.
 //! Each device's first maintenance pass after it opens reads every group's
 //! readiness, so the admins reopen to notice Bob's refreshed leaves. With
-//! the multi-member tier off only the direct message upgrades; once both
-//! co-admins reopen with MDK's default tiers (both on since mdk#4199), their passes
-//! run at the same instant and the group settles on one successor. Real sockets cannot make both admins
-//! commit at one epoch, so a run may have one committer; marmot-session's
+//! the multi-member tier off only the direct message and the notes to self
+//! (in the direct-message tier) upgrade; once both co-admins reopen with
+//! MDK's default tiers (both on since mdk#4199), their passes run at the same
+//! instant and the group settles on one successor. Real sockets cannot make
+//! both admins commit at one epoch, so a run may have one committer; marmot-session's
 //! `co_admins_committing_at_once_settle_on_one_successor` owns that race. The
 //! `ReInit` requests and offers
 //! (kinds 462 and 463) never show in a chat list, an unread count or a
@@ -22,7 +24,8 @@
 use std::{collections::BTreeSet, error::Error, path::Path, time::Duration};
 
 use cgka_conformance_simulator::{
-    AppRuntimeHarness, ConvergenceSubject, SubjectCreateGroup, SubjectSendApplication,
+    AppRuntimeHarness, ConvergenceSubject, SubjectCreateGroup, SubjectSelfUpdate,
+    SubjectSendApplication,
 };
 use cgka_traits::GroupId;
 use cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID;
@@ -228,9 +231,31 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         multi_member_groups: false,
     };
 
+    // Alice's notes to self, made while every device is on 0x0001: a chat of
+    // one account, in the direct-message tier.
+    let alone = labels(&["alice"]);
+    let notes = create_group(subject, "notes", &[], &alone).await?;
+    send(subject, "notes", "alice", "notes before the upgrade").await?;
+    let notes_epoch = states(subject, &notes, &alone).await?[0].epoch;
+
     // Alice and Carol run with the gate on; Bob still on 0x0001 only, so
-    // both chats are created on 0x0001.
-    subject.reopen_post_quantum("alice", direct_only).await?;
+    // both chats are created on 0x0001. Alice has no tier on yet, so her
+    // notes stay on 0x0001 until every chat list is read below.
+    subject
+        .reopen_post_quantum("alice", ReInitAutoUpgradeTiers::default())
+        .await?;
+    // Her leaf in the notes refreshes too. A chat she made gives her no
+    // post-join update to carry it, and the refresh her maintenance would
+    // queue waits a periodic jitter of up to 15 minutes, so a manual
+    // self-update, queued before her first pass, stands in for it.
+    subject.select_scenario_group("notes", false)?;
+    subject
+        .self_update(SubjectSelfUpdate {
+            action_id: "notes-leaf-refresh",
+            client: "alice",
+            pending: "notes-leaf-refresh",
+        })
+        .await?;
     subject.reopen_post_quantum("carol", direct_only).await?;
     let direct = create_group(subject, "direct", &labels(&["bob"]), &labels(&["alice"])).await?;
     let group = create_group(
@@ -254,11 +279,12 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         subject.catch_up(&everyone).await?;
         if leaves_settled(subject, &direct, &pair, direct_epoch).await?
             && leaves_settled(subject, &group, &everyone, group_epoch).await?
+            && leaves_settled(subject, &notes, &alone, notes_epoch).await?
         {
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("Bob's leaves did not refresh in both chats".into());
+            return Err("the post-quantum leaves did not refresh in every chat".into());
         }
     }
     let before = chat_lists(subject, &everyone).await?;
@@ -269,6 +295,8 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     subject.reopen_post_quantum("alice", direct_only).await?;
     let direct_head =
         until_upgraded(subject, &direct, &pair, &[], out, "direct-upgraded.json").await?;
+    let notes_head =
+        until_upgraded(subject, &notes, &alone, &[], out, "notes-upgraded.json").await?;
     let group_states = states(subject, &group, &everyone).await?;
     assert!(
         group_states
@@ -310,10 +338,10 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
             .iter()
             .map(|row| row["group_id_hex"].as_str().unwrap().to_owned())
             .collect::<BTreeSet<_>>();
-        let expected = if member == "carol" {
-            BTreeSet::from([group_head.clone()])
-        } else {
-            BTreeSet::from([direct_head.clone(), group_head.clone()])
+        let expected = match member.as_str() {
+            "carol" => BTreeSet::from([group_head.clone()]),
+            "bob" => BTreeSet::from([direct_head.clone(), group_head.clone()]),
+            _ => BTreeSet::from([direct_head.clone(), group_head.clone(), notes_head.clone()]),
         };
         assert_eq!(ids, expected, "{member}'s chat list");
         let strip = |rows: &serde_json::Value| {
@@ -336,8 +364,8 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
             strip(&before[member]),
             "{member}'s previews and unread counts"
         );
-        for (chat, original) in [("direct", &direct), ("group", &group)] {
-            if chat == "direct" && member == "carol" {
+        for (chat, original) in [("direct", &direct), ("group", &group), ("notes", &notes)] {
+            if (chat == "direct" && member == "carol") || (chat == "notes" && member != "alice") {
                 continue;
             }
             let kinds = subject.probe(member)?.message_kinds(original).await?;
@@ -349,15 +377,19 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
         }
     }
 
-    // Both chats carry on in their successors.
+    // Every chat carries on in its successor.
     send(subject, "direct", "bob", "direct after the upgrade").await?;
     send(subject, "group", "bob", "group after the upgrade").await?;
+    send(subject, "notes", "alice", "notes after the upgrade").await?;
     let deadline = tokio::time::Instant::now() + SETTLEMENT;
     loop {
         subject.catch_up(&everyone).await?;
         let mut delivered = true;
-        for (chat, original, members) in [("direct", &direct, &pair), ("group", &group, &everyone)]
-        {
+        for (chat, original, members) in [
+            ("direct", &direct, &pair),
+            ("group", &group, &everyone),
+            ("notes", &notes, &alone),
+        ] {
             for member in members.iter() {
                 let (_, texts) = subject.probe(member)?.chat_view(original, None).await?;
                 delivered &= texts.contains(&format!("{chat} after the upgrade"));

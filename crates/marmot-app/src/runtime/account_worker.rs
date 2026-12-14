@@ -679,6 +679,9 @@ pub(crate) enum AccountWorkerCommand {
     ChatsClosedToLinkedDevices {
         respond: ReadReply<Result<Vec<crate::ChatClosedToLinkedDevices>, AppError>>,
     },
+    DeviceSecurityStatus {
+        respond: ReadReply<Result<crate::DeviceSecurityStatus, AppError>>,
+    },
     SignOutThroughSiblingsStep {
         respond: oneshot::Sender<Result<crate::client::sign_out::SiblingSignOut, AppError>>,
     },
@@ -1041,6 +1044,15 @@ pub(crate) enum AccountWorkerCommand {
     UnlinkDeviceForTest {
         respond: oneshot::Sender<Result<(), AppError>>,
     },
+    /// End `old` in a seeded `ReInit` that `new` replaces and stitch it, as
+    /// the tests' `record_and_stitch_reinit` does on a client, on the
+    /// worker's own client so its published read state follows.
+    #[cfg(test)]
+    ReInitForTest {
+        old: GroupId,
+        new: GroupId,
+        respond: oneshot::Sender<Result<(), AppError>>,
+    },
     /// Run maintenance once, so it checks every live group's components,
     /// then hold every group's component recheck overdue: the session's
     /// monotonic clock jumps an hour on, and each later run fails before
@@ -1094,6 +1106,7 @@ impl AccountWorkerCommand {
                 | Self::PeerPqKeyAlerts { .. }
                 | Self::RemovedDeviceLeftoverChats { .. }
                 | Self::ChatsClosedToLinkedDevices { .. }
+                | Self::DeviceSecurityStatus { .. }
                 | Self::BackupRestoreStatus { .. }
                 | Self::WatchBackupRestore { .. }
                 | Self::HistoryImportProvenance { .. }
@@ -7857,6 +7870,23 @@ fn account_worker_command_future<'a>(
             })
         }
         #[cfg(test)]
+        AccountWorkerCommand::ReInitForTest { old, new, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client
+                    .app
+                    .account_storage(&client.state.label)
+                    .and_then(|storage| {
+                        client.mark_read_state_groups_dirty([&old, &new]);
+                        crate::tests::reinit_continuity::record_reinit(
+                            &storage, &old, &new, 0x0020,
+                        );
+                        client.stitch_reinit_continuity_and_sync().map(drop)
+                    });
+                let _ = reply(respond, result, client);
+                true
+            })
+        }
+        #[cfg(test)]
         AccountWorkerCommand::OverdueComponentRecheckForTest { respond } => {
             crate::client::boxed(move || async move {
                 let result = overdue_component_recheck_for_test(client).await;
@@ -9089,6 +9119,18 @@ fn account_worker_command_future<'a>(
                     storage_permit.as_ref(),
                     respond,
                     client.chats_closed_to_linked_devices(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::DeviceSecurityStatus { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.device_security_status(),
                     client,
                 );
                 true

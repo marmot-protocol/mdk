@@ -167,8 +167,8 @@ pub enum AppError {
     #[error("group invite is not pending")]
     GroupInviteNotPending,
     /// A peer account in the invited group, or a KeyPackage selected to
-    /// invite one, shows another post-quantum key than the one this device
-    /// pinned for it, or none while pinned (mdk#4157). The user confirms the
+    /// invite one, shows a post-quantum key outside those this device pinned
+    /// for it, or none while pinned (mdk#4157). The user confirms the
     /// key from the peer key alerts before trying again; an invite stays
     /// pending.
     #[error("a peer's post-quantum key changed and is not yet confirmed")]

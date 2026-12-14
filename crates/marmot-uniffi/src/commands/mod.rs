@@ -13,6 +13,7 @@ mod backups;
 mod chat_list;
 mod compromise_warning;
 mod device_link;
+mod device_security;
 mod directory;
 mod draft;
 mod emoji_set;

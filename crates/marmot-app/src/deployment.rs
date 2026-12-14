@@ -100,15 +100,20 @@ mod white_noise {
     /// The operated relays' strfry `events.maxEventSize`, which their NIP-11
     /// documents do not advertise.
     pub(super) const OPERATED_RELAY_MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
-    /// White Noise's push servers' `marmot-push-v2` keys: staging only. Only
-    /// staging builds register with the staging server, so production builds
-    /// still have no key and stay classical until the production server
-    /// serves push v2.
-    pub(super) const PUSH_SERVER_KEMS: &[(&str, &str, &str)] = &[(
-        "94186f72f66d09f94ca33599fda4b39cd8ac403769647658252dc48b8318f0c9",
-        STAGING_PUSH_SERVER_KEM_PK,
-        "ea65e141171a6db7",
-    )];
+    /// White Noise's push servers' `marmot-push-v2` keys: staging, then
+    /// production. Each build registers with one of them.
+    pub(super) const PUSH_SERVER_KEMS: &[(&str, &str, &str)] = &[
+        (
+            "94186f72f66d09f94ca33599fda4b39cd8ac403769647658252dc48b8318f0c9",
+            STAGING_PUSH_SERVER_KEM_PK,
+            "ea65e141171a6db7",
+        ),
+        (
+            "73a4996bd18de19f6ac5f6ad42f5f2671eba6e5b739ea9695f07b00b0693fc04",
+            PRODUCTION_PUSH_SERVER_KEM_PK,
+            "fb4f562a6e57f1a7",
+        ),
+    ];
     const STAGING_PUSH_SERVER_KEM_PK: &str = concat!(
         "e8c7315e16767837b0c11241272828d3a0b529d4b97bcb274dec93866746f603773dd24944ca9125629de5cac30d39c1",
         "c4a5b667ca801f53647d77cb5e4a5a1b68c94541a6dae62467cb4e9d62c4303c583a5c017494336996c5cc6659a39904",
@@ -136,6 +141,34 @@ mod white_noise {
         "2e7293e0a94176f3285169cd92632566e90ae22000e62b214abc35c5a7728eec23a3ec17671b48d2827bd7eaa2d3e8ca",
         "fd3101b0878709c5f00a1f634292dc82c7ab86f1461d36203bc33f7ff703197330cf45560b28a2ba49749720dc32c02c",
         "e0bf38127a3fc385541b60150d16a010",
+    );
+    const PRODUCTION_PUSH_SERVER_KEM_PK: &str = concat!(
+        "78b3a6f832060b9c7bfb16c27cc8715604098932bd48e56f9c823933e442eb179e471161a79854a89a11dd0876447924",
+        "8ea50ee1c09fe10467b3560fc63172609175ab58bdfada3ce03532d8337266d78afb32c6f029490958493ff1b735ea9c",
+        "70413c9e926eaaf3c3f760b4bf836dbe98ca407b2af37b9da3dacf6bf0a19670744ed50d6d667e760704655a5f1e210f",
+        "05a96ca443924e86ae62e612b93abdb9661306a41b26a033c7b10f63ab1b9852b577b3058b0c50b9e3ba58796bb6448f",
+        "7b34c986e37ef65036f3008b3cb0791aba3a81cbb5436a87830a8a8f75947e4899a7f4ce1c24272649c733431753a424",
+        "8f3660a2d7a1c821c8ec652ea9044ce3104d96f2be5473ac89d145afe21d6669a304360905026bab8868f4cac0900c96",
+        "573c7b25b16968389c5035732639a762e435c45c4e2e0c61f19bb59b729316f08c3f6abccd16911c3886a0a49d108325",
+        "1546143ab5a6b4483975a293f2058e1e7a85421a94c1e27a9e246f8514baa8221d8ab85a50c1af23c3c4e687b82d5553",
+        "fbd310f387a8a6257cc6464c2294b5dbd707cba59c93001010a0c7f34924b882c9d5cb6846ea7da1762348c88b5f3011",
+        "0bc86587a0a67c7a20070a0e8c278012b1ba0339c76b458b7d4676f5a53a1642cf61ac55cdc42809a74800a467e7460d",
+        "109703ad526ef9973a389956678320edab0c7bc38357eac21af102c696018a3a88f9a98bced507b99578120579150365",
+        "3291367efa761691aa76241cce8218c6a526a2f02fe744a6102814c236357da848239747ce727a9f0747b762c0d24b02",
+        "e523b38a32a1873c23ef16b8f3d9b71d083aa88155f9368520d8b9df01c9f318c7c7a7b19c7790c8550b0d061bc8d4c3",
+        "4fa020943a3ecfb98009275c8a5177e855b95b9a7c9be967b53c2f0d651ded90abd45277e6162b7a270765800310cc6e",
+        "f6635a23e2c4c14a2abb74949069b0ad7b41788176047046d88a699038bb34b55763f75d4fd9911dc4c52551279fc884",
+        "f6e19ac689a1c6aa7e90e2563daa4320e56af3864da2a58803b026aa03cdc5bac5d335aea02cc8d762bfc927a994d070",
+        "3d2825e11a3b72ea70935ac465215f23e5bf8078420e5377e296480af12920621b68f54facc16ea8b4294eacc3371832",
+        "f15ccf8be8bfecf6babd22469d107ddec5c71d639392d53a2a174fab6770095668c8f05beca187f30b420352b0191855",
+        "86774c11cb5db5bb0ce820ac7d4240e58a4df7297b78c65cb611b66aa377f5723c89273cd06471d3788cdbc25d9b394a",
+        "feba4549dc200c9a0250b7381d79883940c56d08146d853871392516d87755603eee15b3887575dd4b0351392996db27",
+        "09552bf2e02c68b5cdd9c487fcbc4fa363b83307be5a9421377121252914c94a5c7cf52c8a5522dee97666382682aca7",
+        "ae170efe6333dad45c86310c62d859edcc644a4344fd481954686b21e5660593b4a1c13738f14198e7c0d7e2cb7c7a1c",
+        "4f70643499bdd88171db243d00b4a44c642f1633b093e556ab576fbfea45199474b6501590c43e459801490448868bab",
+        "ae676db4301011e3b708fc178d4a9909c78f3b677769ea3a3a4ac28cf7c86685a2536b5c329246e40a3e81dbcf9cd171",
+        "1b19e5be4dc6a29c6a7d03d0e3dae2b872226f7cae584b4afc087e5fa1ddf7f9a326b6600b9c82f1279ef612170cad28",
+        "4fb0ae70d5d909a38b74aed7c9aeb95e",
     );
 }
 
@@ -432,7 +465,7 @@ mod tests {
                 },
             ]
         );
-        // Staging's key only, until the production server serves push v2.
+        // Staging's and production's keys.
         let servers: Vec<_> = deployment
             .push_server_kems
             .iter()
@@ -445,8 +478,13 @@ mod tests {
             .collect();
         assert_eq!(
             servers,
-            [(STAGING_PUSH_SERVER, "ea65e141171a6db7")],
-            "the production server is not listed before it serves push v2"
+            [
+                (STAGING_PUSH_SERVER, "ea65e141171a6db7"),
+                (
+                    "73a4996bd18de19f6ac5f6ad42f5f2671eba6e5b739ea9695f07b00b0693fc04",
+                    "fb4f562a6e57f1a7"
+                ),
+            ]
         );
         // Normalizing keeps every key, so each matches its published key id.
         assert_eq!(deployment.clone().normalize(), deployment);
