@@ -9921,6 +9921,8 @@ fn devices_link_across_daemon_commands_at_production_timing() {
                 group["ciphersuite"],
                 statuses[0]["device_group"]["ciphersuite"]
             );
+            // The shipped default founds a device group post-quantum only.
+            assert_eq!(group["ciphersuite"], 0x0020);
             let mut slots: Vec<_> = group["devices"]
                 .as_array()
                 .unwrap()
@@ -9948,7 +9950,9 @@ fn devices_link_across_daemon_commands_at_production_timing() {
         assert!(plain_status.status.success(), "plain status should succeed");
         let plain_status = String::from_utf8(plain_status.stdout).unwrap();
         assert!(
-            plain_status.contains(&format!("device group {group_id}: suite 0x")),
+            plain_status.contains(&format!(
+                "device group {group_id}: suite 0x0020 (post-quantum)"
+            )),
             "plain status names the device group"
         );
         assert!(plain_status.contains("key package 0x0001 (primary): published"));
