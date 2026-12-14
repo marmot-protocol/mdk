@@ -229,7 +229,9 @@ sweep peels. `Engine::retry_deferred_peels` offers those contexts to every retai
   it runs past the deadline. Return pending only at complete operation boundaries; never cancel a snapshot
   guard or advance a partially tried generation.
 - Historical anchor peel contexts live in `DeferredPeelGroupState::past_peel_contexts`, shared by live ingest, the
-  sweep and `replay_buffered_messages`. Canonical changes drop them; candidate-generation turnover alone does not.
+  sweep and `replay_buffered_messages`. Canonical changes and generation moves only demote them; a demoted entry is
+  reused once `MessageStorage::group_snapshot_fingerprint` shows its anchor bytes unchanged, read with no write in
+  between. Candidate-generation turnover alone does not demote them.
   Reuse requires `StorageProvider::past_peel_context_generation`, covering MLS writes and snapshot replacement/pruning;
   opted-in backends capture and restore each missing anchor under an exclusive transaction/savepoint and stamp the
   cache before releasing it. Untracked backends keep uncached committing peels. Candidate replay may rebase existing

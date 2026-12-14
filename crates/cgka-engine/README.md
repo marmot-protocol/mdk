@@ -97,9 +97,12 @@ without a readable sibling tag establishes no new hold; later repair does not pr
 
 **Historical envelope recovery.** Live ingest, deferred sweeps, and confirmation replay share each group's
 retained-anchor exporter contexts. Fresh undecryptable envelopes derive each eligible context once while
-tracked state remains unchanged; every candidate still requires its own outer AEAD attempt. Canonical changes,
-snapshot replacement/pruning, and restart invalidate the memory-only cache. Cache size is bounded by retained
-anchors, and backends without `past_peel_context_generation` tracking do not reuse contexts across inputs.
+tracked state remains unchanged; every candidate still requires its own outer AEAD attempt. Canonical changes
+and other storage writes only demote cached contexts: one is reused once its anchor's stored bytes still match
+the snapshot fingerprint it was derived from, so a new epoch derives only its new anchor. Snapshot replacement
+changes that fingerprint, pruning drops the entry, and restart drops the memory-only cache. Cache size is bounded
+by retained anchors, and backends without `past_peel_context_generation` tracking do not reuse contexts across
+inputs.
 Tracking backends derive each missing context in a short exclusive transaction, restore live state, and publish
 the cache entry before another writer can change its source. A failed restore rolls that operation back without
 quarantining the group. Nontracking backends retain the uncached committing recovery path.
