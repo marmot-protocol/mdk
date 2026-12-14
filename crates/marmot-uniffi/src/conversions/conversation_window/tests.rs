@@ -69,6 +69,7 @@ async fn prepared_cache_keeps_snapshot_metadata_fresh_and_prunes_paged_rows() {
         .unwrap()
         .display_name = "new profile name".into();
     snapshot.presentation.messages[0].reactions.total_count += 1;
+    snapshot.presentation.messages[0].mentions_viewer = true;
     equivalent(cache.convert(&snapshot), (&snapshot).into());
     assert_eq!((cache.conversions, cache.parses), (3, 3));
     let selected = app
@@ -763,6 +764,7 @@ fn assert_conversation_debug_redacts(mut draft: SelectedMessageDraftFfi) {
         reply_author: Some("PRIVATE_REPLY_AUTHOR".into()),
         mentions: vec!["PRIVATE_MENTION".into()],
         mentions_truncated: true,
+        mentions_viewer: true,
         reply_mentions: vec!["PRIVATE_REPLY_MENTION".into()],
         reply_mentions_truncated: true,
         system: Some(system.clone()),
@@ -885,4 +887,26 @@ fn missing_open_anchor_choices_keep_their_valid_indices() {
         F::RecoveredPrevious,
         Some(0)
     );
+}
+
+#[test]
+fn conversation_mentions_viewer_survives_native_conversion() {
+    for mentions_viewer in [false, true] {
+        let refs = app::conversation_presentation::ConversationMessageReferences {
+            message_id_hex: "aa".repeat(32),
+            sender: Some("bb".repeat(32)),
+            reply_author: None,
+            mentions: vec!["cc".repeat(32)],
+            mentions_truncated: true,
+            mentions_viewer,
+            reply_mentions: vec![],
+            reply_mentions_truncated: false,
+            system: None,
+            reactions: Default::default(),
+        };
+        let native = ConversationMessageReferencesFfi::from(refs);
+        assert_eq!(native.mentions_viewer, mentions_viewer);
+        assert!(native.mentions_truncated);
+        assert_eq!(native.mentions, vec!["cc".repeat(32)]);
+    }
 }

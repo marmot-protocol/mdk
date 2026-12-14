@@ -68,6 +68,10 @@ pub struct ConversationMessageReferences {
     /// the bounded input scan ended. Does not prove additional mentions exist
     /// and must not drive a count or a client profile-fetch affordance.
     pub mentions_truncated: bool,
+    /// Whether this message mentions the viewing account under MDK's shared
+    /// mention classifier (protocol `p` tags and bounded inline mentions),
+    /// independently of the capped `mentions` display list and scan limit.
+    pub mentions_viewer: bool,
     /// Inline references in the returned reply body, using their own budget.
     pub reply_mentions: Vec<String>,
     /// Same conservative completeness meaning as `mentions_truncated`.
@@ -217,6 +221,7 @@ impl MarmotApp {
                 message,
                 &account.account_id_hex,
                 prepared.authenticated_system_content(index),
+                prepared.original_plaintext(index),
                 &mut ids,
             );
             messages.push(references);
@@ -439,6 +444,7 @@ fn message_references(
     message: &TimelineMessageRecord,
     viewer: &str,
     trusted: Option<&str>,
+    original_plaintext: Option<&str>,
     ids: &mut BTreeSet<String>,
 ) -> ConversationMessageReferences {
     let sender = reference(&message.sender, ids);
@@ -452,6 +458,13 @@ fn message_references(
         &message.tags,
         ids,
     );
+    let mentions_viewer = !message.deleted
+        && crate::notifications::message_text_mentions_account(
+            message.kind,
+            original_plaintext.unwrap_or(&message.plaintext),
+            &message.tags,
+            viewer,
+        );
     let (reply_mentions, reply_mentions_truncated) = message
         .reply_preview
         .as_ref()
@@ -519,6 +532,7 @@ fn message_references(
         reply_author,
         mentions,
         mentions_truncated,
+        mentions_viewer,
         reply_mentions,
         reply_mentions_truncated,
         system,
@@ -557,6 +571,7 @@ mod budget_tests {
             reply_author: Some(id.clone()),
             mentions: vec![id.clone(); MAX_CONVERSATION_MENTIONS],
             mentions_truncated: false,
+            mentions_viewer: true,
             reply_mentions: vec![id.clone(); MAX_CONVERSATION_MENTIONS],
             reply_mentions_truncated: false,
             system: Some(ConversationSystemReferences {
