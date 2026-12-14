@@ -266,6 +266,11 @@ pub enum MarmotStatus {
     /// while pinned. Confirm it from `marmot_peer_pq_key_alerts` before
     /// trying again; an invite stays pending.
     PeerPqKeyUnconfirmed = 138,
+    /// MDK refused a fetch for an account this account blocked (mdk#4230):
+    /// media from a blocked sender's message, or a blocked account's profile
+    /// picture. Nothing was dialed. Show a placeholder, not a failure; the
+    /// fetch works again once the account is unblocked.
+    HeldForBlockedAccount = 139,
 }
 
 thread_local! {
@@ -395,6 +400,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::MediaAttachmentRejected { .. } => MarmotStatus::MediaAttachmentRejected,
         MarmotKitError::MediaUnfetchable { .. } => MarmotStatus::MediaUnfetchable,
         MarmotKitError::MediaDownloadFailed { .. } => MarmotStatus::MediaDownloadFailed,
+        MarmotKitError::HeldForBlockedAccount => MarmotStatus::HeldForBlockedAccount,
         MarmotKitError::InvalidKeyPackageEvent { .. } => MarmotStatus::InvalidKeyPackageEvent,
         MarmotKitError::FollowListUnavailable => MarmotStatus::FollowListUnavailable,
         MarmotKitError::FollowListTooLarge => MarmotStatus::FollowListTooLarge,
@@ -591,6 +597,7 @@ mod tests {
             MarmotKitError::MediaDownloadFailed {
                 details: "d".into(),
             },
+            MarmotKitError::HeldForBlockedAccount,
             MarmotKitError::InvalidHex {
                 details: "d".into(),
             },
@@ -896,6 +903,10 @@ mod tests {
         assert_eq!(
             status_from_error(&MarmotKitError::PeerPqKeyUnconfirmed) as i32,
             138
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::HeldForBlockedAccount) as i32,
+            139
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

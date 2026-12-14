@@ -273,6 +273,47 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Whether this account blocked an author of a message in
+    /// `group_id_hex`'s chat (any `ReInit` hop) whose attachment history
+    /// names `ciphertext_sha256_hex` at `source_epoch` (mdk#4230). Attributes
+    /// a reference that arrives without its message. `None` when no hop
+    /// names it.
+    pub fn attachment_ciphertext_author_blocked(
+        &self,
+        group_id_hex: &str,
+        source_epoch: u64,
+        ciphertext_sha256_hex: &str,
+    ) -> Result<Option<bool>, StorageError> {
+        let epoch = crate::u64_to_i64(source_epoch)?;
+        let needle = format!(
+            "ciphertext_sha256 {}",
+            ciphertext_sha256_hex.to_ascii_lowercase()
+        );
+        self.connection.with_deferred_read_only(|conn| {
+            let mut found = None;
+            for hop in crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group_id_hex)?
+            {
+                let blocked: Option<bool> = conn
+                    .query_row_cached(
+                        "SELECT max(h.sender IN (SELECT public_key FROM user_blocks))
+                         FROM attachment_history h, json_each(
+                            CASE WHEN json_valid(h.slot_json) AND json_type(h.slot_json)='array'
+                            THEN h.slot_json ELSE '[]' END) e
+                         WHERE h.group_id_hex=?1 AND h.source_epoch=?2
+                           AND e.type='text' AND lower(e.value)=?3",
+                        rusqlite::params![hop, epoch, needle],
+                        |r| r.get(0),
+                    )
+                    .storage()?;
+                if blocked == Some(true) {
+                    return Ok(blocked);
+                }
+                found = found.max(blocked);
+            }
+            Ok(found)
+        })
+    }
+
     /// Cheap authoritative change signal, including after the final page.
     /// Compare for equality to discover changes, then use
     /// [`AttachmentHistoryVersion::requires_restart_since`] to distinguish an

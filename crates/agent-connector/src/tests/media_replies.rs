@@ -150,7 +150,7 @@ async fn check_media_reply(
     for (reference, (name, bytes)) in media.into_iter().zip(expected) {
         assert_eq!(reference.file_name.as_str(), *name);
         let downloaded = runtime
-            .download_media(account, group, reference)
+            .download_media(account, group, None, reference)
             .await
             .unwrap();
         assert_eq!(downloaded.plaintext.as_slice(), *bytes);
@@ -379,7 +379,7 @@ async fn media_replies_reach_recipient() {
             assert_eq!(reference.file_name, format!("{slot}.txt"));
             let downloaded = connector
                 .runtime
-                .download_media(&human.label, &group, reference)
+                .download_media(&human.label, &group, None, reference)
                 .await
                 .unwrap();
             assert_eq!(downloaded.plaintext, contents[slot]);
@@ -516,7 +516,12 @@ async fn media_replies_reach_recipient() {
     );
     let downloaded = connector
         .runtime
-        .download_media(&human.label, &group, media_refs(&standalone).remove(0))
+        .download_media(
+            &human.label,
+            &group,
+            None,
+            media_refs(&standalone).remove(0),
+        )
         .await
         .unwrap();
     assert_eq!(downloaded.plaintext, b"standalone attachment");

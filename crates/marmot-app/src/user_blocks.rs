@@ -181,6 +181,9 @@ impl MarmotApp {
             }
             drop(commit);
             if changed {
+                // An unblock releases avatar work the claim skipped while the
+                // account was blocked (mdk#4230); wake the pass to claim it.
+                app.inner.presentation_signals.wake_account(&label);
                 // The invalidation still runs if the async caller is cancelled.
                 if let Ok(version) = storage.chat_presentation_version() {
                     let _ = app.inner.presentation_signals.updates.send(

@@ -314,6 +314,12 @@ explicit admission uses the existing explicit limits. Permission-paused readmiss
 respects `max(now, retry_not_before)`. Cancelled/removed/failed/exhausted work requires
 its deliberate Retry or Download again action. Observation alone conveys no intent.
 
+Blocking an account hides its attachments, and a hidden source is `Unavailable` (mdk#4230). Every network attempt
+rechecks that: queued and automatic work is not claimed, a running transfer stops at its next check (within about a
+second) and dials nothing more, and an explicit request returns `Unavailable` without queuing. A tap does not override
+the block; unblocking makes the source visible again and its work resumes. Legacy `downloadMedia` takes the id of the
+message that carries the reference and fails with `HeldForBlockedAccount` while its sender is blocked.
+
 `attachmentDownloadPolicy` / `setAttachmentDownloadPolicy` read/write a durable per-account
 policy. In `NativeAutomatic` mode automatic acquisition defaults on: 2 GiB retained quota, 256 MiB free-disk reserve plus
 SQLite/WAL headroom, 64 MiB automatic ciphertext ceiling, one runtime-wide acquisition at a time.

@@ -872,6 +872,9 @@ pub(crate) enum AccountWorkerCommand {
     DownloadMedia {
         admission: OwnedSemaphorePermit,
         group_id: GroupId,
+        /// The message that carries `reference`, whose author MDK checks
+        /// against the block list right before dialing (mdk#4230).
+        message_id_hex: Option<String>,
         reference: Box<MediaAttachmentReference>,
         enqueued_at: Instant,
         respond: oneshot::Sender<Result<MediaDownloadResult, AppError>>,
@@ -9847,6 +9850,7 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::DownloadMedia {
             admission,
             group_id,
+            message_id_hex,
             reference,
             enqueued_at,
             respond,
@@ -9860,10 +9864,22 @@ fn account_worker_command_future<'a>(
             let permit = reserve_media_http(media_http);
             drop(admission);
             let preparation_started = PerformanceTimer::start();
-            match client
-                .prepare_encrypted_media_download(&group_id, *reference)
+            // The block list is read after preparation's awaits, right
+            // before the transfer starts (mdk#4230).
+            let prepared = match client
+                .prepare_encrypted_media_download(&group_id, (*reference).clone())
                 .await
             {
+                Ok(http) => client
+                    .ensure_media_author_not_blocked(
+                        &group_id,
+                        message_id_hex.as_deref(),
+                        &reference,
+                    )
+                    .map(|()| http),
+                Err(err) => Err(err),
+            };
+            match prepared {
                 Ok(http) => {
                     telemetry.record(
                         AppPerformanceOperation::MediaDownloadPreparation,

@@ -3186,6 +3186,7 @@ fn app_error(error: AppError) -> SubjectError {
             | Nip46Error::RequestNotFound => SubjectFailureCategory::ExpectedRefusal,
         },
         AppError::UserBlocked
+        | AppError::HeldForBlockedAccount
         | AppError::MessageDraftRevisionConflict
         | AppError::AttachmentModeRequired
         | AppError::AttachmentAccountSignedOut => SubjectFailureCategory::ExpectedRefusal,
