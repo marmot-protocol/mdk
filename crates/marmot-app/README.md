@@ -626,13 +626,14 @@ those endpoints in order. Encrypted group images use the deployment's `group_ima
 neutral default sets neither: new groups then carry no encrypted-media component and stay text-only, and setting or
 fetching a group image is refused. Nothing falls back to White Noise's servers.
 
-These endpoints are also the only hosts an invitation's ratchet tree is fetched from. When a Welcome carries its tree by
-reference, the recipient fetches the tree before the user accepts the invite, so MDK fetches it automatically only from
-the recipient's own deployment servers: an invite whose tree is on any other host, chosen by its sender or the group's
-admins, is dropped without contacting that host, and so never appears. Re-add and rejoin Welcomes follow the same rule,
-since the group a Welcome names is only its sender's claim until the tree arrives; a `ReInit` successor of a group the
-user accepted may use any locator, because only a member of that group can send it. Removing a server from this list
-stops invites into groups that still upload there.
+These endpoints are also the only hosts an invitation's ratchet tree is fetched from automatically. When a Welcome carries its tree by
+reference, the recipient would otherwise fetch the tree before the user accepts the invite, so MDK fetches it automatically only from
+the recipient's own deployment servers: an invite whose usable tree locators lie only on other hosts is persisted without contacting
+those hosts (and with the KeyPackage untouched) and surfaced via `pending_external_tree_invites`, where the host app can prompt for
+explicit consent before calling `accept_external_tree_invite` or `decline_external_tree_invite`. Re-add and rejoin Welcomes follow the
+same automatic rule, since the group a Welcome names is only its sender's claim until the tree arrives; a `ReInit` successor of a group
+the user accepted may use any locator, because only a member of that group can send it, and explicit `confirm_group_rejoin` stays
+unrestricted. Removing a server from this list moves invites into groups that still upload there onto the explicit consent path.
 
 The endpoint list is embedded in the signed `marmot.group.encrypted-media.v1` component. Changing application defaults
 does not rewrite existing group state. An active group admin can migrate an existing group with

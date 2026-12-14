@@ -367,6 +367,9 @@ impl AccountWorkerCommand {
             | Self::DismissExpiredInvitation { .. }
             | Self::ConfirmGroupRejoin { .. }
             | Self::DeclineGroupRejoin { .. }
+            | Self::PendingExternalTreeInvites { .. }
+            | Self::AcceptExternalTreeInvite { .. }
+            | Self::DeclineExternalTreeInvite { .. }
             | Self::SweepExpiredRetention { .. }
             | Self::NextRetentionSweepDue { .. }
             | Self::PendingWelcomeDeliveries { .. }

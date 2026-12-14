@@ -67,13 +67,14 @@ use crate::types::group::{
     MarmotAppGroupMemberIdsList, MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState,
     MarmotAppGroupRecord, MarmotAppInvitePlan, MarmotAppInvitePlanList,
     MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
-    MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotGroupAppComponent,
-    MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot,
-    MarmotGroupCreationResult, MarmotGroupDetails, MarmotGroupInviteDeclineResult,
-    MarmotGroupInviteResult, MarmotGroupManagementState, MarmotGroupMutationResult,
-    MarmotGroupPendingCommit, MarmotGroupRecoveryStatus, MarmotGroupRoster,
-    MarmotInitialGroupImage, MarmotInviteDeliveryList, MarmotInviteMembersResult,
-    MarmotInviteMembersWithPlanResult, MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef,
+    MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotExternalTreeInviteAcceptOutcome,
+    MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery,
+    MarmotGroupConversationSnapshot, MarmotGroupCreationResult, MarmotGroupDetails,
+    MarmotGroupInviteDeclineResult, MarmotGroupInviteResult, MarmotGroupManagementState,
+    MarmotGroupMutationResult, MarmotGroupPendingCommit, MarmotGroupRecoveryStatus,
+    MarmotGroupRoster, MarmotInitialGroupImage, MarmotInviteDeliveryList,
+    MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
+    MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingExternalTreeInviteList,
     MarmotPendingWelcomeDeliveryList, MarmotPreparedGroupImageUpload,
     MarmotPreparedGroupImageUploadList,
 };
@@ -857,6 +858,24 @@ c_cmd! {
 
     /// Decline the selected replacement offer without changing active group state.
     async fn marmot_decline_group_rejoin(account_ref: str, welcome_id_hex: str) -> unit = decline_group_rejoin;
+
+    /// List incoming invites whose external ratchet tree is hosted only outside
+    /// the deployment's media servers and therefore await explicit user consent
+    /// before any external host is contacted. Re-read on the
+    /// `PendingExternalTreeInvitesChanged` event. Free with
+    /// `marmot_pending_external_tree_invite_list_free`.
+    async fn marmot_pending_external_tree_invites(account_ref: str) -> rec(MarmotPendingExternalTreeInviteList) = pending_external_tree_invites;
+
+    /// Consent to fetch the external ratchet tree for `delivery_id_hex` from
+    /// its external host(s) and complete the MLS join. Call only after showing
+    /// the invite's `external_hosts` and warning that group metadata cannot be
+    /// MLS-authenticated until the fetch succeeds. Free with
+    /// `marmot_external_tree_invite_accept_outcome_free`.
+    async fn marmot_accept_external_tree_invite(account_ref: str, delivery_id_hex: str) -> rec(MarmotExternalTreeInviteAcceptOutcome) = accept_external_tree_invite;
+
+    /// Decline a consent-pending external ratchet-tree invite without
+    /// contacting any external host or consuming any KeyPackage.
+    async fn marmot_decline_external_tree_invite(account_ref: str, delivery_id_hex: str) -> scalar(bool) = decline_external_tree_invite;
 
     /// List the account's durable "history may be incomplete" notices, oldest
     /// first. Re-read on the `HistoryNoticesChanged` event. Free with

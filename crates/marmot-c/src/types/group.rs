@@ -6,11 +6,12 @@ use marmot_uniffi::conversions::{
     AppGroupHydrationQuarantineReasonFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
     AppGroupMlsStateFfi, AppGroupRecordFfi, AppProtocolProfileFfi, AppQuarantinedGroupFfi,
     CreatedGroupFfi, DisbandFailureReasonFfi, DisbandRequestFfi, EncryptedMediaVersionFfi,
-    GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupCommitRefusalCauseFfi,
-    GroupCommitRefusedRelayFfi, GroupConversationSnapshotFfi, GroupDetailsFfi,
-    GroupInviteDeclineResultFfi, GroupLifecycleStateFfi, GroupManagementStateFfi,
-    GroupMemberActionStateFfi, GroupMemberDetailsFfi, GroupMutationResultFfi,
-    GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi,
+    ExternalTreeInviteAcceptOutcomeFfi, ExternalTreeInviteHostFfi, GroupAppComponentFfi,
+    GroupCommitDeliveryFfi, GroupCommitRefusalCauseFfi, GroupCommitRefusedRelayFfi,
+    GroupConversationSnapshotFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi,
+    GroupLifecycleStateFfi, GroupManagementStateFfi, GroupMemberActionStateFfi,
+    GroupMemberDetailsFfi, GroupMutationResultFfi, GroupRecoveryStatusFfi,
+    GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi, PendingExternalTreeInviteFfi,
     ReInitSuccessorStatusFfi, SelfMembershipFfi,
 };
 // Group-creation option/image records live on the command module rather
@@ -1703,6 +1704,86 @@ mod tests {
     }
 
     #[test]
+    fn pending_external_tree_invite_and_accept_outcome_roundtrip_and_free_deeply() {
+        let _guard = crate::memory::audit::test_lock();
+        #[cfg(feature = "alloc-audit")]
+        let start = crate::memory::audit::live_allocations();
+
+        let text = |ptr: *const std::ffi::c_char| unsafe {
+            std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned()
+        };
+
+        let list: MarmotPendingExternalTreeInviteList = vec![PendingExternalTreeInviteFfi {
+            delivery_id_hex: "11".repeat(32),
+            transport_sender_hex: Some("22".repeat(32)),
+            unverified_group_id_hex: Some("33".repeat(16)),
+            unverified_group_name: Some("External Group".into()),
+            unverified_group_description: Some("Hosted elsewhere".into()),
+            external_hosts: vec![ExternalTreeInviteHostFfi {
+                ascii: "xn--pple-43d.example".into(),
+                unicode: "аpple.example".into(),
+            }],
+            blob_size: 4096,
+            received_at: 1_700_000_000,
+            available_until: 1_700_086_400,
+        }]
+        .into();
+        assert_eq!(list.len, 1);
+        let item = unsafe { &*list.items };
+        assert_eq!(text(item.delivery_id_hex), "11".repeat(32));
+        assert_eq!(text(item.transport_sender_hex), "22".repeat(32));
+        assert_eq!(text(item.unverified_group_id_hex), "33".repeat(16));
+        assert_eq!(text(item.unverified_group_name), "External Group");
+        assert_eq!(text(item.unverified_group_description), "Hosted elsewhere");
+        assert_eq!(item.external_hosts_len, 1);
+        let host = unsafe { &*item.external_hosts };
+        assert_eq!(text(host.ascii), "xn--pple-43d.example");
+        assert_eq!(text(host.unicode), "аpple.example");
+        assert_eq!(item.blob_size, 4096);
+        assert_eq!(item.received_at, 1_700_000_000);
+        assert_eq!(item.available_until, 1_700_086_400);
+        let list_root = boxed(list);
+        unsafe { marmot_pending_external_tree_invite_list_free(list_root) };
+
+        let joined: MarmotExternalTreeInviteAcceptOutcome =
+            ExternalTreeInviteAcceptOutcomeFfi::Joined {
+                group_id_hex: "aa".repeat(16),
+            }
+            .into();
+        match &joined {
+            MarmotExternalTreeInviteAcceptOutcome::Joined { group_id_hex } => {
+                assert_eq!(text(*group_id_hex), "aa".repeat(16));
+            }
+            _ => panic!("expected Joined variant"),
+        }
+        unsafe { marmot_external_tree_invite_accept_outcome_free(boxed(joined)) };
+
+        let rejoin: MarmotExternalTreeInviteAcceptOutcome =
+            ExternalTreeInviteAcceptOutcomeFfi::RejoinOfferCreated {
+                group_id_hex: "bb".repeat(16),
+            }
+            .into();
+        match &rejoin {
+            MarmotExternalTreeInviteAcceptOutcome::RejoinOfferCreated { group_id_hex } => {
+                assert_eq!(text(*group_id_hex), "bb".repeat(16));
+            }
+            _ => panic!("expected RejoinOfferCreated variant"),
+        }
+        unsafe { marmot_external_tree_invite_accept_outcome_free(boxed(rejoin)) };
+
+        let already: MarmotExternalTreeInviteAcceptOutcome =
+            ExternalTreeInviteAcceptOutcomeFfi::AlreadyProcessed.into();
+        assert!(matches!(
+            already,
+            MarmotExternalTreeInviteAcceptOutcome::AlreadyProcessed
+        ));
+        unsafe { marmot_external_tree_invite_accept_outcome_free(boxed(already)) };
+
+        #[cfg(feature = "alloc-audit")]
+        assert_eq!(crate::memory::audit::live_allocations(), start);
+    }
+
+    #[test]
     fn durable_invite_plan_preserves_variants_and_frees_deeply() {
         let _guard = crate::memory::audit::test_lock();
         #[cfg(feature = "alloc-audit")]
@@ -2140,4 +2221,93 @@ c_mirror! {
         copy history_may_be_incomplete: bool,
         str_vec history_notice_ids/history_notice_ids_len,
     }
+}
+
+c_mirror! {
+    /// Display-safe host an external ratchet-tree invite would contact if
+    /// accepted. Show `unicode` beside `ascii` when they differ.
+    MarmotExternalTreeInviteHost from ExternalTreeInviteHostFfi {
+        str ascii,
+        str unicode,
+    }
+}
+
+c_mirror! {
+    /// Incoming invite whose external ratchet tree is hosted only outside the
+    /// deployment's media servers and awaits explicit user consent before any
+    /// external host is contacted.
+    ///
+    /// The `unverified_*` fields cannot be MLS-authenticated until the ratchet
+    /// tree is fetched and verified.
+    MarmotPendingExternalTreeInvite from PendingExternalTreeInviteFfi,
+    list(
+        MarmotPendingExternalTreeInviteList,
+        marmot_pending_external_tree_invite_list_free
+    ) {
+        str delivery_id_hex,
+        opt_str transport_sender_hex,
+        opt_str unverified_group_id_hex,
+        opt_str unverified_group_name,
+        opt_str unverified_group_description,
+        vec external_hosts/external_hosts_len: MarmotExternalTreeInviteHost,
+        copy blob_size: u32,
+        copy received_at: u64,
+        copy available_until: u64,
+    }
+}
+
+/// Outcome of consenting to fetch an external ratchet-tree invite and
+/// completing the MLS Welcome ingest.
+#[repr(C)]
+pub enum MarmotExternalTreeInviteAcceptOutcome {
+    /// The ratchet tree was fetched and verified, and the Welcome joined the
+    /// group.
+    Joined { group_id_hex: *mut std::ffi::c_char },
+    /// The ratchet tree was fetched and verified, and the Welcome became a
+    /// rejoin offer for an already-active local group.
+    RejoinOfferCreated { group_id_hex: *mut std::ffi::c_char },
+    /// The Welcome was already settled by another delivery.
+    AlreadyProcessed,
+}
+
+impl From<ExternalTreeInviteAcceptOutcomeFfi> for MarmotExternalTreeInviteAcceptOutcome {
+    fn from(value: ExternalTreeInviteAcceptOutcomeFfi) -> Self {
+        match value {
+            ExternalTreeInviteAcceptOutcomeFfi::Joined { group_id_hex } => Self::Joined {
+                group_id_hex: crate::memory::owned_c_string(group_id_hex),
+            },
+            ExternalTreeInviteAcceptOutcomeFfi::RejoinOfferCreated { group_id_hex } => {
+                Self::RejoinOfferCreated {
+                    group_id_hex: crate::memory::owned_c_string(group_id_hex),
+                }
+            }
+            ExternalTreeInviteAcceptOutcomeFfi::AlreadyProcessed => Self::AlreadyProcessed,
+        }
+    }
+}
+
+impl crate::memory::CFree for MarmotExternalTreeInviteAcceptOutcome {
+    unsafe fn free_in_place(&mut self) {
+        unsafe {
+            match self {
+                Self::Joined { group_id_hex } | Self::RejoinOfferCreated { group_id_hex } => {
+                    crate::memory::free_c_string(*group_id_hex);
+                }
+                Self::AlreadyProcessed => {}
+            }
+        }
+    }
+}
+
+/// Deep-free a `MarmotExternalTreeInviteAcceptOutcome` returned by
+/// `marmot_accept_external_tree_invite`. NULL-safe.
+///
+/// # Safety
+/// `ptr` must be NULL or a pointer previously returned by
+/// `marmot_accept_external_tree_invite` and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_external_tree_invite_accept_outcome_free(
+    ptr: *mut MarmotExternalTreeInviteAcceptOutcome,
+) {
+    crate::memory::free_guard(|| unsafe { crate::memory::free_boxed(ptr) });
 }

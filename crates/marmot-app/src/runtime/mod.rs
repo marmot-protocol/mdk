@@ -1891,6 +1891,13 @@ pub enum MarmotAppEvent {
         account_id_hex: String,
         account_label: String,
     },
+    /// The account's consent-pending external ratchet-tree invites may have
+    /// changed: re-read `pending_external_tree_invites` (mdk#4312). Carries no
+    /// host, sender, or group identities, and may fire with no visible change.
+    PendingExternalTreeInvitesChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// Linking a new device may have changed as this device shows it:
     /// re-read `device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -3586,6 +3593,49 @@ impl MarmotAppRuntime {
     ) -> Result<(), AppError> {
         self.accounts
             .decline_group_rejoin(account_ref, welcome_id)
+            .await
+    }
+
+    /// List incoming invites whose external ratchet tree is hosted only outside
+    /// the deployment's media servers and therefore await explicit user consent
+    /// before any external host is contacted (`marmot-protocol/mdk#4312`).
+    /// Refresh on `PendingExternalTreeInvitesChanged`.
+    pub async fn pending_external_tree_invites(
+        &self,
+        account_ref: &str,
+    ) -> Result<Vec<crate::PendingExternalTreeInvite>, AppError> {
+        self.accounts
+            .pending_external_tree_invites(account_ref)
+            .await
+    }
+
+    /// Consent to fetch the external ratchet tree for `delivery_id_hex` from
+    /// its external host(s) and complete the MLS join (`marmot-protocol/mdk#4312`).
+    ///
+    /// Call only after showing the user the invite's `external_hosts` and
+    /// explaining that the group metadata cannot be MLS-authenticated until the
+    /// fetch succeeds. If the fetch fails transiently, the invite remains
+    /// pending and retryable.
+    pub async fn accept_external_tree_invite(
+        &self,
+        account_ref: &str,
+        delivery_id_hex: &str,
+    ) -> Result<crate::ExternalTreeInviteAcceptOutcome, AppError> {
+        self.accounts
+            .accept_external_tree_invite(account_ref, delivery_id_hex)
+            .await
+    }
+
+    /// Decline a consent-pending external ratchet-tree invite without
+    /// contacting any external host or consuming any KeyPackage
+    /// (`marmot-protocol/mdk#4312`).
+    pub async fn decline_external_tree_invite(
+        &self,
+        account_ref: &str,
+        delivery_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        self.accounts
+            .decline_external_tree_invite(account_ref, delivery_id_hex)
             .await
     }
 

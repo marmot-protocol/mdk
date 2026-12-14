@@ -930,6 +930,9 @@ pub(crate) fn handle_app_runtime_event(
         // The account's peer key alerts may have changed; they are read from
         // the runtime.
         marmot_app::MarmotAppEvent::PeerPqKeyAlertsChanged { .. } => {}
+        // The account's consent-pending external ratchet-tree invites may have
+        // changed; they are read from the runtime.
+        marmot_app::MarmotAppEvent::PendingExternalTreeInvitesChanged { .. } => {}
 
         // Linking a new device may have changed; the CLI does not link
         // devices.

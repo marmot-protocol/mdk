@@ -9,10 +9,12 @@
 //! own Blossom servers (`MarmotDeployment::new_group_media_endpoints`): its
 //! sender chose the locators, and a request to a host of the sender's choosing
 //! would tell that host the recipient's address and when it is online before
-//! the user accepts (mdk#4224). A delivery with no such locator is discarded
-//! without a validity claim, as one with no usable locator is. Re-add and
-//! rejoin Welcomes follow the same rule; only a `ReInit` successor of a group
-//! the user accepted may use any locator (see `tree_hosts`).
+//! the user accepts (mdk#4224). A delivery whose usable locators lie only
+//! outside the deployment's servers is persisted as awaiting explicit user
+//! consent without contacting those hosts (mdk#4312), while one with no usable
+//! locator at all is discarded without a validity claim. Re-add and rejoin
+//! Welcomes follow the same rule; only a `ReInit` successor of a group the
+//! user accepted may use any locator (see `tree_hosts`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -264,6 +266,52 @@ impl RatchetTreeReceiveState {
     }
 }
 
+/// Display-safe representation of an external host that an external
+/// ratchet-tree invite would contact if accepted (`marmot-protocol/mdk#4312`).
+///
+/// Show `unicode` beside `ascii` when they differ (Hostile Content R8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTreeInviteHost {
+    pub ascii: String,
+    pub unicode: String,
+}
+
+/// An incoming Welcome whose external ratchet tree is hosted only outside the
+/// deployment's configured media servers (`new_group_media_endpoints`), held
+/// without contacting those hosts until the user explicitly consents
+/// (`marmot-protocol/mdk#4312`).
+///
+/// The `unverified_*` fields come from the Welcome's unverified `GroupInfo` and
+/// cannot be MLS-authenticated until the ratchet tree is fetched and verified.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingExternalTreeInvite {
+    pub delivery_id_hex: String,
+    pub transport_sender_hex: Option<String>,
+    pub unverified_group_id_hex: Option<String>,
+    pub unverified_group_name: Option<String>,
+    pub unverified_group_description: Option<String>,
+    pub external_hosts: Vec<ExternalTreeInviteHost>,
+    pub blob_size: u32,
+    pub received_at: u64,
+    pub available_until: u64,
+}
+
+/// Outcome of consenting to fetch an external ratchet-tree invite and
+/// completing the MLS Welcome ingest (`marmot-protocol/mdk#4312`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalTreeInviteAcceptOutcome {
+    /// The ratchet tree was fetched and verified, and the Welcome joined the
+    /// group.
+    Joined { group_id_hex: String },
+    /// The ratchet tree was fetched and verified, and the Welcome became a
+    /// rejoin offer for an already-active local group (confirm via
+    /// `confirm_group_rejoin`).
+    RejoinOfferCreated { group_id_hex: String },
+    /// The Welcome was already settled by another delivery before this consent
+    /// fetch completed.
+    AlreadyProcessed,
+}
+
 /// Serialized durable payload for a held external-tree delivery.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -272,6 +320,12 @@ enum HeldRatchetTreePayload {
         transport_message: TransportMessage,
         peeled: PeeledMessage,
         source_received_at: u64,
+        #[serde(default)]
+        unverified_group_id_hex: Option<String>,
+        #[serde(default)]
+        unverified_group_name: Option<String>,
+        #[serde(default)]
+        unverified_group_description: Option<String>,
     },
     Sibling {
         message_id_hex: String,
@@ -402,6 +456,70 @@ impl PreparedConfirmRejoinFetch {
     }
 }
 
+/// Step returned when preparing `accept_external_tree_invite` without blocking
+/// the account worker on Blossom HTTP I/O (`marmot-protocol/mdk#4312`).
+pub(crate) enum AcceptExternalTreeInviteStep {
+    Immediate(Result<ExternalTreeInviteAcceptOutcome, AppError>),
+    NeedsFetch(PreparedAcceptExternalTreeInviteFetch),
+}
+
+/// Off-worker fetch task for explicit user consent to download an external
+/// ratchet-tree invite.
+pub(crate) struct PreparedAcceptExternalTreeInviteFetch {
+    pub(crate) finish: Box<PreparedAcceptExternalTreeInviteFinish>,
+    urls: Vec<Url>,
+    blob_sha256: [u8; 32],
+    blob_size: u32,
+    max_total_bytes: u64,
+    transport: BlossomHttpTransport,
+}
+
+/// State preserved across off-worker HTTP fetch for
+/// `accept_external_tree_invite`.
+pub(crate) struct PreparedAcceptExternalTreeInviteFinish {
+    reservation_key: String,
+    delivery_id_hex: String,
+    sender_hex: String,
+    reference: RatchetTreeReference,
+}
+
+impl PreparedAcceptExternalTreeInviteFetch {
+    pub(crate) async fn run(
+        self,
+    ) -> (
+        Box<PreparedAcceptExternalTreeInviteFinish>,
+        RatchetTreeBlobFetchResult,
+    ) {
+        let result = fetch_ratchet_tree_blob(
+            &self.transport,
+            &self.urls,
+            self.blob_sha256,
+            self.blob_size,
+            self.max_total_bytes,
+        )
+        .await;
+        (self.finish, result)
+    }
+}
+
+fn external_tree_invite_hosts(urls: &[Url]) -> Vec<ExternalTreeInviteHost> {
+    let mut hosts = Vec::new();
+    let mut seen_ascii = HashSet::new();
+    for url in urls {
+        let Some(host) = url.host() else {
+            continue;
+        };
+        let display = crate::link_safety::display_host(&host.to_owned());
+        if seen_ascii.insert(display.ascii.clone()) {
+            hosts.push(ExternalTreeInviteHost {
+                ascii: display.ascii,
+                unicode: display.unicode,
+            });
+        }
+    }
+    hosts
+}
+
 pub(crate) fn is_deadline_expired(available_until: u64, now: u64, clock_skew_secs: u64) -> bool {
     now > available_until.saturating_add(clock_skew_secs)
 }
@@ -521,9 +639,12 @@ fn ratchet_tree_fetch_urls(
 
 enum HeldPayloadInspection {
     Ready {
+        group_id: GroupId,
         reference: RatchetTreeReference,
         tree_key: RatchetTreeBlobKey,
         hosts: TreeHosts,
+        unverified_group_name: Option<String>,
+        unverified_group_description: Option<String>,
     },
     AlreadyProcessed {
         not_addressed_to_this_device: bool,
@@ -598,6 +719,22 @@ impl AppClient {
     ) {
         self.ratchet_tree_receive
             .release_download_reservation(&fetch.finish.reservation_key);
+    }
+
+    pub(crate) fn cancel_prepared_accept_external_tree_invite_fetch(
+        &mut self,
+        fetch: PreparedAcceptExternalTreeInviteFetch,
+    ) {
+        self.ratchet_tree_receive
+            .release_download_reservation(&fetch.finish.reservation_key);
+    }
+
+    pub(crate) fn note_pending_external_tree_invites_changed(&mut self) {
+        self.pending_external_tree_invites_changed = true;
+    }
+
+    pub(crate) fn take_pending_external_tree_invites_changed(&mut self) -> bool {
+        std::mem::take(&mut self.pending_external_tree_invites_changed)
     }
 
     pub(crate) fn nudge_sign_in_if_not_addressed(&self) {
@@ -705,10 +842,19 @@ impl AppClient {
             .inspect_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)
         {
             Ok(RatchetTreeFetchInspection::Ready {
+                group_id,
                 tree_key,
                 reinit_predecessor,
+                unverified_group_name,
+                unverified_group_description,
                 ..
-            }) => Some((tree_key, reinit_predecessor)),
+            }) => Some((
+                group_id,
+                tree_key,
+                reinit_predecessor,
+                unverified_group_name,
+                unverified_group_description,
+            )),
             Ok(RatchetTreeFetchInspection::AlreadyProcessed {
                 not_addressed_to_this_device,
             }) => {
@@ -756,7 +902,7 @@ impl AppClient {
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
         }
 
-        if let Some((tree_key, _)) = &ready {
+        if let Some((_, tree_key, _, _, _)) = &ready {
             match lookup_cached_decrypted_tree(&storage, &reference, tree_key, now)? {
                 CachedBlobLookup::Decrypted(tree_bytes) => {
                     let effects = self
@@ -804,24 +950,44 @@ impl AppClient {
         // A deferred `ReInit` names its predecessor only once it inspects
         // ready, so the fetch pass decides its hosts.
         let hosts = match &ready {
-            Some((_, reinit_predecessor)) => {
+            Some((_, _, reinit_predecessor, _, _)) => {
                 tree_hosts(&self.app, &self.state.label, reinit_predecessor.as_ref())?
             }
             None => TreeHosts::Any,
         };
-        if ratchet_tree_fetch_urls(&self.app, &reference, hosts).is_empty() {
-            tracing::debug!(
-                target: TRACE_TARGET,
-                method = "handle_deferred_external_ratchet_tree_welcome",
-                "discarded external ratchet-tree delivery with no locator it may fetch from"
+        let auto_urls = ratchet_tree_fetch_urls(&self.app, &reference, hosts);
+        let awaiting_consent = if auto_urls.is_empty() {
+            let external_urls = usable_ratchet_tree_blossom_urls(
+                &reference,
+                self.app.allow_loopback_blob_endpoints(),
             );
-            return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
-        }
+            if external_urls.is_empty() {
+                tracing::debug!(
+                    target: TRACE_TARGET,
+                    method = "handle_deferred_external_ratchet_tree_welcome",
+                    "discarded external ratchet-tree delivery with no usable locator"
+                );
+                return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
+            }
+            true
+        } else {
+            false
+        };
 
+        let (unverified_group_id_hex, unverified_group_name, unverified_group_description) =
+            match ready {
+                Some((group_id, _, _, name, description)) => {
+                    (Some(hex::encode(group_id.as_slice())), name, description)
+                }
+                None => (None, None, None),
+            };
         let payload_json = serde_json::to_string(&HeldRatchetTreePayload::External {
             transport_message,
             peeled,
             source_received_at,
+            unverified_group_id_hex,
+            unverified_group_name,
+            unverified_group_description,
         })
         .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
 
@@ -839,17 +1005,24 @@ impl AppClient {
                 next_attempt_at: now,
                 attempts: 0,
                 payload_json,
+                awaiting_consent,
             },
         )?;
         if upsert.inserted_or_updated {
-            self.note_ratchet_tree_fetch_changed();
+            if awaiting_consent {
+                self.note_pending_external_tree_invites_changed();
+            } else {
+                self.note_ratchet_tree_fetch_changed();
+                self.note_pending_external_tree_invites_changed();
+            }
         }
         tracing::debug!(
             target: TRACE_TARGET,
             method = "handle_deferred_external_ratchet_tree_welcome",
             evicted_sender = upsert.evicted_sender,
             evicted_account = upsert.evicted_account,
-            "held external ratchet-tree Welcome for background Blossom retrieval"
+            awaiting_consent,
+            "held external ratchet-tree Welcome"
         );
         Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded)
     }
@@ -997,6 +1170,7 @@ impl AppClient {
                 next_attempt_at: now,
                 attempts: 0,
                 payload_json,
+                awaiting_consent: false,
             },
             self.ratchet_tree_receive.budgets.max_held_per_sender,
             self.ratchet_tree_receive.budgets.max_held_per_account,
@@ -1071,10 +1245,14 @@ impl AppClient {
                     .inspect_welcome_for_ratchet_tree_fetch(transport_message, peeled)
                 {
                     Ok(RatchetTreeFetchInspection::Ready {
+                        group_id,
                         tree_key,
                         reinit_predecessor,
+                        unverified_group_name,
+                        unverified_group_description,
                         ..
                     }) => Ok(HeldPayloadInspection::Ready {
+                        group_id,
                         reference: reference.clone(),
                         tree_key,
                         hosts: tree_hosts(
@@ -1082,6 +1260,8 @@ impl AppClient {
                             &self.state.label,
                             reinit_predecessor.as_ref(),
                         )?,
+                        unverified_group_name,
+                        unverified_group_description,
                     }),
                     Ok(RatchetTreeFetchInspection::AlreadyProcessed {
                         not_addressed_to_this_device,
@@ -1137,13 +1317,16 @@ impl AppClient {
                         &welcome,
                         Some(Timestamp(*created_at)),
                     )? {
-                    RatchetTreeFetchInspection::Ready { tree_key, .. } => {
-                        Ok(HeldPayloadInspection::Ready {
-                            reference,
-                            tree_key,
-                            hosts: TreeHosts::Any,
-                        })
-                    }
+                    RatchetTreeFetchInspection::Ready {
+                        group_id, tree_key, ..
+                    } => Ok(HeldPayloadInspection::Ready {
+                        group_id,
+                        reference,
+                        tree_key,
+                        hosts: TreeHosts::Any,
+                        unverified_group_name: None,
+                        unverified_group_description: None,
+                    }),
                     RatchetTreeFetchInspection::SiblingHeld { group_id } => {
                         Ok(HeldPayloadInspection::SiblingHeld { group_id })
                     }
@@ -1178,13 +1361,16 @@ impl AppClient {
                     .runtime
                     .inspect_rejoin_welcome_for_ratchet_tree_fetch(transport_message, peeled)?
                 {
-                    RatchetTreeFetchInspection::Ready { tree_key, .. } => {
-                        Ok(HeldPayloadInspection::Ready {
-                            reference: reference.clone(),
-                            tree_key,
-                            hosts: TreeHosts::Deployment,
-                        })
-                    }
+                    RatchetTreeFetchInspection::Ready {
+                        group_id, tree_key, ..
+                    } => Ok(HeldPayloadInspection::Ready {
+                        group_id,
+                        reference: reference.clone(),
+                        tree_key,
+                        hosts: TreeHosts::Deployment,
+                        unverified_group_name: None,
+                        unverified_group_description: None,
+                    }),
                     _ => Ok(HeldPayloadInspection::DropHeld),
                 }
             }
@@ -1312,46 +1498,62 @@ impl AppClient {
                     continue;
                 }
 
-                let (reference, hosts) =
-                    match self.inspect_held_payload(&storage, &row, &payload, true)? {
-                        HeldPayloadInspection::Ready {
-                            reference, hosts, ..
-                        } => (reference, hosts),
-                        HeldPayloadInspection::SiblingHeld { group_id } => {
-                            self.transfer_held_sibling_to_stash(
-                                &storage, &row, &payload, &group_id, now,
-                            )?;
-                            progress_made = true;
-                            continue;
-                        }
-                        HeldPayloadInspection::DeferredSibling
-                        | HeldPayloadInspection::DeferredReInit => {
-                            storage.record_held_ratchet_tree_attempt(
-                                &row.delivery_id_hex,
-                                row.attempts,
-                                now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
-                            )?;
-                            progress_made = true;
-                            continue;
-                        }
-                        HeldPayloadInspection::AlreadyProcessed { .. }
-                        | HeldPayloadInspection::RejectedExternal { .. }
-                        | HeldPayloadInspection::RejectedSibling { .. } => {
-                            self.ratchet_tree_receive
-                                .in_flight
-                                .insert(row.delivery_id_hex.clone());
-                            return Ok(Some(RatchetTreeFetch {
-                                delivery_id_hex: row.delivery_id_hex,
-                                transport_sender_hex: row.transport_sender_hex,
-                                work: RatchetTreeFetchWork::SettleNonReady,
-                            }));
-                        }
-                        HeldPayloadInspection::DropHeld => {
-                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                            progress_made = true;
-                            continue;
-                        }
-                    };
+                let (
+                    inspected_group_id,
+                    reference,
+                    hosts,
+                    unverified_group_name,
+                    unverified_group_description,
+                ) = match self.inspect_held_payload(&storage, &row, &payload, true)? {
+                    HeldPayloadInspection::Ready {
+                        group_id,
+                        reference,
+                        hosts,
+                        unverified_group_name,
+                        unverified_group_description,
+                        ..
+                    } => (
+                        group_id,
+                        reference,
+                        hosts,
+                        unverified_group_name,
+                        unverified_group_description,
+                    ),
+                    HeldPayloadInspection::SiblingHeld { group_id } => {
+                        self.transfer_held_sibling_to_stash(
+                            &storage, &row, &payload, &group_id, now,
+                        )?;
+                        progress_made = true;
+                        continue;
+                    }
+                    HeldPayloadInspection::DeferredSibling
+                    | HeldPayloadInspection::DeferredReInit => {
+                        storage.record_held_ratchet_tree_attempt(
+                            &row.delivery_id_hex,
+                            row.attempts,
+                            now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
+                        )?;
+                        progress_made = true;
+                        continue;
+                    }
+                    HeldPayloadInspection::AlreadyProcessed { .. }
+                    | HeldPayloadInspection::RejectedExternal { .. }
+                    | HeldPayloadInspection::RejectedSibling { .. } => {
+                        self.ratchet_tree_receive
+                            .in_flight
+                            .insert(row.delivery_id_hex.clone());
+                        return Ok(Some(RatchetTreeFetch {
+                            delivery_id_hex: row.delivery_id_hex,
+                            transport_sender_hex: row.transport_sender_hex,
+                            work: RatchetTreeFetchWork::SettleNonReady,
+                        }));
+                    }
+                    HeldPayloadInspection::DropHeld => {
+                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                        progress_made = true;
+                        continue;
+                    }
+                };
 
                 if reference.validate().is_err() {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
@@ -1376,7 +1578,40 @@ impl AppClient {
                 }
                 let urls = ratchet_tree_fetch_urls(&self.app, &reference, hosts);
                 if urls.is_empty() {
-                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    if let HeldRatchetTreePayload::External {
+                        transport_message,
+                        peeled,
+                        source_received_at,
+                        ..
+                    } = payload
+                        && !usable_ratchet_tree_blossom_urls(
+                            &reference,
+                            self.app.allow_loopback_blob_endpoints(),
+                        )
+                        .is_empty()
+                    {
+                        let updated_json =
+                            serde_json::to_string(&HeldRatchetTreePayload::External {
+                                transport_message,
+                                peeled,
+                                source_received_at,
+                                unverified_group_id_hex: Some(hex::encode(
+                                    inspected_group_id.as_slice(),
+                                )),
+                                unverified_group_name,
+                                unverified_group_description,
+                            })
+                            .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
+                        if storage.set_held_ratchet_tree_awaiting_consent(
+                            &row.delivery_id_hex,
+                            true,
+                            Some(&updated_json),
+                        )? {
+                            self.note_pending_external_tree_invites_changed();
+                        }
+                    } else {
+                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    }
                     progress_made = true;
                     continue;
                 }
@@ -1862,6 +2097,7 @@ impl AppClient {
                         next_attempt_at: now,
                         attempts: 0,
                         payload_json,
+                        awaiting_consent: false,
                     });
                     Ok(RejoinRatchetTreeResolution::HoldPending)
                 },
@@ -2284,7 +2520,7 @@ impl AppClient {
         let now = unix_now_seconds();
         let mut has_external = false;
         for row in storage.list_held_ratchet_tree_welcomes()? {
-            if row.kind == HeldRatchetTreeWelcomeKind::External {
+            if row.kind == HeldRatchetTreeWelcomeKind::External && !row.awaiting_consent {
                 has_external = true;
                 if row.next_attempt_at > now {
                     let _ = storage.record_held_ratchet_tree_attempt(
@@ -2299,6 +2535,615 @@ impl AppClient {
             self.note_ratchet_tree_fetch_changed();
         }
         Ok(())
+    }
+
+    /// List incoming external ratchet-tree invites awaiting explicit user
+    /// consent before contacting hosts outside the deployment's media servers
+    /// (`marmot-protocol/mdk#4312`).
+    ///
+    /// Prunes expired or blocked consent-pending invites locally without making
+    /// any network request.
+    pub fn pending_external_tree_invites(
+        &mut self,
+    ) -> Result<Vec<PendingExternalTreeInvite>, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let now = unix_now_seconds();
+        let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
+        let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
+        let allow_loopback = self.app.allow_loopback_blob_endpoints();
+
+        let rows = storage.list_consent_pending_ratchet_tree_welcomes()?;
+        let mut invites = Vec::with_capacity(rows.len());
+        let mut changed = false;
+
+        for row in rows {
+            if self.is_delivery_or_sender_blocked(
+                &storage,
+                &row.delivery_id_hex,
+                &row.transport_sender_hex,
+            )? {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                changed = true;
+                continue;
+            }
+            let Ok(payload) = serde_json::from_str::<HeldRatchetTreePayload>(&row.payload_json)
+            else {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                changed = true;
+                continue;
+            };
+            let expired = is_deadline_expired(row.available_until, now, skew);
+            let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
+            if expired || max_hold_exceeded {
+                self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+                changed = true;
+                continue;
+            }
+            let HeldRatchetTreePayload::External {
+                peeled,
+                unverified_group_id_hex,
+                unverified_group_name,
+                unverified_group_description,
+                ..
+            } = payload
+            else {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                changed = true;
+                continue;
+            };
+            let Ok(reference) = reference_from_peeled(&peeled) else {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                changed = true;
+                continue;
+            };
+            let urls = usable_ratchet_tree_blossom_urls(reference, allow_loopback);
+            let external_hosts = external_tree_invite_hosts(&urls);
+            if external_hosts.is_empty() {
+                continue;
+            }
+            let transport_sender_hex = if row.transport_sender_hex.is_empty()
+                || is_identity_free_held_partition(&row.transport_sender_hex)
+            {
+                None
+            } else {
+                Some(row.transport_sender_hex)
+            };
+            invites.push(PendingExternalTreeInvite {
+                delivery_id_hex: row.delivery_id_hex,
+                transport_sender_hex,
+                unverified_group_id_hex,
+                unverified_group_name,
+                unverified_group_description,
+                external_hosts,
+                blob_size: row.blob_size,
+                received_at: row.received_at,
+                available_until: row.available_until,
+            });
+        }
+        if changed {
+            self.note_pending_external_tree_invites_changed();
+        }
+        Ok(invites)
+    }
+
+    /// Decline a consent-pending external ratchet-tree invite without
+    /// contacting any external host and without consuming any KeyPackage
+    /// (`marmot-protocol/mdk#4312`).
+    ///
+    /// Marks only the delivery wrapper rejected so relay resync does not
+    /// re-surface the same delivery. Returns `true` if a pending invite was
+    /// declined, `false` if no matching consent-pending invite existed.
+    pub async fn decline_external_tree_invite(
+        &mut self,
+        delivery_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        let policy_lock = self.app.block_update_lock(&self.state.label).await;
+        let _policy_guard = policy_lock.lock().await;
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let Some(row) = storage.get_held_ratchet_tree_welcome(delivery_id_hex)? else {
+            return Ok(false);
+        };
+        if !row.awaiting_consent {
+            return Ok(false);
+        }
+        if let Ok(HeldRatchetTreePayload::External {
+            transport_message,
+            peeled,
+            ..
+        }) = serde_json::from_str::<HeldRatchetTreePayload>(&row.payload_json)
+        {
+            let _ = self
+                .runtime
+                .settle_rejected_welcome_delivery(
+                    &transport_message,
+                    Some(&peeled),
+                    EngineError::WelcomeAuthorBlocked,
+                )
+                .await?;
+        }
+        storage.delete_held_ratchet_tree_welcome(delivery_id_hex)?;
+        self.note_pending_external_tree_invites_changed();
+        Ok(true)
+    }
+
+    async fn complete_external_tree_invite_join(
+        &mut self,
+        storage: &SqliteAppStorage,
+        delivery_id_hex: &str,
+        transport_message: TransportMessage,
+        peeled: PeeledMessage,
+        tree_bytes: &[u8],
+    ) -> Result<ExternalTreeInviteAcceptOutcome, AppError> {
+        let welcome_id = transport_message.id.clone();
+        let offers_before = self.rejoin_offer_snapshot()?;
+        let ingest = self
+            .runtime
+            .ingest_unsealed_welcome_with_ratchet_tree(transport_message, peeled, Some(tree_bytes))
+            .await?;
+        storage.delete_held_ratchet_tree_welcome(delivery_id_hex)?;
+        self.note_pending_external_tree_invites_changed();
+
+        let joined_group_id = ingest.effects.events.iter().find_map(|event| match event {
+            cgka_traits::engine::GroupEvent::GroupJoined { group_id, .. } => Some(group_id.clone()),
+            _ => None,
+        });
+        let summary = self.observe_drained_session_events(&ingest.effects).await?;
+        self.pending_applied_sync_summary.merge(summary);
+        self.observe_recovery_health(&ingest.effects)?;
+        let offers_after = self.rejoin_offer_snapshot()?;
+        let rejoin_group_id = offers_after
+            .get(&welcome_id)
+            .filter(|_| !offers_before.contains_key(&welcome_id))
+            .cloned();
+        self.reconcile_rejoin_offer_changes(offers_before)?;
+
+        if let Some(group_id) = joined_group_id {
+            Ok(ExternalTreeInviteAcceptOutcome::Joined {
+                group_id_hex: hex::encode(group_id.as_slice()),
+            })
+        } else if let Some(group_id) = rejoin_group_id {
+            Ok(ExternalTreeInviteAcceptOutcome::RejoinOfferCreated {
+                group_id_hex: hex::encode(group_id.as_slice()),
+            })
+        } else {
+            Ok(ExternalTreeInviteAcceptOutcome::AlreadyProcessed)
+        }
+    }
+
+    /// Prepare explicit user consent to fetch an external ratchet-tree invite
+    /// and complete the MLS join without blocking the account worker on Blossom
+    /// HTTP I/O (`marmot-protocol/mdk#4312`).
+    pub(crate) async fn prepare_accept_external_tree_invite_step(
+        &mut self,
+        delivery_id_hex: &str,
+    ) -> Result<AcceptExternalTreeInviteStep, AppError> {
+        let policy_lock = self.app.block_update_lock(&self.state.label).await;
+        let _policy_guard = policy_lock.lock().await;
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let now = unix_now_seconds();
+        let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
+        let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
+
+        let Some(row) = storage.get_held_ratchet_tree_welcome(delivery_id_hex)? else {
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::InvalidAppMessagePayload(
+                    "pending external ratchet-tree invite not found".into(),
+                ),
+            )));
+        };
+        if !row.awaiting_consent {
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::InvalidAppMessagePayload(
+                    "external ratchet-tree delivery is not awaiting consent".into(),
+                ),
+            )));
+        }
+        if self.is_delivery_or_sender_blocked(
+            &storage,
+            &row.delivery_id_hex,
+            &row.transport_sender_hex,
+        )? {
+            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            self.note_pending_external_tree_invites_changed();
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::InvalidAppMessagePayload(
+                    "pending external ratchet-tree invite sender is blocked".into(),
+                ),
+            )));
+        }
+        let payload: HeldRatchetTreePayload = match serde_json::from_str(&row.payload_json) {
+            Ok(payload) => payload,
+            Err(_) => {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                    AppError::InvalidAppMessagePayload(
+                        "corrupt pending external ratchet-tree invite payload".into(),
+                    ),
+                )));
+            }
+        };
+
+        let expired = is_deadline_expired(row.available_until, now, skew);
+        let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
+        if expired || max_hold_exceeded {
+            self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+            self.note_pending_external_tree_invites_changed();
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::BlobStore("external ratchet-tree invite expired".into()),
+            )));
+        }
+
+        let HeldRatchetTreePayload::External {
+            transport_message,
+            peeled,
+            ..
+        } = payload
+        else {
+            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            self.note_pending_external_tree_invites_changed();
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::InvalidAppMessagePayload(
+                    "pending external ratchet-tree invite has unexpected kind".into(),
+                ),
+            )));
+        };
+
+        let reference = match reference_from_peeled(&peeled) {
+            Ok(reference) if reference.validate().is_ok() => reference.clone(),
+            _ => {
+                let _ = self
+                    .runtime
+                    .settle_rejected_welcome_delivery(
+                        &transport_message,
+                        Some(&peeled),
+                        EngineError::InvalidWelcome,
+                    )
+                    .await?;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                    AppError::Session(marmot_session::SessionError::Engine(
+                        EngineError::InvalidWelcome,
+                    )),
+                )));
+            }
+        };
+
+        let tree_key = match self
+            .runtime
+            .inspect_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)
+        {
+            Ok(RatchetTreeFetchInspection::Ready { tree_key, .. }) => tree_key,
+            Ok(RatchetTreeFetchInspection::AlreadyProcessed {
+                not_addressed_to_this_device,
+            }) => {
+                if not_addressed_to_this_device {
+                    self.nudge_sign_in_if_not_addressed();
+                }
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(AcceptExternalTreeInviteStep::Immediate(Ok(
+                    ExternalTreeInviteAcceptOutcome::AlreadyProcessed,
+                )));
+            }
+            Ok(RatchetTreeFetchInspection::SiblingHeld { .. }) => {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(AcceptExternalTreeInviteStep::Immediate(Ok(
+                    ExternalTreeInviteAcceptOutcome::AlreadyProcessed,
+                )));
+            }
+            Ok(RatchetTreeFetchInspection::Rejected(err)) => {
+                if matches!(err, EngineError::WelcomeNotAddressedToThisDevice) {
+                    self.nudge_sign_in_if_not_addressed();
+                }
+                let ret_err = AppError::Session(marmot_session::SessionError::Engine(match &err {
+                    EngineError::WelcomeNotAddressedToThisDevice => {
+                        EngineError::WelcomeNotAddressedToThisDevice
+                    }
+                    EngineError::MissingWelcomeKeyPackage => EngineError::MissingWelcomeKeyPackage,
+                    EngineError::WelcomeAuthorBlocked => EngineError::WelcomeAuthorBlocked,
+                    _ => EngineError::InvalidWelcome,
+                }));
+                let _ = self
+                    .runtime
+                    .settle_rejected_welcome_delivery(&transport_message, Some(&peeled), err)
+                    .await?;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(AcceptExternalTreeInviteStep::Immediate(Err(ret_err)));
+            }
+            Err(marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                EngineError::ReInitDeferred,
+            ))) => {
+                return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                    AppError::BlobStore(
+                        "external ratchet-tree invite is waiting for its predecessor group".into(),
+                    ),
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        match lookup_cached_decrypted_tree(&storage, &reference, &tree_key, now)? {
+            CachedBlobLookup::Decrypted(tree_bytes) => {
+                let outcome = self
+                    .complete_external_tree_invite_join(
+                        &storage,
+                        &row.delivery_id_hex,
+                        transport_message,
+                        peeled,
+                        &tree_bytes,
+                    )
+                    .await;
+                return Ok(AcceptExternalTreeInviteStep::Immediate(outcome));
+            }
+            CachedBlobLookup::InvalidBlob => {
+                let _ = self
+                    .runtime
+                    .settle_rejected_welcome_delivery(
+                        &transport_message,
+                        Some(&peeled),
+                        EngineError::InvalidWelcome,
+                    )
+                    .await?;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                    AppError::Session(marmot_session::SessionError::Engine(
+                        EngineError::InvalidWelcome,
+                    )),
+                )));
+            }
+            CachedBlobLookup::MissOrCorrupt => {}
+        }
+
+        if reference.blob_size > self.ratchet_tree_receive.budgets.max_blob_size_bytes {
+            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            self.note_pending_external_tree_invites_changed();
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::BlobStore("ratchet tree blob exceeds local size limit".into()),
+            )));
+        }
+        let urls =
+            usable_ratchet_tree_blossom_urls(&reference, self.app.allow_loopback_blob_endpoints());
+        if urls.is_empty() {
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::BlobStore("ratchet tree reference has no usable locator".into()),
+            )));
+        }
+
+        let reservation_key = self
+            .ratchet_tree_receive
+            .next_rejoin_reservation_key(&row.delivery_id_hex);
+        let Some(max_total_bytes) = self.ratchet_tree_receive.reserve_download_budget(
+            reservation_key.clone(),
+            &row.transport_sender_hex,
+            reference.blob_size,
+            urls.len(),
+            now,
+        ) else {
+            return Ok(AcceptExternalTreeInviteStep::Immediate(Err(
+                AppError::BlobStore(
+                    "ratchet tree download budget exceeded; try again later".into(),
+                ),
+            )));
+        };
+
+        Ok(AcceptExternalTreeInviteStep::NeedsFetch(
+            PreparedAcceptExternalTreeInviteFetch {
+                blob_sha256: reference.blob_sha256,
+                blob_size: reference.blob_size,
+                max_total_bytes,
+                urls,
+                transport: self.blossom_http_transport.clone(),
+                finish: Box::new(PreparedAcceptExternalTreeInviteFinish {
+                    reservation_key,
+                    delivery_id_hex: row.delivery_id_hex,
+                    sender_hex: row.transport_sender_hex,
+                    reference,
+                }),
+            },
+        ))
+    }
+
+    /// Complete `accept_external_tree_invite` after its off-worker Blossom
+    /// fetch. Leaves the consent-pending row intact for retry on transient
+    /// fetch or hash errors; retires and records an expired notice if the
+    /// deadline passed.
+    pub(crate) async fn finish_accept_external_tree_invite_step(
+        &mut self,
+        state: PreparedAcceptExternalTreeInviteFinish,
+        fetched: RatchetTreeBlobFetchResult,
+    ) -> Result<ExternalTreeInviteAcceptOutcome, AppError> {
+        let now = unix_now_seconds();
+        let (bytes, downloaded_bytes) = match fetched {
+            RatchetTreeBlobFetchResult::Fetched {
+                bytes,
+                downloaded_bytes,
+            } => {
+                self.ratchet_tree_receive.reconcile_download(
+                    &state.reservation_key,
+                    &state.sender_hex,
+                    downloaded_bytes,
+                    now,
+                );
+                (bytes, downloaded_bytes)
+            }
+            RatchetTreeBlobFetchResult::Unavailable { downloaded_bytes } => {
+                self.ratchet_tree_receive.reconcile_download(
+                    &state.reservation_key,
+                    &state.sender_hex,
+                    downloaded_bytes,
+                    now,
+                );
+                return Err(AppError::BlobStore(
+                    "ratchet tree blob unavailable from external host; try again later".into(),
+                ));
+            }
+        };
+
+        let policy_lock = self.app.block_update_lock(&self.state.label).await;
+        let _policy_guard = policy_lock.lock().await;
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let sha_hex = hex::encode(state.reference.blob_sha256);
+        if downloaded_bytes > 0 {
+            let _ = storage.put_ratchet_tree_blob(
+                &sha_hex,
+                &bytes,
+                now,
+                self.ratchet_tree_receive.budgets.max_cached_blobs_bytes,
+            );
+        }
+
+        let Some(row) = storage.get_held_ratchet_tree_welcome(&state.delivery_id_hex)? else {
+            return Err(AppError::InvalidAppMessagePayload(
+                "pending external ratchet-tree invite is no longer present".into(),
+            ));
+        };
+        if !row.awaiting_consent {
+            return Err(AppError::InvalidAppMessagePayload(
+                "external ratchet-tree delivery is no longer awaiting consent".into(),
+            ));
+        }
+        let payload: HeldRatchetTreePayload = serde_json::from_str(&row.payload_json)
+            .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
+
+        let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
+        let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
+        let expired = is_deadline_expired(row.available_until, now, skew);
+        let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
+        if expired || max_hold_exceeded {
+            self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+            self.note_pending_external_tree_invites_changed();
+            return Err(AppError::BlobStore(
+                "external ratchet-tree invite expired".into(),
+            ));
+        }
+
+        let HeldRatchetTreePayload::External {
+            transport_message,
+            peeled,
+            ..
+        } = payload
+        else {
+            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            self.note_pending_external_tree_invites_changed();
+            return Err(AppError::InvalidAppMessagePayload(
+                "pending external ratchet-tree invite has unexpected kind".into(),
+            ));
+        };
+
+        let tree_key = match self
+            .runtime
+            .inspect_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)
+        {
+            Ok(RatchetTreeFetchInspection::Ready { tree_key, .. }) => tree_key,
+            Ok(RatchetTreeFetchInspection::AlreadyProcessed {
+                not_addressed_to_this_device,
+            }) => {
+                if not_addressed_to_this_device {
+                    self.nudge_sign_in_if_not_addressed();
+                }
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(ExternalTreeInviteAcceptOutcome::AlreadyProcessed);
+            }
+            Ok(RatchetTreeFetchInspection::SiblingHeld { .. }) => {
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Ok(ExternalTreeInviteAcceptOutcome::AlreadyProcessed);
+            }
+            Ok(RatchetTreeFetchInspection::Rejected(err)) => {
+                if matches!(err, EngineError::WelcomeNotAddressedToThisDevice) {
+                    self.nudge_sign_in_if_not_addressed();
+                }
+                let ret_err = AppError::Session(marmot_session::SessionError::Engine(match &err {
+                    EngineError::WelcomeNotAddressedToThisDevice => {
+                        EngineError::WelcomeNotAddressedToThisDevice
+                    }
+                    EngineError::MissingWelcomeKeyPackage => EngineError::MissingWelcomeKeyPackage,
+                    EngineError::WelcomeAuthorBlocked => EngineError::WelcomeAuthorBlocked,
+                    _ => EngineError::InvalidWelcome,
+                }));
+                let _ = self
+                    .runtime
+                    .settle_rejected_welcome_delivery(&transport_message, Some(&peeled), err)
+                    .await?;
+                storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                self.note_pending_external_tree_invites_changed();
+                return Err(ret_err);
+            }
+            Err(marmot_session::AccountError::Session(marmot_session::SessionError::Engine(
+                EngineError::ReInitDeferred,
+            ))) => {
+                return Err(AppError::BlobStore(
+                    "external ratchet-tree invite is waiting for its predecessor group".into(),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let tree_bytes =
+            match decrypt_and_verify_ratchet_tree_blob(&bytes, &state.reference, &tree_key) {
+                Ok(tree_bytes) => tree_bytes,
+                Err(RatchetTreeBlobError::HashOrSizeMismatch) => {
+                    let _ = storage.delete_ratchet_tree_blob(&sha_hex);
+                    return Err(AppError::BlobStore(
+                        "ratchet tree blob hash mismatch from external host; try again later"
+                            .into(),
+                    ));
+                }
+                Err(RatchetTreeBlobError::InvalidBlob(_)) => {
+                    let _ = self
+                        .runtime
+                        .settle_rejected_welcome_delivery(
+                            &transport_message,
+                            Some(&peeled),
+                            EngineError::InvalidWelcome,
+                        )
+                        .await?;
+                    storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                    self.note_pending_external_tree_invites_changed();
+                    return Err(AppError::Session(marmot_session::SessionError::Engine(
+                        EngineError::InvalidWelcome,
+                    )));
+                }
+            };
+
+        self.complete_external_tree_invite_join(
+            &storage,
+            &row.delivery_id_hex,
+            transport_message,
+            peeled,
+            &tree_bytes,
+        )
+        .await
+    }
+
+    /// Explicitly consent to fetch an external ratchet-tree invite from its
+    /// external host(s) and complete the MLS join (`marmot-protocol/mdk#4312`).
+    ///
+    /// Production workers split this across off-worker media fetches via
+    /// [`Self::prepare_accept_external_tree_invite_step`] and
+    /// [`Self::finish_accept_external_tree_invite_step`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn accept_external_tree_invite(
+        &mut self,
+        delivery_id_hex: &str,
+    ) -> Result<ExternalTreeInviteAcceptOutcome, AppError> {
+        match self
+            .prepare_accept_external_tree_invite_step(delivery_id_hex)
+            .await?
+        {
+            AcceptExternalTreeInviteStep::Immediate(result) => result,
+            AcceptExternalTreeInviteStep::NeedsFetch(fetch) => {
+                let (state, fetched) = fetch.run().await;
+                self.finish_accept_external_tree_invite_step(*state, fetched)
+                    .await
+            }
+        }
     }
 
     #[cfg(test)]

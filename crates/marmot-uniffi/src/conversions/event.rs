@@ -186,6 +186,13 @@ pub enum MarmotEventFfi {
         account_id_hex: String,
         account_label: String,
     },
+    /// The account's consent-pending external ratchet-tree invites may have
+    /// changed: re-read `pending_external_tree_invites`. Carries no host,
+    /// sender, or group identities, and may fire with no visible change.
+    PendingExternalTreeInvitesChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// Linking a new device may have changed as this device shows it:
     /// re-read `device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -658,6 +665,13 @@ impl From<MarmotAppEvent> for MarmotEventFfi {
                 account_id_hex,
                 account_label,
             } => Self::PeerPqKeyAlertsChanged {
+                account_id_hex,
+                account_label,
+            },
+            MarmotAppEvent::PendingExternalTreeInvitesChanged {
+                account_id_hex,
+                account_label,
+            } => Self::PendingExternalTreeInvitesChanged {
                 account_id_hex,
                 account_label,
             },
@@ -1246,6 +1260,7 @@ mod tests {
         notice!(UnrecognizedSignInsChanged);
         notice!(CompromiseWarningChanged);
         notice!(PeerPqKeyAlertsChanged);
+        notice!(PendingExternalTreeInvitesChanged);
         notice!(DeviceLinkChanged);
         notice!(ChatHistoryImportsChanged);
         notice!(DeviceUnlinked);

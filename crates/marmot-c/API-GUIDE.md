@@ -942,6 +942,32 @@ Decline the selected replacement offer without changing active group state.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdecline_group_rejoin)
 
+### `marmot_pending_external_tree_invites`
+
+List incoming invites whose external ratchet tree is hosted only outside the deployment's media servers and therefore await explicit user consent before any external host is contacted. Local read; blocks on the account worker. Re-read on `MARMOT_EVENT_PENDING_EXTERNAL_TREE_INVITES_CHANGED`. Free with `marmot_pending_external_tree_invite_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotpending_external_tree_invites)
+
+### `marmot_accept_external_tree_invite`
+
+Consent to fetch the external ratchet tree for `delivery_id_hex` from its external host(s) and complete the MLS Welcome ingest. Call only after showing the invite's `external_hosts` and warning that group metadata cannot be MLS-authenticated until the fetch succeeds. Free with `marmot_external_tree_invite_accept_outcome_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccept_external_tree_invite)
+
+### `marmot_decline_external_tree_invite`
+
+Decline a consent-pending external ratchet-tree invite without contacting any external host or consuming any KeyPackage. Writes `true` if a pending invite was declined, `false` otherwise.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdecline_external_tree_invite)
+
+### `marmot_pending_external_tree_invite_list_free`
+
+Deep-free a `MarmotPendingExternalTreeInviteList` returned by `marmot_pending_external_tree_invites`. NULL-safe.
+
+### `marmot_external_tree_invite_accept_outcome_free`
+
+Deep-free a `MarmotExternalTreeInviteAcceptOutcome` returned by `marmot_accept_external_tree_invite`. NULL-safe.
+
 ### `marmot_dismiss_compromise_warning`
 
 Dismiss the compromise warning on this device: everything it gathers now is marked seen here, and it stays closed until a new rejection arrives; blocks on the account worker. Other devices' warnings are unchanged. While device groups are off it is refused with a device-group error.

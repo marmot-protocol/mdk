@@ -271,6 +271,7 @@ fn context() -> (MediaHttpContext, mpsc::UnboundedReceiver<MediaHttpDone>) {
             prepared_group_image_uploads: Arc::new(Mutex::new(HashSet::new())),
             history_blobs: Default::default(),
             pending_confirm_rejoins: Mutex::new(std::collections::VecDeque::new()),
+            pending_accept_external_tree_invites: Mutex::new(std::collections::VecDeque::new()),
             backup_background_conditions: watch::channel(
                 crate::runtime::BackupBackgroundConditions::default(),
             )

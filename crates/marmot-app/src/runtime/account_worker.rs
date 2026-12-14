@@ -765,6 +765,17 @@ pub(crate) enum AccountWorkerCommand {
         welcome_id: cgka_traits::MessageId,
         respond: oneshot::Sender<Result<(), AppError>>,
     },
+    PendingExternalTreeInvites {
+        respond: oneshot::Sender<Result<Vec<crate::PendingExternalTreeInvite>, AppError>>,
+    },
+    AcceptExternalTreeInvite {
+        delivery_id_hex: String,
+        respond: oneshot::Sender<Result<crate::ExternalTreeInviteAcceptOutcome, AppError>>,
+    },
+    DeclineExternalTreeInvite {
+        delivery_id_hex: String,
+        respond: oneshot::Sender<Result<bool, AppError>>,
+    },
     AcceptGroupInvite {
         group_id: GroupId,
         respond: oneshot::Sender<Result<AppGroupRecord, AppError>>,
@@ -1208,6 +1219,14 @@ fn handle_startup_sync_command(
             let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
             None
         }
+        AccountWorkerCommand::AcceptExternalTreeInvite { respond, .. } => {
+            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+            None
+        }
+        AccountWorkerCommand::DeclineExternalTreeInvite { respond, .. } => {
+            let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+            None
+        }
         AccountWorkerCommand::AcceptGroupInvite { respond, .. } => {
             // Invite acceptance needs the live client, which the initial
             // sync holds until it ends.
@@ -1545,6 +1564,7 @@ async fn run_app_runtime_account_worker(
         prepared_group_image_uploads,
         history_blobs: HistoryBlobFlights::default(),
         pending_confirm_rejoins: Mutex::new(VecDeque::new()),
+        pending_accept_external_tree_invites: Mutex::new(VecDeque::new()),
         backup_background_conditions: shared.backup_background_conditions.clone(),
         tasks: worker_tasks.clone(),
     };
@@ -2633,6 +2653,7 @@ async fn run_app_runtime_account_worker(
                         // Foreground external-tree rejoin confirmations take freed
                         // media slots ahead of background work.
                         dispatch_pending_confirm_rejoins(&media_http);
+                        dispatch_pending_accept_external_tree_invites(&media_http);
                         dispatch_backup_restore(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
@@ -2656,6 +2677,9 @@ async fn run_app_runtime_account_worker(
                             &account_label,
                         );
                         if let Some((respond, result)) = settled.confirm_rejoin_reply {
+                            let _ = reply(respond, result, &client);
+                        }
+                        if let Some((respond, result)) = settled.accept_external_tree_invite_reply {
                             let _ = reply(respond, result, &client);
                         }
                         scheduled_runtime_group_subscription_refresh.observe_pending(
@@ -5300,6 +5324,14 @@ async fn run_account_worker_catch_up_slice(
                     let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
                     None
                 }
+                AccountWorkerCommand::AcceptExternalTreeInvite { respond, .. } => {
+                    let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+                    None
+                }
+                AccountWorkerCommand::DeclineExternalTreeInvite { respond, .. } => {
+                    let _ = answer_off_quiescent(respond, Err(AppError::AccountWorkerBusy));
+                    None
+                }
                 AccountWorkerCommand::AcceptGroupInvite { respond, .. } => {
                     // The pinned sync exclusively owns the live client. This
                     // mutation was definitely not started, so a caller may
@@ -6224,6 +6256,76 @@ async fn handle_startup_hydration_command(
             );
             let _ = reply(respond, result, client);
         }
+        AccountWorkerCommand::PendingExternalTreeInvites { respond } => {
+            let result = client.pending_external_tree_invites();
+            publish_device_group_changes(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
+        }
+        AccountWorkerCommand::AcceptExternalTreeInvite {
+            delivery_id_hex,
+            respond,
+        } => {
+            match client
+                .prepare_accept_external_tree_invite_step(&delivery_id_hex)
+                .await
+            {
+                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => {
+                    wait.take_up();
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_device_group_changes(client, events, account_id_hex, account_label);
+                    let _ = reply(respond, result, client);
+                }
+                Ok(crate::client::AcceptExternalTreeInviteStep::NeedsFetch(fetch)) => {
+                    client.cancel_prepared_accept_external_tree_invite_fetch(fetch);
+                    deferred.push(DeferredStartupCommand::Command(Box::new(
+                        QueuedCommand::from_parts(
+                            AccountWorkerCommand::AcceptExternalTreeInvite {
+                                delivery_id_hex,
+                                respond,
+                            },
+                            wait,
+                        ),
+                    )));
+                }
+                Err(err) => {
+                    wait.take_up();
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_device_group_changes(client, events, account_id_hex, account_label);
+                    let _ = reply(respond, Err(err), client);
+                }
+            }
+        }
+        AccountWorkerCommand::DeclineExternalTreeInvite {
+            delivery_id_hex,
+            respond,
+        } => {
+            wait.take_up();
+            let result = client.decline_external_tree_invite(&delivery_id_hex).await;
+            publish_device_group_changes(client, events, account_id_hex, account_label);
+            let _ = reply(respond, result, client);
+        }
         AccountWorkerCommand::Members {
             group_id,
             mut respond,
@@ -6519,6 +6621,11 @@ struct PendingConfirmRejoinTask {
     respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
 }
 
+struct PendingAcceptExternalTreeInviteTask {
+    fetch: crate::client::PreparedAcceptExternalTreeInviteFetch,
+    respond: oneshot::Sender<Result<crate::ExternalTreeInviteAcceptOutcome, AppError>>,
+}
+
 struct MediaHttpContext {
     product: marmot_observability::ProductRecorder,
     tx: mpsc::UnboundedSender<MediaHttpDone>,
@@ -6531,6 +6638,9 @@ struct MediaHttpContext {
     history_blobs: HistoryBlobFlights,
     /// Foreground external-tree rejoin fetches waiting for a free media permit.
     pending_confirm_rejoins: Mutex<VecDeque<PendingConfirmRejoinTask>>,
+    /// Foreground consent-approved external-tree invite fetches waiting for a
+    /// free media permit.
+    pending_accept_external_tree_invites: Mutex<VecDeque<PendingAcceptExternalTreeInviteTask>>,
     /// Shared latest platform facts; the worker owns no independent copy.
     backup_background_conditions: watch::Sender<super::BackupBackgroundConditions>,
     /// Tracks every detached async/blocking task for this worker and cancels
@@ -6640,6 +6750,35 @@ fn dispatch_pending_confirm_rejoins(media_http: &MediaHttpContext) {
         let PendingConfirmRejoinTask { fetch, respond } = task;
         spawn_media_http(media_http, permit, fetch.run(), move |(state, result)| {
             MediaHttpCompletion::ConfirmRejoinFetch {
+                state,
+                result,
+                respond,
+            }
+        });
+    }
+}
+
+fn dispatch_pending_accept_external_tree_invites(media_http: &MediaHttpContext) {
+    while !media_http.permits.is_closed() && media_http.permits.available_permits() > 0 {
+        let Some(task) = media_http
+            .pending_accept_external_tree_invites
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+        else {
+            break;
+        };
+        let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
+            media_http
+                .pending_accept_external_tree_invites
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_front(task);
+            break;
+        };
+        let PendingAcceptExternalTreeInviteTask { fetch, respond } = task;
+        spawn_media_http(media_http, permit, fetch.run(), move |(state, result)| {
+            MediaHttpCompletion::AcceptExternalTreeInviteFetch {
                 state,
                 result,
                 respond,
@@ -6897,6 +7036,11 @@ enum MediaHttpCompletion {
         result: crate::media::RatchetTreeBlobFetchResult,
         respond: oneshot::Sender<Result<crate::GroupRecoveryStatus, AppError>>,
     },
+    AcceptExternalTreeInviteFetch {
+        state: Box<crate::client::PreparedAcceptExternalTreeInviteFinish>,
+        result: crate::media::RatchetTreeBlobFetchResult,
+        respond: oneshot::Sender<Result<crate::ExternalTreeInviteAcceptOutcome, AppError>>,
+    },
 }
 
 fn schedule_avatar_acquisition(
@@ -7096,11 +7240,17 @@ type ConfirmRejoinReply = (
     Result<crate::GroupRecoveryStatus, AppError>,
 );
 
+type AcceptExternalTreeInviteReply = (
+    oneshot::Sender<Result<crate::ExternalTreeInviteAcceptOutcome, AppError>>,
+    Result<crate::ExternalTreeInviteAcceptOutcome, AppError>,
+);
+
 #[derive(Default)]
 struct MediaHttpSettled {
     history_unsettled: bool,
     ratchet_tree_joined: bool,
     confirm_rejoin_reply: Option<ConfirmRejoinReply>,
+    accept_external_tree_invite_reply: Option<AcceptExternalTreeInviteReply>,
 }
 
 /// Settle one media completion on the worker. Returns settlement flags and any
@@ -7196,6 +7346,25 @@ async fn complete_media_http(
             return MediaHttpSettled {
                 ratchet_tree_joined: joined,
                 confirm_rejoin_reply: Some((respond, result)),
+                ..Default::default()
+            };
+        }
+        MediaHttpCompletion::AcceptExternalTreeInviteFetch {
+            state,
+            result,
+            respond,
+        } => {
+            let result = client
+                .finish_accept_external_tree_invite_step(*state, result)
+                .await;
+            drop(permit);
+            let joined = matches!(
+                result,
+                Ok(crate::ExternalTreeInviteAcceptOutcome::Joined { .. })
+            );
+            return MediaHttpSettled {
+                ratchet_tree_joined: joined,
+                accept_external_tree_invite_reply: Some((respond, result)),
                 ..Default::default()
             };
         }
@@ -9418,6 +9587,88 @@ fn account_worker_command_future<'a>(
                 account_id_hex,
                 account_label,
             );
+            let _ = reply(respond, result, client);
+            true
+        }),
+        AccountWorkerCommand::PendingExternalTreeInvites { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.pending_external_tree_invites();
+                publish_device_group_changes(client, events, account_id_hex, account_label);
+                let _ = reply(respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::AcceptExternalTreeInvite {
+            delivery_id_hex,
+            respond,
+        } => crate::client::boxed(move || async move {
+            match client
+                .prepare_accept_external_tree_invite_step(&delivery_id_hex)
+                .await
+            {
+                Ok(crate::client::AcceptExternalTreeInviteStep::Immediate(result)) => {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_device_group_changes(client, events, account_id_hex, account_label);
+                    let _ = reply(respond, result, client);
+                }
+                Ok(crate::client::AcceptExternalTreeInviteStep::NeedsFetch(fetch)) => {
+                    if let Ok(permit) = media_http.permits.clone().try_acquire_owned() {
+                        spawn_media_http(
+                            media_http,
+                            permit,
+                            fetch.run(),
+                            move |(state, result)| {
+                                MediaHttpCompletion::AcceptExternalTreeInviteFetch {
+                                    state,
+                                    result,
+                                    respond,
+                                }
+                            },
+                        );
+                    } else {
+                        media_http
+                            .pending_accept_external_tree_invites
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push_back(PendingAcceptExternalTreeInviteTask { fetch, respond });
+                    }
+                }
+                Err(err) => {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_client_pending_applied_summary(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_device_group_changes(client, events, account_id_hex, account_label);
+                    let _ = reply(respond, Err(err), client);
+                }
+            }
+            true
+        }),
+        AccountWorkerCommand::DeclineExternalTreeInvite {
+            delivery_id_hex,
+            respond,
+        } => crate::client::boxed(move || async move {
+            let result = client.decline_external_tree_invite(&delivery_id_hex).await;
+            publish_device_group_changes(client, events, account_id_hex, account_label);
             let _ = reply(respond, result, client);
             true
         }),
@@ -12329,6 +12580,16 @@ fn publish_sign_in_changes(
             },
         );
     }
+    if client.take_pending_external_tree_invites_changed() {
+        let _ = emit(
+            Emit::Quiescent(client),
+            events,
+            MarmotAppEvent::PendingExternalTreeInvitesChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
 }
 
 pub(crate) fn publish_app_runtime_group_state_updated(
@@ -13802,6 +14063,7 @@ mod tests {
                 prepared_group_image_uploads: Arc::new(Mutex::new(HashSet::new())),
                 history_blobs: HistoryBlobFlights::default(),
                 pending_confirm_rejoins: Mutex::new(VecDeque::new()),
+                pending_accept_external_tree_invites: Mutex::new(VecDeque::new()),
                 backup_background_conditions: watch::channel(
                     crate::runtime::BackupBackgroundConditions::default(),
                 )
