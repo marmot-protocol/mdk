@@ -70,20 +70,60 @@ pub(crate) struct DeferredPeelSweep<'a> {
 
 /// Secret-bearing, single-group cache held in the group's deferred-peel state
 /// and never persisted. Each entry derives from one retained anchor, so it
-/// outlives a bounded slice or a replay; the state drops it whenever canonical
-/// context changes (see `DeferredPeelGroupState::past_peel_contexts`).
-/// Inactive snapshots are cached as None; failures are not cached and can be
-/// retried normally.
+/// outlives a bounded slice or a replay. A canonical change or a storage write
+/// demotes the entries (see `DeferredPeelGroupState::past_peel_contexts`); a
+/// demoted entry is reused only once its anchor's stored bytes still match
+/// the fingerprint it was derived from. Inactive snapshots are cached as None;
+/// failures are not cached and can be retried normally.
 #[derive(Default)]
 pub(super) struct PastPeelContextCache {
     contexts: Mutex<PastPeelContexts>,
 }
 
-/// Contexts by anchor snapshot name; `None` marks an anchor found inactive.
+/// Contexts by anchor snapshot name.
 #[derive(Default)]
 struct PastPeelContexts {
+    /// The storage generation at which every `by_snapshot` entry is known
+    /// valid without reading storage.
     generation: Option<u64>,
-    by_snapshot: HashMap<String, Option<Arc<PastPeelContext>>>,
+    by_snapshot: HashMap<String, PastPeelEntry>,
+    /// Entries derived before the generation last moved. Each is reusable
+    /// only after its anchor's fingerprint is read again and still matches.
+    demoted: HashMap<String, PastPeelEntry>,
+}
+
+/// One anchor's derived context (`None` marks an anchor found inactive) and
+/// the fingerprint of the anchor bytes it came from, when storage has one.
+#[derive(Clone)]
+struct PastPeelEntry {
+    fingerprint: Option<[u8; 32]>,
+    context: Option<Arc<PastPeelContext>>,
+}
+
+impl PastPeelContexts {
+    fn clear(&mut self) {
+        self.by_snapshot.clear();
+        self.demoted.clear();
+        self.generation = None;
+    }
+
+    /// Keep entries that a fingerprint can still revalidate; drop the rest.
+    fn demote(&mut self) {
+        for (name, entry) in self.by_snapshot.drain() {
+            if entry.fingerprint.is_some() {
+                self.demoted.insert(name, entry);
+            }
+        }
+    }
+
+    fn synchronize(&mut self, generation: Option<u64>) {
+        if generation.is_none() {
+            self.clear();
+        } else if self.generation != generation {
+            self.demote();
+            self.generation = generation;
+        }
+    }
 }
 
 type PastPeelReplayState = (u64, Option<[u8; 32]>);
@@ -103,8 +143,7 @@ impl Drop for PastPeelContextUpdate<'_> {
                 .contexts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            contexts.by_snapshot.clear();
-            contexts.generation = None;
+            contexts.clear();
         }
     }
 }
@@ -116,11 +155,24 @@ struct PastPeelContext {
 
 impl PastPeelContextCache {
     fn synchronize_generation(&self, generation: Option<u64>) -> Result<(), EngineError> {
+        self.contexts()?.synchronize(generation);
+        Ok(())
+    }
+
+    /// Require a fingerprint check before any current entry is reused. A
+    /// canonical change calls this; the anchors themselves may be unchanged.
+    pub(super) fn demote(&self) -> Result<(), EngineError> {
+        self.contexts()?.demote();
+        Ok(())
+    }
+
+    /// Drop entries for anchors no longer retained, so exporter material
+    /// never outlives the snapshot it came from.
+    fn retain_snapshots(&self, retained: &[(EpochId, String)]) -> Result<(), EngineError> {
         let mut contexts = self.contexts()?;
-        if generation.is_none() || contexts.generation != generation {
-            contexts.by_snapshot.clear();
-            contexts.generation = generation;
-        }
+        let keep = |name: &String| retained.iter().any(|(_, retained)| retained == name);
+        contexts.by_snapshot.retain(|name, _| keep(name));
+        contexts.demoted.retain(|name, _| keep(name));
         Ok(())
     }
 
@@ -131,11 +183,44 @@ impl PastPeelContextCache {
         generation: Option<u64>,
     ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
         let mut contexts = self.contexts()?;
+        contexts.synchronize(generation);
+        Ok(contexts
+            .by_snapshot
+            .get(snapshot_name)
+            .map(|entry| entry.context.clone()))
+    }
+
+    /// The fingerprint a demoted entry for `snapshot_name` was derived from.
+    fn demoted_fingerprint(&self, snapshot_name: &str) -> Result<Option<[u8; 32]>, EngineError> {
+        Ok(self
+            .contexts()?
+            .demoted
+            .get(snapshot_name)
+            .and_then(|entry| entry.fingerprint))
+    }
+
+    /// Reinstate a demoted entry whose anchor was just read, unchanged
+    /// (`fingerprint`), at exactly `generation`.
+    fn promote(
+        &self,
+        snapshot_name: &str,
+        fingerprint: [u8; 32],
+        generation: Option<u64>,
+    ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
+        let mut contexts = self.contexts()?;
+        contexts.synchronize(generation);
         if generation.is_none() || contexts.generation != generation {
-            contexts.by_snapshot.clear();
-            contexts.generation = generation;
+            return Ok(None);
         }
-        Ok(contexts.by_snapshot.get(snapshot_name).cloned())
+        let Some(entry) = contexts.demoted.remove(snapshot_name) else {
+            return Ok(None);
+        };
+        if entry.fingerprint != Some(fingerprint) {
+            return Ok(None);
+        }
+        let context = entry.context.clone();
+        contexts.by_snapshot.insert(snapshot_name.to_owned(), entry);
+        Ok(Some(context))
     }
 
     fn begin_update(
@@ -152,17 +237,23 @@ impl PastPeelContextCache {
     fn insert(
         &self,
         snapshot_name: &str,
+        fingerprint: Option<[u8; 32]>,
         context: Option<Arc<PastPeelContext>>,
         generation: Option<u64>,
     ) -> Result<(), EngineError> {
         let mut contexts = self.contexts()?;
         contexts.generation = generation;
         if generation.is_some() {
-            contexts
-                .by_snapshot
-                .insert(snapshot_name.to_owned(), context);
+            contexts.demoted.remove(snapshot_name);
+            contexts.by_snapshot.insert(
+                snapshot_name.to_owned(),
+                PastPeelEntry {
+                    fingerprint,
+                    context,
+                },
+            );
         } else {
-            contexts.by_snapshot.clear();
+            contexts.clear();
         }
         Ok(())
     }
@@ -199,7 +290,9 @@ impl PastPeelContextCache {
                 return Ok(());
             }
         }
-        contexts.by_snapshot.clear();
+        // Unproven: nothing stays valid unchecked, but a demoted entry can
+        // still prove itself by fingerprint.
+        contexts.demote();
         contexts.generation = None;
         Ok(())
     }
@@ -3077,6 +3170,7 @@ impl<S: StorageProvider> Engine<S> {
         let snapshots = self.available_past_peel_snapshots(group_id)?;
         if let Some(cache) = cache {
             cache.synchronize_generation(self.storage.past_peel_context_generation())?;
+            cache.retain_snapshots(&snapshots)?;
         }
         let mut attempt_count = 0_u64;
         let mut derived_contexts = 0_u64;
@@ -3086,9 +3180,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             attempt_count = attempt_count.saturating_add(1);
             let cached = match cache {
-                Some(cache) => {
-                    cache.get(&snapshot_name, self.storage.past_peel_context_generation())?
-                }
+                Some(cache) => self.cached_past_peel_context(cache, group_id, &snapshot_name)?,
                 None => None,
             };
             let context = match cached {
@@ -3125,6 +3217,34 @@ impl<S: StorageProvider> Engine<S> {
             recovery: None,
             derived_contexts,
         })
+    }
+
+    /// A cached context for `snapshot_name`: valid at the current generation,
+    /// or demoted and proven unchanged by re-reading its anchor's fingerprint
+    /// with no write in between. One indexed read instead of a rewind.
+    fn cached_past_peel_context(
+        &self,
+        cache: &PastPeelContextCache,
+        group_id: &GroupId,
+        snapshot_name: &str,
+    ) -> Result<Option<Option<Arc<PastPeelContext>>>, EngineError> {
+        if let Some(hit) = cache.get(snapshot_name, self.storage.past_peel_context_generation())? {
+            return Ok(Some(hit));
+        }
+        let Some(fingerprint) = cache.demoted_fingerprint(snapshot_name)? else {
+            return Ok(None);
+        };
+        let before = self.storage.past_peel_context_generation();
+        let current = self
+            .storage
+            .group_snapshot_fingerprint(group_id, snapshot_name)?;
+        if before.is_none() || before != self.storage.past_peel_context_generation() {
+            return Ok(None);
+        }
+        if current != Some(fingerprint) {
+            return Ok(None);
+        }
+        cache.promote(snapshot_name, fingerprint, before)
     }
 
     fn derive_past_peel_context(
@@ -3172,6 +3292,13 @@ impl<S: StorageProvider> Engine<S> {
             let update = cache
                 .map(|cache| cache.begin_update(storage.past_peel_context_generation()))
                 .transpose()?;
+            // Read under the same writer lock as the restore, so the
+            // fingerprint names exactly the bytes the context comes from.
+            let fingerprint = if update.is_some() {
+                storage.group_snapshot_fingerprint(group_id, snapshot_name)?
+            } else {
+                None
+            };
             let context = SnapshotRollbackGuard::contained(
                 storage,
                 &self.rewinds,
@@ -3190,6 +3317,7 @@ impl<S: StorageProvider> Engine<S> {
                 // other writer can run before this exact generation is stamped.
                 update.cache.insert(
                     snapshot_name,
+                    fingerprint,
                     context.clone(),
                     storage.past_peel_context_generation(),
                 )?;

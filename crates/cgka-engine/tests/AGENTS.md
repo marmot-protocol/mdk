@@ -105,8 +105,8 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     foreground budgets, and background work/time budgets with restart and eventual-completion checks. The time
     budget runs out on a manual monotonic clock that each peel moves forward (`EngineBuilder::monotonic_clock`,
     mdk#3496); those tests do not sleep. Also the
-    publish-cycle replay's cost: rows it keeps parked are not lineage-classified, and each retained anchor's context
-    is derived once per replay rather than once per row. A retry that re-defers a row at a new epoch records no
+    publish-cycle replay's cost: rows it keeps parked are not lineage-classified, and a replay or a canonical advance
+    re-derives only retained anchors whose bytes changed, never once per row. A retry that re-defers a row at a new epoch records no
     `peel_deferred -> peel_deferred` audit row. Returned peeler infrastructure faults preserve raw bytes, return
     deferred capacity and retry through confirmation replay. One-probe public advances must retain the engine's peel
     continuation, restore live state between slices and eventually deliver the real rival application exactly once.

@@ -379,12 +379,16 @@ pub(crate) struct DeferredPeelGroupState {
     candidate_cache: Option<DeferredPeelCandidateCacheEntry>,
     /// Retained-anchor contexts shared by live ingest, sweeps and confirmation
     /// replay. Unlike candidate contexts these survive an unchanged sweep or
-    /// commit-graph turnover. Canonical changes explicitly drop them; reuse
-    /// additionally requires the storage write generation, covering same-name
-    /// anchor replacement and pruning without reading anchor blobs. Untracked
+    /// commit-graph turnover. Reuse without a storage read requires the
+    /// unchanged storage write generation. A canonical change or a moved
+    /// generation only demotes entries: each is reused again once its anchor's
+    /// stored bytes still match the fingerprint it was derived from, so a new
+    /// epoch derives only its new anchor rather than every retained one.
+    /// Same-name anchor replacement changes that fingerprint. Untracked
     /// storage never reuses entries. Successful temporary rewinds update only
     /// a matching generation after restoring live state, before peeling.
-    /// Entries cannot outgrow retained anchors, and are never persisted.
+    /// A released anchor's entry is dropped at the group's next lookup and is
+    /// never reused after the release; entries are never persisted.
     past_peel_contexts: Option<Arc<crate::message_processor::ingest::PastPeelContextCache>>,
     /// Per-row verdicts backing `stored_convergence_commit_edges`: the
     /// stored payload's hash, plus the commit's `(source_epoch, digest)` or
@@ -4360,7 +4364,12 @@ impl<S: StorageProvider> Engine<S> {
     /// group, fingerprint, generation, and branch identities never leave
     /// engine memory.
     pub(crate) fn invalidate_deferred_peel_candidate_cache(&mut self, group_id: &GroupId) {
-        if let Some(state) = self.deferred_peel.get_mut(group_id) {
+        if let Some(state) = self.deferred_peel.get_mut(group_id)
+            && !state
+                .past_peel_contexts
+                .as_ref()
+                .is_some_and(|contexts| contexts.demote().is_ok())
+        {
             state.past_peel_contexts = None;
         }
         self.clear_peel_candidates(group_id);

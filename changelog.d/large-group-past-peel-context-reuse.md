@@ -1,0 +1,3 @@
+### Fixed
+
+- **Large post-quantum groups no longer stall background recovery on every epoch (`cgka-engine`)**: a device holding messages it cannot read (for example a group's history from before it joined) retries them at each new epoch. Each retry used to re-derive the decryption context of every retained past epoch by rewinding a snapshot of the whole group state, which in a 50-member post-quantum group took seconds per epoch and delayed catch-up behind it. Cached contexts now survive an epoch change for as long as their retained snapshot's stored bytes are unchanged, so a new epoch derives only its own new context.
