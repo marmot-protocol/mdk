@@ -370,3 +370,19 @@ fn malformed_bare_nostr_stays_text() {
     // back to a generic bare-URL autolink — it stays literal.
     assert_eq!(parse_inlines("nostr:foo"), vec![t("nostr:foo")]);
 }
+
+#[test]
+fn bare_url_stops_at_unmatched_closing_bracket_but_keeps_balanced_brackets() {
+    assert_eq!(
+        parse_inlines("[https://example.com]"),
+        vec![t("["), uri("https://example.com"), t("]")]
+    );
+    assert_eq!(
+        parse_inlines("https://[::1]:8080/path"),
+        vec![uri("https://[::1]:8080/path")]
+    );
+    assert_eq!(
+        parse_inlines("https://example.com/search?a[0]=1]"),
+        vec![uri("https://example.com/search?a[0]=1"), t("]")]
+    );
+}
