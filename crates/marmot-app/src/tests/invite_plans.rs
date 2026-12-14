@@ -1237,10 +1237,11 @@ async fn conservative_estimate_above_limit_still_attempts_and_admits_fitting_sin
         .invite_members_with_plan(
             &probe_group,
             &[probe_bob.account_id_hex.as_str()],
-            // No admin grant: that Commit carries the committer's UpdatePath
-            // leaf, the larger of the two one-member shapes, so the limit
+            // With the admin grant `tight`'s Commit carries. In a post-quantum
+            // (`0x0020`) group that is the larger of the two one-member
+            // shapes: an Add without it carries no UpdatePath, so the limit
             // below admits `carol`'s Commit too.
-            &[],
+            &[probe_bob.account_id_hex.as_str()],
             crate::MemberResolutionPolicy::Partial,
         )
         .await
@@ -1253,16 +1254,23 @@ async fn conservative_estimate_above_limit_still_attempts_and_admits_fitting_sin
         .rfind(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
         .map(|event| serde_json::to_vec(event).unwrap().len())
         .expect("published group Commit event");
+    // The model production sizes this group's Commit with.
+    let model = crate::client::invite_plans::InviteSizeModel::for_ciphersuite(
+        probe_alice
+            .runtime
+            .group_ciphersuite_id(&probe_group)
+            .unwrap(),
+    );
     let estimated_commit_bytes = crate::client::invite_plans::estimate_add_commit_json_bytes(
-        crate::client::invite_plans::InviteSizeModel::Classical,
+        model,
         1,
         1,
         &[probe_kp_len],
-        false,
+        true,
     );
     assert!(
         measured_commit_bytes + 64 < estimated_commit_bytes,
-        "expected conservative Commit estimate ({estimated_commit_bytes}) to exceed measured event bytes ({measured_commit_bytes})"
+        "expected conservative Commit estimate ({estimated_commit_bytes}) to exceed measured event bytes ({measured_commit_bytes}) for {model:?}"
     );
     let tight_group_limit =
         u64::try_from(measured_commit_bytes + (estimated_commit_bytes - measured_commit_bytes) / 2)
