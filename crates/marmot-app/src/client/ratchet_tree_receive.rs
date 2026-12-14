@@ -4,6 +4,15 @@
 //! off-worker bounded Blossom retrieval, cryptographic verification, held retries
 //! with exponential backoff, per-delivery rejoin offers, `SiblingWelcomeV4`
 //! forwarding, and Decision 7 expired-invite notices.
+//!
+//! An invitation's tree is fetched automatically only from the deployment's
+//! own Blossom servers (`MarmotDeployment::new_group_media_endpoints`): its
+//! sender chose the locators, and a request to a host of the sender's choosing
+//! would tell that host the recipient's address and when it is online before
+//! the user accepts (mdk#4224). A delivery with no such locator is discarded
+//! without a validity claim, as one with no usable locator is. Re-add and
+//! rejoin Welcomes follow the same rule; only a `ReInit` successor of a group
+//! the user accepted may use any locator (see `tree_hosts`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -446,10 +455,75 @@ enum CachedBlobLookup {
     MissOrCorrupt,
 }
 
+/// Which hosts a delivery's tree may come from without the user asking.
+#[derive(Clone, Copy)]
+enum TreeHosts {
+    /// Any usable locator: the Welcome comes from the account's own devices,
+    /// or is a `ReInit` Welcome succeeding a group the user accepted.
+    Any,
+    /// Only the deployment's own Blossom servers: the Welcome is an invitation
+    /// whose sender chose its locators, so dialing them would tell a host of the
+    /// sender's choosing the recipient's address before the user accepts
+    /// (mdk#4224).
+    Deployment,
+}
+
+/// The hosts a Welcome's tree may come from automatically: any locator when
+/// it is a `ReInit` Welcome succeeding a group the user accepted, otherwise
+/// only the deployment's own servers.
+///
+/// Only a `ReInit` predecessor counts. Its Welcome decrypts only with that
+/// group's resumption PSK, so its sender is a member of a group the user
+/// accepted. Any other Welcome's group id is the sender's unverified claim until
+/// the tree arrives, and anyone who knows a group's id could name it; so a
+/// rejoin or re-add Welcome is held to the deployment's servers like an
+/// invitation.
+fn tree_hosts(
+    app: &crate::MarmotApp,
+    label: &str,
+    reinit_predecessor: Option<&GroupId>,
+) -> Result<TreeHosts, AppError> {
+    let Some(group) = reinit_predecessor else {
+        return Ok(TreeHosts::Deployment);
+    };
+    let accepted = app
+        .exact_group(label, &hex::encode(group.as_slice()))?
+        .is_some_and(|group| !group.pending_confirmation);
+    Ok(if accepted {
+        TreeHosts::Any
+    } else {
+        TreeHosts::Deployment
+    })
+}
+
+/// The locators of `reference` this device may fetch from automatically,
+/// in the reference's order.
+fn ratchet_tree_fetch_urls(
+    app: &crate::MarmotApp,
+    reference: &RatchetTreeReference,
+    hosts: TreeHosts,
+) -> Vec<Url> {
+    let mut urls = usable_ratchet_tree_blossom_urls(reference, app.allow_loopback_blob_endpoints());
+    if let TreeHosts::Deployment = hosts {
+        let hash_hex = hex::encode(reference.blob_sha256);
+        let deployment_urls: Vec<Url> = app
+            .deployment()
+            .new_group_media_endpoints
+            .iter()
+            .filter_map(|server| {
+                Url::parse(&format!("{}/{hash_hex}", server.trim_end_matches('/'))).ok()
+            })
+            .collect();
+        urls.retain(|url| deployment_urls.contains(url));
+    }
+    urls
+}
+
 enum HeldPayloadInspection {
     Ready {
         reference: RatchetTreeReference,
         tree_key: RatchetTreeBlobKey,
+        hosts: TreeHosts,
     },
     AlreadyProcessed {
         not_addressed_to_this_device: bool,
@@ -626,11 +700,15 @@ impl AppClient {
             }
         };
 
-        let tree_key_opt = match self
+        let ready = match self
             .runtime
             .inspect_welcome_for_ratchet_tree_fetch(&transport_message, &peeled)
         {
-            Ok(RatchetTreeFetchInspection::Ready { tree_key, .. }) => Some(tree_key),
+            Ok(RatchetTreeFetchInspection::Ready {
+                tree_key,
+                reinit_predecessor,
+                ..
+            }) => Some((tree_key, reinit_predecessor)),
             Ok(RatchetTreeFetchInspection::AlreadyProcessed {
                 not_addressed_to_this_device,
             }) => {
@@ -665,7 +743,7 @@ impl AppClient {
             now,
             self.ratchet_tree_receive.budgets.clock_skew_secs,
         ) {
-            if tree_key_opt.is_some() {
+            if ready.is_some() {
                 self.record_expired_ratchet_tree_notice(
                     &storage,
                     &delivery_id_hex,
@@ -678,8 +756,8 @@ impl AppClient {
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
         }
 
-        if let Some(tree_key) = tree_key_opt {
-            match lookup_cached_decrypted_tree(&storage, &reference, &tree_key, now)? {
+        if let Some((tree_key, _)) = &ready {
+            match lookup_cached_decrypted_tree(&storage, &reference, tree_key, now)? {
                 CachedBlobLookup::Decrypted(tree_bytes) => {
                     let effects = self
                         .runtime
@@ -723,12 +801,19 @@ impl AppClient {
             );
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
         }
-        let allow_loopback = self.app.allow_loopback_blob_endpoints();
-        if usable_ratchet_tree_blossom_urls(&reference, allow_loopback).is_empty() {
+        // A deferred `ReInit` names its predecessor only once it inspects
+        // ready, so the fetch pass decides its hosts.
+        let hosts = match &ready {
+            Some((_, reinit_predecessor)) => {
+                tree_hosts(&self.app, &self.state.label, reinit_predecessor.as_ref())?
+            }
+            None => TreeHosts::Any,
+        };
+        if ratchet_tree_fetch_urls(&self.app, &reference, hosts).is_empty() {
             tracing::debug!(
                 target: TRACE_TARGET,
                 method = "handle_deferred_external_ratchet_tree_welcome",
-                "discarded external ratchet-tree delivery with no usable locator"
+                "discarded external ratchet-tree delivery with no locator it may fetch from"
             );
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
         }
@@ -985,12 +1070,19 @@ impl AppClient {
                     .runtime
                     .inspect_welcome_for_ratchet_tree_fetch(transport_message, peeled)
                 {
-                    Ok(RatchetTreeFetchInspection::Ready { tree_key, .. }) => {
-                        Ok(HeldPayloadInspection::Ready {
-                            reference: reference.clone(),
-                            tree_key,
-                        })
-                    }
+                    Ok(RatchetTreeFetchInspection::Ready {
+                        tree_key,
+                        reinit_predecessor,
+                        ..
+                    }) => Ok(HeldPayloadInspection::Ready {
+                        reference: reference.clone(),
+                        tree_key,
+                        hosts: tree_hosts(
+                            &self.app,
+                            &self.state.label,
+                            reinit_predecessor.as_ref(),
+                        )?,
+                    }),
                     Ok(RatchetTreeFetchInspection::AlreadyProcessed {
                         not_addressed_to_this_device,
                     }) => Ok(HeldPayloadInspection::AlreadyProcessed {
@@ -1049,6 +1141,7 @@ impl AppClient {
                         Ok(HeldPayloadInspection::Ready {
                             reference,
                             tree_key,
+                            hosts: TreeHosts::Any,
                         })
                     }
                     RatchetTreeFetchInspection::SiblingHeld { group_id } => {
@@ -1089,6 +1182,7 @@ impl AppClient {
                         Ok(HeldPayloadInspection::Ready {
                             reference: reference.clone(),
                             tree_key,
+                            hosts: TreeHosts::Deployment,
                         })
                     }
                     _ => Ok(HeldPayloadInspection::DropHeld),
@@ -1184,7 +1278,6 @@ impl AppClient {
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
         let max_attempts = self.ratchet_tree_receive.budgets.max_attempts_per_delivery;
         let max_blob_size = self.ratchet_tree_receive.budgets.max_blob_size_bytes;
-        let allow_loopback = self.app.allow_loopback_blob_endpoints();
         let _ = storage.prune_expired_ratchet_tree_invites(now.saturating_sub(max_hold));
 
         const MAX_SCAN_PASSES: usize = 4;
@@ -1219,43 +1312,46 @@ impl AppClient {
                     continue;
                 }
 
-                let reference = match self.inspect_held_payload(&storage, &row, &payload, true)? {
-                    HeldPayloadInspection::Ready { reference, .. } => reference,
-                    HeldPayloadInspection::SiblingHeld { group_id } => {
-                        self.transfer_held_sibling_to_stash(
-                            &storage, &row, &payload, &group_id, now,
-                        )?;
-                        progress_made = true;
-                        continue;
-                    }
-                    HeldPayloadInspection::DeferredSibling
-                    | HeldPayloadInspection::DeferredReInit => {
-                        storage.record_held_ratchet_tree_attempt(
-                            &row.delivery_id_hex,
-                            row.attempts,
-                            now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
-                        )?;
-                        progress_made = true;
-                        continue;
-                    }
-                    HeldPayloadInspection::AlreadyProcessed { .. }
-                    | HeldPayloadInspection::RejectedExternal { .. }
-                    | HeldPayloadInspection::RejectedSibling { .. } => {
-                        self.ratchet_tree_receive
-                            .in_flight
-                            .insert(row.delivery_id_hex.clone());
-                        return Ok(Some(RatchetTreeFetch {
-                            delivery_id_hex: row.delivery_id_hex,
-                            transport_sender_hex: row.transport_sender_hex,
-                            work: RatchetTreeFetchWork::SettleNonReady,
-                        }));
-                    }
-                    HeldPayloadInspection::DropHeld => {
-                        storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
-                        progress_made = true;
-                        continue;
-                    }
-                };
+                let (reference, hosts) =
+                    match self.inspect_held_payload(&storage, &row, &payload, true)? {
+                        HeldPayloadInspection::Ready {
+                            reference, hosts, ..
+                        } => (reference, hosts),
+                        HeldPayloadInspection::SiblingHeld { group_id } => {
+                            self.transfer_held_sibling_to_stash(
+                                &storage, &row, &payload, &group_id, now,
+                            )?;
+                            progress_made = true;
+                            continue;
+                        }
+                        HeldPayloadInspection::DeferredSibling
+                        | HeldPayloadInspection::DeferredReInit => {
+                            storage.record_held_ratchet_tree_attempt(
+                                &row.delivery_id_hex,
+                                row.attempts,
+                                now.saturating_add(DOWNLOAD_BUDGET_DEFER_SECS),
+                            )?;
+                            progress_made = true;
+                            continue;
+                        }
+                        HeldPayloadInspection::AlreadyProcessed { .. }
+                        | HeldPayloadInspection::RejectedExternal { .. }
+                        | HeldPayloadInspection::RejectedSibling { .. } => {
+                            self.ratchet_tree_receive
+                                .in_flight
+                                .insert(row.delivery_id_hex.clone());
+                            return Ok(Some(RatchetTreeFetch {
+                                delivery_id_hex: row.delivery_id_hex,
+                                transport_sender_hex: row.transport_sender_hex,
+                                work: RatchetTreeFetchWork::SettleNonReady,
+                            }));
+                        }
+                        HeldPayloadInspection::DropHeld => {
+                            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+                            progress_made = true;
+                            continue;
+                        }
+                    };
 
                 if reference.validate().is_err() {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
@@ -1278,7 +1374,7 @@ impl AppClient {
                     progress_made = true;
                     continue;
                 }
-                let urls = usable_ratchet_tree_blossom_urls(&reference, allow_loopback);
+                let urls = ratchet_tree_fetch_urls(&self.app, &reference, hosts);
                 if urls.is_empty() {
                     storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
                     progress_made = true;
@@ -1422,6 +1518,7 @@ impl AppClient {
                 HeldPayloadInspection::Ready {
                     reference,
                     tree_key,
+                    ..
                 } => (reference, tree_key),
                 non_ready => {
                     self.settle_non_ready_held_payload(&storage, &row, &payload, non_ready, now)
@@ -1686,7 +1783,7 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let now = unix_now_seconds();
         let budgets = self.ratchet_tree_receive.budgets.clone();
-        let allow_loopback = self.app.allow_loopback_blob_endpoints();
+        let app = &self.app;
         let mut expired_notices: Vec<(String, String, u64)> = Vec::new();
         let mut to_hold: Vec<HeldRatchetTreeWelcome> = Vec::new();
 
@@ -1743,7 +1840,7 @@ impl AppClient {
                     }
 
                     if reference.blob_size > budgets.max_blob_size_bytes
-                        || usable_ratchet_tree_blossom_urls(reference, allow_loopback).is_empty()
+                        || ratchet_tree_fetch_urls(app, reference, TreeHosts::Deployment).is_empty()
                     {
                         return Ok(RejoinRatchetTreeResolution::Retire);
                     }

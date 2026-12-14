@@ -324,7 +324,12 @@ fn normalize_profile_image_max_bytes(max_bytes: u64) -> Result<u64, AppError> {
 
 /// Fetch one untrusted kind:0 profile `picture` URL with MDK dial-safe HTTPS
 /// policy (pinned public resolution, bounded redirects, and streaming limits).
-pub async fn download_profile_image(url: String, max_bytes: u64) -> Result<Vec<u8>, AppError> {
+/// Account-less: callers check the block list first
+/// (`MarmotAppRuntime::download_profile_image`, mdk#4230).
+pub(crate) async fn download_profile_image(
+    url: String,
+    max_bytes: u64,
+) -> Result<Vec<u8>, AppError> {
     let max_bytes = normalize_profile_image_max_bytes(max_bytes)?;
     blossom::fetch_profile_image(&url, max_bytes).await
 }

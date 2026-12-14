@@ -10324,6 +10324,171 @@ async fn new_groups_omit_the_retired_agent_text_stream_component() {
     }
 }
 
+/// mdk#4230: a host can hold a reference from before a block. Once the
+/// sender is blocked, `download_media` for that message fetches nothing,
+/// whether the caller names the message (of any kind) or only the reference
+/// (an agent). A message that does not carry the reference, or a reference no
+/// stored message carries, cannot vouch for its author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_media_refuses_a_blocked_senders_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_relay, _gate, app, url) = durable_send_relay(&dir).await;
+    let blossom = mock_blossom().await;
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let setup = AccountSetupRequest {
+        default_relays: vec![endpoint(&url)],
+        bootstrap_relays: vec![endpoint(&url)],
+        publish_initial_key_package: true,
+        ..Default::default()
+    };
+    let alice = create_network_ready_identity(&runtime, setup.relay_options_only())
+        .await
+        .account;
+    let bob = create_network_ready_identity(&runtime, setup).await.account;
+    let a = &alice.account_id_hex;
+    let b = &bob.account_id_hex;
+    let mut events = runtime.subscribe();
+    let group = runtime
+        .create_group(a, "blocked media", std::slice::from_ref(b), None)
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::GroupJoined { account_id_hex, group_id, .. } if account_id_hex == b && group_id == &group)).await;
+    accept_group_invite_retrying_busy(&runtime, b, &group)
+        .await
+        .unwrap();
+    let plaintext = b"blocked sender payload".to_vec();
+    let upload = runtime
+        .upload_media(
+            a,
+            &group,
+            MediaUploadRequest {
+                message_tags: Vec::new(),
+                attachments: vec![MediaUploadAttachmentRequest {
+                    file_name: "photo.png".into(),
+                    media_type: "image/png".into(),
+                    plaintext: plaintext.clone(),
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: None,
+                send: true,
+                blossom_server: Some(blossom.url.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    let id = upload.sent.as_ref().unwrap().message_ids[0].clone();
+    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == b && m.message.message_id_hex == id)).await;
+    let reference = upload.attachments[0].reference.clone();
+    let downloaded = runtime
+        .download_media(b, &group, Some(&id), reference.clone())
+        .await
+        .unwrap();
+    assert_eq!(downloaded.plaintext, plaintext);
+    // Without a message id (an agent's request), the chat's attachment
+    // history names the message by its ciphertext.
+    let downloaded = runtime
+        .download_media(b, &group, None, reference.clone())
+        .await
+        .unwrap();
+    assert_eq!(downloaded.plaintext, plaintext);
+    // A custom kind carries the same attachment; attachment history does
+    // not index it, its stored tags do.
+    let imeta = runtime
+        .build_media_imeta_tag(a, &group, reference.clone())
+        .await
+        .unwrap();
+    let custom = runtime
+        .send_custom_event(a, &group, 30078, vec![imeta], String::new())
+        .await
+        .unwrap()
+        .message_ids[0]
+        .clone();
+    wait_for_event(&mut events, |event| matches!(event, MarmotAppEvent::MessageReceived(m) if &m.account_id_hex == b && m.message.message_id_hex == custom)).await;
+    let downloaded = runtime
+        .download_media(b, &group, Some(&custom), reference.clone())
+        .await
+        .unwrap();
+    assert_eq!(downloaded.plaintext, plaintext);
+    // Bob's own message does not carry Alice's attachment.
+    let own = runtime
+        .send_message(b, &group, b"not the carrier".to_vec())
+        .await
+        .unwrap()
+        .message_ids[0]
+        .clone();
+
+    runtime.block_user(b, a).await.unwrap();
+    let gets = blossom.ledger.gets.load(Ordering::SeqCst);
+    for message in [Some(id.as_str()), Some(custom.as_str()), None] {
+        assert!(matches!(
+            runtime
+                .download_media(b, &group, message, reference.clone())
+                .await,
+            Err(AppError::HeldForBlockedAccount)
+        ));
+    }
+    let mut unstored = reference.clone();
+    unstored.ciphertext_sha256 = "cd".repeat(32);
+    for (message, reference) in [
+        (Some("ab".repeat(32)), reference.clone()),
+        (Some(own), reference.clone()),
+        (None, unstored),
+    ] {
+        assert!(matches!(
+            runtime
+                .download_media(b, &group, message.as_deref(), reference)
+                .await,
+            Err(AppError::MediaUnfetchable(_))
+        ));
+    }
+    assert_eq!(blossom.ledger.gets.load(Ordering::SeqCst), gets);
+
+    runtime.unblock_user(b, a).await.unwrap();
+    let downloaded = runtime
+        .download_media(b, &group, Some(&id), reference)
+        .await
+        .unwrap();
+    assert_eq!(downloaded.plaintext, plaintext);
+}
+
+/// mdk#4230: a blocked account's kind:0 picture URL is its choice, so MDK
+/// refuses to fetch it before resolving or dialing anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn download_profile_image_refuses_a_blocked_accounts_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_relay, _gate, app, url) = durable_send_relay(&dir).await;
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let setup = AccountSetupRequest {
+        default_relays: vec![endpoint(&url)],
+        bootstrap_relays: vec![endpoint(&url)],
+        ..Default::default()
+    };
+    let viewer = create_network_ready_identity(&runtime, setup).await.account;
+    let owner = "cd".repeat(32);
+    // Loopback fails MDK's dial safety, so reaching that check shows the
+    // block list let the fetch through; a held fetch never gets that far.
+    let picture = || "http://127.0.0.1:9/picture.png".to_owned();
+    assert!(matches!(
+        runtime
+            .download_profile_image(&viewer.account_id_hex, &owner, picture(), 1024)
+            .await,
+        Err(AppError::UnsafeMediaFetch(_))
+    ));
+    runtime
+        .block_user(&viewer.account_id_hex, &owner)
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime
+            .download_profile_image(&viewer.account_id_hex, &owner, picture(), 1024)
+            .await,
+        Err(AppError::HeldForBlockedAccount)
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tagged_upload_and_text_reach_peer() {
     let dir = tempfile::tempdir().unwrap();
@@ -10393,7 +10558,7 @@ async fn tagged_upload_and_text_reach_peer() {
         assert!(received.tags.contains(tag));
     }
     let downloaded = runtime
-        .download_media(b, &group, upload.attachments[0].reference.clone())
+        .download_media(b, &group, None, upload.attachments[0].reference.clone())
         .await
         .unwrap();
     assert_eq!(downloaded.plaintext, plaintext);

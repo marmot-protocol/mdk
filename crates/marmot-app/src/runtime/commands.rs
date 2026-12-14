@@ -3228,6 +3228,7 @@ impl AccountManager {
         &self,
         account_ref: &str,
         group_id: &GroupId,
+        message_id_hex: Option<&str>,
         reference: MediaAttachmentReference,
     ) -> Result<MediaDownloadResult, AppError> {
         let enqueued_at = Instant::now();
@@ -3237,6 +3238,7 @@ impl AccountManager {
             .send(AccountWorkerCommand::DownloadMedia {
                 admission,
                 group_id: group_id.clone(),
+                message_id_hex: message_id_hex.map(str::to_owned),
                 reference: Box::new(reference),
                 enqueued_at,
                 respond,

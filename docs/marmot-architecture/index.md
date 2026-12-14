@@ -107,6 +107,11 @@ Written to be readable in 5 minutes each, shareable as a package.
     `fs-private` helpers, the one octal-mode parser, the DB sidecar/PRAGMA-at-open rules, and the close-before-host-
     suspension rules that release WAL and root-lease file locks.
 
+- **Doc:** [`overview/hostile-content.md`](./overview/hostile-content.md)
+  - **What it covers:** The contract every client follows for links and attachments from a compromised group member:
+    rules R1–R9 and their owners, MDK's link and attachment verdicts, the shared link and attachment confirmations,
+    media containment per platform, and the fetch policy.
+
 - **Doc:** [`overview/terminal-harness-execution-profiles.md`](./overview/terminal-harness-execution-profiles.md)
   - **What it covers:** Typed execution intent across Claude Code, Pi, OpenCode, and Codex; backend mappings, installer
     acknowledgement, and the remote-execution containment boundary.

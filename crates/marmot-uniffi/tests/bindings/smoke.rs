@@ -642,9 +642,21 @@ async fn profile_image_download_binding_maps_invalid_url_to_typed_error() {
         marmot_uniffi::marmot_deployment_white_noise(),
     )
     .expect("open marmot kit");
+    let account = AccountHome::open_with_keychain(
+        tmp.path(),
+        marmot_uniffi::marmot_deployment_white_noise().keychain_service,
+    )
+    .expect("open account home")
+    .create_nostr_account()
+    .expect("create local account");
 
     let error = kit
-        .download_profile_image("https://127.0.0.1/avatar.png".into(), 1024)
+        .download_profile_image(
+            account.label,
+            "cd".repeat(32),
+            "https://127.0.0.1/avatar.png".into(),
+            1024,
+        )
         .await
         .expect_err("loopback profile URL must fail before dial");
     assert!(

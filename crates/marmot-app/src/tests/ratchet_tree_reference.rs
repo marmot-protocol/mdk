@@ -226,16 +226,32 @@ fn serve_test_blossom(
     }
 }
 
-fn app_at_loopback(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
+/// An app whose deployment lists `media_servers` as its own Blossom servers,
+/// the only hosts it fetches an invite's ratchet tree from automatically.
+fn app_at_loopback(
+    dir: &tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    media_servers: &[&TestBlossomServer],
+) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         dir.path(),
         RELAY,
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true),
+        loopback_config(media_servers).with_device_groups(true),
     )
     .with_test_relay_client(relay)
+}
+
+fn loopback_config(media_servers: &[&TestBlossomServer]) -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_deployment(MarmotDeployment {
+            new_group_media_endpoints: media_servers
+                .iter()
+                .map(|server| server.base_url.clone())
+                .collect(),
+            ..MarmotDeployment::white_noise()
+        })
+        .with_dev_settlement_quiescence_ms(0)
+        .with_allow_loopback_blob_endpoints(true)
 }
 
 /// Publish `client`'s KeyPackages and return the one in its strongest suite
@@ -652,7 +668,7 @@ async fn published_key_packages_advertise_0xf2e1_and_groups_never_require_it() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let kp = publish_kp_with_source(&mut alice, &relay).await;
     let crypto = new_crypto();
@@ -709,13 +725,13 @@ async fn external_ratchet_tree_welcome_joins_and_exchanges_messages_through_runt
         .create_account("bob")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let alice_app = app_at_loopback(&alice_dir, relay.clone());
-    let app = app_at_loopback(&bob_dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let alice_app = app_at_loopback(&alice_dir, relay.clone(), &[&blossom]);
+    let app = app_at_loopback(&bob_dir, relay.clone(), &[&blossom]);
     for target in [&alice_app, &app] {
         remember_test_member_inbox(target, &alice_acc.account_id_hex, RELAY);
         remember_test_member_inbox(target, &bob_acc.account_id_hex, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob_client = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob_client, &relay).await;
@@ -958,10 +974,10 @@ async fn substituted_and_oversized_blobs_hold_without_consuming_key_package_then
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
@@ -1065,10 +1081,10 @@ async fn bad_reference_rewrapped_welcome_rejects_delivery_only_so_honest_redeliv
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
@@ -1207,10 +1223,10 @@ async fn missing_blob_holds_across_reopen_and_joins_when_uploaded() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1252,7 +1268,7 @@ async fn missing_blob_holds_across_reopen_and_joins_when_uploaded() {
     // Reopen Bob's client, upload blob, make row due, and verify join
     drop(bob);
     drop(alice);
-    let reopened_app = app_at_loopback(&dir, relay.clone());
+    let reopened_app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     let mut bob_reopened = crate::client::boxed(|| reopened_app.client("bob"))
         .await
         .unwrap();
@@ -1273,6 +1289,74 @@ async fn missing_blob_holds_across_reopen_and_joins_when_uploaded() {
     assert!(bob_reopened.runtime.group_record(&group_id).is_ok());
 }
 
+/// An invite's ratchet tree comes automatically only from the deployment's own
+/// Blossom servers (mdk#4224): a Welcome whose tree sits on any other host is
+/// dropped without dialing it, without a validity claim and with the KeyPackage
+/// untouched, so the sender learns nothing about the recipient. The same
+/// delivery joins once the host is one of the deployment's servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_tree_on_a_host_outside_the_deployment_is_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
+    remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
+
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let group_id = alice
+        .create_group("inviter-chosen-host", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &app.account_storage("alice").unwrap(),
+        &group_id,
+        &[&bob_kp],
+        &inviters_host,
+        now + 86_400,
+    );
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let event = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &artifacts.welcome_bytes,
+        &bob_kp,
+        &artifacts.reference,
+        now,
+    )
+    .await;
+
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+    assert_eq!(
+        inviters_host.total_reads(),
+        0,
+        "no request reached the host"
+    );
+    assert!(has_live_key_package(&app, "bob", &bob_kp));
+    assert!(bob.runtime.group_record(&group_id).is_err());
+
+    drop(bob);
+    drop(alice);
+    let trusting = app_at_loopback(&dir, relay.clone(), &[&inviters_host]);
+    let mut bob = crate::client::boxed(|| trusting.client("bob"))
+        .await
+        .unwrap();
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert_eq!(inviters_host.total_reads(), 1);
+    assert!(bob.runtime.group_record(&group_id).is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_external_welcome_discards_without_validity_claim_and_records_dismissible_decision_7_notice()
  {
@@ -1283,7 +1367,8 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
     let bob_acc = home.create_account("bob").unwrap();
     let bob_other_acc = home.create_account("bob_other").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     for id in [
         &alice_acc.account_id_hex,
         &carol_acc.account_id_hex,
@@ -1292,7 +1377,6 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
     ] {
         remember_test_member_inbox(&app, id, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1392,7 +1476,7 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
     drop(bob);
     drop(alice);
     drop(bob_other);
-    let reopened = app_at_loopback(&dir, relay.clone());
+    let reopened = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     let mut bob_reopened = crate::client::boxed(|| reopened.client("bob"))
         .await
         .unwrap();
@@ -1461,7 +1545,8 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     let bob_acc = home.create_account("bob").unwrap();
     let bob_other_acc = home.create_account("bob_other").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     for id in [
         &alice_acc.account_id_hex,
         &blocked_acc.account_id_hex,
@@ -1470,7 +1555,6 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     ] {
         remember_test_member_inbox(&app, id, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1717,7 +1801,8 @@ async fn r10_held_and_download_budgets_bound_resources_and_evict_oldest_first() 
     let s3 = home.create_account("sender3").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     for id in [
         &s1.account_id_hex,
         &s2.account_id_hex,
@@ -1726,7 +1811,6 @@ async fn r10_held_and_download_budgets_bound_resources_and_evict_oldest_first() 
     ] {
         remember_test_member_inbox(&app, id, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1900,10 +1984,10 @@ async fn external_tree_rejoin_confirm_and_trusted_removal_retry() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp1 = publish_kp_with_source(&mut bob, &relay).await;
@@ -2124,10 +2208,15 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    // Bob accepts the group, yet neither the re-add Welcome nor its automatic
+    // rejoin retry may dial a host outside his deployment, even listed first:
+    // until its tree arrives, the group a Welcome names is only its sender's
+    // claim (mdk#4224).
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let _bob_kp1 = publish_kp_with_source(&mut bob, &relay).await;
@@ -2161,6 +2250,7 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
         }
     }
     assert!(bob.runtime.group_record(&group_id).is_ok());
+    bob.accept_group_invite(&group_id).unwrap();
 
     let bob_kp3 = publish_kp_with_source(&mut bob, &relay).await;
     let alice_storage = app.account_storage("alice").unwrap();
@@ -2177,17 +2267,25 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
         &blossom,
         unix_now_seconds() + 86_400,
     );
+    let rejoin_reference = RatchetTreeReference {
+        locators: vec![
+            inviters_host.locator(&rejoin_art.blob_sha256),
+            blossom.locator(&rejoin_art.blob_sha256),
+        ],
+        ..rejoin_art.reference.clone()
+    };
     let rejoin_event = seal_ratchet_tree_welcome_event(
         &app,
         "alice",
         &bob_acc.account_id_hex,
         &rejoin_art.welcome_bytes,
         &bob_kp3,
-        &rejoin_art.reference,
+        &rejoin_reference,
         unix_now_seconds() + 1,
     )
     .await;
     blossom.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
+    inviters_host.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
     deliver_event(&mut bob, &rejoin_event).await;
     assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     let bob_acc_store = app.account_storage("bob").unwrap();
@@ -2212,6 +2310,11 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     );
     let joined_group = bob_acc_store.get_group(&group_id).unwrap();
     assert!(!joined_group.removed);
+    assert_eq!(
+        inviters_host.total_reads(),
+        0,
+        "no request reached the host"
+    );
 }
 
 #[derive(Default)]
@@ -2263,10 +2366,10 @@ async fn ratchet_tree_receive_tracing_emits_no_secrets_urls_or_identifiers() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -2600,8 +2703,9 @@ async fn download_budget_reserves_concurrently_and_caps_multi_locator_attempts()
     let _ = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let [b1, b2, b3, b4] = std::array::from_fn(|_| TestBlossomServer::start());
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom, &b1, &b2, &b3, &b4]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -2706,10 +2810,6 @@ async fn download_budget_reserves_concurrently_and_caps_multi_locator_attempts()
 
     // Part B: 4 locators where locators 1..=3 serve corrupt blob_size bytes and
     // locator 4 serves the valid blob. Budget == 2 * blob_size halts after 2 locators.
-    let b1 = TestBlossomServer::start();
-    let b2 = TestBlossomServer::start();
-    let b3 = TestBlossomServer::start();
-    let b4 = TestBlossomServer::start();
     let corrupt = vec![0xAA; art3.blob.len()];
     b1.set_bytes(&art3.blob_sha256, corrupt.clone());
     b2.set_bytes(&art3.blob_sha256, corrupt.clone());
@@ -2780,8 +2880,8 @@ async fn rejoin_retry_succeeds_without_blob_cache() {
     let _alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -2901,8 +3001,8 @@ async fn confirm_rejoin_startup_hydration_defers_and_retire_errors_are_distinct(
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -3072,15 +3172,9 @@ async fn skipped_sibling_rows_do_not_starve_external_ratchet_tree_fetches() {
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     // Deliberately leave device_groups disabled so held Sibling rows are skipped.
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        RELAY,
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = MarmotApp::with_relay_and_config(dir.path(), RELAY, loopback_config(&[&blossom]))
+        .with_test_relay_client(relay.clone());
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -3164,8 +3258,8 @@ async fn held_welcome_rejected_before_fetch_settles_wrapper_without_dialing() {
     home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();

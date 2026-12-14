@@ -401,7 +401,7 @@ pub use media::{
     MAX_GROUP_IMAGE_BYTES, MAX_GROUP_IMAGE_DIMENSION, MAX_GROUP_IMAGE_PIXELS,
     MediaAttachmentOutcome, MediaAttachmentReference, MediaAttachmentRejection,
     MediaAttachmentRejectionKind, MediaDownloadResult, MediaLocator, MediaUploadAttachmentRequest,
-    MediaUploadAttachmentResult, MediaUploadRequest, MediaUploadResult, download_profile_image,
+    MediaUploadAttachmentResult, MediaUploadRequest, MediaUploadResult,
     media_attachment_from_imeta_tag, media_attachment_outcomes_from_media_json,
     media_attachment_outcomes_from_tags, parse_media_attachment,
 };

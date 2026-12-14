@@ -42,8 +42,9 @@ own header when you look it up:
   `.mobileconfig`, `.html` or a macro-capable Office name such as `.docm` or legacy
   `.doc`). MDK only ever raises an archive to `runsCode`, from what it saw in the
   archive's directory; it never claims an archive holds no app, because unarchivers do
-  not all read an archive the same way. The class names the file, not a policy: the host
-  decides whether `archive` and `runsCode` warn before opening or are only saved.
+  not all read an archive the same way. The class names the file, not a policy. Hosts
+  follow [Hostile Content R6](../../docs/marmot-architecture/overview/hostile-content.md#r6-opening-an-attachment-elsewhere-is-explicit):
+  `runsCode`, or a `differs` match, warns and then opens; no class is limited to Save.
 - **`fileName`**: the name to give any file written from these bytes (a save or export),
   with the extension of `kind`. Handoff copies already use it.
 
@@ -313,6 +314,12 @@ attempt's two-minute deadline, or increase its original size ceiling. Subsequent
 explicit admission uses the existing explicit limits. Permission-paused readmission
 respects `max(now, retry_not_before)`. Cancelled/removed/failed/exhausted work requires
 its deliberate Retry or Download again action. Observation alone conveys no intent.
+
+Blocking an account hides its attachments, and a hidden source is `Unavailable` (mdk#4230). Every network attempt
+rechecks that: queued and automatic work is not claimed, a running transfer stops at its next check (within about a
+second) and dials nothing more, and an explicit request returns `Unavailable` without queuing. A tap does not override
+the block; unblocking makes the source visible again and its work resumes. Legacy `downloadMedia` takes the id of the
+message that carries the reference and fails with `HeldForBlockedAccount` while its sender is blocked.
 
 `attachmentDownloadPolicy` / `setAttachmentDownloadPolicy` read/write a durable per-account
 policy. In `NativeAutomatic` mode automatic acquisition defaults on: 2 GiB retained quota, 256 MiB free-disk reserve plus

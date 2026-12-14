@@ -134,14 +134,19 @@ pub(crate) async fn media_command_with_runtime(
                     limit: None,
                 },
             )?;
-            let reference = media_attachment_for_hash(
+            let (message_id_hex, reference) = media_message_attachment_for_hash(
                 messages,
                 &file_hash_hex,
                 app.allow_loopback_blob_endpoints(),
             )?;
             let output_path = media_output_path(output, &reference.file_name);
             let download = runtime
-                .download_media(&account.account_id_hex, &group_id, reference.clone())
+                .download_media(
+                    &account.account_id_hex,
+                    &group_id,
+                    Some(&message_id_hex),
+                    reference.clone(),
+                )
                 .await?;
             write_private_output_file(&output_path, &download.plaintext)?;
             Ok(CommandOutput {
@@ -465,12 +470,24 @@ fn media_attachment_for_hash(
     file_hash_hex: &str,
     allow_loopback_http: bool,
 ) -> Result<MediaAttachmentReference, WnError> {
+    media_message_attachment_for_hash(messages, file_hash_hex, allow_loopback_http)
+        .map(|(_, reference)| reference)
+}
+
+/// [`media_attachment_for_hash`] plus the id of the message carrying the
+/// chosen reference, which `download_media` checks against the block list
+/// right before it dials.
+fn media_message_attachment_for_hash(
+    messages: Vec<AppMessageRecord>,
+    file_hash_hex: &str,
+    allow_loopback_http: bool,
+) -> Result<(String, MediaAttachmentReference), WnError> {
     // The plaintext hash is content-addressed, so re-uploading a file after
     // the group moved on is a second reference with the same hash and a newer
     // `source_epoch`. Projection order is oldest-first; the newest reference
     // is the one the sender can still deliver, and the one whose epoch a
     // stale-epoch refusal should report. Ties keep the later row.
-    let mut newest: Option<MediaAttachmentReference> = None;
+    let mut newest: Option<(String, MediaAttachmentReference)> = None;
     for message in messages {
         for reference in media_attachments_from_message(&message, allow_loopback_http) {
             if reference.plaintext_sha256 != file_hash_hex {
@@ -478,9 +495,9 @@ fn media_attachment_for_hash(
             }
             if newest
                 .as_ref()
-                .is_none_or(|current| reference.source_epoch >= current.source_epoch)
+                .is_none_or(|(_, current)| reference.source_epoch >= current.source_epoch)
             {
-                newest = Some(reference);
+                newest = Some((message.message_id_hex.clone(), reference));
             }
         }
     }
