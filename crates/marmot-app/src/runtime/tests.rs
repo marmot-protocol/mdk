@@ -5324,6 +5324,287 @@ async fn session_maintenance_rereads_its_due_time_after_changes_only() {
     runtime.shutdown().await;
 }
 
+/// Staging and binding an outgoing attachment upload wakes the account
+/// worker's attachment pass immediately so the pass arms its polling cadence
+/// instead of letting the watchdog report `WatchdogMissedWakeAttachmentPass`
+/// while the upload is in flight or awaiting promotion (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "current_thread")]
+async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_blob_endpoints(true)
+            .with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let mut client = app.client("alice").await.expect("open alice");
+    let group = client
+        .create_group("upload wake", &[])
+        .await
+        .expect("create group")
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let gate = Arc::new(UploadGate::default());
+    let (upload_url, _puts, server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let tick = async || {
+        let ticks = count(RuntimeOp::WorkerMaintenance);
+        advance_held_clock(Duration::from_secs(15)).await;
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while count(RuntimeOp::WorkerMaintenance) == ticks {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watchdog tick completed");
+    };
+    // Settle startup passes until two consecutive 15 s ticks run no attachment
+    // pass (so AttachmentPass is resting on its hourly floor).
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenance) == 0
+            || count(RuntimeOp::WorkerAttachmentPass) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup passes completed");
+    let mut quiet = 0;
+    for _ in 0..10 {
+        let before = count(RuntimeOp::WorkerAttachmentPass);
+        tick().await;
+        quiet = if count(RuntimeOp::WorkerAttachmentPass) == before {
+            quiet + 1
+        } else {
+            0
+        };
+        if quiet == 2 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 2, "attachment pass settled onto its hourly floor");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "no missed wake during startup settle"
+    );
+
+    let passes_before_upload = count(RuntimeOp::WorkerAttachmentPass);
+    let entered = gate.entered.notified();
+    let upload_runtime = runtime.clone();
+    let upload_group = group.clone();
+    let upload_task = tokio::spawn(async move {
+        upload_runtime
+            .upload_media(
+                "alice",
+                &upload_group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "staged.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![7; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(upload_url),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+    });
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+        .await
+        .expect("upload staged its row and reached the PUT gate");
+
+    // SendStaging::stage must have woken AttachmentPass immediately, before
+    // any watchdog tick fires.
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerAttachmentPass) == passes_before_upload {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("SendStaging::stage woke AttachmentPass without waiting for the watchdog");
+
+    // Advance across a watchdog tick while the upload row is still staged in
+    // flight: AttachmentPass must have armed its 15 s polling cadence and
+    // record zero missed wakes.
+    tick().await;
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "in-flight staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    );
+
+    // Release the upload so SendStaging::bind runs, then tick again while the
+    // bound send=false upload remains staged awaiting promotion or expiry.
+    gate.release.add_permits(1);
+    let uploaded = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task)
+        .await
+        .expect("upload finished")
+        .expect("upload task joined")
+        .expect("upload succeeded");
+    assert_eq!(uploaded.attachments.len(), 1);
+    tick().await;
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "bound staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    );
+
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Admitting a live group frame through the native replay path marks session
+/// maintenance due-time dirty so the worker re-reads `maintenance_due()`
+/// without waiting for the 15 s watchdog tick (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "current_thread")]
+async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_dir = tempfile::tempdir().expect("alice tempdir");
+    let bob_dir = tempfile::tempdir().expect("bob tempdir");
+    let config = crate::MarmotAppConfig::default().with_device_groups(false);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", config.clone())
+            .with_test_relay_client(relay.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone());
+    alice_app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let bob_account = bob_app
+        .account_home()
+        .create_account("bob")
+        .expect("create bob");
+    remember_test_member_inbox(
+        &alice_app,
+        &bob_account.account_id_hex,
+        "wss://relay.example",
+    );
+
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
+    let plane = bob_runtime.shared_services().relay_plane().clone();
+    let mut bob_client = bob_app
+        .client_with_relay_plane("bob", &plane, None)
+        .await
+        .expect("open bob");
+    bob_client.sync().await.expect("bob publishes key package");
+    let mut alice_client = alice_app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .expect("open alice");
+    let group = alice_client
+        .create_group("native due", &[bob_account.account_id_hex.as_str()])
+        .await
+        .expect("alice creates group")
+        .operation
+        .expect("eligible fixture members");
+    let joined = bob_client.sync().await.expect("bob joins group");
+    assert!(
+        joined.joined_groups.contains(&group),
+        "bob joined the shared group before starting runtime"
+    );
+    bob_client
+        .accept_group_invite(&group)
+        .expect("bob accepts group invite");
+    drop(bob_client);
+
+    bob_runtime
+        .accounts()
+        .reconcile()
+        .await
+        .expect("bob worker starts");
+    crate::worker_fences::worker_startup_finished(&bob_runtime, "bob")
+        .await
+        .expect("bob startup finished");
+    let count = |operation| startup_stage_snapshot(&bob_runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob startup session maintenance completed");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        if reads() == settled {
+            quiet = true;
+            break;
+        }
+        settled = reads();
+    }
+    assert!(quiet, "bob WorkerMaintenanceNextDue settled before receive");
+
+    // Alice sends a live group message; Bob's worker admits it through the
+    // native replay ingress (`LiveDeliveryOutcome::Skipped` -> `admit_native_turn`).
+    let mut bob_events = bob_runtime.subscribe();
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+    alice_client
+        .send(&group, b"hello through native ingress")
+        .await
+        .expect("alice sends message");
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            match bob_events.recv().await {
+                Ok(MarmotAppEvent::MessageReceived(_)) => {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("bob runtime events closed before native message admission");
+                }
+            }
+        }
+    })
+    .await
+    .expect("bob admitted alice's message via native ingress");
+
+    // Advance just past the 1 s due-read spacing (well short of the 15 s
+    // watchdog tick): native admission must trigger `WorkerMaintenanceNextDue`
+    // without waiting for the watchdog.
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() == settled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("native admission triggered WorkerMaintenanceNextDue");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "re-read happened via native admission, not the 15 s watchdog"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
+        0,
+        "native admission must not miss a session-maintenance wake"
+    );
+
+    drop(alice_client);
+    bob_runtime.shutdown_and_close().await.unwrap();
+}
+
 /// Another account's activity runs none of this account's passes; its own
 /// does (mdk#2923).
 #[tokio::test(start_paused = true)]
