@@ -22,7 +22,10 @@ helpers. Shared harness generators live in `src/proptest_support.rs`.
 | Capability negotiation | 24 | 200 |
 | Send/leave convergence | 24 | 1000 |
 | Varied delivery convergence | 12 | 500 |
+| PQ varied delivery convergence (`0x0020` + `0x8011` + `0x8014`) | 8 | 200 |
+| PQ multi-device `0x800d` convergence | 6 | 120 |
 | Stored convergence restart equivalence | 8 | 40 |
+| PQ stored convergence restart equivalence (`0x0020` + `0x8011` + `0x8014`) | 6 | 40 |
 | Group-data publish lifecycle | 12 | 200 |
 | Same-id replay | 16 | 500 |
 | Upgrade publish lifecycle | 8 | 200 |
@@ -104,6 +107,34 @@ helpers. Shared harness generators live in `src/proptest_support.rs`.
 - Checks: converging stored OpenMLS messages before restart and after rebuilding the engine over the same storage
   produces the same result, epoch, group name, and member count.
 - Why: durable convergence input should replay the same way after process restart.
+
+### `prop_pq_convergence_under_varied_delivery`
+
+- Generates: four-client native `0x0020` + `ProtocolProfile::Current` + `0x8011` + `0x8014` setups (three founding
+  members plus one standby invitee), mixed `HarnessIntent` schedules, and FIFO, reverse, or seeded-random delivery.
+- Checks: live members converge on epoch, roster, group name, admin policy, `0x0020` ciphersuite, required `0x8011`,
+  leaf-advertised `0x8014`, canonical exporter commitment, and post-convergence bidirectional decryptability.
+- Why: native post-quantum groups must satisfy the same convergence and decryptability guarantees as `0x0001` groups
+  under reordered delivery.
+
+### `prop_pq_multi_device_account_devices_convergence`
+
+- Generates: five-device / three-account (`alice` x2, `bob` x2, `carol` x1) native `0x0020` + `0x800d` + `0x8011` +
+  `0x8014` setups, `multi_device_intent_seq` schedules including `RemoveOwnAccountDevices`, and varied delivery.
+- Checks: cross-account `RemoveOwnAccountDevices` fails; same-account device removals, admin removals, self-updates,
+  and concurrent sends converge on exact canonical state, `0x0020` ciphersuite, required `0x800d` and `0x8011`,
+  `MAX_LEAVES_PER_ACCOUNT`, and bidirectional decryptability across live devices (zero decryptability on evicted
+  devices).
+- Why: N:1 account-device topologies must converge without leaking keys to removed sibling leaves or violating `0x800d`
+  state rules.
+
+### `prop_pq_stored_convergence_restart_equivalence`
+
+- Generates: a three-client native `0x0020` + `ProtocolProfile::Current` + `0x8011` + `0x8014` group, a generated
+  group-data name, and a chosen committer.
+- Checks: converging stored OpenMLS messages before and after restarting the engine over the same storage produces
+  identical `CanonicalizationResult`, epoch, group name, member count, and `0x0020` ciphersuite.
+- Why: hybrid ML-DSA-44/X-Wing state and `0x8011` proofs must hydrate and replay identically across restarts.
 
 ### `prop_group_data_update_publish_lifecycle`
 

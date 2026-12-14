@@ -168,6 +168,18 @@ pub enum TraceExpectation {
         client: String,
         required: bool,
     },
+    /// Require the latest observed group ciphersuite and capability state for
+    /// `client` to match the expected MLS ciphersuite and app components.
+    GroupCiphersuite {
+        client: String,
+        ciphersuite: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_post_quantum: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        required_app_components: Vec<u16>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leaf_advertised_app_components: Vec<u16>,
+    },
     /// Require the complete per-client commit/proposal/application input ledger.
     ScenarioInputLedger {
         client: String,
@@ -604,6 +616,54 @@ impl TraceExpectation {
                     });
                 }
             }
+            TraceExpectation::GroupCiphersuite {
+                client,
+                ciphersuite,
+                is_post_quantum,
+                required_app_components,
+                leaf_advertised_app_components,
+            } => {
+                let Some(actual) = observed
+                    .group_ciphersuites
+                    .iter()
+                    .rev()
+                    .find(|obs| obs.client == *client)
+                else {
+                    mismatches.push(ExpectationFailure {
+                        kind: "missing_group_ciphersuite_observation".into(),
+                        message: format!("missing group ciphersuite observation for {client}"),
+                        expected: json!(self),
+                        actual: Value::Null,
+                    });
+                    return;
+                };
+                let missing_required: Vec<u16> = required_app_components
+                    .iter()
+                    .copied()
+                    .filter(|id| !actual.required_app_components.contains(id))
+                    .collect();
+                let missing_advertised: Vec<u16> = leaf_advertised_app_components
+                    .iter()
+                    .copied()
+                    .filter(|id| !actual.leaf_advertised_app_components.contains(id))
+                    .collect();
+                let pq_matches =
+                    is_post_quantum.is_none_or(|expected| actual.is_post_quantum == expected);
+                if actual.ciphersuite != *ciphersuite
+                    || !pq_matches
+                    || !missing_required.is_empty()
+                    || !missing_advertised.is_empty()
+                {
+                    mismatches.push(ExpectationFailure {
+                        kind: "group_ciphersuite_mismatch".into(),
+                        message: format!(
+                            "client {client} group ciphersuite state did not match expected 0x{ciphersuite:04x}"
+                        ),
+                        expected: json!(self),
+                        actual: json!(actual),
+                    });
+                }
+            }
             TraceExpectation::ScenarioInputLedger { client, entries } => {
                 match client_canonical_observation(observed, client)
                     .or_else(|| client_observation(observed, client))
@@ -961,6 +1021,8 @@ pub struct ScenarioTrace {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub admin_policies: Vec<ScenarioAdminPolicyObservation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_ciphersuites: Vec<ScenarioGroupCiphersuiteObservation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decryptability_probes: Vec<BidirectionalDecryptabilityObservation>,
     pub observations: Vec<ClientObservation>,
 }
@@ -985,6 +1047,19 @@ pub struct ScenarioErrorObservation {
 pub struct ScenarioAdminPolicyObservation {
     pub client: String,
     pub admins: Vec<String>,
+}
+
+/// Implementation-neutral observation of a client's active group ciphersuite
+/// and required/advertised app components.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioGroupCiphersuiteObservation {
+    pub client: String,
+    pub ciphersuite: u16,
+    pub is_post_quantum: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_app_components: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaf_advertised_app_components: Vec<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1475,6 +1550,7 @@ mod tests {
             pending_resolutions: Vec::new(),
             errors: Vec::new(),
             admin_policies: Vec::new(),
+            group_ciphersuites: Vec::new(),
             decryptability_probes: Vec::new(),
             observations,
         }

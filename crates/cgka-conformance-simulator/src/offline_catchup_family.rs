@@ -7,10 +7,16 @@
 
 use crate::family::{add_strict_reliability_oracle, push_labelled_confirmation_expectations};
 use crate::{
-    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1, ScenarioAccountV2,
-    ScenarioAssertionV2, ScenarioDeviceV2, ScenarioOutboundSelection, ScenarioPredicateV2,
-    ScenarioProcessV2, ScenarioRelayOrderV2, ScenarioRelaySyncModeV2, ScenarioRelayV2,
-    ScenarioSpec, ScenarioStep, ScenarioTopologyV2, SubjectOutboundOutcome, TraceExpectation,
+    GeneratedScenarioCase, GeneratedSubjectKind, GeneratedWorkloadProfileV1,
+    POST_QUANTUM_CIPHERSUITE, ScenarioAccountV2, ScenarioAssertionV2, ScenarioDeviceV2,
+    ScenarioOutboundSelection, ScenarioPredicateV2, ScenarioProcessV2, ScenarioRelayOrderV2,
+    ScenarioRelaySyncModeV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep, ScenarioTopologyV2,
+    SubjectOutboundOutcome, TraceExpectation,
+};
+use cgka_engine::DEFAULT_CIPHERSUITE;
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -22,6 +28,11 @@ pub const OFFLINE_CATCHUP_PRESSURE_FAMILY: &str = "offline-catchup-pressure/v1";
 pub const OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION: &str = "1";
 /// Workload-profile schema revision emitted by this family.
 pub const OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION: &str = "1";
+/// Stable family identifier for the native post-quantum (`0x0020` + `0x8011` +
+/// `0x8014`) retained-history catch-up family.
+pub const PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY: &str = "pq-offline-catchup-pressure/v1";
+/// Generator revision for the PQ offline catch-up family.
+pub const PQ_OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION: &str = "1";
 
 const ARM_COUNT: u64 = 6;
 const OFFLINE_CLIENT: &str = "bob";
@@ -134,7 +145,40 @@ pub fn generate_offline_catchup_pressure_family(
 
 /// Generates one replay-stable offline catch-up pressure case.
 pub fn generate_offline_catchup_pressure_case(seed: u64, case_index: u64) -> GeneratedScenarioCase {
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x0FF1_1ECA_7C4D_0001 ^ case_index.rotate_left(29));
+    generate_offline_catchup_pressure_case_inner(seed, case_index, false)
+}
+
+/// Generates a stable prefix of native post-quantum (`0x0020` + `0x8011` +
+/// `0x8014`) offline catch-up pressure cases over `RetainedRelaySubject`.
+pub fn generate_pq_offline_catchup_pressure_family(
+    seed: u64,
+    cases: usize,
+) -> Vec<GeneratedScenarioCase> {
+    (0..cases)
+        .map(|case_index| generate_pq_offline_catchup_pressure_case(seed, case_index as u64))
+        .collect()
+}
+
+/// Generates one replay-stable native post-quantum (`0x0020` + `0x8011` +
+/// `0x8014`) offline catch-up pressure case over `RetainedRelaySubject`.
+pub fn generate_pq_offline_catchup_pressure_case(
+    seed: u64,
+    case_index: u64,
+) -> GeneratedScenarioCase {
+    generate_offline_catchup_pressure_case_inner(seed, case_index, true)
+}
+
+fn generate_offline_catchup_pressure_case_inner(
+    seed: u64,
+    case_index: u64,
+    pq: bool,
+) -> GeneratedScenarioCase {
+    let seed_salt = if pq {
+        0x5051_0FF1_1ECA_0001
+    } else {
+        0x0FF1_1ECA_7C4D_0001
+    };
+    let mut rng = StdRng::seed_from_u64(seed ^ seed_salt ^ case_index.rotate_left(29));
     let arm = CatchupArm::from_index(case_index);
     let volume_slot = usize::try_from(case_index / ARM_COUNT).expect("case index fits usize")
         % VOLUME_PROFILES.len();
@@ -142,16 +186,42 @@ pub fn generate_offline_catchup_pressure_case(seed: u64, case_index: u64) -> Gen
     let clients = labels(["alice", OFFLINE_CLIENT, "carol", "david"]);
     let online_clients = labels(["alice", "carol", "david"]);
 
-    let mut steps = vec![
-        ScenarioStep::CreateGroup {
-            creator: "alice".into(),
-            name: format!("offline-catchup-{case_index}"),
-            invitees: labels([OFFLINE_CLIENT, "carol", "david"]),
-            required_features: vec![],
-            initial_admins: Some(clients.clone()),
-            pending: "create".into(),
-        },
-        accepted_publication("alice", "create"),
+    let mut steps = Vec::new();
+    if pq {
+        let supported = vec![
+            u16::from(DEFAULT_CIPHERSUITE),
+            u16::from(POST_QUANTUM_CIPHERSUITE),
+        ];
+        for client in &clients {
+            steps.push(ScenarioStep::ConfigureClientCapabilities {
+                client: client.clone(),
+                ciphersuite: Some(u16::from(POST_QUANTUM_CIPHERSUITE)),
+                supported_ciphersuites: Some(supported.clone()),
+                reinit_supported: Some(true),
+                welcome_wrap_key_supported: Some(true),
+                account_identity_proof_v3_supported: Some(true),
+            });
+        }
+    }
+    steps.push(ScenarioStep::CreateGroup {
+        creator: "alice".into(),
+        name: format!("offline-catchup-{case_index}"),
+        invitees: labels([OFFLINE_CLIENT, "carol", "david"]),
+        required_features: vec![],
+        initial_admins: Some(clients.clone()),
+        pending: "create".into(),
+    });
+    if pq {
+        steps.push(ScenarioStep::AcknowledgeOutbound {
+            client: "alice".into(),
+            publication: None,
+            selection: ScenarioOutboundSelection::Welcome,
+            outcome: SubjectOutboundOutcome::Accepted,
+        });
+    } else {
+        steps.push(accepted_publication("alice", "create"));
+    }
+    steps.extend([
         ScenarioStep::DeliverAll,
         ScenarioStep::Tick {
             clients: labels([OFFLINE_CLIENT, "carol", "david"]),
@@ -162,7 +232,7 @@ pub fn generate_offline_catchup_pressure_case(seed: u64, case_index: u64) -> Gen
         ScenarioStep::SetClientOffline {
             client: OFFLINE_CLIENT.into(),
         },
-    ];
+    ]);
 
     let mut bob_payloads = Vec::with_capacity(volume.application_messages + 2);
     let mut remaining_messages = volume.application_messages;
@@ -268,6 +338,11 @@ pub fn generate_offline_catchup_pressure_case(seed: u64, case_index: u64) -> Gen
         },
     });
 
+    if pq {
+        steps.push(ScenarioStep::ObserveGroupCiphersuite {
+            clients: clients.clone(),
+        });
+    }
     let probe_clients = labels(["alice", OFFLINE_CLIENT, "carol"]);
     let probe_step_index = steps.len();
     steps.push(ScenarioStep::ProbeBidirectionalDecryptability {
@@ -280,13 +355,18 @@ pub fn generate_offline_catchup_pressure_case(seed: u64, case_index: u64) -> Gen
             .map(|sender| format!("cgka-decryptability-probe/v1/{probe_step_index}/{sender}")),
     );
 
+    let family_name = if pq {
+        PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY
+    } else {
+        OFFLINE_CATCHUP_PRESSURE_FAMILY
+    };
     let mut scenario = ScenarioSpec {
         name: format!(
-            "{OFFLINE_CATCHUP_PRESSURE_FAMILY}/case-{case_index}/{}/{}",
+            "{family_name}/case-{case_index}/{}/{}",
             volume.name,
             arm.name()
         ),
-        spec_version: "2".into(),
+        spec_version: if pq { "3" } else { "2" }.into(),
         clients: clients.clone(),
         topology: retained_relay_topology(&clients),
         steps,
@@ -305,12 +385,32 @@ pub fn generate_offline_catchup_pressure_case(seed: u64, case_index: u64) -> Gen
             clients: probe_clients,
         },
     ];
+    if pq {
+        for client in &clients {
+            expected_outcomes.push(TraceExpectation::GroupCiphersuite {
+                client: client.clone(),
+                ciphersuite: u16::from(POST_QUANTUM_CIPHERSUITE),
+                is_post_quantum: Some(true),
+                required_app_components: vec![ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID],
+                leaf_advertised_app_components: vec![
+                    GROUP_REINIT_COMPONENT_ID,
+                    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+                    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+                ],
+            });
+        }
+    }
     push_labelled_confirmation_expectations(&scenario, &mut expected_outcomes);
     add_strict_reliability_oracle(&mut scenario, &mut expected_outcomes);
 
     GeneratedScenarioCase {
-        family_name: OFFLINE_CATCHUP_PRESSURE_FAMILY.into(),
-        generator_version: OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION.into(),
+        family_name: family_name.into(),
+        generator_version: if pq {
+            PQ_OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION
+        } else {
+            OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION
+        }
+        .into(),
         seed,
         case_index,
         workload_profile: Some(GeneratedWorkloadProfileV1 {

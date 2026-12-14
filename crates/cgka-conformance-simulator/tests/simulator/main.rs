@@ -18,6 +18,7 @@ mod offline_catchup_family;
 mod offline_catchup_regression;
 mod openmls_replay_probe;
 mod policy_case_tamarin_drift;
+mod pq_pressure_and_chaos;
 mod process_campaign_runner;
 mod reinit;
 mod report_runner;

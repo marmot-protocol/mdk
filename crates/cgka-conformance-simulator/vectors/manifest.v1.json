@@ -146,7 +146,7 @@
         "non-admin same-account Remove right after founding",
         "converged state requires 0x800d and satisfies its rules"
       ],
-      "next": "Cover a founding Add over the leaf limit if a cheap many-device topology lands."
+      "next": "20-leaf-cap boundary enforcement is now covered by account-devices-leaf-limit-boundary/v1."
     },
     {
       "id": "account-devices-activation/v1",
@@ -186,7 +186,7 @@
         "converged state does not require 0x800d",
         "activation refused on the converged state"
       ],
-      "next": "Add the leaf-limit race (an account's 21st leaf) if a cheap many-device topology lands."
+      "next": "20-leaf-cap boundary refusal and post-removal activation are covered by account-devices-leaf-limit-boundary/v1."
     },
     {
       "id": "account-devices-activation-wins-over-unsupported-invite/v1",
@@ -213,7 +213,58 @@
         "admin-required Commit beats a same-account Commit by priority class",
         "converged state requires 0x800d and satisfies its rules"
       ],
-      "next": "Add the sibling mutual-removal race once vectors can assert a digest-decided winner."
+      "next": "Companion sibling mutual-removal race is covered by account-devices-sibling-mutual-removal-race/v1."
+    },
+    {
+      "id": "account-devices-sibling-mutual-removal-race/v1",
+      "kind": "scenario_vector",
+      "status": "portable",
+      "artifact": "account-devices-sibling-mutual-removal-race.v1.json",
+      "coverage": [
+        "two devices of one account mutually removing each other from the same parent under 0x800d",
+        "equal priority class and authenticated committer identity resolved deterministically by tip_digest",
+        "converged state requires 0x800d with two surviving leaves and no pending work"
+      ],
+      "next": "Keep as the portable digest-tiebreak multi-device race regression."
+    },
+    {
+      "id": "account-devices-leaf-limit-boundary/v1",
+      "kind": "scenario_vector",
+      "status": "portable",
+      "artifact": "account-devices-leaf-limit-boundary.v1.json",
+      "coverage": [
+        "MAX_LEAVES_PER_ACCOUNT (20) activation refusal when an account holds 21 leaves",
+        "single-leaf SelfRemove drops the account to 20 leaves and permits 0x800d activation",
+        "subsequent invite of a 21st leaf for the same account is refused under active 0x800d",
+        "exact cross-client canonical equivalence and 0x800d state rules on the 21-member boundary state"
+      ],
+      "next": "Keep as the portable MAX_LEAVES_PER_ACCOUNT boundary enforcement fixture."
+    },
+    {
+      "id": "pq-native-founding-and-messaging/v1",
+      "kind": "scenario_vector",
+      "status": "portable",
+      "artifact": "pq-native-founding-and-messaging.v1.json",
+      "coverage": [
+        "native 0x0020 (X-Wing + ML-DSA-44) group founding under current profile",
+        "hybrid 0x8011 account-identity proof required on group context and leaves",
+        "0x8014 Welcome wrap key advertised across leaves and exercised on Welcome join",
+        "application messaging, SelfUpdate rotation, exact canonical equivalence, and bidirectional decryptability"
+      ],
+      "next": "Keep as the portable native post-quantum founding and messaging smoke vector."
+    },
+    {
+      "id": "pq-reinit-0x0001-to-0x0020-convergence/v1",
+      "kind": "scenario_vector",
+      "status": "portable",
+      "artifact": "pq-reinit-0x0001-to-0x0020-convergence.v1.json",
+      "coverage": [
+        "two-phase 0x8010 ReInit upgrade from 0x0001 to 0x0020",
+        "kind 462/463 KeyPackage offer exchange, Phase-1 tombstone settlement, and Phase-2 successor group creation",
+        "0x8010 and 0x8011 required on successor group with 0x8014 leaf advertisement",
+        "post-upgrade SelfUpdate, application messaging, exact canonical equivalence, and bidirectional decryptability"
+      ],
+      "next": "Keep as the portable 0x0001-to-0x0020 ReInit upgrade convergence fixture."
     },
     {
       "id": "cross-route-own-commit-recovery/v1",
@@ -619,6 +670,28 @@
         "late joiner catch-up to the group tip"
       ],
       "next": "Keep as the late-welcome recovery regression; unknown-route retention stays deliberately absent per the flood posture."
+    },
+    {
+      "id": "pq-large-group-pressure/v1",
+      "kind": "generated_scenario_family",
+      "status": "generated",
+      "coverage": [
+        "native 0x0020 + 0x8011 + 0x8014 large-group workloads across cost-ordered member tiers (10..200)",
+        "bulk fanout, incremental growth, competing commits, mixed traffic, and admin handoff churn",
+        "strict exact canonical equivalence, 0x0020 ciphersuite verification, and bounded bidirectional decryptability"
+      ],
+      "next": "Run 10- and 16-member canaries in ordinary tests and larger tiers via cgka-conformance-campaign."
+    },
+    {
+      "id": "pq-offline-catchup-pressure/v1",
+      "kind": "generated_scenario_family",
+      "status": "generated",
+      "coverage": [
+        "native 0x0020 + 0x8011 + 0x8014 retained-relay offline catch-up across natural, reverse, duplicate, restart, and competing-commit arms",
+        "ML-DSA-44 and X-Wing wire payload pressure against E3 deferred-peel byte budgets",
+        "exact payload multiplicity, 0x0020 ciphersuite verification, canonical equivalence, and bidirectional decryptability"
+      ],
+      "next": "Run smoke canaries in ordinary tests and larger volumes in dedicated campaign runs."
     }
   ]
 }

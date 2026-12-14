@@ -90,7 +90,7 @@ pub use cgka_engine::conformance_snapshot::{
     ConformanceStructuralProgressSnapshot, conformance_constant_snapshot,
 };
 pub use cgka_engine::{canonicalization, convergence, openmls_projection};
-pub use client::{ClientBuilder, HarnessClient, HarnessStorageMode};
+pub use client::{ClientBuilder, HarnessClient, HarnessStorageMode, POST_QUANTUM_CIPHERSUITE};
 pub use cross_route_scenario::{
     CROSS_ROUTE_RESTART_PERMUTATIONS_V1, CrossRouteRestartPermutationV1,
     cross_route_app_runtime_recovery_exact_scenario,
@@ -135,8 +135,10 @@ pub use family::{
 };
 pub use large_group_family::{
     LARGE_GROUP_PRESSURE_FAMILY, LARGE_GROUP_PRESSURE_GENERATOR_VERSION,
-    LARGE_GROUP_PRESSURE_PROFILE_VERSION, generate_large_group_pressure_case,
-    generate_large_group_pressure_family,
+    LARGE_GROUP_PRESSURE_PROFILE_VERSION, PQ_LARGE_GROUP_PRESSURE_FAMILY,
+    PQ_LARGE_GROUP_PRESSURE_GENERATOR_VERSION, generate_large_group_pressure_case,
+    generate_large_group_pressure_family, generate_pq_large_group_pressure_case,
+    generate_pq_large_group_pressure_family,
 };
 pub use membership_reentry_family::{
     MEMBERSHIP_REENTRY_FAMILY, MEMBERSHIP_REENTRY_GENERATOR_VERSION,
@@ -144,8 +146,10 @@ pub use membership_reentry_family::{
 };
 pub use offline_catchup_family::{
     OFFLINE_CATCHUP_PRESSURE_FAMILY, OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION,
-    OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION, generate_offline_catchup_pressure_case,
-    generate_offline_catchup_pressure_family,
+    OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION, PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY,
+    PQ_OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION, generate_offline_catchup_pressure_case,
+    generate_offline_catchup_pressure_family, generate_pq_offline_catchup_pressure_case,
+    generate_pq_offline_catchup_pressure_family,
 };
 pub use oracle::{
     BehaviorEvidenceSummary, CoverageMatrixEntry, OracleBehavior, OracleCoverageWarning,
@@ -227,11 +231,13 @@ pub use stateful_generator::{
 };
 pub use subject::{
     ConvergenceFaultSubject, ConvergenceSubject, EngineHarnessSubject, SubjectCapability,
-    SubjectCreateGroup, SubjectDescriptor, SubjectError, SubjectFailureCategory,
+    SubjectCompleteReinit, SubjectConfigureClientCapabilities, SubjectCreateGroup,
+    SubjectDescriptor, SubjectError, SubjectExchangeReinitOffers, SubjectFailureCategory,
     SubjectInviteMembers, SubjectOutboundArtifact, SubjectOutboundKind, SubjectOutboundOutcome,
-    SubjectRemoveMembers, SubjectRemoveOwnAccountDevices, SubjectRequireAccountDevices,
-    SubjectSelfUpdate, SubjectSendApplication, SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
-    engine_harness_feature_registry, required_capabilities,
+    SubjectPrepareReinitCommit, SubjectRemoveMembers, SubjectRemoveOwnAccountDevices,
+    SubjectRequireAccountDevices, SubjectSelfUpdate, SubjectSendApplication,
+    SubjectUpdateAdminPolicy, SubjectUpdateGroupData, engine_harness_feature_registry,
+    required_capabilities,
 };
 pub use topology::{
     ScenarioAccountV2, ScenarioDeviceV2, ScenarioGroupV2, ScenarioProcessV2, ScenarioRelayV2,
@@ -241,8 +247,8 @@ pub use vector::{
     AppInvalidationObservation, ApplicationProfileContract, ClientEventCounts, ClientObservation,
     ConvergenceDecisionObservation, EpochChangeObservation, ExpectationFailure,
     PendingResolutionObservation, ScenarioAdminPolicyObservation, ScenarioErrorObservation,
-    ScenarioTrace, TraceExpectation, VectorFixture, VectorMismatch, compare_trace_expectations,
-    observe_client, observe_client_exact,
+    ScenarioGroupCiphersuiteObservation, ScenarioTrace, TraceExpectation, VectorFixture,
+    VectorMismatch, compare_trace_expectations, observe_client, observe_client_exact,
 };
 
 pub use stateful_generator::{PUBLIC_APP_LARGE_GROUP_FAMILY, generate_public_app_large_group_case};

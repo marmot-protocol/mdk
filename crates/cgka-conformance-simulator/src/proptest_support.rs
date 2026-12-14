@@ -57,6 +57,12 @@ pub enum HarnessIntent {
         remover_idx: usize,
         target_idx: usize,
     },
+    /// Same-account device removal (`SendIntent::RemoveOwnAccountDevices`) in
+    /// groups requiring `0x800d`.
+    RemoveOwnAccountDevices {
+        sender_idx: usize,
+        target_idx: usize,
+    },
     /// `sender_idx` issues a SelfRemove proposal (`0..n_clients`, covering
     /// both admin refusal/step-down and non-admin auto-committed leaves).
     Leave { sender_idx: usize },
@@ -134,6 +140,53 @@ pub fn intent_seq(
             }
         }),
         2 => (0..n_clients).prop_map(|sender_idx| HarnessIntent::Leave { sender_idx }),
+    ];
+    prop::collection::vec(intent, len)
+}
+
+/// Multi-device intent alphabet including same-account device removals
+/// (`RemoveOwnAccountDevices`) alongside sends, self-updates, profile edits,
+/// promotions, invites, admin removes, and leaves.
+pub fn multi_device_intent_seq(
+    n_clients: usize,
+    len: std::ops::Range<usize>,
+) -> impl Strategy<Value = Vec<HarnessIntent>> {
+    let max_payload = 16usize;
+    let intent = prop_oneof![
+        3 => (
+            0..n_clients,
+            prop::collection::vec(any::<u8>(), 1..=max_payload),
+        )
+            .prop_map(|(sender_idx, payload)| HarnessIntent::Send {
+                sender_idx,
+                payload,
+            }),
+        2 => (0..n_clients).prop_map(|sender_idx| HarnessIntent::SelfUpdate { sender_idx }),
+        1 => (0..n_clients, any::<u8>()).prop_map(|(sender_idx, name_suffix)| {
+            HarnessIntent::UpdateGroupProfile {
+                sender_idx,
+                name_suffix,
+            }
+        }),
+        1 => (0..n_clients, 0..n_clients).prop_map(|(promoter_idx, target_idx)| {
+            HarnessIntent::PromoteAdmin {
+                promoter_idx,
+                target_idx,
+            }
+        }),
+        1 => (0..n_clients, 0..n_clients).prop_map(|(remover_idx, target_idx)| {
+            HarnessIntent::Remove {
+                remover_idx,
+                target_idx,
+            }
+        }),
+        3 => (0..n_clients, 0..n_clients).prop_map(|(sender_idx, target_idx)| {
+            HarnessIntent::RemoveOwnAccountDevices {
+                sender_idx,
+                target_idx,
+            }
+        }),
+        1 => (0..n_clients).prop_map(|sender_idx| HarnessIntent::Leave { sender_idx }),
     ];
     prop::collection::vec(intent, len)
 }
