@@ -972,6 +972,7 @@ mod tests {
                     id: id.into(),
                     build_id: "test".into(),
                     container_image: None,
+                    ciphersuite_mode: Default::default(),
                 })
                 .collect(),
             backend,
@@ -1292,6 +1293,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1340,6 +1342,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1444,6 +1447,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1457,6 +1461,7 @@ mod tests {
                 id: id.clone(),
                 build_id: "test".into(),
                 container_image: None,
+                ciphersuite_mode: Default::default(),
             })
             .collect();
         let error = validate_scenario_binding(&manifest, &scenario).unwrap_err();
@@ -1488,6 +1493,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1523,6 +1529,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],
@@ -1566,6 +1573,7 @@ mod tests {
                 allow_mutable_image_references: true,
                 allow_cleartext_isolated_relay: true,
                 enable_retained_relay_control: false,
+                enable_blossom_sidecar: false,
                 default_participant_image: "unused".into(),
                 relay_image: "unused".into(),
                 relay_command: vec!["unused".into()],

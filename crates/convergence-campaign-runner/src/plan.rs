@@ -9,12 +9,13 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
-    FaultPeerV1,
+    FaultPeerV1, ParticipantCiphersuiteModeV1,
 };
-use crate::{ISOLATED_RELAY_NETWORK_ALIAS, RunnerError};
+use crate::{ISOLATED_BLOSSOM_PORT, ISOLATED_RELAY_NETWORK_ALIAS, RunnerError};
 
 pub const DISTRIBUTED_EXECUTION_PLAN_VERSION: &str = "1";
 pub(crate) const NODE_RELAY_PROXY_LISTEN: &str = "127.0.0.1:18080";
+pub(crate) const NODE_BLOSSOM_PROXY_LISTEN: &str = "127.0.0.1:18081";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistributedExecutionPlanV1 {
@@ -165,6 +166,14 @@ fn container_plan(
         ]);
         relay_command.extend(["--control-root".into(), "/campaign-relay-control".into()]);
     }
+    if container.enable_blossom_sidecar {
+        relay_command.extend([
+            "--blossom-bind".into(),
+            format!("0.0.0.0:{ISOLATED_BLOSSOM_PORT}"),
+            "--blossom-advertise-url".into(),
+            format!("http://{NODE_BLOSSOM_PROXY_LISTEN}"),
+        ]);
+    }
     relay_args.push(container.relay_image.clone());
     relay_args.extend(relay_command);
     let setup = vec![
@@ -257,6 +266,23 @@ pub fn container_node_launch(
             .container_image
             .as_ref()
             .unwrap_or(&container.default_participant_image);
+        let mut node_args = container.node_command.clone();
+        node_args.extend([
+            "--allow-cleartext-isolated-relay".into(),
+            "--relay-proxy-listen".into(),
+            NODE_RELAY_PROXY_LISTEN.into(),
+        ]);
+        if container.enable_blossom_sidecar {
+            node_args.extend([
+                "--blossom-proxy-listen".into(),
+                NODE_BLOSSOM_PROXY_LISTEN.into(),
+                "--blossom-url".into(),
+                format!("http://{NODE_BLOSSOM_PROXY_LISTEN}"),
+            ]);
+        }
+        if participant.ciphersuite_mode == ParticipantCiphersuiteModeV1::ClassicalOnly {
+            node_args.push("--classical-only".into());
+        }
         let args = [
             vec![
                 "run".into(),
@@ -273,15 +299,7 @@ pub fn container_node_launch(
                 "type=bind,src={host_run_root},dst={child_run_root}".into(),
                 image.clone(),
             ],
-            [
-                container.node_command.clone(),
-                vec![
-                    "--allow-cleartext-isolated-relay".into(),
-                    "--relay-proxy-listen".into(),
-                    NODE_RELAY_PROXY_LISTEN.into(),
-                ],
-            ]
-            .concat(),
+            node_args,
         ]
         .concat();
         args_by_participant.insert(participant.id.clone(), args);
@@ -291,7 +309,11 @@ pub fn container_node_launch(
         args: Vec::new(),
         args_by_participant,
         child_run_root: Some(PathBuf::from("/campaign")),
-        blossom_endpoints: Vec::new(),
+        blossom_endpoints: if container.enable_blossom_sidecar {
+            vec![format!("http://{NODE_BLOSSOM_PROXY_LISTEN}")]
+        } else {
+            Vec::new()
+        },
         relay_max_event_bytes: None,
     })
 }

@@ -6,6 +6,11 @@ license.workspace = true
 publish.workspace = true
 description = "Container-first and VM-delegating distributed convergence campaign runner."
 
+[features]
+# Forward immediate-maintenance timing overrides for rolling-upgrade ReInit
+# verification. Production builds omit this feature and keep production delays.
+test-policy-overrides = ["cgka-conformance-simulator/test-policy-overrides"]
+
 # The binaries' unit tests run in the library's test binary (see lib.rs), so
 # none links a test binary of its own.
 [[bin]]

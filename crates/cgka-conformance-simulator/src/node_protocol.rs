@@ -125,6 +125,9 @@ pub enum NodeCommandV1 {
     ResumeMaintenance {
         action_id: String,
     },
+    RunDueMaintenance {
+        action_id: String,
+    },
     Barrier {
         action_id: String,
         barrier: String,
@@ -268,9 +271,76 @@ impl NodeProgressV1 {
     }
 }
 
+/// Process-startup configuration for [`NodeServer`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeConfig {
+    pub default_blossom_endpoints: Vec<String>,
+    /// Optional override of supported MLS ciphersuite ids (16-bit IANA values).
+    /// `None` preserves [`marmot_app::MarmotAppConfig::default`].
+    pub supported_ciphersuites: Option<Vec<u16>>,
+    /// Zero maintenance quiet/jitter/ReInit windows while pinning the 1,000 ms
+    /// production settlement window. Honored only in `test-policy-overrides`
+    /// builds; fails closed otherwise.
+    pub immediate_maintenance: bool,
+}
+
+impl NodeConfig {
+    pub fn classical_only() -> Self {
+        Self {
+            supported_ciphersuites: Some(vec![cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+            ..Self::default()
+        }
+    }
+}
+
+/// Whether this build honors [`NodeConfig::immediate_maintenance`].
+pub const fn honors_immediate_maintenance_override() -> bool {
+    cfg!(feature = "test-policy-overrides")
+}
+
+/// Parse a comma-separated list of known MLS ciphersuite ids (`0x0001,0x0020`
+/// or decimal `1,32`) for node CLI configuration.
+pub fn parse_ciphersuites_csv(raw: &str) -> Result<Vec<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("supported ciphersuites list must not be empty".into());
+    }
+    let mut suites = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("supported ciphersuites list contains an empty entry".into());
+        }
+        let id = if let Some(hex) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            u16::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex ciphersuite id: {token}"))?
+        } else {
+            token
+                .parse::<u16>()
+                .map_err(|_| format!("invalid ciphersuite id: {token}"))?
+        };
+        if cgka_engine::Ciphersuite::try_from(id)
+            .ok()
+            .and_then(cgka_engine::provider::ciphersuite_security_rank)
+            .is_none()
+        {
+            return Err(format!("unsupported MLS ciphersuite id: 0x{id:04x}"));
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate ciphersuite id: 0x{id:04x}"));
+        }
+        suites.push(id);
+    }
+    Ok(suites)
+}
+
 pub struct NodeServer {
     state: Option<NodeRuntimeState>,
-    default_blossom_endpoints: Vec<String>,
+    config: NodeConfig,
 }
 
 struct NodeRuntimeState {
@@ -297,13 +367,20 @@ impl Default for NodeServer {
 
 impl NodeServer {
     pub fn new() -> Self {
-        Self::with_blossom_endpoints(Vec::new())
+        Self::with_config(NodeConfig::default())
     }
 
     pub fn with_blossom_endpoints(default_blossom_endpoints: Vec<String>) -> Self {
+        Self::with_config(NodeConfig {
+            default_blossom_endpoints,
+            ..NodeConfig::default()
+        })
+    }
+
+    pub fn with_config(config: NodeConfig) -> Self {
         Self {
             state: None,
-            default_blossom_endpoints,
+            config,
         }
     }
 
@@ -385,16 +462,30 @@ impl NodeServer {
                 "node initialization requires at least one relay",
             ));
         }
+        if self.config.immediate_maintenance && !honors_immediate_maintenance_override() {
+            return Err(protocol_error(
+                "maintenance_timing_override_unavailable",
+                "immediate maintenance requires a test-policy-overrides build",
+            ));
+        }
         let effective_blossom = if blossom_endpoints.is_empty() {
-            &self.default_blossom_endpoints
+            &self.config.default_blossom_endpoints
         } else {
             &blossom_endpoints
         };
-        let config = harness_app_config(
+        let mut config = harness_app_config(
             &relay_urls,
             relay_max_event_bytes.unwrap_or(HARNESS_RELAY_MAX_EVENT_BYTES),
             effective_blossom,
         );
+        if let Some(suites) = &self.config.supported_ciphersuites {
+            config = config.with_supported_ciphersuites(suites.iter().copied());
+        }
+        if self.config.immediate_maintenance {
+            config = config
+                .with_dev_settlement_quiescence_ms(1_000)
+                .with_dev_maintenance_timing(marmot_app::MaintenanceTiming::immediate());
+        }
         let home = AccountHome::open(&root);
         let app = MarmotApp::try_with_relays_and_account_home_and_config(
             &root,
@@ -672,6 +763,14 @@ impl NodeServer {
                     .map_err(app_node_error)?;
                 Ok(ack(action_id, 0, None))
             }
+            NodeCommandV1::RunDueMaintenance { action_id } => {
+                state
+                    .runtime
+                    .run_due_maintenance(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(ack(action_id, 0, None))
+            }
             NodeCommandV1::Barrier { action_id, barrier } => {
                 Ok(NodeResponseBodyV1::BarrierReady { action_id, barrier })
             }
@@ -698,15 +797,35 @@ where
 
 pub async fn run_node_jsonl_with_blossom<R, W>(
     reader: R,
-    mut writer: W,
+    writer: W,
     blossom_endpoints: Vec<String>,
 ) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    run_node_jsonl_with_config(
+        reader,
+        writer,
+        NodeConfig {
+            default_blossom_endpoints: blossom_endpoints,
+            ..NodeConfig::default()
+        },
+    )
+    .await
+}
+
+pub async fn run_node_jsonl_with_config<R, W>(
+    reader: R,
+    mut writer: W,
+    config: NodeConfig,
+) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut reader = reader;
-    let mut server = NodeServer::with_blossom_endpoints(blossom_endpoints);
+    let mut server = NodeServer::with_config(config);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -779,10 +898,18 @@ pub async fn run_node_stdio() -> std::io::Result<()> {
 }
 
 pub async fn run_node_stdio_with_blossom(blossom_endpoints: Vec<String>) -> std::io::Result<()> {
-    run_node_jsonl_with_blossom(
+    run_node_stdio_with_config(NodeConfig {
+        default_blossom_endpoints: blossom_endpoints,
+        ..NodeConfig::default()
+    })
+    .await
+}
+
+pub async fn run_node_stdio_with_config(config: NodeConfig) -> std::io::Result<()> {
+    run_node_jsonl_with_config(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
-        blossom_endpoints,
+        config,
     )
     .await
 }
@@ -1286,5 +1413,51 @@ mod tests {
             "expected privacy-safe stage and error class in message, got: {}",
             node_error.message
         );
+    }
+
+    #[test]
+    fn parse_ciphersuites_csv_accepts_known_hex_and_decimal_and_rejects_invalid() {
+        assert_eq!(parse_ciphersuites_csv("0x0001").unwrap(), vec![0x0001]);
+        assert_eq!(
+            parse_ciphersuites_csv("0x0001, 0x0020").unwrap(),
+            vec![0x0001, 0x0020]
+        );
+        assert_eq!(
+            parse_ciphersuites_csv("1,32").unwrap(),
+            vec![0x0001, 0x0020]
+        );
+        assert!(parse_ciphersuites_csv("").is_err());
+        assert!(parse_ciphersuites_csv("0x0001,").is_err());
+        assert!(parse_ciphersuites_csv("0x0001,0x0001").is_err());
+        assert!(parse_ciphersuites_csv("0x0002").is_err());
+        assert!(parse_ciphersuites_csv("0x9999").is_err());
+        assert!(parse_ciphersuites_csv("not-a-suite").is_err());
+    }
+
+    #[cfg(not(feature = "test-policy-overrides"))]
+    #[tokio::test]
+    async fn immediate_maintenance_fails_closed_without_test_policy_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = NodeServer::with_config(NodeConfig {
+            immediate_maintenance: true,
+            ..NodeConfig::default()
+        });
+        let response = server
+            .handle(NodeRequestV1::new(
+                "init",
+                NodeCommandV1::Initialize {
+                    participant: "alice".into(),
+                    root: root.path().to_path_buf(),
+                    relay_urls: vec!["ws://127.0.0.1:8080".into()],
+                    blossom_endpoints: Vec::new(),
+                    relay_max_event_bytes: None,
+                },
+            ))
+            .await;
+        assert!(matches!(
+            response.body,
+            NodeResponseBodyV1::Error(NodeErrorV1 { code, .. })
+                if code == "maintenance_timing_override_unavailable"
+        ));
     }
 }
