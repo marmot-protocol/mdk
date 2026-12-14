@@ -273,10 +273,6 @@ hide their IP address from every fetch can route through SOCKS5 ([SOCKS5 routing
 
 Update this section as each lands.
 
-- **Invite trees before acceptance** ([mdk#4224](https://github.com/marmot-protocol/mdk/issues/4224), PR
-  [#4301](https://github.com/marmot-protocol/mdk/pull/4301), open). Before acceptance, fetch the tree only from the
-  deployment's own media servers (`MarmotDeployment::new_group_media_endpoints`), and drop an invite whose tree is only
-  elsewhere without contacting that host. After the user accepts, a later Welcome for the group may use any locator.
 - **Blocked senders at the network call** ([mdk#4230](https://github.com/marmot-protocol/mdk/issues/4230), in
   progress). Refuse, or hold until the host explicitly asks, every fetch made for a blocked account, checked at the
   moment of the network call: attachment downloads, avatar requests and profile images. A fetch already running when

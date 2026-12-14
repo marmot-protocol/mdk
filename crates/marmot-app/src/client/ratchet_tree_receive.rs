@@ -484,6 +484,10 @@ pub(crate) struct PreparedAcceptExternalTreeInviteFinish {
 }
 
 impl PreparedAcceptExternalTreeInviteFetch {
+    pub(crate) fn delivery_id_hex(&self) -> &str {
+        &self.finish.delivery_id_hex
+    }
+
     pub(crate) async fn run(
         self,
     ) -> (
@@ -1181,6 +1185,7 @@ impl AppClient {
         if upsert.inserted_or_updated {
             storage.delete_stashed_sibling_welcome(&record.message_id_hex)?;
             self.note_ratchet_tree_fetch_changed();
+            self.note_pending_external_tree_invites_changed();
         }
         Ok(SiblingV4Disposition::Held)
     }
@@ -2128,6 +2133,7 @@ impl AppClient {
         }
         if added_hold {
             self.note_ratchet_tree_fetch_changed();
+            self.note_pending_external_tree_invites_changed();
         }
         Ok(joined)
     }
@@ -2683,13 +2689,19 @@ impl AppClient {
             .runtime
             .ingest_unsealed_welcome_with_ratchet_tree(transport_message, peeled, Some(tree_bytes))
             .await?;
-        storage.delete_held_ratchet_tree_welcome(delivery_id_hex)?;
-        self.note_pending_external_tree_invites_changed();
 
-        let joined_group_id = ingest.effects.events.iter().find_map(|event| match event {
-            cgka_traits::engine::GroupEvent::GroupJoined { group_id, .. } => Some(group_id.clone()),
-            _ => None,
-        });
+        let joined_group_id = if matches!(ingest.outcome, IngestOutcome::Processed) {
+            ingest.effects.events.iter().find_map(|event| match event {
+                cgka_traits::engine::GroupEvent::GroupJoined {
+                    group_id,
+                    via_welcome,
+                    ..
+                } if via_welcome == &welcome_id => Some(group_id.clone()),
+                _ => None,
+            })
+        } else {
+            None
+        };
         let summary = self.observe_drained_session_events(&ingest.effects).await?;
         self.pending_applied_sync_summary.merge(summary);
         self.observe_recovery_health(&ingest.effects)?;
@@ -2699,6 +2711,18 @@ impl AppClient {
             .filter(|_| !offers_before.contains_key(&welcome_id))
             .cloned();
         self.reconcile_rejoin_offer_changes(offers_before)?;
+
+        if matches!(ingest.outcome, IngestOutcome::Buffered { .. })
+            && joined_group_id.is_none()
+            && rejoin_group_id.is_none()
+        {
+            return Err(AppError::BlobStore(
+                "external ratchet-tree invite is waiting for its predecessor group".into(),
+            ));
+        }
+
+        storage.delete_held_ratchet_tree_welcome(delivery_id_hex)?;
+        self.note_pending_external_tree_invites_changed();
 
         if let Some(group_id) = joined_group_id {
             Ok(ExternalTreeInviteAcceptOutcome::Joined {
@@ -2984,6 +3008,72 @@ impl AppClient {
         ))
     }
 
+    /// Release the in-flight marker and download budget reservation for a
+    /// queued `accept_external_tree_invite` task that was cancelled before its
+    /// HTTP fetch started.
+    pub(crate) fn cancel_queued_accept_external_tree_invite(
+        &mut self,
+        fetch: PreparedAcceptExternalTreeInviteFetch,
+    ) {
+        let now = unix_now_seconds();
+        self.ratchet_tree_receive
+            .in_flight
+            .remove(&fetch.finish.delivery_id_hex);
+        self.ratchet_tree_receive.reconcile_download(
+            &fetch.finish.reservation_key,
+            &fetch.finish.sender_hex,
+            0,
+            now,
+        );
+    }
+
+    /// Re-verify that a queued `accept_external_tree_invite` task still awaits
+    /// consent, is not blocked, and has not expired right before dispatching
+    /// its off-worker HTTP request.
+    ///
+    /// Returns `Ok(None)` when the fetch may start, `Ok(Some(outcome))` when
+    /// the invite was already settled/declined, or `Err(err)` when the invite
+    /// expired or its sender was blocked while waiting for a media permit.
+    pub(crate) fn can_dispatch_queued_accept_external_tree_invite(
+        &mut self,
+        fetch: &PreparedAcceptExternalTreeInviteFetch,
+    ) -> Result<Option<ExternalTreeInviteAcceptOutcome>, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let Some(row) = storage.get_held_ratchet_tree_welcome(&fetch.finish.delivery_id_hex)?
+        else {
+            return Ok(Some(ExternalTreeInviteAcceptOutcome::AlreadyProcessed));
+        };
+        if !row.awaiting_consent {
+            return Ok(Some(ExternalTreeInviteAcceptOutcome::AlreadyProcessed));
+        }
+        if self.is_delivery_or_sender_blocked(
+            &storage,
+            &row.delivery_id_hex,
+            &row.transport_sender_hex,
+        )? {
+            storage.delete_held_ratchet_tree_welcome(&row.delivery_id_hex)?;
+            self.note_pending_external_tree_invites_changed();
+            return Err(AppError::InvalidAppMessagePayload(
+                "pending external ratchet-tree invite sender is blocked".into(),
+            ));
+        }
+        let now = unix_now_seconds();
+        let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
+        let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
+        let expired = is_deadline_expired(row.available_until, now, skew);
+        let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
+        if expired || max_hold_exceeded {
+            let payload: HeldRatchetTreePayload = serde_json::from_str(&row.payload_json)
+                .map_err(|err| AppError::InvalidAppMessagePayload(err.to_string()))?;
+            self.retire_or_expire_held_payload(&storage, &row, &payload, expired, now)?;
+            self.note_pending_external_tree_invites_changed();
+            return Err(AppError::BlobStore(
+                "external ratchet-tree invite expired".into(),
+            ));
+        }
+        Ok(None)
+    }
+
     /// Complete `accept_external_tree_invite` after its off-worker Blossom
     /// fetch. Leaves the consent-pending row intact for retry on transient
     /// fetch or hash errors; retires and records an expired notice if the
@@ -3058,6 +3148,7 @@ impl AppClient {
 
         let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
+        let now = unix_now_seconds();
         let expired = is_deadline_expired(row.available_until, now, skew);
         let max_hold_exceeded = now > row.received_at.saturating_add(max_hold);
         if expired || max_hold_exceeded {

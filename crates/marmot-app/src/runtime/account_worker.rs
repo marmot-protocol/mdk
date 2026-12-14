@@ -2653,7 +2653,7 @@ async fn run_app_runtime_account_worker(
                         // Foreground external-tree rejoin confirmations take freed
                         // media slots ahead of background work.
                         dispatch_pending_confirm_rejoins(&media_http);
-                        dispatch_pending_accept_external_tree_invites(&media_http);
+                        dispatch_pending_accept_external_tree_invites(&mut client, &media_http);
                         dispatch_backup_restore(&mut client, &media_http);
                         // A fetched history imports messages; show them, and
                         // the chat's history state, now, not at the next
@@ -6758,7 +6758,10 @@ fn dispatch_pending_confirm_rejoins(media_http: &MediaHttpContext) {
     }
 }
 
-fn dispatch_pending_accept_external_tree_invites(media_http: &MediaHttpContext) {
+fn dispatch_pending_accept_external_tree_invites(
+    client: &mut AppClient,
+    media_http: &MediaHttpContext,
+) {
     while !media_http.permits.is_closed() && media_http.permits.available_permits() > 0 {
         let Some(task) = media_http
             .pending_accept_external_tree_invites
@@ -6768,6 +6771,19 @@ fn dispatch_pending_accept_external_tree_invites(media_http: &MediaHttpContext) 
         else {
             break;
         };
+        match client.can_dispatch_queued_accept_external_tree_invite(&task.fetch) {
+            Ok(None) => {}
+            Ok(Some(outcome)) => {
+                client.cancel_queued_accept_external_tree_invite(task.fetch);
+                let _ = reply(task.respond, Ok(outcome), client);
+                continue;
+            }
+            Err(err) => {
+                client.cancel_queued_accept_external_tree_invite(task.fetch);
+                let _ = reply(task.respond, Err(err), client);
+                continue;
+            }
+        }
         let Ok(permit) = media_http.permits.clone().try_acquire_owned() else {
             media_http
                 .pending_accept_external_tree_invites
@@ -9667,6 +9683,31 @@ fn account_worker_command_future<'a>(
             delivery_id_hex,
             respond,
         } => crate::client::boxed(move || async move {
+            let mut cancelled = Vec::new();
+            {
+                let mut queue = media_http
+                    .pending_accept_external_tree_invites
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut i = 0;
+                while i < queue.len() {
+                    if queue[i].fetch.delivery_id_hex() == delivery_id_hex {
+                        if let Some(task) = queue.remove(i) {
+                            cancelled.push(task);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            for task in cancelled {
+                client.cancel_queued_accept_external_tree_invite(task.fetch);
+                let _ = reply(
+                    task.respond,
+                    Ok(crate::ExternalTreeInviteAcceptOutcome::AlreadyProcessed),
+                    client,
+                );
+            }
             let result = client.decline_external_tree_invite(&delivery_id_hex).await;
             publish_device_group_changes(client, events, account_id_hex, account_label);
             let _ = reply(respond, result, client);
@@ -12403,11 +12444,12 @@ fn publish_account_level_changes(
 /// refresh, after giving storage the roster's device names again; one
 /// `KeyPackageRefreshOverdueChanged` for a
 /// maintenance pass that changed the overdue-refresh answer; one
-/// `DeviceLinkChanged` for a change in linking a new device; and one
+/// `DeviceLinkChanged` for a change in linking a new device; one
 /// `ChatHistoryImportsChanged` for a change in chat history from another
-/// device. Both the account-level seam and the applied-summary seam drain
-/// them, so startup, reconnect, maintenance and every command and delivery
-/// announce them.
+/// device; and one `PendingExternalTreeInvitesChanged` when the consent-pending
+/// external ratchet-tree invite list changed. Both the account-level seam and
+/// the applied-summary seam drain them, so startup, reconnect, maintenance and
+/// every command and delivery announce them.
 pub(crate) fn publish_device_group_changes(
     client: &mut AppClient,
     events: &broadcast::Sender<MarmotAppEvent>,
@@ -12451,6 +12493,16 @@ pub(crate) fn publish_device_group_changes(
             Emit::Quiescent(client),
             events,
             MarmotAppEvent::ChatHistoryImportsChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
+    if client.take_pending_external_tree_invites_changed() {
+        let _ = emit(
+            Emit::Quiescent(client),
+            events,
+            MarmotAppEvent::PendingExternalTreeInvitesChanged {
                 account_id_hex: account_id_hex.to_owned(),
                 account_label: account_label.to_owned(),
             },
@@ -12575,16 +12627,6 @@ fn publish_sign_in_changes(
             Emit::Quiescent(client),
             events,
             MarmotAppEvent::PeerPqKeyAlertsChanged {
-                account_id_hex: account_id_hex.to_owned(),
-                account_label: account_label.to_owned(),
-            },
-        );
-    }
-    if client.take_pending_external_tree_invites_changed() {
-        let _ = emit(
-            Emit::Quiescent(client),
-            events,
-            MarmotAppEvent::PendingExternalTreeInvitesChanged {
                 account_id_hex: account_id_hex.to_owned(),
                 account_label: account_label.to_owned(),
             },
