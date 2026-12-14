@@ -30,8 +30,9 @@ pub enum LocalSendStatusFfi {
         summary: SendSummaryFfi,
     },
     Rejected,
-    /// Not sent: the group gained a member account the send's member list
-    /// leaves out. Final.
+    /// Not sent: an account outside the send's allowed member list was present
+    /// in the selected encryption epoch when the engine was about to encrypt.
+    /// Final.
     RefusedNewMembers,
 }
 
@@ -256,6 +257,45 @@ impl Marmot {
                 kind,
                 tags,
                 content,
+                client_token,
+            )
+            .await?
+            .into())
+    }
+
+    /// [`Marmot::send_custom_event_with_client_token`] for an event only
+    /// `members` may receive: account pubkeys in hex, the sending account's
+    /// included. Right before encrypting, the engine checks the member accounts
+    /// present in the selected encryption epoch; if an unlisted account is
+    /// present in that epoch, the event is not sent and
+    /// [`Marmot::local_send_status`] reports
+    /// [`LocalSendStatusFfi::RefusedNewMembers`]. An account that joined and
+    /// left before encryption does not cause refusal. The list limits accounts,
+    /// not devices; history delivery to a device linked later is governed
+    /// separately. The list is part of the request (case and order ignored).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
+    pub async fn send_custom_event_to_members_with_client_token(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        kind: u64,
+        tags: Vec<Vec<String>>,
+        content: String,
+        members: Vec<String>,
+        client_token: String,
+    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .submit_custom_event_to_members(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                kind,
+                tags,
+                content,
+                members,
                 client_token,
             )
             .await?
