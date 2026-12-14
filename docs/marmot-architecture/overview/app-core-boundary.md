@@ -1,7 +1,7 @@
 ---
 title: "App Core Boundary"
 created: 2026-05-15
-updated: 2026-11-14
+updated: 2026-12-13
 tags: [marmot, app-core, android, swift, cli]
 status: overview
 ---
@@ -32,6 +32,11 @@ expose them through bindings and link the prerequisite in the host PR. Adopt a
 published, immutable MarmotKit artifact and validate compatibility. Never fork
 generated bindings or fill gaps with client business logic; keep API references
 and affected host agent guidance aligned.
+
+Links, attachments and fetches from other people follow
+[Hostile Content](hostile-content.md): MDK computes the link, attachment and
+fetch verdicts, and each host enforces them with platform mechanisms and the
+shared confirmations.
 
 ## Ownership
 
