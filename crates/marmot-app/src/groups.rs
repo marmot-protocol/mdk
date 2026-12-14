@@ -461,9 +461,18 @@ pub struct AppGroupMlsState {
     pub protocol_profile: AppProtocolProfile,
     pub lifecycle_state: AppGroupLifecycleState,
     pub epoch: u64,
+    /// Active MLS ciphersuite id for the group (for example `0x0001` or
+    /// `0x0020`). Zero when live MLS state was deleted without recording a
+    /// prior ciphersuite (for example a disbanded tombstone).
+    #[serde(default)]
+    pub ciphersuite: u16,
     /// Number of member accounts. An account with several devices in the
     /// group counts once.
     pub member_count: usize,
+    /// Number of MLS leaves currently in the group (one per device, so a
+    /// multi-device account contributes more than one leaf).
+    #[serde(default)]
+    pub leaf_count: u32,
     #[serde(default)]
     pub unrecoverable: bool,
     /// Convergence stopped retrying a batch that kept failing (mdk#2684).
@@ -3507,7 +3516,9 @@ mod group_roster_api_tests {
             protocol_profile: AppProtocolProfile::Current,
             lifecycle_state: AppGroupLifecycleState::Stable,
             epoch: 7,
+            ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
             member_count: 1,
+            leaf_count: 1,
             unrecoverable: false,
             convergence_parked: false,
             required_app_components: Vec::new(),

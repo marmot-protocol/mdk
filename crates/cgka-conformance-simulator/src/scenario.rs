@@ -2487,8 +2487,9 @@ mod tests {
                 snapshot.protocol_lifecycle,
                 snapshot.protocol_profile,
             ),
-            crate::ConformanceCanonicalStateSnapshot::Disbanded(_) => {
-                panic!("metamorphic branch race unexpectedly disbanded")
+            crate::ConformanceCanonicalStateSnapshot::Disbanded(_)
+            | crate::ConformanceCanonicalStateSnapshot::Reinitialized(_) => {
+                panic!("metamorphic branch race unexpectedly terminated")
             }
         };
         assert_eq!(

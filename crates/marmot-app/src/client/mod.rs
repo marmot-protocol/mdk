@@ -4250,12 +4250,24 @@ impl AppClient {
             .into_iter()
             .map(|(account, ())| hex::encode(account.as_slice()))
             .collect();
+        let ciphersuite = if group.disbanded.is_some() {
+            0
+        } else if let Some(tombstone) = group.reinitialized.as_ref() {
+            tombstone.old_ciphersuite
+        } else if group.removed {
+            self.runtime.group_ciphersuite_id(group_id).unwrap_or(0)
+        } else {
+            self.runtime.group_ciphersuite_id(group_id)?
+        };
+        let leaf_count = u32::try_from(group.members.len()).unwrap_or(u32::MAX);
         Ok(AppGroupMlsState {
             group_id_hex: hex::encode(group_id.as_slice()),
             protocol_profile: group.protocol_profile.into(),
             lifecycle_state,
             epoch: group.epoch.0,
+            ciphersuite,
             member_count: crate::groups::member_account_count(&group.members),
+            leaf_count,
             unrecoverable: group.unrecoverable,
             convergence_parked: self.runtime.convergence_pass_parked(group_id)?,
             required_app_components: group

@@ -192,6 +192,17 @@ pub struct ConformanceAppComponent {
     pub data_hex: String,
 }
 
+/// Shared cross-client `ReInit` predecessor lineage projected on `G_new`.
+///
+/// Device-local fields (such as whether this device created `G_new` or joined
+/// via Welcome, or locally retained external ratchet trees) are deliberately
+/// excluded so equivalent peers compare equal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceReInitOriginSnapshot {
+    pub old_group_id_hex: String,
+    pub old_group_epoch: u64,
+}
+
 /// Canonical live-group state needed by the engine simulator's exact oracle.
 ///
 /// Hashes and public protocol values are safe to serialize into synthetic test
@@ -200,6 +211,8 @@ pub struct ConformanceAppComponent {
 pub struct ConformanceGroupSnapshot {
     pub group_id_hex: String,
     pub epoch: u64,
+    #[serde(default)]
+    pub ciphersuite: u16,
     pub group_context_sha256: String,
     /// The GroupContext hash is also the branch identity used by this local
     /// black-box oracle. It names selected protocol state, not a transport row.
@@ -215,6 +228,8 @@ pub struct ConformanceGroupSnapshot {
     pub group_name: String,
     pub group_description: String,
     pub admin_identities_hex: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinit_origin: Option<ConformanceReInitOriginSnapshot>,
 }
 
 /// Canonical terminal evidence retained after live MLS state is deleted.
@@ -235,13 +250,35 @@ pub struct ConformanceDisbandedGroupSnapshot {
     pub convergence_status: GroupLifecycleState,
 }
 
-/// Exact canonical state for either a live MLS group or its terminal
-/// authenticated disband tombstone.
+/// Canonical terminal evidence retained after a settled `ReInit` Commit
+/// deletes live MLS state on `G_old`.
+///
+/// Excludes secrets (`openmls_reinit_info`), device-local staging/delivery
+/// state, and wall-clock timestamps so equivalent account devices compare
+/// equal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceReinitializedGroupSnapshot {
+    pub group_id_hex: String,
+    pub epoch: u64,
+    pub old_ciphersuite: u16,
+    pub new_group_id_hex: String,
+    pub new_version: u16,
+    pub new_ciphersuite: u16,
+    pub primary_creator_identity_hex: String,
+    pub old_creator_leaf_index: u32,
+    pub commit_digest_hex: String,
+    pub former_member_identities_hex: Vec<String>,
+    pub convergence_status: GroupLifecycleState,
+}
+
+/// Exact canonical state for a live MLS group or its terminal authenticated
+/// disband or `ReInit` tombstone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "snapshot", rename_all = "snake_case")]
 pub enum ConformanceCanonicalStateSnapshot {
     Live(Box<ConformanceGroupSnapshot>),
     Disbanded(ConformanceDisbandedGroupSnapshot),
+    Reinitialized(ConformanceReinitializedGroupSnapshot),
 }
 
 /// Aggregate work that must be resolved before a simulator may call one
@@ -477,6 +514,7 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     Ok(ConformanceGroupSnapshot {
         group_id_hex: hex::encode(group_id.as_slice()),
         epoch: group_context.epoch().as_u64(),
+        ciphersuite: u16::from(mls_group.ciphersuite()),
         selected_branch_id: group_context_sha256.clone(),
         group_context_sha256,
         exporter_commitment_sha256,
@@ -490,6 +528,12 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
         group_name: group.name,
         group_description: group.description,
         admin_identities_hex,
+        reinit_origin: group
+            .reinit_origin
+            .map(|origin| ConformanceReInitOriginSnapshot {
+                old_group_id_hex: hex::encode(origin.old_group_id.as_slice()),
+                old_group_epoch: origin.old_group_epoch.0,
+            }),
     })
 }
 
@@ -517,6 +561,33 @@ pub(crate) fn capture_disbanded_group_snapshot(
         former_member_identities_hex,
         protocol_lifecycle: GroupLifecycleV1::Disbanded,
         convergence_status: GroupLifecycleState::Disbanded,
+    }
+}
+
+pub(crate) fn capture_reinitialized_group_snapshot(
+    group_id: &GroupId,
+    tombstone: &cgka_traits::group::ReInitTombstone,
+) -> ConformanceReinitializedGroupSnapshot {
+    let mut former_member_identities_hex = tombstone
+        .former_members
+        .iter()
+        .map(|member| hex::encode(member.id.as_slice()))
+        .collect::<Vec<_>>();
+    former_member_identities_hex.sort();
+    former_member_identities_hex.dedup();
+
+    ConformanceReinitializedGroupSnapshot {
+        group_id_hex: hex::encode(group_id.as_slice()),
+        epoch: tombstone.old_group_epoch.0,
+        old_ciphersuite: tombstone.old_ciphersuite,
+        new_group_id_hex: hex::encode(tombstone.new_group_id.as_slice()),
+        new_version: tombstone.new_version,
+        new_ciphersuite: tombstone.new_ciphersuite,
+        primary_creator_identity_hex: hex::encode(tombstone.primary_creator.as_slice()),
+        old_creator_leaf_index: tombstone.old_creator_leaf_index,
+        commit_digest_hex: hex::encode(tombstone.commit_digest),
+        former_member_identities_hex,
+        convergence_status: GroupLifecycleState::Reinitialized,
     }
 }
 

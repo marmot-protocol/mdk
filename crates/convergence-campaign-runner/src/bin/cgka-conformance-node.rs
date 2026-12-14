@@ -23,6 +23,7 @@ struct RelayProxyOptions {
 
 struct NodeOptions {
     relay_proxy: Option<RelayProxyOptions>,
+    blossom_urls: Vec<String>,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -63,40 +64,69 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(proxy.listen).await?;
         tokio::spawn(run_relay_proxy(listener));
     }
-    cgka_conformance_simulator::node_protocol::run_node_stdio().await?;
+    cgka_conformance_simulator::node_protocol::run_node_stdio_with_blossom(options.blossom_urls)
+        .await?;
     Ok(())
 }
 
 fn parse_node_options(
-    mut args: impl Iterator<Item = String>,
+    args: impl Iterator<Item = String>,
 ) -> Result<NodeOptions, Box<dyn std::error::Error>> {
-    let Some(argument) = args.next() else {
-        return Ok(NodeOptions { relay_proxy: None });
+    let args = args.collect::<Vec<_>>();
+    let mut allow_cleartext_relay = false;
+    let mut relay_proxy_listen: Option<SocketAddr> = None;
+    let mut blossom_urls = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--allow-cleartext-isolated-relay" => {
+                allow_cleartext_relay = true;
+                index += 1;
+            }
+            "--relay-proxy-listen" => {
+                if !allow_cleartext_relay {
+                    return Err(usage().into());
+                }
+                let raw = args
+                    .get(index + 1)
+                    .ok_or("missing relay proxy listen address")?;
+                relay_proxy_listen = Some(raw.parse::<SocketAddr>()?);
+                index += 2;
+            }
+            "--blossom-url" => {
+                let raw = args.get(index + 1).ok_or("missing blossom URL")?;
+                blossom_urls.push(raw.clone());
+                index += 2;
+            }
+            _ => {
+                return Err(if allow_cleartext_relay {
+                    "unexpected node argument".into()
+                } else {
+                    usage().into()
+                });
+            }
+        }
+    }
+    let relay_proxy = if allow_cleartext_relay {
+        let listen = match relay_proxy_listen {
+            Some(listen) => listen,
+            None => DEFAULT_RELAY_PROXY_LISTEN.parse::<SocketAddr>()?,
+        };
+        if !listen.ip().is_loopback() {
+            return Err("relay proxy listener must be loopback-only".into());
+        }
+        Some(RelayProxyOptions { listen })
+    } else {
+        None
     };
-    if argument != "--allow-cleartext-isolated-relay" {
-        return Err(usage().into());
-    }
-    let listen = match args.next() {
-        None => DEFAULT_RELAY_PROXY_LISTEN.parse::<SocketAddr>()?,
-        Some(flag) if flag == "--relay-proxy-listen" => args
-            .next()
-            .ok_or("missing relay proxy listen address")?
-            .parse::<SocketAddr>()?,
-        Some(_) => return Err("unexpected node argument".into()),
-    };
-    if args.next().is_some() {
-        return Err("unexpected node argument".into());
-    }
-    if !listen.ip().is_loopback() {
-        return Err("relay proxy listener must be loopback-only".into());
-    }
     Ok(NodeOptions {
-        relay_proxy: Some(RelayProxyOptions { listen }),
+        relay_proxy,
+        blossom_urls,
     })
 }
 
 fn usage() -> &'static str {
-    "usage: cgka-conformance-node [--allow-cleartext-isolated-relay [--relay-proxy-listen LOOPBACK:PORT]]"
+    "usage: cgka-conformance-node [--allow-cleartext-isolated-relay [--relay-proxy-listen LOOPBACK:PORT]] [--blossom-url URL]"
 }
 
 async fn resolve_authorized_campaign_relay()
@@ -256,5 +286,29 @@ mod tests {
         assert!(is_private_container_ip("fd00::2".parse().unwrap()));
         assert!(!is_private_container_ip("8.8.8.8".parse().unwrap()));
         assert!(!is_private_container_ip("127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn blossom_url_flag_is_accepted_with_or_without_relay_proxy() {
+        let standalone =
+            parse_node_options(args(&["--blossom-url", "http://127.0.0.1:18081"])).unwrap();
+        assert_eq!(standalone.relay_proxy, None);
+        assert_eq!(standalone.blossom_urls, vec!["http://127.0.0.1:18081"]);
+
+        let proxied = parse_node_options(args(&[
+            "--allow-cleartext-isolated-relay",
+            "--relay-proxy-listen",
+            "127.0.0.1:28080",
+            "--blossom-url",
+            "http://127.0.0.1:28081",
+        ]))
+        .unwrap();
+        assert_eq!(
+            proxied.relay_proxy,
+            Some(RelayProxyOptions {
+                listen: "127.0.0.1:28080".parse().unwrap(),
+            })
+        );
+        assert_eq!(proxied.blossom_urls, vec!["http://127.0.0.1:28081"]);
     }
 }

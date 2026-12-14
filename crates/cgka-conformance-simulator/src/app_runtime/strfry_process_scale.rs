@@ -49,6 +49,8 @@ async fn launch(root: PathBuf, relay: &str, create_identity: bool) -> Participan
                 root: root.clone(),
                 relay_url: relay.to_owned(),
                 extra_relay_urls: Vec::new(),
+                blossom_endpoints: Vec::new(),
+                relay_max_event_bytes: None,
                 settlement_ms: None,
                 immediate_maintenance: false,
                 post_quantum: None,

@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use cgka_conformance_simulator::process_orchestrator::ProcessScenarioReportV1;
 use cgka_conformance_simulator::{
     QuiescencePolicy, ScenarioAccountV2, ScenarioDeviceV2, ScenarioProcessV2, ScenarioRelayV2,
-    ScenarioSpec, ScenarioStep, ScenarioTopologyV2, canonical_scenario_ir_sha256,
-    cross_route_app_runtime_recovery_public_scenario, validate_cross_route_public_process_report,
+    ScenarioSpec, ScenarioStep, ScenarioTopologyV2, assert_default_protocol_projection_pq,
+    canonical_scenario_ir_sha256, cross_route_app_runtime_recovery_public_scenario,
+    validate_cross_route_public_process_report,
 };
 use convergence_campaign_runner::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
@@ -197,6 +198,10 @@ async fn real_container_nodes_survive_network_shaping_and_reach_exact_state() {
         serde_json::from_slice(&std::fs::read(receipt.process_report.as_ref().unwrap()).unwrap())
             .unwrap();
     assert!(process_report.completed);
+    assert!(!process_report.observations.is_empty());
+    for observation in &process_report.observations {
+        assert_default_protocol_projection_pq(&observation.protocol);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -254,6 +259,10 @@ async fn four_party_cross_route_recovery_containers_match_unified_route() {
         serde_json::from_slice(&std::fs::read(receipt.process_report.as_ref().unwrap()).unwrap())
             .unwrap();
     validate_cross_route_public_process_report(&scenario, &process_report).unwrap();
+    assert!(!process_report.observations.is_empty());
+    for observation in &process_report.observations {
+        assert_default_protocol_projection_pq(&observation.protocol);
+    }
     assert_eq!(
         process_report.executed_scenario_ir_sha256.as_deref(),
         Some(canonical_ir_sha256.as_str())

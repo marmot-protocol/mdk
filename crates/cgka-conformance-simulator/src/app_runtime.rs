@@ -66,15 +66,70 @@ fn tolerates_unknown_group(error: &SubjectError) -> bool {
             && error.message.ends_with("unknown_group"))
 }
 
+/// Highest-ranked MLS ciphersuite that [`MarmotAppConfig::default`] negotiates
+/// for a new group when every member runs the current build.
+pub fn expected_default_app_ciphersuite_id() -> u16 {
+    MarmotAppConfig::default()
+        .supported_ciphersuites
+        .into_iter()
+        .filter_map(|id| {
+            let suite = cgka_engine::Ciphersuite::try_from(id).ok()?;
+            let rank = cgka_engine::provider::ciphersuite_security_rank(suite)?;
+            Some((rank, id))
+        })
+        .max_by_key(|&(rank, _)| rank)
+        .map_or(cgka_traits::DEFAULT_CIPHERSUITE_ID, |(_, id)| id)
+}
+
+/// Fail-closed oracle check for a default-config group projection: verifies
+/// that the negotiated ciphersuite matches [`expected_default_app_ciphersuite_id`]
+/// (preventing silent downgrade from post-quantum to classical `0x0001`),
+/// carries `0x8011` (`ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID`) whenever a
+/// post-quantum suite is negotiated, and reports a valid leaf count.
+pub fn assert_default_protocol_projection_pq(projection: &AppRuntimeProtocolProjectionV1) {
+    let expected = expected_default_app_ciphersuite_id();
+    assert_eq!(
+        projection.ciphersuite, expected,
+        "default-config group ciphersuite silently downgraded or drifted (got 0x{:04x}, expected 0x{:04x})",
+        projection.ciphersuite, expected
+    );
+    if cgka_engine::provider::is_post_quantum_ciphersuite_id(expected) {
+        assert!(
+            cgka_engine::provider::is_post_quantum_ciphersuite_id(projection.ciphersuite),
+            "expected post-quantum ciphersuite, got 0x{:04x}",
+            projection.ciphersuite
+        );
+        assert!(
+            projection
+                .required_app_components
+                .contains(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+            "post-quantum group must require 0x8011 (account-identity-proof-v3): {:?}",
+            projection.required_app_components
+        );
+    }
+    assert!(
+        projection.leaf_count >= u32::try_from(projection.member_count).unwrap_or(u32::MAX),
+        "leaf_count ({}) must be at least member_count ({})",
+        projection.leaf_count,
+        projection.member_count
+    );
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppRuntimeProtocolProjectionV1 {
     pub epoch: u64,
+    #[serde(default)]
+    pub ciphersuite: u16,
+    #[serde(default)]
+    pub required_app_components: Vec<u16>,
     pub member_identities: Vec<String>,
     pub admin_identities: Vec<String>,
     pub group_name: String,
     #[serde(default)]
     pub group_description: String,
     pub member_count: usize,
+    #[serde(default)]
+    pub leaf_count: u32,
     /// SHA-256 over the canonical JSON encoding of the preceding public facts.
     /// This is an opaque comparison value, not an MLS secret or engine dump.
     pub state_commitment_sha256: String,
@@ -456,6 +511,14 @@ impl AppRuntimeProbe {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CachedMlsProtocolState {
+    epoch: u64,
+    ciphersuite: u16,
+    required_app_components: Vec<u16>,
+    leaf_count: u32,
+}
+
 struct Participant {
     app: ParticipantApp,
     runtime: Option<ParticipantRuntime>,
@@ -473,7 +536,7 @@ struct Participant {
     /// Every superseded-change notice drained so far, oldest first.
     superseded_group_changes: Vec<(GroupId, SupersededGroupChange)>,
     cached_members: BTreeMap<String, Vec<String>>,
-    cached_epochs: BTreeMap<String, u64>,
+    cached_mls: BTreeMap<String, CachedMlsProtocolState>,
     offline_observation: Option<AppRuntimeObservationV1>,
     /// The suites this client is configured for; kept across reopens.
     suites: ClientSuites,
@@ -502,6 +565,8 @@ impl Participant {
 pub struct AppRuntimeHarness {
     _relay: Option<LocalRelay>,
     relay_fault_proxy: ProxyBackend,
+    blossom_server: Option<crate::blossom_server::LoopbackBlossomServer>,
+    relay_max_event_bytes: u64,
     stimulus_observations: Vec<crate::ScenarioStimulusObservation>,
     relay_control: RelayBackend,
     relay_url: String,
@@ -555,8 +620,43 @@ impl AppRuntimeHarness {
             true,
             Topology::default(),
             true,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
         )
         .await
+    }
+
+    /// Build a harness with an explicit relay event-size ceiling and optional
+    /// loopback Blossom server (for testing external ratchet-tree Welcomes and
+    /// Blossom fault injection completely offline).
+    pub async fn new_with_relay_event_limit(
+        clients: &[String],
+        relay_max_event_bytes: u64,
+        enable_blossom: bool,
+    ) -> Result<Self, SubjectError> {
+        Self::new_with_execution(
+            clients,
+            Some(1_000),
+            None,
+            true,
+            Topology::default(),
+            false,
+            relay_max_event_bytes,
+            enable_blossom,
+        )
+        .await
+    }
+
+    /// The harness-owned loopback Blossom server, when enabled.
+    pub fn blossom_server(&self) -> Option<&crate::blossom_server::LoopbackBlossomServer> {
+        self.blossom_server.as_ref()
+    }
+
+    /// Base HTTP URL of the harness-owned loopback Blossom server, when enabled.
+    pub fn blossom_url(&self) -> Option<&str> {
+        self.blossom_server
+            .as_ref()
+            .map(crate::blossom_server::LoopbackBlossomServer::url)
     }
 
     /// Whether this build can honor maintenance timing overrides at all.
@@ -576,13 +676,25 @@ impl AppRuntimeHarness {
             true,
             Topology::default(),
             false,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
         )
         .await
     }
 
     /// Explicit resource-contention/component diagnostic; acceptance defaults to processes.
     pub async fn new_in_process_stress(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_execution(clients, None, None, false, Topology::default(), false).await
+        Self::new_with_execution(
+            clients,
+            None,
+            None,
+            false,
+            Topology::default(),
+            false,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
+        )
+        .await
     }
 
     /// Production-policy measurement layout: every participant uses both
@@ -597,9 +709,23 @@ impl AppRuntimeHarness {
             relay_pair: true,
             in_process: in_process.iter().cloned().collect(),
         };
-        Self::new_with_execution(clients, None, None, true, topology, false).await
+        Self::new_with_execution(
+            clients,
+            None,
+            None,
+            true,
+            topology,
+            false,
+            HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
+        )
+        .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor fanning out harness execution options"
+    )]
     async fn new_with_execution(
         clients: &[String],
         settlement_quiescence_ms: Option<u64>,
@@ -607,6 +733,8 @@ impl AppRuntimeHarness {
         participant_processes: bool,
         topology: Topology,
         classical: bool,
+        relay_max_event_bytes: u64,
+        enable_blossom: bool,
     ) -> Result<Self, SubjectError> {
         let initial_suites = if classical {
             ClientSuites::Classical
@@ -625,6 +753,20 @@ impl AppRuntimeHarness {
                 "expected an integer from 1 to 8",
             )
         })?;
+        let blossom_server = if enable_blossom {
+            Some(
+                crate::blossom_server::LoopbackBlossomServer::start()
+                    .await
+                    .map_err(environment_error)?,
+            )
+        } else {
+            None
+        };
+        let blossom_endpoints: Vec<String> = blossom_server
+            .as_ref()
+            .map(|server| server.url().to_owned())
+            .into_iter()
+            .collect();
         let (relay_control, relay_fault_proxy, relay, relay_url) =
             RelayBackend::start(participant_processes).await?;
         let mut relay_urls = vec![relay_url.clone()];
@@ -642,6 +784,8 @@ impl AppRuntimeHarness {
             let (app, runtime, events, account_id) = make_participant(
                 root.path(),
                 &relay_urls,
+                relay_max_event_bytes,
+                &blossom_endpoints,
                 settlement_quiescence_ms,
                 maintenance_timing,
                 initial_suites,
@@ -669,7 +813,7 @@ impl AppRuntimeHarness {
                     runtime_events_observed: 0,
                     superseded_group_changes: Vec::new(),
                     cached_members: BTreeMap::new(),
-                    cached_epochs: BTreeMap::new(),
+                    cached_mls: BTreeMap::new(),
                     offline_observation: None,
                     suites: initial_suites,
                 },
@@ -678,6 +822,8 @@ impl AppRuntimeHarness {
         Ok(Self {
             _relay: relay,
             relay_fault_proxy,
+            blossom_server,
+            relay_max_event_bytes,
             stimulus_observations: Vec::new(),
             relay_control,
             extra_relay_urls: relay_urls.split_off(1),
@@ -1266,6 +1412,13 @@ impl AppRuntimeHarness {
 
     pub async fn reopen(&mut self, client: &str) -> Result<(), SubjectError> {
         let relay_urls = self.relay_urls();
+        let relay_max_event_bytes = self.relay_max_event_bytes;
+        let blossom_endpoints: Vec<String> = self
+            .blossom_server
+            .as_ref()
+            .map(|server| server.url().to_owned())
+            .into_iter()
+            .collect();
         let settlement_quiescence_ms = self.settlement_quiescence_ms;
         let maintenance_timing = self.maintenance_timing;
         let in_process = !self.participant_processes || self.in_process.contains(client);
@@ -1279,6 +1432,8 @@ impl AppRuntimeHarness {
         let (app, runtime, events, account_id) = make_participant(
             participant.root(),
             &relay_urls,
+            relay_max_event_bytes,
+            &blossom_endpoints,
             settlement_quiescence_ms,
             maintenance_timing,
             participant.suites,
@@ -1663,7 +1818,7 @@ impl AppRuntimeHarness {
                 .is_none()
             {
                 participant.cached_members.remove(&group_label);
-                participant.cached_epochs.remove(&group_label);
+                participant.cached_mls.remove(&group_label);
                 drain_runtime_events(participant)?;
                 continue;
             }
@@ -1694,9 +1849,15 @@ impl AppRuntimeHarness {
                     error.message = format!("reading group MLS state: {}", error.message);
                     error
                 })?;
-            participant
-                .cached_epochs
-                .insert(group_label.clone(), state.epoch);
+            participant.cached_mls.insert(
+                group_label.clone(),
+                CachedMlsProtocolState {
+                    epoch: state.epoch,
+                    ciphersuite: state.ciphersuite,
+                    required_app_components: state.required_app_components,
+                    leaf_count: state.leaf_count,
+                },
+            );
             drain_runtime_events(participant)?;
         }
         Ok(())
@@ -1788,18 +1949,26 @@ impl AppRuntimeHarness {
             })
             .collect::<Vec<_>>();
         admins.sort();
-        let epoch = participant
-            .cached_epochs
-            .get(&group_label)
-            .copied()
-            .unwrap_or(group.nostr_routing_last_epoch);
+        let cached = participant.cached_mls.get(&group_label);
+        let epoch = cached.map_or(group.nostr_routing_last_epoch, |mls| mls.epoch);
+        let ciphersuite = cached.map_or(0, |mls| mls.ciphersuite);
+        let required_app_components = cached
+            .map(|mls| mls.required_app_components.clone())
+            .unwrap_or_default();
+        let member_count = group.member_count.unwrap_or_default() as usize;
+        let leaf_count = cached.map_or(u32::try_from(member_count).unwrap_or(u32::MAX), |mls| {
+            mls.leaf_count
+        });
         let protocol = public_protocol_projection(
             epoch,
+            ciphersuite,
+            required_app_components,
             members,
             admins,
             group.profile.name.clone(),
             group.profile.description.clone(),
-            group.member_count.unwrap_or_default() as usize,
+            member_count,
+            leaf_count,
         );
         let messages = participant
             .app
@@ -2883,7 +3052,10 @@ fn public_group_states_match(
         first.epoch >= minimum_epoch
             && states.iter().all(|state| {
                 state.epoch == first.epoch
+                    && state.ciphersuite == first.ciphersuite
+                    && state.required_app_components == first.required_app_components
                     && state.member_count == members.len()
+                    && state.leaf_count == first.leaf_count
                     && state.member_identities == members
                     && state.admin_identities == admins
                     && state.group_name == name
@@ -2907,60 +3079,83 @@ pub(crate) fn full_history_settlement_window(quiescence_ms: Option<u64>) -> Dura
     ) + FULL_HISTORY_SETTLEMENT_MARGIN
 }
 
-/// The post-quantum suite a [`AppRuntimeHarness::reopen_post_quantum`]
-/// participant is configured for beside `0x0001`.
-const POST_QUANTUM_CIPHERSUITE_ID: u16 = 0x0020;
-
 /// The event size the harness relays are known to take: the operated
 /// relays' limit.
-const HARNESS_RELAY_MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const HARNESS_RELAY_MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The ciphersuites a participant's app is configured for.
 #[derive(Clone, Copy)]
 enum ClientSuites {
-    /// What `MarmotAppConfig::white_noise()` ships with.
+    /// What `MarmotAppConfig::default()` ships with.
     Shipped,
     /// `0x0001` alone, as a build from before #3973 runs.
     Classical,
-    /// `0x0001` and the post-quantum suite, upgrading these tiers by `ReInit`.
+    /// `0x0001` and the build's operated post-quantum suite(s), upgrading
+    /// these tiers by `ReInit`.
     PostQuantum(ReInitAutoUpgradeTiers),
+}
+
+/// Offline-only deployment for harness and node participants: never inherits
+/// White Noise's live Blossom, discovery, operated relay, or Open Ranking
+/// endpoints.
+pub(crate) fn harness_deployment(
+    relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
+) -> marmot_app::MarmotDeployment {
+    let primary_blossom = blossom_endpoints.first().cloned();
+    marmot_app::MarmotDeployment {
+        new_group_media_endpoints: blossom_endpoints.to_vec(),
+        group_image_endpoint: primary_blossom.clone(),
+        profile_image_endpoint: primary_blossom,
+        relay_event_limits: relay_urls
+            .iter()
+            .map(|relay| marmot_app::RelayEventLimit {
+                relay: relay.clone(),
+                max_event_bytes: relay_max_event_bytes,
+            })
+            .collect(),
+        ..marmot_app::MarmotDeployment::neutral()
+    }
+}
+
+/// Build an offline [`MarmotAppConfig`] for a simulator participant or node.
+pub(crate) fn harness_app_config(
+    relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
+) -> MarmotAppConfig {
+    let deployment = harness_deployment(relay_urls, relay_max_event_bytes, blossom_endpoints);
+    MarmotAppConfig::default()
+        .with_deployment(deployment)
+        .with_service_endpoints(marmot_app::MarmotServiceEndpoints::default())
+        .with_allow_loopback_relay_endpoints(true)
+        .with_loopback_only_relay_endpoints(true)
+        .with_allow_loopback_blob_endpoints(!blossom_endpoints.is_empty())
 }
 
 fn app_for_root(
     root: &Path,
     relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
     suites: ClientSuites,
 ) -> MarmotApp {
-    // The harness relays take events as large as the operated relays do, so
-    // a post-quantum Welcome (the shipped default since #3973) goes inline:
-    // past the size an unknown relay is trusted with, it would go by
-    // reference through blob servers the harness cannot reach.
-    let deployment = marmot_app::MarmotDeployment {
-        relay_event_limits: relay_urls
-            .iter()
-            .map(|relay| marmot_app::RelayEventLimit {
-                relay: relay.clone(),
-                max_event_bytes: HARNESS_RELAY_MAX_EVENT_BYTES,
-            })
-            .collect(),
-        ..marmot_app::MarmotDeployment::white_noise()
-    };
-    let mut config = MarmotAppConfig::white_noise()
-        .with_deployment(deployment)
-        .with_allow_loopback_relay_endpoints(true);
+    let mut config = harness_app_config(relay_urls, relay_max_event_bytes, blossom_endpoints);
     match suites {
         ClientSuites::Shipped => {}
         ClientSuites::Classical => {
             config = config.with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]);
         }
         ClientSuites::PostQuantum(tiers) => {
+            let pq_suites = std::iter::once(cgka_traits::DEFAULT_CIPHERSUITE_ID).chain(
+                cgka_engine::provider::known_secondary_ciphersuite_ids()
+                    .filter(|&id| cgka_engine::provider::is_post_quantum_ciphersuite_id(id)),
+            );
             config = config
-                .with_supported_ciphersuites([
-                    cgka_traits::DEFAULT_CIPHERSUITE_ID,
-                    POST_QUANTUM_CIPHERSUITE_ID,
-                ])
+                .with_supported_ciphersuites(pq_suites)
                 .with_reinit_auto_upgrade_tiers(tiers);
         }
     }
@@ -2973,39 +3168,57 @@ fn app_for_root(
     MarmotApp::with_relays_and_config(root, relay_urls.to_vec(), config)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "projection constructor captures the exact public protocol fields"
+)]
 pub(crate) fn public_protocol_projection(
     epoch: u64,
+    ciphersuite: u16,
+    mut required_app_components: Vec<u16>,
     member_identities: Vec<String>,
     admin_identities: Vec<String>,
     group_name: String,
     group_description: String,
     member_count: usize,
+    leaf_count: u32,
 ) -> AppRuntimeProtocolProjectionV1 {
+    required_app_components.sort_unstable();
+    required_app_components.dedup();
     #[derive(Serialize)]
     struct Commitment<'a> {
         epoch: u64,
+        ciphersuite: u16,
+        required_app_components: &'a [u16],
         member_identities: &'a [String],
         admin_identities: &'a [String],
         group_name: &'a str,
         group_description: &'a str,
         member_count: usize,
+        leaf_count: u32,
     }
     let encoded = serde_json::to_vec(&Commitment {
         epoch,
+        ciphersuite,
+        required_app_components: &required_app_components,
         member_identities: &member_identities,
         admin_identities: &admin_identities,
         group_name: &group_name,
         group_description: &group_description,
         member_count,
+        leaf_count,
     })
     .expect("public convergence commitment is serializable");
     AppRuntimeProtocolProjectionV1 {
         epoch,
+        ciphersuite,
+        required_app_components,
         member_identities,
         admin_identities,
         group_name,
         group_description,
         member_count,
+        leaf_count,
         state_commitment_sha256: hex::encode(Sha256::digest(encoded)),
     }
 }
@@ -3457,9 +3670,15 @@ impl Seat {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal participant constructor forwards harness options"
+)]
 async fn make_participant(
     root: &Path,
     relay_urls: &[String],
+    relay_max_event_bytes: u64,
+    blossom_endpoints: &[String],
     settlement_ms: Option<u64>,
     maintenance: Option<MaintenanceTiming>,
     suites: ClientSuites,
@@ -3482,6 +3701,8 @@ async fn make_participant(
                     root: root.to_path_buf(),
                     relay_url: relay_urls[0].clone(),
                     extra_relay_urls: relay_urls[1..].to_vec(),
+                    blossom_endpoints: blossom_endpoints.to_vec(),
+                    relay_max_event_bytes: Some(relay_max_event_bytes),
                     settlement_ms,
                     immediate_maintenance: maintenance.is_some(),
                     post_quantum: match suites {
@@ -3497,7 +3718,15 @@ async fn make_participant(
             return Ok((app, runtime, None, account));
         }
     }
-    let app = app_for_root(root, relay_urls, settlement_ms, maintenance, suites);
+    let app = app_for_root(
+        root,
+        relay_urls,
+        relay_max_event_bytes,
+        blossom_endpoints,
+        settlement_ms,
+        maintenance,
+        suites,
+    );
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.start().await?;
     let account = if create_identity {
@@ -3674,10 +3903,13 @@ mod tests {
         let admins = vec!["alice".into()];
         let state = public_protocol_projection(
             7,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![0x8009, 0x8011],
             members.clone(),
             admins.clone(),
             "name".into(),
             "description".into(),
+            2,
             2,
         );
         let states = vec![state.clone(), state];
@@ -3686,7 +3918,7 @@ mod tests {
         };
         assert!(matches(&states)); // Additional epochs do not change the requested state.
         assert!(!matches(&[]));
-        for mutation in 0..7 {
+        for mutation in 0..10 {
             let mut wrong = states.clone();
             match mutation {
                 0 => wrong[1].member_identities[1] = "carol".into(), // Same count, wrong person.
@@ -3695,6 +3927,9 @@ mod tests {
                 3 => wrong[1].group_description.clear(),
                 4 => wrong[1].member_count = 3,
                 5 => wrong[1].epoch += 1, // Must agree at the same checkpoint.
+                6 => wrong[1].ciphersuite = 0x0020,
+                7 => wrong[1].required_app_components.push(0x8010),
+                8 => wrong[1].leaf_count = 3,
                 _ => wrong.iter_mut().for_each(|state| state.epoch = 2),
             }
             assert!(
@@ -3866,6 +4101,71 @@ mod tests {
         assert_eq!(
             expected_refusal.category,
             SubjectFailureCategory::ExpectedRefusal
+        );
+    }
+
+    #[test]
+    fn harness_app_config_never_leaks_live_production_endpoints() {
+        let relays = vec!["ws://127.0.0.1:41001/".to_owned()];
+
+        let without_blossom = harness_app_config(&relays, HARNESS_RELAY_MAX_EVENT_BYTES, &[]);
+        assert!(
+            without_blossom
+                .deployment
+                .new_group_media_endpoints
+                .is_empty()
+        );
+        assert_eq!(without_blossom.deployment.group_image_endpoint, None);
+        assert_eq!(without_blossom.deployment.profile_image_endpoint, None);
+        assert!(
+            without_blossom
+                .deployment
+                .recovery_operated_relays
+                .is_empty()
+        );
+        assert!(
+            without_blossom
+                .deployment
+                .discovery_indexer_relays
+                .is_empty()
+        );
+        assert_eq!(without_blossom.deployment.open_ranking, None);
+        assert_eq!(
+            without_blossom.service_endpoints,
+            marmot_app::MarmotServiceEndpoints::default()
+        );
+        assert!(without_blossom.allow_loopback_relay_endpoints);
+        assert!(without_blossom.loopback_only_relay_endpoints);
+        assert!(!without_blossom.allow_loopback_blob_endpoints);
+        assert_eq!(
+            without_blossom.deployment.relay_event_limits,
+            vec![marmot_app::RelayEventLimit {
+                relay: relays[0].clone(),
+                max_event_bytes: HARNESS_RELAY_MAX_EVENT_BYTES,
+            }]
+        );
+
+        let blossom = vec!["http://127.0.0.1:42001".to_owned()];
+        let with_blossom = harness_app_config(&relays, 32_768, &blossom);
+        assert_eq!(with_blossom.deployment.new_group_media_endpoints, blossom);
+        assert_eq!(
+            with_blossom.deployment.group_image_endpoint.as_deref(),
+            Some("http://127.0.0.1:42001")
+        );
+        assert_eq!(
+            with_blossom.deployment.profile_image_endpoint.as_deref(),
+            Some("http://127.0.0.1:42001")
+        );
+        assert!(with_blossom.deployment.recovery_operated_relays.is_empty());
+        assert!(with_blossom.deployment.discovery_indexer_relays.is_empty());
+        assert_eq!(with_blossom.deployment.open_ranking, None);
+        assert!(with_blossom.allow_loopback_blob_endpoints);
+        assert_eq!(
+            with_blossom.deployment.relay_event_limits,
+            vec![marmot_app::RelayEventLimit {
+                relay: relays[0].clone(),
+                max_event_bytes: 32_768,
+            }]
         );
     }
 }

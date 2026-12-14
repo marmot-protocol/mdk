@@ -13,7 +13,7 @@ use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountSetupRequest, AppCreateGroupOptions, AppError, AppMessageQuery, MarmotApp,
-    MarmotAppConfig, MarmotAppRuntime, MemberResolutionPolicy, SendSummary,
+    MarmotAppRuntime, MemberResolutionPolicy, SendSummary,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,8 @@ use tokio::io::{
 use tokio::sync::broadcast;
 
 use crate::app_runtime::{
-    accept_group_invite_retrying_busy, opaque_public_identity, public_protocol_projection,
+    HARNESS_RELAY_MAX_EVENT_BYTES, accept_group_invite_retrying_busy, harness_app_config,
+    opaque_public_identity, public_protocol_projection,
 };
 use crate::{
     AppRuntimeApplicationProjectionV1, AppRuntimeProtocolProjectionV1, SubjectFailureCategory,
@@ -58,6 +59,10 @@ pub enum NodeCommandV1 {
         participant: String,
         root: PathBuf,
         relay_urls: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blossom_endpoints: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_max_event_bytes: Option<u64>,
     },
     ConfigurePeers {
         accounts_by_participant: BTreeMap<String, String>,
@@ -265,6 +270,7 @@ impl NodeProgressV1 {
 
 pub struct NodeServer {
     state: Option<NodeRuntimeState>,
+    default_blossom_endpoints: Vec<String>,
 }
 
 struct NodeRuntimeState {
@@ -291,7 +297,14 @@ impl Default for NodeServer {
 
 impl NodeServer {
     pub fn new() -> Self {
-        Self { state: None }
+        Self::with_blossom_endpoints(Vec::new())
+    }
+
+    pub fn with_blossom_endpoints(default_blossom_endpoints: Vec<String>) -> Self {
+        Self {
+            state: None,
+            default_blossom_endpoints,
+        }
     }
 
     pub async fn handle(&mut self, request: NodeRequestV1) -> NodeResponseV1 {
@@ -331,7 +344,18 @@ impl NodeServer {
                 participant,
                 root,
                 relay_urls,
-            } => self.initialize(participant, root, relay_urls).await,
+                blossom_endpoints,
+                relay_max_event_bytes,
+            } => {
+                self.initialize(
+                    participant,
+                    root,
+                    relay_urls,
+                    blossom_endpoints,
+                    relay_max_event_bytes,
+                )
+                .await
+            }
             NodeCommandV1::Shutdown => {
                 self.shutdown().await;
                 Ok(NodeResponseBodyV1::Shutdown)
@@ -345,6 +369,8 @@ impl NodeServer {
         participant: String,
         root: PathBuf,
         relay_urls: Vec<String>,
+        blossom_endpoints: Vec<String>,
+        relay_max_event_bytes: Option<u64>,
     ) -> Result<NodeResponseBodyV1, NodeErrorV1> {
         if self.state.is_some() {
             return Err(protocol_error(
@@ -359,12 +385,22 @@ impl NodeServer {
                 "node initialization requires at least one relay",
             ));
         }
+        let effective_blossom = if blossom_endpoints.is_empty() {
+            &self.default_blossom_endpoints
+        } else {
+            &blossom_endpoints
+        };
+        let config = harness_app_config(
+            &relay_urls,
+            relay_max_event_bytes.unwrap_or(HARNESS_RELAY_MAX_EVENT_BYTES),
+            effective_blossom,
+        );
         let home = AccountHome::open(&root);
         let app = MarmotApp::try_with_relays_and_account_home_and_config(
             &root,
             relay_urls.clone(),
             home,
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+            config,
         )
         .map_err(app_node_error)?;
         let runtime = MarmotAppRuntime::new(app.clone());
@@ -652,13 +688,25 @@ impl NodeServer {
     }
 }
 
-pub async fn run_node_jsonl<R, W>(reader: R, mut writer: W) -> std::io::Result<()>
+pub async fn run_node_jsonl<R, W>(reader: R, writer: W) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_node_jsonl_with_blossom(reader, writer, Vec::new()).await
+}
+
+pub async fn run_node_jsonl_with_blossom<R, W>(
+    reader: R,
+    mut writer: W,
+    blossom_endpoints: Vec<String>,
+) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut reader = reader;
-    let mut server = NodeServer::new();
+    let mut server = NodeServer::with_blossom_endpoints(blossom_endpoints);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -727,7 +775,16 @@ where
 }
 
 pub async fn run_node_stdio() -> std::io::Result<()> {
-    run_node_jsonl(BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await
+    run_node_stdio_with_blossom(Vec::new()).await
+}
+
+pub async fn run_node_stdio_with_blossom(blossom_endpoints: Vec<String>) -> std::io::Result<()> {
+    run_node_jsonl_with_blossom(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        blossom_endpoints,
+    )
+    .await
 }
 
 async fn accept_active_invite(state: &mut NodeRuntimeState) -> Result<(), NodeErrorV1> {
@@ -795,11 +852,14 @@ async fn observe_node(state: &mut NodeRuntimeState) -> Result<NodeObservationV1,
     admins.sort();
     let protocol = public_protocol_projection(
         mls.epoch,
+        mls.ciphersuite,
+        mls.required_app_components,
         members,
         admins,
         group.profile.name.clone(),
         group.profile.description.clone(),
         mls.member_count,
+        mls.leaf_count,
     );
     let messages = state
         .app

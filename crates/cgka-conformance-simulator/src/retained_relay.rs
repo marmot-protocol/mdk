@@ -1643,6 +1643,9 @@ mod tests {
                     ) => snapshot.sorted_member_identities_hex.clone(),
                     cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Disbanded(
                         _,
+                    )
+                    | cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Reinitialized(
+                        _,
                     ) => panic!("identity compatibility scenario remains live"),
                 }
                 })

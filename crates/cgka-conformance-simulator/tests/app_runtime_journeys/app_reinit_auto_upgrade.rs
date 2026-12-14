@@ -25,10 +25,12 @@ use std::{collections::BTreeSet, error::Error, path::Path, time::Duration};
 
 use cgka_conformance_simulator::{
     AppRuntimeHarness, ConvergenceSubject, SubjectCreateGroup, SubjectSelfUpdate,
-    SubjectSendApplication,
+    SubjectSendApplication, expected_default_app_ciphersuite_id,
 };
 use cgka_traits::GroupId;
-use cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID;
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+};
 use marmot_app::{AppGroupMlsState, MarmotAppConfig, ReInitAutoUpgradeTiers};
 use serde_json::json;
 
@@ -113,16 +115,27 @@ async fn states(
 }
 
 /// The one successor every member holds `original`'s chat in, if they have
-/// all moved to it: a different group that requires `0x8010`, which only a
-/// `ReInit`'s `G_new` does.
+/// all moved to it: a different post-quantum group that requires `0x8010`
+/// (`ReInit` origin) and `0x8011` (`account-identity-proof-v3`).
 fn successor(states: &[AppGroupMlsState], original: &GroupId) -> Option<String> {
     let head = &states.first()?.group_id_hex;
+    let expected_pq = expected_default_app_ciphersuite_id();
+    assert!(
+        cgka_engine::provider::is_post_quantum_ciphersuite_id(expected_pq),
+        "PQ ReInit auto-upgrade journey requires an operated post-quantum suite (got 0x{expected_pq:04x})"
+    );
     (*head != hex::encode(original.as_slice())
         && states.iter().all(|state| {
             state.group_id_hex == *head
+                && state.ciphersuite == expected_pq
+                && cgka_engine::provider::is_post_quantum_ciphersuite_id(state.ciphersuite)
                 && state
                     .required_app_components
                     .contains(&GROUP_REINIT_COMPONENT_ID)
+                && state
+                    .required_app_components
+                    .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+                && state.leaf_count >= u32::try_from(state.member_count).unwrap_or(u32::MAX)
         }))
     .then(|| head.clone())
 }
@@ -236,7 +249,9 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let alone = labels(&["alice"]);
     let notes = create_group(subject, "notes", &[], &alone).await?;
     send(subject, "notes", "alice", "notes before the upgrade").await?;
-    let notes_epoch = states(subject, &notes, &alone).await?[0].epoch;
+    let notes_state = &states(subject, &notes, &alone).await?[0];
+    assert_eq!(notes_state.ciphersuite, cgka_traits::DEFAULT_CIPHERSUITE_ID);
+    let notes_epoch = notes_state.epoch;
 
     // Alice and Carol run with the gate on; Bob still on 0x0001 only, so
     // both chats are created on 0x0001. Alice has no tier on yet, so her
@@ -270,8 +285,22 @@ async fn upgrade(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
 
     // Bob turns the gate on: his leaves refresh to advertise 0x0020 and
     // 0x8010 in both chats.
-    let direct_epoch = states(subject, &direct, &pair).await?[0].epoch;
-    let group_epoch = states(subject, &group, &everyone).await?[0].epoch;
+    let direct_states = states(subject, &direct, &pair).await?;
+    let group_states_initial = states(subject, &group, &everyone).await?;
+    assert!(
+        direct_states
+            .iter()
+            .all(|s| s.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID),
+        "direct chat created with classical Bob must start on 0x0001"
+    );
+    assert!(
+        group_states_initial
+            .iter()
+            .all(|s| s.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID),
+        "group chat created with classical Bob must start on 0x0001"
+    );
+    let direct_epoch = direct_states[0].epoch;
+    let group_epoch = group_states_initial[0].epoch;
     subject.reopen_post_quantum("bob", direct_only).await?;
     let deadline = tokio::time::Instant::now() + STEP_BUDGET;
     loop {
