@@ -2165,7 +2165,7 @@ returns a `DeviceLinkSnapshotFfi`; a runtime with device groups off refuses ever
   (`decline_device_link`). After Link device it shows `Linking` until the new device's first change in the device group
   arrives, then `Linked`; with none within an hour, the device is removed again and both sides show `LinkFailed`.
   Other states say why Link isn't offered, or `AddedElsewhere`: "<device_label> was added by <added_by_label>".
-- Post-quantum is on by default (#3973), so a first link founds the device group only at `0x0020`, with no classical
+- Post-quantum is on by default, so a first link founds the device group only at `0x0020`, with no classical
   fallback.
   The refusal names the device whose app must update. The prompt shows `UpdateNewDevice` when the new device offers only
   a classical KeyPackage, or `UpdateThisDevice` when it asks with a post-quantum suite this device lacks. A new device

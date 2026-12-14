@@ -3045,11 +3045,14 @@ impl MarmotApp {
             }
         }
         // A generator revision is account-device state, independent of the
-        // strict protocol-profile cutover markers. Local-only/frozen opens
+        // strict protocol-profile cutover markers, and so is a primary that
+        // leaves out a suite the device now operates. Local-only/frozen opens
         // must not start network maintenance.
         if self.cursor_persistence() == CursorPersistence::Advance {
             let result = async {
-                if client.runtime.key_package_generation_upgrade_due()? {
+                if client.runtime.key_package_generation_upgrade_due()?
+                    || client.runtime.primary_key_package_refresh_due_on_open()?
+                {
                     client.publish_fresh_key_package_announced().await?;
                 }
                 Ok::<_, AppError>(())

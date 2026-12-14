@@ -1999,8 +1999,11 @@ impl AppClient {
     /// again, unchanged, to the current publication targets.
     async fn publish_secondary_key_packages(&mut self, republish_published: bool) {
         use cgka_traits::storage::MaintenanceStorage as _;
+        // A pending replacement is resumed as the primary's is, by a fresh
+        // publish, which sends its exact bytes.
         let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
-            lifecycle.authored_event_id.is_some()
+            lifecycle.pending_replacement.is_none()
+                && lifecycle.authored_event_id.is_some()
                 && lifecycle.current_key_package_ref.is_some()
                 && lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref
         };

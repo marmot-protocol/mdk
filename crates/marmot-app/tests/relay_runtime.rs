@@ -13857,12 +13857,10 @@ async fn signing_out_one_device_deletes_only_its_own_key_package_slot() {
                 && slot.fetched.key_package == resolved[0])
     );
 
-    // Signing A back in republishes its slots and deletes nothing more. The
-    // `0x0001` one goes out with the publish; maintenance replaces the
-    // withdrawn `0x0020` one.
+    // Signing A back in and publishing republishes both its slots and
+    // deletes nothing more.
     device_a.sign_in_account(&account_id).await.unwrap();
     device_a.publish_key_package(&account_id).await.unwrap();
-    device_a.run_due_maintenance(&account_id).await.unwrap();
     let mut slots = relay_events_of(&url, &account_id, Kind::Custom(30443))
         .await
         .iter()

@@ -108,6 +108,74 @@ async fn default_config_founds_post_quantum_and_stays_classical_with_classical_p
     );
 }
 
+/// A device with no device group, upgraded from a build that ran only
+/// `0x0001`, publishes its `0x0020` KeyPackage when its account opens,
+/// without waiting for a maintenance pass: the open replaces the `0x0001`
+/// KeyPackage, which still advertises only the classical suite, and a
+/// secondary KeyPackage goes out only once the primary advertises its suite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_after_an_upgrade_to_post_quantum_publishes_the_post_quantum_key_package() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    const PQ_128_ID: u16 = 0x0020;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app_with = |config: MarmotAppConfig| {
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            config.with_dev_settlement_quiescence_ms(0),
+        )
+        .with_test_relay_client(relay.clone())
+    };
+
+    {
+        // Classical pin: the build before the upgrade ran only 0x0001.
+        let classical = app_with(
+            MarmotAppConfig::white_noise().with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
+        );
+        let mut alice = classical.client("alice").await.unwrap();
+        alice.run_due_maintenance().await.unwrap();
+        let primary = alice
+            .runtime
+            .key_package_maintenance_status()
+            .unwrap()
+            .and_then(|lifecycle| lifecycle.current_key_package)
+            .expect("the classical build published its KeyPackage");
+        assert_eq!(
+            marmot_session::key_package_metadata(&primary)
+                .unwrap()
+                .advertised_ciphersuites,
+            [DEFAULT_CIPHERSUITE_ID]
+        );
+    }
+
+    let upgraded = app_with(MarmotAppConfig::white_noise());
+    let alice = upgraded.client("alice").await.unwrap();
+    let primary = alice
+        .runtime
+        .key_package_maintenance_status()
+        .unwrap()
+        .and_then(|lifecycle| lifecycle.current_key_package)
+        .unwrap();
+    assert!(
+        marmot_session::key_package_metadata(&primary)
+            .unwrap()
+            .advertised_ciphersuites
+            .contains(&PQ_128_ID),
+        "the open replaced the KeyPackage that advertised only 0x0001"
+    );
+    let pq = alice
+        .runtime
+        .key_package_maintenance_status_for(PQ_128_ID)
+        .unwrap()
+        .expect("the open published a 0x0020 KeyPackage");
+    assert!(pq.current_key_package.is_some() && pq.authored_event_id.is_some());
+}
+
 #[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq_suite_selection {
     use std::collections::{BTreeSet, HashMap};

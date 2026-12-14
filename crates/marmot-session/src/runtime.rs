@@ -3224,6 +3224,44 @@ where
         Ok(false)
     }
 
+    /// Whether account activation should replace the acknowledged primary
+    /// KeyPackage because it leaves out a ciphersuite this device operates,
+    /// as one from a build that ran only `0x0001` does. The other suites'
+    /// KeyPackages wait for the primary to advertise them, so a device with
+    /// no device group would otherwise stay unreachable in them until the
+    /// next maintenance pass. A device with a device group is left to
+    /// maintenance: its new suite's first KeyPackage waits for siblings to
+    /// learn the suite anyway, and replacing the primary at once would put
+    /// an announcement Commit into the device group while siblings that
+    /// upgraded at the same time do the same. A pending replacement already
+    /// owns the work.
+    pub fn primary_key_package_refresh_due_on_open(&self) -> AccountResult<bool> {
+        if self.key_package_announcement_group.is_some() {
+            return Ok(false);
+        }
+        let Some(lifecycle) = self
+            .session
+            .key_package_lifecycle_for(DEFAULT_CIPHERSUITE_ID)?
+        else {
+            return Ok(false);
+        };
+        let Some(current) = lifecycle
+            .current_key_package
+            .as_ref()
+            .filter(|_| lifecycle.pending_replacement.is_none())
+        else {
+            return Ok(false);
+        };
+        let Ok(metadata) = self.session.key_package_metadata(current) else {
+            return Ok(false);
+        };
+        Ok(self
+            .session
+            .supported_ciphersuite_ids()
+            .into_iter()
+            .any(|suite| !metadata.advertised_ciphersuites.contains(&suite)))
+    }
+
     fn lifecycle_needs_key_package_preparation_for(
         &self,
         ciphersuite: u16,
