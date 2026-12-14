@@ -41,15 +41,21 @@ mutations = [
     ('fresh-ref', 'ref = s.expectedRef /\\ group = TargetGroup', 'group = TargetGroup', 'WelcomeBound'),
     ('roster', ' /\\ signer = TargetSigner /\\ rosterState = "bound"', ' /\\ signer = TargetSigner', 'WelcomeBound'),
     ('roster-key-binding', ' /\\ signer = TargetSigner /\\ rosterState = "bound"',
-     ' /\\ signer = TargetSigner /\\ rosterState # "none"', 'WelcomeBound'),
+     ' /\\ signer = TargetSigner /\\ rosterState \\in {"unbound", "bound"}', 'WelcomeBound'),
+    ('link-profile', ' /\\ signer = TargetSigner /\\ rosterState = "bound"',
+     ' /\\ signer = TargetSigner /\\ rosterState \\in {"missing_link_profile", "bound"}', 'WelcomeBound'),
+    ('private-kp-during-seed-hold',
+     'IssuePrivateKp == /\\ Live /\\ s.trusted /\\ s.seedHold \\in {"adopted", "expired"}',
+     'IssuePrivateKp == /\\ Live /\\ s.trusted /\\ s.seedHold \\in {"held", "adopted", "expired"}',
+     'SeedHoldBlocksPrivateKp'),
     ('durable',
      "s.waiting /\\ s.expected /\\ ~s.cancel /\\ ~s.cancelMarker /\\ ~s.expired\n                     /\\ s' = [s EXCEPT !.newConfirmSent",
      "~s.cancel /\\ ~s.cancelMarker /\\ ~s.expired\n                     /\\ s' = [s EXCEPT !.newConfirmSent",
      'DurableBeforeNewConfirm'),
     ('order', 's.newTap /\\ s.verifiedExisting', 's.newTap', 'OrderedConfirm'),
     ('withdrawal',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin (s.consumedByOther \\cup s.consumedByJoin)\n             /\\ s.expected /\\ ~s.expired',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin (s.consumedByOther \\cup s.consumedByJoin)\n             /\\ ~s.expired',
+     'linkExpected == ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n                           /\\ ref \\notin (s.consumedByOther \\cup s.consumedByJoin)\n                           /\\ s.expected /\\ ~s.expired',
+     'linkExpected == ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n                           /\\ ref \\notin (s.consumedByOther \\cup s.consumedByJoin)\n                           /\\ ~s.expired',
      'AdmissionRequiresLiveExpectation'),
     ('d41-cross-group-steal',
      '    /\\ IF s.expected /\\ ~s.expired /\\ ref = s.expectedRef\n       THEN s\' = [s EXCEPT !.lastRefusal = "d41_reserved"]',
@@ -64,12 +70,12 @@ mutations = [
      "Crash == /\\ Live /\\ ~s.crashUsed\n         /\\ s' = [s EXCEPT !.crashed = TRUE, !.crashUsed = TRUE,\n             !.cancel = FALSE, !.cancelMarker = FALSE,",
      'DurableCancelBlocksAdmission'),
     ('ingest-skips-cancel-reconcile',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks',
-     'IF ~s.quarantined /\\ ~cutoffBlocks',
+     'linkExpected == ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks',
+     'linkExpected == ~s.quarantined /\\ ~cutoffBlocks',
      'DurableCancelBlocksAdmission'),
     ('quarantine-admits-welcome',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks',
-     'IF ~s.cancelMarker /\\ ~cutoffBlocks',
+     'linkExpected == ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks',
+     'linkExpected == ~s.cancelMarker /\\ ~cutoffBlocks',
      'QuarantineBlocksWelcome'),
     ('welcome-released-past-deadline',
      'ReleaseWelcome(ref) == /\\ ref \\in s.confirmedAdds /\\ ref \\notin s.emitted\n                       /\\ ref \\notin s.welcomeExpired',
@@ -116,6 +122,12 @@ blocked_cleanup = model.replace(cleanup_guard, cleanup_guard.replace('~s.expecte
 cases.append(('mutant-cleanup', blocked_cleanup,
               (worktree / 'formal/liveness/DeviceLinking.fair.cfg').read_text(),
               'Temporal properties were violated.', True))
+seed_hold_fairness = '            /\\ WF_vars(ExpireSeedHold)'
+assert model.count(seed_hold_fairness) == 1
+unbounded_seed_hold = model.replace(seed_hold_fairness, '')
+cases.append(('mutant-seed-hold-never-expires', unbounded_seed_hold,
+              'SPECIFICATION Spec\nCONSTANT FairRun = TRUE\nPROPERTY SeedHoldEventuallyReleases\n',
+              'Temporal properties were violated.', True))
 for name, prop in [('join', 'NoSuccessfulJoin'),
                    ('fresh-same-group', 'NoFreshSameGroupJoin'),
                    ('partial-record-crash', 'NoPartialRecordCrash'),
@@ -125,8 +137,12 @@ for name, prop in [('join', 'NoSuccessfulJoin'),
                    ('reset-cutoff-bypass', 'NoResetCutoffBypass'),
                    ('quarantine-restart-join', 'NoQuarantineRestartJoin'),
                    ('d41-refusal', 'NoD41Refusal'),
+                   ('missing-link-profile-refusal', 'NoMissingLinkProfileRefusal'),
                    ('other-group-consume', 'NoOtherGroupConsume'),
-                   ('post-cutoff-ordinary-join', 'NoPostCutoffOrdinaryJoin')]:
+                   ('post-cutoff-ordinary-join', 'NoPostCutoffOrdinaryJoin'),
+                   ('seed-adopted', 'NoSeedAdopted'),
+                   ('seed-hold-expired', 'NoSeedHoldExpired'),
+                   ('private-kp-issued', 'NoPrivateKpIssued')]:
     cases.append(('witness-' + name, model,
                   'SPECIFICATION Spec\nCONSTANT FairRun = FALSE\nINVARIANT ' + prop + '\n',
                   'Invariant ' + prop + ' is violated.', True))
@@ -141,7 +157,11 @@ for name, source, config, expected, negative in cases:
                '-workers', '1', '-deadlock', '-metadir', str(case / 'states'),
                '-config', 'DeviceLinking.cfg', 'DeviceLinking.tla']
     started = time.monotonic()
-    expected_exit = (13 if name in {'unfair', 'mutant-cleanup'} else 12) if negative else 0
+    expected_exit = (
+        13
+        if name in {'unfair', 'mutant-cleanup', 'mutant-seed-hold-never-expires'}
+        else 12
+    ) if negative else 0
     result = dict(case=name, command=command, expected_exit=expected_exit,
                   expected_named_result=expected,
                   model_sha256=hashlib.sha256(source.encode()).hexdigest(),

@@ -1,13 +1,14 @@
 /*
-  Marmot pairing v1: symbolic authentication and Welcome binding.
+  Marmot pairing v1: symbolic authentication, Welcome binding, 0x0020 link
+  profile enforcement, and kind 478 account PQ seed handoff.
 
-  Correspondence pinned at MDK commit e9ff4bf6f907740a88a1ffede141ae50101fbbe2.
+  Correspondence pinned at MDK commit ef619c9b5b2e31cc69f7effdcffc877fa16f5a4d.
 
   The network is fully adversarial, including the account-key holder. Honest
-  device-local ephemeral, KeyPackage init, and MLS signing keys are not
-  compromised. CodeCompare checks equality of independently derived SAS terms.
-  This idealizes the 42-bit comparison: guessing/collisions and careless user
-  approvals are excluded.
+  device-local ephemeral, KeyPackage init, MLS signing keys, and the founder-
+  originated account ML-DSA-44 PQ seed are not compromised. CodeCompare checks
+  equality of independently derived SAS terms. This idealizes the 42-bit
+  comparison: guessing/collisions and careless user approvals are excluded.
 
   Models:
   - SAS confirmation order and GroupId / Welcome-signer authentication
@@ -15,18 +16,25 @@
     confirmation_tag -> GroupInfo signature (instead of GroupInfo signing ref)
   - marmot#521 device-roster key binding at Welcome admission (slot, ref, leaf
     signature key)
+  - marmot#565 0x0020 link-profile enforcement (device-group GroupContext must
+    require 0x8011 and 0x800d; missing-profile Welcomes are rejected without
+    consuming the expectation or ReservedKeyPackage)
   - D41 cross-group KeyPackage reservation (reserved until withdrawn)
   - Withdrawal before admission and Device-Group Move pairing across groups
+  - kind 478 account PQ seed handoff (linked_by sender authentication, leaf
+    0x8011 pq_pk verification, and seed confidentiality inside the PQ device
+    group)
 
-  Timers, deadlines, crashes, quarantine, durable cancel markers, roster
-  admission policy and MLS crypto internals belong to DeviceLinking.tla and
-  Rust tests. See README.md for correspondence and negative controls.
+  Timers, deadlines, crashes, quarantine, durable cancel markers, SEED_HOLD_SECS
+  finite-hold release, roster admission policy and MLS crypto internals belong
+  to DeviceLinking.tla and Rust tests. See README.md for correspondence and
+  negative controls.
 */
 theory device_pairing_v1
 begin
 
 builtins: diffie-hellman, hashing, signing, asymmetric-encryption
-functions: kdf/2, mac/2, confirm_tag/2
+functions: kdf/2, mac/2, confirm_tag/2, pq_pk/1
 
 restriction Equality:
   "All x y #i. Eq(x,y) @i ==> x = y"
@@ -34,16 +42,22 @@ restriction Equality:
 restriction Inequality:
   "All x y #i. Neq(x,y) @i ==> not (x = y)"
 
-/* Honest identities may share a device group; each keeps its own signing key. */
+/* Honest identities may share a device group; each keeps its own signing key.
+   A PQ device group carries one founder-originated account ML-DSA-44 seed
+   whose public key pq_pk(~account_seed) is carried on member leaves. */
 rule DeviceGroup:
-  [ Fr(~group) ]
-  -->
-  [ !DeviceGroup('account',~group) ]
+  [ Fr(~group), Fr(~account_seed) ]
+  --[ AccountPqSeedOrigin('account',~group,~account_seed,pq_pk(~account_seed)) ]->
+  [ !DeviceGroup('account',~group),
+    !DeviceGroupSeed('account',~group,~account_seed),
+    Out(pq_pk(~account_seed)) ]
 
 rule ExistingDevice:
-  [ !DeviceGroup(a,gid), Fr(~slot), Fr(~leaf_key) ]
+  [ !DeviceGroup(a,gid), !DeviceGroupSeed(a,gid,account_seed),
+    Fr(~slot), Fr(~leaf_key) ]
   -->
   [ !ExistingIdentity(a,~slot,gid,~leaf_key),
+    !ExistingDeviceSeed(a,~slot,gid,~leaf_key,account_seed),
     Out(<'existing_device',a,~slot,gid,pk(~leaf_key)>) ]
 
 /* An honest new device holds one persistent slot and MLS leaf signing key across
@@ -165,37 +179,46 @@ rule AcceptOtherGroupWelcomeAfterWithdrawal:
       OtherGroupWelcomeAccepted(other_gid,ref) ]->
   [ ]
 
-/* Indirect MLS KeyPackageRef binding vs. marmot#521 roster extension:
+/* Indirect MLS KeyPackageRef binding, marmot#521 roster extension, and
+   marmot#565 0x0020 link profile:
    MLS GroupInfo never directly signs the Welcome envelope's outer
    KeyPackageRef; it binds the Welcome's KeyPackage init key indirectly via
    aenc(~joiner_secret, kp_init_pk) -> conf_tag = confirm_tag(~joiner_secret,
    group_context) -> gi_sig = sign(<'group_info', group_context, conf_tag>,
-   leaf_key). Separately, in MDK device groups
-   (marmot#521, crates/cgka-engine/src/group_lifecycle.rs), the DeviceRosterV1
-   GroupContext extension carries (new_slot, ref, new_leaf_pk)
-   (announced_key_package and tag_signature_key). */
+   leaf_key). In MDK PQ device groups (crates/cgka-engine/src/group_lifecycle.rs),
+   GroupContext carries the DeviceRosterV1 entry (new_slot, ref, new_leaf_pk),
+   requires the link profile <'req_0x8011', 'req_0x800d'> alongside 0x800e, and
+   binds the linker's leaf 0x8011 key pq_pk(account_seed). */
 rule ExistingWelcome:
-  let group_context = <'group_context',gid,~epoch,new_leaf_pk,new_slot,ref,new_leaf_pk>
+  let link_profile = <'req_0x8011','req_0x800d'>
+      group_context = <'group_context',gid,~epoch,new_leaf_pk,
+                       new_slot,ref,new_leaf_pk,link_profile,pq_pk(account_seed)>
       conf_tag = confirm_tag(~joiner_secret,group_context)
       gi_sig = sign(<'group_info',group_context,conf_tag>,leaf_key)
       enc_secrets = aenc(~joiner_secret,kp_init_pk)
   in
   [ !CanWelcome(sid,a,event,ref,slot,gid,leaf_key),
+    !ExistingDeviceSeed(a,slot,gid,leaf_key,account_seed),
     !PublishedKeyPackage(a,ref,new_slot,kp_init_pk,new_leaf_pk),
     Fr(~epoch), Fr(~joiner_secret) ]
   --[ ExistingWelcomeSent(sid,a,event,ref,slot,gid,pk(leaf_key)),
+      ExistingWelcomeWithLinkProfile(sid,a,event,ref,slot,gid,pk(leaf_key),link_profile,pq_pk(account_seed)),
       ExistingWelcomeSecrets(sid,gid,ref,kp_init_pk,~joiner_secret) ]->
-  [ Out(enc_secrets),
+  [ !CanSendPqSeed(sid,a,gid,slot,leaf_key,new_slot,kp_init_pk,account_seed),
+    Out(enc_secrets),
     Out(<'welcome',~epoch,conf_tag,gi_sig>) ]
 
 /* An honest or buggy signer sending a roster entry bound to another tag key. */
 rule ExistingWelcomeUnboundRoster:
-  let group_context = <'group_context',gid,~epoch,new_leaf_pk,new_slot,ref,bad_tag_key>
+  let link_profile = <'req_0x8011','req_0x800d'>
+      group_context = <'group_context',gid,~epoch,new_leaf_pk,
+                       new_slot,ref,bad_tag_key,link_profile,pq_pk(account_seed)>
       conf_tag = confirm_tag(~joiner_secret,group_context)
       gi_sig = sign(<'group_info',group_context,conf_tag>,leaf_key)
       enc_secrets = aenc(~joiner_secret,kp_init_pk)
   in
   [ !CanWelcome(sid,a,event,ref,slot,gid,leaf_key),
+    !ExistingDeviceSeed(a,slot,gid,leaf_key,account_seed),
     !PublishedKeyPackage(a,ref,new_slot,kp_init_pk,new_leaf_pk),
     In(bad_tag_key), Fr(~epoch), Fr(~joiner_secret) ]
   --[ Neq(bad_tag_key,new_leaf_pk),
@@ -203,48 +226,142 @@ rule ExistingWelcomeUnboundRoster:
   [ Out(enc_secrets),
     Out(<'welcome',~epoch,conf_tag,gi_sig>) ]
 
+/* A confirmed signer sending a 0x0020 device-group Welcome with a bound roster
+   entry but missing required 0x8011 and/or 0x800d in GroupContext (marmot#565). */
+rule ExistingWelcomeMissingLinkProfile:
+  let bad_profile = <bad_req_v3,bad_req_devices>
+      group_context = <'group_context',gid,~epoch,new_leaf_pk,
+                       new_slot,ref,new_leaf_pk,bad_profile,pq_pk(account_seed)>
+      conf_tag = confirm_tag(~joiner_secret,group_context)
+      gi_sig = sign(<'group_info',group_context,conf_tag>,leaf_key)
+      enc_secrets = aenc(~joiner_secret,kp_init_pk)
+  in
+  [ !CanWelcome(sid,a,event,ref,slot,gid,leaf_key),
+    !ExistingDeviceSeed(a,slot,gid,leaf_key,account_seed),
+    !PublishedKeyPackage(a,ref,new_slot,kp_init_pk,new_leaf_pk),
+    In(<bad_req_v3,bad_req_devices>), Fr(~epoch), Fr(~joiner_secret) ]
+  --[ Neq(bad_profile,<'req_0x8011','req_0x800d'>),
+      ExistingMissingLinkProfileWelcomeSent(sid,a,event,ref,slot,gid,pk(leaf_key),bad_profile) ]->
+  [ Out(enc_secrets),
+    Out(<'welcome',~epoch,conf_tag,gi_sig>) ]
+
 rule AcceptWelcome:
-  let group_context = <'group_context',gid,epoch,new_leaf_pk,
-                       new_slot,ref,roster_tag_key>
+  let link_profile = <req_v3,req_devices>
+      group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key,link_profile,linker_pq_pk>
   in
   [ ReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender),
     In(aenc(joiner_secret,pk(kp_init))),
     In(<'welcome',epoch,conf_tag,gi_sig>),
-    In(<actual_sender,roster_tag_key>) ]
+    In(<actual_sender,roster_tag_key,req_v3,req_devices,linker_pq_pk>) ]
   --[ Eq(actual_sender,expected_sender),
       Eq(roster_tag_key,new_leaf_pk),
+      Eq(req_v3,'req_0x8011'),
+      Eq(req_devices,'req_0x800d'),
       Eq(conf_tag,confirm_tag(joiner_secret,group_context)),
       Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
       WelcomeAccepted(sid,a,event,ref,slot,gid,expected_sender,actual_sender),
+      WelcomeAcceptedLinkProfile(sid,a,event,ref,slot,gid,expected_sender,actual_sender,link_profile,linker_pq_pk),
       WelcomeAcceptedWithSecrets(sid,a,event,ref,slot,gid,expected_sender,actual_sender,pk(kp_init),joiner_secret),
       WelcomeDeviceIdentity(sid,new_slot,gid,ref) ]->
-  [ Trusted(sid,a,event,ref,slot,gid,actual_sender) ]
+  [ Trusted(sid,a,event,ref,slot,gid,actual_sender),
+    LinkedDeviceMember(sid,a,gid,new_slot,kp_init,slot,actual_sender,linker_pq_pk) ]
 
 /* Rejections are observational: they grant no join permission and retain ReservedKeyPackage. */
 rule RejectOtherSenderWelcome:
-  let group_context = <'group_context',gid,epoch,new_leaf_pk,
-                       new_slot,ref,roster_tag_key>
+  let link_profile = <req_v3,req_devices>
+      group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key,link_profile,linker_pq_pk>
   in
   [ !NewLink(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,expected_sender),
     In(<'welcome',epoch,conf_tag,gi_sig>),
-    In(<actual_sender,roster_tag_key>) ]
+    In(<actual_sender,roster_tag_key,req_v3,req_devices,linker_pq_pk>) ]
   --[ Neq(actual_sender,expected_sender),
       Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
       OtherSenderWelcomeRejected(sid,expected_sender,actual_sender) ]->
   [ ]
 
 rule RejectUnboundRosterWelcome:
-  let group_context = <'group_context',gid,epoch,new_leaf_pk,
-                       new_slot,ref,roster_tag_key>
+  let link_profile = <req_v3,req_devices>
+      group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key,link_profile,linker_pq_pk>
   in
   [ !NewLink(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,expected_sender),
     In(<'welcome',epoch,conf_tag,gi_sig>),
-    In(<actual_sender,roster_tag_key>) ]
+    In(<actual_sender,roster_tag_key,req_v3,req_devices,linker_pq_pk>) ]
   --[ Neq(roster_tag_key,new_leaf_pk),
       Eq(actual_sender,expected_sender),
       Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
       UnboundRosterWelcomeRejected(sid,new_leaf_pk,roster_tag_key) ]->
   [ ]
+
+rule RejectMissingLinkProfileWelcome:
+  let link_profile = <req_v3,req_devices>
+      group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key,link_profile,linker_pq_pk>
+  in
+  [ !NewLink(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,expected_sender),
+    In(<'welcome',epoch,conf_tag,gi_sig>),
+    In(<actual_sender,roster_tag_key,req_v3,req_devices,linker_pq_pk>) ]
+  --[ Eq(actual_sender,expected_sender),
+      Eq(roster_tag_key,new_leaf_pk),
+      Neq(link_profile,<'req_0x8011','req_0x800d'>),
+      Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
+      MissingLinkProfileWelcomeRejected(sid,gid,ref,link_profile) ]->
+  [ ]
+
+/* kind 478 account PQ seed handoff (crates/marmot-app/src/client/account_pq_seed.rs):
+   The authenticated linked_by approver sends the account ML-DSA-44 seed inside
+   the PQ device group (sealed to the linked device's honest KeyPackage key and
+   signed by the approver's MLS leaf signing key). The newly linked device
+   accepts it only when sent by its recorded linked_by approver and when
+   pq_pk(seed) matches that approver's leaf 0x8011 key. */
+rule ExistingSendPqSeed:
+  let sealed_seed = aenc(account_seed,kp_init_pk)
+      payload = <'kind_478',gid,new_slot,sealed_seed>
+      seed_sig = sign(payload,leaf_key)
+  in
+  [ !CanSendPqSeed(sid,a,gid,slot,leaf_key,new_slot,kp_init_pk,account_seed) ]
+  --[ PqSeedSent(a,gid,slot,new_slot,pk(leaf_key),account_seed) ]->
+  [ Out(<'mls_kind_478',sealed_seed,seed_sig>) ]
+
+/* A linker sending a conflicting seed whose derived pq_pk does not match its leaf key. */
+rule ExistingSendConflictingPqSeed:
+  let sealed_seed = aenc(bad_seed,kp_init_pk)
+      payload = <'kind_478',gid,new_slot,sealed_seed>
+      seed_sig = sign(payload,leaf_key)
+  in
+  [ !CanSendPqSeed(sid,a,gid,slot,leaf_key,new_slot,kp_init_pk,account_seed),
+    In(bad_seed) ]
+  --[ Neq(pq_pk(bad_seed),pq_pk(account_seed)),
+      ConflictingPqSeedSent(a,gid,slot,new_slot,pk(leaf_key),bad_seed) ]->
+  [ Out(<'mls_kind_478',sealed_seed,seed_sig>) ]
+
+/* Another existing device in the same device group (not new_slot's linked_by)
+   sending a kind 478 inside the shared MLS group. */
+rule OtherSiblingSendPqSeed:
+  let sealed_seed = aenc(account_seed,kp_init_pk)
+      payload = <'kind_478',gid,new_slot,sealed_seed>
+      seed_sig = sign(payload,other_leaf_key)
+  in
+  [ !CanSendPqSeed(sid,a,gid,slot,leaf_key,new_slot,kp_init_pk,account_seed),
+    !ExistingDeviceSeed(a,other_slot,gid,other_leaf_key,account_seed) ]
+  --[ Neq(other_slot,slot),
+      OtherSiblingPqSeedSent(a,gid,other_slot,new_slot,pk(other_leaf_key)) ]->
+  [ Out(<'mls_kind_478',sealed_seed,seed_sig>) ]
+
+rule NewAcceptPqSeed:
+  let sealed_seed = aenc(seed,pk(kp_init))
+      payload = <'kind_478',gid,new_slot,sealed_seed>
+  in
+  [ LinkedDeviceMember(sid,a,gid,new_slot,kp_init,slot,expected_linker_key,linker_pq_pk),
+    In(<'mls_kind_478',sealed_seed,seed_sig>),
+    In(msg_sender_pk) ]
+  --[ Eq(msg_sender_pk,expected_linker_key),
+      Eq(verify(seed_sig,payload,msg_sender_pk),true),
+      Eq(pq_pk(seed),linker_pq_pk),
+      PqSeedAccepted(sid,a,gid,slot,new_slot,expected_linker_key,seed,pq_pk(seed)) ]->
+  [ AdoptedPqSeed(sid,a,gid,new_slot,seed) ]
 
 lemma pairing_successful_link_and_welcome:
   exists-trace
@@ -280,6 +397,21 @@ lemma pairing_unbound_roster_welcome_rejected_then_real_one_reachable:
      & UnboundRosterWelcomeRejected(sid,new_leaf_pk,bad_tag) @i
      & WelcomeAccepted(sid,a,event,ref,slot,gid,sender,sender) @j
      & e < i & i < j"
+
+lemma pairing_missing_link_profile_welcome_rejected_then_real_one_reachable:
+  exists-trace
+  "Ex sid a event ref slot gid sender bad_profile #e #i #j.
+     ExistingLinkEstablished(sid,a,event,ref,slot,gid,sender) @e
+     & MissingLinkProfileWelcomeRejected(sid,gid,ref,bad_profile) @i
+     & WelcomeAccepted(sid,a,event,ref,slot,gid,sender,sender) @j
+     & e < i & i < j"
+
+lemma pairing_pq_seed_handoff_reachable:
+  exists-trace
+  "Ex sid a event ref linker new_slot gid sender seed pq_pub #e #acc.
+     ExistingLinkEstablished(sid,a,event,ref,linker,gid,sender) @e
+     & PqSeedAccepted(sid,a,gid,linker,new_slot,sender,seed,pq_pub) @acc
+     & e < acc"
 
 lemma pairing_move_into_second_device_group_reachable:
   exists-trace
@@ -332,6 +464,24 @@ lemma pairing_welcome_binds_roster_key:
   "All sid a event ref slot gid expected actual #i.
      WelcomeAccepted(sid,a,event,ref,slot,gid,expected,actual) @i ==>
        (Ex #j. ExistingWelcomeSent(sid,a,event,ref,slot,gid,actual) @j & j < i)"
+
+lemma pairing_welcome_requires_pq_link_profile [reuse]:
+  "All sid a event ref slot gid expected actual profile linker_pq_pk #i.
+     WelcomeAcceptedLinkProfile(sid,a,event,ref,slot,gid,expected,actual,profile,linker_pq_pk) @i ==>
+       (profile = <'req_0x8011','req_0x800d'>
+        & (Ex #j. ExistingWelcomeWithLinkProfile(sid,a,event,ref,slot,gid,actual,profile,linker_pq_pk) @j & j < i))"
+
+lemma pairing_pq_seed_requires_authenticated_linker:
+  "All sid a gid linker new_slot linker_key seed pq_pub #i.
+     PqSeedAccepted(sid,a,gid,linker,new_slot,linker_key,seed,pq_pub) @i ==>
+       (Ex #o #s.
+          AccountPqSeedOrigin(a,gid,seed,pq_pub) @o
+          & PqSeedSent(a,gid,linker,new_slot,linker_key,seed) @s
+          & o < s & s < i)"
+
+lemma pairing_pq_seed_secret:
+  "All a gid seed pq_pub #i.
+     AccountPqSeedOrigin(a,gid,seed,pq_pub) @i ==> not (Ex #k. K(seed) @k)"
 
 lemma pairing_d41_reserved_kp_blocks_other_group:
   "All sid a event ref slot gid sender other_gid #i #j.
