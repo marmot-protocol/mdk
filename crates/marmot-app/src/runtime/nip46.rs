@@ -239,14 +239,62 @@ impl MarmotAppRuntime {
     pub async fn nip46_resume(&self, account_ref: &str) -> Result<Nip46Session, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
+        if let Some(session) = self.cached_nip46_session(&account) {
+            return Ok(session);
+        }
         let gate = self
             .accounts
             .app
             .onboarding_transaction(&account.account_id_hex);
         let _transaction = gate.lock().await;
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(&account.account_id_hex)?;
         self.load_nip46_session(&account)
             .await?
             .ok_or_else(|| Nip46Error::Unavailable.into())
+    }
+
+    fn cached_nip46_session(&self, account: &AccountSummary) -> Option<Nip46Session> {
+        if !account.external_signing || account.signed_out || account.unlinked {
+            return None;
+        }
+        let user = PublicKey::from_hex(&account.account_id_hex).ok();
+        let sessions = self
+            .accounts
+            .app
+            .inner
+            .nip46_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = sessions.get(&account.account_id_hex)?.clone();
+        let blocked = {
+            let adoptions = self
+                .accounts
+                .app
+                .inner
+                .nip46_adoptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            adoptions.closed
+                || adoptions.removing.contains_key(&account.account_id_hex)
+                || adoptions
+                    .active
+                    .iter()
+                    .any(|adoption| !adoption.finished() && Some(adoption.user) == user)
+        };
+        if blocked
+            || self
+                .accounts
+                .account_is_tearing_down(&account.account_id_hex)
+        {
+            return None;
+        }
+        let active = !matches!(
+            session.status().state,
+            crate::Nip46State::Cancelled | crate::Nip46State::LoggedOut
+        );
+        drop(sessions);
+        active.then_some(session)
     }
 
     /// Remove local pairing material without deleting the account's encrypted history.

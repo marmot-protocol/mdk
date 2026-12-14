@@ -40,7 +40,7 @@ pub(super) use generated_setup_tasks::GeneratedSetupFence;
 
 pub(super) struct GeneratedTeardownFence {
     _background: GeneratedSetupFence,
-    _foreground: tokio::sync::OwnedMutexGuard<()>,
+    _foreground: Nip46RemovalGuard,
 }
 
 /// Account setup: interactive onboarding, its recovery and its sign-in
@@ -2961,14 +2961,8 @@ impl AccountSetup<'_> {
 
 fn is_onboarding_signer_unavailable(error: &AppError) -> bool {
     match error {
-        AppError::ExternalSignerUnavailable(_)
-        | AppError::Nip46(
-            crate::Nip46Error::Timeout
-            | crate::Nip46Error::Unavailable
-            | crate::Nip46Error::Disconnected
-            | crate::Nip46Error::PermissionApprovalRequired
-            | crate::Nip46Error::LoggedOut,
-        ) => true,
+        AppError::ExternalSignerUnavailable(_) => true,
+        AppError::Nip46(err) if err.is_unavailable() => true,
         AppError::Publish(message) => crate::Nip46Error::is_signer_unavailable_message(message),
         AppError::Session(err) => {
             crate::Nip46Error::is_signer_unavailable_message(&err.to_string())
@@ -3016,14 +3010,11 @@ fn onboarding_transport_signer_error(
 
 fn set_operation_error(c: &mut OnboardingCheckpoint, step: OnboardingStep, error: &AppError) {
     let (status, issue) = match error {
-        AppError::ExternalSignerUnavailable(_)
-        | AppError::Nip46(
-            crate::Nip46Error::Timeout
-            | crate::Nip46Error::Unavailable
-            | crate::Nip46Error::Disconnected
-            | crate::Nip46Error::PermissionApprovalRequired
-            | crate::Nip46Error::LoggedOut,
-        ) => (
+        AppError::ExternalSignerUnavailable(_) => (
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerUnavailable,
+        ),
+        AppError::Nip46(err) if err.is_unavailable() => (
             OnboardingStatus::WaitingForSigner,
             OnboardingIssue::SignerUnavailable,
         ),

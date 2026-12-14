@@ -224,6 +224,7 @@ impl AccountSetup<'_> {
         self.app()
             .account_home()
             .set_account_signed_out(&account.label, true)?;
+        let _teardown = AccountTeardownGuard::new(self.manager, account.account_id_hex.clone());
         // Reaping may wait or fail before cache-drop emits its reset signal.
         self.app().inner.presentation_signals.catalog_changed();
         if let Some(worker) = self

@@ -644,12 +644,12 @@ async fn nip46_onboarding_restart_mid_flow_restores_session_and_completes() {
         entry.account_id_hex == id && entry.external_signing && !entry.signed_out && !entry.running
     }));
 
-    // Host can resume the NIP-46 session during unfinished onboarding to observe
-    // status / auth_url challenges.
-    let resumed = runtime.nip46_resume(&id).await.unwrap();
-    assert_eq!(resumed.public_key().unwrap(), peer.user.public_key());
-
-    // Trigger an auth_url challenge on kind-10002 repair signing after restart.
+    // Trigger an auth_url challenge on kind-10002 repair signing after restart
+    // BEFORE calling nip46_resume. The host calls nip46_resume only after the
+    // signer emits its challenge while approve_onboarding_repair holds the
+    // foreground onboarding transaction; resume must return the restored
+    // session without blocking behind the signing request so authorization can
+    // complete well before the signing timeout.
     *peer.auth_challenge_kind.lock().unwrap() = Some(10002);
     let approve_runtime = runtime.clone();
     let approve_id = id.clone();
@@ -663,6 +663,11 @@ async fn nip46_onboarding_restart_mid_flow_restores_session_and_completes() {
     tokio::time::timeout(Duration::from_secs(10), peer.auth_seen.notified())
         .await
         .expect("bunker should receive kind-10002 signing request after restart");
+    let resumed = tokio::time::timeout(Duration::from_secs(5), runtime.nip46_resume(&id))
+        .await
+        .expect("nip46_resume must not block behind the foreground onboarding transaction")
+        .unwrap();
+    assert_eq!(resumed.public_key().unwrap(), peer.user.public_key());
     tokio::time::timeout(Duration::from_secs(5), async {
         while resumed.status().auth_url.is_none() {
             tokio::task::yield_now().await;
@@ -680,7 +685,11 @@ async fn nip46_onboarding_restart_mid_flow_restores_session_and_completes() {
     resumed.complete_auth(&req_id).unwrap();
     peer.auth_release.notify_one();
 
-    let after_relays = approve_task.await.unwrap().unwrap();
+    let after_relays = tokio::time::timeout(Duration::from_secs(10), approve_task)
+        .await
+        .expect("repair approval should complete promptly after challenge authorization")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         step_state(&after_relays, OnboardingStep::Relays).status,
         OnboardingStatus::Passed
