@@ -153,7 +153,18 @@ impl ProcessGroupGuard {
         if result == -1 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(unsafe { info.si_pid() } != 0)
+        // `libc`'s OpenBSD `si_pid()` accessor reads the wrong union offset
+        // (it returns 0 even after waitid reports the direct child exited).
+        // `si_signo` is populated for the SIGCHLD exit record and stays zero
+        // when WNOHANG finds no exited child.
+        #[cfg(target_os = "openbsd")]
+        {
+            Ok(info.si_signo != 0)
+        }
+        #[cfg(not(target_os = "openbsd"))]
+        {
+            Ok(unsafe { info.si_pid() } != 0)
+        }
     }
 
     fn terminate(&self) {
@@ -475,6 +486,16 @@ where
                 _ = sleep_until(post_exit_deadline.unwrap_or(total_deadline)), if post_exit_deadline.is_some() => break,
                 status = &mut child_exit, if child_status.is_none() => {
                     child_status = Some(status.map_err(HarnessError::from)?);
+                    // The direct child is gone and `wait_for_child_and_cleanup` has
+                    // killed its process group, so nothing can consume the rest of the
+                    // prompt. Stop the stdin writer now: OpenBSD delivers no kqueue
+                    // write readiness for a full pipe whose reader has closed (measured
+                    // with EVFILT_WRITE: no event, while the next write(2) returns
+                    // EPIPE), so a blocked `write_all` would otherwise live until the
+                    // drain deadline aborts it.
+                    if let Some(task) = writer_task.as_mut() {
+                        task.abort();
+                    }
                     post_exit_deadline = Some(Instant::now() + POST_EXIT_DRAIN_TIMEOUT);
                     // The pipe can still contain final events even when its readiness
                     // notification loses the race to exit observation. Drain to EOF.
@@ -594,7 +615,14 @@ where
             };
             let stderr = stderr.map_err(HarnessError::from)?;
             if let Some(writer) = writer {
-                match writer.map_err(HarnessError::from)? {
+                let writer = match writer {
+                    Ok(result) => result,
+                    // Aborted above once the direct child exited; the bytes it still
+                    // held have no reader left to receive them.
+                    Err(join) if join.is_cancelled() => Ok(()),
+                    Err(join) => return Err(HarnessError::from(join)),
+                };
+                match writer {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => debug!(
                         target: TRACE_TARGET,

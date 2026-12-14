@@ -7296,6 +7296,7 @@ dependencies = [
  "async-trait",
  "clap",
  "fs-private",
+ "libc",
  "marmot-terminal-harness",
  "serde_json",
  "tempfile",

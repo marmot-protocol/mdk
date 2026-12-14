@@ -1186,12 +1186,13 @@ printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type
 
     #[cfg(unix)]
     fn process_group_alive(pid: &str) -> bool {
-        std::process::Command::new("kill")
-            .args(["-0", "--", &format!("-{pid}")])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success()
+        let Ok(pgid) = pid.parse::<libc::pid_t>() else {
+            return false;
+        };
+        // Use kill(2) directly: procps before 4.0.5 misparses a negative PID
+        // without `--`, while OpenBSD's /bin/kill rejects `--`.
+        let result = unsafe { libc::kill(-pgid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     /// Whether fake Pi's process group is gone within a few seconds. The
