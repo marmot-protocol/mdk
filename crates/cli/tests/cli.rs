@@ -1102,6 +1102,33 @@ fn create_account(home: &std::path::Path) -> String {
         .to_owned()
 }
 
+/// The account's `0x0001` KeyPackage slot, from `keys maintenance-status`:
+/// the lifecycle `keys publish` and `keys rotate` report on. A device on the
+/// shipped post-quantum default also keeps a `0x0020` KeyPackage in a slot
+/// of its own (#3973).
+fn primary_key_package_slot(maintenance_status: &Value) -> String {
+    maintenance_status["key_package_maintenance"]["stable_slot_id"]
+        .as_str()
+        .expect("primary key package slot")
+        .to_owned()
+}
+
+/// The relay-visible current `keys list` row in `slot`.
+fn current_relay_row(listed: &Value, slot: &str) -> Value {
+    let rows = listed["keys"]
+        .as_array()
+        .expect("keys array")
+        .iter()
+        .filter(|key| key["relay"] == true && key["key_package_id"] == slot)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.len(),
+        1,
+        "one current relay row in slot {slot}: {listed}"
+    );
+    rows[0].clone()
+}
+
 fn create_account_with_relays(
     home: &std::path::Path,
     default_relays: &str,
@@ -3364,7 +3391,25 @@ fn key_package_fetches_latest_package_via_relay_list_discovery() {
     );
 
     assert_eq!(fetched["account_id"], account_id);
-    assert_eq!(fetched["key_package_bytes"].as_u64(), Some(published_bytes));
+    // `keys publish` reports the `0x0001` KeyPackage and `keys fetch` the
+    // account's latest, its `0x0020` one on the shipped default (#3973):
+    // each matches the current row of its own slot.
+    let listed = run_json(home.path(), &["--account", account_id, "keys", "list"]);
+    let primary_slot = primary_key_package_slot(&run_json(
+        home.path(),
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    assert_eq!(
+        current_relay_row(&listed, &primary_slot)["key_package_bytes"].as_u64(),
+        Some(published_bytes)
+    );
+    assert_eq!(
+        current_relay_row(
+            &listed,
+            fetched["key_package_id"].as_str().expect("fetched slot")
+        )["key_package_bytes"],
+        fetched["key_package_bytes"]
+    );
     assert_eq!(
         fetched["relay_lists"]["nip65"]["relays"],
         serde_json::json!([relay])
@@ -3383,14 +3428,40 @@ fn keys_publish_republishes_create_identity_key_package_under_stable_slot() {
         home.path(),
         &["keys", "fetch", account_id, "--bootstrap-relays", relay],
     );
+    // `keys publish` republishes the `0x0001` KeyPackage, while `keys fetch`
+    // reports the account's latest, its `0x0020` one on the shipped default
+    // (#3973): compare the republished one with its own slot's current row.
+    let primary_slot = primary_key_package_slot(&run_json(
+        home.path(),
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    let primary_before = current_relay_row(
+        &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+        &primary_slot,
+    );
 
     let republished = run_json(home.path(), &["--account", account_id, "keys", "publish"]);
     let second = run_json(
         home.path(),
         &["keys", "fetch", account_id, "--bootstrap-relays", relay],
     );
+    let primary_after = current_relay_row(
+        &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+        &primary_slot,
+    );
 
-    assert_eq!(republished["key_package_bytes"], first["key_package_bytes"]);
+    assert_eq!(
+        republished["key_package_bytes"],
+        primary_before["key_package_bytes"]
+    );
+    assert_eq!(
+        primary_after["key_package_event_id"],
+        primary_before["key_package_event_id"]
+    );
+    assert_eq!(
+        primary_after["key_package_ref"],
+        primary_before["key_package_ref"]
+    );
     assert_eq!(second["key_package_bytes"], first["key_package_bytes"]);
     assert_eq!(second["key_package_id"], first["key_package_id"]);
     assert_eq!(second["key_package_ref"], first["key_package_ref"]);
@@ -3417,21 +3488,38 @@ fn keys_rotate_changes_ref_and_publish_republishes_current_ref() {
 
     let created = run_json_with_relay(home.path(), relay, &["create-identity"]);
     let account_id = created["account_id"].as_str().expect("account id");
-    let first = run_json(
+    // `keys rotate` and `keys publish` report on the `0x0001` KeyPackage;
+    // `keys fetch` reports the account's latest, its `0x0020` one on the
+    // shipped default (#3973). Follow the `0x0001` slot's current row.
+    let primary_slot = primary_key_package_slot(&run_json(
         home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
-    );
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    let primary_row = || {
+        current_relay_row(
+            &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+            &primary_slot,
+        )
+    };
+    let first = primary_row();
 
     let rotated = run_json(home.path(), &["--account", account_id, "keys", "rotate"]);
     assert_eq!(rotated["rotated"], true);
-    let second = run_json(
+    let second = primary_row();
+    run_json(home.path(), &["--account", account_id, "keys", "publish"]);
+    let third = primary_row();
+    // The relay fetch reports the current KeyPackage of the slot it names.
+    let fetched = run_json(
         home.path(),
         &["keys", "fetch", account_id, "--bootstrap-relays", relay],
     );
-    run_json(home.path(), &["--account", account_id, "keys", "publish"]);
-    let third = run_json(
-        home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
+    let fetched_slot = fetched["key_package_id"].as_str().expect("fetched slot");
+    assert_eq!(
+        fetched["key_package_event_id"],
+        current_relay_row(
+            &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+            fetched_slot,
+        )["key_package_event_id"]
     );
 
     assert_eq!(second["key_package_id"], first["key_package_id"]);
@@ -3480,7 +3568,25 @@ fn global_account_selects_subject_for_keys_fetch_and_relay_lists() {
     let published = run_json(home.path(), &["--account", account_id, "keys", "publish"]);
     let fetched = run_json(home.path(), &["--account", account_id, "keys", "fetch"]);
     assert_eq!(fetched["account_id"], account_id);
-    assert_eq!(fetched["key_package_bytes"], published["key_package_bytes"]);
+    // `keys publish` reports the `0x0001` KeyPackage and `keys fetch` the
+    // account's latest, its `0x0020` one on the shipped default (#3973):
+    // each matches the current row of its own slot.
+    let listed = run_json(home.path(), &["--account", account_id, "keys", "list"]);
+    let primary_slot = primary_key_package_slot(&run_json(
+        home.path(),
+        &["--account", account_id, "keys", "maintenance-status"],
+    ));
+    assert_eq!(
+        current_relay_row(&listed, &primary_slot)["key_package_bytes"],
+        published["key_package_bytes"]
+    );
+    assert_eq!(
+        current_relay_row(
+            &listed,
+            fetched["key_package_id"].as_str().expect("fetched slot")
+        )["key_package_bytes"],
+        fetched["key_package_bytes"]
+    );
 }
 
 #[test]
@@ -3503,22 +3609,27 @@ fn keys_list_reports_startup_published_key_package() {
     let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
     assert_eq!(listed["account_id"], account_id);
     let keys = listed["keys"].as_array().expect("keys array");
+    // One startup-published KeyPackage per suite the device operates, each in
+    // its own slot: `0x0001` and `0x0020` on the shipped default (#3973).
     assert_eq!(
         keys.len(),
-        1,
-        "expected the startup-published key package, got {keys:?}"
+        2,
+        "expected the startup-published key packages, got {keys:?}"
     );
-    assert_eq!(keys[0]["account_id"], account_id);
-    assert!(
-        keys[0]["key_package_event_id"]
-            .as_str()
-            .is_some_and(|event_id| !event_id.is_empty())
-    );
-    assert_eq!(keys[0]["local"], true);
-    assert_eq!(
-        keys[0]["relay"], true,
-        "expected startup-published key package to remain relay-visible: {keys:?}"
-    );
+    assert_ne!(keys[0]["key_package_id"], keys[1]["key_package_id"]);
+    for key in keys {
+        assert_eq!(key["account_id"], account_id);
+        assert!(
+            key["key_package_event_id"]
+                .as_str()
+                .is_some_and(|event_id| !event_id.is_empty())
+        );
+        assert_eq!(key["local"], true);
+        assert_eq!(
+            key["relay"], true,
+            "expected startup-published key package to remain relay-visible: {keys:?}"
+        );
+    }
 }
 
 #[test]
@@ -3534,20 +3645,24 @@ fn keys_list_reports_published_key_package() {
     let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
     assert_eq!(listed["account_id"], account_id);
     let keys = listed["keys"].as_array().expect("keys array");
+    // One merged row per slot: `0x0001` and `0x0020` on the shipped default
+    // (#3973).
     assert_eq!(
         keys.len(),
-        1,
-        "expected one merged current key package inventory row, got {keys:?}"
+        2,
+        "expected one merged current key package inventory row per slot, got {keys:?}"
     );
-    let published = &keys[0];
-    assert_eq!(published["account_id"], account_id);
-    assert!(
-        published["key_package_event_id"]
-            .as_str()
-            .is_some_and(|event_id| !event_id.is_empty())
-    );
-    assert_eq!(published["local"], true);
-    assert_eq!(published["relay"], true);
+    assert_ne!(keys[0]["key_package_id"], keys[1]["key_package_id"]);
+    for published in keys {
+        assert_eq!(published["account_id"], account_id);
+        assert!(
+            published["key_package_event_id"]
+                .as_str()
+                .is_some_and(|event_id| !event_id.is_empty())
+        );
+        assert_eq!(published["local"], true);
+        assert_eq!(published["relay"], true);
+    }
 }
 
 #[test]
@@ -3563,16 +3678,24 @@ fn keys_list_after_rotate_keeps_one_current_row() {
         .iter()
         .filter(|key| key["relay"] == true)
         .collect::<Vec<_>>();
+    // One current row per slot: `0x0001` and `0x0020` on the shipped
+    // default, both rotated (#3973).
     assert_eq!(
         relay_rows.len(),
-        1,
-        "rotate must keep one current relay inventory row"
+        2,
+        "rotate must keep one current relay inventory row per slot"
     );
-    assert!(
-        relay_rows[0]["key_package_event_id"]
-            .as_str()
-            .is_some_and(|event_id| !event_id.is_empty())
+    assert_ne!(
+        relay_rows[0]["key_package_id"],
+        relay_rows[1]["key_package_id"]
     );
+    for row in &relay_rows {
+        assert!(
+            row["key_package_event_id"]
+                .as_str()
+                .is_some_and(|event_id| !event_id.is_empty())
+        );
+    }
 
     let delete_all = run_json(
         home.path(),
@@ -3651,16 +3774,15 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         current.url(),
         &["--account", &account_id, "keys", "list"],
     );
-    // The classical primary slot's key, the smaller of the two (an X-Wing +
-    // ML-DSA-44 KeyPackage runs to kilobytes): `keys rotate` replaces only it.
-    let older = listed["keys"]
-        .as_array()
-        .expect("keys array")
-        .iter()
-        .filter(|key| key["relay"] == true)
-        .min_by_key(|key| key["key_package_bytes"].as_u64())
-        .expect("startup relay-visible key package")
-        .clone();
+    // The `0x0001` slot's key. `keys rotate` also replaces the `0x0020` one
+    // in its own slot on the shipped default, which the lagging relay never
+    // sees: this test follows the `0x0001` slot (#3973).
+    let primary_slot = primary_key_package_slot(&run_json_with_relay(
+        home.path(),
+        current.url(),
+        &["--account", &account_id, "keys", "maintenance-status"],
+    ));
+    let older = current_relay_row(&listed, &primary_slot);
     let older_id = older["key_package_event_id"]
         .as_str()
         .expect("older event id")
@@ -3735,6 +3857,7 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         current
             .key_package_events(&account_id)
             .iter()
+            .filter(|event| event.tags.identifier().as_deref() == Some(primary_slot.as_str()))
             .map(|event| event.id.to_hex())
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([newer_id.clone()]),
@@ -3765,8 +3888,11 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
             ))
             .expect("observe current and superseded relay history")
     };
+    let (primary_history, other_slots): (Vec<_>, Vec<_>) = history
+        .iter()
+        .partition(|event| event.key_package_id == primary_slot);
     assert_eq!(
-        history
+        primary_history
             .iter()
             .map(|event| event.key_package_event_id.as_str())
             .collect::<BTreeSet<_>>(),
@@ -3774,13 +3900,22 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         "history must expose both same-slot event ids"
     );
     assert_eq!(
-        history
+        primary_history
             .iter()
             .filter(|event| event.is_current)
             .map(|event| event.key_package_event_id.as_str())
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([newer_id.as_str()]),
         "only the rotated winner is current in the observed window"
+    );
+    // The `0x0020` slot's current event, which delete-all deletes as well.
+    let other_slot_ids = other_slots
+        .iter()
+        .map(|event| event.key_package_event_id.clone())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        other_slots.iter().all(|event| event.is_current),
+        "the other slot's event was replaced in place on the current relay"
     );
 
     // Reject the superseded id on every deletion endpoint after setup so a
@@ -3833,15 +3968,18 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         .chain(failed_ids.iter())
         .cloned()
         .collect::<BTreeSet<_>>();
+    let mut expected_attempts = BTreeSet::from([older_id.clone(), newer_id.clone()]);
+    expected_attempts.extend(other_slot_ids.iter().cloned());
     assert_eq!(
-        attempted_ids,
-        BTreeSet::from([older_id.clone(), newer_id.clone()]),
+        attempted_ids, expected_attempts,
         "delete-all must attempt the current and superseded ids exactly once: {delete_all}"
     );
+    let mut expected_deleted = BTreeSet::from([newer_id.clone()]);
+    expected_deleted.extend(other_slot_ids.iter().cloned());
     assert_eq!(
         deleted_ids.iter().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from([newer_id.clone()]),
-        "the current winner must be the only successful delete-all target: {delete_all}"
+        expected_deleted,
+        "the current winners must be the only successful delete-all targets: {delete_all}"
     );
     assert_eq!(
         failed_ids.iter().cloned().collect::<BTreeSet<_>>(),
@@ -3850,15 +3988,15 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
     );
     assert_eq!(
         deleted_ids.len(),
-        1,
-        "exactly one deleted event: {delete_all}"
+        expected_deleted.len(),
+        "each current event deleted once: {delete_all}"
     );
     assert_eq!(
         failed_ids.len(),
         1,
         "exactly one failed event: {delete_all}"
     );
-    assert_eq!(delete_all["deleted_count"], 1);
+    assert_eq!(delete_all["deleted_count"], expected_deleted.len());
     assert_eq!(delete_all["failed_count"], 1);
     assert!(
         delete_all["failed"][0]["error"]
@@ -3884,9 +4022,8 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         .map(|(_, target, _)| target.clone())
         .collect::<BTreeSet<_>>();
     assert_eq!(
-        fresh_targets,
-        BTreeSet::from([older_id.clone(), newer_id.clone()]),
-        "delete-all must publish both ids after the pre-delete-all baseline"
+        fresh_targets, expected_attempts,
+        "delete-all must publish every id after the pre-delete-all baseline"
     );
     assert!(
         fresh_attempts

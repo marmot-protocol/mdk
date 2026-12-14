@@ -5232,8 +5232,7 @@ async fn push_registration_update_retry_survives_failure_partial_success_and_res
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let mut client = app.client("alice").await.unwrap();
     client
         .create_group("alpha", &[])
@@ -5276,7 +5275,7 @@ async fn push_registration_update_retry_survives_failure_partial_success_and_res
 
     drop(client);
     drop(app);
-    let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+    let reopened = push_v1_app(dir.path())
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
     let runtime = MarmotAppRuntime::new(reopened.clone());
     runtime.reconcile_accounts().await.unwrap();
@@ -5309,8 +5308,7 @@ async fn foreground_push_registration_preserves_completed_gossip_after_reopen() 
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let mut client = app.client("alice").await.unwrap();
     client
         .create_group("alpha", &[])
@@ -5334,8 +5332,7 @@ async fn foreground_push_registration_preserves_completed_gossip_after_reopen() 
     drop(client);
     drop(app);
 
-    let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let reopened = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let mut client = reopened.client("alice").await.unwrap();
     let before = relay.attempted_event_ids().len();
     let resumed = client
@@ -5420,8 +5417,7 @@ async fn push_registration_idle_retry_body() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     runtime
@@ -5484,8 +5480,7 @@ async fn push_registration_local_projection_body() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
     runtime.reconcile_accounts().await.unwrap();
     let group_id = runtime
@@ -5549,8 +5544,7 @@ async fn local_group_wipe_push_removal_body() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
     runtime.reconcile_accounts().await.unwrap();
     let group_id = runtime
@@ -5613,6 +5607,23 @@ async fn local_group_wipe_push_removal_body() {
     runtime.shutdown().await;
 }
 
+/// [`MarmotApp::with_relay`]'s config, classical only.
+///
+/// Classical pin: the tests that use it cover push v1 (`kind 446` token
+/// gossip), which runs in classical groups only. A `0x0020` group is
+/// push-v2-only (#4236).
+pub(crate) fn push_v1_config() -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_open_ranking_provider(None, Vec::new())
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+}
+
+/// [`MarmotApp::with_relay`]'s app, classical only; see [`push_v1_config`].
+pub(crate) fn push_v1_app(root: &std::path::Path) -> MarmotApp {
+    MarmotApp::with_relay_and_config(root, "wss://relay.example", push_v1_config())
+}
+
 /// [`MarmotApp::with_relay`]'s app with device groups explicitly off, for
 /// tests whose contract is the behavior without them.
 fn app_without_device_groups(root: &std::path::Path) -> MarmotApp {
@@ -5641,7 +5652,12 @@ async fn failed_leave_push_compensation_body() {
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     // Device groups off: with them on, the accept below records a decision.
-    let app = app_without_device_groups(dir.path()).with_test_relay_client(relay.clone());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        push_v1_config().with_device_groups(false),
+    )
+    .with_test_relay_client(relay.clone());
     let alice = app.account_home().account("alice").unwrap().account_id_hex;
     let plane = MarmotRelayPlane::new(None, relay.clone());
     let mut alice_client = app
@@ -5653,8 +5669,7 @@ async fn failed_leave_push_compensation_body() {
     AccountHome::open(bob_dir.path())
         .create_account("bob")
         .unwrap();
-    let bob_app = MarmotApp::with_relay(bob_dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let bob_app = push_v1_app(bob_dir.path()).with_test_relay_client(relay.clone());
     remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
     let mut bob = bob_app
         .client_with_relay_plane("bob", &plane, None)
@@ -5867,15 +5882,21 @@ async fn an_admin_leave_without_device_groups_waits_for_the_host_demotion() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_without_device_groups(dir.path()).with_test_relay_client(relay.clone());
+    // Classical pin: the shared token below is a push v1 one; a `0x0020`
+    // group is push-v2-only (#4236).
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        push_v1_config().with_device_groups(false),
+    )
+    .with_test_relay_client(relay.clone());
     assert!(!app.admin_leave_steps_down());
     let bob_dir = tempfile::tempdir().unwrap();
     let bob_id = AccountHome::open(bob_dir.path())
         .create_account("bob")
         .unwrap()
         .account_id_hex;
-    let bob_app = MarmotApp::with_relay(bob_dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let bob_app = push_v1_app(bob_dir.path()).with_test_relay_client(relay.clone());
     bob_app
         .client("bob")
         .await
@@ -6083,8 +6104,7 @@ async fn push_registration_removal_retry_body() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     // The scripted failures below belong to removal, not startup publishes.
@@ -6140,7 +6160,7 @@ async fn push_registration_removal_retry_body() {
     runtime.shutdown().await;
     drop(runtime);
     drop(app);
-    let reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+    let reopened = push_v1_app(dir.path())
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
     let reopened_runtime = MarmotAppRuntime::new(reopened.clone());
     reopened_runtime.reconcile_accounts().await.unwrap();
@@ -8869,12 +8889,58 @@ pub(crate) async fn fresh_key_package_for_account(
     fresh_key_package_with_components(app, account, legacy, app.supported_app_component_ids()).await
 }
 
+/// A fresh KeyPackage of `account` in `ciphersuite`, from a session that
+/// operates every suite this build ships, as a member on the shipped default
+/// publishes one per suite.
+pub(crate) fn fresh_key_package_for_account_in_suite(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    ciphersuite: u16,
+) -> KeyPackage {
+    fresh_key_package_with_components_in_suite(
+        app,
+        account,
+        app.supported_app_component_ids(),
+        ciphersuite,
+    )
+}
+
+/// [`fresh_key_package_for_account_in_suite`] advertising `components`.
+pub(crate) fn fresh_key_package_with_components_in_suite(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    components: Vec<u16>,
+    ciphersuite: u16,
+) -> KeyPackage {
+    let (mut session, _path) = fresh_key_package_session(
+        app,
+        account,
+        false,
+        components,
+        &MarmotAppConfig::white_noise().supported_ciphersuites,
+    );
+    session
+        .fresh_key_package_for_ciphersuite(ciphersuite)
+        .unwrap()
+}
+
 async fn fresh_key_package_with_components(
     app: &MarmotApp,
     account: &AccountSummary,
     legacy: bool,
     components: Vec<u16>,
 ) -> KeyPackage {
+    let (mut session, _path) = fresh_key_package_session(app, account, legacy, components, &[]);
+    session.fresh_key_package().await.unwrap()
+}
+
+fn fresh_key_package_session(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    legacy: bool,
+    components: Vec<u16>,
+    ciphersuites: &[u16],
+) -> (AccountDeviceSession, tempfile::TempPath) {
     let signer = app.account_signer_for_summary(account).unwrap();
     let session_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     let keys = app
@@ -8910,12 +8976,12 @@ async fn fresh_key_package_with_components(
         ),
     )
     .feature_registry(app_feature_registry())
-    .supported_app_components(components);
+    .supported_app_components(components)
+    .supported_ciphersuites(ciphersuites.iter().copied());
     if legacy {
         config = config.legacy_compatibility_profile();
     }
-    let mut session = AccountDeviceSession::open(config).unwrap();
-    session.fresh_key_package().await.unwrap()
+    (AccountDeviceSession::open(config).unwrap(), session_path)
 }
 
 pub(crate) fn write_key_package_cache(
@@ -8960,6 +9026,7 @@ pub(crate) fn v5_audit_rows(app: &MarmotApp, account: &str) -> Vec<serde_json::V
     rows
 }
 
+#[cfg(feature = "test-policy-overrides")]
 /// `client`'s leaf signature key in `group`: the key of the group's suite,
 /// an ML-DSA-44 key in a `0x0020` group (#3973).
 pub(crate) fn own_signature_key_in(client: &AppClient, group: &GroupId) -> Vec<u8> {
@@ -8970,6 +9037,7 @@ pub(crate) fn own_signature_key_in(client: &AppClient, group: &GroupId) -> Vec<u
         .unwrap()
 }
 
+#[cfg(feature = "test-policy-overrides")]
 /// The Welcome sender key a link of `key_package` names: `creator`'s
 /// signature key in the KeyPackage's suite, which the device group founds
 /// at.
@@ -8983,6 +9051,7 @@ pub(crate) fn link_sender_key(creator: &AppClient, key_package: &KeyPackage) -> 
         .unwrap()
 }
 
+#[cfg(feature = "test-policy-overrides")]
 /// Seed the explicit kind-10050 state normally established by account setup.
 /// Give `label` in `to` the post-quantum account key it holds in `from`, as
 /// linking the two devices over a post-quantum device group leaves them
@@ -9191,6 +9260,34 @@ fn member_resolution_key_package_publication(
             .map(|id| format!("0x{id:04x}"))
             .collect(),
         publish_endpoints: vec![TransportEndpoint("wss://shared.example".into())],
+    }
+}
+
+/// The suite a solo chat founds at on the shipped default (`0x0020`).
+pub(crate) fn founding_suite() -> u16 {
+    marmot_session::preferred_ciphersuite_ids(
+        &MarmotAppConfig::white_noise().supported_ciphersuites,
+    )[0]
+}
+
+/// Replace each fixture member's directory KeyPackage with one in `suite`,
+/// as a member on the shipped default serves one an inviter of a `suite`
+/// chat can add. The fixture's members publish `0x0001` only.
+pub(crate) fn member_resolution_republish_in_suite(
+    app: &MarmotApp,
+    accounts: &[AccountSummary],
+    fetcher: &MemberResolutionDirectoryFetcher,
+    suite: u16,
+) {
+    let mut events = fetcher.events.lock().unwrap();
+    for account in accounts {
+        events.retain(|event| {
+            event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey != account.account_id_hex
+        });
+        events.push(member_resolution_key_package_event(
+            account,
+            fresh_key_package_for_account_in_suite(app, account, suite),
+        ));
     }
 }
 
@@ -10098,6 +10195,7 @@ async fn create_group_with_key_package_but_no_inbox_route_fails_before_group_cre
 /// Only routeable accounts enter the roster; unavailable accounts stay retryable.
 async fn partial_invite_route_retry() {
     let (directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+    member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
     let missing = accounts[1].account_id_hex.clone();
     fetcher
         .events
@@ -10439,7 +10537,8 @@ async fn partial_admins_follow_members() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 /// Repeated ready batches continue to converge with a large directory cache.
 async fn thirty_incremental_invites_with_large_directory_cache_converge_without_false_success() {
-    let (directory, app, accounts, _fetcher) = member_resolution_fixture(30, false).await;
+    let (directory, app, accounts, fetcher) = member_resolution_fixture(30, false).await;
+    member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
     for _ in 0..256 {
         let account_id = Keys::generate().public_key().to_hex();
         app.directory()
@@ -10634,6 +10733,7 @@ async fn member_key_package_resolution_fails_closed_after_cached_prewarm() {
 async fn member_key_package_resolution_never_falls_back_to_cached_key_packages() {
     for reject_batch in [false, true] {
         let (_directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+        member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
         let members = accounts
             .iter()
             .map(|account| account.account_id_hex.clone())
@@ -29584,4 +29684,74 @@ fn a_retained_routes_recovery_goal_ends_an_allowance_after_its_switch() {
         crate::retained_route_goal_until(crate::history_floor(switch)),
         switch + allowance
     );
+}
+
+/// Publish `client`'s KeyPackages and return the one an inviter on the same
+/// suites takes, with the real published event the Welcome wrapper needs:
+/// the one in the strongest suite `client` supports, `0x0020` on the shipped
+/// default (#3973).
+pub(crate) fn published_key_package<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
+    crate::client::boxed(move || async move {
+        let primary = published_primary_key_package(client, relay).await;
+        let suite =
+            marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())
+                [0];
+        if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+            return primary;
+        }
+        let lifecycle = client
+            .app
+            .account_storage(&client.state.label)
+            .unwrap()
+            .key_package_lifecycle(suite)
+            .unwrap()
+            .expect("the post-quantum KeyPackage was published");
+        let event_id = lifecycle
+            .authored_event_id
+            .expect("the post-quantum KeyPackage was published");
+        assert!(
+            relay
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == 30443
+                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
+        );
+        let mut kp = lifecycle.current_key_package.expect("a current KeyPackage");
+        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
+        kp
+    })
+}
+
+/// Publish `client`'s KeyPackages and return its primary (`0x0001`) one,
+/// with its real published event.
+pub(crate) fn published_primary_key_package<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
+    crate::client::boxed(move || async move {
+        let mut kp = client.publish_key_package().await.unwrap();
+        // The primary's own event: the post-quantum KeyPackage goes out
+        // after it, into its own slot.
+        let event_id = client
+            .key_package_maintenance_status()
+            .unwrap()
+            .and_then(|lifecycle| lifecycle.authored_event_id)
+            .expect("the primary KeyPackage was published");
+        assert!(
+            relay
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.kind == 30443
+                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
+        );
+        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
+        kp
+    })
 }

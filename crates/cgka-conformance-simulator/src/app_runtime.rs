@@ -2888,6 +2888,10 @@ pub(crate) fn full_history_settlement_window(quiescence_ms: Option<u64>) -> Dura
 /// participant is configured for beside `0x0001`.
 const POST_QUANTUM_CIPHERSUITE_ID: u16 = 0x0020;
 
+/// The event size the harness relays are known to take: the operated
+/// relays' limit.
+const HARNESS_RELAY_MAX_EVENT_BYTES: u64 = 2 * 1024 * 1024;
+
 fn app_for_root(
     root: &Path,
     relay_urls: &[String],
@@ -2895,7 +2899,23 @@ fn app_for_root(
     maintenance_timing: Option<MaintenanceTiming>,
     post_quantum: Option<ReInitAutoUpgradeTiers>,
 ) -> MarmotApp {
-    let mut config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    // The harness relays take events as large as the operated relays do, so
+    // a post-quantum Welcome (the shipped default since #3973) goes inline:
+    // past the size an unknown relay is trusted with, it would go by
+    // reference through blob servers the harness cannot reach.
+    let deployment = marmot_app::MarmotDeployment {
+        relay_event_limits: relay_urls
+            .iter()
+            .map(|relay| marmot_app::RelayEventLimit {
+                relay: relay.clone(),
+                max_event_bytes: HARNESS_RELAY_MAX_EVENT_BYTES,
+            })
+            .collect(),
+        ..marmot_app::MarmotDeployment::white_noise()
+    };
+    let mut config = MarmotAppConfig::white_noise()
+        .with_deployment(deployment)
+        .with_allow_loopback_relay_endpoints(true);
     if let Some(tiers) = post_quantum {
         config = config
             .with_supported_ciphersuites([

@@ -2707,6 +2707,18 @@ mod pq_e2e {
         publish_kp(&mut alice, &relay).await;
         let sibling_kp = publish_kp(&mut sibling, &relay).await;
         publish_kp(&mut bob, &relay).await;
+        // Bob's first 0x0020 KeyPackage is not out yet (it waits for his
+        // siblings, #3973), so the chat founds on 0x0001 and ReInits later.
+        let bob_primary = bob
+            .key_package_maintenance_status()
+            .unwrap()
+            .and_then(|lifecycle| lifecycle.authored_event_id)
+            .unwrap();
+        relay.published_events.lock().unwrap().retain(|event| {
+            event.kind != 30443
+                || event.pubkey != bob_id
+                || hex::decode(&event.id).unwrap() == bob_primary.as_slice()
+        });
 
         let mut cursor_bob = 0;
         let g_old = alice

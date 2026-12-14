@@ -14826,8 +14826,9 @@ mod tests {
             .create_account("alice")
             .unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
+        // Classical pin: push v1 gossip; a `0x0020` group is push-v2-only
+        // (#4236).
+        let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
         let mut client = app.client(&account.label).await.unwrap();
         client
             .create_group("push retry", &[])

@@ -2742,7 +2742,7 @@ mod pq_sign_ins {
         phone.check_sign_ins().await.unwrap();
 
         let mut laptop = laptop_app.client("alice").await.unwrap();
-        let laptop_kp = published_primary_key_package(&mut laptop, &relay).await;
+        published_primary_key_package(&mut laptop, &relay).await;
         let laptop_primary_hex = own_slot(&laptop);
         let laptop_primary: DeviceSlotId = hex::decode(&laptop_primary_hex)
             .unwrap()
@@ -2845,7 +2845,7 @@ mod pq_sign_ins {
         published_primary_key_package(&mut phone, &relay).await;
         phone.check_sign_ins().await.unwrap();
         let mut laptop = laptop_app.client("alice").await.unwrap();
-        let laptop_kp = published_primary_key_package(&mut laptop, &relay).await;
+        published_primary_key_package(&mut laptop, &relay).await;
         let laptop_primary: DeviceSlotId =
             hex::decode(own_slot(&laptop)).unwrap().try_into().unwrap();
         let laptop_pq_slot = hex::encode(derive_suite_slot(&laptop_primary, PQ_ID));

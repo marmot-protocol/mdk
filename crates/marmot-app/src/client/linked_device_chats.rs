@@ -26,7 +26,11 @@
 //! - A chat already holds the device when one of this account's leaves there
 //!   carries the device's tag, or has the signature key the device tags with,
 //!   as a leaf from an invite before the link, which carries no tag, does: an
-//!   MDK device signs every KeyPackage and leaf with that one key. A client
+//!   MDK device signs every KeyPackage and leaf in a suite with that suite's
+//!   one key. A chat of another suite than the device group's, such as a
+//!   classical chat from before a post-quantum link, holds the device by its
+//!   key in that suite, which its handed-over private KeyPackages carry: its
+//!   leaf there may carry the tag of an abandoned device group. A client
 //!   whose leaves are not signed with its tag key can hold an untagged leaf
 //!   from before its link under another key. That chat gets a second
 //!   leaf, whose 461 the device holds while its own copy is active (D72): a
@@ -59,7 +63,7 @@
 use cgka_traits::GroupId;
 use cgka_traits::app_components::{DeviceRosterV1, DeviceSlotId, DeviceStatusV1, DeviceTagClaim};
 use cgka_traits::engine::SiblingKeyPackage;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use storage_sqlite::{ChatListQuery, DeviceLinkOutcome, ReceivedPrivateKeyPackage};
 
 use super::AppClient;
@@ -93,6 +97,10 @@ pub(super) struct NewDevice {
     pub(super) slot: DeviceSlotId,
     /// The signature key the device tags its leaves with.
     tag_signature_key: Vec<u8>,
+    /// The device's signature keys in other suites, from its handed-over
+    /// private KeyPackages: its leaves in a chat of another suite than the
+    /// device group's carry one of these, not its tag key (mdk#3973).
+    stock_signature_keys: BTreeSet<Vec<u8>>,
     pub(super) expires_at: u64,
 }
 
@@ -170,7 +178,7 @@ impl AppClient {
         // Chats whose acceptance this scan recorded: no device is added to
         // them before that acceptance is sent, after the scan.
         let mut awaiting_acceptance = HashSet::new();
-        for device in new_devices {
+        for mut device in new_devices {
             match self.device_setting_ready(&exchange, &device.slot, |settings| {
                 settings.add_to_all_chats
             }) {
@@ -181,6 +189,17 @@ impl AppClient {
                     continue;
                 }
             }
+            // Unreadable stock names no key here: an Add takes that stock
+            // too, and reports the failure for this device.
+            device.stock_signature_keys = self
+                .prepared_private_key_packages(
+                    &device.slot,
+                    &exchange,
+                    unix_now_seconds(),
+                    selection,
+                )
+                .map(|stock| stock.leaf_signature_keys())
+                .unwrap_or_default();
             let mut owed = Vec::new();
             let mut expected = Vec::new();
             let mut stock_wanted = std::collections::BTreeMap::<u16, u32>::new();
@@ -739,6 +758,7 @@ impl AppClient {
                     expires_at,
                     link_ref: link.key_package_ref_hex,
                     tag_signature_key,
+                    stock_signature_keys: BTreeSet::new(),
                 })
             })
             .collect())
@@ -769,8 +789,8 @@ impl AppClient {
         })
     }
 
-    /// Whether `chat` already holds a leaf of `device`, by its tag or its tag
-    /// signature key.
+    /// Whether `chat` already holds a leaf of `device`, by its tag, its tag
+    /// signature key, or its signature key in another suite.
     fn chat_holds_device(
         &self,
         roster: &DeviceRosterV1,
@@ -782,7 +802,9 @@ impl AppClient {
             .own_account_leaf_claims(chat, roster)?
             .into_iter()
             .any(|(key, claim)| {
-                claim == DeviceTagClaim::Device(device.slot) || key == device.tag_signature_key
+                claim == DeviceTagClaim::Device(device.slot)
+                    || key == device.tag_signature_key
+                    || device.stock_signature_keys.contains(&key)
             }))
     }
 

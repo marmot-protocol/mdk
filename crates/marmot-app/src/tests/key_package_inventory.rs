@@ -645,6 +645,31 @@ fn assert_local_only_invariants(entries: &[crate::AccountKeyPackageInventoryEntr
     );
 }
 
+/// The `0x0001` KeyPackages among `entries`, by the suite each one's
+/// publication names. Each suite an account publishes in has its own current
+/// KeyPackage and rotation (#3973); the coherence tests follow the primary.
+fn primary_entries(
+    relay: &ScriptedPushRelayClient,
+    entries: Vec<crate::AccountKeyPackageInventoryEntry>,
+) -> Vec<crate::AccountKeyPackageInventoryEntry> {
+    let tag = |event: &NostrTransportEvent, name: &str| {
+        event
+            .tags
+            .iter()
+            .find(|tag| tag.first().is_some_and(|value| value == name))
+            .and_then(|tag| tag.get(1).cloned())
+    };
+    let primary: std::collections::BTreeSet<String> = published_key_package_events(relay)
+        .iter()
+        .filter(|event| tag(event, "mls_ciphersuite").as_deref() == Some("0x0001"))
+        .filter_map(|event| tag(event, "i"))
+        .collect();
+    entries
+        .into_iter()
+        .filter(|entry| primary.contains(&entry.record.key_package_ref_hex))
+        .collect()
+}
+
 fn current_ref(entries: &[crate::AccountKeyPackageInventoryEntry]) -> Option<&str> {
     entries
         .iter()
@@ -745,10 +770,13 @@ fn assert_coherent_rotation_inventory(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_inventory_reports_current_then_retained_after_rotation() {
-    let (_dir, runtime, account, fetcher, _relay) = runtime_inventory_fixture().await;
-    let before = runtime
-        .local_account_key_packages(&account.account_id_hex)
-        .unwrap();
+    let (_dir, runtime, account, fetcher, relay) = runtime_inventory_fixture().await;
+    let before = primary_entries(
+        &relay,
+        runtime
+            .local_account_key_packages(&account.account_id_hex)
+            .unwrap(),
+    );
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].local_state, AccountKeyPackageLocalState::Current);
     assert_local_only_invariants(&before);
@@ -760,9 +788,12 @@ async fn local_inventory_reports_current_then_retained_after_rotation() {
         .await
         .unwrap();
     fetcher.requests.lock().unwrap().clear();
-    let after = runtime
-        .local_account_key_packages(&account.account_id_hex)
-        .unwrap();
+    let after = primary_entries(
+        &relay,
+        runtime
+            .local_account_key_packages(&account.account_id_hex)
+            .unwrap(),
+    );
     assert_eq!(after.len(), 2);
     assert_local_only_invariants(&after);
     let current = after
@@ -910,9 +941,15 @@ async fn refresh_merges_current_echo_and_keeps_retained_local_only() {
     let local = runtime
         .local_account_key_packages(&account.account_id_hex)
         .unwrap();
+    // Rotation replaces the KeyPackage in each slot the device has one out
+    // in (#3973); this test follows the primary slot's.
+    let slot = primary_slot(&runtime, &account.account_id_hex).await;
     let current = local
         .iter()
-        .find(|entry| entry.local_state == AccountKeyPackageLocalState::Current)
+        .find(|entry| {
+            entry.local_state == AccountKeyPackageLocalState::Current
+                && entry.record.key_package_id == slot
+        })
         .expect("current");
     let current_pkg = runtime
         .key_package_maintenance_status(&account.account_id_hex)
@@ -938,13 +975,19 @@ async fn refresh_merges_current_echo_and_keeps_retained_local_only() {
         .unwrap();
     let current_row = refreshed
         .iter()
-        .find(|entry| entry.local_state == AccountKeyPackageLocalState::Current)
+        .find(|entry| {
+            entry.local_state == AccountKeyPackageLocalState::Current
+                && entry.record.key_package_id == slot
+        })
         .expect("one current");
     assert!(current_row.record.local && current_row.record.relay);
     assert_eq!(current_row.record.key_package_event_id, echo.id);
     let retained = refreshed
         .iter()
-        .find(|entry| entry.local_state == AccountKeyPackageLocalState::RetainedPrivateMaterial)
+        .find(|entry| {
+            entry.local_state == AccountKeyPackageLocalState::RetainedPrivateMaterial
+                && entry.record.key_package_id == slot
+        })
         .expect("retained remains");
     assert!(retained.record.local);
     assert!(!retained.record.relay);
@@ -988,6 +1031,16 @@ async fn empty_bootstrap_refresh_still_queries_the_network() {
     runtime.shutdown().await;
 }
 
+/// The account's primary (`0x0001`) KeyPackage slot.
+async fn primary_slot(runtime: &MarmotAppRuntime, account_id_hex: &str) -> String {
+    runtime
+        .key_package_maintenance_status(account_id_hex)
+        .await
+        .unwrap()
+        .expect("a KeyPackage lifecycle")
+        .stable_slot_id
+}
+
 fn hold_inventory_fetch(
     fetcher: &MemberResolutionDirectoryFetcher,
 ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
@@ -1004,10 +1057,17 @@ async fn concurrent_refresh_uses_post_rotation_local_snapshot() {
     let before = runtime
         .local_account_key_packages(&account.account_id_hex)
         .unwrap();
-    let original_ref = before[0].record.key_package_ref_hex.clone();
+    // Rotation replaces the KeyPackage in each slot the device has one out
+    // in (#3973); this test follows the primary slot's.
+    let slot = primary_slot(&runtime, &account.account_id_hex).await;
+    let original = before
+        .iter()
+        .find(|entry| entry.record.key_package_id == slot)
+        .expect("the primary KeyPackage");
+    let original_ref = original.record.key_package_ref_hex.clone();
     let original_event = published_key_package_events(&relay)
         .into_iter()
-        .find(|event| event.id == before[0].record.key_package_event_id)
+        .find(|event| event.id == original.record.key_package_event_id)
         .expect("initial current event was published");
     seed_fetcher(&fetcher, &account, vec![original_event], &[DIRECTORY]);
     runtime.catch_up_accounts().await.unwrap();
@@ -1026,12 +1086,18 @@ async fn concurrent_refresh_uses_post_rotation_local_snapshot() {
     let refreshed = refreshed.unwrap();
     let current = refreshed
         .iter()
-        .find(|entry| entry.local_state == AccountKeyPackageLocalState::Current)
+        .find(|entry| {
+            entry.local_state == AccountKeyPackageLocalState::Current
+                && entry.record.key_package_id == slot
+        })
         .expect("post-rotation current");
     assert_ne!(current.record.key_package_ref_hex, original_ref);
     let retained = refreshed
         .iter()
-        .find(|entry| entry.local_state == AccountKeyPackageLocalState::RetainedPrivateMaterial)
+        .find(|entry| {
+            entry.local_state == AccountKeyPackageLocalState::RetainedPrivateMaterial
+                && entry.record.key_package_id == slot
+        })
         .expect("pre-rotation package is retained");
     assert_eq!(retained.record.key_package_ref_hex, original_ref);
     runtime.shutdown().await;
@@ -1171,18 +1237,28 @@ async fn interleave_refresh_at_inventory_seam(
     refreshed
 }
 
-fn current_inventory_ref(runtime: &MarmotAppRuntime, account_id: &str) -> String {
-    current_ref(&runtime.local_account_key_packages(account_id).unwrap())
-        .expect("current after interleave")
-        .to_owned()
+fn current_inventory_ref(
+    runtime: &MarmotAppRuntime,
+    relay: &ScriptedPushRelayClient,
+    account_id: &str,
+) -> String {
+    current_ref(&primary_entries(
+        relay,
+        runtime.local_account_key_packages(account_id).unwrap(),
+    ))
+    .expect("current after interleave")
+    .to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inventory_stays_coherent_when_rotation_interleaves_ownership_and_lifecycle() {
     let (_dir, runtime, account, fetcher, relay) = runtime_inventory_fixture().await;
-    let before = runtime
-        .local_account_key_packages(&account.account_id_hex)
-        .unwrap();
+    let before = primary_entries(
+        &relay,
+        runtime
+            .local_account_key_packages(&account.account_id_hex)
+            .unwrap(),
+    );
     let original_ref = before[0].record.key_package_ref_hex.clone();
     let owned_before = runtime
         .app_for_test()
@@ -1197,45 +1273,57 @@ async fn inventory_stays_coherent_when_rotation_interleaves_ownership_and_lifecy
         .app_for_test()
         .capture_key_package_lifecycle_for_test(&account.label)
         .unwrap();
-    let mixed = runtime
-        .app_for_test()
-        .project_local_account_key_package_inventory_for_test(
-            &account.label,
-            owned_before,
-            lifecycle_after,
-        )
-        .unwrap();
+    let mixed = primary_entries(
+        &relay,
+        runtime
+            .app_for_test()
+            .project_local_account_key_package_inventory_for_test(
+                &account.label,
+                owned_before,
+                lifecycle_after,
+            )
+            .unwrap(),
+    );
     assert!(
         is_mixed_retained_without_new_current(&mixed, &original_ref),
         "split ownership/lifecycle reads must be able to drop the new current package"
     );
 
-    let local_after_split = runtime
-        .local_account_key_packages(&account.account_id_hex)
-        .unwrap();
+    let local_after_split = primary_entries(
+        &relay,
+        runtime
+            .local_account_key_packages(&account.account_id_hex)
+            .unwrap(),
+    );
     assert_coherent_rotation_inventory(&local_after_split, &original_ref);
     assert_ne!(
         current_ref(&local_after_split).expect("snapshot current"),
         original_ref.as_str()
     );
 
-    let snapshot_previous = current_inventory_ref(&runtime, &account.account_id_hex);
+    let snapshot_previous = current_inventory_ref(&runtime, &relay, &account.account_id_hex);
     seed_fetcher(
         &fetcher,
         &account,
         published_key_package_events(&relay),
         &[DIRECTORY],
     );
-    let local = interleave_local_at_inventory_seam(&runtime, &account.account_id_hex).await;
+    let local = primary_entries(
+        &relay,
+        interleave_local_at_inventory_seam(&runtime, &account.account_id_hex).await,
+    );
     assert_coherent_rotation_inventory(&local, &snapshot_previous);
-    let refresh_previous = current_inventory_ref(&runtime, &account.account_id_hex);
+    let refresh_previous = current_inventory_ref(&runtime, &relay, &account.account_id_hex);
     seed_fetcher(
         &fetcher,
         &account,
         published_key_package_events(&relay),
         &[DIRECTORY],
     );
-    let refreshed = interleave_refresh_at_inventory_seam(&runtime, &account.account_id_hex).await;
+    let refreshed = primary_entries(
+        &relay,
+        interleave_refresh_at_inventory_seam(&runtime, &account.account_id_hex).await,
+    );
     assert_coherent_rotation_inventory(&refreshed, &refresh_previous);
 
     runtime.shutdown().await;
@@ -1243,7 +1331,7 @@ async fn inventory_stays_coherent_when_rotation_interleaves_ownership_and_lifecy
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_out_and_unknown_account_local_reads() {
-    let (_dir, runtime, account, fetcher, _relay) = runtime_inventory_fixture().await;
+    let (_dir, runtime, account, fetcher, relay) = runtime_inventory_fixture().await;
     runtime
         .sign_out(
             &account.account_id_hex,
@@ -1254,9 +1342,12 @@ async fn signed_out_and_unknown_account_local_reads() {
         .await
         .unwrap();
     fetcher.requests.lock().unwrap().clear();
-    let local = runtime
-        .local_account_key_packages(&account.account_id_hex)
-        .unwrap();
+    let local = primary_entries(
+        &relay,
+        runtime
+            .local_account_key_packages(&account.account_id_hex)
+            .unwrap(),
+    );
     assert_eq!(local.len(), 1);
     assert_eq!(local[0].local_state, AccountKeyPackageLocalState::Current);
     assert_eq!(key_package_fetches(&fetcher), 0);

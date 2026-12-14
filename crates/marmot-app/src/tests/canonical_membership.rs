@@ -169,7 +169,17 @@ async fn real_departure_then_disband_projects_after_mls_deletion() {
     let bob_account = home.create_account("bob").unwrap();
     let carol_account = home.create_account("carol").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
+    // Classical pin: the token cleanup this checks is push v1's; a `0x0020`
+    // group is push-v2-only (#4236).
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    )
+    .with_test_relay_client(relay.clone());
     for peer in [&bob_account, &carol_account] {
         remember_test_member_inbox(&app, &peer.account_id_hex, "wss://relay.example");
     }
@@ -517,75 +527,7 @@ async fn late_competing_commit_cannot_restore_terminal_app_copy() {
     assert_terminal(&reopened);
 }
 
-/// Publish `client`'s KeyPackages and return the one an inviter on the same
-/// suites takes, with the real published event the Welcome wrapper needs:
-/// the one in the strongest suite `client` supports, `0x0020` on the shipped
-/// default (#3973).
-pub(super) fn published_key_package<'a>(
-    client: &'a mut AppClient,
-    relay: &'a ScriptedPushRelayClient,
-) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
-    crate::client::boxed(move || async move {
-        let primary = published_primary_key_package(client, relay).await;
-        let suite =
-            marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())
-                [0];
-        if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
-            return primary;
-        }
-        let lifecycle = client
-            .app
-            .account_storage(&client.state.label)
-            .unwrap()
-            .key_package_lifecycle(suite)
-            .unwrap()
-            .expect("the post-quantum KeyPackage was published");
-        let event_id = lifecycle
-            .authored_event_id
-            .expect("the post-quantum KeyPackage was published");
-        assert!(
-            relay
-                .published_events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|event| event.kind == 30443
-                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
-        );
-        let mut kp = lifecycle.current_key_package.expect("a current KeyPackage");
-        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
-        kp
-    })
-}
-
-/// Publish `client`'s KeyPackages and return its primary (`0x0001`) one,
-/// with its real published event.
-pub(super) fn published_primary_key_package<'a>(
-    client: &'a mut AppClient,
-    relay: &'a ScriptedPushRelayClient,
-) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
-    crate::client::boxed(move || async move {
-        let mut kp = client.publish_key_package().await.unwrap();
-        // The primary's own event: the post-quantum KeyPackage goes out
-        // after it, into its own slot.
-        let event_id = client
-            .key_package_maintenance_status()
-            .unwrap()
-            .and_then(|lifecycle| lifecycle.authored_event_id)
-            .expect("the primary KeyPackage was published");
-        assert!(
-            relay
-                .published_events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|event| event.kind == 30443
-                    && hex::decode(&event.id).unwrap() == event_id.as_slice())
-        );
-        kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
-        kp
-    })
-}
+pub(super) use super::{published_key_package, published_primary_key_package};
 
 /// Read the same stored membership and live authority inputs used by conversation capture.
 fn can_send(client: &AppClient, group: &GroupId) -> bool {

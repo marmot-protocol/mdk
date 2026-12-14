@@ -1184,13 +1184,21 @@ async fn invite_into_existing_group_records_prepared_and_publish_rows() {
         assert_eq!(finished.policy, Policy::Met);
         // Its first pass resolved carol's inbox.
         assert_eq!(started.route_source, RouteSource::ResolvedInbox);
-        // The Welcome's size, as the transport sends it.
+        // The Welcome's size, as the transport sends it: an inline
+        // post-quantum tree takes it past 64 KiB.
+        let size_class = if marmot_session::is_post_quantum_ciphersuite_id(
+            alice.runtime.group_ciphersuite_id(&group).unwrap(),
+        ) {
+            EventSizeClass::From64To128Kib
+        } else {
+            EventSizeClass::Under64Kib
+        };
         assert!(sender.iter().any(|row| matches!(
             &row.fields().event,
             Event::WelcomeEventSize(event)
                 if event.outer_event_ref == observed
                     && event.op_id == prepared.op_id
-                    && event.event_size_class == EventSizeClass::Under64Kib
+                    && event.event_size_class == size_class
         )));
         // The generic publish rows of the Welcome are found with its group.
         let welcome_publishes = sender
@@ -1223,6 +1231,26 @@ struct Scenario {
     retained_welcome: Option<TransportMessage>,
 }
 
+/// The event id of `client`'s published KeyPackage in the suite its chats
+/// found at, the one an inviter consumes: `0x0020` on the shipped default.
+fn chat_key_package_event_id(client: &AppClient) -> [u8; 32] {
+    use cgka_traits::MaintenanceStorage as _;
+    let suite =
+        marmot_session::preferred_ciphersuite_ids(&client.runtime.supported_ciphersuite_ids())[0];
+    client
+        .app
+        .account_storage(&client.state.label)
+        .unwrap()
+        .key_package_lifecycle(suite)
+        .unwrap()
+        .unwrap()
+        .authored_event_id
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap()
+}
+
 impl Scenario {
     async fn new() -> Self {
         let relay = MockRelay::run().await.unwrap();
@@ -1245,16 +1273,7 @@ impl Scenario {
         let mut alice = alice_app.client("alice").await.unwrap();
         let mut bob = bob_app.client("bob").await.unwrap();
         bob.publish_key_package().await.unwrap();
-        let key_package_event_id: [u8; 32] = bob
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .authored_event_id
-            .unwrap()
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let key_package_event_id: [u8; 32] = chat_key_package_event_id(&bob);
         bob.audit_v5_probe = Some(probe());
         alice.audit_v5_probe = Some(probe_with_ids(0x33, 0x44));
         Self {
@@ -1400,13 +1419,20 @@ async fn recovery_inbox_audit_metrics() {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
+            // Bob's leaf key in the group's suite.
+            let bob_key = scenario
+                .bob
+                .runtime
+                .own_signature_key_for_ciphersuite(
+                    scenario.alice.runtime.group_ciphersuite_id(&group).unwrap(),
+                )
+                .unwrap();
             let request = GroupRecoveryMessage {
                 group_id: group,
                 request_id: [0x97; 32],
                 expires_at: now + 60,
                 body: GroupRecoveryBody::Request {
-                    device_key_hash: Sha256::digest(scenario.bob.runtime.own_signature_key())
-                        .into(),
+                    device_key_hash: Sha256::digest(bob_key).into(),
                 },
             };
             let path = scenario.alice.app.account_storage_path("alice");
@@ -1987,16 +2013,7 @@ async fn founding_preparation_matches_two_recipients_without_order_inference() {
         let carol_app = app(carol_dir.path(), &scenario._relay.url().await.to_string());
         let mut carol = carol_app.client("carol").await.unwrap();
         carol.publish_key_package().await.unwrap();
-        let carol_key_package_event_id: [u8; 32] = carol
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .authored_event_id
-            .unwrap()
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let carol_key_package_event_id: [u8; 32] = chat_key_package_event_id(&carol);
 
         let group = scenario
             .alice
@@ -2145,16 +2162,7 @@ async fn founding_preparation_records_every_device_of_one_account() {
         );
         let mut bob_second = bob_second_app.client("bob").await.unwrap();
         bob_second.publish_key_package().await.unwrap();
-        let second_key_package_event_id: [u8; 32] = bob_second
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .authored_event_id
-            .unwrap()
-            .as_slice()
-            .try_into()
-            .unwrap();
+        let second_key_package_event_id: [u8; 32] = chat_key_package_event_id(&bob_second);
 
         let group = scenario
             .alice

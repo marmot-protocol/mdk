@@ -374,6 +374,10 @@ fn app_with_shared_plane(
     deployment: MarmotDeployment,
     welcome_receive_policy: WelcomeReceivePolicy,
 ) -> MarmotApp {
+    // Classical pin: these tests read kind 442 Welcomes that carry their
+    // ratchet tree inline (the threshold below), which a `0x0020` Welcome
+    // never fits. Post-quantum groups' external-tree Welcomes are covered by
+    // `pq_creator_selection` and every chat test on the shipped default.
     let mut app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
@@ -383,7 +387,8 @@ fn app_with_shared_plane(
             .with_device_groups(true)
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true)
-            .with_welcome_receive_policy(welcome_receive_policy),
+            .with_welcome_receive_policy(welcome_receive_policy)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
     )
     .with_test_relay_client(relay.clone())
     .with_ratchet_tree_inline_threshold_for_test(65_536);

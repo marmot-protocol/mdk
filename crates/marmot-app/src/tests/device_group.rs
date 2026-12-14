@@ -2130,6 +2130,40 @@ fn current_ref(client: &AppClient) -> Option<String> {
         .map(hex::encode)
 }
 
+/// What a linked device's first maintenance pass publishes: the commit
+/// setting its tag signature key, the one announcing its fresh KeyPackage,
+/// then that KeyPackage, and one at the device group's suite when that is a
+/// secondary one, since the link consumed it.
+fn tag_key_then_key_packages(device: &AppClient, group: &GroupId) -> Vec<u64> {
+    let mut kinds = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE; 2];
+    kinds.push(30443);
+    if device.runtime.group_ciphersuite_id(group).unwrap() != cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        kinds.push(30443);
+    }
+    kinds
+}
+
+/// What a rotation publishes after its roster commit: the primary KeyPackage,
+/// then a fresh one for each secondary suite `device` has one out in, since
+/// inviters consume the strongest suite's (#3973).
+fn rotation_key_packages(device: &AppClient) -> Vec<u64> {
+    use cgka_traits::storage::MaintenanceStorage as _;
+    let storage = device.app.account_storage(&device.state.label).unwrap();
+    let secondaries = device
+        .runtime
+        .supported_ciphersuite_ids()
+        .into_iter()
+        .filter(|suite| *suite != cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .filter(|suite| {
+            storage
+                .key_package_lifecycle(*suite)
+                .unwrap()
+                .is_some_and(|lifecycle| lifecycle.authored_event_id.is_some())
+        })
+        .count();
+    vec![30443; 1 + secondaries]
+}
+
 /// The kinds published since `since`, in order.
 fn published_kinds(relay: &ScriptedPushRelayClient, since: usize) -> Vec<u64> {
     relay.published_events.lock().unwrap()[since..]
@@ -2162,6 +2196,8 @@ async fn a_key_package_is_announced_before_it_reaches_the_slot() {
     phone.run_due_maintenance().await.unwrap();
     assert!(published_kinds(&relay, phone_cursor).is_empty());
 
+    let mut expected = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE];
+    expected.extend(rotation_key_packages(&laptop));
     let rotated = laptop.rotate_key_package().await.unwrap();
     let rotated_ref = marmot_session::key_package_metadata(&rotated)
         .unwrap()
@@ -2169,7 +2205,7 @@ async fn a_key_package_is_announced_before_it_reaches_the_slot() {
     assert_eq!(current_ref(&laptop), Some(rotated_ref.clone()));
     assert_eq!(
         published_kinds(&relay, phone_cursor),
-        vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 30443],
+        expected,
         "the roster commit goes out before the KeyPackage"
     );
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
@@ -2220,9 +2256,10 @@ async fn a_key_package_waits_for_its_announcement() {
 
 /// A host publication that must send a fresh KeyPackage announces that one,
 /// not the current one, and sends it in the same call: here because the
-/// device group's Welcome consumed the laptop's KeyPackage. The laptop sets
-/// its tag signature key first, so the fresh one is tagged. The phone has
-/// already replaced its untagged one, so its current one still serves.
+/// laptop's tag signature key is still due, so its untagged current one goes
+/// stale with its first device-group Commit. The laptop sets that key first,
+/// so the fresh one is tagged. The phone has already replaced its untagged
+/// one, so its current one still serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_republish_that_needs_a_fresh_key_package_announces_that_one() {
     let (
@@ -2240,7 +2277,12 @@ async fn a_republish_that_needs_a_fresh_key_package_announces_that_one() {
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
     laptop.sync().await.unwrap();
     assert!(laptop.runtime.key_package_republish_falls_back().unwrap());
-    assert_fresh_publication_is_announced(&mut laptop, &relay, &group, 0, 1).await;
+    // The device group's Welcome consumed the laptop's KeyPackage at the
+    // group's suite; a secondary one is republished in the same call.
+    let republished = 1 + usize::from(
+        laptop.runtime.group_ciphersuite_id(&group).unwrap() != cgka_traits::DEFAULT_CIPHERSUITE_ID,
+    );
+    assert_fresh_publication_is_announced(&mut laptop, &relay, &group, 0, 1, republished).await;
     assert_eq!(
         key_package_claim(&laptop, &roster(&laptop, &group)),
         DeviceTagClaim::Device(slot_of(&laptop))
@@ -2249,14 +2291,16 @@ async fn a_republish_that_needs_a_fresh_key_package_announces_that_one() {
 }
 
 /// One host `publish_key_package` call commits the announcement of a fresh
-/// KeyPackage newer than `newer_than`, then publishes it, after
-/// `tag_key_commits` roster commits setting the device's tag signature key.
+/// KeyPackage newer than `newer_than`, then publishes it and any secondary
+/// ones, `key_packages` in all, after `tag_key_commits` roster commits
+/// setting the device's tag signature key.
 async fn assert_fresh_publication_is_announced(
     device: &mut AppClient,
     relay: &ScriptedPushRelayClient,
     group: &GroupId,
     newer_than: u64,
     tag_key_commits: usize,
+    key_packages: usize,
 ) {
     let previous = current_ref(device);
     let before = relay.published_events.lock().unwrap().len();
@@ -2278,7 +2322,7 @@ async fn assert_fresh_publication_is_announced(
             > newer_than
     );
     let mut kinds = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE; tag_key_commits + 1];
-    kinds.push(30443);
+    kinds.extend(std::iter::repeat_n(30443, key_packages));
     assert_eq!(published_kinds(relay, before), kinds);
 }
 
@@ -2524,11 +2568,7 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
     laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
         published_kinds(&relay, since),
-        vec![
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            30443
-        ],
+        tag_key_then_key_packages(&laptop, &group),
         "the key goes out before the KeyPackage's announcement"
     );
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
@@ -2579,8 +2619,16 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
         group,
     ) = linked_devices().await;
     let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
-    let phone_key = phone.runtime.history_public_key().unwrap();
-    let laptop_key = laptop.runtime.history_public_key().unwrap();
+    // History keys are the device group's suite's HPKE keys.
+    let suite = phone.runtime.group_ciphersuite_id(&group).unwrap();
+    let phone_key = phone
+        .runtime
+        .history_public_key_for_ciphersuite(suite)
+        .unwrap();
+    let laptop_key = laptop
+        .runtime
+        .history_public_key_for_ciphersuite(suite)
+        .unwrap();
     assert_ne!(phone_key, laptop_key);
     let founding = roster(&laptop, &group);
     assert_eq!(
@@ -2594,11 +2642,7 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
     laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
         published_kinds(&relay, since),
-        vec![
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            30443
-        ],
+        tag_key_then_key_packages(&laptop, &group),
         "the history key rides on the tag-key commit"
     );
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
@@ -2615,20 +2659,31 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
     let context = b"history for the laptop";
     let sealed = phone
         .runtime
-        .seal_history(
+        .seal_history_for_ciphersuite(
             roster(&phone, &group).devices[&laptop_slot]
                 .history_key
                 .as_deref()
                 .unwrap(),
             context,
             b"bundle",
+            suite,
         )
+        .unwrap()
         .unwrap();
     assert_eq!(
-        laptop.runtime.open_history(context, &sealed).unwrap(),
+        laptop
+            .runtime
+            .open_history_for_ciphersuite(context, &sealed, suite)
+            .unwrap(),
         Some(cgka_traits::SecretBytes::new(b"bundle".to_vec()))
     );
-    assert_eq!(phone.runtime.open_history(context, &sealed).unwrap(), None);
+    assert_eq!(
+        phone
+            .runtime
+            .open_history_for_ciphersuite(context, &sealed, suite)
+            .unwrap(),
+        None
+    );
 
     // The phone clears the laptop's key; the laptop's next announcement
     // writes it back.
@@ -2693,6 +2748,8 @@ async fn a_key_package_waits_for_the_tag_signature_key() {
     assert_eq!(current_ref(&laptop), current);
     assert!(!link_made(&laptop, &group, &laptop_slot));
 
+    let mut expected = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE; 2];
+    expected.extend(rotation_key_packages(&laptop));
     laptop.rotate_key_package().await.unwrap();
     assert!(link_made(&laptop, &group, &laptop_slot));
     assert_ne!(current_ref(&laptop), current);
@@ -2703,11 +2760,7 @@ async fn a_key_package_waits_for_the_tag_signature_key() {
     );
     assert_eq!(
         published_kinds(&relay, before),
-        vec![
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            30443
-        ],
+        expected,
         "the key goes out before the KeyPackage's announcement"
     );
 }
@@ -2748,9 +2801,9 @@ async fn an_untagged_staged_key_package_is_replaced_once_the_device_tags() {
 
 /// A refresh waiting for this device's first device-group commit (mdk#2628
 /// 3.1d, marmot#521) is held back like one waiting for its announcement: once
-/// the slot's publication is a week old it is overdue, though the current
-/// KeyPackage is announced. It clears once that commit makes the link and a
-/// tagged KeyPackage publishes.
+/// the slot's publication is a week old it is overdue, though the link
+/// announced the KeyPackage it consumed. It clears once that commit makes the
+/// link and a tagged KeyPackage publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
     let (
@@ -2759,6 +2812,7 @@ async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
             relay,
             laptop_app,
             mut laptop,
+            link,
             ..
         },
         group,
@@ -2766,7 +2820,11 @@ async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
     let laptop_slot = slot_of(&laptop);
     let _ = laptop.take_key_package_refresh_overdue_changed();
     age_publication(&laptop_app, 8);
-    assert_eq!(announced(&laptop, &group, &laptop), current_ref(&laptop));
+    // The link announced the KeyPackage it consumed.
+    assert_eq!(
+        announced(&laptop, &group, &laptop),
+        Some(link.key_package_ref_hex.clone())
+    );
     relay.reject_next_publish();
     laptop.run_due_maintenance().await.unwrap();
     assert!(!link_made(&laptop, &group, &laptop_slot));
@@ -3291,6 +3349,9 @@ pub(super) fn publish_paired_pq_key_package_events(
     (d_primary, d_s, pq_kp, pq_event_id, pq_kp_ref)
 }
 
+/// A classical-only phone (an old build's default, pinned here: the subject
+/// is a suite the phone does not operate) refuses a link to a `0x0020`
+/// KeyPackage without recording a device group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_device_group_refuses_unsupported_ciphersuite_without_creating_row() {
     let Devices {
@@ -3301,7 +3362,12 @@ async fn create_device_group_refuses_unsupported_ciphersuite_without_creating_ro
         mut phone,
         laptop: _,
         mut link,
-    } = phone_and_laptop().await;
+    } = phone_and_laptop_with(
+        device_group_config(MarmotDeployment::white_noise())
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
+        DEFAULT_CIPHERSUITE_ID,
+    )
+    .await;
     let (_d_primary, _d_s, _pq_kp, event_id, kp_ref) =
         publish_paired_pq_key_package_events(&phone_app, "alice", &relay, 0x99);
     link.key_package_event_id_hex = hex::encode(event_id);
@@ -3378,19 +3444,16 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
 
     let d_primary = slot_of(&laptop);
     let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
-    let pq_kp = laptop
-        .runtime
-        .session_mut()
-        .fresh_key_package_for_ciphersuite(PQ_SUITE)
-        .unwrap();
-    let (_pq_kp, pq_event_id, pq_kp_ref) = sign_and_publish_key_package_event(
-        &laptop_app,
-        "alice",
-        &relay,
-        pq_kp,
-        d_s,
-        unix_now_seconds(),
-    );
+    // The laptop published its 0x0020 KeyPackage in d_s beside its primary.
+    let pq_lifecycle = laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("the laptop published its 0x0020 KeyPackage");
+    assert_eq!(pq_lifecycle.stable_slot_id, hex::encode(d_s));
+    let pq_event_id = pq_lifecycle.authored_event_id.unwrap().as_slice().to_vec();
+    let pq_kp_ref = pq_lifecycle.current_key_package_ref.unwrap();
 
     // An unpaired 0x0020 slot with no matching canonical 0x0001 primary must
     // refuse device-group creation without persisting a row.

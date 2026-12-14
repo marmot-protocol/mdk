@@ -9552,6 +9552,14 @@ async fn concurrent_creates_coalesce() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+/// An event's `d` tag value, or empty.
+fn d_tag(tags: &[Vec<String>]) -> String {
+    tags.iter()
+        .find(|tag| tag.first().is_some_and(|name| name == "d"))
+        .and_then(|tag| tag.get(1).cloned())
+        .unwrap_or_default()
+}
+
 fn assert_network_setup(
     runtime: &MarmotAppRuntime,
     network: &Network,
@@ -9588,10 +9596,23 @@ fn assert_network_setup(
             .expect("network-ready setup must have an accepted inbox list");
         assert_eq!(result.relay_lists.nip65.created_at, relay_list.created_at);
         assert_eq!(result.relay_lists.inbox.created_at, inbox.created_at);
+        // The setup reports the primary (`0x0001`) KeyPackage; the
+        // post-quantum one goes to its derived slot.
+        let primary_slot = runtime
+            .accounts
+            .app
+            .account_storage(&result.account.label)
+            .unwrap()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap()
+            .stable_slot_id;
         let published = accepted
             .iter()
             .rfind(|event| {
-                event.kind == KEY_PACKAGE_KIND && event.pubkey == result.account.account_id_hex
+                event.kind == KEY_PACKAGE_KIND
+                    && event.pubkey == result.account.account_id_hex
+                    && d_tag(&event.tags) == primary_slot
             })
             .expect("network-ready setup must have an accepted KeyPackage");
         base64::Engine::decode(
@@ -11733,14 +11754,14 @@ async fn write_refused_key_package_surfaces_findings_and_recovers_after_relay_ed
             .actions
             .contains(&OnboardingAction::EditRelays)
     );
-    let first_kp_event_id = network
-        .attempts
-        .lock()
-        .iter()
-        .find(|event| event.kind == 30443)
-        .expect("initial KeyPackage attempt recorded")
-        .id
-        .clone();
+    let (first_kp_event_id, primary_slot) = {
+        let attempts = network.attempts.lock();
+        let first = attempts
+            .iter()
+            .find(|event| event.kind == 30443)
+            .expect("initial KeyPackage attempt recorded");
+        (first.id.clone(), d_tag(&first.tags))
+    };
 
     // User edits their NIP-65 write relays to a writable relay and approves.
     let proposed = setup
@@ -11781,7 +11802,8 @@ async fn write_refused_key_package_surfaces_findings_and_recovers_after_relay_ed
         .attempts
         .lock()
         .iter()
-        .filter(|event| event.kind == 30443)
+        // The primary slot's; the post-quantum slot has KeyPackages of its own.
+        .filter(|event| event.kind == 30443 && d_tag(&event.tags) == primary_slot)
         .cloned()
         .collect();
     assert!(kp_attempts.len() >= 2);

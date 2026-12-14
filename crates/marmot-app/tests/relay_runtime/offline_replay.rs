@@ -191,11 +191,22 @@ impl Drop for OfflineReplayRelay {
     }
 }
 
+/// The relay takes events as large as the operated relays do: its NIP-11
+/// document names no event size, and a Welcome into the six-sender group's
+/// seven post-quantum leaves (#3973) outgrows the size an unknown relay is
+/// trusted with, while this fixture serves no ratchet tree by reference.
 fn replay_app(root: &Path, url: &str, policy: marmot_app::CursorPersistence) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         root,
         url.to_owned(),
         MarmotAppConfig::white_noise()
+            .with_deployment(marmot_app::MarmotDeployment {
+                relay_event_limits: vec![marmot_app::RelayEventLimit {
+                    relay: url.to_owned(),
+                    max_event_bytes: 2 * 1024 * 1024,
+                }],
+                ..marmot_app::MarmotDeployment::white_noise()
+            })
             .with_allow_loopback_relay_endpoints(true)
             .with_cursor_persistence(policy),
     )

@@ -134,7 +134,7 @@ async fn a_create_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
             error,
             AppError::EventTooLarge {
                 artifact: OversizedArtifact::Welcome,
-                size_class: EventSizeClass::Under64Kib,
+                ..
             }
         ),
         "{error:?}"
@@ -233,7 +233,7 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
             error,
             AppError::EventTooLarge {
                 artifact: OversizedArtifact::Welcome,
-                size_class: EventSizeClass::Under64Kib,
+                ..
             }
         ),
         "{error:?}"
@@ -275,7 +275,12 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
     );
     let withdrawn = &welcome_rows[2]["event"];
     assert_eq!(withdrawn["reason"], "welcome_too_large");
-    assert_eq!(withdrawn["oversized_size_class"], "under_64_kib");
+    // The class is the measured Welcome's, which the founding suite sizes.
+    assert_eq!(
+        withdrawn["oversized_size_class"],
+        welcome_rows[1]["event"]["event_size_class"]
+    );
+    assert!(withdrawn["oversized_size_class"].is_string());
     assert!(
         welcome_rows
             .iter()
@@ -881,7 +886,6 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
                 intent_kind,
                 reason,
                 artifact: Some(OversizedArtifact::Welcome),
-                size_class: Some(EventSizeClass::Under64Kib),
                 ..
             }] if intent_kind == "invite" && reason == "event_too_large"
         ),

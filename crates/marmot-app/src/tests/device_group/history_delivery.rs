@@ -400,27 +400,22 @@ fn phone_named(devices: &Devices, label: &str) -> HistoryImportSource {
 pub(super) async fn add_laptop(devices: &mut Devices, chat: &GroupId) {
     let mut cursor = published_count(&devices.relay);
     let suite = devices.phone.runtime.group_ciphersuite_id(chat).unwrap();
+    // The laptop publishes as a host does, so its announcement moves the
+    // device group on; the phone invites the KeyPackage at the chat's suite.
     let key_package = if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
-        published_key_package(&mut devices.laptop, &devices.relay).await
-    } else {
-        let fresh = devices
-            .laptop
-            .runtime
-            .session_mut()
-            .fresh_key_package_for_ciphersuite(suite)
-            .unwrap();
-        let slot = cgka_traits::app_components::derive_suite_slot(&slot_of(&devices.laptop), suite);
-        let (mut key_package, event_id, _) = sign_and_publish_key_package_event(
-            &devices.laptop_app,
-            &devices.laptop.state.label,
+        crate::tests::canonical_membership::published_primary_key_package(
+            &mut devices.laptop,
             &devices.relay,
-            fresh,
-            slot,
-            unix_now_seconds(),
+        )
+        .await
+    } else {
+        let key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
+        assert_eq!(
+            marmot_session::key_package_metadata(&key_package)
+                .unwrap()
+                .ciphersuite,
+            suite
         );
-        key_package.source = Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(event_id.to_vec()),
-        });
         key_package
     };
     let effects = devices
@@ -664,6 +659,14 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
     let chat_hex = hex::encode(chat.as_slice());
     let first = send_text(&mut devices.phone, &chat, "before the laptop").await;
     add_laptop(&mut devices, &chat).await;
+    if devices.phone.runtime.group_ciphersuite_id(&chat).unwrap()
+        != cgka_traits::DEFAULT_CIPHERSUITE_ID
+    {
+        // Only the primary KeyPackage is announced in the device group, so
+        // the replacement of a consumed post-quantum one moves nothing: a
+        // rotation does.
+        devices.laptop.rotate_key_package().await.unwrap();
+    }
     let laptop_storage = storage(&devices.laptop_app);
     assert!(
         laptop_storage
@@ -671,7 +674,7 @@ async fn the_device_that_adds_a_sibling_to_a_chat_sends_it_the_history() {
             .unwrap()
             .is_none()
     );
-    // The laptop's second KeyPackage moved the device group on, and the phone
+    // The laptop's announced KeyPackage moved the device group on, and the phone
     // sends before it takes that commit: the laptop reads who sent the
     // delivery at the delivery's epoch, not its own later one.
     assert!(

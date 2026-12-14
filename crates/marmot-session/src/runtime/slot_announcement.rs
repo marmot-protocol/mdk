@@ -14,7 +14,7 @@
 use cgka_traits::engine::SendIntent;
 use cgka_traits::{DEFAULT_CIPHERSUITE_ID, GroupId, Timestamp, TransportAdapter};
 
-use super::device_roster::{DeviceRosterEdit, DeviceRosterEditBlocked};
+use super::device_roster::DeviceRosterEdit;
 use super::{AccountDeviceEffects, AccountDeviceRuntime, TRACE_TARGET};
 use crate::error::{AccountError, AccountResult};
 use crate::key_package::KeyPackagePublisher;
@@ -312,10 +312,10 @@ where
                 );
                 Ok(*effects)
             }
-            DeviceRosterEdit::Unchanged
-            | DeviceRosterEdit::Blocked(DeviceRosterEditBlocked::Busy) => {
-                Ok(AccountDeviceEffects::default())
-            }
+            DeviceRosterEdit::Unchanged => Ok(AccountDeviceEffects::default()),
+            // A busy device group, such as one whose convergence is pending,
+            // can hold the announcement for minutes: say so too, beside the
+            // blocker `edit_device_roster_entry` names (mdk#3973).
             DeviceRosterEdit::Blocked(blocked) => {
                 tracing::debug!(
                     target: TRACE_TARGET,

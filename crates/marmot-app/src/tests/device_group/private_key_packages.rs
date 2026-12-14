@@ -3636,26 +3636,14 @@ async fn pq_tagging_devices() -> (Devices, GroupId) {
     let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
     let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
     boxed(|| published_key_package(&mut phone, &relay)).await;
-    boxed(|| published_key_package(&mut laptop, &relay)).await;
-
-    let d_primary = slot(&laptop);
-    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
-    let pq_kp = laptop
-        .runtime
-        .session_mut()
-        .fresh_key_package_for_ciphersuite(PQ_SUITE)
-        .unwrap();
-    let (_pq_kp, pq_event_id, pq_kp_ref) = sign_and_publish_key_package_event(
-        &laptop_app,
-        "alice",
-        &relay,
-        pq_kp,
-        d_s,
-        unix_now_seconds(),
-    );
+    // The laptop's own `0x0020` KeyPackage, which it publishes beside its
+    // primary one: another under its suite slot would race it for the slot.
+    let pq_kp = boxed(|| published_key_package(&mut laptop, &relay)).await;
+    let pq_meta = marmot_session::key_package_metadata(&pq_kp).unwrap();
+    assert_eq!(pq_meta.ciphersuite, PQ_SUITE);
     let link = ConfirmedDeviceLink {
-        key_package_event_id_hex: hex::encode(pq_event_id),
-        key_package_ref_hex: hex::encode(pq_kp_ref),
+        key_package_event_id_hex: hex::encode(&pq_kp.source.as_ref().unwrap().event_id),
+        key_package_ref_hex: pq_meta.key_package_ref_hex,
         device_group_id: GroupId::new(vec![0x5c; 16]),
         welcome_sender_key: phone
             .runtime
@@ -4091,14 +4079,12 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
                 phone_config(&[cgka_traits::DEFAULT_CIPHERSUITE_ID]),
             )
             .with_test_relay_client(relay.clone());
+            // Classical pin: the laptop is the classical-only sibling (an
+            // older build) this test is about.
             let laptop_app = MarmotApp::with_relay_and_config(
                 dirs[1].path(),
                 "wss://relay.example",
-                MarmotAppConfig::white_noise()
-                    .with_dev_settlement_quiescence_ms(0)
-                    .with_dev_scheduled_convergence_delay_ms(0)
-                    .with_device_groups(true)
-                    .with_allow_loopback_blob_endpoints(true),
+                phone_config(&[cgka_traits::DEFAULT_CIPHERSUITE_ID]),
             )
             .with_test_relay_client(relay.clone());
             for app in [&phone_app, &laptop_app] {

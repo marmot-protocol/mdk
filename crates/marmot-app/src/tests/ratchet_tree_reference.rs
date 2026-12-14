@@ -245,7 +245,7 @@ fn publish_kp_with_source<'a>(
     client: &'a mut AppClient,
     relay: &'a ScriptedPushRelayClient,
 ) -> impl std::future::Future<Output = KeyPackage> + 'a {
-    super::canonical_membership::published_key_package(client, relay)
+    super::published_key_package(client, relay)
 }
 
 fn insert_non_last_resort_kp<'a>(
@@ -904,8 +904,14 @@ async fn external_ratchet_tree_welcome_joins_and_exchanges_messages_through_runt
         alice_mls.ciphersuite().signature_algorithm(),
     )
     .unwrap();
+    // A provider signer signs in any suite, ML-DSA-44 included.
+    let crypto = cgka_engine::provider::new_crypto();
     let mls_out = alice_mls
-        .create_message(&alice_provider, &alice_signer, &reply_payload)
+        .create_message(
+            &alice_provider,
+            &alice_signer.signer(&crypto),
+            &reply_payload,
+        )
         .unwrap();
     let wrapped = peeler
         .wrap_group_message(

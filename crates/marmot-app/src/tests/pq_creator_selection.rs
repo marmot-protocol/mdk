@@ -715,7 +715,10 @@ mod pq_suite_selection {
         let pq_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        let classical_cfg = MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0);
+        // Classical pin: the classical-only peer this test mixes in.
+        let classical_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         let alice_app =
             MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
@@ -1283,7 +1286,10 @@ mod pq_suite_selection {
         let pq_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        let classical_cfg = MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0);
+        // Classical pin: the classical-only peer this test mixes in.
+        let classical_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         let alice_app =
             MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", pq_cfg.clone())
@@ -1373,7 +1379,10 @@ mod pq_suite_selection {
         let pq_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        let classical_cfg = MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0);
+        // Classical pin: the classical-only peer this test mixes in.
+        let classical_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         let alice_app = MarmotApp::with_relay_and_config(
             alice_dir.path(),
@@ -1473,7 +1482,10 @@ mod pq_suite_selection {
         let carol_app = MarmotApp::with_relay_and_config(
             carol_dir.path(),
             "wss://relay.example",
-            MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+            // Classical pin: a classical-only peer.
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         )
         .with_test_relay_client(relay.clone());
 
@@ -1894,7 +1906,10 @@ mod pq_suite_selection {
         let bob_d2_app = MarmotApp::with_relay_and_config(
             bob_d2_dir.path(),
             "wss://relay.example",
-            MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+            // Classical pin: a classical-only peer.
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         )
         .with_test_relay_client(relay.clone());
         remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
@@ -2029,7 +2044,10 @@ mod pq_suite_selection {
         let carol_app = MarmotApp::with_relay_and_config(
             carol_dir.path(),
             PRIMARY_RELAY,
-            MarmotAppConfig::default().with_dev_settlement_quiescence_ms(0),
+            // Classical pin: a classical-only peer.
+            MarmotAppConfig::default()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         )
         .with_test_relay_client(relay.clone());
 
@@ -2341,10 +2359,12 @@ mod linked_sibling_selection {
             .with_allow_loopback_blob_endpoints(true)
             .with_device_groups(true)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
+        // Classical pin: the classical linked sibling this test is about.
         let classical_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true);
+            .with_device_groups(true)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         // d1 founds the classical device group before it enables
         // post-quantum: a post-quantum device founds none (mdk#4237).
