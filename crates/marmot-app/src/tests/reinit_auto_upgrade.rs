@@ -75,7 +75,6 @@ async fn configured_tiers_reach_the_account_runtime() {
 
 /// With the gate on, a device advertises `0x8010`, which every leaf of a
 /// group needs before an admin asks it for upgrade offers.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn a_device_configured_for_a_post_quantum_suite_advertises_the_reinit_component() {
     let dir = tempfile::tempdir().unwrap();

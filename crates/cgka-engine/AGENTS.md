@@ -97,7 +97,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `conformance_snapshot.rs` | Feature `test-conformance-snapshot` only: privacy-safe canonical-state and aggregate pending-work projections for the simulator. Structural progress counts completed distinct-context attempts; terminal equality excludes device-local authorship metadata. Never feeds protocol selection or production telemetry |
 | `test_crash_hooks.rs` | Feature `test-crash-hooks` only: subprocess pause points selected by `MDK_CGKA_TEST_CRASH_POINT` |
 
-Features (`Cargo.toml`): `pq-ciphersuites-experimental` is a default feature since `#3973`: every build that depends on the engine (bindings, CLI, `wn-agent`, WASM) operates the `draft-08` `0x0020` suite next to `0x0001`, and `default-features = false` leaves a classical-only engine that no shipped artifact uses. The `marmot-session`, `marmot-app` and simulator features of that name only turn on their PQ-gated tests; `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only and production/app consumers must not enable them. Device-group support has no feature: every build may advertise the adopted roster.
+Features (`Cargo.toml`): `pq-ciphersuites-experimental` is a default feature since `#3973`: every build that depends on the engine (bindings, CLI, `wn-agent`, WASM) operates the `draft-08` `0x0020` suite next to `0x0001`, and `default-features = false` leaves a classical-only engine that no shipped artifact uses. The `marmot-session`, `marmot-app` and simulator features of that name are backwards-compatible forwarding no-ops (their PQ tests run unconditionally); `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only and production/app consumers must not enable them. Device-group support has no feature: every build may advertise the adopted roster.
 
 ## Design deviations
 
@@ -743,7 +743,7 @@ Deliberately deferred: **H2** (AAD-binding transport wraps to group_id + epoch) 
 cargo test -p cgka-engine
 cargo test -p cgka-engine --features test-policy-overrides   # suites that install custom policies
 just test-convergence-policy-pin                            # default-build v1 policy pin; never with overrides
-just test-pq-ciphersuites-experimental                      # engine, session and app suites with the PQ feature on
+just check-engine-no-default-features                       # classical-only engine build without default features
 ```
 
 For convergence, delivery, branch-selection, group-data, or multi-client changes, also run the simulator's Canary smoke

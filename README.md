@@ -193,9 +193,8 @@ outside the shell on those hosts, or install the client through Nix on the host.
 </details>
 
 ```sh
-just fast-ci                         # formatting, static gates, CI's two clippy passes, pin & PQ tests
+just fast-ci                         # formatting, static gates, CI's two clippy passes, classical-engine check & pin tests
 cargo test -p <crate>                # targeted tests for the crate you changed
-just test-pq-ciphersuites-experimental # engine, session and app suites with the PQ feature on (#4233)
 just ci                              # full local parity with GitHub CI (slow)
 ```
 

@@ -381,7 +381,6 @@ async fn a_device_that_never_published_withdraws_nothing() {
     assert_eq!(publisher.publications.publications().len(), 1);
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn sign_out_withdraws_primary_and_derived_secondary_slots() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -419,7 +418,6 @@ async fn sign_out_withdraws_primary_and_derived_secondary_slots() {
     assert_eq!(withdrawn_slots, vec![primary_slot, expected_secondary]);
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn removed_device_withdrawal_covers_primary_supported_and_extra_secondary_slots() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;

@@ -2463,7 +2463,6 @@ async fn maintenance_wakes_the_key_package_catch_up_only_when_its_answer_changes
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq_sign_ins {
     use super::*;
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;

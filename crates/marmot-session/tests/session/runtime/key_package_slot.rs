@@ -2163,7 +2163,6 @@ async fn default_runtime_publishes_only_primary_0x0001_slot() {
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn secondary_slot_publication_waits_for_primary_and_device_group_self_update_then_publishes_independently()
  {
@@ -2424,7 +2423,6 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     let _ = &publisher;
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expired_material() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -2628,7 +2626,6 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces_republish_if_reenabled() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -2820,7 +2817,6 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
     assert!(pq_reenabled.slot_withdrawal_pending_at.is_none());
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_reenable() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;

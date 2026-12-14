@@ -619,21 +619,26 @@ class MergeGatePolicyTests(unittest.TestCase):
         self.assertEqual(sorted(needs),
                          sorted(jobs - {"archive-layout-experiment", "required-ci"}))
 
-    def test_pq_job_runs_the_justfile_pq_suites_unfiltered(self):
-        # mdk#4233: name filters let gated PQ tests go unrun; CI and `just
-        # test-pq-ciphersuites-experimental` share one feature list and filter.
+    def test_pq_tests_run_unconditionally_and_engine_no_default_features_is_checked(self):
+        # PQ ciphersuites are default in cgka-engine (#3973), so downstream
+        # crates must not gate tests on `pq-ciphersuites-experimental`, the
+        # redundant `pq-ciphersuites` CI job stays retired, and CI/Justfile
+        # verify `cgka-engine --no-default-features --all-targets`.
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         justfile = (ROOT / "Justfile").read_text()
-        features = re.search(r'(?m)^pq-test-features := "([^"]+)"$', justfile).group(1)
-        simulator = re.search(r'(?m)^pq-simulator-filter := "([^"]+)"$', justfile).group(1)
-        job = workflow.split("\n  pq-ciphersuites:\n", 1)[1].split("\n  rust-test-build:\n", 1)[0]
-        suites = job.split("- name: Run experimental PQ ciphersuites tests\n", 1)[1].split("\n      - name:", 1)[0]
-        # Full runs only: warm master pushes refresh caches, and Canary saves this job's.
-        self.assertIn("    if: needs.changes.outputs.ci_mode == 'full'\n", job)
-        self.assertIn(f"--features {features}\n", suites)
-        self.assertNotIn("-E ", suites)
-        self.assertIn(f"-E '{simulator}'", job)
-        self.assertIn("{{pq-test-features}}", justfile.split("\ntest-pq-ciphersuites-experimental:\n", 1)[1])
+        self.assertNotIn("\n  pq-ciphersuites:\n", workflow)
+        check_cmd = "cargo check -p cgka-engine --no-default-features --all-targets --locked"
+        clippy_job = workflow.split("\n  rust-clippy:\n", 1)[1].split("\n  c-smoke:\n", 1)[0]
+        self.assertIn(check_cmd, clippy_job)
+        self.assertIn(check_cmd, justfile.split("\ncheck-engine-no-default-features:\n", 1)[1])
+
+        pq_cfg = re.compile(r"#!?\[cfg(?:_attr)?\([^]]*pq-ciphersuites-experimental")
+        for crate_dir in ("crates/marmot-session", "crates/marmot-app", "crates/cgka-conformance-simulator"):
+            for rs_file in (ROOT / crate_dir).rglob("*.rs"):
+                self.assertIsNone(
+                    pq_cfg.search(rs_file.read_text()),
+                    f"{rs_file.relative_to(ROOT)} must not gate tests on pq-ciphersuites-experimental",
+                )
 
     def test_full_runs_use_nextest_profiles_without_a_default_filter(self):
         profiles = tomllib.loads((ROOT / ".config/nextest.toml").read_text())["profile"]

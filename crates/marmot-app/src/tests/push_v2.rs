@@ -1931,7 +1931,6 @@ async fn push_v2_deployment_key_reaches_v2_only_groups_and_a_pinned_key_wins() {
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_v2_pq_ciphersuite_enforces_strict_anti_downgrade() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;

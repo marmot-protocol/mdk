@@ -1198,7 +1198,6 @@ async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversatio
 /// `0x0020` chat; the device group itself is not in the backup. A laptop in
 /// that device group, added to the chat, restores the chat's history from the
 /// words and keeps messaging there in both directions.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pq_backup_restores_a_pq_chat_and_the_restored_device_keeps_messaging() {
     const PQ_SUITE: u16 = 0x0020;

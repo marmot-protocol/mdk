@@ -37,7 +37,6 @@ mod peer_pq_keys;
 mod pq_creator_selection;
 mod pq_push_v2_readiness;
 mod pq_welcome;
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq_wire_sizes;
 mod publication_progress;
 #[cfg(feature = "test-policy-overrides")]
@@ -9051,7 +9050,6 @@ pub(crate) fn link_sender_key(creator: &AppClient, key_package: &KeyPackage) -> 
         .unwrap()
 }
 
-#[cfg(feature = "test-policy-overrides")]
 /// Seed the explicit kind-10050 state normally established by account setup.
 /// Give `label` in `to` the post-quantum account key it holds in `from`, as
 /// linking the two devices over a post-quantum device group leaves them

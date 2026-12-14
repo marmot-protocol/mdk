@@ -120,7 +120,6 @@ async fn dual_proof_group_keeps_0x8009_for_push_v1_and_can_enable_0x8011() {
 /// mdk#4235: a post-quantum group is push-v2-only whatever it requires, so a
 /// create on `0x0020` among dual-proof members is not pinned to `{0x8009}`
 /// and takes the engine default, `{0x8011}`.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_post_quantum_group_between_dual_proof_members_requires_0x8011() {
     const PQ_SUITE: u16 = 0x0020;

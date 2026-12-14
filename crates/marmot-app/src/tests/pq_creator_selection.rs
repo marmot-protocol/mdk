@@ -176,7 +176,6 @@ async fn opening_after_an_upgrade_to_post_quantum_publishes_the_post_quantum_key
     assert!(pq.current_key_package.is_some() && pq.authored_event_id.is_some());
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq_suite_selection {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{Arc, Mutex};
@@ -2254,10 +2253,7 @@ mod pq_suite_selection {
     }
 }
 
-#[cfg(all(
-    feature = "test-policy-overrides",
-    feature = "pq-ciphersuites-experimental"
-))]
+#[cfg(feature = "test-policy-overrides")]
 mod linked_sibling_selection {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 

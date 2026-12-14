@@ -2749,7 +2749,6 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
     assert_eq!(wl_storage.stored_key_package_bundles().unwrap().len(), 2);
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
     use cgka_engine::{EngineBuilder, OsEntropy};
@@ -3280,7 +3279,6 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
 /// Bob and `synthetic_members` bare engines is built and moved through Phase 1
 /// with an engine on her app's storage. The bare engines stand in for the
 /// other members and only answer the `kind 462`.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 struct OwedPqReInitPhase2 {
     blossom: LocalBlossomServer,
     relay: Arc<ScriptedPushRelayClient>,
@@ -3292,10 +3290,8 @@ struct OwedPqReInitPhase2 {
     phase1: cgka_traits::transport::TransportMessage,
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 const OWED_PHASE2_PQ_SUITE_ID: u16 = 0x0020;
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 fn owed_pq_reinit_phase2(
     synthetic_members: usize,
 ) -> impl std::future::Future<Output = OwedPqReInitPhase2> {
@@ -3303,7 +3299,6 @@ fn owed_pq_reinit_phase2(
 }
 
 /// [`owed_pq_reinit_phase2`]'s body, which callers await boxed.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInitPhase2 {
     use cgka_engine::{EngineBuilder, OsEntropy};
     use cgka_traits::CgkaEngine as _;
@@ -3551,7 +3546,6 @@ async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInit
 /// inline successor Welcome passes 64 KiB runs in the creator app's
 /// maintenance and puts `G_new`'s ratchet tree on Blossom, and a member's app
 /// joins `G_new` by fetching it. 24 bare engines make the Welcome that large.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_blossom_and_a_member_joins()
  {
@@ -3647,7 +3641,6 @@ async fn pq_reinit_phase2_over_the_unknown_relay_floor_uploads_the_tree_to_bloss
 /// next sync rather than only on reopen, so it does not stay on the
 /// predecessor chat, whose sends now fail. The successor's founding
 /// invitation decision, the first write of its projection, fails once.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_successor_projection_after_phase_2_is_retried_without_reopening() {
     let owed = owed_pq_reinit_phase2(0).await;

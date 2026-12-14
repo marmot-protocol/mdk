@@ -5,7 +5,7 @@
 //! archive, read markers, unread counts, moderation & encrypted media origin secrets),
 //! legacy `group_id_hex` resolution across runtime/client/subscription/window
 //! boundaries, `ReadState` responsiveness under held SQLite locks, stale queued
-//! submission rejection, and (under `pq-ciphersuites-experimental`) full
+//! submission rejection, and full
 //! cryptographic `0x0001 -> 0x0020` `ReInit` with sibling auto-accept and push
 //! rotation.
 
@@ -2604,7 +2604,6 @@ async fn reinit_media_download_named_by_head_opens_with_the_hop_that_sent_the_fi
     }
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq_e2e {
     use super::*;
     use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE, EngineBuilder};

@@ -191,6 +191,13 @@ pub(crate) struct PqWireSizesFixture {
     /// A linked device's KeyPackage: [`Measured::key_package_bytes`] plus its
     /// ML-DSA-44 device tag, checked by
     /// `device_pairing::account_pq_seed::post_quantum::a_linked_pq_device_key_package_fits_a_recovery_grant`.
+    #[cfg_attr(
+        not(feature = "test-policy-overrides"),
+        expect(
+            dead_code,
+            reason = "read by device_pairing::account_pq_seed under test-policy-overrides"
+        )
+    )]
     pub tagged_key_package_bytes: usize,
     #[serde(flatten)]
     measured: Measured,

@@ -23,7 +23,7 @@ test-conformance-snapshot = []
 # build that depends on this crate (bindings, CLI, wn-agent, WASM) operates and publishes it next
 # to 0x0001. `default-features = false` builds a classical-only engine, which no shipped artifact
 # uses; it treats a sibling's 0x0020 KeyPackage slot as retired. The marmot-session, marmot-app
-# and simulator features of the same name now only turn on their PQ-gated tests.
+# and simulator features of the same name are backwards-compatible forwarding no-ops.
 pq-ciphersuites-experimental = [
   "openmls/draft-ietf-mls-pq-ciphersuites",
   "openmls_rust_crypto/draft-ietf-mls-pq-ciphersuites",

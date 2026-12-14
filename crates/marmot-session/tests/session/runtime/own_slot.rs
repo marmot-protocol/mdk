@@ -22,7 +22,6 @@ impl DeletingKeyPackages {
         self.deletions.lock().unwrap().clone()
     }
 
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     fn slot_withdrawals(&self) -> Vec<KeyPackageSlotWithdrawal> {
         self.slot_withdrawals.lock().unwrap().clone()
     }
@@ -506,7 +505,6 @@ where
     runtime.key_package_maintenance_status().unwrap()
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test]
 async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondary_slot() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -629,7 +627,6 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 fn pub_disabled_slots(publisher: &DeletingKeyPackages) -> Vec<String> {
     publisher
         .slot_withdrawals()

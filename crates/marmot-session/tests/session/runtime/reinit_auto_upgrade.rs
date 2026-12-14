@@ -7,10 +7,6 @@
 // ciphersuite the device is configured for, so the default `[0x0001]` (the
 // #3973 rollout gate) upgrades nothing.
 
-//
-// The suites need the `pq-ciphersuites-experimental` feature; `just
-// test-pq-ciphersuites-experimental` runs this module.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod reinit_auto_upgrade {
     use super::*;
 

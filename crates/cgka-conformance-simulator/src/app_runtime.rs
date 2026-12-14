@@ -1219,7 +1219,7 @@ impl AppRuntimeHarness {
     /// `0x0001`, the #3973 rollout gate on, with the automatic `ReInit`
     /// upgrade on for `tiers` (mdk#3976). Later reopens keep both. A fresh
     /// runtime reads every group's upgrade readiness on its first
-    /// maintenance pass. Needs `pq-ciphersuites-experimental`.
+    /// maintenance pass.
     pub async fn reopen_post_quantum(
         &mut self,
         client: &str,
