@@ -2,8 +2,8 @@
 
 MDK is the Rust implementation of [Marmot](https://github.com/marmot-protocol/marmot), an end-to-end encrypted group
 messaging protocol built on [MLS (RFC 9420)](https://www.rfc-editor.org/rfc/rfc9420) with Nostr identity. It powers
-White Noise: the protocol engine, encrypted storage, Nostr transport, the app runtime behind the mobile bindings, the
-`wn` command-line app, and the `wn-agent` connector that brings AI agents into encrypted chats.
+White Noise: the protocol engine, encrypted storage, Nostr transport, the app runtime behind the mobile bindings, and the
+`wn` command-line app. AI agent integrations live in [Marmot Agents](https://github.com/marmot-protocol/marmot-agents).
 
 The protocol specification lives in [marmot-protocol/marmot](https://github.com/marmot-protocol/marmot). This repository
 holds the implementation, its architecture notes, conformance tests, formal models, and release tooling.
@@ -25,8 +25,7 @@ holds the implementation, its architecture notes, conformance tests, formal mode
 
 | I want to… | Start here |
 | --- | --- |
-| Talk to Hermes, OpenClaw, Claude Code, Codex, OpenCode, Pi, or Goose from White Noise | [White Noise + Agents quickstart](integrations/README.md) |
-| Write your own bot or client against `wn-agent` | [Build your own client](integrations/custom-client.md) |
+| Talk to AI agents over Marmot / White Noise | [Marmot Agents](https://github.com/marmot-protocol/marmot-agents) |
 | Use White Noise from a terminal (CLI, daemon) | [`wn` guide](crates/cli/README.md) |
 | Integrate MDK into an iOS, macOS, or Android app | [MarmotKit integration guide](crates/marmot-uniffi/README.md) |
 | Integrate from C or another raw-FFI host | [C ABI guide](crates/marmot-c/README.md) |
@@ -39,25 +38,9 @@ holds the implementation, its architecture notes, conformance tests, formal mode
 
 ## Chat with an AI agent
 
-`wn-agent` gives an agent runtime its own White Noise identity and bridges encrypted Marmot chats to it over a local
-control socket (same-user by default, optional bearer token). You invite the agent from White Noise on your phone like any other contact; only accounts
-you allowlist can invite or message it.
-
-| Runtime | Connector | Docs |
-| --- | --- | --- |
-| Hermes | Gateway plugin | [integrations/hermes](integrations/hermes/marmot/README.md) |
-| OpenClaw | Channel plugin | [integrations/openclaw](integrations/openclaw/marmot/README.md) |
-| Claude Code | Terminal harness | [integrations/claude](integrations/claude/marmot/README.md) |
-| Codex | Terminal harness | [integrations/codex](integrations/codex/marmot/README.md) |
-| OpenCode | Terminal harness | [integrations/opencode](integrations/opencode/marmot/README.md) |
-| Pi | Terminal harness | [integrations/pi](integrations/pi/marmot/README.md) |
-| Goose | Terminal harness | [integrations/goose](integrations/goose/marmot/README.md) |
-| Your own client | `wn-agent` only | [Build your own client](integrations/custom-client.md) |
-
-The [quickstart](integrations/README.md) installs a checksum-verified release on macOS or Linux and gets you to a first
-encrypted chat. For how connectors share one machine, identities, and allowlists, see
-[How the connectors fit together](integrations/README.md#how-the-connectors-fit-together). The connector daemon itself is documented in
-[`crates/agent-connector`](crates/agent-connector/README.md).
+AI agent connectors and runtime integrations (formerly `wn-agent` and `integrations/` in this repository) have moved to
+[Marmot Agents](https://github.com/marmot-protocol/marmot-agents). Previous `wn-agent-v*` releases remain archived on
+this repository's GitHub Releases page for historical reference.
 
 ## The `wn` command-line app
 
@@ -103,8 +86,8 @@ MDK separates the protocol engine from storage, transport, and application conce
 and reasoned about on its own:
 
 ```text
- apps (MarmotKit / C)    wn CLI · wnd          wn-agent ──► agent runtimes
-            └────────────────┬─────┴──────────────┘
+ apps (MarmotKit / C)        wn CLI · wnd
+            └──────────────────────┘
                      marmot-app        multi-account runtime, projections
                      marmot-session    account-device runtime over one encrypted session
                      cgka-engine       OpenMLS group state machine + commit convergence
@@ -166,10 +149,6 @@ still land on the same epoch and group state. The engine — not relay order or 
 | | [`marmot-uniffi-macros`](crates/marmot-uniffi-macros/README.md) | Runs MarmotKit's async exports on its own Tokio runtime |
 | | [`marmot-c`](crates/marmot-c/README.md) | C ABI bindings |
 | Front ends | [`cli`](crates/cli/README.md) (`wn-cli`) | `wn` and `wnd` |
-| Agents | [`agent-connector`](crates/agent-connector/README.md) | The `wn-agent` connector daemon and its `doctor` setup check |
-| | [`agent-control`](crates/agent-control/README.md) | Agent control protocol messages and framing |
-| | [`integrations/`](integrations/README.md) | Per-runtime plugins and terminal harnesses |
-| | [`terminal-harness`](integrations/terminal-harness/README.md) | Shared runtime of the terminal-agent harnesses |
 | Verification | [`cgka-conformance-simulator`](crates/cgka-conformance-simulator/README.md) | Multi-client scenarios, vectors, chaos, property tests |
 | | [`convergence-campaign-runner`](crates/convergence-campaign-runner/README.md) | Distributed container/VM campaigns |
 | | [`marmot-fuzz`](fuzz/README.md) | Bounded parser fuzzing harnesses, synthetic corpora, and triage CLI |
@@ -229,7 +208,7 @@ pull requests, read-only org members, and `ci:full` / manual runs execute the
 full `ci.yml` matrix on GitHub-hosted runners: workspace clippy, WASM build,
 Android arm64-v8a cross-check, every workspace test with the `ci` nextest
 profile, the CLI and relay end-to-end suites, simulator lanes, C bindings, iOS
-clippy, Windows filesystem contracts, Tamarin, Hermes and installer checks.
+clippy, Windows filesystem contracts, and Tamarin checks.
 `Required CI` must pass before a change lands. Post-merge `Canary` verification
 runs continuously on `master` (bare-metal Linux Canary advances the protected
 `canary` branch; hourly `.github/workflows/canary.yml` runs the 6-shard full
@@ -324,7 +303,7 @@ Notes:
 ## Releases
 
 MDK versions the whole workspace as one compatibility cohort and publishes separate artifact tracks from the same
-commit: the source snapshot (`v<version>`), the `wn-agent` connector (`wn-agent-v<version>`), MarmotKit bindings
+commit: the source snapshot (`v<version>`), MarmotKit bindings
 (`marmotkit-v<version>`), and the C bindings (`marmotc-v<version>`). The [release guide](release.md) is the checklist;
 per-release notes live in [`docs/release/`](docs/release/).
 
@@ -333,7 +312,7 @@ The root and crate `CHANGELOG.md` files list changes by release. Changes not yet
 them into `CHANGELOG.md` with `just changelog-release <version>`; `just changelog-gate` checks them.
 
 SemVer Release Candidates such as `marmotkit-v0.20.0-rc.1` are built every day from the verified `canary` branch tip
-once `simulator-nightly`, `convergence-hardening`, and all three tracks pass, publishing `rc/latest.json` and
+once `simulator-nightly`, `convergence-hardening`, and both binding tracks pass, publishing `rc/latest.json` and
 `rc/signature_delta.json` on `rc-meta`. Promote a verified RC to a formal Stable cohort with
 `just promote-rc <rc-version>`. See [daily release candidates](release.md#daily-release-candidates).
 

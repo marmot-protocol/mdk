@@ -14,8 +14,7 @@ name: CI
 # caches only when a rust-cache input changes.
 #
 # GitHub evicts the least recently used caches once a repository passes 10 GB,
-# so that budget holds only the caches saved here and the wn-agent darwin
-# builds, which wait for the shared macOS runners. Other workflows build without
+# so that budget holds only the caches saved here. Other workflows build without
 # a cache or restore one of these with `save-if: false`;
 # scripts/test_ci_workflow_policy.py checks it.
 on:
@@ -101,8 +100,6 @@ jobs:
       run_conformance: ${{ steps.classify.outputs.run_conformance }}
       run_ios: ${{ steps.classify.outputs.run_ios }}
       run_formal: ${{ steps.classify.outputs.run_formal }}
-      run_hermes: ${{ steps.classify.outputs.run_hermes }}
-      run_installers: ${{ steps.classify.outputs.run_installers }}
       apple_opt_in: ${{ steps.labels.outputs.apple_opt_in }}
       tree_fix_opt_in: ${{ steps.labels.outputs.tree_fix_opt_in }}
       tree_state: ${{ steps.tree_state.outputs.tree_state }}
@@ -448,9 +445,6 @@ jobs:
       - name: MarmotKit release-profile gate
         run: python3 crates/marmot-uniffi/test-release-profile.py
 
-      - name: Agent install documentation gate
-        run: ./scripts/check_agent_install_docs.sh
-
       - name: Public app campaign contract
         run: python3 -m unittest discover -s scripts/tests -p 'test_app_stack_campaign.py'
 
@@ -515,32 +509,6 @@ jobs:
         run: |
           cargo hakari generate --diff
           python3 scripts/check_workspace_hack_deps.py
-
-  terminal-harness-installers:
-    name: Terminal harness installer tests
-    needs: changes
-    if: needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_installers == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.source_sha }}
-
-      - name: Test Claude Code, Codex, Pi, OpenCode, and Goose installers
-        run: |
-          set -euo pipefail
-          integrations/terminal-harness/tests/test_installer.sh claude
-          integrations/terminal-harness/tests/test_installer.sh codex
-          integrations/terminal-harness/tests/test_installer.sh pi
-          integrations/terminal-harness/tests/test_installer.sh opencode
-          integrations/terminal-harness/tests/test_installer.sh goose
-
-      - name: Test the connector-only wn-agent installer
-        run: integrations/terminal-harness/tests/test_connector_only_installer.sh
 
   rust-wasm-check:
     name: Rust WASM check
@@ -1308,7 +1276,6 @@ jobs:
             group_conversation_snapshot_round_trips_shape_and_errors \
             conversation_native_window_round_trip_commands_drafts_and_close
           cargo test -p marmot-c --features "$features,alloc-audit" product_analytics --locked
-          cargo test -p agent-connector --features "$features" usage_diagnostics:: --locked
 
       - name: Upload runner diagnostics
         if: always()
@@ -2029,109 +1996,6 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  hermes-installer-auth:
-    name: Hermes installer auth
-    needs: changes
-    if: needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_hermes == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.source_sha }}
-
-      - name: Install system dependencies
-        timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          venv_check_dir="${RUNNER_TEMP}/hermes-venv-check"
-          if command -v python3 >/dev/null \
-            && command -v git >/dev/null \
-            && python3 -m venv "$venv_check_dir"; then
-            rm -rf "$venv_check_dir"
-            exit 0
-          fi
-          rm -rf "$venv_check_dir"
-          for attempt in 1 2 3; do
-            if sudo timeout --kill-after=15s 180s apt-get \
-              -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 \
-              -o Acquire::https::Timeout=30 \
-              update; then
-              break
-            fi
-            if [[ "$attempt" == 3 ]]; then
-              echo "apt-get update failed after $attempt attempts" >&2
-              exit 1
-            fi
-            echo "apt-get update attempt $attempt failed; retrying" >&2
-          done
-          sudo apt-get \
-            -o Acquire::Retries=3 \
-            -o Acquire::http::Timeout=30 \
-            -o Acquire::https::Timeout=30 \
-            -o DPkg::Lock::Timeout=60 \
-            install -y --no-install-recommends python3 python3-venv git
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
-
-      - name: Hermes Python unit tests
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          uv venv "$RUNNER_TEMP/hermes-doctor-oracle"
-          uv pip install --python "$RUNNER_TEMP/hermes-doctor-oracle/bin/python" python-dotenv==1.2.2
-          env -i HOME="$HOME" PATH="$PATH" USER="${USER:-runner}" \
-            "$RUNNER_TEMP/hermes-doctor-oracle/bin/python" -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(120, exit=True); unittest.main(module=None)' discover -s integrations/hermes/tests/marmot -v
-
-      - name: Prepare isolated Hermes environment for authorization E2E
-        run: |
-          set -euo pipefail
-          ./scripts/hermes_marmot_dev_setup.sh \
-            --root "$RUNNER_TEMP/hermes-installer-auth" \
-            --install-pinned-wheel
-
-      - name: Pinned Hermes approval host contract
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/hermes-installer-auth/env.sh"
-          HERMES_APPROVAL_CONTRACT=1 PYTHONPATH="$HERMES_AGENT_REPO" \
-            "$HERMES_AGENT_REPO/.venv/bin/python" -m unittest discover \
-            -s integrations/hermes/tests/marmot -p test_approval_host_contract.py -v
-
-      - name: Hermes installer unit and mock regressions
-        run: |
-          set -euo pipefail
-          bash -n scripts/install-hermes-marmot.sh
-          bash -n integrations/hermes/tests/marmot/test_installer_env.sh
-          bash -n scripts/hermes_marmot_deterministic_e2e.sh
-          python3 -m py_compile scripts/hermes_marmot_configure_gateway.py integrations/hermes/tests/marmot/e2e_gateway_auth.py
-          integrations/hermes/tests/marmot/test_dev_scripts.sh
-
-      - name: Pinned Hermes presence host contracts
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/hermes-installer-auth/env.sh"
-          HERMES_PRESENCE_CONTRACT=1 PYTHONPATH="$HERMES_AGENT_REPO" \
-            "$HERMES_AGENT_REPO/.venv/bin/python" -m unittest discover \
-            -s integrations/hermes/tests/marmot -p test_presence_host_contract.py -v
-
-      - name: Real Hermes authorization and deterministic Marmot E2E
-        # About 10 s of work; bound a hang well inside the job's 30 minutes.
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          # The deterministic runner sources the pinned dev root, runs
-          # test_installer_env.sh against its real GatewayRunner, then runs the
-          # adapter E2E. A missing Hermes venv is a hard failure, not a skip.
-          ./scripts/hermes_marmot_deterministic_e2e.sh --root "$RUNNER_TEMP/hermes-installer-auth"
-
   # Platform-neutral workspace dependencies reach this code too, so every full
   # run includes it rather than a Windows path filter.
   windows-filesystem:
@@ -2210,7 +2074,6 @@ jobs:
       - pr-trailers
       - rust-format
       - rust-audit
-      - terminal-harness-installers
       - rust-wasm-check
       - rust-android-check
       - rust-clippy
@@ -2231,7 +2094,6 @@ jobs:
       - conformance
       - conformance-extras
       - formal
-      - hermes-installer-auth
       - windows-filesystem
     runs-on: ubuntu-latest
     timeout-minutes: 5

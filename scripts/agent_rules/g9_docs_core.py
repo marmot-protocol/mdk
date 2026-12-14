@@ -37,7 +37,6 @@ FENCE = re.compile(r"^\s*(```|~~~)")
 LEGACY_PLAN_DOCS = frozenset(
     {
         "docs/marmot-architecture/convergence-reliability-plan.md",
-        "docs/marmot-architecture/hermes-openclaw-agent-integration-plan.md",
         "docs/marmot-architecture/further-context/convergence-settling-remediation-plan.md",
         "docs/marmot-architecture/further-context/conversation-live-window-plan.md",
         "docs/marmot-architecture/further-context/issue-806-frozen-convergence-pass-plan.md",

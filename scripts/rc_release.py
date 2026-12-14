@@ -8,7 +8,7 @@ RC naming, compatibility, selection, and retention rules and are unit-tested in
 
 Every RC is built strictly from the verified `canary` branch tip (never
 unverified `master`), gated on `simulator-nightly` + `convergence-hardening` +
-all three artifact tracks (`MarmotKit`, `Marmot C`, `wn-agent`), published
+both artifact tracks (`MarmotKit`, `Marmot C`), published
 atomically as immutable pre-releases (`<track>-vX.Y.Z-rc.N`), and recorded with
 its `signature_delta.json`, `impact_report.json`, and rolling integration notes
 on the signed orphan `rc-meta` branch.
@@ -42,9 +42,11 @@ import classify_release_impact as impact_classifier  # noqa: E402
 TRACKS = (
     ("marmotkit", "MarmotKit"),
     ("marmotc", "Marmot C"),
-    ("wn-agent", "wn-agent"),
 )
 TRACK_PREFIXES = tuple(prefix for prefix, _ in TRACKS)
+# Include retired `wn-agent` track so RC counter scans avoid historical tags and
+# retention continues expiring pre-existing `wn-agent` RCs and legacy nightlies.
+RETENTION_TRACK_PREFIXES = (*TRACK_PREFIXES, "wn-agent")
 META_BRANCH = "rc-meta"
 RC_LATEST_FILE = "rc/latest.json"
 RC_DELTA_FILE = "rc/signature_delta.json"
@@ -67,7 +69,7 @@ RC_TAG = re.compile(
     r"^(?P<track>marmotkit|marmotc|wn-agent)-v(?P<version>\d+\.\d+\.\d+-rc\.[1-9]\d*)$"
 )
 STABLE_TRACK_TAG = re.compile(
-    r"^(?P<track>marmotkit|marmotc|wn-agent)-v(?P<version>\d+\.\d+\.\d+)$"
+    r"^(?P<track>marmotkit|marmotc)-v(?P<version>\d+\.\d+\.\d+)$"
 )
 # Legacy nightly pattern kept so retention continues expiring old dated nightlies cleanly.
 LEGACY_NIGHTLY_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)-nightly\.(\d{8})(?:\.([1-9]\d{0,2}))?$")
@@ -327,19 +329,15 @@ def latest_rc_document(
 def busy_release_runs(runs_by_workflow: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """Return active runs sharing macOS runner capacity with an RC: releases, promotions, snapshots."""
     busy = []
-    for workflow, runs in runs_by_workflow.items():
+    for runs in runs_by_workflow.values():
         for run in runs:
             if run.get("status") not in ACTIVE_STATUSES:
-                continue
-            if workflow == "wn-agent-binaries.yml" and not (
-                run.get("event") == "push" and str(run.get("head_branch", "")).startswith("wn-agent-v")
-            ):
                 continue
             busy.append(run)
     return busy
 
 
-TRACK_JOB_PREFIXES = ("MarmotKit", "Marmot C", "wn-agent")
+TRACK_JOB_PREFIXES = ("MarmotKit", "Marmot C")
 
 
 def rc_is_building(jobs: list[dict[str, Any]]) -> bool:
@@ -663,7 +661,6 @@ def command_plan(args: argparse.Namespace) -> int:
         "version": "",
         "marmotkit_tag": "",
         "marmotc_tag": "",
-        "wn_agent_tag": "",
     }
 
     report: dict[str, Any] | None = None
@@ -693,7 +690,7 @@ def command_plan(args: argparse.Namespace) -> int:
                 skip_reason=f"origin/canary tip is unchanged since {previous_version}",
             )
         else:
-            taken = [tag for prefix in TRACK_PREFIXES for tag in gh.tag_names(f"{prefix}-v{base_version}-rc.")]
+            taken = [tag for prefix in RETENTION_TRACK_PREFIXES for tag in gh.tag_names(f"{prefix}-v{base_version}-rc.")]
             counters = gh.read_rc_counters()
             historical_versions = gh.list_historical_rc_versions()
             version = choose_rc_version(
@@ -711,7 +708,6 @@ def command_plan(args: argparse.Namespace) -> int:
                 version=version,
                 marmotkit_tag=tags["marmotkit"],
                 marmotc_tag=tags["marmotc"],
-                wn_agent_tag=tags["wn-agent"],
             )
             notes_md = impact_classifier.render_integration_notes(report, delta, version_label=version)
 
@@ -745,7 +741,7 @@ def command_plan(args: argparse.Namespace) -> int:
         f"- Source workspace version: `{workspace_version}`",
         f"- Classified impact: `{outputs['impact'] or 'n/a'}` -> target `{outputs['version'] or 'n/a'}`",
         f"- Triggers:\n{triggers_md}",
-        f"- Tags: `{outputs['marmotkit_tag']}`, `{outputs['marmotc_tag']}`, `{outputs['wn_agent_tag']}`",
+        f"- Tags: `{outputs['marmotkit_tag']}`, `{outputs['marmotc_tag']}`",
         f"- Decision: {'skip — ' + outputs['skip_reason'] if outputs['skip'] == 'true' else 'build'}",
     ]))
     if outputs["skip"] == "true":
@@ -772,7 +768,7 @@ def command_wait_lane(args: argparse.Namespace) -> int:
         else:
             busy = busy_release_runs({
                 workflow: gh.active_runs(workflow)
-                for workflow in ("bindings.yaml", "c-bindings.yml", "wn-agent-binaries.yml", PROMOTE_WORKFLOW)
+                for workflow in ("bindings.yaml", "c-bindings.yml", PROMOTE_WORKFLOW)
             })
         busy = [run for run in busy if str(run.get("id")) != own_run]
         if not busy:
@@ -792,7 +788,8 @@ def command_stage_draft(args: argparse.Namespace) -> int:
     """Create a draft RC (or promoted stable) release, upload and verify its assets; never publish."""
     gh = github_from_env()
     tag = args.tag
-    is_rc = RC_TAG.fullmatch(tag) is not None
+    rc_match = RC_TAG.fullmatch(tag)
+    is_rc = rc_match is not None and rc_match.group("track") in TRACK_PREFIXES
     is_stable = args.stable and STABLE_TRACK_TAG.fullmatch(tag) is not None
     if not (is_rc or is_stable):
         raise ReleaseError(f"{tag} is not a valid {'stable' if args.stable else 'RC'} track tag")
@@ -1049,7 +1046,7 @@ def command_retention(args: argparse.Namespace) -> int:
     latest = gh.read_latest_rc()
     protected = [track["tag"] for track in latest["tracks"].values()] if latest else []
     releases = {release["tag_name"]: release for release in gh.releases()}
-    tags = set(releases) | {tag for prefix in TRACK_PREFIXES for tag in gh.tag_names(f"{prefix}-v")}
+    tags = set(releases) | {tag for prefix in RETENTION_TRACK_PREFIXES for tag in gh.tag_names(f"{prefix}-v")}
     expired = expired_prerelease_tags(tags, releases, today, protected, args.days)
 
     lines = [f"## RC / legacy nightly retention ({args.days} days, {'dry run' if args.dry_run else 'deleting'})", ""]
@@ -1111,7 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
     stage.add_argument("--target", required=True)
     stage.add_argument("--notes-file", required=True)
     stage.add_argument("--stable", action="store_true", help="allow stable X.Y.Z track tag for promotion")
-    stage.add_argument("--prerelease", action="store_true", help="mark staged release as prerelease (e.g. wn-agent)")
+    stage.add_argument("--prerelease", action="store_true", help="mark staged release as prerelease")
     stage.add_argument("assets", nargs="+")
     stage.set_defaults(func=command_stage_draft)
 

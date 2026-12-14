@@ -121,17 +121,7 @@ MarmotStatus marmot_list_accounts(void *client, MarmotAccountSummary **out);
         encoding="utf-8",
     )
     (repo / "release.md").write_text(
-        'base_url="https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.19.0"\n',
-        encoding="utf-8",
-    )
-    (repo / "integrations").mkdir(parents=True)
-    (repo / "integrations/README.md").write_text(
-        'base_url="https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.19.0"\n',
-        encoding="utf-8",
-    )
-    (repo / "scripts").mkdir(parents=True)
-    (repo / "scripts/install-hermes-marmot.sh").write_text(
-        "#!/usr/bin/env bash\n# help:\n  base_url=https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.19.0\n",
+        "# Release Guide\n",
         encoding="utf-8",
     )
     _git(repo, "add", ".")
@@ -388,19 +378,11 @@ class PromoteReleaseTests(unittest.TestCase):
             self.assertFalse((repo / "changelog.d/fix-thing.md").exists())
             self.assertIn("## [0.19.1] - 2026-11-26", (repo / "CHANGELOG.md").read_text(encoding="utf-8"))
             self.assertIn("0.19.1", (repo / "crates/cgka-conformance-simulator/vectors/sample.v1.json").read_text())
-            self.assertIn("wn-agent-v0.19.1", (repo / "scripts/install-hermes-marmot.sh").read_text())
 
             # Mutating any Rust source file must fail closed.
             (repo / "crates/marmot-uniffi/src/lib.rs").write_text("// tampered\n", encoding="utf-8")
             errors = promote_release.verify_metadata_only_diff(repo, base_sha)
             self.assertTrue(any("disallowed non-metadata file modified" in e for e in errors))
-
-            # Reverting Rust file and touching non-base_url line in installer script must also fail closed.
-            _git(repo, "checkout", "--", "crates/marmot-uniffi/src/lib.rs")
-            with (repo / "scripts/install-hermes-marmot.sh").open("a", encoding="utf-8") as handle:
-                handle.write("echo pwned\n")
-            inst_errors = promote_release.verify_metadata_only_diff(repo, base_sha)
-            self.assertTrue(any("only the pinned release base_url help comment may change" in e for e in inst_errors))
 
     def test_verify_rc_evidence_rejects_draft_or_mismatched_track(self):
         sha = "a" * 40

@@ -28,7 +28,6 @@ import rc_release  # noqa: E402
 import ci_runner  # noqa: E402
 import ci_archive_layout as archive_layout  # noqa: E402
 import check_pr_signatures as signatures  # noqa: E402
-from check_install_example_sha256 import documented_release_version  # noqa: E402
 
 
 def workflow_step(filename: str, name: str) -> str:
@@ -231,38 +230,6 @@ class PackagingPolicyTests(unittest.TestCase):
         self.assertNotIn("  pull_request:", bp_trigger)
         self.assertNotIn("  push:", bp_trigger)
         self.assertNotIn("issues: write", bindings_profile)
-
-        wn_agent = (ROOT / ".github/workflows/wn-agent-binaries.yml").read_text()
-        wn_trigger = wn_agent.split("\npermissions:\n", 1)[0]
-        self.assertIn("  workflow_dispatch:", wn_trigger)
-        self.assertIn("  workflow_call:", wn_trigger)
-        push_block = wn_trigger.split("\n  push:\n", 1)[1].split("\n  workflow_dispatch:\n", 1)[0]
-        push_lines = [line.strip() for line in push_block.splitlines()
-                      if line.strip() and not line.strip().startswith("#")]
-        self.assertEqual(push_lines, ["tags:", "- wn-agent-v*", '- "!wn-agent-v*-nightly.*"', '- "!wn-agent-v*-rc.*"'])
-        pr_block = wn_trigger.split("\n  pull_request:\n", 1)[1].split("\n  push:\n", 1)[0]
-        for expected_path in (
-            "crates/agent-control/**",
-            "crates/agent-connector/**",
-            "fixtures/agent-control-*.json",
-            "Cargo.lock",
-            "integrations/hermes/marmot/**",
-            "integrations/openclaw/marmot/**",
-            "docker-compose.yml",
-            "Dockerfile.hermes-marmot",
-            "Dockerfile.openclaw-marmot",
-            "scripts/hermes_marmot_container_entrypoint.sh",
-            "scripts/openclaw_marmot_container_entrypoint.sh",
-        ):
-            self.assertIn(f"- {expected_path}", pr_block)
-        self.assertIn("bash -n scripts/hermes_marmot_container_entrypoint.sh", wn_agent)
-        self.assertIn("bash -n scripts/openclaw_marmot_container_entrypoint.sh", wn_agent)
-        for excluded_crate in ("crates/cgka-engine/**", "crates/marmot-app/**", "crates/storage-sqlite/**"):
-            self.assertNotIn(excluded_crate, pr_block)
-        self.assertIn(
-            "if: needs.changes.outputs.run_binaries == 'true' && github.event_name != 'pull_request'",
-            wn_agent,
-        )
 
     def test_gate_requires_every_candidate_package(self):
         script = workflow_step("bindings-profile.yml", "Require every candidate package")
@@ -706,7 +673,7 @@ class MergeGatePolicyTests(unittest.TestCase):
 
 
 class CacheBudgetPolicyTests(unittest.TestCase):
-    def test_only_ci_and_the_wn_agent_darwin_builds_save_rust_caches(self):
+    def test_only_ci_saves_rust_caches(self):
         # GitHub evicts the least recently used caches past 10 GB. Another
         # saving workflow would push out the caches CI restores (ci.yml header).
         saving = set()
@@ -718,17 +685,12 @@ class CacheBudgetPolicyTests(unittest.TestCase):
                 # rust-cache saves unless save-if says otherwise.
                 save_if = save_if.group(1) if save_if else "true"
                 with self.subTest(workflow=workflow.name, step=step.splitlines()[0]):
-                    if workflow.name == "wn-agent-binaries.yml":
-                        # Release tags, RCs, and promoted releases publish these binaries,
-                        # so they never restore a cache (binding packages below).
-                        self.assertRegex(step, r"(?m)^        if: runner\.os == 'macOS' && "
-                                               r"!startsWith\(github\.ref, 'refs/tags/'\) && !inputs\.release_version$")
                     if save_if == "false":
                         continue
                     saving.add(workflow.name)
                     # Pull requests and merge groups only restore.
                     self.assertEqual(save_if, "${{ github.ref == 'refs/heads/master' }}")
-        self.assertEqual(saving, {"ci.yml", "wn-agent-binaries.yml"})
+        self.assertEqual(saving, {"ci.yml"})
 
     def test_no_workflow_or_action_saves_an_actions_cache_outside_rust_cache(self):
         # Outside Swatinem/rust-cache, no workflow or action saves an Actions cache.
@@ -765,7 +727,7 @@ class RcReleasePolicyTests(unittest.TestCase):
             "assets": [{"name": "marmotc.zip", "sha256": "b" * 64, "size": 3,
                         "url": f"https://github.com/o/r/releases/download/marmotc-v{version}/marmotc.zip"}],
         })
-        releases["wn-agent"]["assets"][0]["digest"] = None
+        releases["marmotc"]["assets"][0]["digest"] = None
         with self.assertRaises(rc_release.ReleaseError):
             rc_release.latest_rc_document(version, "a" * 40, releases, "o/r", "https://run", today=self.DAY)
 
@@ -775,18 +737,13 @@ class RcReleasePolicyTests(unittest.TestCase):
                               {"id": 2, "status": "completed", "event": "push"}],
             "c-bindings.yml": [{"id": 3, "status": "queued", "event": "push"}],
             "promote-release.yml": [{"id": 7, "status": "in_progress", "event": "workflow_dispatch"}],
-            "wn-agent-binaries.yml": [
-                {"id": 4, "status": "in_progress", "event": "push", "head_branch": "master"},
-                {"id": 5, "status": "waiting", "event": "push", "head_branch": "wn-agent-v0.19.0"},
-                {"id": 6, "status": "in_progress", "event": "pull_request", "head_branch": "wn-agent-v-ish"},
-            ],
         })
-        self.assertEqual([run["id"] for run in busy], [1, 3, 7, 5])
+        self.assertEqual([run["id"] for run in busy], [1, 3, 7])
 
-    def test_rc_workflow_gates_publish_on_all_five_parallel_lanes_and_owns_concurrency(self):
+    def test_rc_workflow_gates_publish_on_all_four_parallel_lanes_and_owns_concurrency(self):
         workflow = (ROOT / ".github/workflows/rc-releases.yml").read_text()
         self.assertIn(
-            "    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, wn-agent]\n",
+            "    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc]\n",
             workflow,
         )
         self.assertIn("needs.lane.outputs.lane_free == 'true'", workflow)
@@ -794,7 +751,7 @@ class RcReleasePolicyTests(unittest.TestCase):
         self.assertIn("needs.convergence-hardening.result == 'success'", workflow)
         # Hardening/simulator gates run before acquiring the shared macOS release lane.
         self.assertIn("    needs: [plan, simulator-nightly, convergence-hardening]\n", workflow)
-        self.assertEqual(workflow.count("    if: success() && needs.lane.outputs.lane_free == 'true'\n"), 3)
+        self.assertEqual(workflow.count("    if: success() && needs.lane.outputs.lane_free == 'true'\n"), 2)
         self.assertEqual(
             workflow.count("    if: success() && needs.plan.outputs.skip != 'true' && !inputs.dry_run && !inputs.build_only\n"),
             2,
@@ -874,18 +831,18 @@ class RcReleasePolicyTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         for caller in ("rc-releases.yml", "promote-release.yml"):
             text = (workflows / caller).read_text()
-            for track in ("bindings.yaml", "c-bindings.yml", "wn-agent-binaries.yml"):
+            for track in ("bindings.yaml", "c-bindings.yml"):
                 with self.subTest(caller=caller, track=track):
                     call = text.split(f"uses: ./.github/workflows/{track}\n", 1)[1].split("\n\n", 1)[0]
                     self.assertIn("stage_token: ${{ secrets.RELEASE_TOKEN }}", call)
-        for track in ("bindings.yaml", "c-bindings.yml", "wn-agent-binaries.yml"):
+        for track in ("bindings.yaml", "c-bindings.yml"):
             with self.subTest(track=track):
                 text = (workflows / track).read_text()
                 self.assertIn("    secrets:\n      stage_token:\n", text)
                 self.assertEqual(text.count("GH_TOKEN: ${{ secrets.stage_token || secrets.GITHUB_TOKEN }}"), 1)
         rc = (workflows / "rc-releases.yml").read_text()
         self.assertIn("Preflight release credentials", rc)
-        publish = rc.split("- name: Publish the three RC pre-releases and update rc-meta", 1)[1].split("run:", 1)[0]
+        publish = rc.split("- name: Publish the RC pre-releases and update rc-meta", 1)[1].split("run:", 1)[0]
         self.assertIn("GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}", publish)
         self.assertIn("META_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", publish)
 
@@ -904,7 +861,6 @@ class RcReleasePolicyTests(unittest.TestCase):
         self.assertIn("python3 scripts/promote_release.py verify-metadata-diff", workflow)
         self.assertIn("uses: ./.github/workflows/bindings.yaml", workflow)
         self.assertIn("uses: ./.github/workflows/c-bindings.yml", workflow)
-        self.assertIn("uses: ./.github/workflows/wn-agent-binaries.yml", workflow)
         self.assertNotIn("simulator-nightly.yml", workflow)
         self.assertNotIn("convergence-hardening.yml", workflow)
         self.assertNotIn("cargo test", workflow)
@@ -931,10 +887,10 @@ class RcReleasePolicyTests(unittest.TestCase):
             }
         """)
         needs = json.dumps({"plan": {"result": "success"}, "marmotc": {"result": "failure"},
-                            "wn-agent": {"result": "cancelled"}, "publish": {"result": "skipped"},
+                            "marmotkit": {"result": "cancelled"}, "publish": {"result": "skipped"},
                             "retention": {"result": "failure"}})
         body = ("--body The scheduled RC (0.20.0-rc.1) failed for abc123 "
-                "(failed jobs: marmotc, wn-agent (cancelled), retention). Run: https://run")
+                "(failed jobs: marmotc, marmotkit (cancelled), retention). Run: https://run")
         for issues, expected in [
             ([{"number": 9, "title": "RC release failed twice"}],
              f"issue create --repo o/r --title RC release failed {body}"),
@@ -952,8 +908,7 @@ class RcReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(log.read_text(), expected + "\n")
 
     def test_tag_pushed_release_workflows_ignore_rc_and_nightly_tags(self):
-        for workflow, prefix in [("bindings.yaml", "marmotkit"), ("c-bindings.yml", "marmotc"),
-                                 ("wn-agent-binaries.yml", "wn-agent")]:
+        for workflow, prefix in [("bindings.yaml", "marmotkit"), ("c-bindings.yml", "marmotc")]:
             with self.subTest(workflow=workflow):
                 text = (ROOT / ".github/workflows" / workflow).read_text()
                 self.assertIn(f'      - "!{prefix}-v*-nightly.*"\n', text)
@@ -979,64 +934,6 @@ class RcReleasePolicyTests(unittest.TestCase):
             '            release_flags=(--prerelease --latest=false --target "$SOURCE_SHA")\n',
             bindings,
         )
-
-    def test_install_guidance_never_resolves_to_an_rc_or_nightly(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            notes = Path(tmp) / "docs/release"
-            notes.mkdir(parents=True)
-            for name in ("0.19.0.md", "0.20.0-rc.1.md", "0.20.0-nightly.20261126.md", "wn-homebrew.md"):
-                (notes / name).write_text("notes\n")
-            self.assertEqual(documented_release_version(Path(tmp), "0.20.0-dev"), "0.19.0")
-        quickstart = (ROOT / "integrations/README.md").read_text()
-        installer_pattern = re.search(r"grep -Eq '(\^https://github\[\.\]com/marmot-protocol/mdk/[^']+)'",
-                                      quickstart).group(1)
-        resolver = re.search(r'match = re\.fullmatch\(r"([^"]+)", tag\)', quickstart).group(1)
-        for prerelease in ("wn-agent-v0.20.0-rc.1", "wn-agent-v0.20.0-nightly.20261126"):
-            url = f"https://github.com/marmot-protocol/mdk/releases/download/{prerelease}/install-hermes-marmot.sh"
-            self.assertIsNone(re.search(installer_pattern, url))
-            self.assertIsNone(re.fullmatch(resolver, prerelease))
-        stable_url = "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.19.0/install-hermes-marmot.sh"
-        self.assertIsNotNone(re.search(installer_pattern, stable_url))
-        self.assertIsNotNone(re.fullmatch(resolver, "wn-agent-v0.19.0"))
-
-    def test_binary_bundles_accept_minor_rc_patch_rc_and_stable_versions(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "src"
-            root.mkdir()
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.20.0-dev"\n')
-            (root / "Cargo.lock").write_text("# lock\n")
-            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com",
-                   "-c", "commit.gpgsign=false"]
-            subprocess.run([*git, "init", "-q"], check=True)
-            subprocess.run([*git, "add", "."], check=True)
-            subprocess.run([*git, "commit", "-qm", "source"], check=True)
-            source_sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True,
-                                        capture_output=True, text=True).stdout.strip()
-            binary = root / "target/x86_64-unknown-linux-gnu/release/wn-agent"
-            binary.parent.mkdir(parents=True)
-            binary.write_text("#!/bin/sh\n")
-            command = ["bash", str(ROOT / "scripts/package-binary-bundle.sh"), "wn-agent", "linux-x86_64",
-                       "x86_64-unknown-linux-gnu"]
-            for rc_ver in ("0.20.0-rc.1", "0.19.1-rc.2"):
-                env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_SHA": "f" * 40, "GITHUB_REF_TYPE": "branch",
-                       "RELEASE_SOURCE_SHA": source_sha, "RELEASE_VERSION": rc_ver}
-                subprocess.run(command, cwd=root, env=env, check=True, capture_output=True)
-                asset = root / f"dist/wn-agent-linux-x86_64/wn-agent-linux-x86_64-{rc_ver}.tar.gz"
-                manifest = json.loads(subprocess.run(
-                    ["tar", "-xzOf", str(asset), "wn-agent-linux-x86_64/manifest.json"],
-                    check=True, capture_output=True).stdout)
-                self.assertEqual(
-                    (manifest["artifact_version"], manifest["release_tag"], manifest["source_sha"]),
-                    (rc_ver, f"wn-agent-v{rc_ver}", source_sha))
-            base_env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_SHA": "f" * 40, "GITHUB_REF_TYPE": "branch",
-                        "RELEASE_SOURCE_SHA": source_sha}
-            for overrides in ({"RELEASE_VERSION": "0.21.0-rc.1"},
-                              {"RELEASE_VERSION": "0.20.0-rc.0"},
-                              {"RELEASE_VERSION": "0.20.0"},
-                              {"RELEASE_VERSION": "0.20.0-rc.1", "RELEASE_SOURCE_SHA": "e" * 40}):
-                with self.subTest(overrides=overrides):
-                    result = subprocess.run(command, cwd=root, env={**base_env, **overrides}, capture_output=True)
-                    self.assertNotEqual(result.returncode, 0)
 
 
 class FlakeReportPolicyTests(unittest.TestCase):
@@ -1181,7 +1078,7 @@ class RcPublishTests(unittest.TestCase):
                 impact_report=impact, signature_delta=delta, integration_notes=notes, today=self.DAY,
             )
 
-    def test_publishes_all_three_tracks_then_rc_meta_files_on_orphan_branch(self):
+    def test_publishes_both_tracks_then_rc_meta_files_on_orphan_branch(self):
         gh = FakeRcGitHub(self.VERSION)
         self.publish(
             gh,
@@ -1192,7 +1089,7 @@ class RcPublishTests(unittest.TestCase):
         self.assertTrue(all(not r["draft"] and r["immutable"] for r in gh.releases.values()))
         latest = gh.read_latest_rc()
         self.assertEqual(latest["version"], self.VERSION)
-        self.assertEqual(sorted(latest["tracks"]), ["marmotc", "marmotkit", "wn-agent"])
+        self.assertEqual(sorted(latest["tracks"]), ["marmotc", "marmotkit"])
         self.assertIn(rc_release.RC_DELTA_FILE, gh.meta_files)
         self.assertIn(rc_release.RC_IMPACT_FILE, gh.meta_files)
         self.assertIn(rc_release.RC_NOTES_FILE, gh.meta_files)
@@ -1203,13 +1100,13 @@ class RcPublishTests(unittest.TestCase):
         for breakage in ("missing", "target", "title"):
             with self.subTest(breakage=breakage):
                 gh = FakeRcGitHub(self.VERSION)
-                tag = "wn-agent-v" + self.VERSION
+                tag = "marmotc-v" + self.VERSION
                 if breakage == "missing":
                     del gh.releases[tag]
                 elif breakage == "target":
                     gh.releases[tag]["target_commitish"] = "b" * 40
                 else:
-                    gh.releases[tag]["name"] = "v0.20.0 - wn-agent"
+                    gh.releases[tag]["name"] = "v0.20.0 - Marmot C"
                 with self.assertRaises(rc_release.ReleaseError):
                     self.publish(gh)
                 self.assertTrue(all(r["draft"] for r in gh.releases.values() if r["tag_name"] != tag))
@@ -1223,7 +1120,7 @@ class RcPublishTests(unittest.TestCase):
             self.publish(gh)
         self.assertEqual(gh.read_latest_rc(), {"version": "0.19.1-rc.1"})
         # Workflow cleanup-drafts runs after publish fails: since marmotkit is already
-        # published, cleanup MUST preserve marmotc and wn-agent drafts so re-run resumes.
+        # published, cleanup MUST preserve marmotc draft so re-run resumes.
         self.assertEqual(rc_release.cleanup_unpublished_drafts(gh, self.VERSION), [])
         self.publish(gh)
         self.assertTrue(all(not r["draft"] for r in gh.releases.values()))
@@ -1236,7 +1133,7 @@ class RcPublishTests(unittest.TestCase):
     def test_cleanup_drops_all_drafts_when_zero_tracks_were_published(self):
         gh = FakeRcGitHub(self.VERSION)
         deleted = rc_release.cleanup_unpublished_drafts(gh, self.VERSION)
-        self.assertEqual(len(deleted), 3)
+        self.assertEqual(len(deleted), 2)
         self.assertEqual(gh.releases, {})
 
     def test_an_unverified_metadata_commit_never_moves_the_branch(self):
@@ -1273,7 +1170,6 @@ class RcPublishTests(unittest.TestCase):
             {"name": lane, "status": "completed", "conclusion": "success"},
             {"name": "MarmotKit / Create GitHub release", "status": "completed", "conclusion": "success"},
             {"name": "Marmot C / Publish Marmot C", "status": "completed", "conclusion": "success"},
-            {"name": "wn-agent / Stage wn-agent RC or promoted release", "status": "completed", "conclusion": "success"},
             {"name": "Publish SemVer RC and rc-meta", "status": "in_progress", "conclusion": None},
         ]))
         workflow = (ROOT / ".github/workflows/rc-releases.yml").read_text()
@@ -1552,7 +1448,7 @@ class RunnerInfrastructurePolicyTests(unittest.TestCase):
 
     def test_formal_bootstrap_rejects_the_unsupported_distro_maude(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        formal = workflow.split("\n  formal:\n", 1)[1].split("\n  hermes-installer-auth:\n", 1)[0]
+        formal = workflow.split("\n  formal:\n", 1)[1].split("\n  windows-filesystem:\n", 1)[0]
         self.assertNotIn("--no-install-recommends graphviz maude", formal)
         # The proofs need nothing from the Ubuntu archives, so an archive
         # outage cannot stop the formal job (Canonical DDoS, 2026-11-11).

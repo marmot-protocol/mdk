@@ -181,7 +181,7 @@ def _check_openmls_single_rev(root: Path) -> list[str]:
 
 def _check_no_pairwise_fork(root: Path) -> list[str]:
     violations = []
-    for rel in repo_files(root, "crates/**/*.rs", "integrations/**/*.rs"):
+    for rel in repo_files(root, "crates/**/*.rs"):
         for number, line in numbered_lines(root / rel):
             match = PAIRWISE_FORK.search(_code(line))
             if match:

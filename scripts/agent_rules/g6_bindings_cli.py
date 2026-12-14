@@ -1,5 +1,5 @@
-"""Rules for the binding crates (marmot-uniffi, marmot-c), the CLI, the agent
-connector/control crates and marmot-markdown.
+"""Rules for the binding crates (marmot-uniffi, marmot-c), the CLI, and
+marmot-markdown.
 
 Each rule used to be prose in a crate AGENTS.md. Rule ids:
 
@@ -14,11 +14,11 @@ Each rule used to be prose in a crate AGENTS.md. Rule ids:
   `test-policy-overrides` timing knobs in shipped artifacts.
 - binding-readme-contents / binding-readme-narration: binding READMEs list every
   `##` section in Contents and describe current behavior, not a change.
-- readme-cli-flags: every visible `wn` / `wn-agent` long flag and env var is in
+- readme-cli-flags: every visible `wn` long flag and env var is in
   the crate README.
 - cli-daemon-start-flags: `wn daemon start` forwards only setup flags `wnd` accepts.
 - cli-secret-not-argv: secret-bearing CLI inputs are stdin toggles, never values.
-- agent-control-deps / markdown-deps: dependency-light crates keep their allowlists.
+- markdown-deps: dependency-light crates keep their allowlists.
 """
 
 from __future__ import annotations
@@ -189,7 +189,6 @@ def _manifest_problems(root: Path, crate: str, sections: tuple[str, ...], rule: 
 
 
 ALL_DEPS = ("dependencies", "dev-dependencies", "build-dependencies")
-AGENT_CONTROL_DEPS = {"serde", "serde_json", "thiserror", "tokio"}
 
 
 def check_manifests(root: Path) -> list[str]:
@@ -205,10 +204,6 @@ def check_manifests(root: Path) -> list[str]:
             root, "crates/marmot-c", ("dependencies",), "binding-dependency-direction",
             lambda dep: "must go through marmot-uniffi" if dep in {"marmot-app", "cgka-engine"}
             else "is logging; marmot-c reports only status and last-error text" if logging(dep) else None,
-        ),
-        *_manifest_problems(
-            root, "crates/agent-control", ("dependencies", "build-dependencies"), "agent-control-deps",
-            lambda dep: None if dep in AGENT_CONTROL_DEPS else "is outside the protocol crate's allowlist",
         ),
         *_manifest_problems(
             root, "crates/marmot-markdown", ("dependencies", "build-dependencies"), "markdown-deps",
@@ -291,7 +286,6 @@ def clap_fields(text: str):
 
 README_FLAG_SOURCES = {
     "crates/cli/README.md": ("crates/cli/src/args.rs",),
-    "crates/agent-connector/README.md": ("crates/agent-connector/src/bin/wn-agent.rs",),
 }
 
 
@@ -346,7 +340,7 @@ def check_daemon_start_flags(root: Path) -> list[str]:
 
 
 SECRET_FIELD = re.compile(r"nsec|private_key|secret_key|bunker_uri")
-SECRET_SOURCES = ("crates/cli/src/args.rs", "crates/cli/src/daemon/lifecycle.rs", "crates/agent-connector/src/bin/wn-agent.rs")
+SECRET_SOURCES = ("crates/cli/src/args.rs", "crates/cli/src/daemon/lifecycle.rs")
 
 
 def check_secret_args(root: Path) -> list[str]:

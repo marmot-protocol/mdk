@@ -274,12 +274,6 @@ protocol events.
 A device-group kind received in any group other than the account's device group is ignored: no row, message or
 notification.
 
-The Claude Code, Codex, OpenCode, and Pi terminal harnesses share typed `inherit`,
-`autonomous`, and `unrestricted` execution intent while retaining
-backend-specific approval and sandbox semantics. Unrestricted installs require
-explicit acknowledgement and an external OS-user, container, or VM boundary;
-see [`terminal-harness-execution-profiles.md`](./terminal-harness-execution-profiles.md).
-
 ### Marmot-TS (TypeScript)
 
 Marmot-TS is an independent implementation. It is valuable because it catches spec ambiguity that a single reference
@@ -337,10 +331,6 @@ This repository now has the main engine candidate:
   never delivered. Exclusive-root app startup removes recognized legacy forensic files and segments, including failed-wipe
   remnants, while preserving v4 files and the separate key-reveal log. See [audit logging](../audit-logging.md).
 - `crates/marmot-uniffi` — UniFFI bindings and build scripts for Swift/Kotlin app runtimes.
-- `crates/agent-control` — `marmot.agent-control.v2` DTOs and newline-delimited JSON framing for agent integrations.
-- `crates/agent-connector` — local `wn-agent` connector daemon bridging agent control and the account runtime;
-  Hermes and OpenClaw plugins talk to it over a Unix socket.
-- `integrations/hermes/marmot` and `integrations/openclaw/marmot` — thin control-plane-only agent plugins.
 - `formal/tamarin` — formal models for the convergence selector, delivery-order robustness, lifecycle cases, and
   proof/test mapping.
 - [marmot-protocol/marmot](https://github.com/marmot-protocol/marmot) — canonical Marmot v2 protocol draft by stable

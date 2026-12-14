@@ -23,7 +23,6 @@ runtime. It complements the policy docs:
 | Device-local relay telemetry | Always collected by the shared Nostr relay plane while it runs: lifecycle counters, delivery-spread histograms, sync timing, and redacted relay health. | No. Exposed locally via `MarmotApp::relay_telemetry`, runtime `relay_plane().relay_telemetry()`, and `wn relay-stats`. | [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs), [`telemetry.rs`](../../crates/transport-nostr-adapter/src/telemetry.rs) |
 | Device-local app performance telemetry | The default-off `app-performance-telemetry` feature enables aggregate app and host counters, duration histograms, and runtime timings, including maintenance spans. Without it, the snapshot API returns zero counters, empty histograms, and no runtime series. | No by itself. The opt-in OTLP batch includes app metrics only in builds that enable app performance telemetry. | [`app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`runtime.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
 | Opt-in telemetry export | Requires `otlp-export`, persisted opt-in settings, a runtime endpoint, a bearer token, and resource metadata. Exports relay metrics, plus app metrics when `app-performance-telemetry` is enabled. | Yes, only after the export gate passes. Relay metrics may carry only `relay`; account sync/catch-up failure counters carry only the closed `failure_stage` and `error_class` attributes. Other app-performance metrics are unlabeled population metrics. | [`relay_telemetry_export.rs`](../../crates/marmot-observability/src/relay_telemetry_export.rs), [`export_config.rs`](../../crates/marmot-observability/src/export_config.rs) |
-| Agent connector reconciliation telemetry | Always collected while `wn-agent` runs: process-local cumulative counters for the shared inbound catch-up driver and the invite-policy worker (passes, outcomes, accounts/candidate rows considered), plus one privacy-safe `tracing` event per scheduled pass carrying a `source` label, duration, result, and aggregate counts (mdk#1380). | No. Counters are process-local; tracing events follow the no-ids/no-urls/no-content rules. | [`reconcile_telemetry.rs`](../../crates/agent-connector/src/reconcile_telemetry.rs), [`event_projection.rs`](../../crates/agent-connector/src/event_projection.rs), [`invite_policy.rs`](../../crates/agent-connector/src/invite_policy.rs) |
 | Engine convergence/outbound telemetry | Implemented inside `cgka-engine` as aggregate post-settle reorg, convergence-pass, foreground deferred-peel, outbound-phase, and queued-intent counters/histograms. Exposed locally by `Engine::engine_metrics()`. The full `EngineMetricsSnapshot` is device-local only. The relay-plane/export structs accept only an optional `EngineReorgMetrics` projection, and the periodic runtime exporter passes `None`. | No via the runtime exporter today. | [`engine_metrics.rs`](../../crates/cgka-engine/src/engine_metrics.rs), [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs) |
 | Product analytics | Stock Aptabase via the opt-in usage and diagnostics collector; approved finite observations and memory-only queues. No crash SDK is added. | Yes, with the product export feature, configuration, and combined consent. | [Usage and diagnostics](usage-diagnostics.md) |
 
@@ -214,7 +213,7 @@ member, relay, fingerprint, branch, or payload identifiers and never feed conver
 ### App performance telemetry
 
 Build with `--features app-performance-telemetry` to collect app performance metrics and timings. The feature is
-available on `marmot-app`, `marmot-uniffi`, `marmot-c`, `wn-cli`, and `agent-connector`. For the Apple, Android, and C
+available on `marmot-app`, `marmot-uniffi`, `marmot-c`, and `wn-cli`. For the Apple, Android, and C
 binding build scripts, set `APP_PERFORMANCE_TELEMETRY=1`. Neither `otlp-export` nor `product-analytics-export` enables
 app performance telemetry, and local app performance collection does not require either exporter.
 
@@ -352,29 +351,6 @@ these fields because the snapshot and export types store closed enums rather tha
 Transport `Backend`, `Subscription`, and `Publish` errors intentionally use `error_class=unknown`: their current typed
 variants carry backend text but do not expose a safe, more specific cause. Their explicit `failure_stage` remains the
 useful diagnostic dimension until those lower layers preserve additional typed source information.
-
-### Agent connector reconciliation telemetry
-
-`ReconcileTelemetry` (in `crates/agent-connector/src/reconcile_telemetry.rs`) holds process-local cumulative
-counters for the two background reconciliation loops in `wn-agent` (mdk#1380): the shared inbound catch-up driver
-(`source = "inbound_catch_up"`) and the welcomer-allowlist invite-policy worker (`source = "invite_policy"`). Both
-loops schedule event- or retry-driven work with an adaptive safety net, so the counters exist to prove idle passes
-stay rare and cheap.
-
-| Counter | Meaning | Sensitivity |
-| --- | --- | --- |
-| `catch_up_passes_started/completed/failed` | Scheduled safety-net catch-up passes and their outcomes. | Aggregate counts. |
-| `catch_up_passes_with_activity` | Completed passes that observed qualifying runtime activity (these hold the net at its base interval). | Aggregate count. |
-| `catch_up_accounts_considered` | Sum of running account workers fanned out across completed passes. | Aggregate count. |
-| `catch_up_explicit_requests` | Out-of-band catch-ups (e.g. a `SubscribeInbound` initial catch-up), which never perturb the adaptive schedule. | Aggregate count. |
-| `invite_enumerations_started/completed/failed` | Pending-invite safety enumerations and their outcomes. | Aggregate counts. |
-| `invite_accounts_considered` | Sum of local-signing accounts enumerated across passes. | Aggregate count. |
-| `invite_candidate_rows_considered` | Sum of pending-invite projection rows read across enumerations. Zero on an idle session regardless of retained history size; this is the database-read amplification gauge. | Aggregate count. |
-| `invite_policy_applied` / `invite_policy_apply_failures` | Policy decisions applied vs. retry-pending failures. | Aggregate counts. |
-
-Each scheduled pass also emits one `tracing` event (debug on success, warn on failure) with explicit
-`target`/`method`, a `source` label, `duration_ms`, a coarse `result`, and aggregate counts only — no account
-ids, group ids, message ids, relay URLs, or content.
 
 ## How local relay telemetry is recorded
 

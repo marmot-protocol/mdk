@@ -46,9 +46,6 @@ order and the roles agents most often need.
 - **Path:** `overview/observability.md`
   - **Role:** Privacy-safe tracing/logging policy (targets, `method` fields, aggregate values only).
 
-- **Path:** `overview/terminal-harness-execution-profiles.md`
-  - **Role:** `inherit` / `autonomous` / `unrestricted` execution-profile semantics for the terminal harnesses.
-
 - **Path:** `overview/local-artifact-safety.md`
   - **Role:** Restrictive-by-construction creation policy for local files, sockets, and databases; the
     `crates/fs-private` helper contract; the close-before-suspension rules for WAL connections and the root lease.
@@ -129,17 +126,6 @@ order and the roles agents most often need.
 
 - **Path:** `runtime-state-bounds.md`
   - **Role:** Inventory of long-lived daemon and app runtime structures with their bounds and eviction/reclamation rules; the tracked-resource discipline for new long-lived state.
-
-- **Path:** `hermes-agent-production-runbook.md`
-  - **Role:** Draft operational runbook for the Hermes agent deployment. Check status and dates before relying on it.
-
-- **Path:** `hermes-openclaw-agent-integration-plan.md`
-  - **Role:** Working plan for the Hermes/OpenClaw agent integration. Check status and dates before relying on it.
-
-- **Path:** `../../integrations/AGENTS.md` (start here), then the per-connector `AGENTS.md` under
-  `../../integrations/{hermes,openclaw,claude,codex,opencode,pi}/marmot/` and `../../integrations/terminal-harness/`
-  - **Role:** Host integration boundaries, connector coexistence, and verification for the Hermes, OpenClaw,
-    Claude Code, Codex, OpenCode, and Pi integrations plus their shared terminal-harness runtime.
 
 - **Repo:** `github.com/marmot-protocol/marmot`
   - **Role:** Marmot protocol specification by stable surface and app component.

@@ -65,44 +65,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-connector"
-version = "0.24.0-dev"
-dependencies = [
- "agent-control",
- "cgka-traits",
- "clap",
- "fs-private",
- "hex",
- "libc",
- "marmot-account",
- "marmot-app",
- "nostr-relay-builder",
- "rand 0.8.6",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "storage-sqlite",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "url",
- "workspace-hack",
- "zeroize",
-]
-
-[[package]]
-name = "agent-control"
-version = "0.24.0-dev"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "workspace-hack",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3626,27 +3588,6 @@ dependencies = [
  "tracing",
  "transport-nostr-adapter",
  "transport-nostr-peeler",
- "workspace-hack",
-]
-
-[[package]]
-name = "marmot-terminal-harness"
-version = "0.24.0-dev"
-dependencies = [
- "agent-control",
- "async-trait",
- "fs-private",
- "getrandom 0.4.3",
- "hex",
- "hmac 0.12.1",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
  "workspace-hack",
 ]
 
@@ -7200,22 +7141,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
-name = "wn-claude"
-version = "0.24.0-dev"
-dependencies = [
- "async-trait",
- "clap",
- "marmot-terminal-harness",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "workspace-hack",
-]
-
-[[package]]
 name = "wn-cli"
 version = "0.24.0-dev"
 dependencies = [
@@ -7239,70 +7164,6 @@ dependencies = [
  "url",
  "workspace-hack",
  "zeroize",
-]
-
-[[package]]
-name = "wn-codex"
-version = "0.24.0-dev"
-dependencies = [
- "async-trait",
- "clap",
- "marmot-terminal-harness",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "workspace-hack",
-]
-
-[[package]]
-name = "wn-goose"
-version = "0.24.0-dev"
-dependencies = [
- "async-trait",
- "clap",
- "fs-private",
- "marmot-terminal-harness",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "workspace-hack",
-]
-
-[[package]]
-name = "wn-opencode"
-version = "0.24.0-dev"
-dependencies = [
- "async-trait",
- "clap",
- "marmot-terminal-harness",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "workspace-hack",
-]
-
-[[package]]
-name = "wn-pi"
-version = "0.24.0-dev"
-dependencies = [
- "async-trait",
- "clap",
- "fs-private",
- "marmot-terminal-harness",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "workspace-hack",
 ]
 
 [[package]]
@@ -7421,7 +7282,6 @@ dependencies = [
  "typenum",
  "uniffi",
  "url",
- "uuid",
  "x25519-dalek",
  "zerocopy",
  "zeroize",
