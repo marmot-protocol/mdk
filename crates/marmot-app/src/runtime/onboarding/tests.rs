@@ -2920,7 +2920,7 @@ async fn approved_unsigned_relay_repair_rejects_modified_checkpoint_before_signi
             .account_home()
             .set_account_onboarding(&id, &serde_json::to_vec(&changed).unwrap())
             .unwrap();
-        assert!(runtime.account_setup().run_onboarding(&id).await.is_err());
+        let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
         assert!(network.attempts.lock().is_empty());
         let rejected = runtime
             .accounts()
@@ -2928,6 +2928,8 @@ async fn approved_unsigned_relay_repair_rejects_modified_checkpoint_before_signi
             .onboarding_checkpoint(&id)
             .unwrap()
             .unwrap();
+        assert_eq!(snapshot, rejected.snapshot);
+        assert!(rejected.signed_repair.is_none());
         assert!(!rejected.approved);
         assert!(rejected.snapshot.proposal.is_none());
         assert_eq!(
