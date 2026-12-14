@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+#[cfg(test)]
+use cgka_engine::SystemWallClock;
 use cgka_engine::account_identity_proof::{
     AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
     AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
@@ -18,26 +20,33 @@ use cgka_engine::openmls_projection::{
     canonicalize_stored_openmls_messages, materialize_openmls_candidate_paths, project_mls_message,
     replay_openmls_messages,
 };
+#[cfg(test)]
 use cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST;
 use cgka_engine::{
     Ciphersuite, DEFAULT_CIPHERSUITE, Engine, EngineBuilder, ManualConvergenceClock,
-    SystemWallClock,
 };
+#[cfg(test)]
 use cgka_traits::MARMOT_APP_EVENT_KIND_CHAT;
 use cgka_traits::app_components::{
-    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, AppComponentData, GROUP_REINIT_COMPONENT_ID,
-    LEAF_INSTANCE_COMPONENT_ID, ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN,
-    NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
-    default_group_components, encode_nostr_routing_v1,
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID, LEAF_INSTANCE_COMPONENT_ID,
+    ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, NOSTR_ROUTING_COMPONENT_ID,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, default_group_components,
 };
+#[cfg(test)]
+use cgka_traits::app_components::{AppComponentData, NostrRoutingV1, encode_nostr_routing_v1};
+#[cfg(test)]
 use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::engine::CgkaEngine;
+#[cfg(test)]
 use cgka_traits::engine::{
-    CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+    CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
 };
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage, PqWelcomeProvenance};
+#[cfg(test)]
+use cgka_traits::ingest::PqWelcomeProvenance;
+use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage};
 use cgka_traits::message::StoredMessagePayload;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{GroupStorage, MessageStorage, StorageError, StorageProvider};
@@ -70,11 +79,14 @@ use crate::{MAX_INPUT_BYTES, MAX_SEQUENCE_STEPS};
 const GROUP_EVENT_EXPORTER_KEY: &str = "marmot/group-event";
 const SEAL_NONCE_LEN: usize = 12;
 const FIXED_TIMESTAMP_SECS: u64 = 1_700_000_000;
+#[cfg(test)]
 const ALICE_KEY_BYTES: [u8; 32] = [0x17; 32];
 const BOB_KEY_BYTES: [u8; 32] = [0x29; 32];
+#[cfg(test)]
 const ALICE_PQ_SEED: [u8; 32] = [0x53; 32];
 const BOB_PQ_SEED: [u8; 32] = [0x67; 32];
 const BOB_DB_KEY_BYTES: [u8; 32] = [0x42; 32];
+#[cfg(test)]
 const ALICE_DB_KEY_BYTES: [u8; 32] = [0x31; 32];
 const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
@@ -283,6 +295,12 @@ struct MlsFixtureTemplate {
 
 const BOB_SQL: &str = include_str!("../../fixtures/mls_ingest/bob.sql");
 const MANIFEST_JSON: &str = include_str!("../../fixtures/mls_ingest/manifest.json");
+const BOB_PQ_SQL: &str = include_str!("../../fixtures/mls_ingest_pq/bob.sql");
+const MANIFEST_PQ_JSON: &str = include_str!("../../fixtures/mls_ingest_pq/manifest.json");
+
+fn default_wall_clock_secs() -> u64 {
+    FIXED_TIMESTAMP_SECS
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -303,6 +321,8 @@ struct ManifestTransportMessage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MlsFixtureManifest {
+    #[serde(default = "default_wall_clock_secs")]
+    wall_clock_secs: u64,
     group_a_hex: String,
     route_a_hex: String,
     group_a_app_msg: ManifestTransportMessage,
@@ -372,21 +392,21 @@ impl ManifestTransportMessage {
 
 fn fixture_template() -> &'static MlsFixtureTemplate {
     static TEMPLATE: OnceLock<MlsFixtureTemplate> = OnceLock::new();
-    TEMPLATE.get_or_init(load_checked_in_template)
+    TEMPLATE.get_or_init(|| load_checked_in_template_from(BOB_SQL, MANIFEST_JSON, false))
 }
 
 fn pq_fixture_template() -> &'static MlsFixtureTemplate {
     static PQ_TEMPLATE: OnceLock<MlsFixtureTemplate> = OnceLock::new();
-    PQ_TEMPLATE.get_or_init(build_pq_reinit_template)
+    PQ_TEMPLATE.get_or_init(|| load_checked_in_template_from(BOB_PQ_SQL, MANIFEST_PQ_JSON, true))
 }
 
-/// Inspect the live offline `0x0020` + `ProtocolProfile::Current` + `ReInit`
+/// Inspect the checked-in offline `0x0020` + `ProtocolProfile::Current` + `ReInit`
 /// (`0x8010`/`0x8011`/`0x8014`) fixture template for regression tests.
 #[must_use]
 pub fn pq_fixture_summary() -> (u16, u16, usize, usize) {
     let tpl = pq_fixture_template();
     let (dir, storage) = open_bob_clone(tpl);
-    let mut bob = build_engine_for_template(tpl, storage.clone(), BOB_KEY_BYTES, 200);
+    let mut bob = build_bob_engine_for_template(tpl, storage.clone(), 200);
     bob.hydrate_all_stored_groups()
         .expect("hydrate bob pq groups");
     let suite_a = u16::from(bob.group_ciphersuite(&tpl.group_a).expect("suite_a"));
@@ -402,9 +422,13 @@ pub fn pq_fixture_summary() -> (u16, u16, usize, usize) {
     )
 }
 
-fn load_checked_in_template() -> MlsFixtureTemplate {
+fn load_checked_in_template_from(
+    bob_sql: &str,
+    manifest_json: &str,
+    is_pq: bool,
+) -> MlsFixtureTemplate {
     let manifest: MlsFixtureManifest =
-        serde_json::from_str(MANIFEST_JSON).expect("parse checked-in mls_ingest manifest.json");
+        serde_json::from_str(manifest_json).expect("parse checked-in mls_ingest manifest.json");
     let group_a = GroupId::new(hex::decode(&manifest.group_a_hex).expect("valid group_a_hex"));
     let route_a = hex::decode(&manifest.route_a_hex).expect("valid route_a_hex");
     let group_b = GroupId::new(hex::decode(&manifest.group_b_hex).expect("valid group_b_hex"));
@@ -423,7 +447,7 @@ fn load_checked_in_template() -> MlsFixtureTemplate {
         SqlCipherHardening::cipher_only(),
     )
     .expect("apply hardened sqlcipher to bob fixture db");
-    conn.execute_batch(BOB_SQL)
+    conn.execute_batch(bob_sql)
         .expect("replay deterministic bob.sql fixture");
     drop(conn);
 
@@ -433,7 +457,7 @@ fn load_checked_in_template() -> MlsFixtureTemplate {
         sqlite_options(),
     )
     .expect("open encrypted bob storage after bob.sql replay");
-    let mut bob = build_deterministic_engine(bob_store.clone(), BOB_KEY_BYTES, 200);
+    let mut bob = build_bob_engine(is_pq, manifest.wall_clock_secs, bob_store.clone(), 200);
     bob.hydrate_all_stored_groups()
         .expect("hydrate bob groups from deterministic bob.sql");
     let bob_ctx_a = GroupContextSnapshot::from_context(
@@ -447,8 +471,8 @@ fn load_checked_in_template() -> MlsFixtureTemplate {
 
     let bob_db_bytes = std::fs::read(&bob_path).expect("read deterministic bob.sqlite bytes");
     MlsFixtureTemplate {
-        is_pq: false,
-        wall_clock_secs: FIXED_TIMESTAMP_SECS,
+        is_pq,
+        wall_clock_secs: manifest.wall_clock_secs,
         bob_db_bytes,
         group_a,
         route_a,
@@ -465,14 +489,11 @@ fn load_checked_in_template() -> MlsFixtureTemplate {
     }
 }
 
-fn build_pq_reinit_template() -> MlsFixtureTemplate {
+#[cfg(test)]
+fn generate_pq_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
     let now_secs = SystemWallClock.now().0;
-    let temp = tempfile::Builder::new()
-        .prefix("marmot-fuzz-mls-pq-")
-        .tempdir()
-        .expect("create private temp dir for pq mls fixture");
-    let alice_path = temp.path().join("alice-pq.sqlite");
-    let bob_path = temp.path().join("bob-pq.sqlite");
+    let alice_path = dir.join("alice-pq.sqlite");
+    let bob_path = dir.join("bob-pq.sqlite");
     let alice_store = SqliteAccountStorage::open_encrypted_with_options(
         &alice_path,
         &SqlCipherKey::raw(ALICE_DB_KEY_BYTES),
@@ -752,59 +773,95 @@ fn build_pq_reinit_template() -> MlsFixtureTemplate {
     alice_store.close().expect("close alice pq db");
     bob_store.close().expect("close bob pq template db");
 
-    let bob_db_bytes = std::fs::read(&bob_path).expect("read pq bob.sqlite bytes");
-    drop(temp);
+    let dump_conn = rusqlite::Connection::open(&bob_path).expect("open bob pq db for sql dump");
+    open_hardened_sqlcipher(
+        &dump_conn,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        SqlCipherHardening::cipher_only(),
+    )
+    .expect("unlock bob pq db for sql dump");
+    let sql_dump = dump_sqlite_connection_to_sql(&dump_conn);
+    drop(dump_conn);
 
-    MlsFixtureTemplate {
-        is_pq: true,
+    let manifest = MlsFixtureManifest {
         wall_clock_secs: now_secs,
-        bob_db_bytes,
-        group_a,
-        route_a,
-        group_a_context: bob_ctx_a,
-        group_a_app_msg,
-        group_a_app_mls_wire,
-        group_a_commit_msg,
-        group_a_commit_mls_wire,
-        group_b,
-        group_b_app_msg,
-        welcome_raw_msg,
-    }
+        group_a_hex: hex::encode(group_a.as_slice()),
+        route_a_hex: hex::encode(route_a),
+        group_a_app_msg: ManifestTransportMessage::from_transport(&group_a_app_msg),
+        group_a_app_mls_wire_hex: hex::encode(group_a_app_mls_wire),
+        group_a_commit_msg: ManifestTransportMessage::from_transport(&group_a_commit_msg),
+        group_a_commit_mls_wire_hex: hex::encode(group_a_commit_mls_wire),
+        group_b_hex: hex::encode(group_b.as_slice()),
+        group_b_app_msg: ManifestTransportMessage::from_transport(&group_b_app_msg),
+        welcome_raw_msg: ManifestTransportMessage::from_transport(&welcome_raw_msg),
+    };
+
+    (sql_dump, manifest)
 }
 
-/// Produce a deterministic digest snapshot from the checked-in `mls_ingest`
-/// fixture and mutated wire output for `sample_input`, enabling cross-process
-/// determinism tests across fresh processes.
+/// Produce a deterministic digest snapshot from both checked-in `mls_ingest`
+/// fixtures (classical `0x0001` and PQ `0x0020` + `ReInit`) and mutated wire
+/// outputs for `sample_input`, enabling cross-process determinism tests across
+/// fresh processes.
 #[must_use]
 pub fn fixture_determinism_snapshot(sample_input: &[u8]) -> serde_json::Value {
-    let tpl = fixture_template();
-    let (dir, storage) = open_bob_clone(tpl);
+    let classical = fixture_template();
+    let pq = pq_fixture_template();
+    let clamped = &sample_input[..sample_input.len().min(MAX_INPUT_BYTES)];
+
+    let (dir, storage) = open_bob_clone(classical);
     let fp_a = storage
-        .group_replay_state_fingerprint(&tpl.group_a)
+        .group_replay_state_fingerprint(&classical.group_a)
         .expect("fp_a");
     let fp_b = storage
-        .group_replay_state_fingerprint(&tpl.group_b)
+        .group_replay_state_fingerprint(&classical.group_b)
         .expect("fp_b");
     storage.close().expect("close snapshot clone storage");
     drop(dir);
 
-    let mut cursor = BoundedCursor::new(&sample_input[..sample_input.len().min(MAX_INPUT_BYTES)]);
-    let mutated_wire = build_mutated_mls_wire(tpl, &mut cursor);
+    let (pq_dir, pq_storage) = open_bob_clone(pq);
+    let pq_fp_a = pq_storage
+        .group_replay_state_fingerprint(&pq.group_a)
+        .expect("pq_fp_a");
+    let pq_fp_b = pq_storage
+        .group_replay_state_fingerprint(&pq.group_b)
+        .expect("pq_fp_b");
+    pq_storage.close().expect("close pq snapshot clone storage");
+    drop(pq_dir);
+
+    let mut cursor = BoundedCursor::new(clamped);
+    let mutated_wire = build_mutated_mls_wire(classical, &mut cursor);
+    let mut pq_cursor = BoundedCursor::new(clamped);
+    let pq_mutated_wire = build_mutated_mls_wire(pq, &mut pq_cursor);
 
     serde_json::json!({
-        "group_a": hex::encode(tpl.group_a.as_slice()),
-        "group_b": hex::encode(tpl.group_b.as_slice()),
-        "group_a_app_mls_wire_sha256": sha256_hex(&tpl.group_a_app_mls_wire),
-        "group_a_commit_mls_wire_sha256": sha256_hex(&tpl.group_a_commit_mls_wire),
-        "group_b_app_msg_payload_sha256": sha256_hex(&tpl.group_b_app_msg.payload),
+        "group_a": hex::encode(classical.group_a.as_slice()),
+        "group_b": hex::encode(classical.group_b.as_slice()),
+        "group_a_app_mls_wire_sha256": sha256_hex(&classical.group_a_app_mls_wire),
+        "group_a_commit_mls_wire_sha256": sha256_hex(&classical.group_a_commit_mls_wire),
+        "group_b_app_msg_payload_sha256": sha256_hex(&classical.group_b_app_msg.payload),
         "group_a_exporter_secret_sha256": sha256_hex(
-            tpl.group_a_context
+            classical
+                .group_a_context
                 .exporter_secret(GROUP_EVENT_EXPORTER_KEY)
                 .expect("group_a exporter secret"),
         ),
         "group_a_replay_fingerprint": format!("{fp_a:?}"),
         "group_b_replay_fingerprint": format!("{fp_b:?}"),
         "mutated_wire_sha256": sha256_hex(&mutated_wire),
+        "pq_group_a": hex::encode(pq.group_a.as_slice()),
+        "pq_group_b": hex::encode(pq.group_b.as_slice()),
+        "pq_group_a_app_mls_wire_sha256": sha256_hex(&pq.group_a_app_mls_wire),
+        "pq_group_a_commit_mls_wire_sha256": sha256_hex(&pq.group_a_commit_mls_wire),
+        "pq_group_b_app_msg_payload_sha256": sha256_hex(&pq.group_b_app_msg.payload),
+        "pq_group_a_exporter_secret_sha256": sha256_hex(
+            pq.group_a_context
+                .exporter_secret(GROUP_EVENT_EXPORTER_KEY)
+                .expect("pq group_a exporter secret"),
+        ),
+        "pq_group_a_replay_fingerprint": format!("{pq_fp_a:?}"),
+        "pq_group_b_replay_fingerprint": format!("{pq_fp_b:?}"),
+        "pq_mutated_wire_sha256": sha256_hex(&pq_mutated_wire),
     })
 }
 
@@ -844,23 +901,31 @@ fn build_deterministic_engine(
         .expect("build deterministic fuzz Engine")
 }
 
-fn build_engine_for_template(
-    tpl: &MlsFixtureTemplate,
+fn build_bob_engine(
+    is_pq: bool,
+    wall_clock_secs: u64,
     storage: SqliteAccountStorage,
-    key_bytes: [u8; 32],
     entropy_seed: u64,
 ) -> Engine<SqliteAccountStorage> {
-    if tpl.is_pq {
+    if is_pq {
         build_pq_deterministic_engine(
             storage,
-            key_bytes,
+            BOB_KEY_BYTES,
             BOB_PQ_SEED,
             entropy_seed,
-            tpl.wall_clock_secs,
+            wall_clock_secs,
         )
     } else {
-        build_deterministic_engine(storage, key_bytes, entropy_seed)
+        build_deterministic_engine(storage, BOB_KEY_BYTES, entropy_seed)
     }
+}
+
+fn build_bob_engine_for_template(
+    tpl: &MlsFixtureTemplate,
+    storage: SqliteAccountStorage,
+    entropy_seed: u64,
+) -> Engine<SqliteAccountStorage> {
+    build_bob_engine(tpl.is_pq, tpl.wall_clock_secs, storage, entropy_seed)
 }
 
 fn build_pq_deterministic_engine(
@@ -904,6 +969,7 @@ fn build_pq_deterministic_engine(
         .expect("build pq deterministic fuzz Engine")
 }
 
+#[cfg(test)]
 fn routing_component(route: [u8; 32]) -> AppComponentData {
     let routing = NostrRoutingV1::new(route, vec!["wss://relay.example".to_owned()])
         .expect("valid routing component");
@@ -913,6 +979,7 @@ fn routing_component(route: [u8; 32]) -> AppComponentData {
     }
 }
 
+#[cfg(test)]
 fn raw_welcome_message(welcome: &OutboundWelcome) -> TransportMessage {
     let mut hasher = Sha256::new();
     hasher.update(welcome.local_id.as_slice());
@@ -930,6 +997,7 @@ fn raw_welcome_message(welcome: &OutboundWelcome) -> TransportMessage {
     }
 }
 
+#[cfg(test)]
 fn raw_welcome_peeled_for_outbound(
     msg: &TransportMessage,
     outbound: &OutboundWelcome,
@@ -961,6 +1029,7 @@ fn raw_welcome_peeled_for_outbound(
     }
 }
 
+#[cfg(test)]
 fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
     PeeledMessage {
         id: msg.id.clone(),
@@ -978,6 +1047,7 @@ fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
     }
 }
 
+#[cfg(test)]
 fn with_source(kp: KeyPackage, tag: u8) -> KeyPackage {
     KeyPackage::with_source_event_id(kp.bytes().to_vec(), MessageId::new(vec![tag; 32]))
         .with_protocol_profile(kp.protocol_profile)
@@ -1277,6 +1347,7 @@ fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
     drop(dump_conn);
 
     let manifest = MlsFixtureManifest {
+        wall_clock_secs: FIXED_TIMESTAMP_SECS,
         group_a_hex: hex::encode(group_a.as_slice()),
         route_a_hex: hex::encode(route_a),
         group_a_app_msg: ManifestTransportMessage::from_transport(&group_a_app_msg),
@@ -1332,6 +1403,10 @@ pub fn fuzz_mls_ingest(raw: &[u8]) {
     }
 }
 
+fn wire_mutation_cap(tpl: &MlsFixtureTemplate) -> usize {
+    if tpl.is_pq { 16_384 } else { 4096 }
+}
+
 fn build_mutated_mls_wire(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'_>) -> Vec<u8> {
     let base = match cursor.take_u8() % 3 {
         0 => &tpl.group_a_app_mls_wire,
@@ -1339,11 +1414,11 @@ fn build_mutated_mls_wire(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'
         _ => return cursor.take_bytes(2048),
     };
     let mut out = base.clone();
-    mutate_wire_bytes(&mut out, cursor);
+    mutate_wire_bytes(&mut out, cursor, wire_mutation_cap(tpl));
     out
 }
 
-fn mutate_wire_bytes(out: &mut Vec<u8>, cursor: &mut BoundedCursor<'_>) {
+fn mutate_wire_bytes(out: &mut Vec<u8>, cursor: &mut BoundedCursor<'_>, max_len: usize) {
     let mutations = cursor.take_len(4);
     for _ in 0..mutations {
         if out.is_empty() {
@@ -1358,7 +1433,7 @@ fn mutate_wire_bytes(out: &mut Vec<u8>, cursor: &mut BoundedCursor<'_>) {
             }
             _ => {
                 let extra = cursor.take_bytes(32);
-                let room = 16_384_usize.saturating_sub(out.len());
+                let room = max_len.saturating_sub(out.len());
                 out.extend_from_slice(&extra[..extra.len().min(room)]);
             }
         }
@@ -1434,7 +1509,7 @@ fn fuzz_wire_projection_and_stored_payload(
             ),
         };
         if let Ok(mut encoded) = stored_payload.encode() {
-            mutate_wire_bytes(&mut encoded, cursor);
+            mutate_wire_bytes(&mut encoded, cursor, wire_mutation_cap(tpl));
             let _ = fuzz_stored_message_payload_bytes(&encoded);
         }
     }
@@ -1580,7 +1655,7 @@ fn build_fuzzed_transport_msg(
             TransportMessage {
                 id: MessageId::new(vec![0x50_u8.wrapping_add(step); 16]),
                 payload: sealed,
-                timestamp: Timestamp(FIXED_TIMESTAMP_SECS + u64::from(step)),
+                timestamp: Timestamp(tpl.wall_clock_secs + u64::from(step)),
                 causal_deps: Vec::new(),
                 source: TransportSource("fuzz-sealed-mls".into()),
                 envelope: TransportEnvelope::GroupMessage {
@@ -1593,7 +1668,7 @@ fn build_fuzzed_transport_msg(
             TransportMessage {
                 id: MessageId::new(vec![0x70_u8.wrapping_add(step); 16]),
                 payload: cursor.take_bytes(512),
-                timestamp: Timestamp(FIXED_TIMESTAMP_SECS + u64::from(step)),
+                timestamp: Timestamp(tpl.wall_clock_secs + u64::from(step)),
                 causal_deps: Vec::new(),
                 source: TransportSource("fuzz-unknown-route".into()),
                 envelope: TransportEnvelope::GroupMessage {
@@ -1633,7 +1708,7 @@ fn build_fuzzed_transport_msg(
             TransportMessage {
                 id: MessageId::new(vec![0xb0_u8.wrapping_add(step); 16]),
                 payload: cursor.take_bytes(1024),
-                timestamp: Timestamp(FIXED_TIMESTAMP_SECS + u64::from(step)),
+                timestamp: Timestamp(tpl.wall_clock_secs + u64::from(step)),
                 causal_deps: Vec::new(),
                 source: TransportSource("fuzz-raw".into()),
                 envelope: TransportEnvelope::GroupMessage {
@@ -1668,7 +1743,7 @@ fn fuzz_engine_ingest_fail_closed_and_isolation(
     cursor: &mut BoundedCursor<'_>,
 ) {
     let (dir, storage) = open_bob_clone(tpl);
-    let mut bob = build_engine_for_template(tpl, storage.clone(), BOB_KEY_BYTES, 900);
+    let mut bob = build_bob_engine_for_template(tpl, storage.clone(), 900);
     bob.hydrate_all_stored_groups().expect("hydrate bob groups");
 
     let fp_b_before = storage
@@ -1761,8 +1836,8 @@ fn fuzz_engine_ingest_fail_closed_and_isolation(
 fn fuzz_twin_engine_determinism(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'_>) {
     let (dir_one, store_one) = open_bob_clone(tpl);
     let (dir_two, store_two) = open_bob_clone(tpl);
-    let mut bob_one = build_engine_for_template(tpl, store_one.clone(), BOB_KEY_BYTES, 777);
-    let mut bob_two = build_engine_for_template(tpl, store_two.clone(), BOB_KEY_BYTES, 777);
+    let mut bob_one = build_bob_engine_for_template(tpl, store_one.clone(), 777);
+    let mut bob_two = build_bob_engine_for_template(tpl, store_two.clone(), 777);
     bob_one
         .hydrate_all_stored_groups()
         .expect("hydrate bob_one groups");
@@ -1846,5 +1921,26 @@ mod fixture_generator {
             format!("{json}\n").as_bytes(),
         )
         .expect("write manifest.json");
+    }
+
+    #[test]
+    #[ignore = "regenerate deterministic PQ + ReInit MLS fuzz fixtures under fuzz/fixtures/mls_ingest_pq"]
+    fn generate_mls_ingest_pq_fixtures() {
+        let temp = tempfile::Builder::new()
+            .prefix("marmot-fuzz-mls-pq-gen-")
+            .tempdir()
+            .expect("create private temp dir for pq mls fixture generation");
+        let (sql_dump, manifest) = generate_pq_template_files(temp.path());
+
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/mls_ingest_pq");
+        fs_private::create_dir_all_private(&fixture_dir).expect("create pq fixture dir");
+        fs_private::write_private(&fixture_dir.join("bob.sql"), sql_dump.as_bytes())
+            .expect("write pq bob.sql");
+        let json = serde_json::to_string_pretty(&manifest).expect("serialize pq manifest.json");
+        fs_private::write_private(
+            &fixture_dir.join("manifest.json"),
+            format!("{json}\n").as_bytes(),
+        )
+        .expect("write pq manifest.json");
     }
 }

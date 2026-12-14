@@ -219,17 +219,20 @@ fn fuzz_structured_pairing(cursor: &mut BoundedCursor<'_>) -> Outcome {
                 7 => CancelReason::RateLimited,
                 8 => CancelReason::CannotLink,
                 _ => {
-                    let len = (cursor.take_u8() as usize % 32) + 1;
-                    let token: String = (0..len)
-                        .map(|_| {
-                            let idx = cursor.take_u8() % 37;
-                            match idx {
-                                0..=25 => (b'a' + idx) as char,
-                                26..=35 => (b'0' + (idx - 26)) as char,
-                                _ => '_',
-                            }
-                        })
-                        .collect();
+                    // Fixed `"custom_"` prefix guarantees the token never
+                    // collides with any known `CancelReason` variant name
+                    // (which would decode as that variant rather than `Other`).
+                    let suffix_len = (cursor.take_u8() as usize % 25) + 1;
+                    let mut token = String::with_capacity(7 + suffix_len);
+                    token.push_str("custom_");
+                    for _ in 0..suffix_len {
+                        let idx = cursor.take_u8() % 37;
+                        token.push(match idx {
+                            0..=25 => (b'a' + idx) as char,
+                            26..=35 => (b'0' + (idx - 26)) as char,
+                            _ => '_',
+                        });
+                    }
                     CancelReason::Other(token)
                 }
             };

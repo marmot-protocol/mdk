@@ -89,14 +89,22 @@ fn bounded_peeler() -> NostrMlsPeeler {
 }
 
 /// Bounded entrypoint for Seam 1 (`transport-nostr-peeler`).
+///
+/// Bit 7 of the selector byte routes to the PQ `kind 442` (`pq_wrap: Some(...)`)
+/// inbox-sealer arm while keeping `(selector & 0x7f) % 4` intact for modes 0..=3
+/// so existing corpora and regressions retain their exact routing.
 pub fn fuzz_nostr_peeler(raw: &[u8]) {
     let mut cursor = BoundedCursor::new(&raw[..raw.len().min(MAX_INPUT_BYTES)]);
-    match cursor.take_u8() % 5 {
+    let selector = cursor.take_u8();
+    if (selector & 0x80) != 0 {
+        fuzz_pq_inbox_sealer(&mut cursor);
+        return;
+    }
+    match (selector & 0x7f) % 4 {
         0 => fuzz_raw_event_json(&cursor),
         1 => fuzz_structured_event_and_duplicate_tags(&mut cursor),
         2 => fuzz_group_peeler_roundtrip_and_tampering(&mut cursor),
-        3 => fuzz_inbox_sealer(&mut cursor),
-        _ => fuzz_pq_inbox_sealer(&mut cursor),
+        _ => fuzz_inbox_sealer(&mut cursor),
     }
 }
 
@@ -164,11 +172,10 @@ pub fn fuzz_raw_event_json_bytes(raw_json: &[u8]) -> bool {
 
 fn fuzz_structured_event_and_duplicate_tags(cursor: &mut BoundedCursor<'_>) {
     let use_welcome_kind = cursor.take_bool();
-    let kind = match cursor.take_u8() % 5 {
+    let kind = match cursor.take_u8() % 4 {
         0 => KIND_MARMOT_GROUP_MESSAGE,
         1 => KIND_NIP59_GIFT_WRAP,
         2 if use_welcome_kind => u64::from(KIND_MARMOT_WELCOME_RUMOR),
-        3 => u64::from(KIND_MARMOT_PQ_WELCOME_RUMOR),
         _ => u64::from(cursor.take_u16()),
     };
 

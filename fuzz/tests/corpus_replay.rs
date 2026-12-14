@@ -121,6 +121,15 @@ fn nostr_peeler_corpus_replay_and_duplicate_tag_contract() {
     // Clamp regression: oversized input > MAX_INPUT_BYTES must not panic.
     let oversized = vec![0x02_u8; MAX_INPUT_BYTES + 128];
     fuzz_nostr_peeler(&oversized);
+
+    // Bit 7 selects PQ kind 442 inbox sealing without rerouting legacy seeds.
+    for seed in [
+        &include_bytes!("../corpus/nostr_peeler/seeds/05_mode4_pq_inbox_sealer_published.bin")[..],
+        &include_bytes!("../corpus/nostr_peeler/seeds/06_mode4_pq_inbox_sealer_reinit.bin")[..],
+    ] {
+        assert_ne!(seed[0] & 0x80, 0, "PQ inbox sealer seed must set bit 7");
+        fuzz_nostr_peeler(seed);
+    }
 }
 
 #[test]
@@ -215,6 +224,18 @@ fn mls_ingest_fixture_is_cross_process_deterministic() {
             .is_some_and(|s| !s.is_empty())
     );
     assert_ne!(process_one["group_a"], process_one["group_b"]);
+    assert!(
+        process_one["pq_group_a"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        process_one["pq_group_b"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_ne!(process_one["pq_group_a"], process_one["pq_group_b"]);
+    assert_ne!(process_one["group_a"], process_one["pq_group_a"]);
 }
 
 #[test]
@@ -1260,6 +1281,12 @@ fn marmot_pairing_corpus_replays_and_seeds_reach_their_branches() {
         ("16_structured_cancel_other.bin", StructuredChecked),
     ];
     let seeds = seed_files("marmot_pairing");
+    let regressions = std::fs::read_dir(corpus_root().join("marmot_pairing/regressions"))
+        .map_or(0, Iterator::count);
+    assert!(
+        regressions >= 1,
+        "expected CancelReason::Other regression input"
+    );
     assert_eq!(
         seeds
             .iter()
@@ -1268,10 +1295,16 @@ fn marmot_pairing_corpus_replays_and_seeds_reach_their_branches() {
         expected.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
         "every marmot_pairing seed has a pinned outcome"
     );
-    assert_eq!(report.corpus_seeds, expected.len());
+    assert_eq!(report.corpus_seeds, expected.len() + regressions);
     for ((name, bytes), (_, outcome)) in seeds.iter().zip(expected) {
         assert_eq!(marmot_pairing_outcome(bytes), *outcome, "{name}");
     }
+    assert_eq!(
+        marmot_pairing_outcome(include_bytes!(
+            "../corpus/marmot_pairing/regressions/other_reason_colliding_with_known.bin"
+        )),
+        StructuredChecked
+    );
 }
 
 #[test]
@@ -1400,8 +1433,8 @@ fn corpora_and_minimizer_enforce_bounds_and_privacy_checks() {
     let fixtures_checked =
         check_fixture_path(&fixtures_root()).expect("checked-in fixtures pass privacy check");
     assert!(
-        fixtures_checked >= 2,
-        "expected checked-in bob.sql and manifest.json fixtures"
+        fixtures_checked >= 4,
+        "expected checked-in classical and PQ bob.sql and manifest.json fixtures"
     );
 
     assert!(check_corpus_bytes(&vec![0_u8; MAX_INPUT_BYTES + 1]).is_err());
