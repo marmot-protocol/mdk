@@ -174,6 +174,12 @@ pub fn wrap_target(slot: WrapSlot) -> PqWelcomeWrapTarget {
     wrap_keys()[usize::from(slot.index())].target.clone()
 }
 
+/// A `WelcomeWrapKeySource` exposing the deterministic retained wrap keys
+/// (`Published`, `Reinit`, and `Expired`, excluding `Unretained`).
+pub(crate) fn retained_wrap_key_source() -> Arc<dyn WelcomeWrapKeySource> {
+    Arc::new(RetainedWrapKeys)
+}
+
 struct RetainedWrapKeys;
 
 impl WelcomeWrapKeySource for RetainedWrapKeys {

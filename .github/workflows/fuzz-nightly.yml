@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: Target to fuzz (all, nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, attachment_sniff, pq_welcome)
+        description: Target to fuzz (all, nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, attachment_sniff, pq_welcome, marmot_pairing, app_components, pq_app_wire)
         required: false
         type: string
         default: all
@@ -120,7 +120,7 @@ jobs:
           install -m 600 "$staged_corpus_report" "$upload_root/reports/corpus-privacy.json"
 
           if [[ "$INPUT_TARGET" == "all" ]]; then
-            targets=(nostr_peeler mls_ingest marmot_media_events uniffi_media marmot_markdown image_headers nip19_references attachment_sniff pq_welcome)
+            targets=(nostr_peeler mls_ingest marmot_media_events uniffi_media marmot_markdown image_headers nip19_references attachment_sniff pq_welcome marmot_pairing app_components pq_app_wire)
           else
             targets=("$INPUT_TARGET")
           fi

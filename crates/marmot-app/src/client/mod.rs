@@ -96,7 +96,7 @@ pub(crate) use history_delivery::{HistoryFetchOutcome, HistoryUploadOutcome};
 pub(crate) mod history_recovery;
 mod invitation_decisions;
 use invitation_decisions::AccountLeaveReason;
-mod account_pq_seed;
+pub(crate) mod account_pq_seed;
 pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;

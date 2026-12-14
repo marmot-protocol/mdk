@@ -87,14 +87,14 @@ impl AccountPqSeedState {
 }
 
 /// A decoded kind `478`.
-struct SeedMessage {
-    to: DeviceSlotId,
-    seed: Zeroizing<[u8; 32]>,
+pub struct SeedMessage {
+    pub to: DeviceSlotId,
+    pub seed: Zeroizing<[u8; 32]>,
 }
 
 /// Decode a kind `478` content: exactly `v` (1), `to` and `seed`, each hex
 /// field 32 bytes of lowercase hex. Anything else is malformed.
-fn decode(content: &str) -> Option<SeedMessage> {
+pub fn decode(content: &str) -> Option<SeedMessage> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Wire {
@@ -125,7 +125,7 @@ fn lowercase_hex_32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
     Some(bytes)
 }
 
-fn encode(to: &DeviceSlotId, seed: &[u8; 32]) -> Zeroizing<String> {
+pub fn encode(to: &DeviceSlotId, seed: &[u8; 32]) -> Zeroizing<String> {
     let seed_hex = Zeroizing::new(hex::encode(seed));
     Zeroizing::new(format!(
         r#"{{"v":1,"to":"{}","seed":"{}"}}"#,

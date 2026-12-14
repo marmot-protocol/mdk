@@ -24,12 +24,23 @@ use marmot_fuzz::privacy::{
     check_corpus_bytes, check_corpus_path, check_fixture_path, check_report_json,
 };
 use marmot_fuzz::runner::replay_corpus;
+use marmot_fuzz::targets::app_components::{
+    Outcome as AppComponentsOutcome, app_components_outcome, fuzz_raw_reinit_request_json_bytes,
+};
 use marmot_fuzz::targets::marmot_media_events::fuzz_raw_event_json_bytes as fuzz_media_raw_json_bytes;
+use marmot_fuzz::targets::marmot_pairing::{
+    Outcome as PairingOutcome, fuzz_raw_pairing_json_bytes, marmot_pairing_outcome,
+};
 use marmot_fuzz::targets::mls_ingest::{
-    fixture_determinism_snapshot, fuzz_stored_message_payload_bytes,
+    fixture_determinism_snapshot, fuzz_stored_message_payload_bytes, pq_fixture_summary,
 };
 use marmot_fuzz::targets::nip19_references::{HRPS, bech32_encode, max_encoded_payload};
 use marmot_fuzz::targets::nostr_peeler::fuzz_raw_event_json_bytes as fuzz_peeler_raw_json_bytes;
+use marmot_fuzz::targets::pq_app_wire::{
+    Outcome as PqAppWireOutcome, fuzz_raw_account_pq_seed_json_bytes,
+    fuzz_raw_history_delivery_json_bytes, fuzz_raw_push_gossip_json_bytes,
+    fuzz_raw_push_repair_ask_json_bytes, pq_app_wire_outcome,
+};
 use marmot_fuzz::targets::pq_welcome::{Outcome, pq_welcome_outcome};
 use marmot_fuzz::targets::uniffi_media::{
     OFFLINE_LOOPBACK_PORT, build_offline_template_for_port, fuzz_raw_public_event_json_bytes,
@@ -38,7 +49,8 @@ use marmot_fuzz::targets::uniffi_media::{
     synthetic_v2_reference_for_port,
 };
 use marmot_fuzz::targets::{
-    fuzz_marmot_media_events, fuzz_mls_ingest, fuzz_nostr_peeler, fuzz_uniffi_media,
+    fuzz_app_components, fuzz_marmot_media_events, fuzz_marmot_pairing, fuzz_mls_ingest,
+    fuzz_nostr_peeler, fuzz_pq_app_wire, fuzz_uniffi_media,
 };
 use marmot_fuzz::{MAX_INPUT_BYTES, MAX_SEQUENCE_STEPS, TargetId};
 use marmot_uniffi::{
@@ -77,7 +89,7 @@ fn nostr_peeler_corpus_replay_and_duplicate_tag_contract() {
         "unexpected failure: {:?}",
         report.failure
     );
-    assert!(report.corpus_seeds >= 4);
+    assert!(report.corpus_seeds >= 6);
 
     // Regression: duplicate single-valued tags (`h`, `p`, `e`, `relays`,
     // `expiration`) including valueless duplicates must fail closed cleanly.
@@ -120,7 +132,7 @@ fn mls_ingest_corpus_replay_storage_immutability_and_determinism() {
         "unexpected failure: {:?}",
         report.failure
     );
-    assert!(report.corpus_seeds >= 5);
+    assert!(report.corpus_seeds >= 9);
 
     // Ensure the checked-in v2 StoredMessagePayload seed selects mode 0 + raw
     // StoredMessagePayload branch and decodes cleanly before mutation.
@@ -143,10 +155,16 @@ fn mls_ingest_corpus_replay_storage_immutability_and_determinism() {
         "checked-in v2 StoredMessagePayload seed must decode before mutation"
     );
 
-    // Exercise all four weighted MLS sub-modes explicitly (0: wire decode,
-    // 12: replay/canonicalization, 15: fail-closed + group_b isolation,
-    // 18: twin-engine determinism).
-    for selector in [0x00_u8, 0x0c_u8, 0x0f_u8, 0x12_u8] {
+    // Exercise all four weighted MLS sub-modes explicitly under both classical
+    // 0x0001 (0x00, 0x0c, 0x0f, 0x12) and PQ 0x0020 + ReInit (bit 7 set:
+    // 0x80, 0x8c, 0x8f, 0x92).
+    let (pq_suite_a, pq_suite_b, pq_app_len, pq_commit_len) = pq_fixture_summary();
+    assert_eq!(pq_suite_a, 0x0020);
+    assert_eq!(pq_suite_b, 0x0020);
+    assert!(pq_app_len > 0 && pq_commit_len > 0);
+    for selector in [
+        0x00_u8, 0x0c_u8, 0x0f_u8, 0x12_u8, 0x80_u8, 0x8c_u8, 0x8f_u8, 0x92_u8,
+    ] {
         let mut input = vec![selector; 64];
         input[1] = 0x03;
         fuzz_mls_ingest(&input);
@@ -624,6 +642,12 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         assert!(fuzz_media_raw_json_bytes(payload, 0, false));
         assert!(fuzz_raw_public_event_json_bytes(payload));
         assert!(fuzz_stored_message_payload_bytes(payload));
+        assert!(fuzz_raw_pairing_json_bytes(452, payload));
+        assert!(fuzz_raw_reinit_request_json_bytes(payload));
+        assert!(fuzz_raw_push_repair_ask_json_bytes(payload));
+        assert!(fuzz_raw_push_gossip_json_bytes(447, payload));
+        assert!(fuzz_raw_account_pq_seed_json_bytes(payload));
+        assert!(fuzz_raw_history_delivery_json_bytes(payload));
     }
 
     for over_bound in [
@@ -648,6 +672,30 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         assert!(
             !fuzz_stored_message_payload_bytes(payload),
             "mls_ingest must reject over-bound non-MDKMP legacy JSON before StoredMessagePayload::decode"
+        );
+        assert!(
+            !fuzz_raw_pairing_json_bytes(452, payload),
+            "marmot_pairing must reject over-bound raw JSON before PairingMessage::from_content"
+        );
+        assert!(
+            !fuzz_raw_reinit_request_json_bytes(payload),
+            "app_components must reject over-bound raw JSON before ReInitKeyPackageRequestV1::decode"
+        );
+        assert!(
+            !fuzz_raw_push_repair_ask_json_bytes(payload),
+            "pq_app_wire must reject over-bound raw JSON before parse_push_repair_ask_v2"
+        );
+        assert!(
+            !fuzz_raw_push_gossip_json_bytes(447, payload),
+            "pq_app_wire must reject over-bound raw JSON before parse_push_gossip_v2"
+        );
+        assert!(
+            !fuzz_raw_account_pq_seed_json_bytes(payload),
+            "pq_app_wire must reject over-bound raw JSON before decode_account_pq_seed"
+        );
+        assert!(
+            !fuzz_raw_history_delivery_json_bytes(payload),
+            "pq_app_wire must reject over-bound raw JSON before HistoryDelivery::decode"
         );
 
         let mut mdkmp_framed = b"MDKMP".to_vec();
@@ -677,6 +725,20 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         mls_in.extend_from_slice(&payload_len.to_le_bytes());
         mls_in.extend_from_slice(payload);
         fuzz_mls_ingest(&mls_in);
+
+        let mut pairing_in = vec![0x00_u8, 0x00];
+        pairing_in.extend_from_slice(payload);
+        fuzz_marmot_pairing(&pairing_in);
+
+        let mut reinit_in = vec![0x06_u8];
+        reinit_in.extend_from_slice(payload);
+        fuzz_app_components(&reinit_in);
+
+        for prefix in [&[0x00_u8][..], &[0x02, 0x00], &[0x05], &[0x06]] {
+            let mut wire_in = prefix.to_vec();
+            wire_in.extend_from_slice(payload);
+            fuzz_pq_app_wire(&wire_in);
+        }
     }
 }
 
@@ -1163,6 +1225,168 @@ fn pq_welcome_corpus_replays_and_seeds_reach_their_branches() {
     assert_eq!(report.corpus_seeds, expected.len());
     for ((name, bytes), (_, outcome)) in seeds.iter().zip(expected) {
         assert_eq!(pq_welcome_outcome(bytes), *outcome, "{name}");
+    }
+}
+
+#[test]
+fn marmot_pairing_corpus_replays_and_seeds_reach_their_branches() {
+    use PairingOutcome::{
+        Admitted, Malformed, StructuredChecked, TooLarge, UnknownKind, UnsupportedVersion,
+    };
+
+    let report = replay_corpus(TargetId::MarmotPairing, &corpus_root())
+        .expect("marmot_pairing corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    let expected: &[(&str, PairingOutcome)] = &[
+        ("01_request_valid.bin", Admitted),
+        ("02_answer_valid.bin", Admitted),
+        ("03_reveal_valid.bin", Admitted),
+        ("04_confirm_new_device_valid.bin", Admitted),
+        ("05_confirm_existing_pq_mldsa44_valid.bin", Admitted),
+        ("06_cancel_known_reason_valid.bin", Admitted),
+        ("07_cancel_other_reason_valid.bin", Admitted),
+        ("08_unknown_kind_451.bin", UnknownKind),
+        ("09_unknown_kind_457.bin", UnknownKind),
+        ("10_unsupported_version_v2.bin", UnsupportedVersion),
+        ("11_malformed_uppercase_hex.bin", Malformed),
+        ("12_malformed_extra_field.bin", Malformed),
+        ("13_malformed_confirm_null_group.bin", Malformed),
+        ("14_oversize_content_over_10kib.bin", TooLarge),
+        ("15_structured_confirm_pq.bin", StructuredChecked),
+        ("16_structured_cancel_other.bin", StructuredChecked),
+    ];
+    let seeds = seed_files("marmot_pairing");
+    assert_eq!(
+        seeds
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        expected.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "every marmot_pairing seed has a pinned outcome"
+    );
+    assert_eq!(report.corpus_seeds, expected.len());
+    for ((name, bytes), (_, outcome)) in seeds.iter().zip(expected) {
+        assert_eq!(marmot_pairing_outcome(bytes), *outcome, "{name}");
+    }
+}
+
+#[test]
+fn app_components_corpus_replays_and_seeds_reach_their_branches() {
+    use AppComponentsOutcome::{Admitted, Rejected};
+
+    let report = replay_corpus(TargetId::AppComponents, &corpus_root())
+        .expect("app_components corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    let expected: &[(&str, AppComponentsOutcome)] = &[
+        ("01_roster_valid.bin", Admitted),
+        ("02_roster_trailing_byte.bin", Rejected),
+        ("03_roster_update_valid.bin", Admitted),
+        ("04_roster_update_empty.bin", Rejected),
+        ("05_device_tag_valid.bin", Admitted),
+        ("06_device_tag_truncated.bin", Rejected),
+        ("07_device_tag_content_pq_valid.bin", Admitted),
+        ("08_device_tag_content_oversized.bin", Rejected),
+        ("09_reinit_origin_valid.bin", Admitted),
+        ("10_reinit_origin_reserved_type0.bin", Rejected),
+        ("11_reinit_leaf_proof_valid.bin", Admitted),
+        ("12_reinit_leaf_proof_wrong_type.bin", Rejected),
+        ("13_reinit_leaf_proof_content_valid.bin", Admitted),
+        ("14_reinit_leaf_proof_content_trailing.bin", Rejected),
+        ("15_auth_proof_valid.bin", Admitted),
+        ("16_auth_proof_zero_timestamp.bin", Rejected),
+        ("17_account_proof_v3_valid.bin", Admitted),
+        ("18_account_proof_v3_short.bin", Rejected),
+        ("19_account_proof_v3_tbs_pq_valid.bin", Admitted),
+        ("20_account_proof_v3_tbs_noncanonical_varint.bin", Rejected),
+        ("21_leaf_instance_binary_valid.bin", Admitted),
+        ("22_leaf_instance_binary_all_zero.bin", Rejected),
+        ("23_leaf_instance_hex_valid.bin", Admitted),
+        ("24_leaf_instance_hex_uppercase.bin", Rejected),
+        ("25_reinit_kind462_valid.bin", Admitted),
+        ("26_reinit_kind462_noncanonical_ws.bin", Rejected),
+        ("27_reinit_kind463_binary_valid.bin", Admitted),
+        ("28_reinit_kind463_binary_nonzero_padding.bin", Rejected),
+        ("29_reinit_kind463_base64_valid.bin", Admitted),
+        ("30_reinit_kind463_framed_bad_version.bin", Rejected),
+    ];
+    let seeds = seed_files("app_components");
+    assert_eq!(
+        seeds
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        expected.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "every app_components seed has a pinned outcome"
+    );
+    assert_eq!(report.corpus_seeds, expected.len());
+    for ((name, bytes), (_, outcome)) in seeds.iter().zip(expected) {
+        assert_eq!(app_components_outcome(bytes), *outcome, "{name}");
+    }
+}
+
+#[test]
+fn pq_app_wire_corpus_replays_and_seeds_reach_their_branches() {
+    use PqAppWireOutcome::{Admitted, PushV2EngineChecked, Rejected, StructuredChecked};
+
+    let report = replay_corpus(TargetId::PqAppWire, &corpus_root())
+        .expect("pq_app_wire corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    let expected: &[(&str, PqAppWireOutcome)] = &[
+        ("01_push_repair_ask_v2_valid.bin", Admitted),
+        ("02_push_repair_ask_v2_wrong_version.bin", Rejected),
+        ("03_encrypted_token_v2_header_exact.bin", Admitted),
+        ("04_encrypted_token_v2_header_short.bin", Rejected),
+        ("05_push_gossip_v2_update_valid.bin", Admitted),
+        ("06_push_gossip_v2_list_valid.bin", Admitted),
+        ("07_push_gossip_v2_removal_valid.bin", Admitted),
+        ("08_push_gossip_v2_invalid_kind.bin", Rejected),
+        ("09_push_gossip_v2_bad_version.bin", Rejected),
+        ("10_push_trigger_v2_valid_chunks.bin", Admitted),
+        ("11_push_trigger_v2_bad_tags.bin", Rejected),
+        ("12_push_trigger_v2_bad_kind.bin", Rejected),
+        ("13_push_trigger_v2_truncated_b64.bin", Rejected),
+        (
+            "14_push_v2_engine_classical_ed25519.bin",
+            PushV2EngineChecked,
+        ),
+        ("15_push_v2_engine_pq_mldsa44.bin", PushV2EngineChecked),
+        ("16_kind478_pq_seed_valid.bin", Admitted),
+        ("17_kind478_pq_seed_uppercase_hex.bin", Rejected),
+        ("18_kind478_pq_seed_extra_field.bin", Rejected),
+        ("19_history_delivery_inline_pq_valid.bin", Admitted),
+        ("20_history_delivery_blossom_valid.bin", Admitted),
+        ("21_history_delivery_noncanonical_ws.bin", Rejected),
+        ("22_history_delivery_both_inline_and_blossom.bin", Rejected),
+        ("23_structured_kind478_roundtrip.bin", StructuredChecked),
+        (
+            "24_structured_history_delivery_pq_inline.bin",
+            StructuredChecked,
+        ),
+    ];
+    let seeds = seed_files("pq_app_wire");
+    assert_eq!(
+        seeds
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        expected.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        "every pq_app_wire seed has a pinned outcome"
+    );
+    assert_eq!(report.corpus_seeds, expected.len());
+    for ((name, bytes), (_, outcome)) in seeds.iter().zip(expected) {
+        assert_eq!(pq_app_wire_outcome(bytes), *outcome, "{name}");
     }
 }
 

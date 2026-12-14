@@ -36,7 +36,7 @@ use crate::AppError;
 pub(crate) const KIND_HISTORY_DELIVERY: u64 = 473;
 /// The longest content a delivery carries, in bytes: the device-group
 /// message budget small state uses.
-pub(crate) const MAX_HISTORY_DELIVERY_CONTENT_BYTES: usize = 32_768;
+pub const MAX_HISTORY_DELIVERY_CONTENT_BYTES: usize = 32_768;
 /// The most plaintext a classical `0x0001` (X25519 history key) bundle sent
 /// inline holds. Its ciphertext in base64, beside a 256-byte chat id, both
 /// slots and the sealed key, stays within [`MAX_HISTORY_DELIVERY_CONTENT_BYTES`].
@@ -97,17 +97,17 @@ const MAX_CHAT_ID_BYTES: usize = 256;
 /// One delivery: a bundle from the device at `from` to the device at `to`,
 /// for the chat `chat`, with its key and hash in `sealed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HistoryDelivery {
-    pub(crate) from: DeviceSlotId,
-    pub(crate) to: DeviceSlotId,
-    pub(crate) chat: Vec<u8>,
-    pub(crate) sealed: Vec<u8>,
-    pub(crate) bundle: DeliveredBundle,
+pub struct HistoryDelivery {
+    pub from: DeviceSlotId,
+    pub to: DeviceSlotId,
+    pub chat: Vec<u8>,
+    pub sealed: Vec<u8>,
+    pub bundle: DeliveredBundle,
 }
 
 /// How a delivery carries its bundle's ciphertext.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DeliveredBundle {
+pub enum DeliveredBundle {
     /// The ciphertext itself.
     Inline(Vec<u8>),
     /// The base URLs of the Blossom servers that hold it.
@@ -117,7 +117,7 @@ pub(crate) enum DeliveredBundle {
 impl HistoryDelivery {
     /// The delivery's content, in the canonical form. A server URL is
     /// written as itself: a valid one needs no JSON escape.
-    pub(crate) fn encode(&self) -> String {
+    pub fn encode(&self) -> String {
         let carried = match &self.bundle {
             DeliveredBundle::Inline(bundle) => {
                 format!(r#""bundle":"{}""#, BASE64_STANDARD.encode(bundle))
@@ -142,7 +142,7 @@ impl HistoryDelivery {
 
     /// Decode a delivery's content, accepting only the canonical form within
     /// the size budget.
-    pub(crate) fn decode(content: &str) -> Result<Self, AppError> {
+    pub fn decode(content: &str) -> Result<Self, AppError> {
         let invalid = || AppError::DeviceGroupRefused("history_delivery_format");
         if content.len() > MAX_HISTORY_DELIVERY_CONTENT_BYTES {
             return Err(invalid());

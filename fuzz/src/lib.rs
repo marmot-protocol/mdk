@@ -88,11 +88,14 @@ pub enum TargetId {
     Nip19References,
     AttachmentSniff,
     PqWelcome,
+    MarmotPairing,
+    AppComponents,
+    PqAppWire,
 }
 
 impl TargetId {
     /// All fuzz targets in canonical sequential order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::NostrPeeler,
         Self::MlsIngest,
         Self::MarmotMediaEvents,
@@ -102,6 +105,9 @@ impl TargetId {
         Self::Nip19References,
         Self::AttachmentSniff,
         Self::PqWelcome,
+        Self::MarmotPairing,
+        Self::AppComponents,
+        Self::PqAppWire,
     ];
 
     /// Canonical CLI and directory identifier for this target.
@@ -117,6 +123,9 @@ impl TargetId {
             Self::Nip19References => "nip19_references",
             Self::AttachmentSniff => "attachment_sniff",
             Self::PqWelcome => "pq_welcome",
+            Self::MarmotPairing => "marmot_pairing",
+            Self::AppComponents => "app_components",
+            Self::PqAppWire => "pq_app_wire",
         }
     }
 
@@ -132,6 +141,9 @@ impl TargetId {
             Self::Nip19References => targets::fuzz_nip19_references(data),
             Self::AttachmentSniff => targets::fuzz_attachment_sniff(data),
             Self::PqWelcome => targets::fuzz_pq_welcome(data),
+            Self::MarmotPairing => targets::fuzz_marmot_pairing(data),
+            Self::AppComponents => targets::fuzz_app_components(data),
+            Self::PqAppWire => targets::fuzz_pq_app_wire(data),
         }
     }
 
@@ -174,8 +186,11 @@ impl FromStr for TargetId {
             "nip19_references" | "nip19-references" => Ok(Self::Nip19References),
             "attachment_sniff" | "attachment-sniff" => Ok(Self::AttachmentSniff),
             "pq_welcome" | "pq-welcome" => Ok(Self::PqWelcome),
+            "marmot_pairing" | "marmot-pairing" => Ok(Self::MarmotPairing),
+            "app_components" | "app-components" => Ok(Self::AppComponents),
+            "pq_app_wire" | "pq-app-wire" => Ok(Self::PqAppWire),
             other => Err(format!(
-                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, attachment_sniff, or pq_welcome)"
+                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, uniffi_media, marmot_markdown, image_headers, nip19_references, attachment_sniff, pq_welcome, marmot_pairing, app_components, or pq_app_wire)"
             )),
         }
     }

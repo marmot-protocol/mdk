@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use cgka_engine::account_identity_proof::{
-    AccountIdentityProofRequest, AccountIdentityProofSigner,
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3Request,
+    AccountIdentityProofV3Signer, MlDsa44ProofKeyPair,
 };
 use cgka_engine::canonicalization::{CanonicalizationPolicy, CanonicalizationState};
 use cgka_engine::openmls_projection::{
@@ -17,23 +18,26 @@ use cgka_engine::openmls_projection::{
     canonicalize_stored_openmls_messages, materialize_openmls_candidate_paths, project_mls_message,
     replay_openmls_messages,
 };
-use cgka_engine::{Engine, EngineBuilder, ManualConvergenceClock};
-#[cfg(test)]
+use cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST;
+use cgka_engine::{
+    Ciphersuite, DEFAULT_CIPHERSUITE, Engine, EngineBuilder, ManualConvergenceClock,
+    SystemWallClock,
+};
 use cgka_traits::MARMOT_APP_EVENT_KIND_CHAT;
-#[cfg(test)]
-use cgka_traits::app_components::{AppComponentData, NostrRoutingV1, encode_nostr_routing_v1};
-use cgka_traits::app_components::{NOSTR_ROUTING_COMPONENT_ID, default_group_components};
-#[cfg(test)]
+use cgka_traits::app_components::{
+    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, AppComponentData, GROUP_REINIT_COMPONENT_ID,
+    LEAF_INSTANCE_COMPONENT_ID, ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN,
+    NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1,
+    default_group_components, encode_nostr_routing_v1,
+};
 use cgka_traits::app_event::MarmotAppEvent;
-use cgka_traits::engine::CgkaEngine;
-#[cfg(test)]
 use cgka_traits::engine::{
-    CreateGroupRequest, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+    CgkaEngine, CreateGroupRequest, GroupEvent, KeyPackage, OutboundWelcome, SendIntent, SendResult,
 };
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage};
+use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage, PqWelcomeProvenance};
 use cgka_traits::message::StoredMessagePayload;
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{GroupStorage, MessageStorage, StorageError, StorageProvider};
@@ -66,12 +70,13 @@ use crate::{MAX_INPUT_BYTES, MAX_SEQUENCE_STEPS};
 const GROUP_EVENT_EXPORTER_KEY: &str = "marmot/group-event";
 const SEAL_NONCE_LEN: usize = 12;
 const FIXED_TIMESTAMP_SECS: u64 = 1_700_000_000;
-#[cfg(test)]
 const ALICE_KEY_BYTES: [u8; 32] = [0x17; 32];
 const BOB_KEY_BYTES: [u8; 32] = [0x29; 32];
+const ALICE_PQ_SEED: [u8; 32] = [0x53; 32];
+const BOB_PQ_SEED: [u8; 32] = [0x67; 32];
 const BOB_DB_KEY_BYTES: [u8; 32] = [0x42; 32];
-#[cfg(test)]
 const ALICE_DB_KEY_BYTES: [u8; 32] = [0x31; 32];
+const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
 
 #[derive(Clone)]
 struct FixedWallClock(u64);
@@ -133,6 +138,35 @@ impl AccountIdentityProofSigner for NostrProofSigner {
             .proof_event()
             .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
         request.signature_from_signed_event(event)
+    }
+}
+
+struct NostrV3ProofSigner {
+    keys: Keys,
+    pq: MlDsa44ProofKeyPair,
+    entropy: SeededEntropy,
+}
+
+impl AccountIdentityProofV3Signer for NostrV3ProofSigner {
+    fn pq_public_key(&self) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
+        self.pq.public_key()
+    }
+
+    fn sign_classical_v3_proof(
+        &self,
+        request: &AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
+            return Err("request account identity does not match harness key".into());
+        }
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+
+    fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String> {
+        self.pq.sign_hedged(tbs, &self.entropy)
     }
 }
 
@@ -232,6 +266,8 @@ impl TransportPeeler for EpochSealedPeeler {
 }
 
 struct MlsFixtureTemplate {
+    is_pq: bool,
+    wall_clock_secs: u64,
     bob_db_bytes: Vec<u8>,
     group_a: GroupId,
     route_a: Vec<u8>,
@@ -339,6 +375,33 @@ fn fixture_template() -> &'static MlsFixtureTemplate {
     TEMPLATE.get_or_init(load_checked_in_template)
 }
 
+fn pq_fixture_template() -> &'static MlsFixtureTemplate {
+    static PQ_TEMPLATE: OnceLock<MlsFixtureTemplate> = OnceLock::new();
+    PQ_TEMPLATE.get_or_init(build_pq_reinit_template)
+}
+
+/// Inspect the live offline `0x0020` + `ProtocolProfile::Current` + `ReInit`
+/// (`0x8010`/`0x8011`/`0x8014`) fixture template for regression tests.
+#[must_use]
+pub fn pq_fixture_summary() -> (u16, u16, usize, usize) {
+    let tpl = pq_fixture_template();
+    let (dir, storage) = open_bob_clone(tpl);
+    let mut bob = build_engine_for_template(tpl, storage.clone(), BOB_KEY_BYTES, 200);
+    bob.hydrate_all_stored_groups()
+        .expect("hydrate bob pq groups");
+    let suite_a = u16::from(bob.group_ciphersuite(&tpl.group_a).expect("suite_a"));
+    let suite_b = u16::from(bob.group_ciphersuite(&tpl.group_b).expect("suite_b"));
+    drop(bob);
+    storage.close().expect("close pq summary storage");
+    drop(dir);
+    (
+        suite_a,
+        suite_b,
+        tpl.group_a_app_mls_wire.len(),
+        tpl.group_a_commit_mls_wire.len(),
+    )
+}
+
 fn load_checked_in_template() -> MlsFixtureTemplate {
     let manifest: MlsFixtureManifest =
         serde_json::from_str(MANIFEST_JSON).expect("parse checked-in mls_ingest manifest.json");
@@ -384,6 +447,8 @@ fn load_checked_in_template() -> MlsFixtureTemplate {
 
     let bob_db_bytes = std::fs::read(&bob_path).expect("read deterministic bob.sqlite bytes");
     MlsFixtureTemplate {
+        is_pq: false,
+        wall_clock_secs: FIXED_TIMESTAMP_SECS,
         bob_db_bytes,
         group_a,
         route_a,
@@ -397,6 +462,313 @@ fn load_checked_in_template() -> MlsFixtureTemplate {
         group_b,
         group_b_app_msg: manifest.group_b_app_msg.to_transport(),
         welcome_raw_msg: manifest.welcome_raw_msg.to_transport(),
+    }
+}
+
+fn build_pq_reinit_template() -> MlsFixtureTemplate {
+    let now_secs = SystemWallClock.now().0;
+    let temp = tempfile::Builder::new()
+        .prefix("marmot-fuzz-mls-pq-")
+        .tempdir()
+        .expect("create private temp dir for pq mls fixture");
+    let alice_path = temp.path().join("alice-pq.sqlite");
+    let bob_path = temp.path().join("bob-pq.sqlite");
+    let alice_store = SqliteAccountStorage::open_encrypted_with_options(
+        &alice_path,
+        &SqlCipherKey::raw(ALICE_DB_KEY_BYTES),
+        sqlite_options(),
+    )
+    .expect("open alice pq template db");
+    let bob_store = SqliteAccountStorage::open_encrypted_with_options(
+        &bob_path,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        sqlite_options(),
+    )
+    .expect("open bob pq template db");
+
+    let mut alice = build_pq_deterministic_engine(
+        alice_store.clone(),
+        ALICE_KEY_BYTES,
+        ALICE_PQ_SEED,
+        100,
+        now_secs,
+    );
+    let mut bob =
+        build_pq_deterministic_engine(bob_store.clone(), BOB_KEY_BYTES, BOB_PQ_SEED, 200, now_secs);
+
+    // 1. Found a classical `0x0001` group with `0x8010`/`0x8011`/`0x8014` capabilities,
+    // then run a real two-phase ReInit upgrade into `0x0020` (`group_a`) so Bob's
+    // template holds `0x8010` origin + leaf proof, `0x8011` V3 proof, `0x8014` wrap
+    // provenance, and the predecessor ReInit tombstone.
+    let kp_old = with_source(bob.fresh_key_package().expect("bob kp_old"), 1);
+    let (old_group, res_old) = alice
+        .create_group(CreateGroupRequest {
+            name: "pq-predecessor".to_owned(),
+            description: "fuzz pq reinit predecessor".to_owned(),
+            members: vec![kp_old],
+            required_features: Vec::new(),
+            app_components: vec![routing_component([0xa1_u8; 32])],
+            initial_admins: Vec::new(),
+        })
+        .expect("create old_group");
+    let welcome_old = match res_old {
+        SendResult::FoundingGroupCreated { welcomes } => {
+            welcomes.into_iter().next().expect("welcome_old")
+        }
+        other => panic!("unexpected create old_group result: {other:?}"),
+    };
+    let welcome_old_msg = raw_welcome_message(&welcome_old);
+    let joined_old = bob
+        .join_welcome(
+            welcome_old_msg.clone(),
+            raw_welcome_peeled_for_outbound(&welcome_old_msg, &welcome_old),
+        )
+        .expect("bob join old_group");
+    assert_eq!(joined_old, old_group);
+
+    let SendResult::ApplicationMessage { msg: req_msg, .. } = alice
+        .send_reinit_key_package_request(&old_group, PQ_SUITE, None)
+        .expect("alice send kind 462 reinit request")
+    else {
+        panic!("expected kind 462 ApplicationMessage");
+    };
+    assert!(matches!(
+        bob.ingest(req_msg).expect("bob ingest kind 462"),
+        IngestOutcome::Processed
+    ));
+    let (sender, sender_leaf, req_event) = bob
+        .drain_events()
+        .into_iter()
+        .rev()
+        .find_map(|ev| match ev {
+            GroupEvent::MessageReceived {
+                group_id,
+                sender,
+                sender_leaf_index,
+                payload,
+                ..
+            } if group_id == old_group => {
+                let app = MarmotAppEvent::decode(&payload).ok()?;
+                (app.kind == KIND_REINIT_KEY_PACKAGE_REQUEST)
+                    .then(|| (sender, sender_leaf_index.expect("sender leaf"), app))
+            }
+            _ => None,
+        })
+        .expect("bob received kind 462 request");
+    let Some(SendResult::ApplicationMessage { msg: offer_msg, .. }) = bob
+        .respond_to_reinit_request(&old_group, sender_leaf, &sender, &req_event)
+        .expect("bob respond with kind 463 offer")
+    else {
+        panic!("expected kind 463 offer ApplicationMessage");
+    };
+    assert!(matches!(
+        alice.ingest(offer_msg).expect("alice ingest kind 463"),
+        IngestOutcome::Processed
+    ));
+
+    let SendResult::GroupEvolution {
+        msg: phase1_commit_msg,
+        pending: phase1_pending,
+        ..
+    } = alice
+        .prepare_reinit_commit(&old_group, PQ_SUITE, None)
+        .expect("alice prepare reinit phase 1 commit")
+    else {
+        panic!("expected GroupEvolution from prepare_reinit_commit");
+    };
+    alice
+        .confirm_published(phase1_pending)
+        .expect("confirm phase1 reinit commit");
+    alice
+        .converge_stored_openmls_messages_at(&old_group, u64::MAX)
+        .expect("settle alice phase1 reinit");
+    let _ = bob
+        .ingest(phase1_commit_msg)
+        .expect("bob ingest phase1 reinit commit");
+    bob.converge_stored_openmls_messages_at(&old_group, u64::MAX)
+        .expect("settle bob phase1 reinit");
+
+    let phase2 = alice
+        .complete_reinit_phase2(&old_group)
+        .expect("alice complete reinit phase 2");
+    let group_a = phase2.new_group_id;
+    let welcome_a = phase2
+        .welcomes
+        .into_iter()
+        .next()
+        .expect("reinit phase2 welcome_a");
+    assert!(
+        welcome_a
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.pq_wrap.as_ref())
+            .is_some(),
+        "ReInit phase2 welcome must carry 0x8014 pq_wrap"
+    );
+    let welcome_raw_msg = raw_welcome_message(&welcome_a);
+    let welcome_a_peeled = raw_welcome_peeled_for_outbound(&welcome_raw_msg, &welcome_a);
+    assert_eq!(
+        bob.ingest(welcome_raw_msg.clone())
+            .expect("bob stage reinit welcome"),
+        IngestOutcome::InboxSealed
+    );
+    bob.ingest_unsealed_with_ratchet_tree(welcome_raw_msg.clone(), Ok(welcome_a_peeled), None)
+        .expect("bob join reinit successor group_a");
+    assert_eq!(
+        bob.group_ciphersuite(&group_a).expect("group_a suite"),
+        PQ_SUITE
+    );
+    assert!(
+        bob.reinit_tombstone(&old_group)
+            .expect("read reinit tombstone")
+            .is_some(),
+        "bob must retain old_group reinit tombstone"
+    );
+
+    // 2. Second native `0x0020` group (`group_b`) for cross-group isolation checks.
+    let kp_b = with_source(
+        bob.fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .expect("bob pq kp_b"),
+        2,
+    );
+    let (group_b, res_b) = alice
+        .create_group_with_ciphersuite(
+            CreateGroupRequest {
+                name: "pq-group-b".to_owned(),
+                description: "fuzz pq group b".to_owned(),
+                members: vec![kp_b],
+                required_features: Vec::new(),
+                app_components: vec![routing_component([0xb2_u8; 32])],
+                initial_admins: Vec::new(),
+            },
+            PQ_SUITE,
+        )
+        .expect("create pq group_b");
+    let welcome_b = match res_b {
+        SendResult::FoundingGroupCreated { welcomes } => {
+            welcomes.into_iter().next().expect("welcome_b")
+        }
+        other => panic!("unexpected create pq group_b result: {other:?}"),
+    };
+    let welcome_b_msg = raw_welcome_message(&welcome_b);
+    let joined_b = bob
+        .join_welcome(
+            welcome_b_msg.clone(),
+            raw_welcome_peeled_for_outbound(&welcome_b_msg, &welcome_b),
+        )
+        .expect("bob join pq group_b");
+    assert_eq!(joined_b, group_b);
+    assert_eq!(
+        bob.group_ciphersuite(&group_b).expect("group_b suite"),
+        PQ_SUITE
+    );
+
+    let alice_ctx_a = GroupContextSnapshot::from_context(
+        alice
+            .group_context(&group_a)
+            .expect("alice pq group_a context")
+            .as_ref(),
+        &[GROUP_EVENT_EXPORTER_KEY],
+    );
+    let bob_ctx_a = GroupContextSnapshot::from_context(
+        bob.group_context(&group_a)
+            .expect("bob pq group_a context")
+            .as_ref(),
+        &[GROUP_EVENT_EXPORTER_KEY],
+    );
+    let route_a = bob_ctx_a
+        .transport_group_id()
+        .expect("reinit successor group_a rotated route")
+        .to_vec();
+
+    let alice_hex = hex::encode(alice.self_id().as_slice());
+    let inner_a = MarmotAppEvent::new(
+        alice_hex.clone(),
+        now_secs,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "synthetic pq group a message",
+    )
+    .encode()
+    .expect("encode pq inner_a");
+    let group_a_app_msg = match alice
+        .send(SendIntent::AppMessage {
+            group_id: group_a.clone(),
+            payload: inner_a,
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .expect("alice send pq app_a")
+    {
+        SendResult::ApplicationMessage { msg, .. } => msg,
+        other => panic!("unexpected pq app_a send result: {other:?}"),
+    };
+    let group_a_app_mls_wire =
+        unseal_group_bytes(&group_a_app_msg.payload, &alice_ctx_a).expect("unseal pq app_a");
+
+    let inner_b = MarmotAppEvent::new(
+        alice_hex,
+        now_secs,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "synthetic pq group b message",
+    )
+    .encode()
+    .expect("encode pq inner_b");
+    let group_b_app_msg = match alice
+        .send(SendIntent::AppMessage {
+            group_id: group_b.clone(),
+            payload: inner_b,
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .expect("alice send pq app_b")
+    {
+        SendResult::ApplicationMessage { msg, .. } => msg,
+        other => panic!("unexpected pq app_b send result: {other:?}"),
+    };
+
+    let group_a_commit_msg = match alice
+        .send(SendIntent::UpdateGroupData {
+            group_id: group_a.clone(),
+            name: Some("pq-group-a-renamed".to_owned()),
+            description: None,
+        })
+        .expect("alice update pq group_a")
+    {
+        SendResult::GroupEvolution { msg, pending, .. } => {
+            alice
+                .confirm_published(pending)
+                .expect("confirm pq group_a update");
+            msg
+        }
+        other => panic!("unexpected pq group_a update result: {other:?}"),
+    };
+    let group_a_commit_mls_wire =
+        unseal_group_bytes(&group_a_commit_msg.payload, &alice_ctx_a).expect("unseal pq commit_a");
+
+    drop(alice);
+    drop(bob);
+    alice_store.close().expect("close alice pq db");
+    bob_store.close().expect("close bob pq template db");
+
+    let bob_db_bytes = std::fs::read(&bob_path).expect("read pq bob.sqlite bytes");
+    drop(temp);
+
+    MlsFixtureTemplate {
+        is_pq: true,
+        wall_clock_secs: now_secs,
+        bob_db_bytes,
+        group_a,
+        route_a,
+        group_a_context: bob_ctx_a,
+        group_a_app_msg,
+        group_a_app_mls_wire,
+        group_a_commit_msg,
+        group_a_commit_mls_wire,
+        group_b,
+        group_b_app_msg,
+        welcome_raw_msg,
     }
 }
 
@@ -472,7 +844,66 @@ fn build_deterministic_engine(
         .expect("build deterministic fuzz Engine")
 }
 
-#[cfg(test)]
+fn build_engine_for_template(
+    tpl: &MlsFixtureTemplate,
+    storage: SqliteAccountStorage,
+    key_bytes: [u8; 32],
+    entropy_seed: u64,
+) -> Engine<SqliteAccountStorage> {
+    if tpl.is_pq {
+        build_pq_deterministic_engine(
+            storage,
+            key_bytes,
+            BOB_PQ_SEED,
+            entropy_seed,
+            tpl.wall_clock_secs,
+        )
+    } else {
+        build_deterministic_engine(storage, key_bytes, entropy_seed)
+    }
+}
+
+fn build_pq_deterministic_engine(
+    storage: SqliteAccountStorage,
+    key_bytes: [u8; 32],
+    pq_seed: [u8; 32],
+    entropy_seed: u64,
+    now_secs: u64,
+) -> Engine<SqliteAccountStorage> {
+    let secret = SecretKey::from_slice(&key_bytes).expect("fixed valid secret key");
+    let keys = Keys::new(secret);
+    let identity = keys.public_key().to_bytes().to_vec();
+    let mut supported = default_group_components();
+    supported.insert(NOSTR_ROUTING_COMPONENT_ID);
+    supported.insert(GROUP_REINIT_COMPONENT_ID);
+    supported.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    supported.insert(LEAF_INSTANCE_COMPONENT_ID);
+    supported.insert(NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+    EngineBuilder::new(storage)
+        .identity(identity)
+        .account_identity_proof_signer(Arc::new(NostrProofSigner { keys: keys.clone() }))
+        .account_identity_proof_v3_signer(Arc::new(NostrV3ProofSigner {
+            keys,
+            pq: MlDsa44ProofKeyPair::from_seed(pq_seed),
+            entropy: SeededEntropy::new(entropy_seed ^ 0x51a7_9b23),
+        }))
+        .supported_app_components(supported)
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+        .protocol_profile(ProtocolProfile::Current)
+        .maintenance_sources(
+            Arc::new(FixedWallClock(now_secs)),
+            Arc::new(SeededEntropy::new(entropy_seed)),
+        )
+        .monotonic_clock(Arc::new(FixedMonotonicClock(1_000)))
+        .convergence_clock(Arc::new(ManualConvergenceClock::new(
+            1_000,
+            now_secs.saturating_mul(1_000),
+        )))
+        .peeler(Box::new(EpochSealedPeeler))
+        .build()
+        .expect("build pq deterministic fuzz Engine")
+}
+
 fn routing_component(route: [u8; 32]) -> AppComponentData {
     let routing = NostrRoutingV1::new(route, vec!["wss://relay.example".to_owned()])
         .expect("valid routing component");
@@ -482,7 +913,6 @@ fn routing_component(route: [u8; 32]) -> AppComponentData {
     }
 }
 
-#[cfg(test)]
 fn raw_welcome_message(welcome: &OutboundWelcome) -> TransportMessage {
     let mut hasher = Sha256::new();
     hasher.update(welcome.local_id.as_slice());
@@ -500,7 +930,37 @@ fn raw_welcome_message(welcome: &OutboundWelcome) -> TransportMessage {
     }
 }
 
-#[cfg(test)]
+fn raw_welcome_peeled_for_outbound(
+    msg: &TransportMessage,
+    outbound: &OutboundWelcome,
+) -> PeeledMessage {
+    if let Some(pq_wrap) = outbound
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.pq_wrap.as_ref())
+    {
+        PeeledMessage {
+            id: msg.id.clone(),
+            group_id: None,
+            sender: None,
+            content: PeeledContent::Welcome {
+                created_at: None,
+                bytes: msg.payload.clone(),
+                key_package_event_id: None,
+                ratchet_tree_reference: None,
+                key_package_ref: None,
+                pq_welcome: Some(PqWelcomeProvenance {
+                    delivery_kind: pq_wrap.delivery_kind,
+                    key_package_ref: pq_wrap.key_package_ref.clone(),
+                }),
+            },
+            origin: msg.clone(),
+        }
+    } else {
+        raw_welcome_peeled(msg)
+    }
+}
+
 fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
     PeeledMessage {
         id: msg.id.clone(),
@@ -518,7 +978,6 @@ fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
     }
 }
 
-#[cfg(test)]
 fn with_source(kp: KeyPackage, tag: u8) -> KeyPackage {
     KeyPackage::with_source_event_id(kp.bytes().to_vec(), MessageId::new(vec![tag; 32]))
         .with_protocol_profile(kp.protocol_profile)
@@ -852,10 +1311,20 @@ fn open_bob_clone(tpl: &MlsFixtureTemplate) -> (TempDir, SqliteAccountStorage) {
 }
 
 /// Bounded entrypoint for Seam 2 (`cgka-engine`).
+///
+/// Bit 7 of the selector byte picks the `0x0020` / `ProtocolProfile::Current`
+/// ReInit (`0x8010`/`0x8011`/`0x8014`) fixture when set, or preserves the
+/// checked-in classical `0x0001` fixture when clear so existing corpora replay
+/// identically.
 pub fn fuzz_mls_ingest(raw: &[u8]) {
-    let tpl = fixture_template();
     let mut cursor = BoundedCursor::new(&raw[..raw.len().min(MAX_INPUT_BYTES)]);
-    match cursor.take_u8() % 20 {
+    let selector = cursor.take_u8();
+    let tpl = if (selector & 0x80) != 0 {
+        pq_fixture_template()
+    } else {
+        fixture_template()
+    };
+    match (selector & 0x7f) % 20 {
         0..=11 => fuzz_wire_projection_and_stored_payload(tpl, &mut cursor),
         12..=14 => fuzz_openmls_replay_and_canonicalization(tpl, &mut cursor),
         15..=17 => fuzz_engine_ingest_fail_closed_and_isolation(tpl, &mut cursor),
@@ -889,7 +1358,7 @@ fn mutate_wire_bytes(out: &mut Vec<u8>, cursor: &mut BoundedCursor<'_>) {
             }
             _ => {
                 let extra = cursor.take_bytes(32);
-                let room = 4096_usize.saturating_sub(out.len());
+                let room = 16_384_usize.saturating_sub(out.len());
                 out.extend_from_slice(&extra[..extra.len().min(room)]);
             }
         }
@@ -1199,7 +1668,7 @@ fn fuzz_engine_ingest_fail_closed_and_isolation(
     cursor: &mut BoundedCursor<'_>,
 ) {
     let (dir, storage) = open_bob_clone(tpl);
-    let mut bob = build_deterministic_engine(storage.clone(), BOB_KEY_BYTES, 900);
+    let mut bob = build_engine_for_template(tpl, storage.clone(), BOB_KEY_BYTES, 900);
     bob.hydrate_all_stored_groups().expect("hydrate bob groups");
 
     let fp_b_before = storage
@@ -1292,8 +1761,8 @@ fn fuzz_engine_ingest_fail_closed_and_isolation(
 fn fuzz_twin_engine_determinism(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'_>) {
     let (dir_one, store_one) = open_bob_clone(tpl);
     let (dir_two, store_two) = open_bob_clone(tpl);
-    let mut bob_one = build_deterministic_engine(store_one.clone(), BOB_KEY_BYTES, 777);
-    let mut bob_two = build_deterministic_engine(store_two.clone(), BOB_KEY_BYTES, 777);
+    let mut bob_one = build_engine_for_template(tpl, store_one.clone(), BOB_KEY_BYTES, 777);
+    let mut bob_two = build_engine_for_template(tpl, store_two.clone(), BOB_KEY_BYTES, 777);
     bob_one
         .hydrate_all_stored_groups()
         .expect("hydrate bob_one groups");
