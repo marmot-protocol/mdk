@@ -102,6 +102,11 @@ if [[ -n "$(git status --porcelain)" ]]; then
   git status --short >&2
   exit 1
 fi
+shallow="$(git rev-parse --is-shallow-repository)"
+if [[ "$shallow" == true ]]; then
+  echo "shallow checkout: run 'git fetch --unshallow origin' against a complete origin, then retry" >&2
+  exit 1
+fi
 if [[ -z "$context_file" ]]; then
   echo "warning: no --context; reviewers cannot judge whether the change is needed" >&2
 fi

@@ -90,7 +90,9 @@ allow rules, so a launch does not stall on a prompt.
 ## Prepare a round
 
 **Commit first.** `prepare-round.sh` refuses to run with uncommitted or
-untracked files, so every verdict covers exactly what you will ship.
+untracked files, so every verdict covers exactly what you will ship. It
+also requires full Git history. If the checkout is shallow, run
+`git fetch --unshallow origin` against a complete origin before retrying.
 
 **Write the context.** Reviewers judge whether the change should exist, not
 only whether the code is right, so they need to know what it is for. Write a
