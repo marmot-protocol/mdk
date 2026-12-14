@@ -764,7 +764,10 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
         &bob_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.base_url()],
+            ..MarmotDeployment::white_noise()
+        },
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -1433,7 +1436,10 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
         &bob_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.base_url()],
+            ..MarmotDeployment::white_noise()
+        },
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -2759,7 +2765,11 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
 
     const PQ_SUITE_ID: u16 = 0x0020;
 
-    for inline_ratchet_tree in [true, false] {
+    // Bob's deployment does not list the test Blossom server: he takes a
+    // `ReInit`'s tree from it only for a group he accepted. While the
+    // predecessor is still a pending invite, its sender chose that host, so
+    // Bob never dials it (mdk#4224).
+    for (inline_ratchet_tree, bob_accepts) in [(true, true), (false, true), (false, false)] {
         let blossom = LocalBlossomServer::start().await;
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
@@ -2900,7 +2910,9 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             NostrTransportEvent::from_transport_message(&bob_founding_msg).unwrap();
         deliver_event_at(&mut bob, &bob_founding_ev, Timestamp(unix_now_seconds())).await;
         bob.sync().await.unwrap();
-        bob.accept_group_invite(&old_gid).unwrap();
+        if bob_accepts {
+            bob.accept_group_invite(&old_gid).unwrap();
+        }
 
         let carol_founding_msg = alice_sealer.seal_welcome(&w_carol_founding).await.unwrap();
         let carol_founding_peeled = carol_sealer.unseal(&carol_founding_msg).await.unwrap();
@@ -3155,6 +3167,17 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         ))
         .await;
         bob.retry_group_convergence(&old_gid).await.unwrap();
+        if let (Some(sha), false) = (ext_blob_sha256, bob_accepts) {
+            assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+            assert_eq!(blossom.gets_for(&sha), 0, "no request reached the host");
+            assert!(
+                bob_app
+                    .group("bob", &hex::encode(new_gid.as_slice()))
+                    .unwrap()
+                    .is_none()
+            );
+            continue;
+        }
         if let Some(sha) = ext_blob_sha256 {
             assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
             assert_eq!(blossom.gets_for(&sha), 1);

@@ -20,7 +20,10 @@ pub struct MarmotDeployment {
     pub discovery_indexer_relays: Vec<String>,
     /// Blossom servers signed into a new group's encrypted-media component.
     /// Each must accept opaque `application/octet-stream` blobs: encrypted
-    /// media is indistinguishable from random bytes.
+    /// media is indistinguishable from random bytes. They are also the only
+    /// hosts an invitation's ratchet tree is fetched from before the user
+    /// accepts it: an invite whose tree is elsewhere is dropped unfetched, so
+    /// its sender cannot learn the recipient's address.
     pub new_group_media_endpoints: Vec<String>,
     /// Blossom server for encrypted group images. Group state records no
     /// server, so every client sharing a group must use the same one.
