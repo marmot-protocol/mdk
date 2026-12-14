@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -87,7 +87,7 @@ pub(super) async fn file_upload_idle_timeout(
 /// A candidate that cannot resolve, connect, return headers, and yield its first
 /// body bytes within this bound gives the next ordered locator a chance. The
 /// candidate transfer deadline and read-idle timeout govern an active body.
-const BLOSSOM_CANDIDATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const BLOSSOM_CANDIDATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Preserve a bounded tail for another locator without returning to equal
 /// division, which can terminate a healthy progressing large transfer.
 const BLOSSOM_FALLBACK_RESERVE_MAX: Duration = Duration::from_secs(30);
@@ -97,6 +97,13 @@ const BLOSSOM_ADDRESS_LEASE: Duration = Duration::from_secs(60);
 const BLOSSOM_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const BLOSSOM_ORIGIN_CACHE_LIMIT: usize = 32;
 const BLOSSOM_REDIRECT_LIMIT: usize = 5;
+/// Bounded dedicated OS-thread pools for system DNS lookups, kept separate from
+/// Tokio's blocking pool so stalled `getaddrinfo` calls cannot starve staging
+/// cleanup or SQLite writes, and split between Blossom transfers and
+/// profile-image fetches so untrusted avatar hosts cannot starve Blossom
+/// uploads or downloads (`mdk#4148`).
+const BLOSSOM_DNS_POOL_LIMIT: usize = 8;
+const PROFILE_DNS_POOL_LIMIT: usize = 8;
 /// Largest encrypted media blob this implementation will upload or download.
 ///
 /// The encrypted-media wire format has no 64 MiB protocol limit. Keep this
@@ -336,10 +343,14 @@ struct MediaOriginSlot {
 struct BlossomHttpTransportInner {
     origins: StdMutex<HashMap<MediaOrigin, MediaOriginSlot>>,
     resolver: DnsResolver,
-    /// This transport's connection pools: never shared with another
+    /// This transport's Blossom connection pools: never shared with another
     /// transport, so one account's transfers never share another's
     /// connections.
     clients: SharedMediaClients,
+    /// Separate connection pools, pin cache, and fallback DNS resolver for
+    /// profile-image fetches so evicted avatar pins never fall back onto the
+    /// Blossom DNS pool (`mdk#4148`).
+    profile_clients: SharedMediaClients,
 }
 
 /// Per-account HTTP setup shared by compatible Blossom transfers.
@@ -392,6 +403,7 @@ impl BlossomHttpTransport {
             BLOSSOM_CANDIDATE_STARTUP_TIMEOUT,
             MEDIA_BLOB_TRANSFER_TIMEOUT,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
@@ -403,11 +415,13 @@ impl BlossomHttpTransport {
         candidate_startup_timeout: Duration,
         transfer_timeout: Duration,
         resolver: DnsResolver,
+        profile_resolver: DnsResolver,
     ) -> Self {
         Self {
             inner: Arc::new(BlossomHttpTransportInner {
                 origins: StdMutex::new(HashMap::new()),
                 clients: SharedMediaClients::new(resolver.clone(), MediaPooling::Transport),
+                profile_clients: SharedMediaClients::new(profile_resolver, MediaPooling::Transport),
                 resolver,
             }),
             allow_loopback_http,
@@ -435,6 +449,7 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             MEDIA_BLOB_TRANSFER_TIMEOUT,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
@@ -452,6 +467,7 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             transfer_timeout,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
@@ -474,17 +490,36 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             transfer_timeout,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
     #[cfg(test)]
     /// Inject a resolver so tests can prove that expired origin leases are
     /// resolved and vetted again.
-    pub(super) fn for_test_with_resolver(
+    pub(crate) fn for_test_with_resolver(
         allow_loopback_http: bool,
         address_lease: Duration,
         candidate_startup_timeout: Duration,
         resolver: DnsResolver,
+    ) -> Self {
+        Self::for_test_with_resolvers(
+            allow_loopback_http,
+            address_lease,
+            candidate_startup_timeout,
+            resolver.clone(),
+            resolver,
+        )
+    }
+
+    #[cfg(test)]
+    /// Inject separate Blossom and profile-image resolvers for pool-isolation tests.
+    pub(crate) fn for_test_with_resolvers(
+        allow_loopback_http: bool,
+        address_lease: Duration,
+        candidate_startup_timeout: Duration,
+        resolver: DnsResolver,
+        profile_resolver: DnsResolver,
     ) -> Self {
         Self::with_policy(
             allow_loopback_http,
@@ -492,6 +527,7 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             MEDIA_BLOB_TRANSFER_TIMEOUT,
             resolver,
+            profile_resolver,
         )
     }
 
@@ -534,7 +570,10 @@ impl BlossomHttpTransport {
             slot.generation.clone()
         };
 
-        let mut generation = generation.lock().await;
+        let lookup_deadline = tokio::time::Instant::now() + self.candidate_startup_timeout;
+        let mut generation = tokio::time::timeout_at(lookup_deadline, generation.lock())
+            .await
+            .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))?;
         let now = Instant::now();
         if let Some(cached) = generation.as_ref()
             && cached.expires_at > now
@@ -544,11 +583,19 @@ impl BlossomHttpTransport {
             self.inner.clients.pin(cached.pin.as_ref());
             return Ok(cached.client.clone());
         }
+        if tokio::time::Instant::now() >= lookup_deadline {
+            return Err(AppError::BlobStore("media host DNS lookup failed".into()));
+        }
 
         let allow_loopback = url.scheme() == "http"
             && self.allow_loopback_http
             && url.host().map(is_loopback_host).unwrap_or(false);
-        let mut pin = resolve_media_host_with(url, allow_loopback, &self.inner.resolver).await?;
+        let mut pin = tokio::time::timeout_at(
+            lookup_deadline,
+            resolve_media_host_with(url, allow_loopback, &self.inner.resolver),
+        )
+        .await
+        .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))??;
         if let Some((_, addresses)) = &mut pin {
             *addresses = dedup_addrs_preserving_order(std::mem::take(addresses));
         }
@@ -587,6 +634,11 @@ impl BlossomHttpTransport {
             .clients
             .built
             .load(std::sync::atomic::Ordering::SeqCst)
+            + self
+                .inner
+                .profile_clients
+                .built
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Reuse the same safe origin cache through a view that rejects loopback
@@ -615,17 +667,133 @@ impl BlossomHttpTransport {
     }
 }
 
-/// Resolve the full address set so every answer can be vetted before a client
-/// is pinned to that generation.
-fn system_dns_resolver() -> DnsResolver {
-    Arc::new(|domain, port| {
-        Box::pin(async move {
-            tokio::net::lookup_host((domain.as_str(), port))
-                .await
-                .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))
-                .map(|addrs| addrs.collect())
+pub(crate) type BlockingDnsLookup =
+    Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+/// Bounded OS-thread pool for blocking system DNS lookups, separate from
+/// Tokio's blocking pool (`mdk#4148`). Each running lookup holds its permit
+/// until the OS call exits, and queued waiters whose deadline passes never
+/// start a thread.
+#[derive(Clone)]
+pub(crate) struct BoundedDnsLookupPool {
+    permits: Arc<tokio::sync::Semaphore>,
+    thread_name: &'static str,
+    lookup: BlockingDnsLookup,
+}
+
+impl BoundedDnsLookupPool {
+    fn blossom() -> &'static Self {
+        static POOL: OnceLock<BoundedDnsLookupPool> = OnceLock::new();
+        POOL.get_or_init(|| Self::system_with_limit(BLOSSOM_DNS_POOL_LIMIT, "marmot-blossom-dns"))
+    }
+
+    fn profile() -> &'static Self {
+        static POOL: OnceLock<BoundedDnsLookupPool> = OnceLock::new();
+        POOL.get_or_init(|| Self::system_with_limit(PROFILE_DNS_POOL_LIMIT, "marmot-profile-dns"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn blossom_and_profile_pools_are_distinct() -> bool {
+        !Arc::ptr_eq(&Self::blossom().permits, &Self::profile().permits)
+    }
+
+    fn system_with_limit(limit: usize, thread_name: &'static str) -> Self {
+        Self::new_with_named_lookup(
+            limit,
+            thread_name,
+            Arc::new(|domain, port| {
+                (domain, port)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.collect())
+            }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_lookup(limit: usize, lookup: BlockingDnsLookup) -> Self {
+        Self::new_with_named_lookup(limit, "marmot-blossom-dns", lookup)
+    }
+
+    fn new_with_named_lookup(
+        limit: usize,
+        thread_name: &'static str,
+        lookup: BlockingDnsLookup,
+    ) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(limit.max(1))),
+            thread_name,
+            lookup,
+        }
+    }
+
+    /// Build a [`DnsResolver`] bounded by `timeout`. Blossom callers also wrap
+    /// lock wait and resolution in an outer startup deadline; this inner bound
+    /// protects direct callers without one (such as profile-image fetches).
+    pub(crate) fn resolver(&self, timeout: Duration) -> DnsResolver {
+        let pool = self.clone();
+        Arc::new(move |domain, port| {
+            let pool = pool.clone();
+            Box::pin(async move {
+                let deadline = tokio::time::Instant::now() + timeout;
+                pool.lookup(domain, port, deadline).await
+            })
         })
-    })
+    }
+
+    pub(crate) async fn lookup(
+        &self,
+        domain: String,
+        port: u16,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<SocketAddr>, AppError> {
+        let dns_err = || AppError::BlobStore("media host DNS lookup failed".into());
+        let permit = tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned())
+            .await
+            .map_err(|_| dns_err())?
+            .map_err(|_| dns_err())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(dns_err());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let lookup = Arc::clone(&self.lookup);
+        let std_deadline = std::time::Instant::now()
+            + deadline.saturating_duration_since(tokio::time::Instant::now());
+        let spawn_result = std::thread::Builder::new()
+            .name(self.thread_name.into())
+            .spawn(move || {
+                // Keep the permit until the OS lookup exits so a timed-out
+                // lookup still counts against the pool bound.
+                let _permit = permit;
+                if tx.is_closed() || std::time::Instant::now() >= std_deadline {
+                    return;
+                }
+                let result = lookup(domain.as_str(), port);
+                let _ = tx.send(result);
+            });
+        if spawn_result.is_err() {
+            return Err(dns_err());
+        }
+        tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| dns_err())?
+            .map_err(|_| dns_err())?
+            .map_err(|_| dns_err())
+    }
+}
+
+/// Resolve the full address set so every answer can be vetted before a client
+/// is pinned to that generation. Bounded at [`BLOSSOM_CANDIDATE_STARTUP_TIMEOUT`]
+/// on a dedicated bounded OS-thread pool so a stalled system resolver cannot
+/// hold an upload, media permit, or Tokio blocking thread indefinitely
+/// (`mdk#4148`).
+fn system_dns_resolver() -> DnsResolver {
+    BoundedDnsLookupPool::blossom().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
+}
+
+/// Separate bounded OS-thread DNS pool for profile-image fetches so slow or
+/// hostile avatar hosts cannot exhaust Blossom transfer DNS capacity (`mdk#4148`).
+fn profile_dns_resolver() -> DnsResolver {
+    BoundedDnsLookupPool::profile().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1776,7 +1944,7 @@ pub(crate) async fn fetch_profile_image_with_transport_and_origins(
     profile_operation_timeout(fetch_profile_image_impl(
         url,
         max_bytes,
-        &transport.inner.clients,
+        &transport.inner.profile_clients,
         trusted_origins,
     ))
     .await
@@ -2295,7 +2463,7 @@ fn validated_media_domain_pin(
 /// session, so nothing links one caller's fetch to another's (mdk#3805).
 static UNPOOLED_PROFILE_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
     std::sync::LazyLock::new(|| {
-        SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+        SharedMediaClients::new(profile_dns_resolver(), MediaPooling::Unpooled)
     });
 
 /// A client for one profile-image hop out of `clients`, `url`'s host vetted
@@ -3174,13 +3342,13 @@ mod resolver_tests {
         let bob = transport(counting_resolver("1.1.1.1", bob_lookups.clone()));
         let picture = url("https://pictures.example/avatar.png");
         for _ in 0..2 {
-            media_http_client_for_profile(&picture, &alice.inner.clients)
+            media_http_client_for_profile(&picture, &alice.inner.profile_clients)
                 .await
                 .unwrap();
         }
         assert_eq!(alice.pools_built(), 1);
         assert_eq!(bob.pools_built(), 0);
-        media_http_client_for_profile(&picture, &bob.inner.clients)
+        media_http_client_for_profile(&picture, &bob.inner.profile_clients)
             .await
             .unwrap();
         assert_eq!(bob.pools_built(), 1);
@@ -3202,6 +3370,66 @@ mod resolver_tests {
         assert!(matches!(error, AppError::UnsafeMediaFetch(_)), "{error:?}");
         assert_eq!(private_lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(alice_lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Evicting an avatar host's pin between client handout and reqwest
+    /// connection resolution must fall back through the profile DNS resolver,
+    /// never the Blossom DNS resolver (`mdk#4148`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile_client_evicted_pin_fallback_uses_profile_resolver_not_blossom() {
+        let blossom_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let profile_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let profile_calls = profile_lookups.clone();
+        // First lookup passes public-IP vetting so the client is handed out;
+        // fallback lookup returns a private IP so reqwest fails immediately
+        // inside `VettedMediaResolver` without dialing any socket.
+        let profile_resolver: DnsResolver = Arc::new(move |_domain, port| {
+            let call = profile_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ip: IpAddr = if call == 0 {
+                "1.1.1.1".parse().unwrap()
+            } else {
+                "10.0.0.5".parse().unwrap()
+            };
+            Box::pin(async move { Ok(vec![SocketAddr::new(ip, port)]) })
+        });
+        let transport = BlossomHttpTransport::for_test_with_resolvers(
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            counting_resolver("1.1.1.1", blossom_lookups.clone()),
+            profile_resolver,
+        );
+        let picture = url("https://pictures.example/avatar.png");
+        let client = media_http_client_for_profile(&picture, &transport.inner.profile_clients)
+            .await
+            .unwrap();
+        assert_eq!(profile_lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(blossom_lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Evict the avatar pin before the handed-out client resolves the host.
+        transport
+            .inner
+            .profile_clients
+            .pins
+            .lock()
+            .unwrap()
+            .remove("pictures.example");
+        let err = client
+            .get(picture)
+            .send()
+            .await
+            .expect_err("private fallback address must be rejected before dialing");
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(
+            profile_lookups.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "evicted avatar pin must fall back to the profile resolver"
+        );
+        assert_eq!(
+            blossom_lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "evicted avatar pin must never borrow the Blossom DNS resolver"
+        );
     }
 
     /// The shared clients' resolver dials only vetted addresses (mdk#3805):

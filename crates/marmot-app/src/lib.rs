@@ -882,6 +882,8 @@ pub(crate) struct MarmotAppInner {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_relay_client: Option<Arc<dyn NostrRelayClient>>,
     #[cfg(test)]
+    pub(crate) test_blossom_transport: Option<crate::media::BlossomHttpTransport>,
+    #[cfg(test)]
     pub(crate) audit_v5_peel_slot: Option<(String, Arc<Mutex<client::audit_v5_probe::PeelSlot>>)>,
     /// Fail every client's durable unlink mark, as a full or read-only disk
     /// would. The runtime's own mark as it deactivates still lands.
@@ -2242,6 +2244,8 @@ impl MarmotApp {
                 #[cfg(any(test, feature = "test-support"))]
                 test_relay_client: None,
                 #[cfg(test)]
+                test_blossom_transport: None,
+                #[cfg(test)]
                 audit_v5_peel_slot: None,
                 #[cfg(test)]
                 test_fail_unlink_mark: Arc::default(),
@@ -2381,6 +2385,8 @@ impl MarmotApp {
                 inventory_snapshot_between_reads: Arc::new(Mutex::new(None)),
                 #[cfg(any(test, feature = "test-support"))]
                 test_relay_client: None,
+                #[cfg(test)]
+                test_blossom_transport: None,
                 #[cfg(test)]
                 audit_v5_peel_slot: None,
                 #[cfg(test)]
@@ -2802,9 +2808,23 @@ impl MarmotApp {
             routing: open.routing,
             relay_plane: relay_plane.clone(),
             transport_signer: open.signer,
-            blossom_http_transport: crate::media::BlossomHttpTransport::new(
-                self.allow_loopback_blob_endpoints(),
-            ),
+            blossom_http_transport: {
+                #[cfg(test)]
+                {
+                    self.inner
+                        .test_blossom_transport
+                        .clone()
+                        .unwrap_or_else(|| {
+                            crate::media::BlossomHttpTransport::new(
+                                self.allow_loopback_blob_endpoints(),
+                            )
+                        })
+                }
+                #[cfg(not(test))]
+                {
+                    crate::media::BlossomHttpTransport::new(self.allow_loopback_blob_endpoints())
+                }
+            },
             state: open.state,
             seen_events_index,
             inbox_relay_checks: Default::default(),
@@ -9661,6 +9681,15 @@ impl MarmotApp {
     #[cfg(test)]
     fn with_virtual_chat_list_clock(mut self, base_ms: i64) -> Self {
         self.inner_mut().chat_list_virtual_clock = Some((base_ms, tokio::time::Instant::now()));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_blossom_transport(
+        mut self,
+        transport: crate::media::BlossomHttpTransport,
+    ) -> Self {
+        self.inner_mut().test_blossom_transport = Some(transport);
         self
     }
 
