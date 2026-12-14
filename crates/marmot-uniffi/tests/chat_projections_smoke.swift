@@ -179,11 +179,13 @@ func conversationRoundTrips() throws {
     }
     let reactions = ConversationReactionsFfi(totalCount: UInt64.max, totalKinds: 10,
         items: [ConversationReactionFfi(emoji: "👍", count: UInt64.max, reactors: ["author"], viewerReacted: true, reactionMessageIdHex: nil)], omittedKinds: 9)
-    let refs = ConversationMessageReferencesFfi(messageIdHex: "message", sender: "author", replyAuthor: nil,
-        mentions: ["author"], mentionsTruncated: true, replyMentions: [], replyMentionsTruncated: false,
-        system: ConversationSystemReferencesFfi(systemType: "member_removed", actor: "author", subject: nil), reactions: reactions)
-    let copy = try FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs))
-    precondition(copy == refs)
+    for mentionsViewer in [false, true] {
+        let refs = ConversationMessageReferencesFfi(messageIdHex: "message", sender: "author", replyAuthor: nil,
+            mentions: ["author"], mentionsTruncated: true, mentionsViewer: mentionsViewer, replyMentions: [], replyMentionsTruncated: false,
+            system: ConversationSystemReferencesFfi(systemType: "member_removed", actor: "author", subject: nil), reactions: reactions)
+        let copy = try FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs))
+        precondition(copy.mentionsViewer == mentionsViewer && copy == refs)
+    }
     let attachment = SelectedMessageDraftAttachmentFfi(id: "a", fileName: "voice.ogg", mediaType: "audio/ogg",
         plaintextSize: UInt64.max, dim: nil, thumbhash: "thumb", durationSeconds: 1.5, waveformSamples: [0.2, 0.5])
     precondition(!attachment.fileBacked)

@@ -195,6 +195,9 @@ pub struct ConversationMessageReferencesFfi {
     pub reply_author: Option<String>,
     pub mentions: Vec<String>,
     pub mentions_truncated: bool,
+    /// Authoritative mention classification for the viewing account; independent
+    /// of the bounded `mentions` display list and scan limit.
+    pub mentions_viewer: bool,
     pub reply_mentions: Vec<String>,
     pub reply_mentions_truncated: bool,
     pub system: Option<ConversationSystemReferencesFfi>,
@@ -210,6 +213,7 @@ impl From<app::conversation_presentation::ConversationMessageReferences>
             reply_author: v.reply_author,
             mentions: v.mentions,
             mentions_truncated: v.mentions_truncated,
+            mentions_viewer: v.mentions_viewer,
             reply_mentions: v.reply_mentions,
             reply_mentions_truncated: v.reply_mentions_truncated,
             system: v.system.map(Into::into),

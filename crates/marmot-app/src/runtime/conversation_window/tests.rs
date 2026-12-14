@@ -1256,6 +1256,191 @@ async fn conversation_viewer_reaction_updates_after_add_and_remove() {
     f.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
+    use crate::conversation_presentation::MAX_CONVERSATION_MENTIONS;
+    use cgka_traits::app_event::{
+        MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_EDIT,
+    };
+
+    let f = Fixture::new(1).await;
+    let viewer = f.account.clone();
+    let viewer_npub = crate::npub_for_account_id(&viewer).unwrap();
+    let peer = id(999);
+    let classifier = MarmotApp::chat_list_mention_classifier(&viewer);
+    f.store
+        .app_storage()
+        .initialize_chat_read_state(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    // Mark the initial seed message read so only messages we record below are unread.
+    f.store
+        .app_storage()
+        .mark_timeline_message_read(&viewer, &f.group_hex(), &id(0), &classifier)
+        .unwrap();
+
+    let record = |number: usize, kind: u64, plaintext: String, tags: Vec<Vec<String>>| {
+        f.store
+            .app_storage()
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: f.group_hex(),
+                message_id_hex: id(number),
+                source_message_id_hex: Some(id(number + 10000)),
+                source_epoch: Some(1),
+                direction: "received".into(),
+                sender: peer.clone(),
+                plaintext,
+                kind,
+                tags,
+                recorded_at: number as u64 + 500,
+                received_at: number as u64 + 500,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+    };
+
+    // Row 10 (older): protocol-tag-only mention with viewer past MAX_CONVERSATION_MENTIONS.
+    let mut overflow_tags: Vec<Vec<String>> = (0..MAX_CONVERSATION_MENTIONS)
+        .map(|i| vec!["p".into(), id(500 + i)])
+        .collect();
+    overflow_tags.push(vec!["p".into(), viewer.clone()]);
+    record(
+        10,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        "plain tag-only overflow".into(),
+        overflow_tags,
+    );
+    // Row 11: ordinary message.
+    record(11, MARMOT_APP_EVENT_KIND_CHAT, "ordinary".into(), vec![]);
+    // Row 12: inline mention.
+    record(
+        12,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        format!("ping @{viewer_npub}"),
+        vec![],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+
+    // Open only the latest 2 rows (11 and 12), then page older to reach row 10.
+    let mut sub = f.open(ConversationOpenTarget::Latest, 2).await;
+    assert_eq!(sub.snapshot.read_state.unread_mention_count, 2);
+    assert_eq!(ids(&sub.snapshot), vec![id(11), id(12)]);
+    assert!(!sub.snapshot.presentation.messages[0].mentions_viewer);
+    assert!(sub.snapshot.presentation.messages[1].mentions_viewer);
+
+    let older = sub
+        .window_handle()
+        .page(&sub.snapshot.revision, ConversationPageDirection::Older, 2)
+        .await
+        .unwrap();
+    let row_10_idx = older
+        .page
+        .page()
+        .messages
+        .iter()
+        .position(|m| m.message_id_hex == id(10))
+        .expect("row 10 loaded by paging");
+    let row_10_refs = &older.presentation.messages[row_10_idx];
+    assert!(row_10_refs.mentions_viewer);
+    assert!(row_10_refs.mentions_truncated);
+    assert!(!row_10_refs.mentions.contains(&viewer));
+
+    // All unread eligible rows in the combined window agree with unread_mention_count.
+    let unread_mentions = older
+        .page
+        .page()
+        .messages
+        .iter()
+        .zip(&older.presentation.messages)
+        .filter(|(row, refs)| row.message_id_hex != id(0) && refs.mentions_viewer)
+        .count() as u64;
+    assert_eq!(unread_mentions, older.read_state.unread_mention_count);
+
+    // Return to latest and observe live tag-only arrival, edit, and deletion updates.
+    let latest = sub
+        .window_handle()
+        .return_to_latest(&older.revision)
+        .await
+        .unwrap();
+    let mut seen_sequence = sub.snapshot.revision.sequence;
+    while seen_sequence < latest.revision.sequence {
+        seen_sequence = next(&mut sub).await.revision.sequence;
+    }
+
+    // Live edit on row 12 removing inline text preserves original mention classification.
+    record(
+        13,
+        MARMOT_APP_EVENT_KIND_EDIT,
+        "edited without handle".into(),
+        vec![vec!["e".into(), id(12)]],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    f.projection_event(&viewer, &f.group_hex());
+    let edited = next(&mut sub).await;
+    assert!(edited.revision.sequence > latest.revision.sequence);
+    let edited_12 = edited
+        .presentation
+        .messages
+        .iter()
+        .find(|m| m.message_id_hex == id(12))
+        .expect("row 12 present");
+    assert!(edited_12.mentions_viewer);
+    assert_eq!(edited.read_state.unread_mention_count, 2);
+
+    // Live arrival of a tag-only mention updates mentions_viewer and unread_mention_count.
+    record(
+        14,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        "live tag-only".into(),
+        vec![vec!["p".into(), viewer.clone()]],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    f.projection_event(&viewer, &f.group_hex());
+    let arrived = next(&mut sub).await;
+    assert_eq!(arrived.read_state.unread_mention_count, 3);
+    let arrived_14 = arrived
+        .presentation
+        .messages
+        .iter()
+        .find(|m| m.message_id_hex == id(14))
+        .expect("row 14 present");
+    assert!(arrived_14.mentions_viewer);
+
+    // Deleting row 14 clears mentions_viewer and decrements unread_mention_count.
+    record(
+        15,
+        MARMOT_APP_EVENT_KIND_DELETE,
+        String::new(),
+        vec![vec!["e".into(), id(14)]],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    f.projection_event(&viewer, &f.group_hex());
+    let deleted = next(&mut sub).await;
+    assert_eq!(deleted.read_state.unread_mention_count, 2);
+    let deleted_14 = deleted
+        .presentation
+        .messages
+        .iter()
+        .find(|m| m.message_id_hex == id(14))
+        .expect("row 14 tombstone present");
+    assert!(!deleted_14.mentions_viewer);
+
+    drop(sub);
+    f.close().await;
+}
+
 // The window must render retained local rows even when a live capture cannot
 // run. This is the public first-open boundary, not just a SQL paging test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -174,9 +174,12 @@ fun conversationRoundTrips() {
     }
     val reactions = ConversationReactionsFfi(ULong.MAX_VALUE, 10u,
         listOf(ConversationReactionFfi("👍", ULong.MAX_VALUE, listOf("author"), true, null)), 9u)
-    val refs = ConversationMessageReferencesFfi("message", "author", null, listOf("author"), true,
-        emptyList(), false, ConversationSystemReferencesFfi("member_removed", "author", null), reactions)
-    check(FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs)) == refs)
+    for (mentionsViewer in listOf(false, true)) {
+        val refs = ConversationMessageReferencesFfi("message", "author", null, listOf("author"), true, mentionsViewer,
+            emptyList(), false, ConversationSystemReferencesFfi("member_removed", "author", null), reactions)
+        val copy = FfiConverterTypeConversationMessageReferencesFfi.lift(FfiConverterTypeConversationMessageReferencesFfi.lower(refs))
+        check(copy.mentionsViewer == mentionsViewer && copy == refs)
+    }
     val attachment = SelectedMessageDraftAttachmentFfi("a", "voice.ogg", "audio/ogg", ULong.MAX_VALUE,
         null, "thumb", 1.5, listOf(0.2, 0.5))
     check(!attachment.fileBacked)

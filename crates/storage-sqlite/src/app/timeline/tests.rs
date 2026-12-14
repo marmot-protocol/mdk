@@ -7083,6 +7083,33 @@ fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
     spoof_sys.source_message_id_hex = Some("src-g1-spoof".to_owned());
     app.record_app_event(&spoof_sys).unwrap();
 
+    // Edited predecessor chat message keeps its original plaintext across the ReInit lineage.
+    let mut g1_chat = StoredAppEvent {
+        group_id_hex: g1.clone(),
+        message_id_hex: "g1-edited".to_owned(),
+        source_message_id_hex: Some("src-g1-edited".to_owned()),
+        source_epoch: Some(2),
+        direction: "received".to_owned(),
+        sender: "bb".repeat(32),
+        plaintext: "original predecessor mention".to_owned(),
+        kind: MARMOT_APP_EVENT_KIND_CHAT,
+        tags: vec![],
+        recorded_at: 16,
+        received_at: 16,
+        origin_commit_id: None,
+        moderation_grant: false,
+    };
+    app.record_app_event(&g1_chat).unwrap();
+    g1_chat.group_id_hex = g2.clone();
+    g1_chat.message_id_hex = "g2-edit".to_owned();
+    g1_chat.source_message_id_hex = Some("src-g2-edit".to_owned());
+    g1_chat.kind = MARMOT_APP_EVENT_KIND_EDIT;
+    g1_chat.plaintext = "edited in successor".to_owned();
+    g1_chat.tags = vec![vec!["e".to_owned(), "g1-edited".to_owned()]];
+    g1_chat.recorded_at = 17;
+    g1_chat.received_at = 17;
+    app.record_app_event(&g1_chat).unwrap();
+
     let timeline_page = app
         .message_timeline(TimelineMessageQuery {
             group_id_hex: Some(g2.clone()),
@@ -7094,19 +7121,31 @@ fn reinit_presentation_page_validates_predecessor_group_system_provenance() {
         .page()
         .messages
         .iter()
-        .map(|m| (m.message_id_hex.as_str(), m))
+        .enumerate()
+        .map(|(idx, m)| (m.message_id_hex.as_str(), (idx, m)))
         .collect();
     assert_eq!(
-        by_id["g1-sys"].group_system.as_ref().map(|g| g.provenance),
+        by_id["g1-sys"]
+            .1
+            .group_system
+            .as_ref()
+            .map(|g| g.provenance),
         Some(crate::GroupSystemEventProvenance::AuthenticatedGroupState)
     );
     assert_eq!(
         by_id["g1-spoof"]
+            .1
             .group_system
             .as_ref()
             .map(|g| g.provenance),
         Some(crate::GroupSystemEventProvenance::MemberAuthored)
     );
+    assert_eq!(by_id["g1-edited"].1.plaintext, "edited in successor");
+    assert_eq!(
+        presentation.original_plaintext(by_id["g1-edited"].0),
+        Some("original predecessor mention")
+    );
+    assert_eq!(presentation.original_plaintext(by_id["g1-sys"].0), None);
 }
 
 #[test]
