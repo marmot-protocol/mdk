@@ -1,15 +1,39 @@
 //! `relays` command namespace handlers and relay-type helpers.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use cgka_traits::TransportEndpoint;
 use marmot_account::AccountHome;
-use marmot_app::{AccountRelayListStatus, MarmotApp, MarmotAppRuntime};
+use marmot_app::{AccountRelayListState, AccountRelayListStatus, MarmotApp, MarmotAppRuntime};
 use serde_json::json;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::{
     CommandOutput, RelaysCommand, WnError, ensure_signing_capable, ensure_signing_ready,
     npub_for_account_id, relay_endpoints, relay_lists_json, replaceable_list_inconclusive,
     resolve_account, terminal_safe_text, validate_relay_url,
 };
+
+#[derive(Default)]
+pub(crate) struct RelayListEdits(Mutex<HashMap<String, Arc<AsyncMutex<()>>>>);
+
+impl RelayListEdits {
+    async fn lock(&self, account_id: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(lock) = locks.get(account_id) {
+                Arc::clone(lock)
+            } else {
+                locks.entry(account_id.to_owned()).or_default().clone()
+            }
+        };
+        lock.lock_owned().await
+    }
+}
 
 pub(crate) async fn relays_command(
     account_home: &AccountHome,
@@ -19,9 +43,16 @@ pub(crate) async fn relays_command(
     relay: Option<String>,
 ) -> Result<CommandOutput, WnError> {
     let runtime = app.runtime();
-    let result =
-        relays_command_with_runtime(account_home, app, &runtime, command, account_flag, relay)
-            .await;
+    let result = relays_command_with_runtime(
+        account_home,
+        app,
+        &runtime,
+        command,
+        account_flag,
+        relay,
+        None,
+    )
+    .await;
     // Shut down before the process exits: a recovery request the exit cut
     // would settle as the relay's unreachable verdict for the next process.
     runtime.shutdown().await;
@@ -35,14 +66,15 @@ pub(crate) async fn relays_command_with_runtime(
     command: RelaysCommand,
     account_flag: Option<String>,
     relay: Option<String>,
+    edits: Option<&RelayListEdits>,
 ) -> Result<CommandOutput, WnError> {
     let account = resolve_account(account_home, account_flag)?;
-    match command {
+    let (url, relay_type, add) = match command {
         RelaysCommand::List { relay_type } => {
             ensure_signing_capable(&account)?;
             let status = app.account_relay_list_status(&account.label)?;
             let relays = relays_for_type(&status, relay_type.as_deref())?;
-            Ok(CommandOutput {
+            return Ok(CommandOutput {
                 plain: relay_list_plain(&relays),
                 json: json!({
                     "account_id": account.account_id_hex,
@@ -51,17 +83,19 @@ pub(crate) async fn relays_command_with_runtime(
                     "relays": relays,
                     "relay_lists": relay_lists_json(status),
                 }),
-            })
+            });
         }
-        RelaysCommand::Add { url, relay_type } => {
-            ensure_signing_ready(runtime, &account).await?;
-            update_relay_list(app, runtime, account, relay, relay_type, url, true).await
-        }
-        RelaysCommand::Remove { url, relay_type } => {
-            ensure_signing_ready(runtime, &account).await?;
-            update_relay_list(app, runtime, account, relay, relay_type, url, false).await
-        }
-    }
+        RelaysCommand::Add { url, relay_type } => (url, relay_type, true),
+        RelaysCommand::Remove { url, relay_type } => (url, relay_type, false),
+    };
+    ensure_signing_ready(runtime, &account).await?;
+    // A replaceable event replaces the entire list. Hold the account's edit
+    // lock until publication and the local directory update both finish.
+    let _edit = match edits {
+        Some(edits) => Some(edits.lock(&account.account_id_hex).await),
+        None => None,
+    };
+    update_relay_list(app, runtime, account, relay, relay_type, url, add).await
 }
 
 async fn update_relay_list(
@@ -77,20 +111,20 @@ async fn update_relay_list(
     let url = validate_relay_url(&url)?;
     let explicit_bootstrap = relay.map(validate_relay_url).transpose()?;
     let cached_status = app.account_relay_list_status(&account.label)?;
-    let source_relays = if let Some(relay) = explicit_bootstrap.as_ref() {
-        vec![TransportEndpoint(relay.clone())]
+    let source_relays = if let Some(relay) = explicit_bootstrap {
+        vec![TransportEndpoint(relay)]
     } else if !cached_status.bootstrap_relays.is_empty() {
-        relay_endpoints(cached_status.bootstrap_relays.clone())?
+        relay_endpoints(cached_status.bootstrap_relays)?
     } else {
         relay_endpoints(relays_for_type(&cached_status, None)?)?
     };
-    if source_relays.is_empty() {
+    let Some(bootstrap) = source_relays.first().cloned() else {
         return Err(replaceable_list_inconclusive(
             &format!("relays:{relay_type}"),
             &account.account_id_hex,
             &source_relays,
         ));
-    }
+    };
     let status = app
         .directory()
         .fetch_current_account_relay_list_status_for_account_id(
@@ -106,17 +140,21 @@ async fn update_relay_list(
                 &source_relays,
             )
         })?;
-    let bootstrap = explicit_bootstrap
-        .or_else(|| source_relays.first().map(|endpoint| endpoint.0.clone()))
-        .or_else(|| {
-            relays_for_type(&status, Some(&relay_type))
-                .ok()
-                .and_then(|relays| relays.first().cloned())
-        })
-        .ok_or(WnError::MissingRelay)?;
-    let bootstrap_relays = vec![TransportEndpoint(bootstrap)];
+    // A live list is still required. If its relay is behind, edit the newer
+    // cached version rather than undoing a publication we already confirmed.
+    let (observed, cached) = if relay_type == "nip65" {
+        (status.nip65, cached_status.nip65)
+    } else {
+        (status.inbox, cached_status.inbox)
+    };
+    let current = if cached.created_at > observed.created_at {
+        cached
+    } else {
+        observed
+    };
+    let bootstrap_relays = vec![bootstrap];
     let status = if relay_type == "nip65" {
-        let (mut read_relays, mut write_relays) = nip65_relay_roles(&status.nip65);
+        let (mut read_relays, mut write_relays) = nip65_relay_roles(current);
         update_relay_values(&mut read_relays, &url, add);
         update_relay_values(&mut write_relays, &url, add);
         runtime
@@ -128,7 +166,7 @@ async fn update_relay_list(
             )
             .await?
     } else {
-        let mut relays = relays_for_type(&status, Some(&relay_type))?;
+        let mut relays = current.relays;
         update_relay_values(&mut relays, &url, add);
         runtime
             .publish_account_relay_list_kind(
@@ -152,11 +190,11 @@ async fn update_relay_list(
     })
 }
 
-fn nip65_relay_roles(state: &marmot_app::AccountRelayListState) -> (Vec<String>, Vec<String>) {
+fn nip65_relay_roles(state: AccountRelayListState) -> (Vec<String>, Vec<String>) {
     if state.read_relays.is_empty() && state.write_relays.is_empty() {
-        return (state.relays.clone(), state.relays.clone());
+        return (state.relays.clone(), state.relays);
     }
-    (state.read_relays.clone(), state.write_relays.clone())
+    (state.read_relays, state.write_relays)
 }
 
 fn update_relay_values(relays: &mut Vec<String>, url: &str, add: bool) {
@@ -211,7 +249,6 @@ fn normalize_relay_type(value: &str) -> Result<String, WnError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use marmot_app::AccountRelayListState;
 
     #[test]
     fn nip65_update_preserves_unmodified_directional_relays() {
@@ -223,7 +260,7 @@ mod tests {
             write_relays: vec!["wss://both.example".into(), "wss://write.example".into()],
         };
 
-        let (mut read_relays, mut write_relays) = nip65_relay_roles(&state);
+        let (mut read_relays, mut write_relays) = nip65_relay_roles(state);
         update_relay_values(&mut read_relays, "wss://new.example", true);
         update_relay_values(&mut write_relays, "wss://new.example", true);
 

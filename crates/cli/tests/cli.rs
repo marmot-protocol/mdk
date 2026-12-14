@@ -3128,6 +3128,150 @@ fn relays_add_fetches_remote_list_before_publishing_replaceable_event() {
 }
 
 #[test]
+fn daemon_relay_edits_preserve_the_previous_edit_on_a_lagging_relay() {
+    #[derive(Debug)]
+    struct PublishGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[derive(Debug)]
+    struct FirstEditPolicy(Option<Arc<PublishGate>>);
+
+    impl WritePolicy for FirstEditPolicy {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a nostr_relay_builder::prelude::Event,
+            _addr: &'a std::net::SocketAddr,
+        ) -> nostr_relay_builder::prelude::BoxedFuture<'a, PolicyResult> {
+            Box::pin(async move {
+                let has_edit = |suffix| {
+                    event.tags.iter().any(|tag| {
+                        matches!(tag.as_slice(), [name, url] if name == "relay" && url.ends_with(suffix))
+                    })
+                };
+                if event.kind.as_u16() == 10_050
+                    && has_edit("/first-edit")
+                    && !has_edit("/second-edit")
+                {
+                    let Some(gate) = &self.0 else {
+                        return PolicyResult::Reject("lagging replica".to_owned());
+                    };
+                    gate.entered.notify_one();
+                    let _permit = gate.release.acquire().await.unwrap();
+                }
+                PolicyResult::Accept
+            })
+        }
+    }
+
+    let gate = Arc::new(PublishGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
+    let current = TestRelay::with_write_policy(FirstEditPolicy(Some(gate.clone())));
+    let lagging = TestRelay::with_write_policy(FirstEditPolicy(None));
+    let home = tempfile::tempdir().unwrap();
+    let alice = create_account_on_relay(home.path(), current.url());
+    let bob = create_account_on_relay(home.path(), current.url());
+    for kind in [10_002, 10_050] {
+        let events = current
+            .fetch_events(nostr::prelude::Filter::new().kind(nostr::prelude::Kind::Custom(kind)));
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            lagging.send_event(event);
+        }
+    }
+
+    let socket = home.path().join("dev").join("wnd.sock");
+    let daemon = DaemonGuard::start(&socket, |wnd| {
+        wnd.arg("--home")
+            .arg(home.path())
+            .arg("--relay")
+            .arg(lagging.url())
+            .arg("--secret-store")
+            .arg("file")
+            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+            .env("WN_DEV_DISCOVERY_INDEXERS", lagging.url())
+    });
+    let socket = socket.to_str().unwrap();
+    let run = |account: &str, args: &[&str]| {
+        let args = [
+            "wn",
+            "--socket",
+            socket,
+            "--json",
+            "--account",
+            account,
+            "relays",
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+        async move {
+            let output = wn_cli::run_from(args).await;
+            assert_eq!(output.code, 0, "{} {}", output.stdout, output.stderr);
+            serde_json::from_str::<Value>(&output.stdout).unwrap()["result"].clone()
+        }
+    };
+    let first_url = format!("{}/first-edit", current.url());
+    let second_url = format!("{}/second-edit", current.url());
+    let bob_url = format!("{}/bob-edit", current.url());
+    let (first, second, during, unrelated, final_list) = current._runtime.block_on(async {
+        tokio::time::timeout(POLL_TIMEOUT, async {
+            let mut first = Box::pin(run(&alice, &["add", &first_url, "--type", "inbox"]));
+            tokio::select! {
+                () = gate.entered.notified() => {}
+                output = &mut first => panic!("first edit bypassed the held publication: {output}"),
+            }
+            let mut second = Box::pin(run(&alice, &["add", &second_url, "--type", "inbox"]));
+            let (during, unrelated) = tokio::select! {
+                biased;
+                output = &mut second => panic!("second edit finished before the first: {output}"),
+                results = async {
+                    tokio::join!(
+                        run(&alice, &["list", "--type", "inbox"]),
+                        run(&bob, &["add", &bob_url, "--type", "inbox"]),
+                    )
+                } => results,
+            };
+            gate.release.add_permits(1);
+            let (first, second) = tokio::join!(first, second);
+            let final_list = run(&alice, &["list", "--type", "inbox"]).await;
+            (first, second, during, unrelated, final_list)
+        })
+        .await
+        .expect("both relay-list edits and the independent paths finish")
+    });
+    daemon.stop();
+    assert_relay_urls(&during, &[current.url()]);
+    assert_relay_urls(&unrelated, &[current.url(), &bob_url]);
+    assert_relay_urls(&first, &[current.url(), &first_url]);
+    assert_relay_urls(&second, &[current.url(), &first_url, &second_url]);
+    assert_relay_urls(&final_list, &[current.url(), &first_url, &second_url]);
+
+    let filter = nostr::prelude::Filter::new()
+        .author(nostr::prelude::PublicKey::from_hex(&alice).unwrap())
+        .kind(nostr::prelude::Kind::Custom(10_050));
+    let published = current
+        .fetch_events(filter.clone())
+        .into_iter()
+        .chain(lagging.fetch_events(filter))
+        .max_by_key(|event| event.created_at)
+        .expect("at least one relay acknowledged the edited list");
+    let relays = published
+        .tags
+        .iter()
+        .filter_map(|tag| match tag.as_slice() {
+            [name, relay] if name == "relay" => Some(relay.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_string_list(relays, &[current.url(), &first_url, &second_url]);
+}
+
+#[test]
 fn relays_add_refuses_when_selected_relay_has_no_current_list_event() {
     let seed_relay = TestRelay::new();
     let empty_relay = TestRelay::new();
