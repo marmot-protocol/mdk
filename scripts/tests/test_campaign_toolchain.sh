@@ -57,9 +57,9 @@ expect_failure 'campaign base images must be digest-pinned' \
     "$tmp_root/scripts/check_campaign_toolchain.sh"
 
 cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
-rewrite_file '/^COPY integrations \.\/integrations$/d' \
+rewrite_file '/^COPY crates \.\/crates$/d' \
     "$tmp_root/Dockerfile.convergence-campaign"
-expect_failure 'campaign builder is missing required source coverage: COPY integrations ./integrations' \
+expect_failure 'campaign builder is missing required source coverage: COPY crates ./crates' \
     "$tmp_root/scripts/check_campaign_toolchain.sh"
 
 cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
@@ -79,7 +79,7 @@ expect_failure 'campaign builder is missing required source coverage: COPY tools
 
 cp "$tmp_root/Cargo.toml.clean" "$tmp_root/Cargo.toml"
 cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
-rewrite_file "/^COPY integrations \.\/integrations\$/a\\
+rewrite_file "/^COPY fuzz \.\/fuzz\$/a\\
 ENV RUSTUP_TOOLCHAIN=${toolchain}-x86_64-unknown-linux-gnu
 " \
     "$tmp_root/Dockerfile.convergence-campaign"

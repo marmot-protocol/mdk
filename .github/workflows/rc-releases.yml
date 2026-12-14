@@ -1,8 +1,8 @@
 name: RC Releases
 
-# Daily SemVer Release Candidates (MarmotKit, Marmot C, and WN Agent) built
+# Daily SemVer Release Candidates (MarmotKit and Marmot C) built
 # strictly from the verified `origin/canary` tip and gated on
-# `simulator-nightly`, `convergence-hardening`, and all three artifact tracks.
+# `simulator-nightly`, `convergence-hardening`, and both artifact tracks.
 # See release.md#daily-release-candidates.
 
 on:
@@ -18,7 +18,7 @@ on:
         default: false
         type: boolean
       build_only:
-        description: Build and validate all three artifact tracks without running hardening gates or publishing
+        description: Build and validate both artifact tracks without running hardening gates or publishing
         required: false
         default: false
         type: boolean
@@ -204,33 +204,17 @@ jobs:
     secrets:
       stage_token: ${{ secrets.RELEASE_TOKEN }}
 
-  wn-agent:
-    name: wn-agent
-    needs: [plan, lane]
-    if: success() && needs.lane.outputs.lane_free == 'true'
-    permissions:
-      actions: read
-      contents: write
-    uses: ./.github/workflows/wn-agent-binaries.yml
-    with:
-      source_sha: ${{ needs.plan.outputs.source_sha }}
-      build_only: ${{ inputs.build_only == true }}
-      release_version: ${{ needs.plan.outputs.version }}
-    secrets:
-      stage_token: ${{ secrets.RELEASE_TOKEN }}
-
   publish:
     name: Publish SemVer RC and rc-meta
-    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, wn-agent]
-    # Runs ONLY when simulator-nightly, convergence-hardening, AND all three track builds succeeded.
+    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc]
+    # Runs ONLY when simulator-nightly, convergence-hardening, AND both track builds succeeded.
     if: >-
       success() && !inputs.build_only && !inputs.dry_run &&
       needs.lane.outputs.lane_free == 'true' &&
       needs.simulator-nightly.result == 'success' &&
       needs.convergence-hardening.result == 'success' &&
       needs.marmotkit.result == 'success' &&
-      needs.marmotc.result == 'success' &&
-      needs.wn-agent.result == 'success'
+      needs.marmotc.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -250,7 +234,7 @@ jobs:
           name: rc-plan-${{ needs.plan.outputs.version }}
           path: ${{ runner.temp }}/rc-plan
 
-      - name: Publish the three RC pre-releases and update rc-meta
+      - name: Publish the RC pre-releases and update rc-meta
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           META_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -266,7 +250,7 @@ jobs:
 
   cleanup-drafts:
     name: Drop unpublished RC drafts on failure
-    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, wn-agent, publish]
+    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, publish]
     # Run ONLY when publish was skipped (build or gate failed before publish started).
     # If publish itself started and failed mid-way, preserve remaining drafts so re-running
     # publish resumes atomically without rebuilding.
@@ -322,7 +306,7 @@ jobs:
 
   report:
     name: Report scheduled RC failure
-    needs: [plan, simulator-nightly, convergence-hardening, lane, marmotkit, marmotc, wn-agent, publish, cleanup-drafts, retention]
+    needs: [plan, simulator-nightly, convergence-hardening, lane, marmotkit, marmotc, publish, cleanup-drafts, retention]
     # Skipped days (unchanged canary tip, non-dev version, busy lane) exit 0, so only real
     # failures get here. Cancelled runs report nothing; timed-out jobs report as cancelled.
     if: github.event_name == 'schedule' && !cancelled() && (failure() || contains(needs.*.result, 'cancelled'))

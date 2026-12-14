@@ -114,7 +114,6 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     "Campaign image toolchain gate": ("just", "campaign-toolchain-gate"),
     "Apple privacy packaging gate": ("just", "apple-privacy-gate"),
     "MarmotKit release-profile gate": ("just", "release-profile-gate"),
-    "Agent install documentation gate": ("just", "agent-install-docs-gate"),
     "Public app campaign contract": ("just", "app-stack-campaign-contract"),
     "CI policy and path-classifier gates": (
         "just",
@@ -127,21 +126,6 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     "Test timing ratchet": ("just", "test-timing-ratchet"),
     # Rust audit
     "Audit Rust dependencies": ("cargo", "--locked", "audit"),
-    # Terminal harness installer tests
-    "Test Claude Code, Codex, Pi, OpenCode, and Goose installers": (
-        "bash",
-        "-euo",
-        "pipefail",
-        "-c",
-        "integrations/terminal-harness/tests/test_installer.sh claude"
-        " && integrations/terminal-harness/tests/test_installer.sh codex"
-        " && integrations/terminal-harness/tests/test_installer.sh pi"
-        " && integrations/terminal-harness/tests/test_installer.sh opencode"
-        " && integrations/terminal-harness/tests/test_installer.sh goose",
-    ),
-    "Test the connector-only wn-agent installer": (
-        "integrations/terminal-harness/tests/test_connector_only_installer.sh",
-    ),
     # Rust WASM / Android / Clippy / Convergence policy pin
     "Build browser WASM libraries": ("just", "wasm-check"),
     "Check marmot-uniffi for Android arm64-v8a": ("just", "android-check"),

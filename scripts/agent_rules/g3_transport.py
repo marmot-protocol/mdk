@@ -339,7 +339,7 @@ def check(root: Path) -> list[str]:
     violations += _directory_public_modules(root)
     violations += _directory_error_rows(root)
     violations += _directory_frozen_schemas(root)
-    rust = list(_production_rust(root, "crates", "integrations"))
+    rust = list(_production_rust(root, "crates"))
     violations += _scan(
         root,
         [rel for rel in rust if rel.as_posix() != NIP59_HOME and rel.as_posix() not in LEGACY_NIP59_WRAP_BASELINE],

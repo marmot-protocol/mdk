@@ -105,11 +105,11 @@ class CargoAuditCiPolicyTests(unittest.TestCase):
     def test_commented_next_job_boundary_does_not_supply_audit_command(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         workflow = workflow.replace(
-            "  terminal-harness-installers:\n",
-            "  terminal-harness-installers: # annotated boundary\n",
+            "  rust-wasm-check:\n",
+            "  rust-wasm-check: # annotated boundary\n",
             1,
         ).replace("run: cargo --locked audit", "run: echo audit-disabled", 1)
-        marker = "      - name: Test Claude Code, Codex, Pi, OpenCode, and Goose installers\n"
+        marker = "      - name: Build browser WASM libraries\n"
         self.assertIn(marker, workflow)
         workflow = workflow.replace(
             marker,

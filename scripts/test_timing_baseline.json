@@ -2,22 +2,6 @@
   "version": 1,
   "comment": "Real-time waits in Rust test code, per file. Only decreases are expected; see scripts/check_test_timing_ratchet.py.",
   "files": {
-    "crates/agent-connector/src/doctor.rs": {
-      "short_timeout": 1
-    },
-    "crates/agent-connector/src/invite_policy.rs": {
-      "sleep": 1
-    },
-    "crates/agent-connector/src/tests.rs": {
-      "sleep": 25,
-      "short_timeout": 3
-    },
-    "crates/agent-connector/src/usage_diagnostics.rs": {
-      "short_timeout": 2
-    },
-    "crates/agent-connector/tests/connector/identity_security.rs": {
-      "sleep": 3
-    },
     "crates/cgka-conformance-simulator/src/app_runtime/process_io.rs": {
       "sleep": 1
     },
@@ -490,28 +474,6 @@
       "short_timeout": 2
     },
     "experiments/relay-backend-probe/src/boundary.rs": {
-      "sleep": 2
-    },
-    "integrations/claude/marmot/src/claude.rs": {
-      "sleep": 1
-    },
-    "integrations/opencode/marmot/src/opencode.rs": {
-      "sleep": 2
-    },
-    "integrations/pi/marmot/src/pi.rs": {
-      "sleep": 3
-    },
-    "integrations/terminal-harness/src/bridge.rs": {
-      "sleep": 3,
-      "short_timeout": 8
-    },
-    "integrations/terminal-harness/src/control.rs": {
-      "sleep": 3
-    },
-    "integrations/terminal-harness/src/test_support.rs": {
-      "sleep": 1
-    },
-    "integrations/terminal-harness/tests/jsonl_process.rs": {
       "sleep": 2
     }
   }

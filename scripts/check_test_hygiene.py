@@ -29,7 +29,7 @@ def files(root: Path, *pathspecs: str) -> list[Path]:
 def check(root: Path) -> list[str]:
     errors = []
     names = set()
-    for path in files(root, ":(glob)crates/**/*.rs", ":(glob)integrations/**/*.rs", ":(glob)fuzz/**/*.rs"):
+    for path in files(root, ":(glob)crates/**/*.rs", ":(glob)fuzz/**/*.rs"):
         full = root / path
         if not full.is_file():
             continue

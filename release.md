@@ -1,7 +1,8 @@
 # MDK Release Guide
 
-This file is the release checklist for MDK itself, generated MarmotKit bindings used by app repos, and
-repository-built binaries such as WN Agent.
+This file is the release checklist for MDK itself and generated binding bundles (MarmotKit and Marmot C) used by app
+repos. AI agent connectors and integrations (formerly the `wn-agent` track) have moved to
+[Marmot Agents](https://github.com/marmot-protocol/marmot-agents).
 
 ## Release Tracks
 
@@ -12,14 +13,15 @@ artifact that changed.
 Current tracks:
 
 - Whole-workspace releases use tags like `v0.9.0`. These identify a versioned source snapshot of the protocol draft,
-  Rust workspace, CLI, daemon, app runtime, storage, transports, agent crates, and binding source crate. MDK
+  Rust workspace, CLI, daemon, app runtime, storage, transports, and binding source crates. MDK
   `0.9.0` is the unifying workspace bump above the previous `0.8.0` release.
-- WN Agent releases use tags like `wn-agent-v0.9.0`. These publish the `wn-agent` connector binary plus adapter and
-  harness install assets, including Hermes, OpenClaw, and OpenCode.
 - MarmotKit binding releases use tags like `marmotkit-v0.9.0`. These build generated app-consumable binding bundles
   from `crates/marmot-uniffi` and attach them to a GitHub Release.
 - Marmot C binding releases use tags like `marmotc-v0.9.0`. These build the C ABI bundle (shared/static library,
   `marmot.h`, pkg-config file) from `crates/marmot-c` and attach it to a GitHub Release.
+
+Historical `wn-agent-v*` tags and GitHub Releases remain archived on this repository for reference; new agent releases
+live in [Marmot Agents](https://github.com/marmot-protocol/marmot-agents).
 
 Future binary or package tracks should follow the same shape, for example `wn-cli-v0.9.0`, only
 when those artifacts become independently consumed release surfaces.
@@ -28,10 +30,9 @@ When multiple tracks correspond to the same source snapshot, create the tags on 
 
 ```sh
 git tag -a v0.9.0 -m "mdk v0.9.0"
-git tag -a wn-agent-v0.9.0 -m "WN Agent v0.9.0"
 git tag -a marmotkit-v0.9.0 -m "MarmotKit v0.9.0"
 git tag -a marmotc-v0.9.0 -m "Marmot C v0.9.0"
-git push origin v0.9.0 wn-agent-v0.9.0 marmotkit-v0.9.0 marmotc-v0.9.0
+git push origin v0.9.0 marmotkit-v0.9.0 marmotc-v0.9.0
 ```
 
 The workspace is not published to crates.io today. The root `Cargo.toml` has `publish = false`, and the crates depend
@@ -39,7 +40,7 @@ on each other through workspace paths. Treat Git tags and GitHub Releases as the
 
 ## Version Rules
 
-Use the root `Cargo.toml` workspace version as the release version for the Rust workspace, WN Agent, CLI, daemon, app
+Use the root `Cargo.toml` workspace version as the release version for the Rust workspace, CLI, daemon, app
 runtime, and generated bindings:
 
 ```toml
@@ -50,7 +51,6 @@ version = "0.9.0"
 Use the same version number in:
 
 - `v<version>` for the whole workspace;
-- `wn-agent-v<version>` for WN Agent binary and adapter-install releases;
 - `marmotkit-v<version>` for generated app binding bundles;
 - `marmotc-v<version>` for the C ABI bundle;
 - `crates/cli/CHANGELOG.md` for CLI-visible changes.
@@ -61,19 +61,18 @@ skip versions when it has no changed artifact to publish. Do not reuse the same 
 Title GitHub Releases with the version first so release lists group artifacts by compatibility cohort:
 
 - whole-workspace source releases: `v0.9.3 - MDK`;
-- WN Agent releases: `v0.9.3 - wn-agent`;
 - MarmotKit binding releases: `v0.9.3 - MarmotKit`;
 - Marmot C binding releases: `v0.9.3 - Marmot C`.
 
-For a full cohort release across all four current tracks, use the coordinator:
+For a full cohort release across all three current tracks, use the coordinator:
 
 ```sh
 just release-all 0.9.3
 ```
 
-This creates `v<version>`, `wn-agent-v<version>`, `marmotkit-v<version>`, and `marmotc-v<version>` on the same
+This creates `v<version>`, `marmotkit-v<version>`, and `marmotc-v<version>` on the same
 `origin/master` commit, creates the MDK source GitHub Release with generated notes starting from the previous `v*` tag,
-pushes the artifact tags, waits for the WN Agent, MarmotKit, and Marmot C release workflows, verifies expected release
+pushes the artifact tags, waits for the MarmotKit and Marmot C release workflows, verifies expected release
 metadata/assets, and marks the MDK source release as Latest.
 
 To stage the same cohort for manual review, leave every GitHub Release draft:
@@ -82,7 +81,7 @@ To stage the same cohort for manual review, leave every GitHub Release draft:
 just release-all-draft 0.9.3
 ```
 
-Draft mode creates draft release objects after each tag is pushed. The WN Agent and MarmotKit workflows upload their
+Draft mode creates draft release objects after each tag is pushed. The MarmotKit and Marmot C workflows upload their
 assets into those draft releases and leave them draft, so a human can review and publish them from GitHub.
 
 For a no-op rehearsal:
@@ -95,8 +94,7 @@ Use a new version when public behavior changes. That includes:
 
 - UniFFI records, enums, object methods, async methods, or error variants;
 - app runtime behavior that iOS or Android depends on;
-- WN Agent, CLI, or daemon commands and JSON output;
-- agent-control protocol, adapter/plugin contract, installer, or config behavior;
+- CLI or daemon commands and JSON output;
 - protocol, transport, storage, or vector changes that downstream users need to pin.
 
 Before `1.0.0`, treat `0.<minor>.0` as the breaking-compatibility line and `0.<minor>.<patch>` as the compatible bugfix
@@ -109,9 +107,8 @@ is published, open a follow-up PR that moves the root workspace version, workspa
 and vector `conformance_version` values to `0.14.0-dev`. Nothing is tagged or published under a `-dev` version; the
 next initial release PR replaces it with the release version.
 
-While master is on `-dev`, install guidance keeps pinning the newest published release. The agent-install and
-install-example gates, and installers run from a checkout, resolve a pre-release workspace version to the newest
-`docs/release/<X.Y.Z>.md`, so documented pins move only in the release PR that adds the next notes.
+While master is on `-dev`, nothing is tagged or published under that version; the next release stamps the release
+version onto the verified RC source commit or initial release PR.
 
 Point releases such as `0.13.1` come from a `release/0.13` branch cut at the `v0.13.0` tag, with only the fixes
 cherry-picked onto it and the stable version on that branch. master stays on `0.14.0-dev`. The release coordinator and
@@ -121,7 +118,7 @@ cutting the first point release from a release branch.
 ### Daily release candidates
 
 Every day `.github/workflows/rc-releases.yml` builds SemVer Release Candidates (MarmotKit for iOS, macOS, and Android,
-Marmot C, and WN Agent) strictly from the verified `origin/canary` branch tip (never unverified `master`). It is
+and Marmot C) strictly from the verified `origin/canary` branch tip (never unverified `master`). It is
 scheduled for 00:17 UTC, and skips immediately when `origin/canary` matches the previous published RC's `source_sha`.
 
 RCs are for staging and client integration testing. Pin a formal Stable release (`v<version>`) for production, or
@@ -136,17 +133,15 @@ promote a verified RC directly via `.github/workflows/promote-release.yml` (`jus
   3. Commit trailers (`Release-Impact: none | patch | minor`) and pending `changelog.d/` fragments (`### Breaking changes`
      triggers `minor`).
   Breaking changes target `0.(X+1).0-rc.N`; compatible changes target `0.X.(Y+1)-rc.N`. Counter `N` (`>= 1`) increments
-  monotonically across all three tracks and deleted tag names are never reused. No version change is committed on
+  monotonically across all tracks and deleted tag names are never reused. No version change is committed on
   `master` for an RC.
-- **Five-gate publication (all or none).** `simulator-nightly` and `convergence-hardening` run first on the exact
-  `origin/canary` commit before acquiring the shared macOS `release-lane`. Once both verification gates pass, `MarmotKit`,
-  `Marmot C`, and `wn-agent` build in parallel and stage verified draft pre-releases (`<track>-v<rc>`). The `publish`
-  job runs ONLY when all five gates succeed, publishing all three immutable pre-releases (`make_latest: false`) before
+- **Four-gate publication (all or none).** `simulator-nightly` and `convergence-hardening` run first on the exact
+  `origin/canary` commit before acquiring the shared macOS `release-lane`. Once both verification gates pass, `MarmotKit`
+  and `Marmot C` build in parallel and stage verified draft pre-releases (`<track>-v<rc>`). The `publish`
+  job runs ONLY when all four gates succeed, publishing both immutable pre-releases (`make_latest: false`) before
   advancing `rc-meta`. If a build or gate fails before `publish` starts, `cleanup-drafts` drops unpublished drafts so
   retries start clean; if `publish` fails mid-way, remaining drafts are preserved so re-running `publish` resumes
   atomically.
-- **WN Agent.** RCs carry the `wn-agent` and harness binary bundles plus Hermes and OpenClaw plugin bundles, without
-  installers. Installers, install guidance, and install gates keep pinning the newest formal Stable release.
 - **`rc-meta` branch.** After publishing, `rc_release.py publish` writes a GitHub-signed commit to the orphan `rc-meta`
   branch containing `rc/latest.json`, `rc/signature_delta.json`, `rc/impact_report.json`, `rc/integration-notes.md`, and
   `rc/releases/<rc_version>.json`. Client repositories consume `rc/latest.json` and `rc/signature_delta.json` for
@@ -162,7 +157,7 @@ Rehearse with a manual dispatch; a publishing dispatch must run from `master`:
 
 ```sh
 gh workflow run rc-releases.yml --ref master -f dry_run=true     # plan, 3-layer impact report, and signature delta only
-gh workflow run rc-releases.yml --ref master -f build_only=true  # build all 3 tracks without hardening gates or publish
+gh workflow run rc-releases.yml --ref master -f build_only=true  # build both tracks without hardening gates or publish
 ```
 
 ### One-click Stable promotion
@@ -181,14 +176,14 @@ just promote-rc 0.20.0-rc.1 "" true
 `.github/workflows/promote-release.yml` (`scripts/promote_release.py`):
 
 1. Preflights `secrets.RELEASE_TOKEN` (required for live promotions to publish ruleset-protected formal tags and trigger
-   `Required CI` on the follow-up sync PR), verifies the named RC in `rc-meta`, and confirms all three immutable RC
+   `Required CI` on the follow-up sync PR), verifies the named RC in `rc-meta`, and confirms both immutable RC
    pre-releases point at the same `source_sha` reachable from `origin/master`.
 2. Checks out that exact `source_sha`, stamps `Cargo.toml`, `Cargo.lock`, vector `conformance_version`, folded
-   `CHANGELOG.md`s, finalized `docs/release/<v>.md` and `docs/integration/<v>.md`, and installer pins, then enforces a
+   `CHANGELOG.md`s, and finalized `docs/release/<v>.md` and `docs/integration/<v>.md`, then enforces a
    fail-closed metadata-only diff guard (`verify-metadata-diff`) and runs the zero-compile release gates.
-3. Builds final `MarmotKit`, `Marmot C`, and `wn-agent` Stable bundles in parallel from the signed `release/v<v>` commit
+3. Builds final `MarmotKit` and `Marmot C` Stable bundles in parallel from the signed `release/v<v>` commit
    (skipping workspace tests, simulators, Tamarin, and hardening already proven by the RC).
-4. Publishes `v<v> - MDK` (`Latest`) and all three Stable track releases via `secrets.RELEASE_TOKEN`, commits
+4. Publishes `v<v> - MDK` (`Latest`) and both Stable track releases via `secrets.RELEASE_TOKEN`, commits
    `rc-meta:stable/latest.json` with a GitHub-signed commit via `GITHUB_TOKEN`, validates the published iOS and macOS
    SwiftPM consumers against `marmotkit-v<v>`, and opens a signed three-way docs/changelog/next-dev sync PR back to
    `master`.
@@ -243,8 +238,7 @@ Before the release commit:
    The gate checks that each export has a guide entry and generates signatures and source links.
    Review prose, DTO compatibility, and platform adoption separately.
 
-Publish pointers to **both documents** in the MDK, MarmotKit and C GitHub Release bodies
-(and WN Agent when applicable). Existing auto-generated notes/workflow bodies do not
+Publish pointers to **both documents** in the MDK, MarmotKit, and C GitHub Release bodies. Existing auto-generated notes/workflow bodies do not
 replace this editorial step: preserve their asset/checksum guidance when adding links.
 Before publication, verify links against their actual target revision. Normally use the
 immutable `v<version>` source tag, since the documents are in the release commit.
@@ -391,7 +385,7 @@ storage artifact:
    useful, expose it as explicit keyed-connection maintenance and report its
    expected duration and temporary free-space requirement.
 7. Ship the change as one synchronized cohort via `just release-all <version>`
-   so MDK, wn-agent, and MarmotKit agree on the database boundary. Call out
+   so MDK, `wn`/`wnd`, and MarmotKit agree on the database boundary. Call out
    migration 47, unsupported downgrade, the backup remedy, and gradual
    post-readiness promotion in every applicable release note. Workspace and
    package version changes remain a separate manual release operation.
@@ -424,233 +418,6 @@ Use this for a versioned MDK source/library release.
 
 Until a dedicated whole-workspace release workflow exists, the whole-workspace GitHub Release is a source release. The
 GitHub-generated source archives are the downloadable artifacts.
-
-## WN Agent Release
-
-Use this for the White Noise agent connector entry point. The release publishes `wn-agent` binaries for supported
-platforms plus adapter/harness install assets: the Hermes Marmot plugin + `install-hermes-marmot.sh`, the OpenClaw
-Marmot channel plugin + `install-openclaw-marmot.sh`, the `wn-claude` harness +
-`install-claude-marmot.sh`, the `wn-codex` harness +
-`install-codex-marmot.sh`, the `wn-opencode` harness +
-`install-opencode-marmot.sh`, the `wn-pi` harness + `install-pi-marmot.sh`, the `wn-goose` harness +
-`install-goose-marmot.sh`, and the connector-only `install-wn-agent.sh` for custom agent-control clients.
-
-The workflow lives at:
-
-```text
-.github/workflows/wn-agent-binaries.yml
-```
-
-Hermes/OpenClaw plugin and agent-control contract pull requests run plugin validation checks only (no native binary
-builds); `master` pushes and unrelated core-crate PRs do not trigger this workflow. Manual runs build all targets for
-validation only. Publishing happens only when a tag matching `wn-agent-v*` is pushed (or via `rc-releases.yml` / `promote-release.yml`
-for RC pre-releases and promoted Stable releases). The workflow validates version-like tags such as `wn-agent-v0.9.0` and requires the tag version
-to match the root workspace version in `Cargo.toml`.
-
-Before a WN Agent release, run the normal preflight plus:
-
-```sh
-cargo test -p agent-connector
-cargo test -p marmot-terminal-harness
-cargo test -p wn-claude
-cargo test -p wn-codex
-cargo test -p wn-opencode
-cargo test -p wn-pi
-cargo test -p wn-goose
-sender_hex="$(awk 'BEGIN { for (i = 0; i < 32; i++) printf "11" }')"
-bash scripts/install-hermes-marmot.sh --dry-run --yes --allow-welcomer "$sender_hex" --allow-user "$sender_hex"
-bash scripts/install-openclaw-marmot.sh --dry-run --yes --allow-welcomer "$sender_hex"
-bash scripts/install-claude-marmot.sh --dry-run --yes --allow-welcomer "$sender_hex" --claude-bin /bin/echo
-bash scripts/install-codex-marmot.sh --dry-run --yes --allow-welcomer "$sender_hex" --codex-bin /bin/echo
-bash scripts/install-opencode-marmot.sh --dry-run --yes --allow-welcomer "$sender_hex" --opencode-bin /bin/echo
-bash scripts/install-pi-marmot.sh --dry-run --yes --allow-welcomer "$sender_hex" --pi-bin /bin/echo
-bash scripts/install-goose-marmot.sh --dry-run --yes --allow-welcomer "$sender_hex" --goose-bin /bin/echo
-bash scripts/install-wn-agent.sh --dry-run --yes --bootstrap --allow-welcomer "$sender_hex"
-```
-
-The packaging job installs every OpenClaw plugin tarball it packs through the real `openclaw` CLI, as a fresh install
-and as an upgrade from 0.11.0 with a pending Doctor inspection, on the pinned host and OpenClaw 2026.11.4
-(`test/packaged-install.ts`). Before publishing, also run the live acceptance on the release's own tarball, which
-needs Docker. Use a draft cohort (`just release-all-draft <version>`) and its downloaded, checksum-verified
-`openclaw-marmot-plugin-<version>.tgz`, on the pinned host and the newest supported OpenClaw:
-
-```sh
-just openclaw-release-acceptance path/to/openclaw-marmot-plugin-<version>.tgz
-just openclaw-release-acceptance path/to/openclaw-marmot-plugin-<version>.tgz --host-version <newest-openclaw>
-```
-
-Bridge and control logs for all terminal harnesses use the
-`marmot_terminal_harness` tracing target. Include
-`marmot_terminal_harness=debug` in `RUST_LOG`. The former `wn_opencode` target
-no longer emits events, so existing filters that reference it must be updated.
-
-The terminal-harness installer now keeps prompt senders separate from invite
-authorization. Existing OpenCode automation must pass at least one explicit
-`--allow-welcomer`; `WN_OPENCODE_ALLOWED_SENDERS_HEX` configures prompt senders
-only and no longer satisfies the bootstrap welcomer requirement.
-
-Fold the CLI's changelog fragments in a PR first; the helper refuses while `crates/cli/changelog.d/` has any:
-
-```sh
-just changelog-release 0.9.3 crates/cli/CHANGELOG.md
-```
-
-Then cut the release tag from the current `origin/master` commit:
-
-```sh
-just release-wn-agent 0.9.3
-```
-
-For releases that should include the matching MDK source and MarmotKit tracks, prefer `just release-all 0.9.3` or
-`just release-all-draft 0.9.3`.
-
-For a dry run:
-
-```sh
-just release-wn-agent-dry-run 0.9.3
-```
-
-The helper checks that the workspace version matches, the working tree is clean, `HEAD` matches `origin/master`, and the
-`wn-agent-v<version>` tag does not already exist locally or remotely. Pushing the tag starts the GitHub release workflow.
-
-The release job creates these assets:
-
-- `wn-agent-linux-x86_64-<version>.tar.gz`
-- `wn-agent-linux-x86_64-<version>.tar.gz.sha256`
-- `wn-agent-linux-aarch64-<version>.tar.gz`
-- `wn-agent-linux-aarch64-<version>.tar.gz.sha256`
-- `wn-agent-darwin-aarch64-<version>.tar.gz`
-- `wn-agent-darwin-aarch64-<version>.tar.gz.sha256`
-- `wn-agent-darwin-x86_64-<version>.tar.gz`
-- `wn-agent-darwin-x86_64-<version>.tar.gz.sha256`
-- `wn-claude-linux-x86_64-<version>.tar.gz`
-- `wn-claude-linux-x86_64-<version>.tar.gz.sha256`
-- `wn-claude-linux-aarch64-<version>.tar.gz`
-- `wn-claude-linux-aarch64-<version>.tar.gz.sha256`
-- `wn-claude-darwin-aarch64-<version>.tar.gz`
-- `wn-claude-darwin-aarch64-<version>.tar.gz.sha256`
-- `wn-claude-darwin-x86_64-<version>.tar.gz`
-- `wn-claude-darwin-x86_64-<version>.tar.gz.sha256`
-- `wn-codex-linux-x86_64-<version>.tar.gz`
-- `wn-codex-linux-x86_64-<version>.tar.gz.sha256`
-- `wn-codex-linux-aarch64-<version>.tar.gz`
-- `wn-codex-linux-aarch64-<version>.tar.gz.sha256`
-- `wn-codex-darwin-aarch64-<version>.tar.gz`
-- `wn-codex-darwin-aarch64-<version>.tar.gz.sha256`
-- `wn-codex-darwin-x86_64-<version>.tar.gz`
-- `wn-codex-darwin-x86_64-<version>.tar.gz.sha256`
-- `wn-opencode-linux-x86_64-<version>.tar.gz`
-- `wn-opencode-linux-x86_64-<version>.tar.gz.sha256`
-- `wn-opencode-linux-aarch64-<version>.tar.gz`
-- `wn-opencode-linux-aarch64-<version>.tar.gz.sha256`
-- `wn-opencode-darwin-aarch64-<version>.tar.gz`
-- `wn-opencode-darwin-aarch64-<version>.tar.gz.sha256`
-- `wn-opencode-darwin-x86_64-<version>.tar.gz`
-- `wn-opencode-darwin-x86_64-<version>.tar.gz.sha256`
-- `wn-pi-linux-x86_64-<version>.tar.gz`
-- `wn-pi-linux-x86_64-<version>.tar.gz.sha256`
-- `wn-pi-linux-aarch64-<version>.tar.gz`
-- `wn-pi-linux-aarch64-<version>.tar.gz.sha256`
-- `wn-pi-darwin-aarch64-<version>.tar.gz`
-- `wn-pi-darwin-aarch64-<version>.tar.gz.sha256`
-- `wn-pi-darwin-x86_64-<version>.tar.gz`
-- `wn-pi-darwin-x86_64-<version>.tar.gz.sha256`
-- `wn-goose-linux-x86_64-<version>.tar.gz`
-- `wn-goose-linux-x86_64-<version>.tar.gz.sha256`
-- `wn-goose-linux-aarch64-<version>.tar.gz`
-- `wn-goose-linux-aarch64-<version>.tar.gz.sha256`
-- `wn-goose-darwin-aarch64-<version>.tar.gz`
-- `wn-goose-darwin-aarch64-<version>.tar.gz.sha256`
-- `wn-goose-darwin-x86_64-<version>.tar.gz`
-- `wn-goose-darwin-x86_64-<version>.tar.gz.sha256`
-- `hermes-marmot-plugin-<version>.tar.gz`
-- `hermes-marmot-plugin-<version>.tar.gz.sha256`
-- `openclaw-marmot-plugin-<version>.tgz`
-- `openclaw-marmot-plugin-<version>.tgz.sha256`
-- `install-hermes-marmot.sh`
-- `install-hermes-marmot.sh.sha256`
-- `install-openclaw-marmot.sh`
-- `install-openclaw-marmot.sh.sha256`
-- `install-claude-marmot.sh`
-- `install-claude-marmot.sh.sha256`
-- `install-codex-marmot.sh`
-- `install-codex-marmot.sh.sha256`
-- `install-opencode-marmot.sh`
-- `install-opencode-marmot.sh.sha256`
-- `install-pi-marmot.sh`
-- `install-pi-marmot.sh.sha256`
-- `install-goose-marmot.sh`
-- `install-goose-marmot.sh.sha256`
-- `install-wn-agent.sh`
-- `install-wn-agent.sh.sha256`
-
-Each binary/plugin tarball carries a `manifest.json` recording the release tag, artifact version, source commit, and
-workspace version (the OpenClaw tarball's `package.json` version is also stamped to the cohort version at release time).
-
-The installer assets are generated during the release and default to their own immutable `wn-agent-v<version>` release
-tag and `<version>` asset suffix. Versioned releases are the only supported install channel; the release workflow must
-not create or update a mutable latest alias. A verified install for the current workspace release looks like:
-
-```sh
-(
-set -eu
-base_url="https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.23.0"
-
-install_verified() (
-  set -eu
-  installer_url="$1"
-  checksum_url="$2"
-  shift 2
-  installer_script="${installer_url##*/}"
-  tmpdir="$(mktemp -d)"
-  trap 'rm -rf "$tmpdir"' 0 HUP INT TERM
-  curl -fsSL "$installer_url" -o "$tmpdir/$installer_script"
-  curl -fsSL "$checksum_url" -o "$tmpdir/$installer_script.sha256"
-  if command -v shasum >/dev/null 2>&1; then
-    (cd "$tmpdir" && shasum -a 256 -c "$installer_script.sha256")
-  elif command -v sha256sum >/dev/null 2>&1; then
-    (cd "$tmpdir" && sha256sum -c "$installer_script.sha256")
-  else
-    echo "error: need shasum or sha256sum to verify the installer" >&2
-    exit 1
-  fi
-  bash "$tmpdir/$installer_script" "$@"
-)
-
-# Hermes gateway
-install_verified "$base_url/install-hermes-marmot.sh" "$base_url/install-hermes-marmot.sh.sha256"
-# OpenClaw gateway
-install_verified "$base_url/install-openclaw-marmot.sh" "$base_url/install-openclaw-marmot.sh.sha256"
-# Claude Code terminal harness
-install_verified "$base_url/install-claude-marmot.sh" "$base_url/install-claude-marmot.sh.sha256"
-# Codex terminal harness
-install_verified "$base_url/install-codex-marmot.sh" "$base_url/install-codex-marmot.sh.sha256"
-# OpenCode terminal harness
-install_verified "$base_url/install-opencode-marmot.sh" "$base_url/install-opencode-marmot.sh.sha256"
-# Pi terminal harness
-install_verified "$base_url/install-pi-marmot.sh" "$base_url/install-pi-marmot.sh.sha256"
-# Goose terminal harness
-install_verified "$base_url/install-goose-marmot.sh" "$base_url/install-goose-marmot.sh.sha256"
-# wn-agent only, for your own agent-control client
-install_verified "$base_url/install-wn-agent.sh" "$base_url/install-wn-agent.sh.sha256"
-)
-```
-
-Change the immutable `wn-agent-v<version>` release URL when you need to pin a different release for repeatable testing or
-bug reports. Keep each installer URL paired with its sibling `.sha256` URL and execute only the verified local copy.
-
-These verified installers perform full setup by default: they install `wn-agent`, install/enable the matching gateway
-plugin or harness binary, start same-user services where supported, bootstrap or reuse the default connector-specific
-Marmot agent home, and patch only the Marmot-specific gateway config when a gateway is involved. Use `--no-service`,
-`--no-start-wn-agent`, `--no-configure-hermes`, `--no-configure-openclaw`, or `--no-start-wn-opencode` when you need a
-partial/manual install. Terminal-harness installers also accept the matching
-`--no-start-wn-claude`, `--no-start-wn-codex`, `--no-start-wn-pi`, or `--no-start-wn-goose` option.
-
-`install-wn-agent.sh` is the shared terminal-harness installer in its connector-only mode
-(`MARMOT_TERMINAL_HARNESS=none`). It installs `wn-agent`, creates a private `~/.marmot-agents/standalone` home and
-starts the `wn-agent-standalone.service` / `org.marmot.wn-agent.standalone` service with the default relays. It runs
-`bootstrap` or `import-identity` only when asked, and installs no harness. See
-[Build your own client](integrations/custom-client.md).
 
 ## MarmotKit Binding Release
 
@@ -714,7 +481,7 @@ In cold rehearsal 35506538221, this cap queued the fourth Apple input for roughl
 Local no-argument scripts also use `--locked` for reproducibility and `--timings`
 to write compiler reports under `target/cargo-timings/`. Refresh a stale lockfile
 before building bindings.
-The release coordinator already starts WN Agent, MarmotKit and Marmot C before
+The release coordinator already starts MarmotKit and Marmot C before
 waiting, so its sequential watch commands do not serialize the builds.
 
 Create the tag:
@@ -724,7 +491,7 @@ git tag -a marmotkit-v0.9.0 -m "MarmotKit v0.9.0"
 git push origin marmotkit-v0.9.0
 ```
 
-For releases that should include the matching MDK source and WN Agent tracks, prefer `just release-all 0.9.3` or
+For releases that should include the matching MDK source and Marmot C tracks, prefer `just release-all 0.9.3` or
 `just release-all-draft 0.9.3`.
 
 The release job creates these assets:
@@ -880,10 +647,10 @@ If a tag points at the wrong commit and nobody should consume it, delete and rec
 testers pin it:
 
 ```sh
-git tag -d wn-agent-v0.9.0
-git push origin :refs/tags/wn-agent-v0.9.0
-git tag -a wn-agent-v0.9.0 -m "WN Agent v0.9.0"
-git push origin wn-agent-v0.9.0
+git tag -d marmotc-v0.9.0
+git push origin :refs/tags/marmotc-v0.9.0
+git tag -a marmotc-v0.9.0 -m "Marmot C v0.9.0"
+git push origin marmotc-v0.9.0
 ```
 
 If a release has already been consumed, create a new patch version instead.

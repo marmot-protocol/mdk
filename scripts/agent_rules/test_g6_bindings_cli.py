@@ -48,8 +48,6 @@ CLEAN = {
     "crates/marmot-c/c-bindings.sh": "cargo build -p marmot-c --features otlp-export\n",
     "crates/marmot-uniffi/Cargo.toml": '[package]\nname = "marmot-uniffi"\n[dependencies]\nmarmot-app.workspace = true\n',
     "crates/marmot-uniffi/xcframework.sh": "cargo build -p marmot-uniffi\n",
-    "crates/agent-control/Cargo.toml": '[package]\nname = "agent-control"\n[dependencies]\nserde.workspace = true\n'
-    'tokio = { workspace = true, features = ["io-util"] }\n',
     "crates/marmot-markdown/Cargo.toml": '[package]\nname = "marmot-markdown"\n[dependencies]\nmarmot-markdown-ast.workspace = true\n'
     '[dev-dependencies]\nserde_json.workspace = true\n',
     "crates/marmot-markdown-ast/Cargo.toml": '[package]\nname = "marmot-markdown-ast"\n[dependencies]\nserde.workspace = true\n',
@@ -128,8 +126,6 @@ class G6RulesTest(unittest.TestCase):
                              "binding-dependency-direction")
 
     def test_dependency_allowlists(self):
-        self.assert_rule({"crates/agent-control/Cargo.toml": CLEAN["crates/agent-control/Cargo.toml"] + "marmot-app.workspace = true\n"},
-                         "agent-control-deps")
         self.assert_rule({"crates/marmot-markdown/Cargo.toml": '[package]\nname = "m"\n[dependencies]\nmarmot-markdown-ast.workspace = true\n'
                           'serde_json.workspace = true\n'}, "markdown-deps")
         self.assert_rule({"crates/marmot-markdown-ast/Cargo.toml": '[package]\nname = "a"\n[target.\'cfg(unix)\'.dependencies]\nlibc = "1"\n'},

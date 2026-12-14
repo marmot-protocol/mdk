@@ -506,7 +506,7 @@ def classify_range(
         if p
     ]
     code_changed = any(
-        p.startswith(("crates/", "integrations/")) and not p.endswith(".md")
+        p.startswith("crates/") and not p.endswith(".md")
         for p in changed_paths
     )
     storage_impact = "minor" if migrations else ("patch" if code_changed else "none")
@@ -552,7 +552,7 @@ def classify_range(
         if patch_commits:
             triggers.append(f"Commit trailer `Release-Impact: patch` ({len(patch_commits)})")
         if code_changed and not triggers:
-            triggers.append("Non-breaking code changes under crates/ or integrations/")
+            triggers.append("Non-breaking code changes under crates/")
 
     computed_impact = _max_impact(abi_impact, storage_impact, trailer_impact, changelog_impact)
     effective_impact = override_impact if override_impact in IMPACT_RANK else computed_impact
@@ -801,7 +801,6 @@ def render_release_notes(
         "| Track | Version to pin |",
         "| --- | --- |",
         f"| Rust workspace source | `v{version}` |",
-        f"| WN Agent, gateway plugins, terminal harnesses and verified installers | `wn-agent-v{version}` |",
         f"| MarmotKit for iOS, macOS and Android | `marmotkit-v{version}` |",
         f"| Marmot C library and header | `marmotc-v{version}` |",
         "",

@@ -196,7 +196,6 @@ described as a cross-database snapshot transaction.
 | Investigate independently | Account/shared directory duplication and selection rules; read-triggered rebuild costs; all-groups work in a single-group query | Possible simplifications/performance work, but none is justified for removal solely by introducing screen projections. |
 | Retain bounded ephemeral optimization | Timeline window and FFI conversion cache | They hold window/render work, not durable user intent. Durability of screen state does not make these unnecessary. |
 
-Concrete non-screen consumer: [agent timeline reader](../../../crates/agent-connector/src/timeline.rs).
 C mirrors the UniFFI surface rather than implementing an independent projection pipeline; preserve ABI compatibility
 when evolving it ([C architecture](../../../crates/marmot-c/AGENTS.md)). Rust/CLI/agent callers also need access to any
 common presentation policy intended to be MDK-owned; avoid making UniFFI its sole owner.

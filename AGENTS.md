@@ -33,13 +33,6 @@ before adding behavior or bindings.
 | Nostr transport adapter | `crates/transport-nostr-adapter/AGENTS.md` |
 | Nostr relay plane (relay sessions, delivery, publish accounting, directory fetches) | `crates/transport-nostr/AGENTS.md` |
 | Nostr transport peeler | `crates/transport-nostr-peeler/AGENTS.md` |
-| Agent control protocol DTOs / framing | `crates/agent-control/AGENTS.md` |
-| `wn-agent` connector daemon | `crates/agent-connector/AGENTS.md` |
-| Host integrations / connector coexistence | `integrations/AGENTS.md` |
-| Hermes gateway plugin | `integrations/hermes/marmot/AGENTS.md` (tests: `integrations/hermes/tests/marmot/AGENTS.md`) |
-| OpenClaw channel plugin | `integrations/openclaw/marmot/AGENTS.md` |
-| Shared terminal-harness runtime | `integrations/terminal-harness/AGENTS.md` |
-| Claude Code / Codex / OpenCode / Pi / Goose harnesses | `integrations/{claude,codex,opencode,pi,goose}/marmot/AGENTS.md` |
 | Forensic audit schema | `crates/marmot-forensics/AGENTS.md` |
 | Production audit pipeline (White Noise audit receiver and reader in `internet-privacy/whitenoise-data`), investigating a group from audit records | `docs/marmot-architecture/audit-logging.md#downstream-whitenoise-data`; query with `.agents/skills/whitenoise-reader/SKILL.md` |
 | App runtime UniFFI bindings | `crates/marmot-uniffi/AGENTS.md` |
@@ -115,7 +108,7 @@ no merge queue. The shipping flow is:
    `tree-state` (`red`) on tangled/failed reverts, unisolatable failures, or 2 consecutive unreproducible reds
    (auto-clearing to `green` on recovery). Daily `.github/workflows/rc-releases.yml` builds SemVer Release Candidates
    (`0.X.(Y+1)-rc.N` / `0.(X+1).0-rc.N`) strictly from the verified `canary` branch tip, gated on `simulator-nightly` +
-   `convergence-hardening` + all three tracks, and publishes `rc/latest.json` + `rc/signature_delta.json` on `rc-meta`.
+   `convergence-hardening` + both binding tracks, and publishes `rc/latest.json` + `rc/signature_delta.json` on `rc-meta`.
    Promote a verified RC to a formal Stable cohort with `just promote-rc <rc>` (`.github/workflows/promote-release.yml`).
 
 ## Documentation
@@ -187,8 +180,8 @@ no merge queue. The shipping flow is:
   distinguish required changes, new defaults, optional adoption and automatic fixes; preserve supported lower-level
   APIs and exact artifact provenance. Post-tag documentation uses a supplement commit, never a moved release tag.
 - Title GitHub Releases with the version first so release lists group by cohort: whole-workspace `v<version> - MDK`,
-  WN Agent `v<version> - wn-agent`, and MarmotKit `v<version> - MarmotKit`.
-- Prefer `just release-all <version>` for a full MDK/WN Agent/MarmotKit cohort release, or
+  MarmotKit `v<version> - MarmotKit`, and Marmot C `v<version> - Marmot C`.
+- Prefer `just release-all <version>` for a full MDK/MarmotKit/Marmot C cohort release, or
   `just release-all-draft <version>` when releases should stay draft for manual publication.
 - Sign every commit before pushing. This repository accepts only cryptographically signed commits;
   configure Git SSH signing (or another accepted signing method) and verify the signature locally.
@@ -229,8 +222,8 @@ just dependents-nextest                                                        #
   Also run any feature-gated suite the nearest `AGENTS.md` Verification section names.
 - Stress every test you added or edited, alone and without retries: `just flake-stress <crate> 'test(=<name>)' 5`.
 - Run the `just` gates the nearest `AGENTS.md` names for the files you touched. Outside crates:
-  `.github/workflows/` and CI scripts → `just ci-path-classifier-gate`; installers and install docs →
-  `just agent-install-docs-gate` and `just install-example-sha256-gate`; new or renamed paths → `just naming-gate`.
+  `.github/workflows/` and CI scripts → `just ci-path-classifier-gate`; install docs and shell scripts →
+  `just install-example-sha256-gate`; new or renamed paths → `just naming-gate`.
 - When CI fails, reproduce the failing test by name (`cargo nextest run -p <crate> -E 'test(=<name>)'`) instead of
   rerunning a suite or the whole gate.
 
@@ -260,7 +253,5 @@ builds, or artifact builds before opening that PR. If preparing the release expo
 defect, fix it in a separate PR with the normal targeted verification instead of expanding the metadata PR. After the
 metadata PR is merged and required CI succeeds, run `just release-all <version>` to build and publish the cohort.
 
-The install-example gate renders all six installer `--help` surfaces and checks
-release guidance plus workflow-generated notes for download, sibling `.sha256`
-verification (`shasum` or `sha256sum`), then local execution. It also rejects
-new download-to-shell examples in tracked Markdown, shell, and workflow files.
+The install-example gate rejects new download-to-shell examples (`curl`/`wget`
+piped to `sh`/`bash`) in tracked Markdown, shell, and workflow files.

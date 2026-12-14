@@ -10,7 +10,6 @@ from pathlib import Path
 
 LANES = (
     "run_full", "run_c", "run_conformance", "run_ios", "run_formal",
-    "run_binaries", "run_hermes", "run_openclaw", "run_installers",
 )
 
 ROOT_BUILD_PATHS = {
@@ -26,7 +25,6 @@ ROOT_BUILD_PATHS = {
 # These Markdown files are executable assurance inputs, not documentation-only
 # changes: simulator tests parse them and enforce their contents.
 EXECUTABLE_MARKDOWN = {
-    "integrations/openclaw/marmot/README.md",
     "crates/cgka-conformance-simulator/CONVERGENCE_ROUTE_MATRIX.md",
     "crates/cgka-conformance-simulator/MUTATION_MATRIX.md",
     "crates/cgka-conformance-simulator/PROTOCOL_DECISIONS.md",
@@ -110,8 +108,6 @@ IOS_WORKSPACE_CRATES = {
 }
 
 INDEPENDENT_WORKSPACE_CRATES = {
-    "agent-connector",
-    "agent-control",
     "cli",
 }
 
@@ -139,29 +135,6 @@ SPECIALIST_EXACT_PATHS = {
     "scripts/check_campaign_toolchain.sh",
     "scripts/tests/test_campaign_toolchain.sh",
 }
-
-# These inputs affect plugin packaging/installers, not the native Rust binaries.
-PLUGIN_ONLY_PREFIXES = (
-    "integrations/hermes/",
-    "integrations/openclaw/",
-)
-HERMES_PATHS = {
-    "Dockerfile.hermes-marmot",
-    "scripts/install-hermes-marmot.sh",
-    "scripts/hermes_marmot_configure_gateway.py",
-    "scripts/hermes_marmot_dev_setup.sh",
-    "scripts/hermes_marmot_verify_persisted_config.sh",
-    "scripts/hermes_marmot_deterministic_e2e.sh",
-    "scripts/hermes_marmot_container_entrypoint.sh",
-}
-
-OPENCLAW_PATHS = {
-    "Dockerfile.openclaw-marmot",
-    "scripts/install-openclaw-marmot.sh",
-    "scripts/openclaw_marmot_container_entrypoint.sh",
-}
-
-PLUGIN_ONLY_PATHS = HERMES_PATHS | OPENCLAW_PATHS | {"docker-compose.yml"}
 
 
 def _is_documentation(path: str) -> bool:
@@ -214,17 +187,13 @@ def classify(paths: list[str], *, force_all: bool = False) -> dict[str, bool]:
         result["run_c"] = "crates/marmot-c/API-GUIDE.md" in normalized
         return result
 
-    core_paths = [
-        path for path in normalized
-        if not path.startswith(PLUGIN_ONLY_PREFIXES) and path not in PLUGIN_ONLY_PATHS
-    ]
-    run_full = any(not _is_documentation(path) for path in core_paths)
+    run_full = any(not _is_documentation(path) for path in normalized)
 
     workflow_changed = ".github/workflows/ci.yml" in normalized
     root_build_changed = any(path in ROOT_BUILD_PATHS for path in normalized)
     unclassified_path = any(
         not _is_documentation(path) and not _is_recognized_specialist_path(path)
-        for path in core_paths
+        for path in normalized
     )
 
     run_c = unclassified_path or workflow_changed or root_build_changed or any(
@@ -270,39 +239,12 @@ def classify(paths: list[str], *, force_all: bool = False) -> dict[str, bool]:
         for path in normalized
     )
 
-    plugin_contract_changed = unclassified_path or root_build_changed or any(
-        _crate_name(path) in {"agent-control", "agent-connector"}
-        or path == ".github/workflows/wn-agent-binaries.yml"
-        for path in normalized
-    )
-
     return {
         "run_full": run_full,
         "run_c": run_c,
         "run_conformance": run_conformance,
         "run_ios": run_ios,
         "run_formal": run_formal,
-        "run_binaries": run_full,
-        "run_hermes": plugin_contract_changed or any(
-            path.startswith("integrations/hermes/")
-            or path in HERMES_PATHS
-            or path == "docker-compose.yml"
-            for path in normalized
-        ),
-        "run_openclaw": plugin_contract_changed or any(
-            path.startswith("integrations/openclaw/")
-            or path in OPENCLAW_PATHS
-            or path == "docker-compose.yml"
-            for path in normalized
-        ),
-        "run_installers": unclassified_path or root_build_changed or any(
-            path.startswith((
-                "integrations/terminal-harness/", "integrations/claude/",
-                "integrations/codex/", "integrations/pi/", "integrations/opencode/",
-                "integrations/goose/",
-            ))
-            for path in normalized
-        ),
     }
 
 
