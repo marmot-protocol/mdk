@@ -313,8 +313,15 @@ jobs:
           ref: ${{ needs.metadata.outputs.source_sha }}
           path: packaged-source
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+      - name: Install pinned Odin for legacy source (if required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f packaged-source/scripts/install-odin.sh ]]; then
+            destination="$RUNNER_TEMP/legacy-odin"
+            bash packaged-source/scripts/install-odin.sh "$destination"
+            echo "ODIN=$destination/odin" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Rust toolchain
         shell: bash
@@ -652,8 +659,15 @@ jobs:
           ref: ${{ needs.metadata.outputs.source_sha }}
           path: packaged-source
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+      - name: Install pinned Odin for legacy source (if required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f packaged-source/scripts/install-odin.sh ]]; then
+            destination="$RUNNER_TEMP/legacy-odin"
+            bash packaged-source/scripts/install-odin.sh "$destination"
+            echo "ODIN=$destination/odin" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Rust toolchain
         shell: bash

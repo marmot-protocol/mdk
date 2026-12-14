@@ -72,7 +72,6 @@ C_PRECHECK_PATHS = {
     "scripts/check_c_binding_parity.py",
     "scripts/classify_ci_changes.py",
     "scripts/classify_release_impact.py",
-    "scripts/install-odin.sh",
 }
 C_PRECHECK_CRATES = {"marmot-c", "marmot-uniffi", "marmot-uniffi-macros"}
 
@@ -320,7 +319,6 @@ def main() -> int:
     if args.c_precheck and not args.force_all:
         result["run_c"] = any(
             path in C_PRECHECK_PATHS
-            or path.startswith(".github/actions/setup-odin/")
             or (_touches_crates(path, C_PRECHECK_CRATES) and not _is_documentation(path))
             for path in paths
         )

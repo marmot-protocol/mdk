@@ -202,8 +202,7 @@ code, and an unlabelled team PR compiles nothing at all, so a row you skip
 locally is checked nowhere before merge. Before falling back to a hosted job
 because a tool looks unset in your shell env, check whether the tool is
 already installed on the machine (for example `ANDROID_NDK_HOME`,
-`ANDROID_NDK_ROOT`, or `ANDROID_HOME/ndk` for `just android-check`, and `ODIN`
-or `~/.local/share/mdk-odin/odin` for `marmot-markdown` builds). When a row
+`ANDROID_NDK_ROOT`, or `ANDROID_HOME/ndk` for `just android-check`). When a row
 truly needs an OS or tool your machine lacks (a Mac, Windows, or an
 uninstalled Android NDK / WASM `clang`), the matching hosted job stands in for
 it, but only where that job builds the Cargo target (library, test, example)

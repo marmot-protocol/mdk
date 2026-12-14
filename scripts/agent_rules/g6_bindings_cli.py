@@ -19,9 +19,6 @@ Each rule used to be prose in a crate AGENTS.md. Rule ids:
 - cli-daemon-start-flags: `wn daemon start` forwards only setup flags `wnd` accepts.
 - cli-secret-not-argv: secret-bearing CLI inputs are stdin toggles, never values.
 - agent-control-deps / markdown-deps: dependency-light crates keep their allowlists.
-- markdown-unsafe-scope: only `mod native` may allow `unsafe_code`.
-- markdown-odin-bans: the Odin parser uses no built-in maps, runtime type
-  inspection, or the context random generator (cannot link on Android ARMv7).
 """
 
 from __future__ import annotations
@@ -30,7 +27,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from _common import github_slug, numbered_lines, repo_files, skip_attributes
+from _common import github_slug, numbered_lines, repo_files
 
 # --- marmot-c -----------------------------------------------------------------
 
@@ -369,51 +366,6 @@ def check_secret_args(root: Path) -> list[str]:
     return problems
 
 
-# --- marmot-markdown -------------------------------------------------------------
-
-ODIN_BANS = {
-    "map[": "built-in maps",
-    "typeid_of": "runtime type inspection",
-    "type_info_of": "runtime type inspection",
-    "core:reflect": "runtime type inspection",
-    "core:fmt": "runtime type inspection",
-    "core:math/rand": "the context random generator",
-    "random_generator": "the context random generator",
-}
-# `unsafe_code` anywhere in an allow/expect lint list; a reason string may hold parentheses.
-UNSAFE_ESCAPE = re.compile(r"""\b(?:allow|expect)\s*\((?:[^"()]|"[^"]*")*?\bunsafe_code\b""")
-
-
-def check_markdown(root: Path) -> list[str]:
-    problems = []
-    for path in repo_files(root, "crates/marmot-markdown/src/**/*.rs", "crates/marmot-markdown/src/*.rs"):
-        texts = [text for _n, text in numbered_lines(root / path)]
-        for index, line in enumerate(texts):
-            if not line.lstrip().startswith(("#[", "#![")):
-                continue
-            end = index
-            depth = line.count("[") - line.count("]")
-            while depth > 0 and end + 1 < len(texts):
-                end += 1
-                depth += texts[end].count("[") - texts[end].count("]")
-            if not UNSAFE_ESCAPE.search(" ".join(texts[index:end + 1])):
-                continue
-            ahead = skip_attributes(texts, end + 1)
-            following = texts[ahead].strip() if ahead < len(texts) else ""
-            # An inner `#![...]` escapes the enclosing module, whatever item follows it.
-            if line.lstrip().startswith("#![") or following != "mod native;":
-                problems.append(f"{path}:{index + 1}: only `mod native;` may escape unsafe_code [markdown-unsafe-scope]")
-    for path in repo_files(root, "crates/marmot-markdown/odin/*.odin"):
-        if path.name.endswith("_test.odin"):
-            continue
-        for number, line in numbered_lines(root / path):
-            code = line.split("//", 1)[0]
-            for token, what in ODIN_BANS.items():
-                if token in code:
-                    problems.append(f"{path}:{number}: `{token}` brings in {what}; the parser avoids it [markdown-odin-bans]")
-    return problems
-
-
 def check(root: Path) -> list[str]:
     return [
         *check_ffi_guard(root),
@@ -424,5 +376,4 @@ def check(root: Path) -> list[str]:
         *check_readme_flags(root),
         *check_daemon_start_flags(root),
         *check_secret_args(root),
-        *check_markdown(root),
     ]

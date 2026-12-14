@@ -730,15 +730,12 @@ class CacheBudgetPolicyTests(unittest.TestCase):
                     self.assertEqual(save_if, "${{ github.ref == 'refs/heads/master' }}")
         self.assertEqual(saving, {"ci.yml", "wn-agent-binaries.yml"})
 
-    def test_only_setup_odin_saves_an_actions_cache_and_only_from_master(self):
-        # The pinned Odin archive is the one cache saved outside rust-cache.
+    def test_no_workflow_or_action_saves_an_actions_cache_outside_rust_cache(self):
+        # Outside Swatinem/rust-cache, no workflow or action saves an Actions cache.
         savers = [path.relative_to(ROOT).as_posix()
                   for path in sorted((ROOT / ".github").rglob("*.y*ml"))
                   if re.search(r"uses: actions/cache(/save)?@", path.read_text())]
-        self.assertEqual(savers, [".github/actions/setup-odin/action.yml"])
-        action = (ROOT / ".github/actions/setup-odin/action.yml").read_text()
-        save = action.split("uses: actions/cache/save@", 1)[0].rsplit("\n    - ", 1)[1]
-        self.assertIn("if: github.ref == 'refs/heads/master' && ", save)
+        self.assertEqual(savers, [])
 
     def test_binding_packages_build_from_a_clean_target_directory(self):
         for workflow in ("bindings.yaml", "bindings-profile.yml", "c-bindings.yml"):
@@ -746,88 +743,6 @@ class CacheBudgetPolicyTests(unittest.TestCase):
                 text = (ROOT / ".github/workflows" / workflow).read_text()
                 self.assertNotIn("Swatinem/rust-cache", text)
                 self.assertNotIn("actions/cache", text)
-
-
-class OdinArchiveCacheTests(unittest.TestCase):
-    # install-odin.sh uses a kept archive (CI restores it from the Actions
-    # cache) only if it matches the pinned sha256. Anything else downloads
-    # again, and a download that misses the pin is neither kept nor installed.
-    def install(self, kept, download):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            odin = tmp / "odin"
-            odin.write_text("#!/bin/sh\necho 'odin version dev-2026-10-nightly:84bc3fc'\n")
-            odin.chmod(0o755)
-            archives = {"good": tmp / "good.tar.gz", "bad": tmp / "bad.tar.gz"}
-            with tarfile.open(archives["good"], "w:gz") as archive:
-                archive.add(odin, "odin-linux-amd64-dev-2026-10/odin")
-            archives["bad"].write_bytes(b"not the pinned archive")
-            # Pose as linux-amd64, treat only good.tar.gz as matching the pin,
-            # and serve `download` from curl.
-            stubs = tmp / "bin"
-            stubs.mkdir()
-            for name, body in {
-                "uname": 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac',
-                "sha256sum": 'read -r _ name && cmp -s "$name" "$GOOD"',
-                "curl": 'echo call >> "$CALLS"; while [ "$1" != --output ]; do shift; done; cp "$DOWNLOAD" "$2"',
-            }.items():
-                (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
-                (stubs / name).chmod(0o755)
-            kept_dir = tmp / "kept"
-            kept_file = kept_dir / "odin-linux-amd64-dev-2026-10.tar.gz"
-            if kept:
-                kept_dir.mkdir()
-                kept_file.write_bytes(archives[kept].read_bytes())
-            calls = tmp / "calls"
-            result = subprocess.run(
-                ["/bin/bash", str(ROOT / "scripts/install-odin.sh"), str(tmp / "odin-install")],
-                env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
-                     "ODIN_ARCHIVE_CACHE": str(kept_dir), "GOOD": str(archives["good"]),
-                     "DOWNLOAD": str(archives[download]), "CALLS": str(calls)},
-                capture_output=True, text=True)
-            kept_bytes = kept_file.read_bytes() if kept_file.exists() else None
-            return (result, len(calls.read_text().splitlines()) if calls.exists() else 0,
-                    kept_bytes == archives["good"].read_bytes() if kept_bytes else None,
-                    (tmp / "odin-install" / "odin").exists())
-
-    def test_a_kept_archive_is_used_only_if_it_matches_the_pin(self):
-        result, downloads, kept_good, installed = self.install(kept="good", download="bad")
-        self.assertEqual((result.returncode, downloads, installed), (0, 0, True), result.stderr)
-
-        result, downloads, kept_good, installed = self.install(kept="bad", download="good")
-        self.assertEqual((result.returncode, downloads, kept_good, installed), (0, 1, True, True),
-                         result.stderr)
-
-        result, downloads, kept_good, installed = self.install(kept=None, download="bad")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("does not match its pinned sha256", result.stderr)
-        self.assertEqual((downloads, kept_good, installed), (1, None, False))
-
-    def test_windows_download_tolerates_only_an_offline_revocation_check(self):
-        # SChannel fails a handshake whose revocation server is offline; the
-        # Windows download skips only that check, and the pin still decides.
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            stubs = tmp / "bin"
-            stubs.mkdir()
-            for name, body in {
-                "uname": 'case "$1" in -s) echo MINGW64_NT-10.0 ;; -m) echo x86_64 ;; esac',
-                "sha256sum": "exit 1",
-                "curl": 'printf "%s\\n" "$@" > "$ARGS"; while [ "$1" != --output ]; do shift; done; '
-                        'printf corrupt > "$2"',
-            }.items():
-                (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
-                (stubs / name).chmod(0o755)
-            result = subprocess.run(
-                ["/bin/bash", str(ROOT / "scripts/install-odin.sh"), str(tmp / "odin-install")],
-                env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "ARGS": str(tmp / "args")},
-                capture_output=True, text=True)
-            arguments = (tmp / "args").read_text().splitlines()
-            self.assertIn("--ssl-revoke-best-effort", arguments)
-            self.assertFalse({"-k", "--insecure", "--ssl-no-revoke"} & set(arguments))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("does not match its pinned sha256", result.stderr)
-            self.assertFalse((tmp / "odin-install").exists())
 
 
 class RcReleasePolicyTests(unittest.TestCase):
@@ -1958,8 +1873,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
             git("commit", "-m", "c2")
             c2 = git("rev-parse", "HEAD")
 
-            (repo / ".github/actions/setup-odin").mkdir(parents=True)
-            (repo / ".github/actions/setup-odin/action.yml").write_text("name: setup-odin\n")
+            (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
             git("add", ".")
             git("commit", "-m", "c3")
             c3 = git("rev-parse", "HEAD")
@@ -2178,9 +2092,9 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
             # Binding diff triggers bindings-profile packaging.
             binding = run_plan(c2, [green(c1)])
             self.assertEqual((binding["should_run"], binding["run_bindings_profile"]), ("true", "true"))
-            # Tooling-only diff (setup-odin) also triggers bindings-profile packaging.
-            odin_tooling = run_plan(c3, [green(c2)])
-            self.assertEqual((odin_tooling["should_run"], odin_tooling["run_bindings_profile"]), ("true", "true"))
+            # Tooling-only diff (rust-toolchain.toml) also triggers bindings-profile packaging.
+            toolchain_diff = run_plan(c3, [green(c2)])
+            self.assertEqual((toolchain_diff["should_run"], toolchain_diff["run_bindings_profile"]), ("true", "true"))
             # Cargo config diff (.cargo/config.toml) also triggers bindings-profile packaging.
             cargo_cfg = run_plan(c4, [green(c3)])
             self.assertEqual((cargo_cfg["should_run"], cargo_cfg["run_bindings_profile"]), ("true", "true"))
@@ -2264,11 +2178,9 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read\n", workflow)
         self.assertEqual(len(re.findall(r"(?m)^ +[a-z-]+: write$", workflow)), 0)
         self.assertNotIn("secrets.", workflow)
-        # Deliberately omit Rust build caches here; ./.github/actions/setup-odin
-        # caches only the checksum-pinned Odin archive on master.
+        # Deliberately omit Rust build caches here.
         self.assertNotIn("Swatinem/rust-cache", workflow)
         self.assertNotIn("actions/cache", workflow)
-        self.assertIn("./.github/actions/setup-odin", workflow)
         self.assertIn("cargo-nextest@0.9.132", workflow)
         self.assertIn("cargo-mutants@26.2.0", workflow)
         self.assertIn('-- "${nextest_args[@]}"', workflow)
@@ -2319,10 +2231,9 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
                 }
                 self.assertEqual(len(configs), 1, f"inconsistent shard config for {rel_path}")
 
-    def test_sanitizer_jobs_install_nightly_rust_src_and_llvm_tools_preview(self) -> None:
+    def test_sanitizer_jobs_install_nightly_rust_src(self) -> None:
         # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
-        # sanitizer job must install both `rust-src` (for `-Zbuild-std`) and
-        # `llvm-tools-preview` (for `marmot-markdown/build.rs` sysroot `llvm-nm`/`llvm-objcopy`).
+        # sanitizer job must install `rust-src` (for `-Zbuild-std`).
         blocks = _workflow_job_blocks(".github/workflows/sanitizers-nightly.yml")
         nightly_jobs = sorted(
             name for name, body in blocks.items() if re.search(r"(?m)^\s*cargo\s+\+nightly\b", body)
@@ -2340,30 +2251,6 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
                 for match in re.finditer(r"(?:^|\s)(?:-c|--component)(?:=|\s+)(\S+)", install_lines[0]):
                     components.update(match.group(1).split(","))
                 self.assertIn("rust-src", components)
-                self.assertIn("llvm-tools-preview", components)
-
-
-class StorageFidelityNightlyPolicyTests(unittest.TestCase):
-    def test_non_relaxed_sqlcipher_installs_pinned_odin(self) -> None:
-        # `marmot-app-tests` pulls in `marmot-markdown`, whose build script requires
-        # the checksum-pinned Odin toolchain (`./.github/actions/setup-odin`).
-        sqlcipher_job = _workflow_job_blocks(".github/workflows/storage-fidelity-nightly.yml")[
-            "non-relaxed-sqlcipher"
-        ]
-        self.assertIn("marmot-app-tests", sqlcipher_job)
-        odin_idx = sqlcipher_job.find("uses: ./.github/actions/setup-odin")
-        nextest_idx = sqlcipher_job.find("cargo nextest run")
-        self.assertNotEqual(
-            odin_idx,
-            -1,
-            "non-relaxed-sqlcipher must install pinned Odin via ./.github/actions/setup-odin",
-        )
-        self.assertNotEqual(nextest_idx, -1)
-        self.assertLess(
-            odin_idx,
-            nextest_idx,
-            "./.github/actions/setup-odin must run before cargo nextest run",
-        )
 
 
 def _load_workflow_yaml(rel_path: str) -> dict:

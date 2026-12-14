@@ -176,7 +176,6 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     # C smoke depends on the generated header, which the replay host cannot provision.
     "Alloc-audit tests": ("cargo", "test", "-p", "marmot-c", "--features", "alloc-audit", "--locked"),
     # Doctests and diagnostic exporters (self-contained Linux steps only)
-    "Test native Markdown parser": ("odin", "test", "crates/marmot-markdown/odin"),
     "Run doctests": ("cargo", "test", "--workspace", "--exclude", "cgka-conformance-simulator", "--doc", "--locked"),
     # Build CLI tests (must run WITHOUT test-policy-overrides!)
     "Device linking at production timing": (

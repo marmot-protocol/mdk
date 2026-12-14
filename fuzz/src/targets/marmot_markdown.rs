@@ -3,13 +3,12 @@
 //! The input bytes are the message plaintext. They go through
 //! `TimelineMessageRecordFfi::from` for a received kind-9 record, the
 //! conversion the bindings run for every timeline row: the FFI input cap, the
-//! native `marmot-markdown` parse, and both AST conversions.
-//!
-//! The native parser reports a failed bounds check or assertion with a
-//! hardware trap, not a Rust panic, so a parser crash ends the worker process
-//! and the runner records the in-flight input as `worker_aborted`.
+//! pure-Rust `marmot-markdown` parse, and both AST conversions, plus parity
+//! verification between `marmot_markdown::for_each_inline_nostr_entity` and
+//! walking `marmot_markdown::parse`.
 
 use marmot_app::{TimelineMessageRecord, TimelineReactionSummary};
+use marmot_markdown::{Block, Inline, NostrHrp};
 use marmot_uniffi::conversions::TimelineMessageRecordFfi;
 
 use crate::MAX_INPUT_BYTES;
@@ -45,6 +44,7 @@ pub fn fuzz_marmot_markdown(raw: &[u8]) {
 }
 
 fn parse_received_chat_message(plaintext: String) {
+    assert_nostr_visitor_matches_parse(&plaintext);
     let over_cap = plaintext.len() > FFI_MARKDOWN_INPUT_CAP;
     let document = TimelineMessageRecordFfi::from(received_chat_record(plaintext)).content_tokens;
     assert_eq!(
@@ -56,6 +56,73 @@ fn parse_received_chat_message(plaintext: String) {
         document.blank_lines_before.len(),
         "every block carries its blank-line gap"
     );
+}
+
+fn assert_nostr_visitor_matches_parse(plaintext: &str) {
+    let doc = marmot_markdown::parse(plaintext);
+    let mut expected = Vec::new();
+    collect_nostr_blocks(&doc.blocks, &mut expected);
+    let mut actual = Vec::new();
+    marmot_markdown::for_each_inline_nostr_entity(plaintext, |hrp, bech32| {
+        actual.push((hrp, bech32.to_owned()));
+    });
+    assert_eq!(
+        actual, expected,
+        "for_each_inline_nostr_entity must match parse AST walk"
+    );
+}
+
+fn collect_nostr_blocks(blocks: &[Block], out: &mut Vec<(NostrHrp, String)>) {
+    for block in blocks {
+        match block {
+            Block::Paragraph { inlines } | Block::Heading { inlines, .. } => {
+                collect_nostr_inlines(inlines, out);
+            }
+            Block::BlockQuote { blocks, .. } => collect_nostr_blocks(blocks, out),
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_nostr_blocks(&item.blocks, out);
+                }
+            }
+            Block::Table { header, rows, .. } => {
+                for cell in header {
+                    collect_nostr_inlines(&cell.inlines, out);
+                }
+                for row in rows {
+                    for cell in row {
+                        collect_nostr_inlines(&cell.inlines, out);
+                    }
+                }
+            }
+            Block::Details { summary, body, .. } => {
+                collect_nostr_inlines(summary, out);
+                collect_nostr_blocks(body, out);
+            }
+            Block::ThematicBreak | Block::CodeBlock { .. } | Block::MathBlock { .. } => {}
+        }
+    }
+}
+
+fn collect_nostr_inlines(inlines: &[Inline], out: &mut Vec<(NostrHrp, String)>) {
+    for inline in inlines {
+        match inline {
+            Inline::NostrMention(entity) | Inline::NostrUri(entity) => {
+                out.push((entity.hrp, entity.bech32.clone()));
+            }
+            Inline::Emph(children)
+            | Inline::Strong(children)
+            | Inline::Strikethrough(children)
+            | Inline::Link { children, .. }
+            | Inline::Image { alt: children, .. } => collect_nostr_inlines(children, out),
+            Inline::Text(_)
+            | Inline::Code(_)
+            | Inline::Math(_)
+            | Inline::SoftBreak
+            | Inline::HardBreak
+            | Inline::Autolink { .. }
+            | Inline::Timestamp { .. } => {}
+        }
+    }
 }
 
 fn received_chat_record(plaintext: String) -> TimelineMessageRecord {

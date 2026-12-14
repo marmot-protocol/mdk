@@ -17,9 +17,7 @@ name: CI
 # so that budget holds only the caches saved here and the wn-agent darwin
 # builds, which wait for the shared macOS runners. Other workflows build without
 # a cache or restore one of these with `save-if: false`;
-# scripts/test_ci_workflow_policy.py checks it. The one other saver is the
-# setup-odin action, which keeps the pinned Odin archive from master runs: one
-# per platform, at most four, about 350 MB in all.
+# scripts/test_ci_workflow_policy.py checks it.
 on:
   pull_request:
   push:
@@ -32,8 +30,6 @@ on:
       - "**/rust-toolchain.toml"
       - "**/.cargo/config.toml"
       - .github/workflows/ci.yml
-      - .github/actions/setup-odin/**
-      - scripts/install-odin.sh
   workflow_call:
     inputs:
       source_sha:
@@ -620,9 +616,6 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
-
       - name: Install Rust toolchain and Android target
         run: |
           set -euo pipefail
@@ -700,8 +693,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -750,8 +741,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -823,7 +812,14 @@ jobs:
           header=crates/marmot-c/include/marmot.h
           # Older bases ship a CI-checked header; later bases generate it on demand.
           if [[ ! -s "abi-base/$header" ]]; then
-            bash abi-base/crates/marmot-c/c-header.sh
+            # Transition bases predating pure-Rust marmot-markdown still run an
+            # Odin build script when generating their C header.
+            if [[ -f "abi-base/scripts/install-odin.sh" ]]; then
+              bash abi-base/scripts/install-odin.sh "$RUNNER_TEMP/abi-base-odin"
+              ODIN="$RUNNER_TEMP/abi-base-odin/odin" bash abi-base/crates/marmot-c/c-header.sh
+            else
+              bash abi-base/crates/marmot-c/c-header.sh
+            fi
           fi
           [[ -s "abi-base/$header" && -s "$header" ]]
 
@@ -896,9 +892,6 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
-
       - name: Install Rust toolchain
         shell: bash
         run: |
@@ -945,9 +938,6 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
-
       - name: Install Rust toolchain
         shell: bash
         run: |
@@ -982,9 +972,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1039,9 +1026,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1115,8 +1099,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1281,8 +1263,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1297,9 +1277,6 @@ jobs:
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-
-      - name: Test native Markdown parser
-        run: odin test crates/marmot-markdown/odin
 
       - name: Run doctests
         run: cargo test --workspace --exclude cgka-conformance-simulator --doc --locked
@@ -1360,8 +1337,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1508,8 +1483,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1738,8 +1711,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -1936,8 +1907,6 @@ jobs:
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |
@@ -2178,9 +2147,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
-
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       # On Windows, SChannel fails the TLS handshake whenever the certificate
       # authority's revocation server is unreachable

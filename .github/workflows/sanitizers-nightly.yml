@@ -1,6 +1,5 @@
 # Nightly read-only sanitizer and mutation suite. Deliberately avoids Rust
-# build caching here; `./.github/actions/setup-odin` caches only the
-# checksum-pinned Odin release archive on `master`.
+# build caching here.
 name: Sanitizers and Mutants Nightly
 
 on:
@@ -33,13 +32,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
-
-      - name: Install nightly Rust toolchain with rust-src and llvm-tools-preview
+      - name: Install nightly Rust toolchain with rust-src
         run: |
           set -euo pipefail
-          rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
+          rustup toolchain install nightly --profile minimal --component rust-src
           rustup +nightly --version
           cargo +nightly --version
 
@@ -89,13 +85,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
-
-      - name: Install nightly Rust toolchain with rust-src and llvm-tools-preview
+      - name: Install nightly Rust toolchain with rust-src
         run: |
           set -euo pipefail
-          rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
+          rustup toolchain install nightly --profile minimal --component rust-src
           rustup +nightly --version
           cargo +nightly --version
 
@@ -328,9 +321,6 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
           persist-credentials: false
-
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         run: |

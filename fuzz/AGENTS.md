@@ -17,7 +17,7 @@ Bounded parser fuzzing crate (`marmot-fuzz`, `publish = false`).
 
 ## Verification
 
-- `cargo clippy -p marmot-fuzz --all-targets --locked -- -D warnings` (default + `--all-features`, with `ODIN` set)
+- `cargo clippy -p marmot-fuzz --all-targets --locked -- -D warnings` (default + `--all-features`)
 - `cargo nextest run -p marmot-fuzz --locked`
 - `cargo run --locked -p marmot-fuzz --bin marmot-fuzz -- replay --target all`
 - `cargo run --locked -p marmot-fuzz --bin marmot-fuzz -- privacy-check --path fuzz/corpus`

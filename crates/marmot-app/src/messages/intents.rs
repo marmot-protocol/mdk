@@ -81,9 +81,15 @@ pub(crate) fn inline_mention_pubkey_hexes(content: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut hexes = Vec::new();
-    for block in &marmot_markdown::parse(content).blocks {
-        collect_block_mention_hexes(block, &mut hexes);
-    }
+    marmot_markdown::for_each_inline_nostr_entity(content, |hrp, bech32| {
+        if matches!(
+            hrp,
+            marmot_markdown::NostrHrp::Npub | marmot_markdown::NostrHrp::Nprofile
+        ) && let Some(hex) = mention_pubkey_hex(bech32)
+        {
+            hexes.push(hex);
+        }
+    });
     hexes
 }
 
@@ -98,6 +104,7 @@ fn markdown_mention_scan_input(content: &str) -> &str {
     &content[..end]
 }
 
+#[cfg(test)]
 fn collect_block_mention_hexes(block: &marmot_markdown::Block, out: &mut Vec<String>) {
     use marmot_markdown::Block;
     match block {
@@ -138,6 +145,7 @@ fn collect_block_mention_hexes(block: &marmot_markdown::Block, out: &mut Vec<Str
     }
 }
 
+#[cfg(test)]
 fn collect_inline_mention_hexes(inlines: &[marmot_markdown::Inline], out: &mut Vec<String>) {
     use marmot_markdown::Inline;
     for inline in inlines {

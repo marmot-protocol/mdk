@@ -155,8 +155,19 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+      - name: Install pinned Odin for legacy source (if required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/install-odin.sh ]]; then
+            destination="$RUNNER_TEMP/legacy-odin"
+            bash scripts/install-odin.sh "$destination"
+            if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+              echo "ODIN=$(cygpath -w "$destination/odin.exe")" >> "$GITHUB_ENV"
+            else
+              echo "ODIN=$destination/odin" >> "$GITHUB_ENV"
+            fi
+          fi
 
       - name: Install Rust toolchain
         shell: bash
@@ -636,7 +647,6 @@ jobs:
           name: openclaw-marmot-plugin
           path: dist/openclaw-marmot-plugin/*
           if-no-files-found: error
-
 
   # Install the exact uploaded tarball through the real `openclaw` CLI: a fresh install and an upgrade
   # from 0.11.0 with a pending Doctor-inspection record, on the pinned host and the newest verified

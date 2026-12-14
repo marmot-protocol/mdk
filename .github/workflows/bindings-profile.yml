@@ -95,8 +95,16 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.identity.outputs.source_sha }}
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+
+      - name: Install pinned Odin for legacy source (if required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/install-odin.sh ]]; then
+            destination="$RUNNER_TEMP/legacy-odin"
+            bash scripts/install-odin.sh "$destination"
+            echo "ODIN=$destination/odin" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Rust toolchain
         shell: bash
@@ -176,8 +184,16 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.identity.outputs.source_sha }}
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+
+      - name: Install pinned Odin for legacy source (if required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/install-odin.sh ]]; then
+            destination="$RUNNER_TEMP/legacy-odin"
+            bash scripts/install-odin.sh "$destination"
+            echo "ODIN=$destination/odin" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Rust toolchain
         shell: bash

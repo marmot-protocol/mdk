@@ -159,8 +159,8 @@ still land on the same epoch and group state. The engine — not relay order or 
 | | [`marmot-app-tests`](crates/marmot-app/README.md#run-the-tests) | marmot-app's integration tests, kept in their own package so the library's unit tests compile alongside the library |
 | | [`nostr-directory`](crates/nostr-directory/README.md) | Directory of other people's public Nostr data: lookups, search, KeyPackage resolution |
 | | [`marmot-observability`](crates/marmot-observability/README.md) | Diagnostics exporters: relay telemetry, product analytics and its consent state, audit delivery |
-| | [`marmot-markdown`](crates/marmot-markdown/README.md) | Odin CommonMark + Nostr parser with a Rust AST bridge |
-| | [`marmot-markdown-ast`](crates/marmot-markdown-ast/README.md) | Owned Markdown types and serde implementations; compiled alongside the native parser |
+| | [`marmot-markdown`](crates/marmot-markdown/README.md) | Pure-Rust CommonMark + Nostr display parser (`#![forbid(unsafe_code)]`) |
+| | [`marmot-markdown-ast`](crates/marmot-markdown-ast/README.md) | Owned Markdown types and serde implementations |
 | | [`marmot-forensics`](crates/marmot-forensics/README.md) | Append-only JSONL forensic audit schema |
 | Bindings | [`marmot-uniffi`](crates/marmot-uniffi/README.md) | MarmotKit: Swift and Kotlin bindings; [native-host test recipe](crates/marmot-uniffi/NATIVE-HOST-TESTS.md) |
 | | [`marmot-uniffi-macros`](crates/marmot-uniffi-macros/README.md) | Runs MarmotKit's async exports on its own Tokio runtime |
@@ -181,17 +181,6 @@ still land on the same epoch and group state. The engine — not relay order or 
 
 The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); most tasks run through [`just`](Justfile).
 
-Builds that include `marmot-markdown` also require Odin `dev-2026-10`. Outside the Nix shell, use the shared installer,
-which verifies pinned release checksums before extraction:
-
-```sh
-bash scripts/install-odin.sh "$HOME/.local/share/mdk-odin"
-export ODIN="$HOME/.local/share/mdk-odin/odin"
-```
-
-See the [Markdown crate](crates/marmot-markdown/README.md#build-requirements) for the compiler pin and native ownership
-boundary. CI and the campaign/integration container builds install this toolchain automatically.
-
 <details>
 <summary>Nix / NixOS (x86_64 Linux)</summary>
 
@@ -203,7 +192,6 @@ nix --extra-experimental-features 'nix-command flakes' develop
 
 The FHS shell provides Clang, pkg-config, nextest, cargo-audit, cargo-hakari,
 cargo-llvm-cov, cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and rustup.
-It also includes the pinned Odin compiler for `marmot-markdown`.
 Rustup reads the toolchain and required components from
 [`rust-toolchain.toml`](rust-toolchain.toml). Cargo keeps its usual `target/`
 output directory; entering the shell deletes it once it passes 50 GB (set

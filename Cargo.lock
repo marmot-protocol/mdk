@@ -3515,6 +3515,7 @@ dependencies = [
  "keyring-core",
  "marmot-account",
  "marmot-app",
+ "marmot-markdown",
  "marmot-uniffi",
  "nostr 0.45.7",
  "nostr-directory",
