@@ -1987,6 +1987,127 @@ impl AppClient {
     }
 
     async fn publish_key_package_from_lifecycle(&mut self) -> Result<KeyPackage, AppError> {
+        let primary = self.publish_primary_key_package_from_lifecycle().await?;
+        // Like the primary, a secondary KeyPackage already out is sent again,
+        // to the current relays: after a relay change an inviter reading only
+        // those finds every suite (#3973).
+        self.publish_secondary_key_packages(true).await;
+        Ok(primary)
+    }
+
+    /// Publish a usable KeyPackage in each configured secondary suite (the
+    /// post-quantum `0x0020`, #3973) that has none once the primary is out.
+    /// Maintenance publishes them in a pass after the primary; a caller that
+    /// publishes on purpose, or links this device, wants them out now. A suite
+    /// that cannot go out yet, for example while its announcement is pending,
+    /// is left to maintenance.
+    pub(crate) async fn publish_missing_secondary_key_packages(&mut self) {
+        self.publish_secondary_key_packages(false).await;
+    }
+
+    /// [`Self::publish_missing_secondary_key_packages`], and with
+    /// `republish_published` also send each secondary KeyPackage already out
+    /// again, unchanged, to the current publication targets.
+    async fn publish_secondary_key_packages(&mut self, republish_published: bool) {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        // A pending replacement is resumed as the primary's is, by a fresh
+        // publish, which sends its exact bytes.
+        let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
+            lifecycle.pending_replacement.is_none()
+                && lifecycle.authored_event_id.is_some()
+                && lifecycle.current_key_package_ref.is_some()
+                && lifecycle.current_key_package_ref != lifecycle.last_consumed_key_package_ref
+        };
+        for suite in self.runtime.supported_ciphersuite_ids() {
+            if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
+            // `None` while the primary is not out; otherwise whether this
+            // suite's KeyPackage is.
+            let state = self
+                .app
+                .account_storage(&self.state.label)
+                .and_then(|storage| {
+                    if !storage
+                        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+                        .is_some_and(|primary| primary.authored_event_id.is_some())
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(
+                        storage
+                            .key_package_lifecycle(suite)?
+                            .is_some_and(|lifecycle| published(&lifecycle)),
+                    ))
+                });
+            let result = match state {
+                Ok(Some(false)) => self
+                    .runtime
+                    .publish_fresh_key_package_for(suite)
+                    .await
+                    .map(drop)
+                    .map_err(AppError::from),
+                Ok(Some(true)) if republish_published => self
+                    .runtime
+                    .republish_key_package_for(suite)
+                    .await
+                    .map(drop)
+                    .map_err(AppError::from),
+                Ok(_) => continue,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::debug!(
+                    target: "marmot_app::client",
+                    method = "publish_missing_secondary_key_packages",
+                    ciphersuite = suite,
+                    error_kind = error.privacy_safe_kind(),
+                    "secondary key package publication left to maintenance"
+                );
+            }
+        }
+    }
+
+    /// Replace the KeyPackage of each secondary suite that has one out with a
+    /// fresh one. A suite with none waits for
+    /// [`Self::publish_missing_secondary_key_packages`], and a failure is left
+    /// to maintenance, which replaces what it must.
+    async fn rotate_published_secondary_key_packages(&mut self) {
+        use cgka_traits::storage::MaintenanceStorage as _;
+        for suite in self.runtime.supported_ciphersuite_ids() {
+            if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                continue;
+            }
+            let published = self
+                .app
+                .account_storage(&self.state.label)
+                .and_then(|storage| Ok(storage.key_package_lifecycle(suite)?))
+                .map(|lifecycle| {
+                    lifecycle.is_some_and(|lifecycle| lifecycle.authored_event_id.is_some())
+                });
+            let result = match published {
+                Ok(true) => self
+                    .runtime
+                    .publish_fresh_key_package_for(suite)
+                    .await
+                    .map(drop)
+                    .map_err(AppError::from),
+                Ok(false) => continue,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                tracing::debug!(
+                    target: "marmot_app::client",
+                    method = "rotate_published_secondary_key_packages",
+                    ciphersuite = suite,
+                    error_kind = error.privacy_safe_kind(),
+                    "secondary key package rotation left to maintenance"
+                );
+            }
+        }
+    }
+
+    async fn publish_primary_key_package_from_lifecycle(&mut self) -> Result<KeyPackage, AppError> {
         let lifecycle = self.runtime.key_package_maintenance_status()?;
         if lifecycle.as_ref().is_some_and(|lifecycle| {
             lifecycle.pending_replacement.is_some() || lifecycle.current_key_package.is_none()
@@ -2444,7 +2565,11 @@ impl AppClient {
                     // SQLCipher lifecycle state is authoritative. On first rollout the
                     // publisher imports only the legacy JSON `d` slot, then performs the
                     // recorded upgrade replacement under that same slot.
-                    self.publish_fresh_key_package_announced().await
+                    let primary = self.publish_fresh_key_package_announced().await?;
+                    // Inviters consume the strongest suite's KeyPackage, so a
+                    // rotation replaces each secondary one already out too.
+                    self.rotate_published_secondary_key_packages().await;
+                    Ok(primary)
                 }),
                 marmot_observability::success_or_failure,
             )

@@ -363,7 +363,12 @@ async fn a_device_removed_while_signing_out_is_not_unlinked() {
         relay.release_publish();
         beside
     });
-    assert_eq!(withdrawn.unwrap(), 1);
+    // One slot per suite the laptop publishes in: the primary and, on the
+    // shipped default, its derived post-quantum slot.
+    assert_eq!(
+        withdrawn.unwrap(),
+        laptop.runtime.supported_ciphersuite_ids().len()
+    );
     // The withdrawal wakes the worker's KeyPackage catch-up (mdk#2923).
     assert!(laptop.key_package_lifecycle_changed);
     for refused in [beside.0, beside.1] {
@@ -378,8 +383,8 @@ async fn a_device_removed_while_signing_out_is_not_unlinked() {
     }
     assert_eq!(
         published_count(&relay),
-        published + 1,
-        "its slot's deletion goes out, and nothing beside it"
+        published + laptop.runtime.supported_ciphersuite_ids().len(),
+        "its slots' deletions go out, and nothing beside them"
     );
     assert!(laptop_app.account_publishing_stopped(&account_id_hex));
 
@@ -793,7 +798,7 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
         .operation
         .expect("eligible fixture members");
     laptop.promote_admin(&co_admin, &bob_id).await.unwrap();
-    let laptop_key = laptop.runtime.own_signature_key();
+    let laptop_key = crate::tests::own_signature_key_in(&laptop, &with_bob);
     drop(laptop);
     let mut phone_cursor = published_count(&relay);
     let runtime = MarmotAppRuntime::new(laptop_app.clone());
@@ -801,6 +806,18 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
     runtime.catch_up_accounts().await.unwrap();
     // The worker's first maintenance pass sends before the wipe starts.
     runtime.run_due_maintenance("alice").await.unwrap();
+    // The phone's signature keys in every suite it operates.
+    let phone_keys: Vec<Vec<u8>> = phone
+        .runtime
+        .supported_ciphersuite_ids()
+        .into_iter()
+        .map(|suite| {
+            phone
+                .runtime
+                .own_signature_key_for_ciphersuite(suite)
+                .unwrap()
+        })
+        .collect();
     let with_bob_record = cgka_traits::storage::GroupStorage::get_group(
         &laptop_app.account_storage("alice").unwrap(),
         &with_bob,
@@ -817,7 +834,7 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
         with_bob_record
             .members
             .iter()
-            .all(|member| member.credential != phone.runtime.own_signature_key()),
+            .all(|member| !phone_keys.contains(&member.credential)),
         "bob's chat has no phone leaf before the wipe"
     );
     let account_id_hex = account_id_hex(&laptop_app);
@@ -887,8 +904,10 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
             .iter()
             .map(|event| event.kind)
             .collect::<Vec<_>>(),
-        vec![445, 5],
-        "only its SelfRemove in bob's chat and its slot's deletion go out, no step-down"
+        // One deletion per suite slot: the primary and, on the shipped
+        // default, its derived post-quantum slot.
+        vec![445, 5, 5],
+        "only its SelfRemove in bob's chat and its slots' deletions go out, no step-down"
     );
     runtime.shutdown().await;
 }

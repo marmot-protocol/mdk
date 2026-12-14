@@ -699,6 +699,16 @@ impl AppClient {
 
         let mut effective_present_slots = read.current_slots.clone();
         let mut effective_returned_slots = read.returned_slots.clone();
+        // This device's own slots are never a device that was here before it:
+        // a fresh device publishes every suite's KeyPackage before its first
+        // check, and a later foreign publication in one of them is a new
+        // sign-in.
+        if let Some(slot) = own.slot.as_deref() {
+            effective_returned_slots.remove(slot);
+        }
+        for state in own.secondary.values() {
+            effective_returned_slots.remove(state.slot.as_str());
+        }
         let mut unrecognized = Vec::new();
         let mut paired_secondary_slots = Vec::new();
 

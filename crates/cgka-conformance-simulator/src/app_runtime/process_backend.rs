@@ -95,6 +95,9 @@ pub(super) struct Init {
     /// for (direct messages, multi-member groups).
     #[serde(default)]
     pub post_quantum: Option<(bool, bool)>,
+    /// `0x0001` alone while no post-quantum suite is configured.
+    #[serde(default)]
+    pub classical: bool,
     pub create_identity: bool,
 }
 /// Every record in the forensic audit files, one JSON value per line.
@@ -639,19 +642,23 @@ impl ParticipantServer {
         let relay_urls = std::iter::once(init.relay_url.clone())
             .chain(init.extra_relay_urls.iter().cloned())
             .collect::<Vec<_>>();
+        let suites = match (init.post_quantum, init.classical) {
+            (Some((direct_messages, multi_member_groups)), _) => {
+                super::ClientSuites::PostQuantum(marmot_app::ReInitAutoUpgradeTiers {
+                    direct_messages,
+                    multi_member_groups,
+                })
+            }
+            (None, true) => super::ClientSuites::Classical,
+            (None, false) => super::ClientSuites::Shipped,
+        };
         let app = super::app_for_root(
             &init.root,
             &relay_urls,
             init.settlement_ms,
             init.immediate_maintenance
                 .then(marmot_app::MaintenanceTiming::immediate),
-            init.post_quantum
-                .map(
-                    |(direct_messages, multi_member_groups)| marmot_app::ReInitAutoUpgradeTiers {
-                        direct_messages,
-                        multi_member_groups,
-                    },
-                ),
+            suites,
         );
         let runtime = MarmotAppRuntime::new(app.clone());
         let setup: Result<String, WireError> = async {

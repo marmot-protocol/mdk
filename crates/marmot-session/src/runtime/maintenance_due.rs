@@ -328,6 +328,11 @@ where
         let primary = lifecycles.get(&cgka_traits::DEFAULT_CIPHERSUITE_ID);
         for ciphersuite in active_suites {
             if !self.ciphersuite_ready_for_lifecycle_schedule(primary, ciphersuite) {
+                // A first KeyPackage waiting for siblings to learn the suite
+                // goes out when the wait ends.
+                if let Some(group_id) = self.key_package_announcement_group.as_ref() {
+                    due.at_opt(self.secondary_advertisement_dwell_ends(group_id, ciphersuite));
+                }
                 continue;
             }
             let Some(lifecycle) = lifecycles.get(&ciphersuite) else {

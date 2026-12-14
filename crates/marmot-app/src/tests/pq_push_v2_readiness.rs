@@ -81,8 +81,13 @@ async fn a_push_v2_only_host_creates_0x8011_groups() {
 async fn dual_proof_group_keeps_0x8009_for_push_v1_and_can_enable_0x8011() {
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
+    // Classical pin: push v1 runs in classical groups only. The
+    // post-quantum half is
+    // `a_post_quantum_group_between_dual_proof_members_requires_0x8011`.
     let (mut alice, group) = create_dual_proof_group(&alice_dir, &bob_dir, || {
-        MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0)
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
     })
     .await;
 

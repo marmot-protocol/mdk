@@ -239,7 +239,9 @@ pub struct MarmotAppConfig {
     pub directory_search_fallback_seeds: Vec<String>,
     /// MLS ciphersuite ids configured for KeyPackage publication and leaf
     /// capability advertisement (`0x0001` primary plus any derived secondary
-    /// suites). Empty defaults the session runtime to `[0x0001]`.
+    /// suites). Defaults to every suite this build operates: `0x0001` and the
+    /// post-quantum `0x0020` (#3973). `[0x0001]` keeps a device classical-only;
+    /// empty means the same.
     pub supported_ciphersuites: Vec<u16>,
     /// Which groups this device upgrades with an automatic `ReInit` to the
     /// strongest suite in `supported_ciphersuites`, in the groups it
@@ -311,12 +313,23 @@ impl Default for MarmotAppConfig {
             dev_fail_pending_session_event_drain: false,
             dev_fail_published_app_message_acknowledgement: false,
             directory_search_fallback_seeds: Vec::new(),
-            supported_ciphersuites: Vec::new(),
+            supported_ciphersuites: operated_ciphersuites(),
             reinit_auto_upgrade_tiers: ReInitAutoUpgradeTiers::all(),
             welcome_receive_policy: cgka_traits::peeler::WelcomeReceivePolicy::Transitional,
             require_push_v2_only: false,
         }
     }
+}
+
+/// Every ciphersuite this build operates, `0x0001` first: the default
+/// [`MarmotAppConfig::supported_ciphersuites`].
+fn operated_ciphersuites() -> Vec<u16> {
+    std::iter::once(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .chain(
+            marmot_session::known_secondary_ciphersuite_ids()
+                .filter(|&id| marmot_session::is_post_quantum_ciphersuite_id(id)),
+        )
+        .collect()
 }
 
 impl MarmotAppConfig {

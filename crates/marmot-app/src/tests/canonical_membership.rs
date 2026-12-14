@@ -169,7 +169,17 @@ async fn real_departure_then_disband_projects_after_mls_deletion() {
     let bob_account = home.create_account("bob").unwrap();
     let carol_account = home.create_account("carol").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at(&dir, relay.clone());
+    // Classical pin: the token cleanup this checks is push v1's; a `0x0020`
+    // group is push-v2-only (#4236).
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    )
+    .with_test_relay_client(relay.clone());
     for peer in [&bob_account, &carol_account] {
         remember_test_member_inbox(&app, &peer.account_id_hex, "wss://relay.example");
     }
@@ -517,33 +527,7 @@ async fn late_competing_commit_cannot_restore_terminal_app_copy() {
     assert_terminal(&reopened);
 }
 
-/// Attach the real published KeyPackage event needed by the Welcome wrapper.
-pub(super) fn published_key_package<'a>(
-    client: &'a mut AppClient,
-    relay: &'a ScriptedPushRelayClient,
-) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
-    crate::client::boxed(move || async move {
-        let mut kp = client.publish_key_package().await.unwrap();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        let event = relay
-            .published_events
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
-            .unwrap()
-            .clone();
-        kp.source = Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(hex::decode(event.id).unwrap()),
-        });
-        kp
-    })
-}
+pub(super) use super::{published_key_package, published_primary_key_package};
 
 /// Read the same stored membership and live authority inputs used by conversation capture.
 fn can_send(client: &AppClient, group: &GroupId) -> bool {

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::ratchet_tree_blob::{RatchetTreeBlobKey, encrypt_ratchet_tree_blob};
 use cgka_traits::ratchet_tree_reference::{
@@ -15,7 +14,6 @@ use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator,
     RatchetTreeReference,
 };
-use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::{MessageStorage as _, StorageProvider as _, Timestamp, TransportPeeler as _};
 use nostr_sdk::prelude::{
     EventBuilder, Kind, PublicKey, Tag, Timestamp as NostrTimestamp, UnsignedEvent,
@@ -256,31 +254,14 @@ fn loopback_config(media_servers: &[&TestBlossomServer]) -> MarmotAppConfig {
         .with_allow_loopback_blob_endpoints(true)
 }
 
+/// Publish `client`'s KeyPackages and return the one in its strongest suite
+/// (`0x0020` on the default suites), the one a creator adds it by, with its
+/// published event as the source.
 fn publish_kp_with_source<'a>(
     client: &'a mut AppClient,
     relay: &'a ScriptedPushRelayClient,
 ) -> impl std::future::Future<Output = KeyPackage> + 'a {
-    crate::client::boxed(move || async move {
-        let mut kp = client.publish_key_package().await.unwrap();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        let event = relay
-            .published_events
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
-            .unwrap()
-            .clone();
-        kp.source = Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(hex::decode(event.id).unwrap()),
-        });
-        kp
-    })
+    super::published_key_package(client, relay)
 }
 
 fn insert_non_last_resort_kp<'a>(
@@ -298,12 +279,13 @@ fn insert_non_last_resort_kp<'a>(
         let crypto = new_crypto();
         let validated = last_kp.validate(&crypto, ProtocolVersion::Mls10).unwrap();
         let storage = app.account_storage(label).unwrap();
-        let self_id = client.runtime.self_id().clone();
-        let signer_row = storage.account_device_signer(&self_id).unwrap().unwrap();
+        // Rebuilt in the published KeyPackage's own suite and under its own
+        // signature key, `0x0020` and ML-DSA-44 on the shipped default.
+        let suite = validated.ciphersuite();
         let signer = SignatureKeyPair::read(
             storage.mls_storage(),
-            &signer_row.mls_signature_public_key,
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
+            validated.leaf_node().signature_key().as_slice(),
+            suite.signature_algorithm(),
         )
         .unwrap();
         let provider =
@@ -331,7 +313,7 @@ fn insert_non_last_resort_kp<'a>(
             .leaf_node_capabilities(validated.leaf_node().capabilities().clone())
             .leaf_node_extensions(leaf_extensions)
             .build(
-                DEFAULT_CIPHERSUITE,
+                suite,
                 &provider,
                 &signer.signer(provider.crypto()),
                 openmls::prelude::CredentialWithKey {
@@ -436,7 +418,7 @@ fn commit_treeless_add(
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_group.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let signer_ref = signer.signer(provider.crypto());
@@ -532,7 +514,7 @@ fn commit_remove_member_raw(
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_group.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let leaf_index = mls_group
@@ -935,11 +917,17 @@ async fn external_ratchet_tree_welcome_joins_and_exchanges_messages_through_runt
     let alice_signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        alice_mls.ciphersuite().signature_algorithm(),
     )
     .unwrap();
+    // A provider signer signs in any suite, ML-DSA-44 included.
+    let crypto = cgka_engine::provider::new_crypto();
     let mls_out = alice_mls
-        .create_message(&alice_provider, &alice_signer, &reply_payload)
+        .create_message(
+            &alice_provider,
+            &alice_signer.signer(&crypto),
+            &reply_payload,
+        )
         .unwrap();
     let wrapped = peeler
         .wrap_group_message(
@@ -1743,7 +1731,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     let signer_inline = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_inline,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        bob_inline_storage_mls.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let signer_ref_inline = signer_inline.signer(provider_inline.crypto());
@@ -2462,11 +2450,19 @@ mod sibling_v4 {
             .account_storage(&laptop.state.label)
             .unwrap()
             .app_storage();
+        // One in the suite the laptop's chats found at, `0x0020` on the
+        // shipped default.
+        let suite =
+            marmot_session::preferred_ciphersuite_ids(&laptop.runtime.supported_ciphersuite_ids())
+                [0];
         let record = storage
             .received_private_key_packages_from(&hex::encode(phone_slot), unix_now_seconds())
             .unwrap()
             .into_iter()
-            .next()
+            .find(|record| {
+                marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(suite)
+            })
             .expect("laptop holds private KP from phone");
         assert!(
             storage
@@ -3326,7 +3322,7 @@ async fn held_welcome_rejected_before_fetch_settles_wrapper_without_dialing() {
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_g2.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let MlsMessageBodyIn::KeyPackage(kp_in) = MlsMessageIn::tls_deserialize_exact(bob_kp.bytes())

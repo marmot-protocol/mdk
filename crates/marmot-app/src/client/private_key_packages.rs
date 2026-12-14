@@ -139,6 +139,7 @@ struct PreparedPrivateKeyPackage {
     record: ReceivedPrivateKeyPackage,
     not_after: u64,
     class: usize,
+    leaf_signature_key: Vec<u8>,
 }
 
 pub(crate) struct PreparedPrivateKeyPackages {
@@ -153,6 +154,17 @@ pub(crate) struct PreparedPrivateKeyPackages {
 }
 
 impl PreparedPrivateKeyPackages {
+    /// The signature keys the issuer's held KeyPackages carry. An MDK device
+    /// signs every KeyPackage in a suite, and every leaf made from one, with
+    /// that suite's one key, so these name its leaves in chats of a suite
+    /// other than its device group's, whose leaves its tag key never signs.
+    pub(crate) fn leaf_signature_keys(&self) -> BTreeSet<Vec<u8>> {
+        self.held
+            .iter()
+            .map(|held| held.leaf_signature_key.clone())
+            .collect()
+    }
+
     pub(crate) fn compatible_records(
         &mut self,
         requirements: &KeyPackageRequirements,
@@ -1045,6 +1057,7 @@ impl AppClient {
                     record,
                     not_after: metadata.not_after,
                     class,
+                    leaf_signature_key: metadata.leaf_signature_key,
                 });
             }
             selection.issuers.insert(*issuer, stock);

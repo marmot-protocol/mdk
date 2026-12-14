@@ -302,6 +302,7 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
         client.read_state_reused_key_packages(),
         "a scoped build keeps a list no write moved"
     );
+    // One KeyPackage per suite this device publishes in.
     assert_eq!(
         state
             .borrow()
@@ -310,7 +311,7 @@ async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
             .as_ref()
             .unwrap()
             .len(),
-        1
+        client.runtime.supported_ciphersuite_ids().len()
     );
 
     app.account_storage("alice")
@@ -830,10 +831,21 @@ async fn the_owned_key_package_list_is_reused_until_a_key_package_input_is_writt
         .durably_owned_key_packages
         .clone()
         .unwrap();
-    assert_eq!(owned.len(), 1);
-    let not_after = cgka_engine::key_package::key_package_metadata(&owned[0])
-        .unwrap()
-        .not_after;
+    // One KeyPackage per suite this device publishes in; the state holds
+    // until the first of them expires.
+    assert_eq!(
+        owned.len(),
+        client.runtime.supported_ciphersuite_ids().len()
+    );
+    let not_after = owned
+        .iter()
+        .map(|key_package| {
+            cgka_engine::key_package::key_package_metadata(key_package)
+                .unwrap()
+                .not_after
+        })
+        .min()
+        .unwrap();
     assert_eq!(state.borrow().valid_until, Some(Timestamp(not_after)));
 
     client.publish_read_state();

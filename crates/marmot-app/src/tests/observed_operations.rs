@@ -198,9 +198,11 @@ async fn welcome_redelivery_records_confirmed_or_failure() {
         .expect("eligible fixture members");
     let owed = alice.pending_welcome_deliveries().unwrap();
     assert_eq!(owed.len(), 1, "the Welcome no relay took stays owed");
+    // The chat is founded on `0x0020`, the shipped default: its founding
+    // Welcome's gift wrap is about 77 KB (`tests/fixtures/pq_wire_sizes.json`).
     assert_eq!(
         owed[0].size_class,
-        Some(EventSizeClass::Under64Kib),
+        Some(EventSizeClass::From64To128Kib),
         "typed upstream refusal must reach the real native pending query"
     );
     let notices = alice.take_pending_welcome_delivery_events();
@@ -218,7 +220,7 @@ async fn welcome_redelivery_records_confirmed_or_failure() {
             &owed[0].group_id_hex,
             &owed[0].message_id_hex,
             &owed[0].recipient_hex,
-            Some(EventSizeClass::Under64Kib)
+            Some(EventSizeClass::From64To128Kib)
         ),
         "the original native failure queues its typed notice"
     );

@@ -2,7 +2,7 @@
 //! after a device's last token share cannot read that share, so every device
 //! with a registration shares again once it merges the add.
 
-use super::canonical_membership::{app_at, deliver_new, published_key_package};
+use super::canonical_membership::{deliver_new, published_key_package};
 use super::pq_welcome::LocalBlossomServer;
 use super::*;
 use base64::Engine as _;
@@ -11,6 +11,23 @@ use std::collections::BTreeSet;
 use std::str::FromStr as _;
 
 const RELAY: &str = "wss://relay.example";
+
+/// Classical pin: these suites cover push v1 (`kind 446` token gossip),
+/// which runs in classical groups only. A `0x0020` group is push-v2-only
+/// (#4236), so on the shipped post-quantum default these devices would
+/// found groups push v1 never reaches.
+fn push_v1_config() -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+}
+
+/// A classical device app on `relay`; see [`push_v1_config`].
+pub(super) fn app_at(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
+    MarmotApp::with_relay_and_config(dir.path(), RELAY, push_v1_config())
+        .with_test_relay_client(relay)
+}
 
 /// One device of a test account, with its own read position on the shared relay.
 pub(super) struct Device {
@@ -219,9 +236,7 @@ impl Fixture {
             MarmotApp::with_relay_and_config(
                 dir.path(),
                 RELAY,
-                MarmotAppConfig::white_noise()
-                    .with_dev_settlement_quiescence_ms(ms)
-                    .with_dev_scheduled_convergence_delay_ms(0),
+                push_v1_config().with_dev_settlement_quiescence_ms(ms),
             )
             .with_test_relay_client(relay)
         })
@@ -241,11 +256,9 @@ impl Fixture {
             MarmotApp::with_relay_and_config(
                 dir.path(),
                 RELAY,
-                MarmotAppConfig::white_noise()
+                push_v1_config()
                     .with_deployment(deployment)
-                    .with_allow_loopback_blob_endpoints(true)
-                    .with_dev_settlement_quiescence_ms(0)
-                    .with_dev_scheduled_convergence_delay_ms(0),
+                    .with_allow_loopback_blob_endpoints(true),
             )
             .with_test_relay_client(relay)
         })

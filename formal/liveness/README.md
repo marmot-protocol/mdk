@@ -57,7 +57,13 @@ one into a fresh `Phase::Request`, preserving finite-delay repair fairness.
 A recipient `Phase::Challenge` whose grant KeyPackage cannot yet reach its suite's slot skips its grant for that turn
 without failing it: in a classical group until the primary KeyPackage is announced in the device group, in a
 secondary-suite (PQ) group until `secondary_publish_permitted` holds (the primary KeyPackage and this device's
-device-group leaf both advertise the suite). Maintenance makes both true, after which the next turn grants; a Challenge
+device-group leaf both advertise the suite, and, before this device's first KeyPackage in the suite, the leaf has
+advertised it for `SECONDARY_ADVERTISEMENT_DWELL_SECS` (15 minutes) so siblings learn the suite first;
+`secondary_advertisement_dwell_ends`, `runtime/slot_announcement.rs`). Maintenance makes the advertisements true and
+schedules its next wake at the dwell's end (`maintenance_due.rs`), after which the next turn grants. The dwell is a
+finite hold like the device-group hold above, which the model abstracts as a not-yet-enabled grant. It is kept in
+memory, so a restart starts it again: the progress claim for this case adds the assumption that the app eventually
+stays up for 15 minutes. Once the device's first KeyPackage in the suite is published the dwell no longer applies. A Challenge
 that outlasts them consumes its bounded attempts and expires into a fresh `Phase::Request` or parks at
 `MAX_RECIPIENT_ATTEMPTS` (32), the same enabled-transition and parking abstraction as above.
 Every enabled repair step still wakes maintenance immediately—a newly `Unrecoverable` group without a recovery row,

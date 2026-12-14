@@ -373,7 +373,14 @@ impl AppClient {
         }
         let now = unix_now_seconds();
         let result = match op {
-            DeviceLinkOp::Start => self.start_new_device_link(now),
+            DeviceLinkOp::Start => {
+                // A post-quantum device links only by its `0x0020`
+                // KeyPackage (mdk#4237), which maintenance publishes in a
+                // pass after the primary: a link started right after sign-in,
+                // or after joining by the last one, need not wait for it.
+                self.publish_missing_secondary_key_packages().await;
+                self.start_new_device_link(now)
+            }
             DeviceLinkOp::ConfirmMatch => self.confirm_new_device_match(now),
             DeviceLinkOp::Cancel => self.cancel_new_device_link(now),
             DeviceLinkOp::Link { prompt_id, choices } => {

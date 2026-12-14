@@ -1,18 +1,22 @@
 //! Creator PQ ciphersuite selection integration tests (`marmot-protocol/mdk#3975` PR 2.2c,
-//! `foundation/key-packages.md#selection-and-lifecycle` step 3, `#3973` Option A default-off gate).
+//! `foundation/key-packages.md#selection-and-lifecycle` step 3). The default
+//! configuration operates the post-quantum suite since #3973 lifted its gate.
 
 use super::*;
 
+/// The default configuration operates `0x0001` and `0x0020` (#3973): a
+/// creator founds on `0x0020` alone and stays on `0x0001` with peers that run
+/// only the classical suite, as older clients do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn default_config_creator_stays_on_classical_ciphersuite() {
+async fn default_config_founds_post_quantum_and_stays_classical_with_classical_peers() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    const PQ_128_ID: u16 = 0x0020;
 
     assert_eq!(DEFAULT_CIPHERSUITE_ID, 0x0001);
-    assert!(
-        MarmotAppConfig::white_noise()
-            .supported_ciphersuites
-            .is_empty(),
-        "#3973 Option A requires default white_noise supported_ciphersuites to stay unset (resolving to [0x0001])"
+    assert_eq!(
+        MarmotAppConfig::white_noise().supported_ciphersuites,
+        [DEFAULT_CIPHERSUITE_ID, PQ_128_ID],
+        "#3973: the default config operates the post-quantum suite next to 0x0001"
     );
 
     let alice_dir = tempfile::tempdir().unwrap();
@@ -29,33 +33,24 @@ async fn default_config_creator_stays_on_classical_ciphersuite() {
         .unwrap();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    #[cfg(feature = "pq-ciphersuites-experimental")]
-    let peer_suites = [DEFAULT_CIPHERSUITE_ID, 0x0020];
-    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
-    let peer_suites = [DEFAULT_CIPHERSUITE_ID];
-
+    let classical_peer = |dir: &std::path::Path| {
+        MarmotApp::with_relay_and_config(
+            dir,
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
+        )
+        .with_test_relay_client(relay.clone())
+    };
     let alice_app = MarmotApp::with_relay_and_config(
         alice_dir.path(),
         "wss://relay.example",
         MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
     )
     .with_test_relay_client(relay.clone());
-    let bob_app = MarmotApp::with_relay_and_config(
-        bob_dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites(peer_suites),
-    )
-    .with_test_relay_client(relay.clone());
-    let carol_app = MarmotApp::with_relay_and_config(
-        carol_dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_supported_ciphersuites(peer_suites),
-    )
-    .with_test_relay_client(relay.clone());
+    let bob_app = classical_peer(bob_dir.path());
+    let carol_app = classical_peer(carol_dir.path());
     remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
     remember_test_member_inbox(&alice_app, &carol.account_id_hex, "wss://relay.example");
 
@@ -70,8 +65,7 @@ async fn default_config_creator_stays_on_classical_ciphersuite() {
         let mut alice = alice_app.client("alice").await.unwrap();
         assert_eq!(
             alice.runtime.supported_ciphersuite_ids(),
-            vec![DEFAULT_CIPHERSUITE_ID],
-            "default runtime config must resolve supported_ciphersuite_ids to [0x0001]"
+            vec![DEFAULT_CIPHERSUITE_ID, PQ_128_ID],
         );
         let solo = alice
             .create_group("default solo", &[])
@@ -81,12 +75,12 @@ async fn default_config_creator_stays_on_classical_ciphersuite() {
             .expect("solo group created");
         assert_eq!(
             alice.runtime.group_ciphersuite_id(&solo).unwrap(),
-            DEFAULT_CIPHERSUITE_ID
+            PQ_128_ID
         );
 
         let multi = alice
             .create_group(
-                "default multi",
+                "classical peers",
                 &[&bob.account_id_hex, &carol.account_id_hex],
             )
             .await
@@ -114,34 +108,72 @@ async fn default_config_creator_stays_on_classical_ciphersuite() {
     );
 }
 
-#[cfg(not(feature = "pq-ciphersuites-experimental"))]
+/// A device with no device group, upgraded from a build that ran only
+/// `0x0001`, publishes its `0x0020` KeyPackage when its account opens,
+/// without waiting for a maintenance pass: the open replaces the `0x0001`
+/// KeyPackage, which still advertises only the classical suite, and a
+/// secondary KeyPackage goes out only once the primary advertises its suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unsupported_pq_ciphersuite_config_is_rejected() {
+async fn opening_after_an_upgrade_to_post_quantum_publishes_the_post_quantum_key_package() {
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     const PQ_128_ID: u16 = 0x0020;
 
     let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_128_ID]),
-    )
-    .with_test_relay_client(relay);
-
-    let err = match app.client("alice").await {
-        Ok(_) => panic!("PQ ciphersuite must be rejected when feature flag is off"),
-        Err(err) => err,
+    let app_with = |config: MarmotAppConfig| {
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            config.with_dev_settlement_quiescence_ms(0),
+        )
+        .with_test_relay_client(relay.clone())
     };
+
+    {
+        // Classical pin: the build before the upgrade ran only 0x0001.
+        let classical = app_with(
+            MarmotAppConfig::white_noise().with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
+        );
+        let mut alice = classical.client("alice").await.unwrap();
+        alice.run_due_maintenance().await.unwrap();
+        let primary = alice
+            .runtime
+            .key_package_maintenance_status()
+            .unwrap()
+            .and_then(|lifecycle| lifecycle.current_key_package)
+            .expect("the classical build published its KeyPackage");
+        assert_eq!(
+            marmot_session::key_package_metadata(&primary)
+                .unwrap()
+                .advertised_ciphersuites,
+            [DEFAULT_CIPHERSUITE_ID]
+        );
+    }
+
+    let upgraded = app_with(MarmotAppConfig::white_noise());
+    let alice = upgraded.client("alice").await.unwrap();
+    let primary = alice
+        .runtime
+        .key_package_maintenance_status()
+        .unwrap()
+        .and_then(|lifecycle| lifecycle.current_key_package)
+        .unwrap();
     assert!(
-        matches!(
-            err.as_engine_error(),
-            Some(cgka_traits::error::EngineError::UnsupportedCiphersuite { got: PQ_128_ID, .. })
-        ),
-        "unexpected error without pq-ciphersuites-experimental: {err:?}"
+        marmot_session::key_package_metadata(&primary)
+            .unwrap()
+            .advertised_ciphersuites
+            .contains(&PQ_128_ID),
+        "the open replaced the KeyPackage that advertised only 0x0001"
     );
+    let pq = alice
+        .runtime
+        .key_package_maintenance_status_for(PQ_128_ID)
+        .unwrap()
+        .expect("the open published a 0x0020 KeyPackage");
+    assert!(pq.current_key_package.is_some() && pq.authored_event_id.is_some());
 }
 
 #[cfg(feature = "pq-ciphersuites-experimental")]
@@ -751,7 +783,10 @@ mod pq_suite_selection {
         let pq_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        let classical_cfg = MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0);
+        // Classical pin: the classical-only peer this test mixes in.
+        let classical_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         let alice_app =
             MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", pq_cfg.clone())
@@ -1319,7 +1354,10 @@ mod pq_suite_selection {
         let pq_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        let classical_cfg = MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0);
+        // Classical pin: the classical-only peer this test mixes in.
+        let classical_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         let alice_app =
             MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", pq_cfg.clone())
@@ -1409,7 +1447,10 @@ mod pq_suite_selection {
         let pq_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
-        let classical_cfg = MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0);
+        // Classical pin: the classical-only peer this test mixes in.
+        let classical_cfg = MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         let alice_app = MarmotApp::with_relay_and_config(
             alice_dir.path(),
@@ -1509,7 +1550,10 @@ mod pq_suite_selection {
         let carol_app = MarmotApp::with_relay_and_config(
             carol_dir.path(),
             "wss://relay.example",
-            MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+            // Classical pin: a classical-only peer.
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         )
         .with_test_relay_client(relay.clone());
 
@@ -1930,7 +1974,10 @@ mod pq_suite_selection {
         let bob_d2_app = MarmotApp::with_relay_and_config(
             bob_d2_dir.path(),
             "wss://relay.example",
-            MarmotAppConfig::white_noise().with_dev_settlement_quiescence_ms(0),
+            // Classical pin: a classical-only peer.
+            MarmotAppConfig::white_noise()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         )
         .with_test_relay_client(relay.clone());
         remember_test_member_inbox(&alice_app, &bob.account_id_hex, "wss://relay.example");
@@ -2065,7 +2112,10 @@ mod pq_suite_selection {
         let carol_app = MarmotApp::with_relay_and_config(
             carol_dir.path(),
             PRIMARY_RELAY,
-            MarmotAppConfig::default().with_dev_settlement_quiescence_ms(0),
+            // Classical pin: a classical-only peer.
+            MarmotAppConfig::default()
+                .with_dev_settlement_quiescence_ms(0)
+                .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         )
         .with_test_relay_client(relay.clone());
 
@@ -2377,10 +2427,12 @@ mod linked_sibling_selection {
             .with_allow_loopback_blob_endpoints(true)
             .with_device_groups(true)
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_128_ID]);
+        // Classical pin: the classical linked sibling this test is about.
         let classical_cfg = MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true);
+            .with_device_groups(true)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
 
         // d1 founds the classical device group before it enables
         // post-quantum: a post-quantum device founds none (mdk#4237).

@@ -828,7 +828,11 @@ async fn invite_recovery_group_preflight_keeps_failed_roster_unchanged_and_allow
     // the retry needs a package the member publishes again.
     let republished = member_resolution_key_package_event(
         member,
-        fresh_key_package_for_account(&app, member, false).await,
+        fresh_key_package_for_account_in_suite(
+            &app,
+            member,
+            client.runtime.group_ciphersuite_id(&group).unwrap(),
+        ),
     );
     let mut tags = republished.tags;
     tags.iter_mut().find(|tag| tag[0] == "d").unwrap()[1] = "republished".into();

@@ -106,19 +106,27 @@ fn alice_devices<const N: usize>()
 /// ([`crate::tests::share_account_pq_key`]).
 fn alice_devices_sharing_key<const N: usize>()
 -> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
-    boxed(|| alice_devices_with::<N>(0, true))
+    boxed(|| alice_devices_with::<N>(0, true, false))
+}
+
+/// [`alice_devices`] on a build without post-quantum (`0x0001` only), for
+/// tests whose subject is a classical device meeting a post-quantum one.
+fn classical_alice_devices<const N: usize>()
+-> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
+    boxed(|| alice_devices_with::<N>(0, false, true))
 }
 
 /// [`alice_devices`], with a settlement window of `settlement_ms`.
 async fn alice_devices_settling_after<const N: usize>(
     settlement_ms: u64,
 ) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
-    alice_devices_with::<N>(settlement_ms, false).await
+    alice_devices_with::<N>(settlement_ms, false, false).await
 }
 
 async fn alice_devices_with<const N: usize>(
     settlement_ms: u64,
     share_key: bool,
+    classical: bool,
 ) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let dirs: [tempfile::TempDir; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
@@ -141,10 +149,15 @@ async fn alice_devices_with<const N: usize>(
         let app = MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(settlement_ms)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true),
+            if classical {
+                MarmotAppConfig::white_noise()
+                    .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+            } else {
+                MarmotAppConfig::white_noise()
+            }
+            .with_dev_settlement_quiescence_ms(settlement_ms)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true),
         )
         .with_test_relay_client(relay.clone());
         remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
@@ -494,14 +507,19 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
     // merely from another device selecting a branch it cannot follow.
     converge_device_group(&mut laptop.client, &relay, &mut laptop.cursor, &group, 8).await;
     let target_group_retained = laptop.client.runtime.group_record(&group).is_ok();
-    let target_lists_own_key =
-        laptop
-            .roster(&group)
-            .devices
-            .get(&laptop_slot)
-            .is_some_and(|entry| {
-                entry.tag_signature_key.as_ref() == Some(&laptop.client.runtime.own_signature_key())
-            });
+    // The laptop may have dropped the group: its key in the group's suite.
+    let laptop_key = laptop
+        .client
+        .runtime
+        .own_signature_key_for_ciphersuite(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        )
+        .unwrap();
+    let target_lists_own_key = laptop
+        .roster(&group)
+        .devices
+        .get(&laptop_slot)
+        .is_some_and(|entry| entry.tag_signature_key.as_ref() == Some(&laptop_key));
     let target_unlinked = laptop.client.device_unlinked();
     let target_still_trusts = laptop.trust(&group) == Some(DeviceGroupTrust::Linked);
     let target_view = laptop.op(DeviceLinkOp::Read).await;
@@ -671,7 +689,13 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
         private_init_present,
         "the fresh confirmed reference must still own its private OpenMLS bundle"
     );
-    let own_key = laptop.client.runtime.own_signature_key();
+    let own_key = laptop
+        .client
+        .runtime
+        .own_signature_key_for_ciphersuite(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        )
+        .unwrap();
     let selected_members = phone.client.runtime.group_record(&group).unwrap().members;
     let old_leaf_present = selected_members
         .iter()
@@ -1123,10 +1147,21 @@ async fn a_twenty_first_device_is_refused() {
         DeviceLinkPromptState::TooManyDevices
     );
     let ended = tablet.step(&relay).await;
+    // Known limit (D6, a follow-up): a post-quantum new device reads a
+    // `cannot_link` that comes before the reveal as an older existing device
+    // refusing its suite (mdk#4237), since today's token cannot say why. A
+    // classical one reads it as it is.
+    let suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &tablet.client.runtime.supported_ciphersuite_ids(),
+    );
     assert_eq!(
         ended.new_device,
         Some(NewDeviceLinkState::Ended {
-            reason: DeviceLinkEndReason::CannotLink
+            reason: if marmot_session::is_post_quantum_ciphersuite_id(suite) {
+                DeviceLinkEndReason::UpdateOtherDevice
+            } else {
+                DeviceLinkEndReason::CannotLink
+            }
         })
     );
 }
@@ -2433,11 +2468,27 @@ async fn links_again_after_a_failed_link(restart: bool) {
     if restart {
         laptop = reopen(laptop).await;
     }
-    // The KeyPackage the laptop joined by names no later link.
-    assert!(matches!(
-        laptop.client.device_link(DeviceLinkOp::Start).await,
-        Err(AppError::DeviceGroupRefused("key_package_not_published"))
-    ));
+    // The KeyPackage the laptop joined by names no later link. A classical
+    // laptop is refused until it announces another primary. A post-quantum
+    // one links by its `0x0020` KeyPackage, which starting a link replaces
+    // first (mdk#4237): the relinked record below names a fresh one.
+    let suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &laptop.client.runtime.supported_ciphersuite_ids(),
+    );
+    let current = laptop
+        .app
+        .account_storage("alice")
+        .unwrap()
+        .key_package_lifecycle(suite)
+        .unwrap()
+        .and_then(|lifecycle| lifecycle.current_key_package_ref)
+        .map(hex::encode);
+    if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID && current.as_deref() == Some(used.as_str()) {
+        assert!(matches!(
+            laptop.client.device_link(DeviceLinkOp::Start).await,
+            Err(AppError::DeviceGroupRefused("key_package_not_published"))
+        ));
+    }
     published_key_package(&mut laptop.client, &relay).await;
 
     assert_eq!(link(&relay, &mut phone, &mut laptop, "Laptop").await, group);
@@ -3586,7 +3637,8 @@ fn cannot_link(missing: &[&str]) -> DeviceLinkPromptState {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_refuses_unsupported_ciphersuite_before_answering() {
-    let (relay, [mut phone]) = alice_devices::<1>().await;
+    // Classical pin: the subject is a phone without `0x0020`.
+    let (relay, [mut phone]) = classical_alice_devices::<1>().await;
     send_pq_pairing_request_and_assert_refusal(
         &mut phone,
         &relay,
@@ -3601,7 +3653,9 @@ async fn pairing_refuses_unsupported_ciphersuite_before_answering() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_refuses_ciphersuite_mismatch_with_existing_device_group() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    // Classical pin: the subject is a classical device group refusing a
+    // post-quantum sign-in.
+    let (relay, [mut phone, mut laptop]) = classical_alice_devices::<2>().await;
     let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     send_pq_pairing_request_and_assert_refusal(
         &mut phone,
@@ -3701,24 +3755,32 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
         client: laptop_client,
         cursor: 0,
     };
-    boxed(|| published_key_package(&mut laptop.client, &relay)).await;
+    // The laptop's own `0x0020` KeyPackage, in its derived suite slot: one
+    // minted beside it would race it for that slot (#3973).
+    let pq_kp = boxed(|| published_key_package(&mut laptop.client, &relay)).await;
+    assert_eq!(
+        marmot_session::key_package_metadata(&pq_kp)
+            .unwrap()
+            .ciphersuite,
+        PQ_SUITE
+    );
     let d_primary_hex = laptop.slot_hex();
     let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
     let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
-    let pq_kp = laptop
-        .client
-        .runtime
-        .session_mut()
-        .fresh_key_package_for_ciphersuite(PQ_SUITE)
+    let pq_event_id: [u8; 32] = pq_kp
+        .source
+        .as_ref()
+        .unwrap()
+        .event_id
+        .as_slice()
+        .try_into()
         .unwrap();
-    let (_kp, pq_event_id, pq_kp_ref) = super::device_group::sign_and_publish_key_package_event(
-        &laptop.app,
-        "alice",
-        &relay,
-        pq_kp,
-        d_s,
-        unix_now_seconds(),
-    );
+    let pq_kp_ref = hex::decode(
+        marmot_session::key_package_metadata(&pq_kp)
+            .unwrap()
+            .key_package_ref_hex,
+    )
+    .unwrap();
 
     let account = phone.app.account_home().account("alice").unwrap();
     let account_bytes: [u8; 32] = hex::decode(&account.account_id_hex)
@@ -3851,17 +3913,19 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
     );
 }
 
+/// Two devices on the shipped default found their device group on the
+/// post-quantum suite (#3973).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn default_config_device_pairing_selects_classical_ciphersuite() {
+async fn default_config_device_pairing_selects_post_quantum_ciphersuite() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     assert_eq!(
         phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
-        cgka_traits::DEFAULT_CIPHERSUITE_ID
+        0x0020
     );
     assert_eq!(
         laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
-        cgka_traits::DEFAULT_CIPHERSUITE_ID
+        0x0020
     );
 }
 

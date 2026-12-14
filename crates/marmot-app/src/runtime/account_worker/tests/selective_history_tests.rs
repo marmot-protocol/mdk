@@ -247,7 +247,11 @@ async fn late_commit_recovery(timing: LateCommit) {
     let home = AccountHome::open(dir.path());
     let alice = home.create_account("alice").unwrap();
     let bob = home.create_account("bob").unwrap();
-    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    // History paging is suite-independent; a classical group keeps the
+    // proof's Commit and Welcome work small on a loaded debug runner.
+    let config = crate::MarmotAppConfig::white_noise()
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+        .with_allow_loopback_relay_endpoints(true);
     let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config);
     crate::tests::remember_test_member_inbox(&app, &alice.account_id_hex, &url);
     let runtime = crate::MarmotAppRuntime::new(app.clone());

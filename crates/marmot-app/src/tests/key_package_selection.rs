@@ -935,6 +935,7 @@ async fn every_device_is_resolved_from_a_single_author_read() {
 async fn failed_single_author_refetch_preserves_only_usable_current_batch_packages() {
     for batch_case in ["valid", "absent", "malformed", "incompatible"] {
         let (_dir, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+        member_resolution_republish_in_suite(&app, &accounts, &fetcher, founding_suite());
         app.account_home().create_account("inviter").unwrap();
         let mut inviter = client_on_app_relay_plane(&app, "inviter").await;
         let group = inviter
@@ -977,16 +978,15 @@ async fn failed_single_author_refetch_preserves_only_usable_current_batch_packag
             .id
             .clone();
         if batch_case == "incompatible" {
-            let package = fresh_key_package_with_components(
+            let package = fresh_key_package_with_components_in_suite(
                 &app,
                 account,
-                false,
                 app.supported_app_component_ids()
                     .into_iter()
                     .filter(|id| *id != GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID)
                     .collect(),
-            )
-            .await;
+                founding_suite(),
+            );
             let replacement = candidate(account, package, "limited", None, unix_now_seconds());
             let mut events = fetcher.events.lock().unwrap();
             events.retain(|event| {
@@ -3823,17 +3823,19 @@ async fn incompatible_slot_is_skipped_for_create_and_invite() {
     let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let bob = &accounts[0];
     app.account_home().create_account("alice").unwrap();
-    let good = fresh_key_package_for_account(&app, bob, false).await;
-    let limited = fresh_key_package_with_components(
+    // Bob publishes in the suite Alice's chats found at, as on the shipped
+    // default.
+    let suite = founding_suite();
+    let good = fresh_key_package_for_account_in_suite(&app, bob, suite);
+    let limited = fresh_key_package_with_components_in_suite(
         &app,
         bob,
-        false,
         app.supported_app_component_ids()
             .into_iter()
             .filter(|id| *id != GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID)
             .collect(),
-    )
-    .await;
+        suite,
+    );
     let white = candidate(
         bob,
         limited,

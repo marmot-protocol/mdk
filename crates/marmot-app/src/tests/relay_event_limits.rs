@@ -134,7 +134,7 @@ async fn a_create_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
             error,
             AppError::EventTooLarge {
                 artifact: OversizedArtifact::Welcome,
-                size_class: EventSizeClass::Under64Kib,
+                ..
             }
         ),
         "{error:?}"
@@ -233,7 +233,7 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
             error,
             AppError::EventTooLarge {
                 artifact: OversizedArtifact::Welcome,
-                size_class: EventSizeClass::Under64Kib,
+                ..
             }
         ),
         "{error:?}"
@@ -275,7 +275,12 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
     );
     let withdrawn = &welcome_rows[2]["event"];
     assert_eq!(withdrawn["reason"], "welcome_too_large");
-    assert_eq!(withdrawn["oversized_size_class"], "under_64_kib");
+    // The class is the measured Welcome's, which the founding suite sizes.
+    assert_eq!(
+        withdrawn["oversized_size_class"],
+        welcome_rows[1]["event"]["event_size_class"]
+    );
+    assert!(withdrawn["oversized_size_class"].is_string());
     assert!(
         welcome_rows
             .iter()
@@ -498,7 +503,13 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
         &dir,
         relay.clone(),
         &[(SMALL, SMALL_LIMIT), (LARGE, 2 * 1024 * 1024)],
-        MarmotAppConfig::white_noise().with_device_groups(device_groups),
+        // Classical founding, as with older peers or a device held off
+        // post-quantum (#4236): a two-member `0x0020` Welcome already passes
+        // 64 KiB, so no post-quantum roster fits inline; `pq_wire_sizes` owns
+        // those sizes (mdk#4238).
+        MarmotAppConfig::white_noise()
+            .with_device_groups(device_groups)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
     );
     let mut keys = std::collections::HashMap::new();
     let mut invitees = Vec::new();
@@ -820,7 +831,9 @@ async fn a_queued_commit_too_large_for_every_group_relay_is_retired() {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
-    const QUIESCENCE_MS: u64 = 2_000;
+    // Long enough to stay open across Alice receiving Bob's update and
+    // inviting Carol, which are slow post-quantum work on a loaded runner.
+    const QUIESCENCE_MS: u64 = 6_000;
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -853,21 +866,31 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
     let sent_before = relay.attempted_events().len();
 
     tokio::time::sleep(Duration::from_millis(QUIESCENCE_MS + 200)).await;
-    let effects = alice
-        .client
-        .runtime
-        .advance_convergence(&group)
-        .await
-        .unwrap();
-
-    assert!(
-        !alice
-            .client
-            .runtime
-            .has_queued_outbound_intents(&group)
-            .unwrap()
-    );
-    let refusals = queued_refusals(&effects.events);
+    // A pass drains the queued invite once the window has closed.
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let effects = alice
+                .client
+                .runtime
+                .advance_convergence(&group)
+                .await
+                .unwrap();
+            events.extend(effects.events);
+            if !alice
+                .client
+                .runtime
+                .has_queued_outbound_intents(&group)
+                .unwrap()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queued invite drains once the settlement window closes");
+    let refusals = queued_refusals(&events);
     assert!(
         matches!(
             refusals.as_slice(),
@@ -875,7 +898,6 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
                 intent_kind,
                 reason,
                 artifact: Some(OversizedArtifact::Welcome),
-                size_class: Some(EventSizeClass::Under64Kib),
                 ..
             }] if intent_kind == "invite" && reason == "event_too_large"
         ),

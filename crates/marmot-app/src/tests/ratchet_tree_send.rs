@@ -670,13 +670,29 @@ async fn create_account_kp_variant(
     let supported_components = app.supported_app_component_ids();
     if with_0xf2e1 && with_0x800d {
         let default_kp = client.publish_key_package().await.unwrap();
+        // Classical pin: these tests size Welcomes against the inline and
+        // reference thresholds with `0x0001` leaves, so the directory offers
+        // only the primary (`0x0001`) KeyPackage and groups found on it. The
+        // shipped default also publishes a `0x0020` one (#3973).
+        let primary_slot = client
+            .key_package_maintenance_status()
+            .unwrap()
+            .expect("a KeyPackage lifecycle")
+            .stable_slot_id;
         let published = relay.published_events.lock().unwrap().clone();
         let kp_event = published
             .iter()
             .rev()
-            .find(|ev| ev.pubkey == account.account_id_hex && ev.kind == KIND_MARMOT_KEY_PACKAGE)
+            .find(|ev| {
+                ev.pubkey == account.account_id_hex
+                    && ev.kind == KIND_MARMOT_KEY_PACKAGE
+                    && ev.tags.iter().any(|tag| {
+                        tag.first().is_some_and(|name| name == "d")
+                            && tag.get(1) == Some(&primary_slot)
+                    })
+            })
             .cloned()
-            .expect("published KeyPackage event on relay");
+            .expect("published primary KeyPackage event on relay");
         let nip65_event = published
             .iter()
             .rev()
@@ -3296,7 +3312,7 @@ mod sibling_v4_send {
                 .unwrap()
                 .key_package_ref_hex,
             device_group_id: GroupId::new(vec![0x5a; 16]),
-            welcome_sender_key: phone.runtime.own_signature_key(),
+            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
         };
 
         laptop
@@ -3430,7 +3446,7 @@ mod sibling_v4_send {
                 .unwrap()
                 .key_package_ref_hex,
             device_group_id: GroupId::new(vec![0x5b; 16]),
-            welcome_sender_key: phone.runtime.own_signature_key(),
+            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
         };
         laptop
             .dev_record_confirmed_device_link(link.clone())

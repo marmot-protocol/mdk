@@ -247,7 +247,10 @@ async fn only_an_admin_learns_which_accounts_hold_activation_back() {
     let app = app_at(&dir, relay.clone());
     remember_test_member_inbox(&app, &bob.account_id_hex, "wss://relay.example");
     let mut bob_client = app.client("bob").await.unwrap();
-    let bob_key_package = published_key_package(&mut bob_client, &relay).await;
+    // The old build's device is classical, so the group is: Bob's current
+    // device is invited by its `0x0001` KeyPackage.
+    let bob_key_package =
+        super::canonical_membership::published_primary_key_package(&mut bob_client, &relay).await;
     let old_build = app
         .supported_app_component_ids()
         .into_iter()

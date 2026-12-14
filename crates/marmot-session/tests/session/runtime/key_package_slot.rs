@@ -2370,14 +2370,19 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     assert!(publisher.publications().is_empty());
 
     // Maintenance upgrades primary KeyPackage to advertise [0x0001, 0x0020],
-    // announces it in the roster, SelfUpdates own leaf in device_group, and
-    // publishes 0x0020 into derive_suite_slot(laptop_slot, 0x0020).
+    // announces it in the roster and SelfUpdates own leaf in device_group.
+    // The first 0x0020 KeyPackage then waits 15 minutes, so siblings learn
+    // the suite from the leaf before its slot appears, and only then goes
+    // into derive_suite_slot(laptop_slot, 0x0020).
     runtime.run_due_maintenance().await.unwrap();
     assert!(
         runtime
             .own_leaf_advertises_ciphersuite_id(&device_group, PQ_ID)
             .unwrap()
     );
+    assert_eq!(publisher.publications().len(), 1, "the first 0x0020 KeyPackage waits");
+    wall.set(wall.now().0 + 15 * 60);
+    runtime.run_due_maintenance().await.unwrap();
     let publications = publisher.publications();
     assert_eq!(publications.len(), 2);
     assert_eq!(publications[0].slot_id, hex::encode(laptop_slot));

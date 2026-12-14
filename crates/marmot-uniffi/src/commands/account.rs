@@ -936,30 +936,43 @@ mod tests {
             .await
             .expect("create identity");
 
+        // One current KeyPackage per suite the device operates, each in its
+        // own slot: `0x0001` and `0x0020` on the shipped default (#3973).
         let local = kit
             .local_account_key_packages(account.account.account_id_hex.clone())
             .expect("local inventory");
-        assert_eq!(local.len(), 1);
-        assert_eq!(
-            local[0].local_state,
-            conversions::AccountKeyPackageLocalStateFfi::Current
+        assert_eq!(local.len(), 2);
+        assert_ne!(
+            local[0].record.key_package_id,
+            local[1].record.key_package_id
         );
-        assert!(local[0].record.local);
-        assert!(!local[0].record.relay);
+        for entry in &local {
+            assert_eq!(
+                entry.local_state,
+                conversions::AccountKeyPackageLocalStateFfi::Current
+            );
+            assert!(entry.record.local);
+            assert!(!entry.record.relay);
+        }
 
         let refreshed = kit
             .refresh_account_key_packages(account.account.account_id_hex.clone(), vec![relay_url])
             .await
             .expect("explicit refresh");
-        let current = refreshed
-            .iter()
-            .find(|entry| entry.local_state == conversions::AccountKeyPackageLocalStateFfi::Current)
-            .expect("current row");
-        assert!(current.record.local);
-        assert_eq!(
-            current.record.key_package_ref_hex,
-            local[0].record.key_package_ref_hex
-        );
+        for entry in &local {
+            let current = refreshed
+                .iter()
+                .find(|refreshed| {
+                    refreshed.local_state == conversions::AccountKeyPackageLocalStateFfi::Current
+                        && refreshed.record.key_package_id == entry.record.key_package_id
+                })
+                .expect("current row in each slot");
+            assert!(current.record.local);
+            assert_eq!(
+                current.record.key_package_ref_hex,
+                entry.record.key_package_ref_hex
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

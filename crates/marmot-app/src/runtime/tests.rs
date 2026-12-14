@@ -4871,8 +4871,8 @@ async fn the_worker_samples_push_timing_only_while_owed() {
         .create_account("alice")
         .expect("create alice");
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
+    // Classical pin: push v1 timing; a `0x0020` group is push-v2-only (#4236).
+    let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
     let group = {
         let mut client = app.client(&account.label).await.expect("client");
         client

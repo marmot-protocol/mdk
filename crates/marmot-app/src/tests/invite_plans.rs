@@ -3,6 +3,17 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// A group-relay limit that admits a one-invitee Add Commit event, with or
+/// without an admin grant, but not a two-invitee one. Groups here are
+/// post-quantum (`0x0020`), the shipped default: a one-invitee Add is about
+/// 22.5 KB of event JSON and a two-invitee one about 41 KB
+/// (`tests/fixtures/pq_wire_sizes.json`).
+const ONE_ADD_LIMIT: u64 = 32_000;
+
+/// A group-relay limit that admits a two-invitee Add Commit event but not a
+/// three-invitee one (about 41 KB and 60 KB at `0x0020`).
+const TWO_ADD_LIMIT: u64 = 50_000;
+
 fn app_with_limits(
     dir: &tempfile::TempDir,
     relay: Arc<ScriptedPushRelayClient>,
@@ -252,14 +263,14 @@ async fn large_invite_splits_sequentially_and_colocates_initial_admins() {
     let home = AccountHome::open(dir.path());
     let alice_acct = home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    // 15 KB on the group relay admits 1-member Add Commits (with optional
+    // ONE_ADD_LIMIT on the group relay admits 1-member Add Commits (with optional
     // admin grant) while splitting 4 invitees into multiple sequential batches.
     let app = app_with_limits(
         &dir,
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", ONE_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -363,7 +374,7 @@ async fn uncertain_publish_holds_in_flight_and_resumes_without_duplicate_commits
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", ONE_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -489,7 +500,7 @@ async fn crash_and_restart_between_batches_and_torn_post_confirm_reconcile() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 27_000),
+            ("wss://relay.example", TWO_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -575,7 +586,7 @@ async fn crash_and_restart_between_batches_and_torn_post_confirm_reconcile() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 27_000),
+            ("wss://relay.example", TWO_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -618,7 +629,7 @@ async fn revoked_admin_before_batch_two_fails_remaining_invitees_typed() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 27_000),
+            ("wss://relay.example", TWO_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -731,7 +742,7 @@ async fn already_joined_invitee_skipped_on_pre_batch_recheck() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", TWO_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -834,19 +845,10 @@ async fn key_package_missing_on_pre_batch_recheck_fails_only_that_invitee() {
         fetcher.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", TWO_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
-
-    let bob = home.create_account("bob").unwrap();
-    let carol = home.create_account("carol").unwrap();
-    let dave = home.create_account("dave").unwrap();
-    let erin = home.create_account("erin").unwrap();
-    for acct in [&bob, &carol, &dave, &erin] {
-        let kp = fresh_key_package_for_account(&app, acct, false).await;
-        populate_directory_fetcher_member(&fetcher, acct, kp, "wss://inbox.example");
-    }
 
     let mut alice = app.client("alice").await.unwrap();
     let group = alice
@@ -855,6 +857,17 @@ async fn key_package_missing_on_pre_batch_recheck_fails_only_that_invitee() {
         .unwrap()
         .operation
         .unwrap();
+
+    // Each invitee's directory KeyPackage is in the chat's suite.
+    let suite = alice.runtime.group_ciphersuite_id(&group).unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let carol = home.create_account("carol").unwrap();
+    let dave = home.create_account("dave").unwrap();
+    let erin = home.create_account("erin").unwrap();
+    for acct in [&bob, &carol, &dave, &erin] {
+        let kp = fresh_key_package_for_account_in_suite(&app, acct, suite);
+        populate_directory_fetcher_member(&fetcher, acct, kp, "wss://inbox.example");
+    }
 
     // Batch 1 (bob, carol) succeeds; batch 2 fails cleanly before confirm.
     relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
@@ -1058,8 +1071,8 @@ async fn undelivered_commit_refusal_gates_batch_two_until_acknowledged() {
         relay.clone(),
         &["wss://relay-a.example", "wss://relay-b.example"],
         &[
-            ("wss://relay-a.example", 27_000),
-            ("wss://relay-b.example", 27_000),
+            ("wss://relay-a.example", TWO_ADD_LIMIT),
+            ("wss://relay-b.example", TWO_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -1224,10 +1237,11 @@ async fn conservative_estimate_above_limit_still_attempts_and_admits_fitting_sin
         .invite_members_with_plan(
             &probe_group,
             &[probe_bob.account_id_hex.as_str()],
-            // No admin grant: that Commit carries the committer's UpdatePath
-            // leaf, the larger of the two one-member shapes, so the limit
+            // With the admin grant `tight`'s Commit carries. In a post-quantum
+            // (`0x0020`) group that is the larger of the two one-member
+            // shapes: an Add without it carries no UpdatePath, so the limit
             // below admits `carol`'s Commit too.
-            &[],
+            &[probe_bob.account_id_hex.as_str()],
             crate::MemberResolutionPolicy::Partial,
         )
         .await
@@ -1240,16 +1254,23 @@ async fn conservative_estimate_above_limit_still_attempts_and_admits_fitting_sin
         .rfind(|event| event.kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
         .map(|event| serde_json::to_vec(event).unwrap().len())
         .expect("published group Commit event");
+    // The model production sizes this group's Commit with.
+    let model = crate::client::invite_plans::InviteSizeModel::for_ciphersuite(
+        probe_alice
+            .runtime
+            .group_ciphersuite_id(&probe_group)
+            .unwrap(),
+    );
     let estimated_commit_bytes = crate::client::invite_plans::estimate_add_commit_json_bytes(
-        crate::client::invite_plans::InviteSizeModel::Classical,
+        model,
         1,
         1,
         &[probe_kp_len],
-        false,
+        true,
     );
     assert!(
         measured_commit_bytes + 64 < estimated_commit_bytes,
-        "expected conservative Commit estimate ({estimated_commit_bytes}) to exceed measured event bytes ({measured_commit_bytes})"
+        "expected conservative Commit estimate ({estimated_commit_bytes}) to exceed measured event bytes ({measured_commit_bytes}) for {model:?}"
     );
     let tight_group_limit =
         u64::try_from(measured_commit_bytes + (estimated_commit_bytes - measured_commit_bytes) / 2)
@@ -1327,7 +1348,7 @@ async fn single_member_invite_queues_behind_unresolved_active_plan() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", ONE_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -1446,7 +1467,7 @@ async fn post_batch_one_local_error_returns_ok_pending_and_resumes_batch_two() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 27_000),
+            ("wss://relay.example", TWO_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -1524,7 +1545,7 @@ async fn repeating_non_typed_stage_error_caps_retries_and_unblocks_queued_follow
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", ONE_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );
@@ -1622,7 +1643,7 @@ async fn maintenance_pass_yields_after_batch_attempt_budget_on_failing_singleton
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", ONE_ADD_LIMIT),
             ("wss://tiny-inbox.example", 200),
             ("wss://inbox.example", 262_144),
         ],
@@ -1741,7 +1762,7 @@ async fn unstarted_caller_turn_non_typed_error_marks_members_stage_failed() {
         relay.clone(),
         &["wss://relay.example"],
         &[
-            ("wss://relay.example", 15_000),
+            ("wss://relay.example", ONE_ADD_LIMIT),
             ("wss://inbox.example", 262_144),
         ],
     );

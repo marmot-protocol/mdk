@@ -84,12 +84,106 @@ fn passes<'a>(
     })
 }
 
+/// Alice's account, made on the phone: its id and secret key.
+fn alice_account(phone_dir: &tempfile::TempDir) -> (String, String) {
+    let home = AccountHome::open(phone_dir.path());
+    let alice = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    (alice, secret)
+}
+
+/// One of Alice's devices operating `suites`; `secret` signs Alice in on
+/// a new device.
+async fn suite_device(
+    relay: &Arc<ScriptedPushRelayClient>,
+    dir: tempfile::TempDir,
+    alice: &str,
+    secret: Option<&str>,
+    suites: &[u16],
+) -> Device {
+    if let Some(secret) = secret {
+        AccountHome::open(dir.path())
+            .import_account("alice", secret)
+            .unwrap();
+    }
+    let app = suite_app(relay, &dir, alice, suites);
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    boxed(|| published_key_package(&mut client, relay)).await;
+    Device {
+        _dir: dir,
+        app,
+        client,
+        cursor: 0,
+    }
+}
+
+fn suite_app(
+    relay: &Arc<ScriptedPushRelayClient>,
+    dir: &tempfile::TempDir,
+    alice: &str,
+    suites: &[u16],
+) -> MarmotApp {
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites(suites.iter().copied()),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, alice, "wss://relay.example");
+    app
+}
+
+/// `device` closed and opened again on a build operating `suites`.
+async fn reopen_with(
+    device: Device,
+    relay: &Arc<ScriptedPushRelayClient>,
+    alice: &str,
+    suites: &[u16],
+) -> Device {
+    let Device {
+        _dir,
+        client,
+        cursor,
+        ..
+    } = device;
+    drop(client);
+    let app = suite_app(relay, &_dir, alice, suites);
+    let client = boxed(|| app.client("alice")).await.unwrap();
+    Device {
+        _dir,
+        app,
+        client,
+        cursor,
+    }
+}
+
 /// A classical (`0x0001`) device group never carries the seed: its linker
 /// sends none, and a linked device refuses one sent there anyway.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_classical_device_group_never_carries_the_account_seed() {
     const SUITE: u16 = cgka_traits::DEFAULT_CIPHERSUITE_ID;
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    // Pinned classical: the subject is a `0x0001` device group, which only a
+    // linker that operates no post-quantum suite founds (mdk#4237).
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let phone_dir = tempfile::tempdir().unwrap();
+    let (alice, secret) = alice_account(&phone_dir);
+    let mut phone = suite_device(&relay, phone_dir, &alice, None, &[SUITE]).await;
+    let mut laptop = suite_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice,
+        Some(&secret),
+        &[SUITE],
+    )
+    .await;
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     assert_eq!(
         phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
@@ -138,18 +232,6 @@ mod post_quantum {
     use super::*;
 
     const PQ_SUITE: u16 = 0x0020;
-
-    /// Alice's account, made on the phone: its id and secret key.
-    fn alice_account(phone_dir: &tempfile::TempDir) -> (String, String) {
-        let home = AccountHome::open(phone_dir.path());
-        let alice = home.create_account("alice").unwrap().account_id_hex;
-        let secret = home
-            .load_signing_keys("alice")
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        (alice, secret)
-    }
 
     /// One of Alice's devices with a seed of its own, supporting `0x0020`,
     /// so a device group it founds is post-quantum. `secret` signs Alice in
@@ -650,5 +732,95 @@ mod post_quantum {
         // The linker's own seed still goes through.
         passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
         assert_eq!(own_pq_key(&laptop, PQ_SUITE), phone_key);
+    }
+
+    /// The team reset (marmot#562) with a device that was offline through
+    /// it: Alice's three devices share a classical device group, each under
+    /// its own post-quantum key. After the update the phone and laptop reset
+    /// and relink into a post-quantum device group. The tablet comes back
+    /// late, resets, rotates its KeyPackage and links at once. It ends on the
+    /// account's key in both its KeyPackage slots, with nothing left waiting
+    /// to publish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_device_reset_rotated_and_relinked_takes_the_account_key_in_both_slots() {
+        const CLASSICAL: &[u16] = &[cgka_traits::DEFAULT_CIPHERSUITE_ID];
+        const BOTH: &[u16] = &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE];
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let phone_dir = tempfile::tempdir().unwrap();
+        let (alice, secret) = alice_account(&phone_dir);
+        let mut phone = suite_device(&relay, phone_dir, &alice, None, CLASSICAL).await;
+        let mut laptop = suite_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice,
+            Some(&secret),
+            CLASSICAL,
+        )
+        .await;
+        let mut tablet = suite_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice,
+            Some(&secret),
+            CLASSICAL,
+        )
+        .await;
+        let old = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        link(&relay, &mut phone, &mut tablet, "Tablet").await;
+        passes(&relay, &mut [&mut phone, &mut laptop, &mut tablet], 2).await;
+        assert_eq!(
+            phone.client.runtime.group_ciphersuite_id(&old).unwrap(),
+            cgka_traits::DEFAULT_CIPHERSUITE_ID
+        );
+
+        // Everyone updates; the tablet then stays offline.
+        let mut phone = reopen_with(phone, &relay, &alice, BOTH).await;
+        let mut laptop = reopen_with(laptop, &relay, &alice, BOTH).await;
+        passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
+        phone.op(DeviceLinkOp::ResetForRepair).await;
+        laptop.op(DeviceLinkOp::ResetForRepair).await;
+        let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        assert_eq!(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+        passes(&relay, &mut [&mut phone, &mut laptop], 3).await;
+        let account_key = own_pq_key(&phone, PQ_SUITE);
+
+        let mut tablet = reopen_with(tablet, &relay, &alice, BOTH).await;
+        tablet.step(&relay).await;
+        tablet.client.run_due_maintenance().await.unwrap();
+        tablet.op(DeviceLinkOp::ResetForRepair).await;
+        boxed(|| tablet.client.rotate_key_package()).await.unwrap();
+        link(&relay, &mut phone, &mut tablet, "Tablet").await;
+        passes(&relay, &mut [&mut phone, &mut laptop, &mut tablet], 4).await;
+
+        for ciphersuite in [cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE] {
+            assert_eq!(own_pq_key(&tablet, ciphersuite), account_key);
+            let lifecycle = tablet
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .key_package_lifecycle(ciphersuite)
+                .unwrap()
+                .unwrap();
+            assert!(
+                lifecycle.pending_replacement.is_none(),
+                "{ciphersuite:#06x}"
+            );
+            assert!(
+                tablet
+                    .client
+                    .runtime
+                    .session_mut()
+                    .key_package_advertises_current_capabilities_for(
+                        ciphersuite,
+                        lifecycle.current_key_package.as_ref().unwrap()
+                    )
+                    .unwrap(),
+                "the {ciphersuite:#06x} KeyPackage out carries the account's key"
+            );
+        }
+        boxed(|| tablet.client.rotate_key_package()).await.unwrap();
     }
 }

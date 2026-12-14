@@ -890,36 +890,30 @@ mod tests {
         )
         .unwrap();
         let before_events = relay.published_event_ids().len();
-        let before_kp = client
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .and_then(|s| s.authored_event_id);
+        // The Challenge answers with a KeyPackage in the chat's suite.
+        use cgka_traits::MaintenanceStorage as _;
+        let suite = client.runtime.group_ciphersuite_id(&group).unwrap();
+        let chat_suite_kp = |client: &crate::AppClient| {
+            client
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .key_package_lifecycle(suite)
+                .unwrap()
+                .and_then(|lifecycle| lifecycle.authored_event_id)
+        };
+        let before_kp = chat_suite_kp(&client);
 
         client.advance_auto_recovery().await.unwrap();
         let after_auto_recovery = storage.list_group_recoveries().unwrap();
         assert_eq!(after_auto_recovery[0].phase, GroupRecoveryPhase::Challenge);
         assert_eq!(relay.published_event_ids().len(), before_events);
-        assert_eq!(
-            client
-                .runtime
-                .key_package_maintenance_status()
-                .unwrap()
-                .and_then(|s| s.authored_event_id),
-            before_kp
-        );
+        assert_eq!(chat_suite_kp(&client), before_kp);
 
         // Once interactive onboarding completes, recovery proceeds and publishes.
         home.complete_account_setup("alice").unwrap();
         client.advance_auto_recovery().await.unwrap();
-        assert_ne!(
-            client
-                .runtime
-                .key_package_maintenance_status()
-                .unwrap()
-                .and_then(|s| s.authored_event_id),
-            before_kp
-        );
+        assert_ne!(chat_suite_kp(&client), before_kp);
         assert!(relay.published_event_ids().len() > before_events);
     }
 }
