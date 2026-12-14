@@ -377,6 +377,8 @@ pub enum NodeResponseBodyV1 {
         message_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_id_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        welcome_count: Option<usize>,
     },
     Observation {
         action_id: String,
@@ -840,11 +842,22 @@ impl NodeServer {
                     .map_err(app_node_error)?;
                 state.groups.insert(group.clone(), group_id.clone());
                 state.active_group = Some(group);
+                let members = state
+                    .runtime
+                    .group_members(&state.account_id, &group_id)
+                    .await
+                    .map_err(app_node_error)?;
+                let founding_welcome_count: usize = members
+                    .iter()
+                    .filter(|member| !member.local)
+                    .map(|member| member.device_count as usize)
+                    .sum();
                 let message_ids = set_admins(state, &group_id, &initial_admin_accounts).await?;
-                Ok(ack_with_message_ids(
+                Ok(ack_with_create_group(
                     action_id,
                     message_ids,
-                    Some(hex::encode(group_id.as_slice())),
+                    hex::encode(group_id.as_slice()),
+                    founding_welcome_count,
                 ))
             }
             NodeCommandV1::InviteMembers {
@@ -1540,6 +1553,7 @@ fn ack(
         published,
         message_ids: Vec::new(),
         group_id_hex,
+        welcome_count: None,
     }
 }
 
@@ -1553,6 +1567,7 @@ fn ack_from_summary(
         published: summary.published,
         message_ids: summary.message_ids,
         group_id_hex,
+        welcome_count: None,
     }
 }
 
@@ -1566,6 +1581,22 @@ fn ack_with_message_ids(
         published: message_ids.len(),
         message_ids,
         group_id_hex,
+        welcome_count: None,
+    }
+}
+
+fn ack_with_create_group(
+    action_id: impl Into<String>,
+    message_ids: Vec<String>,
+    group_id_hex: String,
+    welcome_count: usize,
+) -> NodeResponseBodyV1 {
+    NodeResponseBodyV1::Ack {
+        action_id: action_id.into(),
+        published: message_ids.len(),
+        message_ids,
+        group_id_hex: Some(group_id_hex),
+        welcome_count: Some(welcome_count),
     }
 }
 

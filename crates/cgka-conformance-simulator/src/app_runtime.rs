@@ -637,6 +637,22 @@ impl AppRuntimeProbe {
             .map_err(app_error)
     }
 
+    /// Pause background maintenance for this participant.
+    pub async fn pause_maintenance(&self) -> Result<(), SubjectError> {
+        self.runtime
+            .pause_maintenance(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
+    /// Resume background maintenance for this participant.
+    pub async fn resume_maintenance(&self) -> Result<(), SubjectError> {
+        self.runtime
+            .resume_maintenance(&self.account_id)
+            .await
+            .map_err(app_error)
+    }
+
     /// Start device pairing from this (new) device.
     pub async fn start_device_link(&self) -> Result<DeviceLinkSnapshotV1, SubjectError> {
         self.runtime
@@ -879,6 +895,7 @@ pub struct AppRuntimeHarness {
     active_scenario_group: Option<String>,
     accepted_publications: BTreeMap<String, BTreeSet<String>>,
     relay_action_events: RelayActionEvents,
+    attributed_relay_publications: BTreeSet<String>,
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
     participant_processes: bool,
@@ -1227,6 +1244,7 @@ impl AppRuntimeHarness {
             active_scenario_group: None,
             accepted_publications: BTreeMap::new(),
             relay_action_events: BTreeMap::new(),
+            attributed_relay_publications: BTreeSet::new(),
             settlement_quiescence_ms,
             maintenance_timing,
             participant_processes,
@@ -1525,6 +1543,77 @@ impl AppRuntimeHarness {
                     expectation,
                 )
                 .await
+        }
+    }
+
+    async fn record_exact_ids_and_welcomes_action_events(
+        &mut self,
+        action_id: &str,
+        before: usize,
+        expected_welcomes: usize,
+        expected_event_ids: &[String],
+    ) -> Result<(), SubjectError> {
+        let expected_ids = expected_event_ids.iter().cloned().collect::<BTreeSet<_>>();
+        let deadline = tokio::time::Instant::now() + RELAY_ACTION_PUBLICATION_TIMEOUT;
+        loop {
+            // Snapshot `include_welcomes = true` before `false`: the relay
+            // publication log is append-only, so any MlsGroupMessage present
+            // in the first read is also present in the second, making the set
+            // difference strictly GiftWrap Welcomes.
+            let with_welcomes = self
+                .relay_control
+                .action_publication_ids(before, true)
+                .await?;
+            let without_welcomes = self
+                .relay_control
+                .action_publication_ids(before, false)
+                .await?;
+            let non_welcomes: BTreeSet<&str> =
+                without_welcomes.iter().map(String::as_str).collect();
+            let all_admitted: BTreeSet<String> = with_welcomes
+                .iter()
+                .chain(without_welcomes.iter())
+                .filter(|id| !self.attributed_relay_publications.contains(*id))
+                .cloned()
+                .collect();
+            let admitted_welcomes: BTreeSet<String> = with_welcomes
+                .into_iter()
+                .filter(|id| {
+                    !non_welcomes.contains(id.as_str())
+                        && !self.attributed_relay_publications.contains(id)
+                })
+                .collect();
+            if admitted_welcomes.len() > expected_welcomes {
+                return Err(SubjectError::classified(
+                    SubjectFailureCategory::Environment,
+                    "relay_action_publication_count_mismatch",
+                    "the process action published more retained relay Welcomes than expected",
+                ));
+            }
+            if admitted_welcomes.len() == expected_welcomes && expected_ids.is_subset(&all_admitted)
+            {
+                let mut attributed = expected_ids;
+                attributed.extend(admitted_welcomes);
+                self.relay_control
+                    .record_action_publication_ids(
+                        &mut self.relay_action_events,
+                        action_id,
+                        before,
+                        true,
+                        &attributed,
+                    )
+                    .await?;
+                self.attributed_relay_publications.extend(attributed);
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(SubjectError::classified(
+                    SubjectFailureCategory::Environment,
+                    "relay_action_publication_timeout",
+                    "the action's expected retained relay publications were not admitted before the deadline",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -2779,33 +2868,35 @@ impl ConvergenceSubject for AppRuntimeHarness {
             // for subsequent public reads and commands, just like explicit IR.
             self.active_scenario_group = Some(group_label.clone());
             self.scenario_groups.insert(group_label, group_id.clone());
+            let participant = self.participant(action.creator)?;
+            let members = participant
+                .runtime()?
+                .group_members(&participant.account_id, &group_id)
+                .await
+                .map_err(app_error)?;
+            let founding_welcome_count: usize = members
+                .iter()
+                .filter(|member| !member.local)
+                .map(|member| member.device_count as usize)
+                .sum();
             let message_ids = self
                 .apply_admin_set(action.creator, &group_id, action.initial_admins)
                 .await?;
-            let min_publications = invitees.len() + message_ids.len();
             if self.has_shared_accounts() {
-                let expectation = RelayActionExpectation {
-                    include_welcomes: true,
-                    expected_publications: min_publications,
-                    expected_event_ids: &message_ids,
-                    timeout: RELAY_ACTION_PUBLICATION_TIMEOUT,
-                };
-                self.relay_control
-                    .wait_for_at_least_action_events(
-                        &mut self.relay_action_events,
-                        action.action_id,
-                        before,
-                        expectation,
-                    )
-                    .await
-                    .map(|_| ())
+                self.record_exact_ids_and_welcomes_action_events(
+                    action.action_id,
+                    before,
+                    founding_welcome_count,
+                    &message_ids,
+                )
+                .await
             } else {
                 self.record_relay_action_events(
                     action.action_id,
                     action.creator,
                     before,
                     true,
-                    min_publications,
+                    founding_welcome_count + message_ids.len(),
                     &message_ids,
                 )
                 .await

@@ -363,9 +363,11 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
 
         // Pair alice:tablet directly with alice:phone (with alice:laptop
         // offline so alice:phone deterministically answers the pairing request
-        // and becomes tablet's `linked_by`), then test an offline + restart
-        // window for kind-478 seed delivery and persistence.
+        // and becomes tablet's `linked_by`), pausing alice:phone's background
+        // maintenance so kind-478 seed upkeep cannot fire before alice:tablet
+        // goes offline.
         subject.set_online("alice:laptop", false).await?;
+        subject.probe("alice:phone")?.pause_maintenance().await?;
         let phone_and_tablet = labels(&["alice:phone", "alice:tablet"]);
         subject.probe("alice:tablet")?.start_device_link().await?;
         let prompt_id = {
@@ -419,14 +421,43 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
             }
         }
 
-        // Take alice:tablet offline before phone sends kind-478 seed, run
-        // phone's maintenance so kind-478 is published while tablet is closed,
-        // then reopen tablet and verify seed adoption + persistence across restart.
-        subject.set_online("alice:tablet", false).await?;
-        subject.catch_up(&labels(&["alice:phone"])).await?;
-        subject
-            .run_due_maintenance(&labels(&["alice:phone"]))
+        // Verify alice:tablet still holds its original unlinked PQ key (no
+        // kind-478 seed adopted yet), take alice:tablet offline, resume
+        // alice:phone's maintenance so kind-478 is published while tablet is
+        // closed, then reopen tablet and verify seed adoption + persistence.
+        let tablet_before_offline = subject
+            .probe("alice:tablet")?
+            .device_security_status()
             .await?;
+        assert_eq!(
+            tablet_before_offline.account_pq_key_hash_hex.as_deref(),
+            Some(tablet_key_initial.as_str()),
+            "alice:tablet must still hold its unlinked PQ key before the offline window"
+        );
+        assert_ne!(
+            tablet_before_offline.account_pq_key_hash_hex.as_deref(),
+            Some(phone_key_before.as_str()),
+            "kind-478 seed must not be adopted before alice:tablet goes offline"
+        );
+        subject.set_online("alice:tablet", false).await?;
+        subject.probe("alice:phone")?.resume_maintenance().await?;
+        let before_seed_publish = subject.relay_admitted_events().await?;
+        let deadline = tokio::time::Instant::now() + STEP_BUDGET;
+        loop {
+            subject.catch_up(&labels(&["alice:phone"])).await?;
+            subject
+                .run_due_maintenance(&labels(&["alice:phone"]))
+                .await?;
+            if subject.relay_admitted_events().await? > before_seed_publish {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(
+                    "alice:phone did not publish kind-478 seed while alice:tablet was offline"
+                        .into(),
+                );
+            }
+        }
         subject.set_online("alice:tablet", true).await?;
         subject.set_online("alice:laptop", true).await?;
 
@@ -584,6 +615,20 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
             );
         }
 
+        // Snapshot the pre-upgrade epochs BEFORE reopening alice:phone as PQ or
+        // scheduling manual self-updates so background maintenance cannot race
+        // ahead of the baseline reading.
+        let chat_epoch_pre = subject
+            .probe("alice:phone")?
+            .group_mls_state(&chat)
+            .await?
+            .epoch;
+        let notes_epoch_pre = subject
+            .probe("alice:phone")?
+            .group_mls_state(&notes)
+            .await?
+            .epoch;
+
         // Upgrade alice:phone to PQ (tiers off initially so we can refresh its
         // leaves cleanly, then exercise an offline/restart window during Phase 1 -> Phase 2).
         subject
@@ -600,17 +645,6 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
             .probe("alice:phone")?
             .schedule_manual_self_update(&notes)
             .await?;
-
-        let chat_epoch_pre = subject
-            .probe("alice:phone")?
-            .group_mls_state(&chat)
-            .await?
-            .epoch;
-        let notes_epoch_pre = subject
-            .probe("alice:phone")?
-            .group_mls_state(&notes)
-            .await?
-            .epoch;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
             subject.run_due_maintenance(&everyone).await?;
@@ -647,48 +681,57 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
             }
         }
 
-        // Re-enable ReInit auto-upgrade on alice:laptop. Drive one pass so
-        // alice:laptop requests ReInit offers (kind 462) and alice:phone
-        // publishes its kind-463 offers, then take alice:phone offline during
-        // the Phase 1 -> Phase 2 handoff so alice:laptop finishes Phase 2 while
-        // alice:phone is offline.
+        // Re-enable ReInit auto-upgrade on alice:laptop. First observe kind-462
+        // requests from alice:laptop and kind-463 offers from alice:phone + bob
+        // while both chats are still on their original 0x0001 group ids, then
+        // take alice:phone offline so alice:laptop + bob complete Phase 1 ->
+        // Phase 2 while alice:phone is closed, and finally reopen alice:phone
+        // to prove offline/restart catch-up and sibling auto-accept.
         subject
             .reopen_post_quantum("alice:laptop", ReInitAutoUpgradeTiers::all())
             .await?;
-        let mut phone_restarted_during_handoff = false;
+        let before_reinit_requests = subject.relay_admitted_events().await?;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
-            subject.run_due_maintenance(&labels(&["alice:laptop"])).await?;
-            subject.catch_up(&everyone).await?;
+            subject
+                .run_due_maintenance(&labels(&["alice:laptop"]))
+                .await?;
+            if subject.relay_admitted_events().await? > before_reinit_requests {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("alice:laptop did not publish kind-462 ReInit requests".into());
+            }
+        }
+        subject.probe("alice:laptop")?.pause_maintenance().await?;
+        let after_reinit_requests = subject.relay_admitted_events().await?;
+        let deadline = tokio::time::Instant::now() + STEP_BUDGET;
+        loop {
+            subject.catch_up(&labels(&["alice:phone", "bob"])).await?;
             subject
                 .run_due_maintenance(&labels(&["alice:phone", "bob"]))
                 .await?;
-            subject.catch_up(&everyone).await?;
+            if subject.relay_admitted_events().await? > after_reinit_requests {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("alice:phone and bob did not publish kind-463 ReInit offers".into());
+            }
+        }
 
-            if !phone_restarted_during_handoff {
-                // Take alice:phone offline across a Phase 1 -> Phase 2 handoff pass,
-                // let alice:laptop + bob advance, then reopen alice:phone.
-                subject.set_online("alice:phone", false).await?;
-                let laptop_and_bob = labels(&["alice:laptop", "bob"]);
-                for _ in 0..3 {
-                    subject.run_due_maintenance(&laptop_and_bob).await?;
-                    subject.catch_up(&laptop_and_bob).await?;
-                }
-                subject
-                    .reopen_post_quantum("alice:phone", ReInitAutoUpgradeTiers::all())
-                    .await?;
-                phone_restarted_during_handoff = true;
-            }
+        // Neither chat may have switched to its 0x0020 successor yet before
+        // alice:phone goes offline.
+        for label in ["alice:laptop", "alice:phone"] {
+            let chat_pre = subject.probe(label)?.group_mls_state(&chat).await?;
+            let notes_pre = subject.probe(label)?.group_mls_state(&notes).await?;
+            assert_eq!(chat_pre.group_id_hex, chat_orig_hex);
+            assert_eq!(chat_pre.ciphersuite, cgka_traits::DEFAULT_CIPHERSUITE_ID);
+            assert_eq!(notes_pre.group_id_hex, notes_orig_hex);
+            assert_eq!(notes_pre.ciphersuite, cgka_traits::DEFAULT_CIPHERSUITE_ID);
+        }
 
-            let mut chat_states = Vec::new();
-            for p in &everyone {
-                chat_states.push(subject.probe(p)?.group_mls_state(&chat).await?);
-            }
-            let mut notes_states = Vec::new();
-            for p in &alice_devices {
-                notes_states.push(subject.probe(p)?.group_mls_state(&notes).await?);
-            }
-            let is_pq_successor = |states: &[AppGroupMlsState], orig: &str, members: usize, leaves: u32| {
+        let is_pq_successor =
+            |states: &[AppGroupMlsState], orig: &str, members: usize, leaves: u32| {
                 let Some(head) = states.first() else {
                     return false;
                 };
@@ -703,14 +746,74 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
                             && s.leaf_count == leaves
                     })
             };
+
+        // Take alice:phone offline and drive alice:laptop + bob until Phase 1 ->
+        // Phase 2 finishes for both chats while alice:phone is still offline.
+        subject.set_online("alice:phone", false).await?;
+        subject.probe("alice:laptop")?.resume_maintenance().await?;
+        let laptop_and_bob = labels(&["alice:laptop", "bob"]);
+        let deadline = tokio::time::Instant::now() + STEP_BUDGET;
+        let (chat_offline_successor, notes_offline_successor) = loop {
+            subject.catch_up(&laptop_and_bob).await?;
+            subject.run_due_maintenance(&laptop_and_bob).await?;
+            subject.catch_up(&laptop_and_bob).await?;
+
+            let chat_states = vec![
+                subject.probe("alice:laptop")?.group_mls_state(&chat).await?,
+                subject.probe("bob")?.group_mls_state(&chat).await?,
+            ];
+            let notes_states = vec![
+                subject
+                    .probe("alice:laptop")?
+                    .group_mls_state(&notes)
+                    .await?,
+            ];
             if is_pq_successor(&chat_states, &chat_orig_hex, 2, 3)
                 && is_pq_successor(&notes_states, &notes_orig_hex, 1, 2)
+            {
+                break (
+                    chat_states[0].group_id_hex.clone(),
+                    notes_states[0].group_id_hex.clone(),
+                );
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "Phase 1 -> Phase 2 ReInit did not finish while alice:phone was offline: chat={chat_states:?}, notes={notes_states:?}"
+                )
+                .into());
+            }
+        };
+
+        // Now reopen alice:phone across the restart/offline gap and verify it
+        // catches up and auto-accepts the exact 0x0020 successors founded while
+        // it was offline.
+        subject
+            .reopen_post_quantum("alice:phone", ReInitAutoUpgradeTiers::all())
+            .await?;
+        let deadline = tokio::time::Instant::now() + STEP_BUDGET;
+        loop {
+            subject.catch_up(&everyone).await?;
+            subject.run_due_maintenance(&everyone).await?;
+            subject.catch_up(&everyone).await?;
+
+            let mut chat_states = Vec::new();
+            for p in &everyone {
+                chat_states.push(subject.probe(p)?.group_mls_state(&chat).await?);
+            }
+            let mut notes_states = Vec::new();
+            for p in &alice_devices {
+                notes_states.push(subject.probe(p)?.group_mls_state(&notes).await?);
+            }
+            if is_pq_successor(&chat_states, &chat_orig_hex, 2, 3)
+                && is_pq_successor(&notes_states, &notes_orig_hex, 1, 2)
+                && chat_states[0].group_id_hex == chat_offline_successor
+                && notes_states[0].group_id_hex == notes_offline_successor
             {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(format!(
-                    "staggered ReInit did not finish on both chats: chat={chat_states:?}, notes={notes_states:?}"
+                    "alice:phone did not converge on the offline-founded PQ successors: chat={chat_states:?}, notes={notes_states:?}"
                 )
                 .into());
             }

@@ -1080,38 +1080,94 @@ impl ProcessOrchestrator {
         // Welcome cannot be omitted from this action or counted by the next.
         let deadline = tokio::time::Instant::now() + RELAY_ACTION_PUBLICATION_TIMEOUT;
         let has_shared_accounts = self.has_shared_accounts();
+        let exact_identities = expected_tokens.len() == expected_publications;
+        let expect_anonymous_welcomes = include_welcomes && !exact_identities;
+        let expected_welcomes = expected_publications.saturating_sub(expected_tokens.len());
         let action_tokens = loop {
             let mut admitted = BTreeSet::new();
+            let mut admitted_welcomes = BTreeSet::new();
             for (control, before) in &controls {
-                admitted.extend(
-                    control
-                        .action_publication_tokens(*before, include_welcomes)
+                if expect_anonymous_welcomes {
+                    // Snapshot `include_welcomes = true` before `false`: the
+                    // publication log is append-only, so any MlsGroupMessage
+                    // present in the first read is still present in the second,
+                    // making the set difference strictly GiftWrap Welcomes.
+                    let with_welcomes = control
+                        .action_publication_tokens(*before, true)
                         .await
-                        .map_err(process_relay_control_error)?
-                        .into_iter()
-                        .filter(|token| !self.attributed_relay_publications.contains(token)),
-                );
+                        .map_err(process_relay_control_error)?;
+                    let without_welcomes = control
+                        .action_publication_tokens(*before, false)
+                        .await
+                        .map_err(process_relay_control_error)?;
+                    let non_welcomes: BTreeSet<&str> =
+                        without_welcomes.iter().map(String::as_str).collect();
+                    for token in with_welcomes
+                        .iter()
+                        .chain(without_welcomes.iter())
+                        .filter(|token| !self.attributed_relay_publications.contains(*token))
+                    {
+                        admitted.insert(token.clone());
+                    }
+                    for token in with_welcomes.into_iter().filter(|token| {
+                        !non_welcomes.contains(token.as_str())
+                            && !self.attributed_relay_publications.contains(token)
+                    }) {
+                        admitted_welcomes.insert(token);
+                    }
+                } else {
+                    admitted.extend(
+                        control
+                            .action_publication_tokens(*before, include_welcomes)
+                            .await
+                            .map_err(process_relay_control_error)?
+                            .into_iter()
+                            .filter(|token| !self.attributed_relay_publications.contains(token)),
+                    );
+                }
             }
-            if !has_shared_accounts
-                && expected_tokens.len() == expected_publications
-                && !admitted.is_subset(&expected_tokens)
-            {
-                return Err(ProcessOrchestratorError::new(
-                    "relay_action_publication_identity_mismatch",
-                    "a retained relay event admitted after the action cursor was not published by that action",
-                ));
-            }
-            if (admitted.len() == expected_publications
-                || (has_shared_accounts && admitted.len() >= expected_publications))
-                && expected_tokens.is_subset(&admitted)
-            {
-                break admitted;
-            }
-            if !has_shared_accounts && admitted.len() > expected_publications {
-                return Err(ProcessOrchestratorError::new(
-                    "relay_action_publication_count_mismatch",
-                    "the process action published more retained relay events than expected",
-                ));
+            if exact_identities {
+                if !has_shared_accounts && !admitted.is_subset(&expected_tokens) {
+                    return Err(ProcessOrchestratorError::new(
+                        "relay_action_publication_identity_mismatch",
+                        "a retained relay event admitted after the action cursor was not published by that action",
+                    ));
+                }
+                if !has_shared_accounts && admitted.len() > expected_publications {
+                    return Err(ProcessOrchestratorError::new(
+                        "relay_action_publication_count_mismatch",
+                        "the process action published more retained relay events than expected",
+                    ));
+                }
+                if expected_tokens.is_subset(&admitted) {
+                    break expected_tokens.clone();
+                }
+            } else if expect_anonymous_welcomes {
+                if admitted_welcomes.len() > expected_welcomes
+                    || (!has_shared_accounts && admitted.len() > expected_publications)
+                {
+                    return Err(ProcessOrchestratorError::new(
+                        "relay_action_publication_count_mismatch",
+                        "the process action published more retained relay events than expected",
+                    ));
+                }
+                if admitted_welcomes.len() == expected_welcomes
+                    && expected_tokens.is_subset(&admitted)
+                {
+                    let mut attributed = expected_tokens.clone();
+                    attributed.extend(admitted_welcomes);
+                    break attributed;
+                }
+            } else {
+                if admitted.len() > expected_publications {
+                    return Err(ProcessOrchestratorError::new(
+                        "relay_action_publication_count_mismatch",
+                        "the process action published more retained relay events than expected",
+                    ));
+                }
+                if admitted.len() == expected_publications && expected_tokens.is_subset(&admitted) {
+                    break admitted;
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(ProcessOrchestratorError::new(
@@ -1245,20 +1301,27 @@ impl ProcessOrchestrator {
                             },
                         )
                         .await?;
-                    let (group_id, admin_publications, message_ids) = match response {
-                        NodeResponseBodyV1::Ack {
-                            published,
-                            message_ids,
-                            group_id_hex: Some(group_id),
-                            ..
-                        } if published == message_ids.len() => (group_id, published, message_ids),
-                        body => return Err((Some(creator.clone()), unexpected_response(body))),
-                    };
+                    let (group_id, admin_publications, message_ids, founding_welcomes) =
+                        match response {
+                            NodeResponseBodyV1::Ack {
+                                published,
+                                message_ids,
+                                group_id_hex: Some(group_id),
+                                welcome_count,
+                                ..
+                            } if published == message_ids.len() => (
+                                group_id,
+                                published,
+                                message_ids,
+                                welcome_count.unwrap_or(invited_member_count),
+                            ),
+                            body => return Err((Some(creator.clone()), unexpected_response(body))),
+                        };
                     self.record_relay_action_events(
                         action_id,
                         relay_cursors,
                         true,
-                        invited_member_count + admin_publications,
+                        founding_welcomes + admin_publications,
                         &message_ids,
                     )
                     .await
@@ -3120,5 +3183,77 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(extra.code, "relay_action_publication_count_mismatch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_attribution_waits_for_late_device_welcome_and_excludes_device_group_noise() {
+        let relay_a = Arc::new(FakeRelayControl::default());
+        let relay_b = Arc::new(FakeRelayControl::default());
+        let mut orchestrator = relay_attribution_orchestrator(&[
+            ("relay:a", Arc::clone(&relay_a)),
+            ("relay:b", Arc::clone(&relay_b)),
+        ]);
+        // Configure a shared-account topology so has_shared_accounts() is true.
+        orchestrator
+            .account_ids
+            .insert("alice:phone".into(), "acct_alice".into());
+        orchestrator
+            .account_ids
+            .insert("alice:laptop".into(), "acct_alice".into());
+        orchestrator
+            .account_ids
+            .insert("bob:phone".into(), "acct_bob".into());
+        orchestrator
+            .account_ids
+            .insert("bob:laptop".into(), "acct_bob".into());
+
+        // Creating a group with a 2-device invitee (bob) plus an admin commit
+        // expects 2 Welcomes + 1 admin commit. An unrelated device-group
+        // MlsGroupMessage arriving before the second Welcome must not satisfy
+        // the Welcome count or be attributed to `create`.
+        relay_a.admit("welcome_bob_phone", true);
+        relay_a.admit("dg_sibling_welcome", false);
+        relay_a.admit("admin_commit", false);
+
+        let delayed_relay = Arc::clone(&relay_b);
+        let delayed_admit = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            delayed_relay.admit("welcome_bob_laptop", true);
+        });
+
+        let cursors = |a: usize, b: usize| {
+            BTreeMap::from([("relay:a".to_owned(), a), ("relay:b".to_owned(), b)])
+        };
+        orchestrator
+            .record_relay_action_events("create", cursors(0, 0), true, 3, &["admin_commit".into()])
+            .await
+            .unwrap();
+        delayed_admit.await.unwrap();
+
+        assert_eq!(
+            relay_a.recorded("create"),
+            ["welcome_bob_phone", "admin_commit"]
+        );
+        assert_eq!(relay_b.recorded("create"), ["welcome_bob_laptop"]);
+
+        // Follow-up exact-id action ignores unrelated device-group traffic and
+        // attributes only its expected commit id.
+        relay_a.admit("dg_upkeep", false);
+        relay_a.admit("chat_commit", false);
+        orchestrator
+            .record_relay_action_events("send", cursors(3, 1), false, 1, &["chat_commit".into()])
+            .await
+            .unwrap();
+        assert_eq!(relay_a.recorded("send"), ["chat_commit"]);
+
+        // An extra Welcome beyond the expected founding Welcome count is still
+        // rejected instead of silently swept into the action.
+        relay_a.admit("extra_w1", true);
+        relay_b.admit("extra_w2", true);
+        let overflow = orchestrator
+            .record_relay_action_events("overflow", cursors(5, 1), true, 1, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(overflow.code, "relay_action_publication_count_mismatch");
     }
 }
