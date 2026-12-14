@@ -17,11 +17,11 @@ use std::sync::{Arc, Once};
 
 use marmot_account::AccountHome;
 use marmot_uniffi::{
-    AuditLogSettingsFfi, AuditLogSourceFfi, CreateGroupOptionsFfi, CursorPersistenceFfi, Marmot,
-    MarmotKitError, MediaAttachmentReferenceFfi, MediaLocatorFfi, MediaUploadAttachmentRequestFfi,
-    MediaUploadRequestFfi, MessageDraftAttachmentFfi, MessageTagFfi, NotificationWakeSourceFfi,
-    PushPlatformFfi, RelayEndpointPolicyFfi, RelayTelemetrySettingsFfi, TimelineMessageQueryFfi,
-    parse_media_imeta_tag,
+    AuditLogSettingsFfi, AuditLogSourceFfi, ChatNotificationModeFfi, CreateGroupOptionsFfi,
+    CursorPersistenceFfi, Marmot, MarmotKitError, MediaAttachmentReferenceFfi, MediaLocatorFfi,
+    MediaUploadAttachmentRequestFfi, MediaUploadRequestFfi, MessageDraftAttachmentFfi,
+    MessageTagFfi, NotificationWakeSourceFfi, PushPlatformFfi, RelayEndpointPolicyFfi,
+    RelayTelemetrySettingsFfi, TimelineMessageQueryFfi, parse_media_imeta_tag,
 };
 
 include!(concat!(
@@ -1147,6 +1147,18 @@ async fn chat_list_binding_methods_are_public_and_validate_inputs() {
         .expect_err("invalid group hex should fail before account lookup");
     assert!(matches!(
         invalid_mute_clear,
+        MarmotKitError::InvalidHex { .. }
+    ));
+
+    let invalid_mode_set = kit
+        .set_chat_notification_mode(
+            "missing".into(),
+            "not-hex".into(),
+            ChatNotificationModeFfi::DirectMentionsOnly,
+        )
+        .expect_err("invalid group hex should fail before account lookup");
+    assert!(matches!(
+        invalid_mode_set,
         MarmotKitError::InvalidHex { .. }
     ));
 

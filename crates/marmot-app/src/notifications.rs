@@ -228,6 +228,19 @@ pub struct NotificationSettings {
     pub native_push_enabled: bool,
 }
 
+/// Which messages in a chat may notify (mdk#4318). Independent of mute:
+/// changing the mode never touches the mute, and the mute still applies on
+/// its own terms. MDK stores the mode; the host makes the final post decision
+/// with the notification's `is_mention`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChatNotificationMode {
+    /// Every message may notify. A chat with no stored mode has this one.
+    #[default]
+    All,
+    /// Only messages that mention this account directly may notify.
+    DirectMentionsOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatNotificationSettings {
     pub account_ref: String,
@@ -235,7 +248,10 @@ pub struct ChatNotificationSettings {
     pub group_id_hex: String,
     pub muted: bool,
     pub muted_until_ms: Option<i64>,
+    /// When the mute last changed; mode changes do not move it.
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub mode: ChatNotificationMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

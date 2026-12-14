@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use crate::conversions::{
-    ChatListRowFfi, ChatNotificationSettingsFfi, ChatPinStateFfi, ExistingDirectConversationFfi,
-    group_id_from_hex,
+    ChatListRowFfi, ChatNotificationModeFfi, ChatNotificationSettingsFfi, ChatPinStateFfi,
+    ExistingDirectConversationFfi, group_id_from_hex,
 };
 use crate::errors::MarmotKitError;
 use crate::{Marmot, optional_message_id_hex};
@@ -200,7 +200,8 @@ impl Marmot {
             .into())
     }
 
-    /// Read the current MDK timed/indefinite mute state for one chat.
+    /// Read the current MDK timed/indefinite mute state and notification mode
+    /// for one chat.
     pub fn chat_notification_settings(
         &self,
         account_ref: String,
@@ -238,6 +239,22 @@ impl Marmot {
         Ok(self
             .runtime
             .clear_chat_muted(&account_ref, &group_id_hex)?
+            .into())
+    }
+
+    /// Set which messages in one chat should notify. An explicit `All` is kept,
+    /// so a later ReInit cannot bring back an earlier chat's mode. The mute is
+    /// left unchanged; hosts decide with `is_mention`.
+    pub fn set_chat_notification_mode(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        mode: ChatNotificationModeFfi,
+    ) -> Result<ChatNotificationSettingsFfi, MarmotKitError> {
+        let group_id_hex = hex::encode(group_id_from_hex(&group_id_hex)?.as_slice());
+        Ok(self
+            .runtime
+            .set_chat_notification_mode(&account_ref, &group_id_hex, mode.into())?
             .into())
     }
 }

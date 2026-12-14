@@ -2486,6 +2486,170 @@ fn chat_notification_settings_track_timed_forever_and_cleared_mutes() {
     assert_eq!(cleared.muted_until_ms, Some(0));
 }
 
+fn store_with_group_aa() -> SqliteAccountStorage {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    store
+        .app_storage()
+        .save_account_projection_state(
+            &StoredAccountState {
+                label: "alice".to_owned(),
+                seen_events: Vec::new(),
+                last_transport_timestamp: None,
+                groups: vec![group("aa", "Mode")],
+            },
+            1,
+            MAX_FUTURE_SKEW_SECS,
+        )
+        .unwrap();
+    store
+}
+
+fn stored_notification_mode_rows(store: &SqliteAccountStorage) -> i64 {
+    store
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM chat_notification_modes", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+/// mdk#4318: the mode round-trips, and the mode and the
+/// mute never move each other: a mute, its expiry and an unmute keep the mode,
+/// and a mode change keeps the mute.
+#[test]
+fn chat_notification_mode_round_trips_independently_of_mute() {
+    let store = store_with_group_aa();
+    let app = store.app_storage();
+
+    let default = app.chat_notification_settings_at("aa", 1000).unwrap();
+    assert_eq!(default.mode, AccountChatNotificationMode::All);
+
+    let mentions = app
+        .set_chat_notification_mode("aa", AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    assert_eq!(
+        mentions.mode,
+        AccountChatNotificationMode::DirectMentionsOnly
+    );
+    assert!(!mentions.muted);
+    assert_eq!(
+        mentions.updated_at_ms, 0,
+        "a mode change is not a mute change"
+    );
+    assert_eq!(stored_notification_mode_rows(&store), 1);
+
+    let muted = app.set_chat_muted("aa", Some(5000)).unwrap();
+    assert_eq!(muted.mode, AccountChatNotificationMode::DirectMentionsOnly);
+    let expired = app.chat_notification_settings_at("aa", 5000).unwrap();
+    assert!(!expired.muted);
+    assert_eq!(
+        expired.mode,
+        AccountChatNotificationMode::DirectMentionsOnly
+    );
+
+    app.set_chat_muted("aa", None).unwrap();
+    let all_while_muted = app
+        .set_chat_notification_mode("aa", AccountChatNotificationMode::All)
+        .unwrap();
+    assert_eq!(all_while_muted.mode, AccountChatNotificationMode::All);
+    assert!(all_while_muted.muted);
+    assert_eq!(all_while_muted.muted_until_ms, None);
+
+    let mentions_while_muted = app
+        .set_chat_notification_mode("aa", AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    assert!(mentions_while_muted.muted);
+    assert_eq!(mentions_while_muted.muted_until_ms, None);
+
+    let unmuted = app.clear_chat_muted("aa").unwrap();
+    assert!(!unmuted.muted);
+    assert_eq!(
+        unmuted.mode,
+        AccountChatNotificationMode::DirectMentionsOnly
+    );
+    assert_eq!(
+        app.chat_notification_settings("aa").unwrap().mode,
+        AccountChatNotificationMode::DirectMentionsOnly
+    );
+}
+
+/// mdk#4318: a stored mode goes with its group, whether the group row is
+/// deleted or the group's local data is wiped.
+#[test]
+fn chat_notification_mode_goes_with_its_group() {
+    let store = store_with_group_aa();
+    let app = store.app_storage();
+    app.set_chat_notification_mode("aa", AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM account_groups WHERE group_id_hex = 'aa'", [])
+        .unwrap();
+    assert_eq!(stored_notification_mode_rows(&store), 0);
+
+    let store = store_with_group_aa();
+    let app = store.app_storage();
+    app.set_chat_notification_mode("aa", AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    assert!(store.delete_local_group_data("aa").unwrap().did_delete());
+    assert_eq!(stored_notification_mode_rows(&store), 0);
+    assert_eq!(
+        app.chat_notification_settings("aa").unwrap().mode,
+        AccountChatNotificationMode::All
+    );
+}
+
+/// mdk#4318: a mode named by a head resolved before a `ReInit` stitch lands
+/// on the successor, as a mute does.
+#[test]
+fn chat_notification_mode_named_by_a_stale_head_lands_on_the_successor() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (old, new) = ("a1".repeat(16), "b2".repeat(16));
+    let stale_head = app.resolve_reinit_lineage_head_hex_rw(&old).unwrap();
+    store.stitch_reinit_chat_for_test(&old, &new);
+
+    let set = app
+        .set_chat_notification_mode(&stale_head, AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    assert_eq!(set.group_id_hex, new);
+    assert_eq!(
+        app.chat_notification_settings(&new).unwrap().mode,
+        AccountChatNotificationMode::DirectMentionsOnly
+    );
+}
+
+/// mdk#4318: an explicit `All` on a lineage head survives a later stitch of
+/// an upstream hop whose predecessor holds `DirectMentionsOnly`.
+#[test]
+fn chat_notification_mode_explicit_all_survives_a_later_upstream_stitch() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (g1, g2, g3) = ("c1".repeat(16), "c2".repeat(16), "c3".repeat(16));
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_groups(group_id_hex,endpoint,updated_at) VALUES(?1,'',0)",
+            [&g1],
+        )
+        .unwrap();
+    app.set_chat_notification_mode(&g1, AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    store.stitch_reinit_chat_for_test(&g2, &g3);
+    app.set_chat_notification_mode(&g3, AccountChatNotificationMode::All)
+        .unwrap();
+
+    store.stitch_reinit_chat_for_test(&g1, &g2);
+
+    assert_eq!(
+        app.chat_notification_settings(&g3).unwrap().mode,
+        AccountChatNotificationMode::All
+    );
+}
+
 #[test]
 fn push_registration_preserves_created_at_when_token_rotates() {
     let store = memory_app();

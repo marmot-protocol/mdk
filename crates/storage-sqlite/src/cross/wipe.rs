@@ -562,6 +562,9 @@ fn wipe_hop_app_tables_tx(
             .storage()?,
         );
     }
+    // `chat_notification_modes` has no DELETE above: its foreign key cascades
+    // from `account_groups` (deleted below whenever the row exists), which keeps
+    // local wipes within the query-work budget.
     // Skip the redundant DELETE when the preceding `SELECT` already proved no
     // `account_groups` row exists so local wipes stay within `replay_query_work`'s
     // 450-VM-step budget.

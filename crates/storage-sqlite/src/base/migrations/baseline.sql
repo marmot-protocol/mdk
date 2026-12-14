@@ -1972,6 +1972,11 @@ CREATE TABLE group_push_repair_replies (
             replied_at_ms INTEGER NOT NULL,
             PRIMARY KEY (group_id_hex, announcer_leaf_index, gossip_version)
          );
+CREATE TABLE chat_notification_modes (
+             group_id_hex TEXT PRIMARY KEY NOT NULL,
+             mode INTEGER NOT NULL CHECK (mode IN (0, 1)),
+             FOREIGN KEY (group_id_hex) REFERENCES account_groups(group_id_hex) ON DELETE CASCADE
+         );
 CREATE INDEX idx_cgka_queued_outbound_group
     ON cgka_queued_outbound (group_id, insert_order);
 CREATE UNIQUE INDEX idx_app_events_source_message

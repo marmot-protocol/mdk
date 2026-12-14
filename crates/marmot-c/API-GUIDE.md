@@ -631,7 +631,7 @@ Free the returned group IDs with `marmot_string_list_free`.
 
 ### `marmot_chat_notification_settings`
 
-The conversation's local mute state. Free with `marmot_chat_notification_settings_free`.
+The conversation's local mute state and notification mode. Free with `marmot_chat_notification_settings_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotchat_notification_settings)
 
@@ -2741,6 +2741,12 @@ Mute a conversation. `has_muted_until_ms` plus `muted_until_ms` set a timed mute
 Ordinary notification updates stay suppressed, while direct mentions of the receiving account reach subscriptions with `MarmotNotificationUpdate.is_mention` set; blocked senders remain suppressed. Hosts apply their own notification permission and channel settings.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_chat_muted)
+
+### `marmot_set_chat_notification_mode`
+
+Set which messages in a conversation should notify. `mode` is a `MarmotChatNotificationMode` discriminant; out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`. Free with `marmot_chat_notification_settings_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_chat_notification_mode)
 
 ### `marmot_schedule_group_self_update`
 
