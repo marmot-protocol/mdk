@@ -640,6 +640,22 @@ class MergeGatePolicyTests(unittest.TestCase):
                     f"{rs_file.relative_to(ROOT)} must not gate tests on pq-ciphersuites-experimental",
                 )
 
+    def test_relay_e2e_job_and_justfile_run_both_real_relay_tests_in_lockstep(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        justfile = (ROOT / "Justfile").read_text()
+        relay_job = workflow.split("\n  relay-e2e:\n", 1)[1].split("\n  conformance-build:\n", 1)[0]
+        e2e_recipe = justfile.split('\ne2e-test test="":\n', 1)[1].split("\nconformance:\n", 1)[0]
+        ci_filter = re.search(r"-E '([^']+)'", relay_job)
+        just_filter = re.search(r"-E '([^']+)'", e2e_recipe)
+        self.assertIsNotNone(ci_filter, "expected nextest -E filter in relay-e2e job")
+        self.assertIsNotNone(just_filter, "expected nextest -E filter in Justfile e2e-test")
+        self.assertEqual(ci_filter.group(1), just_filter.group(1))
+        for test_name in (
+            "real_local_relays_deliver_cli_messages_over_sdk_path",
+            "daemon_real_relay_keeps_live_subscriptions_without_polling_knobs",
+        ):
+            self.assertIn(f"test(={test_name})", ci_filter.group(1))
+
     def test_full_runs_use_nextest_profiles_without_a_default_filter(self):
         profiles = tomllib.loads((ROOT / ".config/nextest.toml").read_text())["profile"]
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -2185,8 +2201,13 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
             "crates/cgka-engine/src/convergence.rs",
             "crates/cgka-engine/src/roster_key_binding.rs",
             "crates/cgka-engine/src/app_components.rs",
+            "crates/cgka-engine/src/push_v2.rs",
+            "crates/cgka-engine/src/reinit.rs",
             "crates/storage-sqlite/src/app/recovery_coverage.rs",
+            "crates/marmot-session/src/runtime/reinit_auto_upgrade.rs",
             "crates/marmot-app/src/client/history_recovery/recovery_coverage.rs",
+            "crates/marmot-app/src/client/account_pq_seed.rs",
+            "crates/marmot-app/src/client/push_v2_readiness.rs",
         }
         seen_labels: set[str] = set()
         by_file: dict[str, list[dict[str, object]]] = {}
@@ -2221,6 +2242,13 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
                     for entry in entries
                 }
                 self.assertEqual(len(configs), 1, f"inconsistent shard config for {rel_path}")
+        app_components_filter = str(by_file["crates/cgka-engine/src/app_components.rs"][0]["nextest_filter"])
+        for clause in (
+            "test(/^account_identity_proof_v3::/)",
+            "test(/^multi_suite::reinit::/)",
+            "test(/^push_v2::/)",
+        ):
+            self.assertIn(clause, app_components_filter)
 
     def test_sanitizer_jobs_install_nightly_rust_src(self) -> None:
         # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
