@@ -6,11 +6,13 @@
 //! key material.
 
 /// Exact app/runtime duration totals carried only inside the collector/exporter boundary.
+#[cfg(any(test, feature = "app-performance-telemetry", feature = "otlp-export"))]
 pub(crate) type DurationSums = BTreeMap<&'static str, u64>;
 
 pub(crate) mod runtime;
 pub use runtime::{RuntimePerformanceOperation, RuntimePerformanceSnapshot};
 
+#[cfg(any(test, feature = "app-performance-telemetry", feature = "otlp-export"))]
 use std::collections::BTreeMap;
 #[cfg(feature = "app-performance-telemetry")]
 use std::sync::{Arc, Mutex, OnceLock};
