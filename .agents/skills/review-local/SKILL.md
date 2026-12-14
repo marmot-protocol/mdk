@@ -18,7 +18,8 @@ are not you, collect their verdicts, and answer their findings. Reviewers
 never edit, commit, push or post; the only thing a review produces is its
 final message.
 
-Nothing goes to GitHub. The round covers one commit on your machine.
+Nothing goes to GitHub. The round covers the committed series through one
+pinned head on your machine.
 
 ## Seats
 
@@ -81,7 +82,7 @@ allow rules, so a launch does not stall on a prompt.
 
 | Script | Does |
 | --- | --- |
-| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge-base with the default branch, makes each seat's checkout and read-only input (diff, context, guidelines, prompt), and prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--user-approved` |
+| `prepare-round.sh <seat-a> [<seat-b>] --round n [--user-approved] [--context file] [--notes file] [--base ref]` | Fetches, finds the merge base, and gives each seat a checkout plus read-only copies of the diff, commit series, checklist, guidelines, context, notes, and prompt. Prints `REVIEW_DIR`, `OUT_DIR`, `BASE`, `HEAD_SHA`, `ROUND`. Refuses a round past 3 without `--user-approved` |
 | `launch-review.sh <seat> <review-dir> <out-dir>` | Runs one seat with its restriction flags. Review → `<out-dir>/<seat>.md`, stamped with the seat and model; log → `<out-dir>/<seat>.log` |
 | `check-seat.sh <seat> <review-dir> <out-dir> <exit-code>` | Decides one seat: exit 0, a final `VERDICT:` line, and a checkout with no writes |
 | `cleanup-round.sh <review-dir>` | Removes the round's checkouts and inputs |
@@ -94,8 +95,9 @@ untracked files, so every verdict covers exactly what you will ship.
 **Write the context.** Reviewers judge whether the change should exist, not
 only whether the code is right, so they need to know what it is for. Write a
 short file in your scratch space: the issue (`gh issue view <n> --comments`)
-or the user's request, plus any constraints they gave, and the designs you
-considered with why you chose one. Then, from the repository:
+or the user's request, relevant discussion and constraints, and the designs
+you considered with why you chose one. Include focused check results for the
+head you are sending to review. Then, from the repository:
 
 ```sh
 bash /abs/repo/.agents/skills/review-local/scripts/prepare-round.sh claude codex --round 1 --context /abs/context.md
@@ -110,32 +112,20 @@ needs no new round; see land-change step 3. The script refuses a round past 3 un
 pass `--user-approved` (see [When review does not
 converge](#when-review-does-not-converge)).
 
-The prompt tells each reviewer to read the repo's `AGENTS.md`/`CLAUDE.md`
-files, then:
+Both seats follow [the code review checklist](review-checks.md), including
+MDK's release and formal-model checks. Reviewers read the committed code as
+text. The author owns test execution.
 
-1. **Question the need**: is the change needed now, does it treat a symptom
-   rather than the root cause, is there a smaller change (including none)?
-2. **Review the code** for real defects, and verify the stated release impact
-   (`Release-Impact: none | patch | minor` and any `changelog.d/` fragments):
-   a breaking public API, binding, storage-migration, or wire change must be
-   classified `minor` with a `### Breaking changes` fragment. A behavior change
-   a model under `formal/` makes claims about must update the model or say why
-   it still matches.
-3. **Judge simplicity** against [karpathy-guidelines.md](karpathy-guidelines.md)
-   and [simplicity-guidelines.md](simplicity-guidelines.md): fewer lines, net
-   deletions, no needless abstraction, duplication, dead code or drive-by
-   changes.
+Each finding gives a severity (blocker, should-fix, or minor), `file:line`,
+a concrete failure or cost, and a fix. The last line is `VERDICT: merge`
+when no blocker or should-fix remains, and `VERDICT: changes-needed`
+otherwise. A material gap that prevents a decision blocks merge, but is
+not a confirmed defect. Minor findings never block a merge.
 
-Each finding has a severity (blocker, should-fix or minor), `file:line`, a
-failure scenario or cost, and a fix. The review ends in `VERDICT: merge` when
-no blocker or should-fix remains, and `VERDICT: changes-needed` otherwise.
-Minor findings never block a merge. A rare edge case is minor when its effect
-is recoverable, and a should-fix when it can lose data, open a security hole
-or leave state that cannot recover.
-
-For a later round, write the previous findings and your answer to each
-(fixed in `<sha>`, or rejected and why) to a file in your scratch space, and
-pass it as `--notes`. The base defaults to `origin/HEAD`.
+For a later round, pass `--notes` with the previous reviewed head SHA, the
+findings, and your answer to each (fixed in `<sha>`, or rejected and why).
+Include the evidence for any answer that a read-only reviewer cannot
+retrieve. The base defaults to `origin/HEAD`.
 
 ## Launch
 
@@ -191,7 +181,8 @@ it says stop, do not patch or commit: check premises only as far as the
 report needs, write the report and end your turn.
 
 - Check each finding's premise before acting on it: run the test it says
-  fails, build what it says does not compile, read the code it cites.
+  fails, build what it says does not compile, or read the code it cites.
+  Supply evidence for material gaps. A gap alone does not justify a patch.
 - Fix what is real, surgically. Rerun the tests the fix touches, and commit.
 - When you reject a finding, write down why, with the evidence. That goes in
   the next round's `--notes`.
