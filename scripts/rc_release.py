@@ -30,6 +30,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -77,6 +78,8 @@ LEGACY_NIGHTLY_TAG = re.compile(
     r"^(?P<track>marmotkit|marmotc|wn-agent)-v(?P<version>\d+\.\d+\.\d+-nightly\.\d{8}(?:\.[1-9]\d{0,2})?)$"
 )
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+UPGRADE_CASES = ("queued-send", "owed-welcome", "owed-unsealed-welcome", "unsettled-commit")
 
 
 class ReleaseError(RuntimeError):
@@ -445,10 +448,7 @@ class GitHub:
         return self.paginate(self.repo("releases"))
 
     def release_for_tag(self, tag: str) -> dict[str, Any] | None:
-        matches = [release for release in self.releases() if release["tag_name"] == tag]
-        if len(matches) > 1:
-            raise ReleaseError(f"{tag}: {len(matches)} releases share this tag")
-        return matches[0] if matches else None
+        return _release_for_tag(self.releases(), tag)
 
     def tag_names(self, prefix: str) -> list[str]:
         refs = self.paginate(self.repo(f"git/matching-refs/tags/{urllib.parse.quote(prefix)}"))
@@ -516,6 +516,144 @@ class GitHub:
 # ---------------------------------------------------------------------------
 # Helpers & Meta Branch Commits
 # ---------------------------------------------------------------------------
+
+
+def _release_for_tag(releases: list[dict[str, Any]], tag: str) -> dict[str, Any] | None:
+    matches = [release for release in releases if release["tag_name"] == tag]
+    if len(matches) > 1:
+        raise ReleaseError(f"{tag}: {len(matches)} releases share this tag")
+    return matches[0] if matches else None
+
+
+def c_archive_name(version: str) -> str:
+    return f"marmot-c-linux-x86_64-{version}.zip"
+
+
+def c_asset_digests(release: dict[str, Any], version: str) -> dict[str, str]:
+    archive = c_archive_name(version)
+    digests = {}
+    for name in (archive, f"{archive}.sha256"):
+        matching = [asset.get("digest") for asset in release["assets"] if asset["name"] == name]
+        digest = re.fullmatch(r"sha256:([0-9a-f]{64})", matching[0] or "") if len(matching) == 1 else None
+        if digest is None:
+            raise ReleaseError(f"{release['tag_name']}: expected one release SHA-256 digest for {name}")
+        digests[name] = digest[1]
+    return digests
+
+
+def stable_upgrade_input(gh: GitHub) -> dict[str, str]:
+    releases = gh.releases()
+    workspace = max(
+        (
+            release for release in releases
+            if release["tag_name"].startswith("v") and STABLE_VERSION.fullmatch(release["tag_name"][1:])
+            and not release["draft"] and not release["prerelease"] and release.get("published_at")
+        ),
+        key=lambda release: release["published_at"],
+        default=None,
+    )
+    if workspace is None:
+        raise ReleaseError("no published stable workspace release for the upgrade gate")
+    version = workspace["tag_name"].removeprefix("v")
+    tag = track_tags(version, allow_stable=True)["marmotc"]
+    release = _release_for_tag(releases, tag)
+    if (release is None or release["draft"] or release["prerelease"]
+            or not release.get("published_at") or release.get("immutable") is not True):
+        raise ReleaseError(f"{tag}: latest stable workspace cohort has no immutable public Marmot C release")
+    sha = gh.tag_commit(workspace["tag_name"])
+    if not FULL_SHA.fullmatch(sha or "") or gh.tag_commit(tag) != sha:
+        raise ReleaseError(f"{tag}: stable workspace and Marmot C tags must point to the same commit")
+    archive = c_archive_name(version)
+    digests = c_asset_digests(release, version)
+    return {
+        "version": version,
+        "sha": sha,
+        "bundle_sha256": digests[archive],
+        "checksum_sha256": digests[f"{archive}.sha256"],
+    }
+
+
+def c_checksum(archive: str, digest: str) -> bytes:
+    return f"{digest}  {archive}\n".encode("ascii")
+
+
+def verify_upgrade_bundle(path: Path, identity: dict[str, str]) -> None:
+    version = identity["version"]
+    name = c_archive_name(version)
+    if path.name != name:
+        raise ReleaseError(f"{path.name}: expected Marmot C archive {name}")
+    try:
+        with path.open("rb") as archive:
+            digest = hashlib.file_digest(archive, "sha256").hexdigest()
+        checksum = path.with_suffix(".zip.sha256").read_bytes()
+        if "bundle_sha256" in identity and (
+            digest != identity["bundle_sha256"]
+            or hashlib.sha256(checksum).hexdigest() != identity["checksum_sha256"]
+        ):
+            raise ReleaseError(f"{name}: downloaded assets do not match the pinned stable release digests")
+        if checksum != c_checksum(name, digest):
+            raise ReleaseError(f"{name}: bundle checksum does not match the archive")
+        with zipfile.ZipFile(path) as archive:
+            manifest_path = f"marmot-c-{version}/manifest.json"
+            matches = [entry for entry in archive.infolist() if entry.filename == manifest_path]
+            if len(matches) != 1:
+                raise ReleaseError(f"{name}: expected exactly one Marmot C manifest")
+            manifest = json.loads(archive.read(matches[0]))
+    except (OSError, ValueError, zipfile.BadZipFile) as error:
+        raise ReleaseError(f"{name}: could not read the archive, checksum, or manifest ({type(error).__name__})") from None
+    expected = {
+        "artifact": "marmot-c",
+        "version": version,
+        "release_tag": f"marmotc-v{version}",
+        "workspace_version": identity.get("workspace_version", version),
+        "commit": identity["sha"],
+        "target": "x86_64-unknown-linux-gnu",
+    }
+    if not isinstance(manifest, dict) or any(manifest.get(key) != value for key, value in expected.items()):
+        raise ReleaseError(f"{name}: Marmot C manifest does not match the planned source, version, or target")
+
+
+def upgrade_candidate_digest(
+    inputs: dict[str, Any], evidence: dict[str, Any], version: str, source_sha: str
+) -> str:
+    if evidence.get("schema") != 1 or evidence.get("status") != "passed":
+        raise ReleaseError("stable upgrade verdict did not pass")
+    stable, candidate = inputs["stable"], inputs["candidate"]
+    tested_stable = evidence.get("stable")
+    if not isinstance(tested_stable, dict) or any(
+        tested_stable.get(key) != stable[key] for key in ("version", "sha", "bundle_sha256")
+    ):
+        raise ReleaseError("stable upgrade verdict does not match the pinned stable archive")
+    tested_candidate = evidence.get("candidate")
+    expected_candidate = {"version": version, "sha": source_sha}
+    if (not isinstance(tested_candidate, dict)
+            or any(candidate.get(key) != value or tested_candidate.get(key) != value
+                   for key, value in expected_candidate.items())):
+        raise ReleaseError("stable upgrade verdict does not match the planned candidate version and SHA")
+    digest = tested_candidate.get("bundle_sha256")
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise ReleaseError("stable upgrade verdict has no candidate archive SHA-256")
+    required = {(case, mode, "passed") for case in UPGRADE_CASES for mode in ("upgrade", "same-version")}
+    required.add(("owed-welcome", "resume-disabled", "rejected"))
+    results = evidence.get("results")
+    if (not isinstance(results, list) or len(results) != len(required)
+            or any(not isinstance(result, dict) or not all(
+                isinstance(result.get(key), str) for key in ("case", "mode", "status")
+            ) for result in results)
+            or {(result["case"], result["mode"], result["status"]) for result in results} != required):
+        raise ReleaseError("stable upgrade verdict does not cover every required case and control")
+    return digest
+
+
+def check_upgrade_release(release: dict[str, Any], version: str, digest: str) -> None:
+    archive = c_archive_name(version)
+    expected = {
+        archive: digest,
+        f"{archive}.sha256": hashlib.sha256(c_checksum(archive, digest)).hexdigest(),
+    }
+    if (release["tag_name"] != f"marmotc-v{version}" or len(release["assets"]) != len(expected)
+            or c_asset_digests(release, version) != expected):
+        raise ReleaseError(f"{release['tag_name']}: release assets do not match the tested candidate archive")
 
 
 def meta_github_from_env(gh: GitHub) -> GitHub:
@@ -653,6 +791,7 @@ def command_plan(args: argparse.Namespace) -> int:
         "skip": "false",
         "skip_reason": "",
         "source_sha": source_sha,
+        "workspace_version": workspace_version,
         "previous_sha": previous_sha or "",
         "date": day.isoformat(),
         "baseline_tag": "",
@@ -737,7 +876,7 @@ def command_plan(args: argparse.Namespace) -> int:
         "",
         f"- Verified `origin/canary` SHA: `{source_sha}`",
         f"- Previous RC: `{previous_version}` from `{previous_sha or 'none'}`",
-        f"- Baseline stable tag: `{outputs['baseline_tag'] or 'n/a'}`",
+        f"- Classifier baseline stable tag: `{outputs['baseline_tag'] or 'n/a'}`",
         f"- Source workspace version: `{workspace_version}`",
         f"- Classified impact: `{outputs['impact'] or 'n/a'}` -> target `{outputs['version'] or 'n/a'}`",
         f"- Triggers:\n{triggers_md}",
@@ -895,17 +1034,20 @@ def publish_rc(
     source_sha: str,
     workflow_run: str,
     *,
+    upgrade_inputs: dict[str, Any],
+    upgrade_evidence: dict[str, Any],
     impact_report: dict[str, Any] | None = None,
     signature_delta: dict[str, Any] | None = None,
     integration_notes: str | None = None,
     today: dt.date | None = None,
     meta_gh: GitHub | None = None,
 ) -> str | None:
-    """Publish all three staged RC tracks atomically, then update `rc-meta`.
+    """Publish the staged RC tracks after verifying the upgrade verdict, then update `rc-meta`.
 
     `gh` (the release token) publishes the tracks; `meta_gh` (default `gh`) reads and writes
     `rc-meta`, so its commits stay GitHub-signed by the workflow token.
     """
+    digest = upgrade_candidate_digest(upgrade_inputs, upgrade_evidence, version, source_sha)
     meta_gh = meta_gh or gh
     tags = track_tags(version)
     titles = dict(TRACKS)
@@ -919,15 +1061,21 @@ def publish_rc(
             source_sha,
             expect_prerelease=True,
         )
+    check_upgrade_release(staged["marmotc"], version, digest)
 
     published: list[str] = []
     try:
         releases = {}
         for prefix, tag in tags.items():
-            releases[prefix] = publish_release(
-                gh, staged[prefix], tag, source_sha, prerelease=True, make_latest="false"
-            )
+            release = staged[prefix]
+            if prefix == "marmotc":
+                release = gh.get(gh.repo(f"releases/{release['id']}"))
+                check_staged_release(gh, release, tag, f"v{version} - {titles[prefix]}", source_sha)
+                check_upgrade_release(release, version, digest)
+            releases[prefix] = publish_release(gh, release, tag, source_sha)
             published.append(tag)
+            if prefix == "marmotc":
+                check_upgrade_release(releases[prefix], version, digest)
         document = latest_rc_document(
             version,
             source_sha,
@@ -972,6 +1120,42 @@ def _read_required_companion(path_arg: str | None, flag: str) -> str | None:
     return path.read_text(encoding="utf-8")
 
 
+def read_upgrade_json(path: str, label: str) -> dict[str, Any]:
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ReleaseError(f"could not read {label} JSON: {path}") from None
+    if not isinstance(document, dict):
+        raise ReleaseError(f"{label} must be a JSON object")
+    return document
+
+
+def command_pin_upgrade_inputs(args: argparse.Namespace) -> int:
+    if not FULL_SHA.fullmatch(args.source_sha):
+        raise ReleaseError("--source-sha must be a full 40-character commit SHA")
+    if not rc_matches_workspace_dev(args.version, args.workspace_version):
+        raise ReleaseError("upgrade gate requires a candidate version matching the source workspace")
+    stable = stable_upgrade_input(github_from_env())
+    inputs = {
+        "stable": stable,
+        "candidate": {"version": args.version, "sha": args.source_sha, "workspace_version": args.workspace_version},
+    }
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(inputs, indent=2, sort_keys=True) + "\n")
+    write_outputs({"stable_version": stable["version"], "stable_sha": stable["sha"]})
+    write_summary(f"Published Stable upgrade source: `v{stable['version']}` from `{stable['sha']}`\n")
+    return 0
+
+
+def command_verify_upgrade_inputs(args: argparse.Namespace) -> int:
+    inputs = read_upgrade_json(args.upgrade_inputs, "planned upgrade inputs")
+    verify_upgrade_bundle(Path(args.stable_bundle), inputs["stable"])
+    verify_upgrade_bundle(Path(args.candidate_bundle), inputs["candidate"])
+    return 0
+
+
 def command_publish(args: argparse.Namespace) -> int:
     gh = github_from_env()
     if not FULL_SHA.fullmatch(args.source_sha):
@@ -986,6 +1170,8 @@ def command_publish(args: argparse.Namespace) -> int:
         args.version,
         args.source_sha,
         run_url(),
+        upgrade_inputs=read_upgrade_json(args.upgrade_inputs, "planned upgrade inputs"),
+        upgrade_evidence=read_upgrade_json(args.upgrade_evidence, "stable upgrade verdict"),
         impact_report=impact_report,
         signature_delta=signature_delta,
         integration_notes=integration_notes,
@@ -1095,6 +1281,19 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--today", help="override UTC date (YYYY-MM-DD) for testing")
     plan.set_defaults(func=command_plan)
 
+    pin = commands.add_parser("pin-upgrade-inputs", help="pin the Stable baseline at upgrade-gate entry")
+    pin.add_argument("--version", required=True)
+    pin.add_argument("--source-sha", required=True)
+    pin.add_argument("--workspace-version", required=True)
+    pin.add_argument("--output", required=True)
+    pin.set_defaults(func=command_pin_upgrade_inputs)
+
+    upgrade = commands.add_parser("verify-upgrade-inputs", help="verify both Marmot C bundles before the upgrade gate")
+    upgrade.add_argument("--upgrade-inputs", required=True)
+    upgrade.add_argument("--stable-bundle", required=True)
+    upgrade.add_argument("--candidate-bundle", required=True)
+    upgrade.set_defaults(func=command_verify_upgrade_inputs)
+
     wait = commands.add_parser("wait-lane", help="coordinate shared macOS release runners")
     wait.add_argument("--rc", action="store_true", help="wait for a building RC instead")
     wait.add_argument("--timeout-minutes", type=int, default=180)
@@ -1115,6 +1314,8 @@ def main(argv: list[str] | None = None) -> int:
     publish = commands.add_parser("publish", help="publish the three staged RC drafts and update rc-meta")
     publish.add_argument("--version", required=True)
     publish.add_argument("--source-sha", required=True)
+    publish.add_argument("--upgrade-inputs", required=True)
+    publish.add_argument("--upgrade-evidence", required=True)
     publish.add_argument("--impact-report", default=None)
     publish.add_argument("--signature-delta", default=None)
     publish.add_argument("--integration-notes", default=None)

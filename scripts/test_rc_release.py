@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -666,15 +668,20 @@ typedef void (*MarmotEventCallback)(const char *item, int flags, void *user_data
 
     def test_command_publish_writes_rc_meta_with_the_workflow_token(self):
         # The release token publishes the tracks; rc-meta commits stay signed by the workflow token.
-        args = argparse.Namespace(
-            version="0.20.0-rc.3", source_sha="a" * 40,
-            impact_report=None, signature_delta=None, integration_notes=None,
-        )
         env = {"GH_TOKEN": "release-pat", "META_GH_TOKEN": "workflow-token", "GITHUB_REPOSITORY": "o/r"}
         with (
+            tempfile.TemporaryDirectory() as tmp,
             unittest.mock.patch.dict(os.environ, env),
             unittest.mock.patch.object(rc_release, "publish_rc", return_value=None) as publish,
         ):
+            inputs, evidence = Path(tmp) / "inputs.json", Path(tmp) / "evidence.json"
+            inputs.write_text("{}", encoding="utf-8")
+            evidence.write_text("{}", encoding="utf-8")
+            args = argparse.Namespace(
+                version="0.20.0-rc.3", source_sha="a" * 40,
+                impact_report=None, signature_delta=None, integration_notes=None,
+                upgrade_inputs=str(inputs), upgrade_evidence=str(evidence),
+            )
             self.assertEqual(rc_release.command_publish(args), 0)
         self.assertEqual(publish.call_args.args[0].token, "release-pat")
         self.assertEqual(publish.call_args.kwargs["meta_gh"].token, "workflow-token")
@@ -685,12 +692,17 @@ typedef void (*MarmotEventCallback)(const char *item, int flags, void *user_data
         meta_gh.read_latest_rc.return_value = None
         meta_gh.read_rc_counters.return_value = {}
         with (
+            unittest.mock.patch.object(rc_release, "upgrade_candidate_digest", return_value="d" * 64),
+            unittest.mock.patch.object(rc_release, "check_upgrade_release"),
             unittest.mock.patch.object(rc_release, "check_staged_release"),
             unittest.mock.patch.object(rc_release, "publish_release", return_value={}) as publish,
             unittest.mock.patch.object(rc_release, "latest_rc_document", return_value={"version": "0.20.0-rc.3"}),
             unittest.mock.patch.object(rc_release, "write_meta_files", return_value="c" * 40) as write_meta,
         ):
-            rc_release.publish_rc(gh, "0.20.0-rc.3", "a" * 40, "run", meta_gh=meta_gh)
+            rc_release.publish_rc(
+                gh, "0.20.0-rc.3", "a" * 40, "run",
+                upgrade_inputs={}, upgrade_evidence={}, meta_gh=meta_gh,
+            )
         self.assertEqual({call.args[0] for call in publish.call_args_list}, {gh})
         self.assertIs(write_meta.call_args.args[0], meta_gh)
         gh.read_latest_rc.assert_not_called()
@@ -707,6 +719,79 @@ typedef void (*MarmotEventCallback)(const char *item, int flags, void *user_data
         with unittest.mock.patch.dict(os.environ, {"GH_TOKEN": "tok", "GITHUB_REPOSITORY": "o/r"}):
             with self.assertRaisesRegex(rc_release.ReleaseError, "--impact-report file is missing"):
                 rc_release.command_publish(args)
+
+
+class StableUpgradeInputTests(unittest.TestCase):
+    def test_pins_most_recent_published_workspace_release_and_its_matching_c_archive(self):
+        gh = unittest.mock.Mock()
+        sha = "a" * 40
+        name = "marmot-c-linux-x86_64-0.19.1.zip"
+        workspace = {"tag_name": "v0.19.1", "draft": False, "prerelease": False, "published_at": "2026-12-14"}
+        stable_c = {
+            **workspace, "tag_name": "marmotc-v0.19.1", "immutable": True,
+            "assets": [
+                {"name": name, "digest": "sha256:" + "b" * 64},
+                {"name": name + ".sha256", "digest": "sha256:" + "c" * 64},
+            ],
+        }
+        gh.releases.return_value = [
+            {**workspace, "tag_name": "v0.19.0", "published_at": "2026-12-13"},
+            {**workspace, "tag_name": "v0.20.0", "draft": True, "published_at": None},
+            {**workspace, "tag_name": "v0.20.0-rc.1", "prerelease": True},
+            stable_c,
+            workspace,
+        ]
+        gh.tag_commit.side_effect = {"v0.19.1": sha, "marmotc-v0.19.1": sha}.__getitem__
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            unittest.mock.patch.object(rc_release, "github_from_env", return_value=gh),
+            unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(Path(tmp) / "outputs")}),
+        ):
+            path = Path(tmp) / "upgrade-inputs.json"
+            # The classifier may have planned this RC before v0.19.1 became public.
+            argv = ["pin-upgrade-inputs", "--version", "0.20.0-rc.1", "--source-sha", "d" * 40,
+                    "--workspace-version", "0.20.0-dev", "--output", str(path)]
+            self.assertEqual(rc_release.main(argv), 0)
+            self.assertEqual(json.loads(path.read_text()), {
+                "stable": {"version": "0.19.1", "sha": sha, "bundle_sha256": "b" * 64,
+                           "checksum_sha256": "c" * 64},
+                "candidate": {"version": "0.20.0-rc.1", "sha": "d" * 40, "workspace_version": "0.20.0-dev"},
+            })
+
+        gh.tag_commit.side_effect = {"v0.19.1": sha, "marmotc-v0.19.1": "d" * 40}.__getitem__
+        with self.assertRaisesRegex(rc_release.ReleaseError, "tags must point to the same commit"):
+            rc_release.stable_upgrade_input(gh)
+        stable_c["immutable"] = False
+        with self.assertRaisesRegex(rc_release.ReleaseError, "has no immutable public Marmot C release"):
+            rc_release.stable_upgrade_input(gh)
+
+    def test_bundle_verification_binds_checksum_and_manifest_to_plan(self):
+        sha = "a" * 40
+        version = "0.19.1"
+        manifest = {
+            "artifact": "marmot-c", "version": version, "release_tag": f"marmotc-v{version}",
+            "workspace_version": version, "commit": sha, "target": "x86_64-unknown-linux-gnu",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / f"marmot-c-linux-x86_64-{version}.zip"
+            checksum_path = path.with_suffix(".zip.sha256")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(f"marmot-c-{version}/manifest.json", json.dumps(manifest))
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            checksum = f"{digest}  {path.name}\n".encode("ascii")
+            checksum_path.write_bytes(checksum)
+            identity = {
+                "version": version, "sha": sha, "bundle_sha256": digest,
+                "checksum_sha256": hashlib.sha256(checksum).hexdigest(),
+            }
+            rc_release.verify_upgrade_bundle(path, identity)
+            with self.assertRaisesRegex(rc_release.ReleaseError, "does not match the planned source, version, or target"):
+                rc_release.verify_upgrade_bundle(path, {**identity, "sha": "b" * 40})
+            with self.assertRaisesRegex(rc_release.ReleaseError, "do not match the pinned stable release digests"):
+                rc_release.verify_upgrade_bundle(path, {**identity, "bundle_sha256": "b" * 64})
+            checksum_path.write_bytes(f"{'b' * 64}  {path.name}\n".encode("ascii"))
+            with self.assertRaisesRegex(rc_release.ReleaseError, "checksum does not match the archive"):
+                rc_release.verify_upgrade_bundle(path, {"version": version, "sha": sha})
 
 
 if __name__ == "__main__":

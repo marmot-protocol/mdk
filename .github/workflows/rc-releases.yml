@@ -2,7 +2,8 @@ name: RC Releases
 
 # Daily SemVer Release Candidates (MarmotKit and Marmot C) built
 # strictly from the verified `origin/canary` tip and gated on
-# `simulator-nightly`, `convergence-hardening`, and both artifact tracks.
+# `simulator-nightly`, `convergence-hardening`, both artifact tracks, and the
+# stable-to-candidate upgrade gate.
 # See release.md#daily-release-candidates.
 
 on:
@@ -59,6 +60,7 @@ jobs:
       impact: ${{ steps.plan.outputs.impact }}
       base_version: ${{ steps.plan.outputs.base_version }}
       version: ${{ steps.plan.outputs.version }}
+      workspace_version: ${{ steps.plan.outputs.workspace_version }}
 
     steps:
       - name: Check out workflow
@@ -153,7 +155,7 @@ jobs:
       (inputs.build_only || (needs.simulator-nightly.result == 'success' && needs.convergence-hardening.result == 'success'))
     runs-on: ubuntu-latest
     # Formal releases, promotions, and snapshots wait for an RC only after this job succeeds
-    # and only while packaging track jobs are active (never during the verification gates above).
+    # and only while packaging track jobs are active. The Ubuntu upgrade gate does not reserve the macOS lane.
     timeout-minutes: 200
     permissions:
       actions: read
@@ -204,17 +206,110 @@ jobs:
     secrets:
       stage_token: ${{ secrets.RELEASE_TOKEN }}
 
+  stable-upgrade:
+    name: Stable-to-candidate upgrade gate
+    needs: [plan, marmotc]
+    if: success() && !inputs.build_only && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    env:
+      CANDIDATE_VERSION: ${{ needs.plan.outputs.version }}
+      CANDIDATE_SHA: ${{ needs.plan.outputs.source_sha }}
+      WORKSPACE_VERSION: ${{ needs.plan.outputs.workspace_version }}
+      RUST_MIN_STACK: "4194304"
+
+    steps:
+      - name: Check out workflow
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Pin the latest published Stable
+        id: stable
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/rc_release.py pin-upgrade-inputs \
+            --version "$CANDIDATE_VERSION" --source-sha "$CANDIDATE_SHA" \
+            --workspace-version "$WORKSPACE_VERSION" \
+            --output "$RUNNER_TEMP/rc-upgrade/upgrade-inputs.json"
+
+      - name: Download staged candidate build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: marmot-c-linux
+          path: ${{ runner.temp }}/rc-candidate
+
+      - name: Download pinned stable release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STABLE_VERSION: ${{ steps.stable.outputs.stable_version }}
+        run: |
+          set -euo pipefail
+          stable_asset="marmot-c-linux-x86_64-$STABLE_VERSION.zip"
+          gh release download "marmotc-v$STABLE_VERSION" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$stable_asset" --pattern "$stable_asset.sha256" --dir "$RUNNER_TEMP/rc-stable"
+
+      - name: Verify upgrade bundle checksums and manifests
+        env:
+          STABLE_VERSION: ${{ steps.stable.outputs.stable_version }}
+        run: |
+          python3 scripts/rc_release.py verify-upgrade-inputs \
+            --upgrade-inputs "$RUNNER_TEMP/rc-upgrade/upgrade-inputs.json" \
+            --stable-bundle "$RUNNER_TEMP/rc-stable/marmot-c-linux-x86_64-$STABLE_VERSION.zip" \
+            --candidate-bundle "$RUNNER_TEMP/rc-candidate/marmot-c-linux-x86_64-$CANDIDATE_VERSION.zip"
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Build loopback conformance relay
+        run: cargo build --locked -p convergence-campaign-runner --bin cgka-conformance-relay
+
+      - name: Install isolated Python dependencies
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/rc-upgrade-venv"
+          "$RUNNER_TEMP/rc-upgrade-venv/bin/python" -m pip install websockets==15.0.1 nostr-sdk==0.44.0
+
+      - name: Run stable-to-candidate upgrade scenarios
+        id: upgrade
+        env:
+          STABLE_VERSION: ${{ steps.stable.outputs.stable_version }}
+          STABLE_SHA: ${{ steps.stable.outputs.stable_sha }}
+        run: |
+          "$RUNNER_TEMP/rc-upgrade-venv/bin/python" scripts/rc-upgrade/run.py \
+            --stable-bundle "$RUNNER_TEMP/rc-stable/marmot-c-linux-x86_64-$STABLE_VERSION.zip" \
+            --candidate-bundle "$RUNNER_TEMP/rc-candidate/marmot-c-linux-x86_64-$CANDIDATE_VERSION.zip" \
+            --relay-bin "$GITHUB_WORKSPACE/target/debug/cgka-conformance-relay" \
+            --stable-sha "$STABLE_SHA" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --evidence "$RUNNER_TEMP/rc-upgrade/rc-upgrade-evidence.json"
+
+      - name: Upload sanitized upgrade verdict
+        if: success() || steps.upgrade.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: rc-upgrade-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/rc-upgrade/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   publish:
     name: Publish SemVer RC and rc-meta
-    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc]
-    # Runs ONLY when simulator-nightly, convergence-hardening, AND both track builds succeeded.
+    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, stable-upgrade]
     if: >-
       success() && !inputs.build_only && !inputs.dry_run &&
       needs.lane.outputs.lane_free == 'true' &&
       needs.simulator-nightly.result == 'success' &&
       needs.convergence-hardening.result == 'success' &&
       needs.marmotkit.result == 'success' &&
-      needs.marmotc.result == 'success'
+      needs.marmotc.result == 'success' &&
+      needs.stable-upgrade.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -234,6 +329,12 @@ jobs:
           name: rc-plan-${{ needs.plan.outputs.version }}
           path: ${{ runner.temp }}/rc-plan
 
+      - name: Download upgrade verdict
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: rc-upgrade-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/rc-upgrade
+
       - name: Publish the RC pre-releases and update rc-meta
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
@@ -244,16 +345,18 @@ jobs:
           python3 scripts/rc_release.py publish \
             --version "$VERSION" \
             --source-sha "$SOURCE_SHA" \
+            --upgrade-inputs "$RUNNER_TEMP/rc-upgrade/upgrade-inputs.json" \
+            --upgrade-evidence "$RUNNER_TEMP/rc-upgrade/rc-upgrade-evidence.json" \
             --impact-report "$RUNNER_TEMP/rc-plan/impact_report.json" \
             --signature-delta "$RUNNER_TEMP/rc-plan/signature_delta.json" \
             --integration-notes "$RUNNER_TEMP/rc-plan/integration-notes.md"
 
   cleanup-drafts:
     name: Drop unpublished RC drafts on failure
-    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, publish]
+    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, stable-upgrade, publish]
     # Run ONLY when publish was skipped (build or gate failed before publish started).
     # If publish itself started and failed mid-way, preserve remaining drafts so re-running
-    # publish resumes atomically without rebuilding.
+    # publish resumes without rebuilding. After draft cleanup, start a new workflow run.
     if: >-
       always() && !inputs.build_only && !inputs.dry_run &&
       needs.plan.outputs.version != '' &&
@@ -306,7 +409,7 @@ jobs:
 
   report:
     name: Report scheduled RC failure
-    needs: [plan, simulator-nightly, convergence-hardening, lane, marmotkit, marmotc, publish, cleanup-drafts, retention]
+    needs: [plan, simulator-nightly, convergence-hardening, lane, marmotkit, marmotc, stable-upgrade, publish, cleanup-drafts, retention]
     # Skipped days (unchanged canary tip, non-dev version, busy lane) exit 0, so only real
     # failures get here. Cancelled runs report nothing; timed-out jobs report as cancelled.
     if: github.event_name == 'schedule' && !cancelled() && (failure() || contains(needs.*.result, 'cancelled'))
