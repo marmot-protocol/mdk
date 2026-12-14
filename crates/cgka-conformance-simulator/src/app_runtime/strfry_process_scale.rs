@@ -56,6 +56,7 @@ async fn launch(root: PathBuf, relay: &str, create_identity: bool) -> Participan
                 post_quantum: None,
                 classical: false,
                 create_identity,
+                import_nsec: None,
             })
             .unwrap(),
         )

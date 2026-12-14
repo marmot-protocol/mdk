@@ -51,6 +51,7 @@ impl WireError {
             "account_session_busy" => AppError::AccountSessionBusy,
             "runtime_busy" => AppError::RuntimeBusy,
             "unknown_group" => AppError::UnknownGroup(String::new()),
+            "peer_pq_key_unconfirmed" => AppError::PeerPqKeyUnconfirmed,
             _ => AppError::Io(std::io::Error::other(self)),
         }
     }

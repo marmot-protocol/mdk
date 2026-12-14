@@ -96,6 +96,7 @@ impl NodeClient {
                 relay_urls,
                 blossom_endpoints,
                 relay_max_event_bytes: None,
+                import_nsec: None,
             })
             .await
         {

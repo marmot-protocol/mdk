@@ -16,8 +16,9 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::node_protocol::{
-    NODE_OBSERVATION_SCHEMA_VERSION, NODE_PROTOCOL_VERSION, NodeCommandV1, NodeErrorV1,
-    NodeFailureCapsuleV1, NodeObservationV1, NodeRequestV1, NodeResponseBodyV1, NodeResponseV1,
+    DeviceLinkSnapshotV1, LinkedDeviceV1, NODE_OBSERVATION_SCHEMA_VERSION, NODE_PROTOCOL_VERSION,
+    NodeCommandV1, NodeErrorV1, NodeFailureCapsuleV1, NodeObservationV1, NodeRequestV1,
+    NodeResponseBodyV1, NodeResponseV1,
 };
 use crate::relay_control::{RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionEvents};
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
     SubjectCapability, SubjectDescriptor, SubjectFailureCategory, SubjectOutboundOutcome,
     TraceExpectation, canonical_scenario_ir_sha256, compile_scenario, preflight_compiled_scenario,
 };
+use nostr::prelude::{Keys as NostrKeys, ToBech32 as _};
 
 pub const PROCESS_SCENARIO_REPORT_SCHEMA_VERSION: &str = "1";
 const NODE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -330,6 +332,9 @@ pub struct ProcessOrchestrator {
     relay_urls: BTreeMap<String, String>,
     nodes: BTreeMap<String, NodeProcess>,
     account_ids: BTreeMap<String, String>,
+    /// Ephemeral `nsec` per client for topology accounts shared by multiple
+    /// device processes. Used only on initial launch; restarts reopen disk state.
+    shared_account_nsecs: BTreeMap<String, String>,
     processes: BTreeMap<String, String>,
     process_relays: BTreeMap<String, Vec<String>>,
     groups: BTreeMap<String, String>,
@@ -514,6 +519,25 @@ impl ProcessOrchestrator {
             .iter()
             .map(|process| (process.id.clone(), process.relays.clone()))
             .collect::<BTreeMap<_, _>>();
+        let mut devices_per_account: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for device in &compiled.topology.devices {
+            devices_per_account
+                .entry(device.account.as_str())
+                .or_default()
+                .push(device.client.as_str());
+        }
+        let mut shared_account_nsecs = BTreeMap::new();
+        for clients_in_account in devices_per_account.values() {
+            if clients_in_account.len() > 1 {
+                let nsec = NostrKeys::generate()
+                    .secret_key()
+                    .to_bech32()
+                    .map_err(environment_error)?;
+                for client in clients_in_account {
+                    shared_account_nsecs.insert((*client).to_owned(), nsec.clone());
+                }
+            }
+        }
         let clients = compiled.clients.clone();
 
         let (blossom_server, blossom_endpoints) =
@@ -537,6 +561,7 @@ impl ProcessOrchestrator {
             relay_urls,
             nodes: BTreeMap::new(),
             account_ids: BTreeMap::new(),
+            shared_account_nsecs,
             processes,
             process_relays,
             groups: BTreeMap::new(),
@@ -620,6 +645,301 @@ impl ProcessOrchestrator {
             .iter()
             .map(|(label, node)| (label.clone(), node.root.clone()))
             .collect()
+    }
+
+    pub fn account_id(&self, client: &str) -> Result<&str, ProcessOrchestratorError> {
+        self.account_ids
+            .get(client)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                ProcessOrchestratorError::new("unknown_participant", "account alias is missing")
+            })
+    }
+
+    /// Complete real device pairing between two OS node processes sharing an
+    /// account, verifying matching 7-emoji codes and waiting for both devices
+    /// to report each other as active in `linked_devices`.
+    pub async fn link_devices(
+        &mut self,
+        existing: &str,
+        new_device: &str,
+        label: &str,
+        budget: Duration,
+    ) -> Result<(), ProcessOrchestratorError> {
+        let pair = vec![existing.to_owned(), new_device.to_owned()];
+        let deadline = tokio::time::Instant::now() + budget;
+        self.device_link_command(
+            new_device,
+            NodeCommandV1::StartDeviceLink {
+                action_id: "start_device_link".into(),
+            },
+        )
+        .await?;
+        let prompt_id = loop {
+            self.catch_up(&pair, "device_link_compare", false)
+                .await
+                .map_err(process_action_error)?;
+            let existing_snap = self
+                .device_link_command(
+                    existing,
+                    NodeCommandV1::DeviceLinkSnapshot {
+                        action_id: "device_link_snapshot".into(),
+                    },
+                )
+                .await?;
+            let new_snap = self
+                .device_link_command(
+                    new_device,
+                    NodeCommandV1::DeviceLinkSnapshot {
+                        action_id: "device_link_snapshot".into(),
+                    },
+                )
+                .await?;
+            let comparing_prompt = existing_snap
+                .prompts
+                .iter()
+                .find(|prompt| prompt.state == "comparing" && prompt.code.is_some());
+            if let (Some(prompt), Some(new_code)) =
+                (comparing_prompt, new_snap.new_device_code.as_ref())
+                && new_snap.new_device_state.as_deref() == Some("comparing")
+            {
+                let prompt_code = prompt.code.as_ref().expect("checked is_some");
+                if prompt_code != new_code || prompt_code.len() != 7 {
+                    return Err(ProcessOrchestratorError::new(
+                        "device_link_code_mismatch",
+                        "pairing comparison codes did not match across node processes",
+                    ));
+                }
+                break prompt.prompt_id.clone();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ProcessOrchestratorError::new(
+                    "device_link_compare_timeout",
+                    "node processes did not reach Comparing state before deadline",
+                ));
+            }
+            tokio::time::sleep(PROCESS_QUIESCENCE_POLL).await;
+        };
+        self.device_link_command(
+            existing,
+            NodeCommandV1::LinkDevice {
+                action_id: "link_device".into(),
+                prompt_id: prompt_id.clone(),
+                label: label.to_owned(),
+                add_to_all_chats: true,
+                bring_history: true,
+            },
+        )
+        .await?;
+        self.device_link_command(
+            new_device,
+            NodeCommandV1::ConfirmDeviceLinkMatch {
+                action_id: "confirm_device_link_match".into(),
+            },
+        )
+        .await?;
+        let new_slot = self
+            .device_security_status(new_device)
+            .await?
+            .key_package_slots
+            .first()
+            .and_then(|slot| slot.slot_id_hex.clone())
+            .ok_or_else(|| {
+                ProcessOrchestratorError::new(
+                    "missing_primary_slot",
+                    "new device process has no primary KeyPackage slot",
+                )
+            })?;
+        let existing_slot = self
+            .device_security_status(existing)
+            .await?
+            .key_package_slots
+            .first()
+            .and_then(|slot| slot.slot_id_hex.clone())
+            .ok_or_else(|| {
+                ProcessOrchestratorError::new(
+                    "missing_primary_slot",
+                    "existing device process has no primary KeyPackage slot",
+                )
+            })?;
+        loop {
+            self.catch_up(&pair, "device_link_settle", false)
+                .await
+                .map_err(process_action_error)?;
+            self.run_due_maintenance(&pair).await?;
+            self.catch_up(&pair, "device_link_settle", false)
+                .await
+                .map_err(process_action_error)?;
+            let existing_devices = self.linked_devices(existing).await?;
+            let new_devices = self.linked_devices(new_device).await?;
+            let existing_has_new = existing_devices
+                .iter()
+                .any(|d| d.slot_id_hex == new_slot && d.status == "active");
+            let new_has_existing = new_devices
+                .iter()
+                .any(|d| d.slot_id_hex == existing_slot && d.status == "active");
+            let prompt_linked = self
+                .device_link_command(
+                    existing,
+                    NodeCommandV1::DeviceLinkSnapshot {
+                        action_id: "device_link_snapshot".into(),
+                    },
+                )
+                .await?
+                .prompts
+                .iter()
+                .any(|p| p.prompt_id == prompt_id && p.state == "linked");
+            if existing_has_new && new_has_existing && prompt_linked {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ProcessOrchestratorError::new(
+                    "device_link_settle_timeout",
+                    "linked device processes did not settle before deadline",
+                ));
+            }
+            tokio::time::sleep(PROCESS_QUIESCENCE_POLL).await;
+        }
+    }
+
+    pub async fn linked_devices(
+        &mut self,
+        client: &str,
+    ) -> Result<Vec<LinkedDeviceV1>, ProcessOrchestratorError> {
+        match self
+            .send(
+                client,
+                NodeCommandV1::LinkedDevices {
+                    action_id: "linked_devices".into(),
+                },
+            )
+            .await
+            .map_err(process_action_error)?
+        {
+            NodeResponseBodyV1::LinkedDevices { devices, .. } => Ok(devices),
+            body => Err(process_action_error((
+                Some(client.into()),
+                unexpected_response(body),
+            ))),
+        }
+    }
+
+    pub async fn remove_linked_device(
+        &mut self,
+        client: &str,
+        slot_id_hex: &str,
+    ) -> Result<(), ProcessOrchestratorError> {
+        self.expect_ack(
+            client,
+            NodeCommandV1::RemoveLinkedDevice {
+                action_id: "remove_linked_device".into(),
+                slot_id_hex: slot_id_hex.to_owned(),
+            },
+        )
+        .await
+        .map_err(process_action_error)
+    }
+
+    pub async fn device_security_status(
+        &mut self,
+        client: &str,
+    ) -> Result<marmot_app::DeviceSecurityStatus, ProcessOrchestratorError> {
+        match self
+            .send(
+                client,
+                NodeCommandV1::DeviceSecurityStatus {
+                    action_id: "device_security_status".into(),
+                },
+            )
+            .await
+            .map_err(process_action_error)?
+        {
+            NodeResponseBodyV1::DeviceSecurityStatus { status, .. } => Ok(*status),
+            body => Err(process_action_error((
+                Some(client.into()),
+                unexpected_response(body),
+            ))),
+        }
+    }
+
+    pub async fn run_due_maintenance(
+        &mut self,
+        clients: &[String],
+    ) -> Result<(), ProcessOrchestratorError> {
+        for client in clients {
+            if self.nodes.contains_key(client) {
+                self.expect_ack(
+                    client,
+                    NodeCommandV1::RunDueMaintenance {
+                        action_id: "run_due_maintenance".into(),
+                    },
+                )
+                .await
+                .map_err(process_action_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn catch_up_participants(
+        &mut self,
+        clients: &[String],
+    ) -> Result<(), ProcessOrchestratorError> {
+        let running = clients
+            .iter()
+            .filter(|client| self.nodes.contains_key(*client))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.catch_up(&running, "catch_up_participants", false)
+            .await
+            .map_err(process_action_error)
+    }
+
+    pub async fn observe_participants(
+        &mut self,
+        clients: &[String],
+    ) -> Result<Vec<NodeObservationV1>, ProcessOrchestratorError> {
+        self.observe(clients, "observe_participants")
+            .await
+            .map_err(process_action_error)
+    }
+
+    pub async fn send_application_message(
+        &mut self,
+        sender: &str,
+        group: &str,
+        payload: &str,
+    ) -> Result<(), ProcessOrchestratorError> {
+        self.select_group(sender, group)
+            .await
+            .map_err(process_action_error)?;
+        self.expect_ack(
+            sender,
+            NodeCommandV1::SendApplication {
+                action_id: "send_application_message".into(),
+                payload: payload.to_owned(),
+            },
+        )
+        .await
+        .map_err(process_action_error)
+    }
+
+    async fn device_link_command(
+        &mut self,
+        client: &str,
+        command: NodeCommandV1,
+    ) -> Result<DeviceLinkSnapshotV1, ProcessOrchestratorError> {
+        match self
+            .send(client, command)
+            .await
+            .map_err(process_action_error)?
+        {
+            NodeResponseBodyV1::DeviceLink { snapshot, .. } => Ok(snapshot),
+            body => Err(process_action_error((
+                Some(client.into()),
+                unexpected_response(body),
+            ))),
+        }
     }
 
     pub async fn run(&mut self) -> Result<ProcessScenarioReportV1, ProcessOrchestratorError> {
@@ -759,6 +1079,7 @@ impl ProcessOrchestrator {
         // the action's relays holds the known publication count, so a delayed
         // Welcome cannot be omitted from this action or counted by the next.
         let deadline = tokio::time::Instant::now() + RELAY_ACTION_PUBLICATION_TIMEOUT;
+        let has_shared_accounts = self.has_shared_accounts();
         let action_tokens = loop {
             let mut admitted = BTreeSet::new();
             for (control, before) in &controls {
@@ -771,7 +1092,8 @@ impl ProcessOrchestrator {
                         .filter(|token| !self.attributed_relay_publications.contains(token)),
                 );
             }
-            if expected_tokens.len() == expected_publications
+            if !has_shared_accounts
+                && expected_tokens.len() == expected_publications
                 && !admitted.is_subset(&expected_tokens)
             {
                 return Err(ProcessOrchestratorError::new(
@@ -779,10 +1101,13 @@ impl ProcessOrchestrator {
                     "a retained relay event admitted after the action cursor was not published by that action",
                 ));
             }
-            if admitted.len() == expected_publications && expected_tokens.is_subset(&admitted) {
+            if (admitted.len() == expected_publications
+                || (has_shared_accounts && admitted.len() >= expected_publications))
+                && expected_tokens.is_subset(&admitted)
+            {
                 break admitted;
             }
-            if admitted.len() > expected_publications {
+            if !has_shared_accounts && admitted.len() > expected_publications {
                 return Err(ProcessOrchestratorError::new(
                     "relay_action_publication_count_mismatch",
                     "the process action published more retained relay events than expected",
@@ -890,6 +1215,7 @@ impl ProcessOrchestrator {
                 ..
             } => {
                 let members = self.account_ids(invitees).map_err(orchestrator_failure)?;
+                let invited_member_count = members.len();
                 let default_admins;
                 let admin_labels = match initial_admins {
                     Some(admins) => admins,
@@ -932,7 +1258,7 @@ impl ProcessOrchestrator {
                         action_id,
                         relay_cursors,
                         true,
-                        invitees.len() + admin_publications,
+                        invited_member_count + admin_publications,
                         &message_ids,
                     )
                     .await
@@ -1195,6 +1521,10 @@ impl ProcessOrchestrator {
             ScenarioStep::DeliverAll => {
                 let labels = self.running_labels();
                 self.catch_up(&labels, action_id, false).await?;
+                if self.has_shared_accounts() {
+                    self.run_due_maintenance_action(&labels, action_id).await?;
+                    self.catch_up(&labels, action_id, false).await?;
+                }
                 Ok((labels, ProcessActionStatusV1::Completed))
             }
             ScenarioStep::Tick { clients } => {
@@ -1481,6 +1811,11 @@ impl ProcessOrchestrator {
             next_request: 0,
         };
         let relay_urls = self.relay_urls_for_client(client)?;
+        let import_nsec = if self.account_ids.contains_key(client) {
+            None
+        } else {
+            self.shared_account_nsecs.get(client).cloned()
+        };
         let response = node
             .send(NodeCommandV1::Initialize {
                 participant: client.into(),
@@ -1488,6 +1823,7 @@ impl ProcessOrchestrator {
                 relay_urls,
                 blossom_endpoints: self.blossom_endpoints.clone(),
                 relay_max_event_bytes: self.node_launch.relay_max_event_bytes,
+                import_nsec,
             })
             .await?;
         let account_id = match response {
@@ -1582,14 +1918,21 @@ impl ProcessOrchestrator {
     }
 
     fn account_ids(&self, labels: &[String]) -> Result<Vec<String>, ProcessOrchestratorError> {
-        labels
-            .iter()
-            .map(|label| {
-                self.account_ids.get(label).cloned().ok_or_else(|| {
-                    ProcessOrchestratorError::new("unknown_participant", "account alias is missing")
-                })
-            })
-            .collect()
+        let mut seen = BTreeSet::new();
+        let mut accounts = Vec::with_capacity(labels.len());
+        for label in labels {
+            let account = self.account_ids.get(label).cloned().ok_or_else(|| {
+                ProcessOrchestratorError::new("unknown_participant", "account alias is missing")
+            })?;
+            if seen.insert(account.clone()) {
+                accounts.push(account);
+            }
+        }
+        Ok(accounts)
+    }
+
+    fn has_shared_accounts(&self) -> bool {
+        self.account_ids.values().collect::<BTreeSet<_>>().len() < self.account_ids.len()
     }
 
     async fn select_group(
@@ -1787,15 +2130,44 @@ impl ProcessOrchestrator {
         Ok(observations)
     }
 
+    async fn run_due_maintenance_action(
+        &mut self,
+        clients: &[String],
+        action_id: &str,
+    ) -> Result<(), (Option<String>, NodeErrorV1)> {
+        for client in clients {
+            self.expect_ack(
+                client,
+                NodeCommandV1::RunDueMaintenance {
+                    action_id: action_id.into(),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn await_quiescence(
         &mut self,
         clients: &[String],
         action_id: &str,
         max_iterations: u32,
     ) -> Result<Vec<NodeObservationV1>, (Option<String>, NodeErrorV1)> {
+        let has_shared_accounts = self.has_shared_accounts();
         for _ in 0..max_iterations.max(1) {
             self.catch_up(clients, action_id, false).await?;
-            let observations = self.observe(clients, action_id).await?;
+            if has_shared_accounts {
+                self.run_due_maintenance_action(clients, action_id).await?;
+                self.catch_up(clients, action_id, false).await?;
+            }
+            let observations = match self.observe(clients, action_id).await {
+                Ok(observations) => observations,
+                Err((_, ref error)) if has_shared_accounts && error.code == "unknown_group" => {
+                    tokio::time::sleep(PROCESS_QUIESCENCE_POLL).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let commitments = observations
                 .iter()
                 .map(|observation| observation.protocol.state_commitment_sha256.as_str())
@@ -2353,6 +2725,7 @@ mod tests {
             relay_urls: BTreeMap::new(),
             nodes: BTreeMap::from([("alice".into(), node)]),
             account_ids: BTreeMap::new(),
+            shared_account_nsecs: BTreeMap::new(),
             processes: BTreeMap::new(),
             process_relays: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -2652,6 +3025,7 @@ mod tests {
             relay_urls: BTreeMap::new(),
             nodes: BTreeMap::new(),
             account_ids: BTreeMap::new(),
+            shared_account_nsecs: BTreeMap::new(),
             processes: BTreeMap::new(),
             process_relays: BTreeMap::new(),
             groups: BTreeMap::new(),

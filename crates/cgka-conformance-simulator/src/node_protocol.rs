@@ -53,6 +53,194 @@ impl NodeRequestV1 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLinkPromptV1 {
+    pub prompt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id_hex: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLinkSnapshotV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_device_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_device_code: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<DeviceLinkPromptV1>,
+}
+
+fn device_link_end_reason_label(reason: marmot_app::DeviceLinkEndReason) -> &'static str {
+    use marmot_app::DeviceLinkEndReason;
+    match reason {
+        DeviceLinkEndReason::Cancelled => "cancelled",
+        DeviceLinkEndReason::CancelledElsewhere => "cancelled_elsewhere",
+        DeviceLinkEndReason::CodesDiffer => "codes_differ",
+        DeviceLinkEndReason::VerificationFailed => "verification_failed",
+        DeviceLinkEndReason::TimedOut => "timed_out",
+        DeviceLinkEndReason::AnsweredElsewhere => "answered_elsewhere",
+        DeviceLinkEndReason::CannotLink => "cannot_link",
+        DeviceLinkEndReason::UpdateOtherDevice => "update_other_device",
+        DeviceLinkEndReason::Rejected => "rejected",
+        DeviceLinkEndReason::LinkFailed => "link_failed",
+    }
+}
+
+impl From<&marmot_app::DeviceLinkSnapshot> for DeviceLinkSnapshotV1 {
+    fn from(snapshot: &marmot_app::DeviceLinkSnapshot) -> Self {
+        use marmot_app::{DeviceLinkPromptState, NewDeviceLinkState};
+        let (new_device_state, new_device_code) = match snapshot.new_device.as_ref() {
+            None => (None, None),
+            Some(NewDeviceLinkState::WaitingForAnswer) => (Some("waiting_for_answer".into()), None),
+            Some(NewDeviceLinkState::Comparing { code }) => (
+                Some("comparing".into()),
+                Some(code.iter().map(|e| e.emoji.clone()).collect()),
+            ),
+            Some(NewDeviceLinkState::WaitingForOtherDevice) => {
+                (Some("waiting_for_other_device".into()), None)
+            }
+            Some(NewDeviceLinkState::Joining) => (Some("joining".into()), None),
+            Some(NewDeviceLinkState::Linked) => (Some("linked".into()), None),
+            Some(NewDeviceLinkState::Ended { reason }) => (
+                Some(format!("ended:{}", device_link_end_reason_label(*reason))),
+                None,
+            ),
+        };
+        let prompts = snapshot
+            .prompts
+            .iter()
+            .map(|prompt| {
+                let (state, code) = match &prompt.state {
+                    DeviceLinkPromptState::Preparing => ("preparing".into(), None),
+                    DeviceLinkPromptState::Comparing { code } => (
+                        "comparing".into(),
+                        Some(code.iter().map(|e| e.emoji.clone()).collect()),
+                    ),
+                    DeviceLinkPromptState::CompetingRequests => ("competing_requests".into(), None),
+                    DeviceLinkPromptState::RateLimited { .. } => ("rate_limited".into(), None),
+                    DeviceLinkPromptState::CannotLink { .. } => ("cannot_link".into(), None),
+                    DeviceLinkPromptState::UpdateNewDevice => ("update_new_device".into(), None),
+                    DeviceLinkPromptState::UpdateThisDevice => ("update_this_device".into(), None),
+                    DeviceLinkPromptState::TooManyDevices => ("too_many_devices".into(), None),
+                    DeviceLinkPromptState::Linking => ("linking".into(), None),
+                    DeviceLinkPromptState::Linked => ("linked".into(), None),
+                    DeviceLinkPromptState::AddedElsewhere { .. } => {
+                        ("added_elsewhere".into(), None)
+                    }
+                    DeviceLinkPromptState::Ended { reason } => (
+                        format!("ended:{}", device_link_end_reason_label(*reason)),
+                        None,
+                    ),
+                };
+                DeviceLinkPromptV1 {
+                    prompt_id: prompt.prompt_id.clone(),
+                    slot_id_hex: prompt.slot_id_hex.clone(),
+                    state,
+                    code,
+                }
+            })
+            .collect();
+        Self {
+            new_device_state,
+            new_device_code,
+            prompts,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedDeviceV1 {
+    pub slot_id_hex: String,
+    pub is_this_device: bool,
+    pub label: String,
+    pub linked_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_by_slot_id_hex: Option<String>,
+    pub status: String,
+    pub add_to_all_chats: bool,
+    pub bring_history: bool,
+    pub removal_pending: bool,
+}
+
+impl From<&marmot_app::LinkedDevice> for LinkedDeviceV1 {
+    fn from(device: &marmot_app::LinkedDevice) -> Self {
+        use marmot_app::LinkedDeviceStatus;
+        let status = match device.status {
+            LinkedDeviceStatus::Active => "active",
+            LinkedDeviceStatus::Inactive => "inactive",
+            LinkedDeviceStatus::Leaving => "leaving",
+            LinkedDeviceStatus::Moved => "moved",
+        };
+        Self {
+            slot_id_hex: device.slot_id_hex.clone(),
+            is_this_device: device.is_this_device,
+            label: device.label.clone(),
+            linked_at: device.linked_at,
+            linked_by_slot_id_hex: device.linked_by_slot_id_hex.clone(),
+            status: status.into(),
+            add_to_all_chats: device.add_to_all_chats,
+            bring_history: device.bring_history,
+            removal_pending: device.removal_pending,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrecognizedSignInV1 {
+    pub slot_id_hex: String,
+    pub before_this_device: bool,
+    pub signed_in: bool,
+    pub state: String,
+    pub other_pq_key: bool,
+}
+
+impl From<&marmot_app::UnrecognizedSignIn> for UnrecognizedSignInV1 {
+    fn from(sign_in: &marmot_app::UnrecognizedSignIn) -> Self {
+        use marmot_app::UnrecognizedSignInState;
+        let state = match &sign_in.state {
+            UnrecognizedSignInState::Prompt => "prompt",
+            UnrecognizedSignInState::NotNow => "not_now",
+            UnrecognizedSignInState::LinkedElsewhere { .. } => "linked_elsewhere",
+            UnrecognizedSignInState::RejectedElsewhere => "rejected_elsewhere",
+        };
+        Self {
+            slot_id_hex: sign_in.slot_id_hex.clone(),
+            before_this_device: sign_in.before_this_device,
+            signed_in: sign_in.signed_in,
+            state: state.into(),
+            other_pq_key: sign_in.other_pq_key,
+        }
+    }
+}
+
+/// Deterministically maps each public account id to a scenario-level label.
+///
+/// Single-device accounts keep their sole participant label (preserving all
+/// single-device projections unchanged). Multi-device accounts map to their
+/// sorted participant labels joined by `+` so every node and adapter produces
+/// identical public protocol projections and state commitments.
+pub(crate) fn canonical_account_labels(
+    accounts_by_participant: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut participants_by_account: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (label, account) in accounts_by_participant {
+        participants_by_account
+            .entry(account.as_str())
+            .or_default()
+            .push(label.as_str());
+    }
+    participants_by_account
+        .into_iter()
+        .map(|(account, mut labels)| {
+            labels.sort_unstable();
+            (account.to_owned(), labels.join("+"))
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeCommandV1 {
     Initialize {
@@ -63,6 +251,11 @@ pub enum NodeCommandV1 {
         blossom_endpoints: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay_max_event_bytes: Option<u64>,
+        /// Optional Nostr secret key (`nsec1...` or hex) to sign this device
+        /// into an account shared with sibling participant nodes. Ignored when
+        /// `root` already holds a local identity (e.g. on process restart).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        import_nsec: Option<String>,
     },
     ConfigurePeers {
         accounts_by_participant: BTreeMap<String, String>,
@@ -128,6 +321,32 @@ pub enum NodeCommandV1 {
     RunDueMaintenance {
         action_id: String,
     },
+    StartDeviceLink {
+        action_id: String,
+    },
+    DeviceLinkSnapshot {
+        action_id: String,
+    },
+    LinkDevice {
+        action_id: String,
+        prompt_id: String,
+        label: String,
+        add_to_all_chats: bool,
+        bring_history: bool,
+    },
+    ConfirmDeviceLinkMatch {
+        action_id: String,
+    },
+    LinkedDevices {
+        action_id: String,
+    },
+    RemoveLinkedDevice {
+        action_id: String,
+        slot_id_hex: String,
+    },
+    DeviceSecurityStatus {
+        action_id: String,
+    },
     Barrier {
         action_id: String,
         barrier: String,
@@ -162,6 +381,18 @@ pub enum NodeResponseBodyV1 {
     Observation {
         action_id: String,
         observation: Box<NodeObservationV1>,
+    },
+    DeviceLink {
+        action_id: String,
+        snapshot: DeviceLinkSnapshotV1,
+    },
+    LinkedDevices {
+        action_id: String,
+        devices: Vec<LinkedDeviceV1>,
+    },
+    DeviceSecurityStatus {
+        action_id: String,
+        status: Box<marmot_app::DeviceSecurityStatus>,
     },
     BarrierReady {
         action_id: String,
@@ -423,6 +654,7 @@ impl NodeServer {
                 relay_urls,
                 blossom_endpoints,
                 relay_max_event_bytes,
+                import_nsec,
             } => {
                 self.initialize(
                     participant,
@@ -430,6 +662,7 @@ impl NodeServer {
                     relay_urls,
                     blossom_endpoints,
                     relay_max_event_bytes,
+                    import_nsec,
                 )
                 .await
             }
@@ -448,6 +681,7 @@ impl NodeServer {
         relay_urls: Vec<String>,
         blossom_endpoints: Vec<String>,
         relay_max_event_bytes: Option<u64>,
+        import_nsec: Option<String>,
     ) -> Result<NodeResponseBodyV1, NodeErrorV1> {
         if self.state.is_some() {
             return Err(protocol_error(
@@ -510,18 +744,34 @@ impl NodeServer {
                 .cloned()
                 .map(TransportEndpoint::from)
                 .collect::<Vec<_>>();
-            runtime
-                .create_identity(AccountSetupRequest {
-                    default_relays: endpoints.clone(),
-                    bootstrap_relays: endpoints,
-                    publish_missing_relay_lists: true,
-                    publish_initial_key_package: true,
-                    ..AccountSetupRequest::default()
-                })
-                .await
-                .map_err(app_node_error)?
-                .account
-                .account_id_hex
+            if let Some(nsec) = import_nsec {
+                runtime
+                    .create_or_import_account(AccountSetupRequest {
+                        import_nsec: Some(nsec.into()),
+                        default_relays: endpoints.clone(),
+                        bootstrap_relays: endpoints,
+                        publish_missing_relay_lists: true,
+                        publish_initial_key_package: true,
+                        ..AccountSetupRequest::default()
+                    })
+                    .await
+                    .map_err(app_node_error)?
+                    .account
+                    .account_id_hex
+            } else {
+                runtime
+                    .create_identity(AccountSetupRequest {
+                        default_relays: endpoints.clone(),
+                        bootstrap_relays: endpoints,
+                        publish_missing_relay_lists: true,
+                        publish_initial_key_package: true,
+                        ..AccountSetupRequest::default()
+                    })
+                    .await
+                    .map_err(app_node_error)?
+                    .account
+                    .account_id_hex
+            }
         };
         let events = runtime.subscribe();
         self.state = Some(NodeRuntimeState {
@@ -555,17 +805,6 @@ impl NodeServer {
             NodeCommandV1::ConfigurePeers {
                 accounts_by_participant,
             } => {
-                if accounts_by_participant
-                    .values()
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    != accounts_by_participant.len()
-                {
-                    return Err(protocol_error(
-                        "duplicate_peer_account",
-                        "peer account aliases must be one-to-one",
-                    ));
-                }
                 state.accounts_by_participant = accounts_by_participant;
                 Ok(ack("configure_peers", 0, None))
             }
@@ -771,6 +1010,97 @@ impl NodeServer {
                     .map_err(app_node_error)?;
                 Ok(ack(action_id, 0, None))
             }
+            NodeCommandV1::StartDeviceLink { action_id } => {
+                let snapshot = state
+                    .runtime
+                    .start_device_link(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::DeviceLinkSnapshot { action_id } => {
+                let snapshot = state
+                    .runtime
+                    .device_link_snapshot(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::LinkDevice {
+                action_id,
+                prompt_id,
+                label,
+                add_to_all_chats,
+                bring_history,
+            } => {
+                let snapshot = state
+                    .runtime
+                    .link_device(
+                        &state.account_id,
+                        &prompt_id,
+                        marmot_app::DeviceLinkChoices {
+                            label,
+                            add_to_all_chats,
+                            bring_history,
+                        },
+                    )
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::ConfirmDeviceLinkMatch { action_id } => {
+                let snapshot = state
+                    .runtime
+                    .confirm_device_link_match(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::LinkedDevices { action_id } => {
+                let devices = state
+                    .runtime
+                    .linked_devices(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::LinkedDevices {
+                    action_id,
+                    devices: devices.iter().map(LinkedDeviceV1::from).collect(),
+                })
+            }
+            NodeCommandV1::RemoveLinkedDevice {
+                action_id,
+                slot_id_hex,
+            } => {
+                state
+                    .runtime
+                    .remove_linked_device(&state.account_id, slot_id_hex)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(ack(action_id, 0, None))
+            }
+            NodeCommandV1::DeviceSecurityStatus { action_id } => {
+                let status = state
+                    .runtime
+                    .device_security_status(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceSecurityStatus {
+                    action_id,
+                    status: Box::new(status),
+                })
+            }
             NodeCommandV1::Barrier { action_id, barrier } => {
                 Ok(NodeResponseBodyV1::BarrierReady { action_id, barrier })
             }
@@ -946,11 +1276,7 @@ async fn observe_node(state: &mut NodeRuntimeState) -> Result<NodeObservationV1,
         .group_mls_state(&state.account_id, &group_id)
         .await
         .map_err(app_node_error)?;
-    let reverse = state
-        .accounts_by_participant
-        .iter()
-        .map(|(label, account)| (account.as_str(), label.as_str()))
-        .collect::<BTreeMap<_, _>>();
+    let reverse = canonical_account_labels(&state.accounts_by_participant);
     let mut members = state
         .runtime
         .group_members(&state.account_id, &group_id)
@@ -960,7 +1286,7 @@ async fn observe_node(state: &mut NodeRuntimeState) -> Result<NodeObservationV1,
         .map(|member| {
             reverse
                 .get(member.member_id_hex.as_str())
-                .map(|label| (*label).to_owned())
+                .cloned()
                 .unwrap_or_else(|| opaque_public_identity(&member.member_id_hex))
         })
         .collect::<Vec<_>>();
@@ -972,7 +1298,7 @@ async fn observe_node(state: &mut NodeRuntimeState) -> Result<NodeObservationV1,
         .map(|account| {
             reverse
                 .get(account.as_str())
-                .map(|label| (*label).to_owned())
+                .cloned()
                 .unwrap_or_else(|| opaque_public_identity(account))
         })
         .collect::<Vec<_>>();
@@ -1274,6 +1600,10 @@ impl IntoAppNodeError for AppError {
         let retryable = is_retryable_app_error(&self);
         let resource_failure =
             retryable || matches!(&self, AppError::AccountWorkerResponseTimedOut);
+        let expected_refusal = matches!(
+            &self,
+            AppError::PeerPqKeyUnconfirmed | AppError::DeviceGroupRefused(_)
+        );
         let code = match self {
             AppError::AccountSessionBusy => "account_session_busy",
             AppError::AccountWorkerBusy => "account_worker_busy",
@@ -1284,6 +1614,8 @@ impl IntoAppNodeError for AppError {
             AppError::AccountCatchUp(_) => "account_catch_up",
             AppError::Publish(_) => "publish_failed",
             AppError::UnknownGroup(_) => "unknown_group",
+            AppError::PeerPqKeyUnconfirmed => "peer_pq_key_unconfirmed",
+            AppError::DeviceGroupRefused(_) => "device_group_refused",
             _ => "app_runtime_operation_failed",
         };
         let message = match &self {
@@ -1301,6 +1633,8 @@ impl IntoAppNodeError for AppError {
             code: code.into(),
             category: if resource_failure {
                 SubjectFailureCategory::Resource
+            } else if expected_refusal {
+                SubjectFailureCategory::ExpectedRefusal
             } else {
                 SubjectFailureCategory::Environment
             },
@@ -1451,6 +1785,7 @@ mod tests {
                     relay_urls: vec!["ws://127.0.0.1:8080".into()],
                     blossom_endpoints: Vec::new(),
                     relay_max_event_bytes: None,
+                    import_nsec: None,
                 },
             ))
             .await;
@@ -1459,5 +1794,33 @@ mod tests {
             NodeResponseBodyV1::Error(NodeErrorV1 { code, .. })
                 if code == "maintenance_timing_override_unavailable"
         ));
+    }
+
+    #[test]
+    fn canonical_account_labels_preserve_single_device_and_sort_multi_device() {
+        let single = BTreeMap::from([
+            ("alice".into(), "acc_a".into()),
+            ("bob".into(), "acc_b".into()),
+        ]);
+        assert_eq!(
+            canonical_account_labels(&single),
+            BTreeMap::from([
+                ("acc_a".into(), "alice".into()),
+                ("acc_b".into(), "bob".into()),
+            ])
+        );
+
+        let multi = BTreeMap::from([
+            ("alice:phone".into(), "acc_a".into()),
+            ("alice:laptop".into(), "acc_a".into()),
+            ("bob:phone".into(), "acc_b".into()),
+        ]);
+        assert_eq!(
+            canonical_account_labels(&multi),
+            BTreeMap::from([
+                ("acc_a".into(), "alice:laptop+alice:phone".into()),
+                ("acc_b".into(), "bob:phone".into()),
+            ])
+        );
     }
 }
