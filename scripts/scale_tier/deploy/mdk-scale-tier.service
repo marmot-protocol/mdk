@@ -1,0 +1,36 @@
+[Unit]
+Description=MDK Bare-Metal Scale and Process-Kill Tier
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Run directly as the unprivileged `mdk-runner` account: this tier never pushes,
+# signs, or accesses GitHub credentials, so it must never start as `mdk-bot` or
+# load `/srv/mdk/env`.
+User=mdk-runner
+Group=mdk-runner
+UMask=0077
+Slice=mdk-scale-tier.slice
+WorkingDirectory=/srv/mdk/repo
+# Optional runner-only toolchain PATH/CARGO_HOME/RUSTUP_HOME overrides (no secrets).
+EnvironmentFile=-/srv/mdk/scale-tier.env
+StateDirectory=mdk-scale-tier
+StateDirectoryMode=0700
+CacheDirectory=mdk-scale-tier
+CacheDirectoryMode=0700
+PrivateTmp=yes
+LimitMEMLOCK=infinity
+Environment=CARGO_TERM_COLOR=never
+Environment=CARGO_INCREMENTAL=0
+Environment=CARGO_PROFILE_DEV_DEBUG=0
+Environment=CARGO_PROFILE_TEST_DEBUG=0
+Environment=CARGO_PROFILE_RELEASE_LTO=off
+Environment=CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+Environment=CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false
+# Uses its own lock and systemd-managed StateDirectory/CacheDirectory so weekly
+# scale runs never contend with the 30-minute Canary loop or write into /srv/mdk/repo.
+ExecStart=/usr/bin/flock -n %S/mdk-scale-tier/scale-tier.lock /usr/bin/python3 scripts/scale_tier.py --lane default --continue-on-error --cargo-target-dir %C/mdk-scale-tier --out %S/mdk-scale-tier/latest
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=14400
