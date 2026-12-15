@@ -576,7 +576,7 @@ impl Marmot {
         policy: crate::NetworkPolicyFfi,
     ) -> Result<crate::NetworkPolicySaveFfi, MarmotKitError> {
         let policy = marmot_app::NetworkPolicy::try_from(&policy)?;
-        Ok(self.app.set_network_policy(&policy)?.into())
+        Ok(self.runtime.set_network_policy(&policy)?.into())
     }
 
     /// Load this client's saved network policy while it is open, as the free
@@ -584,7 +584,7 @@ impl Marmot {
     /// saved override. Credentials are never returned. `shutdown_and_close`
     /// waits for the storage read, and a load after it starts is refused.
     pub fn load_network_policy(&self) -> Result<Option<crate::NetworkStatusFfi>, MarmotKitError> {
-        Ok(self.app.load_network_policy()?.map(Into::into))
+        Ok(self.runtime.load_network_policy()?.map(Into::into))
     }
 
     /// True once [`Marmot::shutdown_and_close`] has closed the store. A host
@@ -628,16 +628,21 @@ impl Marmot {
         // they belong on the runtime the exports will run on.
         let tokio_handle = tokio_runtime::handle()?;
         let _entered = tokio_handle.enter();
+        // Resolve the installation once: the account home and the app must
+        // name the same directory even if the working directory later moves.
+        let root = marmot_app::PreparedMarmotRoot::prepare(std::path::Path::new(&root_path))?;
         let account_home = match secret_store {
-            Some(store) => marmot_account::AccountHome::open_with_secret_store(&root_path, store),
+            Some(store) => {
+                marmot_account::AccountHome::open_with_secret_store(root.as_path(), store)
+            }
             None => marmot_account::AccountHome::open_with_keychain(
-                &root_path,
+                root.as_path(),
                 config.deployment.keychain_service.clone(),
             )
             .map_err(marmot_app::AppError::from)?,
         };
         let app = MarmotApp::try_with_relays_and_account_home_and_config(
-            &root_path,
+            root.as_path(),
             relay_urls,
             account_home,
             config,
@@ -674,6 +679,62 @@ pub use commands::AttachmentTransferSubscription;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relative root names the directory it resolved to when the client
+    /// opened. Each directory holds a different account, so reading accounts
+    /// from the later working directory would list the wrong one. The test
+    /// moves the process working directory, so it runs in a child process.
+    #[test]
+    fn a_relative_root_keeps_its_accounts_after_a_working_directory_change() {
+        const STEP: &str = "MARMOT_UNIFFI_RELATIVE_ROOT_TEST_DIR";
+        let Some(dir) = std::env::var_os(STEP).map(std::path::PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::a_relative_root_keeps_its_accounts_after_a_working_directory_change",
+                    "--nocapture",
+                ])
+                .env(STEP, dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for (parent, label) in [(&a, "alice"), (&b, "bob")] {
+            let profile = marmot_app::PreparedMarmotRoot::prepare(&parent.join("profile")).unwrap();
+            marmot_account::AccountHome::open(profile.as_path())
+                .create_account(label)
+                .unwrap();
+        }
+        std::env::set_current_dir(&a).unwrap();
+        let marmot = Marmot::open(
+            "profile".to_owned(),
+            Vec::new(),
+            marmot_app::MarmotAppConfig::white_noise(),
+            Some(std::sync::Arc::new(
+                marmot_account::LocalFileSecretStore::new(a.join("profile")),
+            )),
+        )
+        .unwrap();
+        let labels = || {
+            marmot
+                .list_accounts()
+                .unwrap()
+                .into_iter()
+                .map(|account| account.label)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(), ["alice"]);
+        std::env::set_current_dir(&b).unwrap();
+        assert_eq!(labels(), ["alice"]);
+    }
 
     /// Crate-root re-exports are public API for Rust consumers. Each type
     /// named here must stay importable from the root, not only through

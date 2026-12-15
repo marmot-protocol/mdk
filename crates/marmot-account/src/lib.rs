@@ -5,6 +5,9 @@
 //! account-device runtime that drives a session over a transport lives in
 //! `marmot-session`.
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod android_keyring_model;
 mod error;
 mod home;
 mod io;

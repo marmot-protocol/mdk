@@ -5884,3 +5884,107 @@ pub unsafe extern "C" fn marmot_revalidate_chat_list_query_ids(
         }
     })
 }
+
+#[cfg(test)]
+mod network_policy_admission_tests {
+    use super::{marmot_client_load_network_policy, marmot_client_set_network_policy};
+    use crate::MarmotStatus;
+    use crate::network::{MarmotNetworkMode, MarmotNetworkPolicy, MarmotNetworkPolicySave};
+    use marmot_uniffi::{Marmot, MarmotKitError, SecretStore};
+    use std::sync::Arc;
+
+    /// The policy calls never reach the secret store.
+    struct NoSecrets;
+    impl SecretStore for NoSecrets {
+        fn has_secret_for_label(&self, _: String) -> Result<bool, MarmotKitError> {
+            Ok(false)
+        }
+        fn has_secret_for_account_id(&self, _: String) -> Result<bool, MarmotKitError> {
+            Ok(false)
+        }
+        fn write_secret(&self, _: String, _: String, _: String) -> Result<(), MarmotKitError> {
+            unreachable!("network policy tests store no account secret")
+        }
+        fn load_secret(&self, _: String, _: String) -> Result<String, MarmotKitError> {
+            unreachable!("network policy tests store no account secret")
+        }
+        fn remove_secret(&self, _: String, _: String) -> Result<(), MarmotKitError> {
+            unreachable!("network policy tests store no account secret")
+        }
+    }
+
+    fn policy(mode: MarmotNetworkMode) -> MarmotNetworkPolicy {
+        MarmotNetworkPolicy {
+            mode: mode as u32,
+            proxy_endpoint: c"127.0.0.1:9050".as_ptr(),
+            username: c"".as_ptr(),
+            password: c"".as_ptr(),
+            tor_egress: 0,
+        }
+    }
+
+    /// Once shutdown has started, but before storage closes, the client
+    /// methods refuse rather than reach the still-open store, and the saved
+    /// policy is unchanged.
+    #[test]
+    fn client_policy_calls_are_refused_once_shutdown_starts() {
+        let _guard = crate::memory::audit::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let marmot = Marmot::new_with_options(
+            dir.path().to_str().unwrap().into(),
+            Vec::new(),
+            marmot_uniffi::RelayPolicyFfi::PublicOnly,
+            Some(Arc::new(NoSecrets)),
+            marmot_uniffi::marmot_deployment_white_noise(),
+        )
+        .unwrap();
+        let client = crate::MarmotClient { runtime, marmot };
+        let mut saved = MarmotNetworkPolicySave::Installed;
+        assert_eq!(
+            unsafe {
+                marmot_client_set_network_policy(
+                    &client,
+                    &policy(MarmotNetworkMode::Required),
+                    &mut saved,
+                )
+            },
+            MarmotStatus::Ok
+        );
+
+        // Non-terminal shutdown stops admission and leaves storage open: the
+        // window terminal shutdown spends before it closes storage.
+        client.block_on(client.marmot.shutdown());
+        assert!(!client.marmot.storage_is_closed());
+
+        assert_eq!(
+            unsafe {
+                marmot_client_set_network_policy(
+                    &client,
+                    &policy(MarmotNetworkMode::Off),
+                    &mut saved,
+                )
+            },
+            MarmotStatus::RuntimeStopping
+        );
+        let _ = crate::status::take_last_error();
+        let mut loaded = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { marmot_client_load_network_policy(&client, &mut loaded) },
+            MarmotStatus::RuntimeStopping
+        );
+        let _ = crate::status::take_last_error();
+        assert!(loaded.is_null());
+
+        client.block_on(client.marmot.shutdown_and_close()).unwrap();
+        drop(client);
+        let stored = marmot_uniffi::load_network_policy(dir.path().to_str().unwrap().into())
+            .unwrap()
+            .expect("the first save remains");
+        assert_eq!(stored.mode, marmot_uniffi::NetworkModeFfi::Required);
+    }
+}

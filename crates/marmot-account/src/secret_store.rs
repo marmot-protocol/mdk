@@ -422,15 +422,37 @@ impl AccountSecretStore for KeychainSecretStore {
 /// credentials are sealed under this key and stored in the root's own
 /// database, so the keyring holds a single long-lived secret per root rather
 /// than one entry per save.
+///
+/// Every write and delete returns the backend's error. A read back after
+/// either checks only what this process sees. The pinned Android backend
+/// updates its in-memory `SharedPreferences` before writing them to disk and
+/// discards the disk write's result, so on Android a successful write or
+/// delete is not known to have reached storage, and nothing here can detect
+/// that it did not; see [`Self::confirms_persistence`].
+///
+/// On Android each key lives in its own named keyring store, so in its own
+/// `SharedPreferences` file. The backend writes a process's whole cached copy
+/// of a file back on every commit; one file per key keeps a stale copy from
+/// overwriting any other root's key.
 #[derive(Clone, Debug)]
 pub struct NetworkPolicyKeyStore {
     service_name: String,
+    #[cfg(test)]
+    process: Option<std::sync::Arc<crate::android_keyring_model::AndroidKeyringProcess>>,
 }
 
 /// The 32-byte key, zeroed on drop.
 pub type NetworkPolicyKey = Zeroizing<[u8; 32]>;
 
 const NETWORK_POLICY_KEY_PREFIX: &str = "network-policy-key-v1:";
+
+/// What [`NetworkPolicyKeyStore::delete`] writes over a key before deleting
+/// it. Reads treat it as no key.
+const NETWORK_POLICY_KEY_TOMBSTONE: &str = "network-policy-key-deleted-v1";
+
+/// The vendor prefix of `android-native-keyring-store`, whose writes and
+/// deletes report success whether or not they reached disk.
+const UNCONFIRMED_PERSISTENCE_VENDOR: &str = "Android SharedPreferences/KeyStore";
 
 impl NetworkPolicyKeyStore {
     pub fn new(service_name: impl Into<String>) -> AccountHomeResult<Self> {
@@ -439,18 +461,47 @@ impl NetworkPolicyKeyStore {
             return Err(AccountHomeError::EmptySecretStoreService);
         }
         initialize_keyring_store()?;
-        Ok(Self { service_name })
+        Ok(Self {
+            service_name,
+            #[cfg(test)]
+            process: None,
+        })
     }
 
-    /// Write `key` under `key_id`, then read it back: a write the backend did
-    /// not make durably visible fails here rather than at the next load.
+    #[cfg(test)]
+    fn with_process(
+        service_name: &str,
+        process: std::sync::Arc<crate::android_keyring_model::AndroidKeyringProcess>,
+    ) -> Self {
+        Self {
+            service_name: service_name.to_owned(),
+            process: Some(process),
+        }
+    }
+
+    /// Whether this keyring's backend reports a write or delete that did not
+    /// reach storage. False for the Android backend, which reports success
+    /// regardless; then only a later process loading the key confirms a write.
+    #[must_use]
+    pub fn confirms_persistence(&self) -> bool {
+        #[cfg(test)]
+        if let Some(process) = &self.process {
+            return process.confirms_persistence();
+        }
+        keyring_core::get_default_store()
+            .is_some_and(|store| !store.vendor().starts_with(UNCONFIRMED_PERSISTENCE_VENDOR))
+    }
+
+    /// Write `key` under `key_id`, then read it back. A backend error fails
+    /// the write even when this process already reads the new value. The
+    /// read back is not proof of persistence; see the type's docs.
     pub fn write(&self, key_id: &str, key: &NetworkPolicyKey) -> AccountHomeResult<()> {
         Self::validate_key_id(key_id)?;
         let encoded = Zeroizing::new(format!(
             "{NETWORK_POLICY_KEY_PREFIX}{}",
             hex::encode(key.as_slice())
         ));
-        write_keyring_secret(&self.service_name, key_id, encoded.as_str())?;
+        self.set(key_id, encoded.as_str())?;
         match self.read(key_id)? {
             Some(read) if read.as_slice() == key.as_slice() => Ok(()),
             _ => Err(AccountHomeError::SecretStore(
@@ -462,13 +513,14 @@ impl NetworkPolicyKeyStore {
     /// `None` when the keyring has no entry for `key_id`.
     pub fn read(&self, key_id: &str) -> AccountHomeResult<Option<NetworkPolicyKey>> {
         Self::validate_key_id(key_id)?;
-        let encoded = Zeroizing::new(
-            match build_keyring_entry(&self.service_name, key_id)?.get_password() {
-                Ok(encoded) => encoded,
-                Err(keyring_core::Error::NoEntry) => return Ok(None),
-                Err(error) => return Err(map_keyring_error(error)),
-            },
-        );
+        let encoded = Zeroizing::new(match self.entry(key_id)?.get_password() {
+            Ok(encoded) => encoded,
+            Err(keyring_core::Error::NoEntry) => return Ok(None),
+            Err(error) => return Err(map_keyring_error(error)),
+        });
+        if encoded.as_str() == NETWORK_POLICY_KEY_TOMBSTONE {
+            return Ok(None);
+        }
         let hex = encoded
             .strip_prefix(NETWORK_POLICY_KEY_PREFIX)
             .ok_or_else(Self::invalid_encoding)?;
@@ -477,18 +529,65 @@ impl NetworkPolicyKeyStore {
         Ok(Some(key))
     }
 
-    /// Delete the entry, then confirm it is gone by reading it back. Some
-    /// backends report a missing entry without consulting the persistent
-    /// store, so the absence is checked rather than inferred from the delete.
+    /// Overwrite the entry with a tombstone, delete it, then confirm this
+    /// process no longer reads a key. The overwrite always reaches the
+    /// backend: a retry after a failed delete would otherwise find the entry
+    /// already gone from a cache that never reached disk, and report success
+    /// without writing anything. Any backend error fails the delete.
     pub fn delete(&self, key_id: &str) -> AccountHomeResult<()> {
         Self::validate_key_id(key_id)?;
-        KeychainSecretStore::remove_entry(build_keyring_entry(&self.service_name, key_id)?)?;
+        self.set(key_id, NETWORK_POLICY_KEY_TOMBSTONE)?;
+        KeychainSecretStore::remove_entry(self.entry(key_id)?)?;
         match self.read(key_id)? {
             None => Ok(()),
             Some(_) => Err(AccountHomeError::SecretStore(
                 "network policy key is still present after deleting it".into(),
             )),
         }
+    }
+
+    fn entry(&self, key_id: &str) -> AccountHomeResult<keyring_core::Entry> {
+        match self.key_store(key_id)? {
+            Some(store) => store
+                .build(&self.service_name, key_id, None)
+                .map_err(map_keyring_error),
+            None => build_keyring_entry(&self.service_name, key_id),
+        }
+    }
+
+    fn set(&self, key_id: &str, value: &str) -> AccountHomeResult<()> {
+        if self.key_store(key_id)?.is_some() {
+            return self
+                .entry(key_id)?
+                .set_password(value)
+                .map_err(map_keyring_error);
+        }
+        write_keyring_secret(&self.service_name, key_id, value)
+    }
+
+    /// The named store holding `key_id` on Android, or `None` where keys
+    /// share the platform's default store.
+    fn key_store(
+        &self,
+        key_id: &str,
+    ) -> AccountHomeResult<Option<std::sync::Arc<keyring_core::CredentialStore>>> {
+        #[cfg(test)]
+        if let Some(process) = &self.process {
+            return Ok(Some(process.vault(key_id)));
+        }
+        #[cfg(feature = "test-support")]
+        if let Some(process) = crate::android_keyring_model::current() {
+            return Ok(Some(process.vault(key_id)));
+        }
+        #[cfg(target_os = "android")]
+        {
+            let config = std::collections::HashMap::from([("name", key_id)]);
+            android_native_keyring_store::Store::new_with_configuration(&config)
+                .map(|store| Some(store as std::sync::Arc<keyring_core::CredentialStore>))
+                .map_err(map_keyring_error)
+        }
+        #[cfg(not(target_os = "android"))]
+        Ok(None)
     }
 
     fn validate_key_id(key_id: &str) -> AccountHomeResult<()> {
@@ -552,6 +651,101 @@ mod tests {
         store.delete("key-1").unwrap();
         store.delete("key-1").unwrap();
         assert!(store.read("key-1").unwrap().is_none());
+    }
+
+    fn on(
+        disk: &std::sync::Arc<crate::android_keyring_model::AndroidKeyringDisk>,
+        on_failure: crate::android_keyring_model::CommitFailure,
+    ) -> NetworkPolicyKeyStore {
+        NetworkPolicyKeyStore::with_process(
+            "service",
+            crate::android_keyring_model::AndroidKeyringProcess::start(disk, on_failure),
+        )
+    }
+
+    /// The pinned Android backend reports a write whose disk commit failed as
+    /// a success, and this process then reads the key back from memory.
+    /// Nothing here can see the failure, so the store must not claim the
+    /// write persisted; the next process does not load it.
+    #[test]
+    fn the_pinned_android_backend_never_confirms_persistence() {
+        use crate::android_keyring_model::{AndroidKeyringDisk, CommitFailure};
+        let disk = AndroidKeyringDisk::new();
+        let keys = on(&disk, CommitFailure::Ignored);
+        let key = Zeroizing::new([3_u8; 32]);
+
+        disk.fail_commits_after(0);
+        keys.write("key-1", &key).unwrap();
+        assert_eq!(
+            keys.read("key-1").unwrap().unwrap().as_slice(),
+            key.as_slice(),
+            "the in-memory copy took the write"
+        );
+        assert!(!keys.confirms_persistence());
+        assert!(
+            on(&disk, CommitFailure::Ignored)
+                .read("key-1")
+                .unwrap()
+                .is_none(),
+            "a later process does not load it"
+        );
+        assert!(network_policy_key_store().confirms_persistence());
+    }
+
+    /// A backend that reports a failed disk commit fails the write, even
+    /// though this process already reads the new key from memory.
+    #[test]
+    fn a_reported_commit_failure_fails_the_write_despite_an_in_memory_readback() {
+        use crate::android_keyring_model::{AndroidKeyringDisk, CommitFailure};
+        let disk = AndroidKeyringDisk::new();
+        let keys = on(&disk, CommitFailure::Reported);
+        let key = Zeroizing::new([3_u8; 32]);
+
+        disk.fail_commits_after(0);
+        assert!(keys.write("key-1", &key).is_err());
+        assert_eq!(
+            keys.read("key-1").unwrap().unwrap().as_slice(),
+            key.as_slice(),
+            "the in-memory copy took the write"
+        );
+        assert!(
+            on(&disk, CommitFailure::Reported)
+                .read("key-1")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// With a backend that reports failed commits, a delete whose removal
+    /// commit failed leaves this process seeing no key while the disk keeps
+    /// it. A retry must still reach the disk instead of accepting the cached
+    /// absence, which the tombstone write ensures.
+    #[test]
+    fn a_delete_retry_after_a_failed_commit_still_reaches_the_disk() {
+        use crate::android_keyring_model::{AndroidKeyringDisk, CommitFailure};
+        let disk = AndroidKeyringDisk::new();
+        let keys = on(&disk, CommitFailure::Reported);
+        let key = Zeroizing::new([4_u8; 32]);
+        keys.write("key-1", &key).unwrap();
+
+        // The tombstone commits; the removal after it fails.
+        disk.fail_commits_after(1);
+        assert!(keys.delete("key-1").is_err());
+        assert!(keys.read("key-1").unwrap().is_none());
+        disk.fail_commits_after(0);
+        assert!(
+            keys.delete("key-1").is_err(),
+            "a cached absence is not a delete"
+        );
+
+        disk.heal();
+        keys.delete("key-1").unwrap();
+        assert!(
+            on(&disk, CommitFailure::Reported)
+                .read("key-1")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -1093,16 +1093,22 @@ fn reset_command(home: &Path, confirm: bool) -> Result<CommandOutput, WnError> {
         });
     }
     // The root's network policy key is its one keyring entry; the sealed
-    // credentials go with the root's files. Remove the key first, so a reset
-    // whose keyring delete fails leaves the root intact to try again rather
-    // than a key nothing references. A shared store that cannot be read never
-    // blocks the wipe: the key, if any, protects nothing once the files go.
+    // credentials go with the root's files. The wipe finishes even when the
+    // key cannot be deleted or named: the key protects nothing once the files
+    // go, and an unfinished reset would refuse the root until it completes.
     let warning = match marmot_app::reset_local_root(home)? {
         marmot_app::NetworkPolicyKeyForget::NoKey | marmot_app::NetworkPolicyKeyForget::Removed => {
             None
         }
+        marmot_app::NetworkPolicyKeyForget::RemovalUnconfirmed => Some(
+            "the platform keyring did not confirm deleting the network policy key; it may remain"
+                .to_owned(),
+        ),
         marmot_app::NetworkPolicyKeyForget::StoreUnreadable(details) => Some(format!(
             "could not read the network policy store ({details}); a network policy key may remain in the platform keyring"
+        )),
+        marmot_app::NetworkPolicyKeyForget::RemovalFailed(details) => Some(format!(
+            "the platform keyring refused to delete the network policy key ({details}); it may remain"
         )),
     };
     let mut plain = format!("deleted local data in {}", home.display());

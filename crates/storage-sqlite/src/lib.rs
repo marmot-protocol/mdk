@@ -237,7 +237,7 @@ pub use protocol::storage::messages::MessageFormatPromotionProgress;
 #[cfg(feature = "storage-format-benchmarks")]
 pub use protocol::storage::messages::StorageFormatBenchSizes;
 pub use shared::{
-    DirectoryPresentation, DirectoryPresentationChanges, NetworkPolicyKeyRef,
+    DirectoryPresentation, DirectoryPresentationChanges, NetworkPolicyKeyRef, NetworkPolicySealing,
     NetworkPolicySnapshot, PublicDirectoryProfileRecord, PublicDirectoryUserRecord,
     PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord, PublicKeyPackageEvidenceSnapshot,
     PublicKeyPackageReplacementRecord, SealedNetworkPolicyCredential, SqliteSharedStorage,
