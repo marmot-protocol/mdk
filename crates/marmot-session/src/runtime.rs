@@ -4125,7 +4125,7 @@ where
             )
             .into());
         }
-        if let Some(existing) = self
+        if let Some(mut existing) = self
             .session
             .maintenance_obligations_for_group(group_id)?
             .into_iter()
@@ -4136,6 +4136,30 @@ where
                 )
             })
         {
+            // Coalesce onto an open obligation so we never stage competing
+            // self-updates for one group, but do not let a manual request
+            // inherit a Periodic obligation's 15-minute jitter or low priority
+            // (for example, a background leaf refresh queued right after
+            // reopen). PostJoin keeps its own trigger and safety gates.
+            if existing.trigger == MaintenanceTrigger::Periodic {
+                let now = self.wall_clock.now();
+                let manual_jitter_ms = self
+                    .entropy
+                    .sample_inclusive(0, self.maintenance_timing.contention_jitter_max_ms());
+                existing.trigger = MaintenanceTrigger::Manual;
+                existing.sampled_jitter_ms = manual_jitter_ms;
+                if existing.phase == MaintenancePhase::Jitter
+                    && existing.last_failure_code.as_deref() != Some("event_too_large")
+                {
+                    let jitter_secs = manual_jitter_ms.saturating_add(999) / 1_000;
+                    let capped_not_before = Timestamp(now.0.saturating_add(jitter_secs));
+                    existing.not_before = Some(match existing.not_before {
+                        Some(current) => current.min(capped_not_before),
+                        None => capped_not_before,
+                    });
+                }
+                self.persist_maintenance_obligation(&existing)?;
+            }
             return Ok(existing.id);
         }
         let now = self.wall_clock.now();
