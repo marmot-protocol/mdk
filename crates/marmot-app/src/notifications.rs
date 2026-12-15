@@ -1945,6 +1945,7 @@ pub(crate) fn notification_update_from_event_cached(
         | MarmotAppEvent::PeerPqKeyAlertsChanged { .. }
         | MarmotAppEvent::PendingExternalTreeInvitesChanged { .. }
         | MarmotAppEvent::DeviceLinkChanged { .. }
+        | MarmotAppEvent::DeviceLinkActivityChanged { .. }
         | MarmotAppEvent::ChatHistoryImportsChanged { .. }
         | MarmotAppEvent::DeviceUnlinked { .. }
         | MarmotAppEvent::AccountError(_) => Ok(None),
@@ -2950,10 +2951,10 @@ pub(crate) mod push_v2 {
     pub const PUSH_V2_ENC_LEN: usize = 1_120;
     pub const PUSH_ENCRYPTED_TOKEN_V2_B64_LEN: usize = 2_896;
     pub const PUSH_V2_HPKE_INFO_LEN: usize = 62;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub const PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES: usize =
         PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS * PUSH_ENCRYPTED_TOKEN_V2_LEN;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub const PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN: usize =
         PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES.div_ceil(3) * 4;
     const PUSH_V2_SERVER_KEY_ID_DOMAIN: &[u8] = b"marmot-push-server-key-v2";
@@ -4230,7 +4231,7 @@ pub(crate) mod push_v2 {
 
     /// Strictly validate and slice a `marmot-push-v2` kind `446` notification trigger
     /// before any HPKE work runs.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parse_notification_trigger_parts_v2(
         kind: u64,
         tags: &[Vec<String>],
@@ -4273,7 +4274,7 @@ pub(crate) mod push_v2 {
     }
 
     /// Parse and validate an unwrapped `marmot-push-v2` kind `446` rumor into `2,170`-byte chunks.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parse_notification_trigger_rumor_v2(
         rumor: &UnsignedEvent,
     ) -> Result<Vec<[u8; PUSH_ENCRYPTED_TOKEN_V2_LEN]>, AppError> {

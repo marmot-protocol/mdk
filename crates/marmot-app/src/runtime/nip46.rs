@@ -72,6 +72,40 @@ impl MarmotAppRuntime {
         .await
     }
 
+    /// Adopt a verified Ready remote signer into MDK's durable interactive
+    /// onboarding flow without publishing relay lists or KeyPackages yet.
+    /// Once adoption starts, dropping this waiter does not cancel it; use
+    /// `cancel_onboarding` or the session's explicit controls.
+    pub async fn begin_nip46_onboarding(
+        &self,
+        session: Nip46Session,
+        options: OnboardingOptions,
+    ) -> Result<OnboardingSnapshot, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        if !session.belongs_to(&self.accounts.app) {
+            return Err(Nip46Error::Mismatch.into());
+        }
+        let public_key = session.public_key()?;
+        let status = session.status();
+        if status.state != crate::Nip46State::Ready {
+            return Err(Nip46Error::Unavailable.into());
+        }
+        let generation = status.generation;
+        self.account_setup().validate_onboarding_options(&options)?;
+        let runtime = self.clone();
+        self.own_nip46_adoption(
+            session.clone(),
+            generation,
+            crate::client::boxed(move || async move {
+                runtime
+                    .account_setup()
+                    .begin_nip46_onboarding_adopted(public_key, session, generation, options)
+                    .await
+            }),
+        )
+        .await
+    }
+
     /// Attach a connected remote session. Adoption survives dropping this waiter.
     pub async fn nip46_register(
         &self,
@@ -205,14 +239,62 @@ impl MarmotAppRuntime {
     pub async fn nip46_resume(&self, account_ref: &str) -> Result<Nip46Session, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
+        if let Some(session) = self.cached_nip46_session(&account) {
+            return Ok(session);
+        }
         let gate = self
             .accounts
             .app
             .onboarding_transaction(&account.account_id_hex);
         let _transaction = gate.lock().await;
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(&account.account_id_hex)?;
         self.load_nip46_session(&account)
             .await?
             .ok_or_else(|| Nip46Error::Unavailable.into())
+    }
+
+    fn cached_nip46_session(&self, account: &AccountSummary) -> Option<Nip46Session> {
+        if !account.external_signing || account.signed_out || account.unlinked {
+            return None;
+        }
+        let user = PublicKey::from_hex(&account.account_id_hex).ok();
+        let sessions = self
+            .accounts
+            .app
+            .inner
+            .nip46_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = sessions.get(&account.account_id_hex)?.clone();
+        let blocked = {
+            let adoptions = self
+                .accounts
+                .app
+                .inner
+                .nip46_adoptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            adoptions.closed
+                || adoptions.removing.contains_key(&account.account_id_hex)
+                || adoptions
+                    .active
+                    .iter()
+                    .any(|adoption| !adoption.finished() && Some(adoption.user) == user)
+        };
+        if blocked
+            || self
+                .accounts
+                .account_is_tearing_down(&account.account_id_hex)
+        {
+            return None;
+        }
+        let active = !matches!(
+            session.status().state,
+            crate::Nip46State::Cancelled | crate::Nip46State::LoggedOut
+        );
+        drop(sessions);
+        active.then_some(session)
     }
 
     /// Remove local pairing material without deleting the account's encrypted history.
@@ -369,6 +451,25 @@ impl AccountManager {
             return Ok(());
         }
         self.reconcile_for_account(account).await
+    }
+
+    pub(super) async fn reconcile_nip46_cleanup_locked(
+        &self,
+        account: &str,
+    ) -> Result<(), AppError> {
+        let closing = self
+            .app
+            .inner
+            .nip46_adoptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed;
+        if closing || self.shared.lifecycle().is_stopping() {
+            return Ok(());
+        }
+        self.reconcile_locked_report_for(Some(account))
+            .await?
+            .for_account(account)
     }
 
     pub(super) fn track_nip46_session(

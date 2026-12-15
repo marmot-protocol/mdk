@@ -70,8 +70,8 @@ mod topology;
 pub mod vector;
 
 pub use app_runtime::{
-    APP_RUNTIME_OBSERVATION_SCHEMA_VERSION, AppRuntimeApplicationProjectionV1, AppRuntimeHarness,
-    AppRuntimeLocalDiagnosticsV1, AppRuntimeObservationV1, AppRuntimeProbe,
+    APP_RUNTIME_OBSERVATION_SCHEMA_VERSION, AppParticipantSpec, AppRuntimeApplicationProjectionV1,
+    AppRuntimeHarness, AppRuntimeLocalDiagnosticsV1, AppRuntimeObservationV1, AppRuntimeProbe,
     AppRuntimeProtocolProjectionV1, ConcurrentMutation, ConcurrentMutationOutcome,
     ConcurrentMutationReport, SupersededGroupChange, assert_default_protocol_projection_pq,
     expected_default_app_ciphersuite_id,
@@ -143,6 +143,9 @@ pub use large_group_family::{
 pub use membership_reentry_family::{
     MEMBERSHIP_REENTRY_FAMILY, MEMBERSHIP_REENTRY_GENERATOR_VERSION,
     generate_membership_reentry_case, generate_membership_reentry_family,
+};
+pub use node_protocol::{
+    DeviceLinkPromptV1, DeviceLinkSnapshotV1, LinkedDeviceV1, UnrecognizedSignInV1,
 };
 pub use offline_catchup_family::{
     OFFLINE_CATCHUP_PRESSURE_FAMILY, OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION,

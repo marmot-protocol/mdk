@@ -1105,6 +1105,14 @@ link (`new_device`) and the prompts for sign-ins this device can link (`prompts`
 - `device_link_snapshot` returns current linking and move progress. `MarmotAppEvent::DeviceLinkChanged` says to re-read. It
   also fires once each time the account's worker opens or reconnects. Unconfirmed comparisons end because their
   secrets are memory-only; admitted move bookkeeping resumes from storage.
+- For incoming-link notices, `device_link_activity` returns the worker's last published requests without starting a worker,
+  advancing pairing or waiting for signer approval. Refresh on `MarmotAppEvent::DeviceLinkActivityChanged`, which can
+  fire before `DeviceLinkChanged`. `None` means the view is unavailable (including during reconnect); `Some` with an empty
+  list means no observed incoming requests. Each `DeviceLinkAttempt` has a local attempt ID, receipt time and display state.
+  `Linking` and `Linked` come only from links this device approved. An attempt for a device another device added to the
+  roster (`AddedElsewhere`) is omitted unless this device has attempt-level evidence about it (it already ended, was
+  superseded as `CancelledElsewhere`, or arrived for a slot already listed in the roster such as a move request); a
+  `Pending` entry can therefore disappear once another device adds the new device.
 
 Starting that same linking flow while this device already trusts a device group moves only this device. The snapshot's
 `moves` distinguishes WaitingForWelcome, Joining and Made: the old trust remains until the destination's first selected

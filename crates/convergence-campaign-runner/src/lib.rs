@@ -28,6 +28,7 @@ pub use runner::*;
 /// Runner-owned DNS alias attached only to the campaign relay container.
 pub const ISOLATED_RELAY_NETWORK_ALIAS: &str = "marmot-campaign-relay";
 pub const ISOLATED_RELAY_PORT: u16 = 8080;
+pub const ISOLATED_BLOSSOM_PORT: u16 = 8081;
 
 #[derive(Debug)]
 pub struct RunnerError {

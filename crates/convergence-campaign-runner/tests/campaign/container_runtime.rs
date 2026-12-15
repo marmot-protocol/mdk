@@ -12,9 +12,14 @@ use cgka_conformance_simulator::{
 };
 use convergence_campaign_runner::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
-    DistributedParticipantV1, OciRuntimeV1, ScenarioArtifactV1, ScheduledFaultV1, run_manifest,
+    DistributedParticipantV1, FaultPeerV1, OciRuntimeV1, ParticipantCiphersuiteModeV1,
+    ScenarioArtifactV1, ScheduledFaultV1, run_manifest,
 };
 use sha2::Digest;
+
+use crate::node_driver::{
+    CLASSICAL_CIPHERSUITE_ID, GROUP_REINIT_COMPONENT_ID, assert_converged_pair,
+};
 
 struct ContainerArtifactRoot {
     _temporary: Option<tempfile::TempDir>,
@@ -155,6 +160,7 @@ async fn real_container_nodes_survive_network_shaping_and_reach_exact_state() {
                 id: id.into(),
                 build_id: "current".into(),
                 container_image: None,
+                ciphersuite_mode: Default::default(),
             })
             .collect(),
         backend: DistributedBackendV1::Container(ContainerBackendV1 {
@@ -163,6 +169,7 @@ async fn real_container_nodes_survive_network_shaping_and_reach_exact_state() {
             allow_mutable_image_references: true,
             allow_cleartext_isolated_relay: true,
             enable_retained_relay_control: false,
+            enable_blossom_sidecar: false,
             default_participant_image: image.clone(),
             relay_image: image,
             relay_command: vec![
@@ -230,6 +237,7 @@ async fn four_party_cross_route_recovery_containers_match_unified_route() {
                 id: id.clone(),
                 build_id: "current".into(),
                 container_image: None,
+                ciphersuite_mode: Default::default(),
             })
             .collect(),
         backend: DistributedBackendV1::Container(ContainerBackendV1 {
@@ -238,6 +246,7 @@ async fn four_party_cross_route_recovery_containers_match_unified_route() {
             allow_mutable_image_references: true,
             allow_cleartext_isolated_relay: true,
             enable_retained_relay_control: true,
+            enable_blossom_sidecar: false,
             default_participant_image: image.clone(),
             relay_image: image,
             relay_command: vec![
@@ -276,4 +285,494 @@ async fn four_party_cross_route_recovery_containers_match_unified_route() {
         normalized.scenario.canonical_ir_sha256.as_deref(),
         Some(canonical_ir_sha256.as_str())
     );
+}
+
+fn mixed_classical_pq_container_scenario() -> ScenarioSpec {
+    let clients = vec!["alice".to_owned(), "bob".to_owned()];
+    ScenarioSpec {
+        name: "mixed-classical-pq-container-faults/v1".into(),
+        spec_version: "2".into(),
+        clients: clients.clone(),
+        topology: ScenarioTopologyV2 {
+            accounts: clients
+                .iter()
+                .map(|id| ScenarioAccountV2 {
+                    id: id.clone(),
+                    roles: vec!["member".into()],
+                })
+                .collect(),
+            devices: clients
+                .iter()
+                .map(|id| ScenarioDeviceV2 {
+                    id: format!("device:{id}"),
+                    account: id.clone(),
+                    process: format!("process:{id}"),
+                    client: id.clone(),
+                })
+                .collect(),
+            processes: clients
+                .iter()
+                .map(|id| ScenarioProcessV2 {
+                    id: format!("process:{id}"),
+                    binary_version: "container-current".into(),
+                    policy_version: "marmot-convergence-v1".into(),
+                    relays: vec!["relay:primary".into()],
+                })
+                .collect(),
+            groups: Vec::new(),
+            relays: vec![ScenarioRelayV2 {
+                id: "relay:primary".into(),
+                implementation_version: "retained-container-v1".into(),
+                policy_version: "retain-all-v1".into(),
+            }],
+        },
+        steps: vec![
+            in_group(ScenarioStep::CreateGroup {
+                creator: "alice".into(),
+                name: "mixed container pq".into(),
+                invitees: vec!["bob".into()],
+                required_features: Vec::new(),
+                initial_admins: Some(vec!["alice".into()]),
+                pending: "create".into(),
+            }),
+            ScenarioStep::DeliverAll,
+            ScenarioStep::Tick {
+                clients: clients.clone(),
+            },
+            ScenarioStep::Barrier {
+                name: "shape-loss".into(),
+            },
+            in_group(ScenarioStep::SendAppMessage {
+                sender: "alice".into(),
+                payload: "pre-partition-under-loss".into(),
+            }),
+            ScenarioStep::DeliverAll,
+            ScenarioStep::Tick {
+                clients: clients.clone(),
+            },
+            ScenarioStep::Barrier {
+                name: "reset-shape".into(),
+            },
+            ScenarioStep::Barrier {
+                name: "partition-bob".into(),
+            },
+            in_group(ScenarioStep::SendAppMessage {
+                sender: "alice".into(),
+                payload: "while-bob-partitioned".into(),
+            }),
+            ScenarioStep::Barrier {
+                name: "heal-bob".into(),
+            },
+            ScenarioStep::DeliverAll,
+            ScenarioStep::Tick {
+                clients: clients.clone(),
+            },
+            ScenarioStep::Barrier {
+                name: "crash-bob".into(),
+            },
+            in_group(ScenarioStep::SendAppMessage {
+                sender: "bob".into(),
+                payload: "post-restart-from-classical-bob".into(),
+            }),
+            ScenarioStep::DeliverAll,
+            ScenarioStep::Tick {
+                clients: clients.clone(),
+            },
+            ScenarioStep::AwaitQuiescence {
+                policy: QuiescencePolicy::default(),
+            },
+        ],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires `docker build -f Dockerfile.convergence-campaign -t marmot-conformance:local .`"]
+async fn mixed_classical_and_pq_containers_converge_on_classical_under_faults_and_restart() {
+    let root = ContainerArtifactRoot::for_campaign("mixed-classical-pq-container-v1");
+    let scenario = mixed_classical_pq_container_scenario();
+    let scenario_path = root.path().join("scenario.json");
+    let scenario_bytes = serde_json::to_vec_pretty(&scenario).unwrap();
+    fs_private::write_private(&scenario_path, &scenario_bytes).unwrap();
+    let image = std::env::var("CGKA_CONVERGENCE_IMAGE")
+        .unwrap_or_else(|_| "marmot-conformance:local".into());
+    let manifest = DistributedCampaignManifestV1 {
+        schema_version: "1".into(),
+        campaign_id: "mixed-classical-pq-container-v1".into(),
+        scenario: ScenarioArtifactV1 {
+            path: scenario_path,
+            sha256: hex::encode(sha2::Sha256::digest(&scenario_bytes)),
+            canonical_ir_sha256: None,
+        },
+        participants: vec![
+            DistributedParticipantV1 {
+                id: "alice".into(),
+                build_id: "pq-default".into(),
+                container_image: None,
+                ciphersuite_mode: ParticipantCiphersuiteModeV1::Default,
+            },
+            DistributedParticipantV1 {
+                id: "bob".into(),
+                build_id: "classical-only".into(),
+                container_image: None,
+                ciphersuite_mode: ParticipantCiphersuiteModeV1::ClassicalOnly,
+            },
+        ],
+        backend: DistributedBackendV1::Container(ContainerBackendV1 {
+            runtime: OciRuntimeV1::Docker,
+            namespace: format!("marmot-mixed-pq-{}", std::process::id()),
+            allow_mutable_image_references: true,
+            allow_cleartext_isolated_relay: true,
+            enable_retained_relay_control: false,
+            enable_blossom_sidecar: true,
+            default_participant_image: image.clone(),
+            relay_image: image,
+            relay_command: vec![
+                "cgka-conformance-relay".into(),
+                "--bind".into(),
+                "0.0.0.0:8080".into(),
+            ],
+            node_command: vec!["cgka-conformance-node".into()],
+        }),
+        faults: vec![
+            ScheduledFaultV1 {
+                at_barrier: "shape-loss".into(),
+                action: DistributedFaultV1::NetworkShape {
+                    participant: "bob".into(),
+                    latency_ms: 40,
+                    jitter_ms: 5,
+                    loss_basis_points: 500,
+                    bandwidth_kbit: 10_000,
+                },
+            },
+            ScheduledFaultV1 {
+                at_barrier: "reset-shape".into(),
+                action: DistributedFaultV1::NetworkReset {
+                    participant: "bob".into(),
+                },
+            },
+            ScheduledFaultV1 {
+                at_barrier: "partition-bob".into(),
+                action: DistributedFaultV1::NetworkPartition {
+                    participant: "bob".into(),
+                    peer: FaultPeerV1::Relay,
+                },
+            },
+            ScheduledFaultV1 {
+                at_barrier: "heal-bob".into(),
+                action: DistributedFaultV1::NetworkHeal {
+                    participant: "bob".into(),
+                    peer: FaultPeerV1::Relay,
+                },
+            },
+            ScheduledFaultV1 {
+                at_barrier: "crash-bob".into(),
+                action: DistributedFaultV1::CrashParticipantHost {
+                    participant: "bob".into(),
+                },
+            },
+        ],
+        output_dir: root.path().join("output"),
+    };
+
+    let receipt = run_manifest(&manifest).await.unwrap();
+    assert!(receipt.completed, "{receipt:#?}");
+    assert!(receipt.cleanup_failures.is_empty(), "{receipt:#?}");
+    let process_report: ProcessScenarioReportV1 =
+        serde_json::from_slice(&std::fs::read(receipt.process_report.as_ref().unwrap()).unwrap())
+            .unwrap();
+    assert!(process_report.completed, "{process_report:#?}");
+    let terminal: Vec<_> = process_report.observations.iter().rev().take(2).collect();
+    assert_eq!(terminal.len(), 2);
+    let alice = terminal
+        .iter()
+        .find(|obs| obs.participant == "alice")
+        .copied()
+        .unwrap();
+    let bob = terminal
+        .iter()
+        .find(|obs| obs.participant == "bob")
+        .copied()
+        .unwrap();
+    assert_converged_pair(
+        alice,
+        bob,
+        CLASSICAL_CIPHERSUITE_ID,
+        &[
+            "pre-partition-under-loss",
+            "while-bob-partitioned",
+            "post-restart-from-classical-bob",
+        ],
+    );
+    assert!(
+        !alice
+            .protocol
+            .required_app_components
+            .contains(&GROUP_REINIT_COMPONENT_ID),
+        "mixed classical+PQ container campaign must not prematurely upgrade"
+    );
+}
+
+#[cfg(feature = "test-policy-overrides")]
+struct DockerResourcesGuard {
+    network: String,
+    containers: Vec<String>,
+    cleaned: bool,
+}
+
+#[cfg(feature = "test-policy-overrides")]
+impl DockerResourcesGuard {
+    async fn cleanup_and_verify(mut self) {
+        let budget = convergence_campaign_runner::INFRASTRUCTURE_COMMAND_TIMEOUT;
+        for container in &self.containers {
+            let output = tokio::time::timeout(
+                budget,
+                tokio::process::Command::new("docker")
+                    .args(["rm", "--force", container])
+                    .output(),
+            )
+            .await
+            .expect("docker rm timed out")
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() || stderr.contains("No such container"),
+                "failed to remove container {container}: {stderr}"
+            );
+            let inspect = tokio::time::timeout(
+                budget,
+                tokio::process::Command::new("docker")
+                    .args(["inspect", container])
+                    .output(),
+            )
+            .await
+            .expect("docker inspect timed out")
+            .unwrap();
+            assert!(
+                !inspect.status.success(),
+                "container {container} still exists after cleanup"
+            );
+        }
+        let output = tokio::time::timeout(
+            budget,
+            tokio::process::Command::new("docker")
+                .args(["network", "rm", &self.network])
+                .output(),
+        )
+        .await
+        .expect("docker network rm timed out")
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() || stderr.contains("not found"),
+            "failed to remove network {}: {stderr}",
+            self.network
+        );
+        let inspect = tokio::time::timeout(
+            budget,
+            tokio::process::Command::new("docker")
+                .args(["network", "inspect", &self.network])
+                .output(),
+        )
+        .await
+        .expect("docker network inspect timed out")
+        .unwrap();
+        assert!(
+            !inspect.status.success(),
+            "network {} still exists after cleanup",
+            self.network
+        );
+        self.cleaned = true;
+    }
+}
+
+#[cfg(feature = "test-policy-overrides")]
+impl Drop for DockerResourcesGuard {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        for container in &self.containers {
+            let _ = std::process::Command::new("docker")
+                .args(["rm", "--force", container])
+                .status();
+        }
+        let _ = std::process::Command::new("docker")
+            .args(["network", "rm", &self.network])
+            .status();
+    }
+}
+
+#[cfg(all(unix, feature = "test-policy-overrides"))]
+fn container_non_root_user() -> String {
+    // SAFETY: libc exposes these host identity getters without preconditions.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_ne!(uid, 0, "container participants must run non-root");
+    format!("{uid}:{gid}")
+}
+
+#[cfg(all(not(unix), feature = "test-policy-overrides"))]
+fn container_non_root_user() -> String {
+    "65532:65532".into()
+}
+
+#[cfg(feature = "test-policy-overrides")]
+struct RollingContainerEnv<'a> {
+    token: &'a str,
+    network: &'a str,
+    user: &'a str,
+    image: &'a str,
+    alice_host_dir: &'a Path,
+    bob_host_dir: &'a Path,
+    log_dir: &'a Path,
+}
+
+#[cfg(feature = "test-policy-overrides")]
+impl RollingContainerEnv<'_> {
+    fn spawn(
+        &self,
+        participant: &str,
+        classical_only: bool,
+        phase: &str,
+    ) -> crate::node_driver::NodeClient {
+        let host_state_dir = if participant == "alice" {
+            self.alice_host_dir
+        } else {
+            self.bob_host_dir
+        };
+        let container_name = format!("{}-{participant}-{phase}", self.token);
+        let mount = format!(
+            "type=bind,src={},dst=/campaign",
+            host_state_dir.to_str().expect("UTF-8 state dir")
+        );
+        let mut args = vec![
+            "run".into(),
+            "--rm".into(),
+            "--interactive".into(),
+            "--init".into(),
+            "--name".into(),
+            container_name,
+            "--network".into(),
+            self.network.into(),
+            "--user".into(),
+            self.user.into(),
+            "--mount".into(),
+            mount,
+            self.image.into(),
+            "cgka-conformance-node".into(),
+            "--allow-cleartext-isolated-relay".into(),
+            "--relay-proxy-listen".into(),
+            "127.0.0.1:18080".into(),
+            "--blossom-proxy-listen".into(),
+            "127.0.0.1:18081".into(),
+            "--blossom-url".into(),
+            "http://127.0.0.1:18081".into(),
+            "--immediate-maintenance".into(),
+        ];
+        if classical_only {
+            args.push("--classical-only".into());
+        }
+        crate::node_driver::NodeClient::spawn(
+            participant,
+            "docker",
+            &args,
+            &self.log_dir.join(format!("{participant}-{phase}.log")),
+        )
+    }
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires `docker build -f Dockerfile.convergence-campaign --build-arg CARGO_FEATURES=test-policy-overrides -t marmot-conformance:local-fast .`"]
+async fn rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor() {
+    let expected_pq = cgka_conformance_simulator::expected_default_app_ciphersuite_id();
+    assert_ne!(expected_pq, CLASSICAL_CIPHERSUITE_ID);
+
+    let root = ContainerArtifactRoot::for_campaign("rolling-upgrade-pq-container-v1");
+    let alice_host_dir = root.path().join("alice");
+    let bob_host_dir = root.path().join("bob");
+    let log_dir = root.path().join("logs");
+    fs_private::create_dir_all_private(&alice_host_dir).unwrap();
+    fs_private::create_dir_all_private(&bob_host_dir).unwrap();
+    fs_private::create_dir_all_private(&log_dir).unwrap();
+    let alice_host_dir = std::fs::canonicalize(&alice_host_dir).unwrap();
+    let bob_host_dir = std::fs::canonicalize(&bob_host_dir).unwrap();
+
+    let image = std::env::var("CGKA_CONVERGENCE_FAST_IMAGE")
+        .unwrap_or_else(|_| "marmot-conformance:local-fast".into());
+    let token = format!(
+        "marmot-rolling-{}-{}",
+        std::process::id(),
+        hex::encode(&sha2::Sha256::digest(root.path().to_string_lossy().as_bytes())[..4])
+    );
+    let network = format!("{token}-net");
+    let relay_name = format!("{token}-relay");
+    let guard = DockerResourcesGuard {
+        network: network.clone(),
+        containers: vec![
+            format!("{token}-bob-pq"),
+            format!("{token}-bob-classical"),
+            format!("{token}-alice-phase2"),
+            format!("{token}-alice-phase1"),
+            relay_name.clone(),
+        ],
+        cleaned: false,
+    };
+
+    let status = tokio::process::Command::new("docker")
+        .args(["network", "create", &network])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "docker network create failed");
+
+    let status = tokio::process::Command::new("docker")
+        .args([
+            "run",
+            "--detach",
+            "--rm",
+            "--name",
+            &relay_name,
+            "--network",
+            &network,
+            "--network-alias",
+            convergence_campaign_runner::ISOLATED_RELAY_NETWORK_ALIAS,
+            &image,
+            "cgka-conformance-relay",
+            "--bind",
+            "0.0.0.0:8080",
+            "--blossom-bind",
+            &format!(
+                "0.0.0.0:{}",
+                convergence_campaign_runner::ISOLATED_BLOSSOM_PORT
+            ),
+            "--blossom-advertise-url",
+            "http://127.0.0.1:18081",
+        ])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "docker relay start failed");
+
+    let user = container_non_root_user();
+    let env = RollingContainerEnv {
+        token: &token,
+        network: &network,
+        user: &user,
+        image: &image,
+        alice_host_dir: &alice_host_dir,
+        bob_host_dir: &bob_host_dir,
+        log_dir: &log_dir,
+    };
+    let container_state_root = PathBuf::from("/campaign");
+    crate::node_driver::run_rolling_upgrade_reinit_journey(
+        "container",
+        expected_pq,
+        vec!["ws://127.0.0.1:18080".to_owned()],
+        vec!["http://127.0.0.1:18081".to_owned()],
+        container_state_root.clone(),
+        container_state_root,
+        |participant, classical_only, phase| env.spawn(participant, classical_only, phase),
+    )
+    .await;
+    guard.cleanup_and_verify().await;
 }

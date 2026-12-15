@@ -96,7 +96,7 @@ pub(crate) use history_delivery::{HistoryFetchOutcome, HistoryUploadOutcome};
 pub(crate) mod history_recovery;
 mod invitation_decisions;
 use invitation_decisions::AccountLeaveReason;
-mod account_pq_seed;
+pub(crate) mod account_pq_seed;
 pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;
@@ -1347,6 +1347,11 @@ pub struct AppClient {
     /// client just opened, ending any link in progress. The same seams drain
     /// it into one `DeviceLinkChanged`.
     pub(crate) device_link_changed: bool,
+    /// The incoming link activity hosts read with `device_link_activity`
+    /// changed, or the client just opened. Drained into one
+    /// `DeviceLinkActivityChanged`, before a pairing drive waits on its
+    /// outbox when that drive can publish early.
+    pub(crate) device_link_activity_changed: bool,
     pub(crate) link_chat_progress: Box<link_chat_progress::LinkChatProgressState>,
     /// Kind `478` repeats owed to devices this device linked, and a hold on
     /// its private KeyPackages while it waits for its linker's seed

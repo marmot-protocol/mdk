@@ -8,10 +8,12 @@ COPY .cargo ./.cargo
 COPY crates ./crates
 COPY fuzz ./fuzz
 COPY docs/marmot-architecture/product-event-catalogue.json ./docs/marmot-architecture/
+ARG CARGO_FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/workspace/target \
     cargo build --locked --release -p convergence-campaign-runner \
+      ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
       --bin cgka-conformance-node --bin cgka-conformance-relay \
     && mkdir -p /campaign-bin \
     && cp target/release/cgka-conformance-node target/release/cgka-conformance-relay /campaign-bin/

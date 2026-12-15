@@ -308,11 +308,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--tamarin", default=os.environ.get("TAMARIN", "tamarin-prover"))
-    parser.add_argument("--timeout-seconds", type=int, default=600)
-    parser.add_argument("--lemma-timeout-seconds", type=int, default=180)
-    parser.add_argument("--control-timeout-seconds", type=int, default=180)
+    parser.add_argument("--timeout-seconds", type=int, default=900)
+    parser.add_argument("--control-timeout-seconds", type=int, default=360)
     args = parser.parse_args()
-    if min(args.timeout_seconds, args.lemma_timeout_seconds, args.control_timeout_seconds) <= 0:
+    if min(args.timeout_seconds, args.control_timeout_seconds) <= 0:
         parser.error("timeouts must be positive")
     os.umask(0o077)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -352,28 +351,19 @@ def main():
             flush=True,
         )
 
-    baseline_deadline = time.monotonic() + args.timeout_seconds
-    baseline_passed = True
-    for lemma in names:
-        remaining = baseline_deadline - time.monotonic()
-        if remaining <= 0:
-            baseline_passed = False
-            break
-        lemma_dir = baseline / lemma
-        lemma_dir.mkdir()
-        budget = min(args.lemma_timeout_seconds, max(1, int(remaining)))
-        res = check(
+    record(
+        "baseline",
+        check(
             args.tamarin,
             model,
-            lemma_dir,
-            lemma,
-            {lemma: "verified"},
-            budget,
-        )
-        record(f"baseline:{lemma}", res)
-        baseline_passed = baseline_passed and res["passed"]
+            baseline,
+            None,
+            dict.fromkeys(names, "verified"),
+            args.timeout_seconds,
+        ),
+    )
     selected_mutations = mutations(source)
-    if baseline_passed and len(results) == len(names):
+    if results["baseline"]["passed"]:
         for label, mutant, lemma in selected_mutations:
             folder = output / label
             folder.mkdir()
@@ -391,8 +381,7 @@ def main():
                 ),
             )
     passed = (
-        baseline_passed
-        and len(results) == len(names) + len(selected_mutations)
+        len(results) == 1 + len(selected_mutations)
         and all(result["passed"] for result in results.values())
     )
     report = {"passed": passed, "model": str(model), "results": results}

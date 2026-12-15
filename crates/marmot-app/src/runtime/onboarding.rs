@@ -40,7 +40,7 @@ pub(super) use generated_setup_tasks::GeneratedSetupFence;
 
 pub(super) struct GeneratedTeardownFence {
     _background: GeneratedSetupFence,
-    _foreground: tokio::sync::OwnedMutexGuard<()>,
+    _foreground: Nip46RemovalGuard,
 }
 
 /// Account setup: interactive onboarding, its recovery and its sign-in
@@ -1594,13 +1594,14 @@ impl<'a> SetupRecords<'a> {
             return Ok(false);
         }
         Ok(checkpoint.is_none_or(|c| {
+            let key_package = &c.snapshot.steps[OnboardingStep::KeyPackage.index()];
             c.snapshot.ready
                 || matches!(
-                    c.snapshot.steps[OnboardingStep::KeyPackage.index()].status,
-                    OnboardingStatus::Checking
-                        | OnboardingStatus::WaitingForSigner
-                        | OnboardingStatus::Passed
+                    key_package.status,
+                    OnboardingStatus::Checking | OnboardingStatus::Passed
                 )
+                || (key_package.status == OnboardingStatus::WaitingForSigner
+                    && key_package.findings.is_empty())
         }))
     }
 }
@@ -2119,7 +2120,10 @@ impl AccountSetup<'_> {
             receiver: sender.subscribe(),
         })
     }
-    fn validate_onboarding_options(&self, options: &OnboardingOptions) -> Result<(), AppError> {
+    pub(super) fn validate_onboarding_options(
+        &self,
+        options: &OnboardingOptions,
+    ) -> Result<(), AppError> {
         for (endpoints, required) in [
             (&options.default_relays, true),
             (&options.discovery_relays, true),
@@ -2347,6 +2351,214 @@ impl AccountSetup<'_> {
         self.app().register_external_signer(&id, signer).await?;
         Ok(snapshot)
     }
+    pub(super) async fn begin_nip46_onboarding_adopted(
+        &self,
+        public_key: PublicKey,
+        session: crate::Nip46Session,
+        generation: u64,
+        options: OnboardingOptions,
+    ) -> Result<OnboardingSnapshot, AppError> {
+        let id = public_key.to_hex();
+        let observer = (session.clone(), generation);
+        let transaction = self.app().onboarding_transaction(&id);
+        let _transaction = crate::Nip46Session::during_adoption(Some(&observer), async {
+            Ok(transaction.lock().await)
+        })
+        .await?;
+        let _workers = crate::Nip46Session::during_adoption(Some(&observer), async {
+            Ok(self.manager.lock_worker_transaction().await)
+        })
+        .await?;
+        self.shared().lifecycle().ensure_running()?;
+        self.app().ensure_storage_open("NIP-46 adoption")?;
+
+        let existing = match self.app().account_home().account(&id) {
+            Ok(account) => {
+                refuse_unlinked(&account)?;
+                if account.local_signing {
+                    return Err(onboarding_error());
+                }
+                Some(account)
+            }
+            Err(AccountHomeError::UnknownAccount(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+
+        let origin = match &existing {
+            None => ExternalSetupOrigin::Created,
+            Some(account) if !account.external_signing => ExternalSetupOrigin::Promoted,
+            Some(_) => ExternalSetupOrigin::Existing,
+        };
+        let account_label = existing
+            .as_ref()
+            .map(|account| account.label.clone())
+            .unwrap_or_else(|| id.clone());
+        let was_signed_out = existing.as_ref().is_some_and(|account| account.signed_out);
+        let previous_onboarding = match &existing {
+            Some(account) => self
+                .app()
+                .account_home()
+                .account_onboarding(&account.label)?,
+            None => None,
+        };
+        let mut account_created = false;
+        let mut promoted = false;
+        let mut onboarding_mutated = false;
+        let mut cleared_signed_out = false;
+        let mut binding: Option<Nip46Binding> = None;
+
+        let setup = async {
+            let (account, snapshot) = match existing {
+                Some(account) => {
+                    let had_checkpoint = previous_onboarding.is_some();
+                    let snapshot = self.initialize_onboarding(&account, options)?;
+                    if !had_checkpoint || was_signed_out {
+                        onboarding_mutated = true;
+                    }
+                    let account = self.app().account_home().add_external_signer_account(&id)?;
+                    if matches!(origin, ExternalSetupOrigin::Promoted) {
+                        promoted = true;
+                    }
+                    (account, snapshot)
+                }
+                None => {
+                    // Record ownership of this setup before making the external
+                    // account visible, just as the nsec and host-signer paths do.
+                    let pending = AccountSummary {
+                        label: id.clone(),
+                        account_id_hex: id.clone(),
+                        local_signing: false,
+                        external_signing: true,
+                        signed_out: false,
+                        unlinked: false,
+                    };
+                    self.app().account_home().begin_account_setup_with(
+                        &pending,
+                        false,
+                        AccountSetupKind::InteractiveIdentity,
+                        AccountSetupPhase::LocalStateCreated,
+                    )?;
+                    let account = self.app().account_home().add_external_signer_account(&id)?;
+                    account_created = true;
+                    let snapshot = self.initialize_onboarding(&account, options)?;
+                    onboarding_mutated = true;
+                    (account, snapshot)
+                }
+            };
+
+            let accounts = self.manager.clone();
+            let label = account.label.clone();
+            let bind_session = session.clone();
+            binding = blocking_app_task(move || {
+                accounts.track_nip46_session(&label, bind_session, generation)
+            })
+            .await?;
+
+            if was_signed_out {
+                self.app()
+                    .account_home()
+                    .set_account_signed_out(&account.label, false)?;
+                cleared_signed_out = true;
+            }
+            self.app().inner.presentation_signals.catalog_changed();
+
+            self.manager.clear_startup_retry(&snapshot.account_id_hex);
+            crate::Nip46Session::during_adoption(Some(&observer), async {
+                self.manager
+                    .reconcile_locked_report_for(Some(&snapshot.account_id_hex))
+                    .await?
+                    .for_account(&snapshot.account_id_hex)
+            })
+            .await?;
+            Ok(snapshot)
+        }
+        .await;
+
+        match setup {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                // Undo every applied step in reverse order before surfacing the
+                // original error, so a failed bind, checkpoint init, or
+                // reconciliation never leaves an orphaned credential or an
+                // ungated runnable account.
+                let mut rollback_err: Option<AppError> = None;
+                let mut record_err = |res: Result<(), AppError>| {
+                    if let Err(err) = res
+                        && rollback_err.is_none()
+                    {
+                        rollback_err = Some(err);
+                    }
+                };
+                if cleared_signed_out {
+                    record_err(
+                        self.app()
+                            .account_home()
+                            .set_account_signed_out(&account_label, true)
+                            .map(drop)
+                            .map_err(AppError::from),
+                    );
+                }
+                if let Some(binding) = binding {
+                    record_err(
+                        blocking_app_task(move || {
+                            binding
+                                .session
+                                .unbind_account(
+                                    &binding.previous,
+                                    binding.previous_signer,
+                                    binding.generation,
+                                )
+                                .map_err(AppError::from)
+                        })
+                        .await,
+                    );
+                }
+                match origin {
+                    ExternalSetupOrigin::Created if account_created => {
+                        self.state.account_removed(&id);
+                        self.app().inner.presentation_signals.catalog_changed();
+                        if let Some(rollback) = rollback_err {
+                            let _ = self
+                                .manager
+                                .rollback_account_after_setup_failure::<()>(&account_label, error);
+                            return Err(rollback);
+                        }
+                        return self
+                            .manager
+                            .rollback_account_after_setup_failure(&account_label, error);
+                    }
+                    ExternalSetupOrigin::Created => {}
+                    ExternalSetupOrigin::Promoted | ExternalSetupOrigin::Existing => {
+                        if promoted {
+                            record_err(
+                                self.app()
+                                    .account_home()
+                                    .revert_external_signer_upgrade(&account_label)
+                                    .map_err(AppError::from),
+                            );
+                        }
+                        if onboarding_mutated && was_signed_out {
+                            record_err(
+                                self.app()
+                                    .account_home()
+                                    .restore_account_onboarding(
+                                        &account_label,
+                                        previous_onboarding.as_deref(),
+                                    )
+                                    .map_err(AppError::from),
+                            );
+                        }
+                        record_err(self.manager.reconcile_nip46_cleanup_locked(&id).await);
+                    }
+                }
+                self.app().inner.presentation_signals.catalog_changed();
+                if let Some(rollback) = rollback_err {
+                    return Err(rollback);
+                }
+                Err(error)
+            }
+        }
+    }
     fn refresh_stale_prerequisites(
         &self,
         c: &mut OnboardingCheckpoint,
@@ -2564,7 +2776,7 @@ impl AccountSetup<'_> {
                             if self.require_live_onboarding_attempt(c).is_err() {
                                 return Err(onboarding_error());
                             }
-                            set_key_package_operation_error(c, &error);
+                            set_key_package_operation_error(c, account.external_signing, &error);
                         }
                     }
                 }
@@ -2747,13 +2959,67 @@ impl AccountSetup<'_> {
     }
 }
 
+fn is_onboarding_signer_unavailable(error: &AppError) -> bool {
+    match error {
+        AppError::ExternalSignerUnavailable(_) => true,
+        AppError::Nip46(err) if err.is_unavailable() => true,
+        AppError::Publish(message) => crate::Nip46Error::is_signer_unavailable_message(message),
+        AppError::Session(err) => {
+            crate::Nip46Error::is_signer_unavailable_message(&err.to_string())
+        }
+        AppError::Account(marmot_session::AccountError::KeyPackage(kp))
+            if !kp.endpoint_failures.is_empty() =>
+        {
+            false
+        }
+        AppError::Account(err) => {
+            crate::Nip46Error::is_signer_unavailable_message(&err.to_string())
+        }
+        AppError::Transport(TransportAdapterError::PublishEndpoints(_)) => false,
+        AppError::Transport(err) => {
+            crate::Nip46Error::is_signer_unavailable_message(&err.to_string())
+        }
+        _ => false,
+    }
+}
+
+fn onboarding_external_signer_error(
+    account: &AccountSummary,
+    error: transport_nostr_peeler::MarmotSignerError,
+    context: &str,
+) -> AppError {
+    let app_error = crate::external_signer_error(error, context);
+    if account.external_signing && is_onboarding_signer_unavailable(&app_error) {
+        AppError::ExternalSignerUnavailable(account.account_id_hex.clone())
+    } else {
+        app_error
+    }
+}
+
+fn onboarding_transport_signer_error(
+    account: &AccountSummary,
+    error: TransportAdapterError,
+) -> AppError {
+    let app_error = AppError::from(error);
+    if account.external_signing && is_onboarding_signer_unavailable(&app_error) {
+        AppError::ExternalSignerUnavailable(account.account_id_hex.clone())
+    } else {
+        app_error
+    }
+}
+
 fn set_operation_error(c: &mut OnboardingCheckpoint, step: OnboardingStep, error: &AppError) {
     let (status, issue) = match error {
         AppError::ExternalSignerUnavailable(_) => (
             OnboardingStatus::WaitingForSigner,
             OnboardingIssue::SignerUnavailable,
         ),
-        AppError::ExternalSignerRejected => (
+        AppError::Nip46(err) if err.is_unavailable() => (
+            OnboardingStatus::WaitingForSigner,
+            OnboardingIssue::SignerUnavailable,
+        ),
+        AppError::ExternalSignerRejected
+        | AppError::Nip46(crate::Nip46Error::Rejected | crate::Nip46Error::Cancelled) => (
             OnboardingStatus::WaitingForSigner,
             OnboardingIssue::SignerRejected,
         ),
@@ -2888,7 +3154,11 @@ fn publish_failure_findings(
     findings
 }
 
-fn set_key_package_operation_error(c: &mut OnboardingCheckpoint, error: &AppError) {
+fn set_key_package_operation_error(
+    c: &mut OnboardingCheckpoint,
+    external_signing: bool,
+    error: &AppError,
+) {
     if let AppError::Account(marmot_session::AccountError::KeyPackage(kp)) = error
         && !kp.endpoint_failures.is_empty()
     {
@@ -2905,6 +3175,11 @@ fn set_key_package_operation_error(c: &mut OnboardingCheckpoint, error: &AppErro
             OnboardingStatus::RetryableFailure,
             findings,
         );
+        return;
+    }
+    if external_signing && is_onboarding_signer_unavailable(error) {
+        let unavailable = AppError::ExternalSignerUnavailable(c.snapshot.account_id_hex.clone());
+        set_operation_error(c, OnboardingStep::KeyPackage, &unavailable);
         return;
     }
     set_operation_error(c, OnboardingStep::KeyPackage, error);
@@ -4534,7 +4809,7 @@ impl AccountSetup<'_> {
                     .map_err(|_| {
                         AppError::ExternalSignerUnavailable(account.account_id_hex.clone())
                     })?
-                    .map_err(|error| crate::external_signer_error(error, context))
+                    .map_err(|error| onboarding_external_signer_error(account, error, context))
             })
             .await?;
         self.require_live_onboarding_attempt(c)?;
@@ -4755,7 +5030,7 @@ impl AccountSetup<'_> {
                         failure.endpoint_failures
                     }
                     Err(error) => {
-                        let app_error = AppError::from(error);
+                        let app_error = onboarding_transport_signer_error(&account, error);
                         if matches!(
                             app_error,
                             AppError::ExternalSignerUnavailable(_)

@@ -277,9 +277,20 @@ pub use client::{
     ExternalTreeInviteAcceptOutcome, ExternalTreeInviteHost, PendingExternalTreeInvite,
 };
 
+/// Post-quantum app wire parsers (`marmot-push-v2`, kind `478` PQ seed, and
+/// kind `473` `HistoryDelivery`). Exposed for `test-support` harnesses.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use client::account_pq_seed::{
+    SeedMessage as AccountPqSeedMessage, decode as decode_account_pq_seed,
+    encode as encode_account_pq_seed,
+};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use groups::decode_received_event;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use history_delivery::{DeliveredBundle, HistoryDelivery, MAX_HISTORY_DELIVERY_CONTENT_BYTES};
 /// Header checks that run on fetched image bytes before any tap: sticker and
 /// custom-emoji assets, and avatars. Exposed for the fuzz harness (mdk#4221).
 #[cfg(feature = "test-support")]
@@ -293,6 +304,14 @@ pub use media::attachment_type::{Sniffed, sniff, sniff_bytes};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use media::avatar::validate as validate_avatar_image;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use notifications::push_v2::{
+    GroupPushTokenRecordV2, PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN,
+    PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES, PushGossipActionV2, PushTokenRemovalRecordV2,
+    parse_encrypted_token_v2_header, parse_notification_trigger_parts_v2,
+    parse_notification_trigger_rumor_v2, parse_push_gossip_v2, parse_push_repair_ask_v2,
+};
 
 /// How many account read-state publishes the test oracle checked in this
 /// process (mdk#3273). The oracle runs only in marmot-app's own tests, so a
@@ -321,9 +340,9 @@ pub use client::device_group::ConfirmedDeviceLink;
 pub use client::device_group::{LinkedDevice, LinkedDeviceStatus};
 pub use client::device_pairing::{
     ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, DeviceGroupMoveSibling,
-    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkChoices, DeviceLinkEmoji,
-    DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot,
-    LinkChatProgress, NewDeviceLinkState,
+    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkAttempt, DeviceLinkAttemptState,
+    DeviceLinkChoices, DeviceLinkEmoji, DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt,
+    DeviceLinkPromptState, DeviceLinkSnapshot, LinkChatProgress, NewDeviceLinkState,
 };
 pub use client::device_security::{
     DeviceGroupDeviceKey, DeviceGroupSecurity, DeviceSecurityStatus, KeyPackageSlotStatus,
@@ -428,6 +447,9 @@ pub use nostr_directory::{
     UserDirectoryLocalAccount, UserDirectoryRecord, UserDirectoryRefresh, UserDirectorySearch,
     UserDirectorySearchResult, UserProfileMetadata, UserSearchParams, UserSearchSubscription,
     UserSearchUpdate, sort_user_search_results,
+};
+pub use nostr_directory::{
+    DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
 };
 pub(crate) use nostr_directory::{KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA};
 pub use nostr_directory::{
@@ -682,9 +704,10 @@ impl Nip46Adoption {
 }
 
 #[derive(Default)]
-struct Nip46Adoptions {
+pub(crate) struct Nip46Adoptions {
     closed: bool,
     active: Vec<Nip46Adoption>,
+    removing: HashMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -2856,6 +2879,7 @@ impl MarmotApp {
             ended_pq_key_groups_swept: false,
             compromise_warning_gather_due: true,
             device_link_changed: true,
+            device_link_activity_changed: true,
             link_chat_progress: Box::default(),
             account_pq_seed: Box::default(),
             chat_history_imports_changed: true,

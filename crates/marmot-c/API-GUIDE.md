@@ -1084,9 +1084,19 @@ On a device already signed in, Not now for the prompt `prompt_id`. Free the snap
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdecline_device_link)
 
+### `marmot_device_link_activity`
+
+Read incoming link requests from the account worker's published view. On success, a NULL result means the view is unavailable. A present list can be empty before the worker first checks for requests. Refresh on `MARMOT_EVENT_DEVICE_LINK_ACTIVITY_CHANGED`. `received_at` is when this device read the request, by its own clock. Free the list with `marmot_device_link_attempt_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdevice_link_activity)
+
+### `marmot_device_link_attempt_list_free`
+
+Free an activity list and all its entries. NULL is a no-op.
+
 ### `marmot_device_link_snapshot`
 
-Linking as this device shows it now, changing nothing. `new_device` is NULL unless this device asked to be linked; `prompts` lists the sign-ins it can link. The states are C tagged unions: `Comparing` carries `code`/`code_len` emoji, `CannotLink` carries `missing`/`missing_len` strings (a `device_group:` entry names a requirement an older post-quantum device group lacks), `UpdateNewDevice` and `UpdateThisDevice` name the device whose app must update for post-quantum linking, and `AddedElsewhere` carries both labels. Re-read on `MARMOT_EVENT_DEVICE_LINK_CHANGED`. Free with `marmot_device_link_snapshot_free`. The snapshot's `chat_progress` gives the approver's remaining Adds or, on the new device, the remaining local joins among the reported chats. An absent entry means unavailable.
+Read the interactive linking snapshot after the account worker drives pairing. `new_device` is NULL unless this device asked to be linked; `prompts` lists the sign-ins it can link. The states are C tagged unions: `Comparing` carries `code`/`code_len` emoji, `CannotLink` carries `missing`/`missing_len` strings (a `device_group:` entry names a requirement an older post-quantum device group lacks), `UpdateNewDevice` and `UpdateThisDevice` name the device whose app must update for post-quantum linking, and `AddedElsewhere` carries both labels. Re-read on `MARMOT_EVENT_DEVICE_LINK_CHANGED`. Free with `marmot_device_link_snapshot_free`. The snapshot's `chat_progress` gives the approver's remaining Adds or, on the new device, the remaining local joins among the reported chats. An absent entry means unavailable.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotdevice_link_snapshot)
 
@@ -1812,6 +1822,12 @@ Return durable client credentials and pinned identities as JSON. Store only in a
 ### `marmot_nip46_free`
 
 Release only this C handle without cancelling the shared session, remote logout, or removing persisted credentials. MDK retains attached sessions, so account signing and other handles remain usable. An unbound session stops when its final owner drops. Explicit `marmot_nip46_cancel` remains terminal. Join all callers first and free before the creating client. NULL is a no-op.
+
+### `marmot_begin_nip46_onboarding`
+
+Adopt an already-verified `Ready` NIP-46 session into MDK's durable interactive onboarding flow without publishing relay lists or KeyPackages yet. Requires successful explicit `marmot_nip46_connect` first; other states, foreign-owner handles, unlinked accounts, and existing local-signing accounts are rejected without mutating account state. Pass `flags` as a bitmask of `MARMOT_ONBOARDING_*` constants (`0` for defaults) and `NULL, 0` for `inbox_relays` to reuse `default_relays`. Run off UI; free the returned snapshot with `marmot_onboarding_snapshot_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotbegin_nip46_onboarding)
 
 ### `marmot_nip46_login`
 
@@ -3677,6 +3693,23 @@ Free a `MarmotPublicEventPreviewList` and every row in it. Do not free individua
 Blocking relay refresh of one reference when it is missing or stale, then its local state. Free with `marmot_public_event_preview_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotresolve_public_event_preview)
+
+</details>
+
+<details>
+<summary>Nostr reference decoding</summary>
+
+Pure, network-free decoding of one Nostr reference token: no client, account or runtime access, so both calls are safe anywhere, including before the first client exists.
+
+### `marmot_decode_reference`
+
+Decode one reference token for one context and write an owned `MarmotDecodedReference` to `out`: the target plus the untrusted relay, author and kind hints that traveled with the token. `context` is a `MarmotReferenceContext` discriminant as `uint32_t` (0 Identity, 1 Event, 2 Prose) — the generated header exports the enum as `MARMOT_REFERENCE_CONTEXT_*` constants, so pass those instead of hard-coded numbers — and an out-of-range value is `MARMOT_STATUS_INVALID_ARGUMENT`; a NULL `reference` or a required out-pointer is `MARMOT_STATUS_NULL_POINTER`, both checked before any work. The token is borrowed and never retained. A bounded decode failure — empty or oversized input, a token of no accepted shape, a family the context does not accept, or a secret-key reference — is not a status error: the status stays `MARMOT_STATUS_OK`, `out` is written NULL, and `out_reason` carries the matching `MarmotReferenceDecodeError` discriminant. A bounded rejection is not a failed call: it leaves `marmot_last_error_message()` untouched, preserving the most recent failure's diagnostic, and reports only through `out_reason`. `out_reason` is written only for that case. A reference that decodes but whose target carries a U+0000 byte — which a NUL-terminated C string cannot hold unaltered — returns `MARMOT_STATUS_REFERENCE_UNREPRESENTABLE` (140), sets `*out` to NULL, and leaves `*out_reason` unchanged, instead of silently altering the identifier; the uniffi surface is unaffected. The hints cannot carry a U+0000: relay hints are WHATWG-serialized relay URLs (C0 controls percent-encode in the path, NUL hosts are refused at parse) and the author hint is lowercase hex. Failures never echo the input, and an `nsec` is never resolved on any context. Free the record with `marmot_decoded_reference_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#decode_reference)
+
+### `marmot_decoded_reference_free`
+
+Free a `MarmotDecodedReference` returned by `marmot_decode_reference`, deeply: the target's strings and the relay-hint list with its strings. NULL is a no-op.
 
 </details>
 

@@ -286,9 +286,30 @@ impl WorkerReconcileReport {
     }
 }
 
-struct AccountTeardownGuard<'a> {
+pub(super) struct AccountTeardownGuard<'a> {
     manager: &'a AccountManager,
     account_id: String,
+}
+
+pub(super) struct Nip46RemovalGuard {
+    _transaction: tokio::sync::OwnedMutexGuard<()>,
+    adoptions: Arc<StdMutex<crate::Nip46Adoptions>>,
+    account_id: String,
+}
+
+impl Drop for Nip46RemovalGuard {
+    fn drop(&mut self) {
+        let mut adoptions = self
+            .adoptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = adoptions.removing.get_mut(&self.account_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                adoptions.removing.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -298,7 +319,7 @@ struct TrackedWorkerReaper {
 }
 
 impl<'a> AccountTeardownGuard<'a> {
-    fn new(manager: &'a AccountManager, account_id: String) -> Self {
+    pub(super) fn new(manager: &'a AccountManager, account_id: String) -> Self {
         manager.set_account_tearing_down(&account_id, true);
         Self {
             manager,
@@ -1912,6 +1933,17 @@ pub enum MarmotAppEvent {
     /// device, session or group identities, and may fire with no visible
     /// change.
     DeviceLinkChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
+    /// Incoming link activity changed: re-read `device_link_activity`. Fires
+    /// as soon as the worker has the new activity, before it waits on an
+    /// external signer or relay to send its pairing reply, so a host can
+    /// show a notice that a device asked to link. Also fires when a
+    /// reconnect drops the account's client, whose requests then read as
+    /// unavailable, and once each time the account's worker opens or
+    /// reconnects. Carries no device, session or group identities.
+    DeviceLinkActivityChanged {
         account_id_hex: String,
         account_label: String,
     },
@@ -5322,6 +5354,20 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Observe an existing account worker's last published incoming link requests.
+    ///
+    /// No worker is started and no pairing, signing, publication, or storage
+    /// work is scheduled. `None` means the activity view is unavailable, as
+    /// while a reconnect waits to reopen the account's client. A present
+    /// empty list means the worker knows of no incoming requests.
+    /// Re-read on `DeviceLinkActivityChanged`. This is an in-memory view, not an audit log.
+    pub async fn device_link_activity(
+        &self,
+        account_ref: &str,
+    ) -> Result<Option<Vec<crate::DeviceLinkAttempt>>, AppError> {
+        self.accounts.device_link_activity(account_ref).await
+    }
+
     async fn device_link(
         &self,
         account_ref: &str,
@@ -8118,12 +8164,12 @@ impl AccountManager {
         &self,
         gate: Arc<Mutex<()>>,
         account_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
+    ) -> Nip46RemovalGuard {
         let user = PublicKey::from_hex(account_id).ok();
         let acquisition = gate.lock_owned();
         tokio::pin!(acquisition);
         let ready = {
-            let adoptions = self
+            let mut adoptions = self
                 .app
                 .inner
                 .nip46_adoptions
@@ -8136,11 +8182,29 @@ impl AccountManager {
                     adoption.session.cancel();
                 }
             }
+            if ready.is_some() {
+                *adoptions.removing.entry(account_id.to_owned()).or_default() += 1;
+            }
             ready
         };
-        match ready {
+        let transaction = match ready {
             Some(guard) => guard,
-            None => acquisition.await,
+            None => {
+                let guard = acquisition.await;
+                let mut adoptions = self
+                    .app
+                    .inner
+                    .nip46_adoptions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *adoptions.removing.entry(account_id.to_owned()).or_default() += 1;
+                guard
+            }
+        };
+        Nip46RemovalGuard {
+            _transaction: transaction,
+            adoptions: Arc::clone(&self.app.inner.nip46_adoptions),
+            account_id: account_id.to_owned(),
         }
     }
 

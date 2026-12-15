@@ -59,6 +59,9 @@ pub use records::{
     display_name_for_profile, followed_account_id, follows_from_tags, profile_content_json,
     public_directory_user_record,
 };
+pub use reference::{
+    DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
+};
 pub use resources::{BlockListSink, DirectoryAccount, DirectoryResources};
 pub use search::{
     OFF_GRAPH_SEARCH_RADIUS, SearchUpdateTrigger, UserSearchParams, UserSearchSubscription,
@@ -96,12 +99,6 @@ pub use published_records::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use records::MAX_FOLLOW_LIST_ENTRIES;
-/// The NIP-19 / hex reference decoder behind public-event previews and
-/// identity resolution, for the fuzz harness (mdk#4221).
-#[cfg(any(test, feature = "test-support"))]
-pub use reference::{
-    DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
-};
 #[cfg(any(test, feature = "test-support"))]
 pub use search::MAX_SUPPORTED_SEARCH_RADIUS;
 #[cfg(any(test, feature = "test-support"))]

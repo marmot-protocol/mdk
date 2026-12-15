@@ -832,6 +832,36 @@ On the new device, record that the user says both screens show the same emoji. `
 
 On a device already signed in, Not now for the prompt `prompt_id`: the prompt goes and the new device's link ends with `CancelledElsewhere`. Refused with `unknown_prompt` for a stale prompt.
 
+### `Marmot::device_link_activity`
+
+**Current.**
+
+Read incoming link attempts from the selected account's last published view.
+Call on initial load and after `DeviceLinkActivityChanged`, which fires
+before the worker waits on an external signer or relay to send its reply.
+An absent value means
+unavailable, including when the worker is absent or has exited, a reconnect is
+waiting to reopen the account's client, device groups are disabled, or a
+pairing drive could not read the view. The published list
+can be empty before the worker first checks for attempts. Invalid, signed-out and
+public-only accounts return an error, as do a stopped runtime and closed
+storage. Each entry has an opaque id scoped to the worker, `received_at`,
+and a display state. `received_at` is when this device read the request, in
+Unix seconds by its own clock; the sender's timestamp is not used. `Linking`
+and `Linked` come only from links this device approved. An attempt for a device
+another device added to the roster is omitted unless this device has
+attempt-level evidence about it (it already ended, was superseded as
+`CancelledElsewhere`, or arrived for a slot already listed in the roster such
+as a move request), so a `Pending` entry can disappear once another device adds
+the new device. Keep comparison codes and roster details in the interactive
+flow.
+
+Use this read for notices, including on accounts using an external signer.
+After resolving the account, the call reads the worker's published memory
+without starting a worker, requesting signing, advancing pairing, or sending
+anything. It reports observations retained by the worker. The list can change
+or disappear when the worker restarts or reconnects.
+
 ### `Marmot::device_link_snapshot`
 
 **Current.**
@@ -2260,6 +2290,17 @@ Register or update the account's native push token with an optional authenticate
 </details>
 
 <details>
+<summary>commands/reference.rs</summary>
+
+### `decode_reference`
+
+**Current free function.** Generated Swift/Kotlin name: `decodeReference`.
+
+Decode one Nostr reference token into its typed target with no network, account or runtime access. Pass the token and the context that decides the accepted families: `npub`, `nprofile`, `note`, `nevent` and `naddr` cross bare or `nostr:`-wrapped wherever their family is admitted. `Identity` resolves account keys — bare hex keys plus `npub`/`nprofile` in both spellings; a `nostr:`-wrapped hex token is `Malformed` there, because hex crosses bare only in the identity context. `Event` resolves preview-style references: hex event ids in both spellings, `note`, `nevent`, `naddr`. `Prose` resolves explicit family references only — hex is ambiguous in prose (a bare 32 bytes is both an event id and a public key) and fails as `Malformed` in either spelling. The deprecated `nrelay` family is a bounded `Malformed` in all three contexts, bare or `nostr:`-wrapped. The target is a lowercase-hex public key, a lowercase-hex event id or a `(kind, author, d)` coordinate. The returned `relay_hints`, `author_hint` and `kind_hint` fields are untrusted query inputs, never identity. Failures are bounded reasons (`Malformed`, `UnsupportedFamily`, `SecretRejected`) on the function's own `ReferenceDecodeErrorFfi` error and never echo the input; an `nsec` is never resolved on any context. Use it wherever message prose or stored links must name an identity, event or coordinate: the preview methods accept only their own event-reference families, and follow-list methods only identity references.
+
+</details>
+
+<details>
 <summary>commands/relay.rs</summary>
 
 ### `Marmot::retired_relay_hosts`
@@ -3508,7 +3549,17 @@ Create an offline MDK-owned session from a bunker URI, pairing config, or secret
 
 [Session lifecycle](README.md#nip-46-accounts)
 
+### `Marmot::begin_nip46_onboarding`
+
+**Current.**
+
+Adopt an already-verified `Ready` MDK-owned NIP-46 session into MDK's durable interactive onboarding flow without publishing relay lists or KeyPackages yet. Await successful `connect` first; other states, foreign-owner handles (`ExternalSignerMismatch`), unlinked accounts, and existing local-signing accounts are rejected without mutating account state. Persists the NIP-46 credentials and gates the account until `run_onboarding` reaches `snapshot.ready`. Cold restarts restore the NIP-46 session and keep the account gated; `nip46_resume` returns the live session during setup, and `cancel_onboarding` / `recover_onboarding` detach and erase the local pairing.
+
+[Session lifecycle](README.md#nip-46-accounts)
+
 ### `Marmot::nip46_login`
+
+**Compatibility.** Prefer `begin_nip46_onboarding` for an interactive imported-account workflow.
 
 Create or reopen the external account using the verified shared signer and persist its communication credentials through MDK's configured secret store. Requires a successful explicit `connect` and an already-verified `Ready` session; other states are rejected without connecting, discovering relays, or creating an account. Messaging relay-list discovery and default publication follow external-signer login. Empty inbox relays reuse defaults. A session from another Marmot object returns `ExternalSignerMismatch` before network work.
 

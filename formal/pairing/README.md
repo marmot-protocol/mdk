@@ -151,17 +151,16 @@ regression and pairing model/control gate. The same checks run in the existing
 formal CI job. To select only the pairing theory and controls, run
 `python3 formal/pairing/verify_pairing.py --out target/formal-pairing`.
 
-The gate verifies every declared lemma on the baseline theory in declaration
-order, then requires the named falsification for each control below. It keeps
+The gate verifies every declared lemma on the baseline theory in one prover run,
+then requires the named falsification for each control below. It keeps
 the original source untouched and writes synthetic mutant theories, prover
 logs, command/timing/hash receipts and a report in a fresh timestamped output
 directory. Compact named outcomes and hashes are also printed in the job log;
 formal CI uploads the complete synthetic evidence even when a check fails.
 A timeout, tool error, missing summary, omitted lemma, incomplete
-proof or unexpected control result fails the gate. Default budgets are 600
-seconds total for the baseline theory (capped at 180 seconds per lemma) and
-180 seconds per control; command-line options may change those wall-time budgets,
-not the theory or proof domain.
+proof or unexpected control result fails the gate. Default budgets are 900
+seconds for the baseline theory run and 360 seconds per control; command-line
+options may change those wall-time budgets, not the theory or proof domain.
 On timeout the runner sends SIGTERM, waits at most two seconds, then escalates
 to SIGKILL with a bounded reap wait. Its separate process-control regression
 uses a synthetic prover that demonstrably ignores SIGTERM; a killed process

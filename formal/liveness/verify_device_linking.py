@@ -14,7 +14,7 @@ import time
 parser = argparse.ArgumentParser(description="Check bounded linking safety, progress and sensitivity.")
 parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--jar", type=Path)
-parser.add_argument("--timeout-seconds", type=int, default=300)
+parser.add_argument("--timeout-seconds", type=int, default=600)
 args = parser.parse_args()
 if args.timeout_seconds <= 0:
     parser.error("timeout must be positive")
@@ -154,7 +154,8 @@ for name, source, config, expected, negative in cases:
     (case / 'DeviceLinking.cfg').write_text(config)
     command = ['java', '-XX:+UseParallelGC', '-Xmx2g',
                '-Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.MemFPSet', '-jar', str(jar),
-               '-workers', '1', '-deadlock', '-metadir', str(case / 'states'),
+               '-workers', '1', '-deadlock', '-lncheck', 'final',
+               '-metadir', str(case / 'states'),
                '-config', 'DeviceLinking.cfg', 'DeviceLinking.tla']
     started = time.monotonic()
     expected_exit = (

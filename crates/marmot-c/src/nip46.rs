@@ -9,6 +9,10 @@ use crate::macros::{c_enum, c_mirror};
 use crate::memory::{self, CFree, required_str, str_array};
 use crate::status::{MarmotStatus, set_last_error, status_from_error};
 use crate::types::account::MarmotAccountSummary;
+use crate::types::onboarding::{
+    MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST,
+    MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND, MarmotOnboardingSnapshot,
+};
 use crate::{MarmotClient, block_on_handle, client_ref, ffi_guard, preflight_out_ptr};
 
 c_enum! {
@@ -307,6 +311,84 @@ pub unsafe extern "C" fn marmot_nip46_login(
         )) {
             Ok(summary) => {
                 unsafe { out.write(memory::boxed(MarmotAccountSummary::from(summary))) };
+                MarmotStatus::Ok
+            }
+            Err(error) => status_from_error(&error),
+        }
+    })
+}
+
+/// Adopt a verified Ready NIP-46 session into durable interactive onboarding
+/// without publishing relay lists or KeyPackages yet.
+/// Await successful `marmot_nip46_connect` first; other states are rejected
+/// without connecting or creating an account. `flags` is a bitmask of
+/// `MARMOT_ONBOARDING_*` options (0 for defaults).
+///
+/// # Safety
+/// All pointers must be valid for the call; client and session must match.
+/// Free `out` with `marmot_onboarding_snapshot_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_begin_nip46_onboarding(
+    client: *const MarmotClient,
+    session: *const MarmotNip46Session,
+    default_relays: *const *const c_char,
+    default_relays_len: usize,
+    discovery_relays: *const *const c_char,
+    discovery_relays_len: usize,
+    inbox_relays: *const *const c_char,
+    inbox_relays_len: usize,
+    flags: u32,
+    out: *mut *mut MarmotOnboardingSnapshot,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        if let Err(status) = unsafe { preflight_out_ptr(out) } {
+            return status;
+        }
+        const ALLOWED_FLAGS: u32 = MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST
+            | MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND;
+        if flags & !ALLOWED_FLAGS != 0 {
+            set_last_error("unknown onboarding option flags");
+            return MarmotStatus::InvalidArgument;
+        }
+        let client = match unsafe { client_ref(client) } {
+            Ok(client) => client,
+            Err(status) => return status,
+        };
+        let session = match unsafe { session_ref(session) } {
+            Ok(session) => session,
+            Err(status) => return status,
+        };
+        if let Err(status) = check_owner(client, session) {
+            return status;
+        }
+        let default_relays = match unsafe { str_array(default_relays, default_relays_len) } {
+            Ok(relays) => relays,
+            Err(status) => return status,
+        };
+        let discovery_relays = match unsafe { str_array(discovery_relays, discovery_relays_len) } {
+            Ok(relays) => relays,
+            Err(status) => return status,
+        };
+        let inbox_relays = match unsafe { str_array(inbox_relays, inbox_relays_len) } {
+            Ok(relays) => relays,
+            Err(status) => return status,
+        };
+        let options = marmot_uniffi::OnboardingOptionsFfi {
+            default_relays,
+            discovery_relays,
+            inbox_relays,
+            create_missing_inbox_list: flags & MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST != 0,
+            pass_device_notice_when_none_found: flags
+                & MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND
+                != 0,
+        };
+        match client.block_on(
+            client
+                .marmot
+                .begin_nip46_onboarding(session.inner.clone(), options),
+        ) {
+            Ok(snapshot) => {
+                unsafe { out.write(memory::boxed(MarmotOnboardingSnapshot::from(snapshot))) };
                 MarmotStatus::Ok
             }
             Err(error) => status_from_error(&error),

@@ -2426,7 +2426,7 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         run_net_isolated_block = shell_body.split("run_net_isolated() {", 1)[1].split("}\n", 1)[0]
         self.assertIn("sudo -n unshare --net", run_net_isolated_block)
         self.assertNotIn("${{", shell_body)
-        self.assertIn("target_max_seconds=60", shell_body)
+        self.assertIn("target_max_seconds=45", shell_body)
         self.assertIn("run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay", shell_body)
         self.assertIn(
             'run_net_isolated timeout "$((target_max_seconds + 10))" ./target/debug/marmot-fuzz fuzz',

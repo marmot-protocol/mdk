@@ -7,7 +7,7 @@
 //! memory. Nothing here persists or logs a code, key, session id, slot or
 //! label; a restart ends every session.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -154,6 +154,10 @@ pub(crate) struct DevicePairing {
     /// Linking as hosts were last told it changed; empty when the client
     /// opens, which announces it.
     last_view: DeviceLinkSnapshot,
+    /// Incoming link activity as hosts were last told it changed: what
+    /// `device_link_activity` answers. None while pairing is off or the view
+    /// could not be read.
+    activity: Option<Vec<crate::DeviceLinkAttempt>>,
     /// When each pending link was first seen missing from its quiet device
     /// group's roster, keyed by group and slot; the settlement window counts
     /// from then. In memory, so a restart starts the window again.
@@ -170,8 +174,11 @@ pub(crate) struct DevicePairing {
 
 impl DevicePairing {
     pub(crate) fn new(inbox: Option<PairingInbox>) -> Self {
+        // A fresh pairing inbox starts without any observed attempts.
+        let activity = inbox.as_ref().map(|_| Vec::new());
         Self {
             inbox,
+            activity,
             // A failed link this device approved may still be listed: the
             // first drive after open reads the roster (mdk#3265).
             roster_changed: true,
@@ -251,7 +258,10 @@ struct Prompt {
     session_id: SessionId,
     key_package_event_id: KeyPackageEventId,
     key_package_ref: KeyPackageRef,
+    /// The sender's timestamp, capped at `received_at`. Expiry counts from it.
     requested_at: u64,
+    /// When this device read the request, by its own clock.
+    received_at: u64,
     found: Option<FoundKeyPackage>,
     /// Published slot and ciphersuite from a signed event refused because of an
     /// unsupported ciphersuite, used to prune superseded prompts on fallback.
@@ -266,6 +276,15 @@ struct Prompt {
     /// The prompt stays linking until [`AppClient::decide_device_links`]
     /// decides the link.
     publication: Option<LinkPublication>,
+    /// A later request from the same device was seen. Kept after that
+    /// request's row expires, so this attempt stays superseded even if its
+    /// cancel never arrived.
+    superseded: bool,
+    /// The device group's slots when this device read the request: an Add of
+    /// one of them was already present before this request (e.g. a move
+    /// request from an already-linked device). `None` when the roster could
+    /// not be read.
+    slots_at_request: Option<BTreeSet<DeviceSlotId>>,
 }
 
 struct Approval {
@@ -359,10 +378,44 @@ impl Stage {
     }
 }
 
+impl Prompt {
+    /// Whether `other` asks for the same device: the same KeyPackage, or
+    /// KeyPackages found in the same slot.
+    fn same_device(&self, other: &Prompt) -> bool {
+        self.key_package_ref == other.key_package_ref
+            || self
+                .found
+                .as_ref()
+                .zip(other.found.as_ref())
+                .is_some_and(|(this, other)| this.slot == other.slot)
+    }
+}
+
 impl AppClient {
-    pub(super) async fn device_link_live(
+    pub(crate) async fn device_link_live(
         &mut self,
         op: DeviceLinkOp,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
+    ) -> Result<DeviceLinkSnapshot, AppError> {
+        self.device_link_live_at(op, unix_now_seconds(), publish_before_outbox)
+            .await
+    }
+
+    /// [`Self::device_link_live`] with an explicit timestamp.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) async fn device_link_at(
+        &mut self,
+        op: DeviceLinkOp,
+        now: u64,
+    ) -> Result<DeviceLinkSnapshot, AppError> {
+        self.device_link_live_at(op, now, None).await
+    }
+
+    async fn device_link_live_at(
+        &mut self,
+        op: DeviceLinkOp,
+        now: u64,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
     ) -> Result<DeviceLinkSnapshot, AppError> {
         if !self.app.device_groups_enabled() {
             return Err(AppError::DeviceGroupRefused("pairing_unsupported"));
@@ -371,7 +424,6 @@ impl AppClient {
             self.reset_device_group_for_repair().await?;
             return self.device_link_snapshot();
         }
-        let now = unix_now_seconds();
         let result = match op {
             DeviceLinkOp::Start => {
                 // A post-quantum device links only by its `0x0020`
@@ -395,7 +447,8 @@ impl AppClient {
             DeviceLinkOp::ResetForRepair => unreachable!("handled before the pairing drive"),
         };
         // Send what the op owes even when it was refused.
-        self.drive_device_pairing_live().await;
+        self.drive_device_pairing_live(now, publish_before_outbox)
+            .await;
         result?;
         self.device_link_snapshot()
     }
@@ -474,17 +527,24 @@ impl AppClient {
         *self.device_pairing = DevicePairing::new(inbox);
         self.note_device_roster_changed();
         self.device_link_changed = true;
+        self.device_link_activity_changed = true;
+        self.mark_read_state_dirty();
         self.chat_history_imports_changed = true;
         self.refresh_device_labels(true);
         Ok(())
     }
 
-    pub(super) async fn drive_device_pairing_live(&mut self) {
-        self.drive_device_pairing_at(unix_now_seconds()).await;
+    /// [`Self::drive_device_pairing_live`] as of `now`.
+    #[cfg(test)]
+    pub(crate) async fn drive_device_pairing_at(&mut self, now: u64) {
+        self.drive_device_pairing_live(now, None).await;
     }
 
-    /// [`Self::drive_device_pairing_live`] as of `now`.
-    pub(crate) async fn drive_device_pairing_at(&mut self, now: u64) {
+    pub(super) async fn drive_device_pairing_live(
+        &mut self,
+        now: u64,
+        mut publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
+    ) {
         if !self.app.device_groups_enabled() {
             return;
         }
@@ -523,6 +583,17 @@ impl AppClient {
         self.follow_link_publications(now).await;
         self.check_prompts(now).await;
         self.follow_joining(now);
+        // Publish validated incoming requests before settlement I/O (such as
+        // removing an unrelated failed link in `decide_device_links`) or
+        // outbox signing can hold up the drive. `DeviceLinkChanged` stays
+        // after the flush below: hosts re-read the interactive snapshot
+        // through this worker.
+        if let Some(publish) = publish_before_outbox.as_deref_mut() {
+            self.note_request_rivals();
+            let view = self.device_link_snapshot();
+            self.note_device_link_activity(view.as_ref().ok());
+            publish(self);
+        }
         if let Err(error) = self.end_welcome_waits(now) {
             tracing::warn!(
                 target: TARGET,
@@ -540,24 +611,116 @@ impl AppClient {
             tracing::warn!(target: TARGET, method = "drive_device_pairing_at", error_kind = error.privacy_safe_kind(), "could not advance a device-group move; retrying");
         }
         self.decide_device_links(now).await;
+        self.note_request_rivals();
         self.device_pairing.prompts.retain(|prompt| {
             !prompt.stage.is_terminal() || now < prompt.updated_at.saturating_add(SESSION_TTL_SECS)
         });
+        // The incoming activity is settled here. Let the worker announce it
+        // before an external signer or relay can hold up the owed pairing
+        // messages. `DeviceLinkChanged` waits for the flush below: hosts
+        // re-read the interactive snapshot through this worker.
+        if !self.device_pairing.outbox.is_empty()
+            && let Some(publish) = publish_before_outbox
+        {
+            let view = self.device_link_snapshot();
+            self.note_device_link_activity(view.as_ref().ok());
+            publish(self);
+        }
         self.flush_pairing_outbox(now).await;
         self.note_device_link_view();
     }
 
+    /// Remember, on each prompt, the other requests from its device that are
+    /// later or stamped in the same second, before a row expires and takes
+    /// the evidence with it.
+    fn note_request_rivals(&mut self) {
+        note_rivals(&mut self.device_pairing.prompts);
+    }
+
     /// Raise `DeviceLinkChanged` when linking, as hosts would read it,
-    /// differs from what they were last told. A view that can't be read now
-    /// is compared at the next drive.
+    /// differs from what they were last told, and `DeviceLinkActivityChanged`
+    /// when the incoming activity does. A snapshot that can't be read now is
+    /// compared at the next drive, while the activity becomes unavailable.
     fn note_device_link_view(&mut self) {
-        let Ok(view) = self.device_link_snapshot() else {
+        let view = self.device_link_snapshot();
+        self.note_device_link_activity(view.as_ref().ok());
+        let Ok(view) = view else {
             return;
         };
         if view != self.device_pairing.last_view {
             self.device_pairing.last_view = view;
             self.device_link_changed = true;
         }
+    }
+
+    /// Record the incoming activity `view` shows, raising
+    /// `DeviceLinkActivityChanged` when it differs from what hosts were last
+    /// told.
+    fn note_device_link_activity(&mut self, view: Option<&DeviceLinkSnapshot>) {
+        let activity = view.map(|view| self.device_link_activity_of(view));
+        if activity != self.device_pairing.activity {
+            self.device_pairing.activity = activity;
+            self.device_link_activity_changed = true;
+            self.mark_read_state_dirty();
+        }
+    }
+
+    /// The incoming activity of `view`. Another device's Add gives only
+    /// slot-level roster evidence, not attempt-level evidence, so
+    /// `AddedElsewhere` prompts are omitted unless this device knows the
+    /// attempt ended, was superseded, or arrived for a slot already listed in
+    /// the roster (e.g. a move request).
+    fn device_link_activity_of(
+        &mut self,
+        view: &DeviceLinkSnapshot,
+    ) -> Vec<crate::DeviceLinkAttempt> {
+        let prompts = &self.device_pairing.prompts;
+        let existing = self.device_pairing.existing.as_ref();
+        let now = unix_now_seconds();
+        let competing = existing.is_some_and(|existing| existing.competing_requests(now));
+        view.prompts
+            .iter()
+            .filter_map(|shown| {
+                let prompt = prompts.iter().find(|prompt| prompt.id == shown.prompt_id);
+                let state = if matches!(shown.state, DeviceLinkPromptState::AddedElsewhere { .. }) {
+                    let prompt = prompt?;
+                    if prompt.stage.is_terminal() {
+                        crate::DeviceLinkAttemptState::of_prompt(&prompt_state(
+                            prompt, existing, competing, None, now,
+                        ))?
+                    } else if prompt.superseded {
+                        crate::DeviceLinkAttemptState::Ended {
+                            reason: DeviceLinkEndReason::CancelledElsewhere,
+                        }
+                    } else {
+                        let slot = shown
+                            .slot_id_hex
+                            .as_deref()
+                            .and_then(|slot| device_slot(slot).ok());
+                        let already_listed = slot.is_some_and(|slot| {
+                            prompt
+                                .slots_at_request
+                                .as_ref()
+                                .is_some_and(|slots| slots.contains(&slot))
+                        });
+                        if already_listed {
+                            crate::DeviceLinkAttemptState::of_prompt(&prompt_state(
+                                prompt, existing, competing, None, now,
+                            ))?
+                        } else {
+                            return None;
+                        }
+                    }
+                } else {
+                    crate::DeviceLinkAttemptState::of_prompt(&shown.state)?
+                };
+                Some(crate::DeviceLinkAttempt {
+                    attempt_id: shown.prompt_id.clone(),
+                    received_at: prompt.map_or(shown.requested_at, |prompt| prompt.received_at),
+                    state,
+                })
+            })
+            .collect()
     }
 
     async fn receive_pairing_message(&mut self, inbound: InboundPairingMessage, now: u64) {
@@ -590,19 +753,28 @@ impl AppClient {
                     }
                     return;
                 }
+                let slots_at_request = self.trusted_device_roster().ok().map(|roster| {
+                    roster.map_or_else(BTreeSet::new, |(_, roster)| {
+                        roster.devices.keys().copied().collect()
+                    })
+                });
                 self.device_pairing.prompts.push(Prompt {
                     id: new_prompt_id(),
                     session_id,
                     key_package_event_id: request.key_package_event_id,
                     key_package_ref: request.key_package_ref.clone(),
                     requested_at: inbound.created_at.min(now),
+                    received_at: now,
                     found: None,
                     unsupported_ciphersuite_slot: None,
                     stage: Stage::Checking,
                     updated_at: now,
                     approval: None,
                     publication: None,
+                    superseded: false,
+                    slots_at_request,
                 });
+                self.note_request_rivals();
                 // Look for the KeyPackage now, whatever an earlier miss set.
                 self.device_pairing.fetch_after = 0;
             }
@@ -2618,6 +2790,11 @@ impl AppClient {
         Ok(())
     }
 
+    /// The incoming activity hosts were last told of. Reading it does no I/O.
+    pub(crate) fn device_link_activity(&self) -> Option<Vec<crate::DeviceLinkAttempt>> {
+        self.device_pairing.activity.clone()
+    }
+
     // The view.
 
     fn device_link_snapshot(&mut self) -> Result<DeviceLinkSnapshot, AppError> {
@@ -2665,6 +2842,20 @@ impl AppClient {
             device_group_stalled: self.device_group_stalled()?,
             chat_progress: self.link_chat_progress_views(now)?,
         })
+    }
+}
+
+fn note_rivals(prompts: &mut [Prompt]) {
+    for index in 0..prompts.len() {
+        let mut superseded = false;
+        for other in prompts.iter().filter(|other| other.id != prompts[index].id) {
+            if prompts[index].same_device(other) && other.requested_at > prompts[index].requested_at
+            {
+                superseded = true;
+                break;
+            }
+        }
+        prompts[index].superseded |= superseded;
     }
 }
 
@@ -3079,6 +3270,59 @@ mod tests {
             99,
             100
         ));
+    }
+
+    /// The roster's entry for a device is the link of its latest request
+    /// not cancelled, by the time the device stamped on them, whatever
+    /// order they arrived in; requests stamped in the same second are not
+    /// told apart; and the evidence outlives a rival's row.
+    #[test]
+    fn a_later_request_from_the_same_device_supersedes_an_earlier_one() {
+        let prompt = |id: &str, key_package: u8, requested_at: u64, stage: Stage| Prompt {
+            id: id.into(),
+            session_id: SessionId::new([requested_at as u8; 32]),
+            key_package_event_id: KeyPackageEventId::new([key_package; 32]),
+            key_package_ref: KeyPackageRef::new(vec![key_package]).unwrap(),
+            requested_at,
+            received_at: 2_000,
+            found: None,
+            stage,
+            updated_at: requested_at,
+            approval: None,
+            publication: None,
+            unsupported_ciphersuite_slot: None,
+            superseded: false,
+            slots_at_request: Some(BTreeSet::new()),
+        };
+        let is_superseded = |prompts: &[Prompt], id: &str| {
+            prompts
+                .iter()
+                .find(|prompt| prompt.id == id)
+                .unwrap()
+                .superseded
+        };
+        let earlier = || prompt("earlier", 1, 100, Stage::Answered);
+        let later = || prompt("later", 1, 200, Stage::Answered);
+        let other_device = || prompt("other", 2, 300, Stage::Answered);
+        for mut prompts in [
+            vec![earlier(), later(), other_device()],
+            vec![later(), other_device(), earlier()],
+        ] {
+            note_rivals(&mut prompts);
+            assert!(
+                is_superseded(&prompts, "earlier"),
+                "a later request from its device supersedes it"
+            );
+            assert!(!is_superseded(&prompts, "later"));
+            assert!(
+                !is_superseded(&prompts, "other"),
+                "another device's request supersedes nothing"
+            );
+            // The later request's row expiring does not revive the earlier.
+            prompts.retain(|prompt| prompt.id != "later");
+            note_rivals(&mut prompts);
+            assert!(is_superseded(&prompts, "earlier"));
+        }
     }
 
     #[test]

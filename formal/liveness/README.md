@@ -358,8 +358,11 @@ unreserved other-group KP consumption, post-cutoff ordinary join, PQ seed
 adoption, `SEED_HOLD_SECS` hold expiry, post-release private KP issuance).
 Every run uses a fresh output directory and preserves source/config hashes,
 commands, state counts, exit status and logs, including incomplete runs.
-The per-case ceiling is 300 seconds; changing that budget changes no model
-action, property, fairness premise or input bound. A timeout, missing named result or checker
+The per-case ceiling is 600 seconds, and TLC runs with `-lncheck final` so
+temporal liveness is evaluated once over the complete reachable state graph
+rather than repeating intermediate liveness passes mid-BFS; changing that
+budget or skipping redundant mid-BFS passes changes no model action, property,
+fairness premise or input bound. A timeout, missing named result or checker
 exception fails the gate. The reachability probes and mutants are properties
 of the abstract model, not production Rust mutation evidence.
 

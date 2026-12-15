@@ -400,6 +400,78 @@ fn nip46_owner_and_review() {
         MarmotStatus::InvalidArgument
     );
     assert!(summary.is_null());
+    let mut onboarding = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                other.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::InvalidArgument
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0x80,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::InvalidArgument
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::ExternalSignerUnavailable
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        },
+        MarmotStatus::NullPointer
+    );
     let account = std::ffi::CString::new("unknown").unwrap();
     assert_eq!(
         unsafe { marmot_nip46_register(other.0, account.as_ptr(), session.0) },

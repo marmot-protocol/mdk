@@ -7,7 +7,7 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 
 ## Integration binaries (6)
 
-- `app_runtime_journeys/main.rs` — public-runtime journeys (root), `app_runtime_interaction_journeys`, `app_runtime_adapter`, `public_app_families`, `app_generated_variance`, `app_reinit_auto_upgrade` (`test-policy-overrides`)
+- `app_runtime_journeys/main.rs` — public-runtime journeys (root), `app_runtime_interaction_journeys`, `app_runtime_adapter`, `public_app_families`, `app_generated_variance`, `app_reinit_auto_upgrade` (`test-policy-overrides`), `pq_multi_device_journeys` (PQ multi-device journeys; ReInit journeys gated on `test-policy-overrides`)
 - `convergence_verification/main.rs` — `adversarial_reliability_campaigns`, `independent_reference_model`, `lifecycle_model`, `mutation_adequacy`, `policy_sweeps` (`test-policy-overrides`), `protocol_decision_gate`, `route_assurance`, `semantic_reduction`
 - `process_orchestrator.rs` — standalone process-group orchestrator (exclusive nextest group)
 - `proptest_invariants.rs` — standalone property suite (`conformance-slow`)
@@ -70,6 +70,14 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
     (the two-commit race itself is marmot-session's), with chat lists,
     unread counts and timelines free of kinds 462/463 and messaging afterwards. Ignored without
     `test-policy-overrides` (`just simulator-pq-auto-upgrade`).
+
+- **File:** `app_runtime_journeys/pq_multi_device_journeys.rs`
+  - **Owns:** Five post-quantum multi-device public-app acceptance journeys on loopback relay + loopback Blossom:
+    PQ device pairing (`0x0020` device group + `0x800e`/`0x8011`/`0x800d` + `kind 478` seed sync across offline/restart +
+    unlinked sign-in `other_pq_key` alert), multi-device staggered `ReInit` (`0x0001 -> 0x0020`, `test-policy-overrides`),
+    `0x800d` same-account device removal races across separate OS processes, multi-device peer PQ key pinning
+    (`PeerPqKeyUnconfirmed`, reorg-back Commit alert clearing, and confirmation), and push-v2 KEM hold & ReInit
+    unblock (`post_quantum_push_hold`, `test-policy-overrides`).
 
 - **File:** `convergence_verification/adversarial_reliability_campaigns.rs`
   - **Owns:** `adversarial-reliability/v1` catalog coverage, small headline regressions, and the ignored sustained,

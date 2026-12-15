@@ -3,7 +3,11 @@ use std::sync::Arc;
 use marmot_app::{Nip46Error, Nip46Permissions, Nip46Session, Nip46State, Nip46Status};
 use zeroize::Zeroizing;
 
-use crate::{Marmot, MarmotKitError, conversions::AccountSummaryFfi, endpoints};
+use crate::{
+    Marmot, MarmotKitError,
+    conversions::{AccountSummaryFfi, OnboardingOptionsFfi, OnboardingSnapshotFfi},
+    endpoints,
+};
 
 /// Privacy-safe remote signer failures, independent of host callback errors.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -289,6 +293,24 @@ impl Marmot {
         })
     }
 
+    /// Adopt a verified Ready remote signer into MDK's durable interactive
+    /// onboarding flow without publishing relay lists or KeyPackages yet.
+    /// Await successful `connect` first; other states are rejected without
+    /// connecting or creating an account. Admitted adoption is runtime-owned;
+    /// dropping this wait does not cancel it.
+    pub async fn begin_nip46_onboarding(
+        &self,
+        session: Arc<Nip46SessionFfi>,
+        options: OnboardingOptionsFfi,
+    ) -> Result<OnboardingSnapshotFfi, MarmotKitError> {
+        session.check_owner(self)?;
+        Ok(self
+            .runtime
+            .begin_nip46_onboarding(session.inner.clone(), options.into())
+            .await?
+            .into())
+    }
+
     /// Attach an imported session to its existing account and persist verified credentials.
     pub async fn nip46_register(
         &self,
@@ -318,5 +340,68 @@ impl Marmot {
     pub async fn nip46_remove(&self, account_ref: String) -> Result<(), MarmotKitError> {
         self.runtime.nip46_remove(&account_ref).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use marmot_app::MarmotApp;
+
+    fn onboarding_options() -> OnboardingOptionsFfi {
+        OnboardingOptionsFfi {
+            default_relays: vec!["wss://relay.example".into()],
+            discovery_relays: vec!["wss://relay.example".into()],
+            inbox_relays: Vec::new(),
+            create_missing_inbox_list: false,
+            pass_device_notice_when_none_found: false,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn begin_nip46_onboarding_enforces_owner_and_ready_state() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let app_a = MarmotApp::with_relay(root_a.path(), "wss://relay.example");
+        let app_b = MarmotApp::with_relay(root_b.path(), "wss://relay.example");
+        let kit_a = Marmot {
+            runtime: app_a.runtime(),
+            app: app_a,
+        };
+        let kit_b = Marmot {
+            runtime: app_b.runtime(),
+            app: app_b,
+        };
+
+        let session = kit_a
+            .nip46_new(r#"{"relays":["wss://relay.example"]}"#.into())
+            .unwrap();
+        let review = session.review_permissions();
+        session
+            .approve_permissions(review.version, review.grants)
+            .await
+            .unwrap();
+
+        // Session owned by kit_a is rejected by kit_b with ExternalSignerMismatch.
+        assert!(matches!(
+            kit_b
+                .begin_nip46_onboarding(session.clone(), onboarding_options())
+                .await,
+            Err(MarmotKitError::ExternalSignerMismatch)
+        ));
+
+        // Unready session on its own owner is rejected with Nip46::Unavailable.
+        assert!(matches!(
+            kit_a
+                .begin_nip46_onboarding(session.clone(), onboarding_options())
+                .await,
+            Err(MarmotKitError::Nip46 {
+                reason: Nip46ErrorFfi::Unavailable
+            })
+        ));
+
+        session.cancel();
+        kit_a.runtime.shutdown_and_close().await.unwrap();
+        kit_b.runtime.shutdown_and_close().await.unwrap();
     }
 }
