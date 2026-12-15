@@ -2501,6 +2501,52 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn('--output "$upload_root', shell_body)
         self.assertNotIn('--output "${upload_root}', shell_body)
 
+    def test_scale_tier_weekly_workflow_is_decoupled_and_uses_runner_and_pinned_nextest(self):
+        scale_wf = (ROOT / ".github/workflows/scale-tier-weekly.yml").read_text()
+        self.assertIn("persist-credentials: false", scale_wf)
+        self.assertIn("tool: cargo-nextest@0.9.132", scale_wf)
+        self.assertIn("python3 scripts/scale_tier.py", scale_wf)
+        self.assertIn("schedule:", scale_wf)
+        self.assertIn("workflow_dispatch:", scale_wf)
+        self.assertIn("lane: ${{ fromJson(needs.plan.outputs.lanes) }}", scale_wf)
+        for release_override in (
+            'CARGO_PROFILE_RELEASE_LTO: "off"',
+            'CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"',
+            'CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"',
+        ):
+            self.assertIn(release_override, scale_wf)
+        # GitHub Actions disallows `matrix.*` in job-level `if:` conditions.
+        job_header = scale_wf.split("\n  scale-tier:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        self.assertNotIn("matrix.", job_header.split("\n    strategy:\n", 1)[0].replace("name: Scale tier (${{ matrix.lane }})", ""))
+        self.assertNotRegex(job_header, r"(?m)^\s+if:.*matrix\.")
+        for lane in ("pq-wire-sizes", "recovery-proofs", "large-account", "process-kills"):
+            self.assertIn(f"- {lane}", scale_wf)
+            self.assertIn(f'"{lane}"', scale_wf)
+        # Must remain strictly decoupled from PR, Canary, RC, and promotion gates.
+        for gate_wf in ("ci.yml", "canary.yml", "rc-releases.yml", "promote-release.yml"):
+            text = (ROOT / ".github/workflows" / gate_wf).read_text()
+            self.assertNotIn("scale-tier-weekly.yml", text)
+            self.assertNotIn("scripts/scale_tier.py", text)
+        ci_wf = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("python3 scripts/test_scale_tier.py", ci_wf)
+        # Bare-metal systemd deploy unit must run directly as unprivileged mdk-runner
+        # with systemd-owned state/cache dirs and never load mdk-bot secrets.
+        service = (ROOT / "scripts/scale_tier/deploy/mdk-scale-tier.service").read_text()
+        active_service = "\n".join(
+            line for line in service.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertIn("User=mdk-runner", active_service)
+        self.assertIn("Group=mdk-runner", active_service)
+        self.assertIn("StateDirectory=mdk-scale-tier", active_service)
+        self.assertIn("CacheDirectory=mdk-scale-tier", active_service)
+        self.assertIn("LimitMEMLOCK=infinity", active_service)
+        self.assertIn("/usr/bin/flock -n %S/mdk-scale-tier/scale-tier.lock", active_service)
+        self.assertIn("--cargo-target-dir %C/mdk-scale-tier", active_service)
+        self.assertIn("--out %S/mdk-scale-tier/latest", active_service)
+        self.assertNotIn("User=mdk-bot", active_service)
+        self.assertNotIn("sudo", active_service)
+        self.assertNotIn("/srv/mdk/env", active_service)
+
 
 if __name__ == "__main__":
     unittest.main()

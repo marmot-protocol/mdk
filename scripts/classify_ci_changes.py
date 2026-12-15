@@ -125,6 +125,7 @@ SPECIALIST_EXACT_PATHS = {
     ".github/workflows/convergence-hardening.yml",
     ".github/workflows/fuzz-nightly.yml",
     ".github/workflows/sanitizers-nightly.yml",
+    ".github/workflows/scale-tier-weekly.yml",
     ".github/workflows/simulator-nightly.yml",
     "Dockerfile.convergence-campaign",
     "crates/cgka-conformance-simulator/src/policy_cases.rs",

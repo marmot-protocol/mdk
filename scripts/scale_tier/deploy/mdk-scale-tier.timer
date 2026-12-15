@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MDK Bare-Metal Scale and Process-Kill Tier weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 06:00:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=mdk-scale-tier.service
+
+[Install]
+WantedBy=timers.target

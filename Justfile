@@ -239,7 +239,13 @@ ci-path-classifier-gate:
     python3 scripts/test_classify_ci_changes.py
     python3 scripts/test_ci_workflow_policy.py
     python3 scripts/test_dependents_nextest.py
+    python3 scripts/test_scale_tier.py
     python3 scripts/test_with_verify_lock.py
+
+# Dedicated bare-metal / weekly scale and process-kill tier (heavy #[ignore] suites).
+[positional-arguments]
+scale-tier *args:
+    python3 scripts/scale_tier.py "$@"
 
 e2e-test test="":
     #!/usr/bin/env bash
