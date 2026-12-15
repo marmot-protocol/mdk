@@ -242,7 +242,7 @@ pub use protocol::storage::messages::StorageFormatBenchSizes;
 pub use shared::{
     CachedRelayNip11, CachedRelayNip11Document, DirectoryPresentation,
     DirectoryPresentationChanges, LearnedRelayLimits, LearnedRelayMaxEventBytes,
-    LearnedRelayMinPowDifficulty, NetworkPolicyKeyRef, NetworkPolicySnapshot,
+    LearnedRelayMinPowDifficulty, NetworkPolicyKeyRef, NetworkPolicySealing, NetworkPolicySnapshot,
     PublicDirectoryProfileRecord, PublicDirectoryUserRecord, PublicKeyPackageBarrierKind,
     PublicKeyPackageBarrierRecord, PublicKeyPackageEvidenceSnapshot,
     PublicKeyPackageReplacementRecord, RELAY_NIP11_CACHE_MAX_ENTRIES, RELAY_NIP11_MAX_NAME_BYTES,

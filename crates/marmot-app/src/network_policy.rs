@@ -10,8 +10,8 @@ use marmot_account::{NetworkPolicyKey, NetworkPolicyKeyStore};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use storage_sqlite::{
-    NetworkPolicyKeyRef, NetworkPolicySnapshot, SealedNetworkPolicyCredential, SqliteSharedStorage,
-    StoredNetworkPolicy,
+    NetworkPolicyKeyRef, NetworkPolicySealing, NetworkPolicySnapshot,
+    SealedNetworkPolicyCredential, SqliteSharedStorage, StoredNetworkPolicy,
 };
 use transport_nostr_adapter::network_proxy::{self as proxy, NetworkPolicy};
 use zeroize::Zeroizing;
@@ -57,6 +57,7 @@ pub fn load_network_policy(root: impl AsRef<Path>) -> Result<Option<NetworkPolic
     let root = &resolve_root(root.as_ref())?;
     let snapshot = {
         let _lease = acquire_free_lease(root)?;
+        ensure_not_resetting(root)?;
         read_snapshot(root)?
     };
     Ok(open_snapshot(snapshot)?.map(|(policy, _)| policy))
@@ -159,10 +160,16 @@ pub enum NetworkPolicySave {
 /// client exists is saved for the next launch rather than refused.
 ///
 /// The save is one durable SQLite commit: once this returns, it survives a
-/// system crash. Credentials are sealed under the root's network policy key;
-/// the first authenticated save creates that key in the keyring under
-/// `keychain_service`, and later saves reuse it, so a save never writes or
-/// deletes a keyring entry once the key exists.
+/// system crash. Credentials are sealed under the root's network policy key.
+/// The first authenticated save on a root with no key writes a new key to the
+/// keyring under `keychain_service` and records it in the same commit as the
+/// credential; later saves reuse the recorded key and write no keyring entry.
+/// A recorded key this process cannot read fails the save closed, like a
+/// load: it is never replaced, and resetting the root is the way forward.
+///
+/// Where the keyring backend cannot confirm that a write reached storage
+/// (Android), a first authenticated save is confirmed only when a later
+/// process loads it; one that did not persist fails that load closed.
 ///
 /// Use this before a client is open on `root`: it takes the root's runtime
 /// lease for the save and refuses while a client holds it. With a client
@@ -178,11 +185,21 @@ pub fn set_network_policy(
     let root = &resolve_root(root.as_ref())?;
     // Refuse while a client owns the root: its close could not see this save.
     let _lease = acquire_free_lease(root)?;
+    ensure_not_resetting(root)?;
     let storage = storage(root)?;
     let result = save_policy(&storage, keychain_service, policy);
+    // Closing releases the connection even when it reports an error, and a
+    // save that committed stands: reporting it failed would tell the caller
+    // its policy was not saved.
     let closed = storage.close();
     let saved = result?;
-    closed.map_err(unavailable)?;
+    if closed.is_err() {
+        tracing::warn!(
+            target: "marmot_app::network_policy",
+            method = "set_network_policy",
+            "closing the shared store after a committed policy save reported an error"
+        );
+    }
     Ok(apply_saved(root, policy, saved))
 }
 
@@ -239,17 +256,32 @@ fn save_policy(
             // The keyring opens only when this policy has a credential, so Off
             // and an unauthenticated proxy save on a host without one.
             if let Some(credentials) = &proxy.credentials {
-                let (key_ref, key) = root_key(storage, keychain_service)?;
-                stored.sealed_credential =
-                    Some(seal_credential(&key, &key_ref, &stored, credentials)?);
-                sealed_under = Some(key_ref);
+                let sealing = sealing_key(storage, keychain_service)?;
+                stored.sealed_credential = Some(seal_credential(
+                    &sealing.key,
+                    &sealing.key_ref,
+                    &stored,
+                    credentials,
+                )?);
+                sealed_under = Some(sealing);
             }
             stored
         }
     };
     let save_token = random_id();
+    // A failure leaves a key this save created referenced by nothing: one
+    // keyring entry that protects nothing. It is not deleted here, because
+    // deleting is itself a keyring write, which on Android can replace
+    // entries other processes wrote since this one loaded the keyring.
     storage
-        .set_network_policy(&stored, sealed_under.as_ref(), &save_token)
+        .set_network_policy(
+            &stored,
+            sealed_under.as_ref().map(|sealing| NetworkPolicySealing {
+                key: &sealing.key_ref,
+                first: sealing.first,
+            }),
+            &save_token,
+        )
         .map_err(|error| match error {
             cgka_traits::storage::StorageError::NotFound => {
                 unavailable("the network policy key changed during the save; save again")
@@ -259,49 +291,53 @@ fn save_policy(
     Ok(save_token)
 }
 
-/// The root's network policy key, creating it on first use. The key is
-/// written to the keyring and confirmed by reading it back before its
-/// reference is committed, so a committed reference always names a key that
-/// was durably stored. A process that dies between the two leaves one unused
-/// keyring entry that protects nothing; the next save creates another.
+/// The key a save seals its credential under.
+struct SealingKey {
+    key_ref: NetworkPolicyKeyRef,
+    key: NetworkPolicyKey,
+    /// A new key for a root that records none.
+    first: bool,
+}
+
+/// The key to seal a credential under: the root's recorded key, or for a root
+/// with none, a new key written to the keyring under `keychain_service`.
 ///
-/// A recorded key the keyring no longer holds (a restore without keychain
-/// items, a cleared keychain) is replaced the same way. Only an authenticated
-/// save reaches this, and it overwrites the credential the lost key sealed, so
-/// nothing that still opens is lost. A keyring that fails to answer is an
-/// error, never a missing key.
-fn root_key(
+/// A recorded key this process cannot read fails closed. It is never taken as
+/// lost and replaced: an unreadable key may still be on disk, and replacing it
+/// would orphan the saved credential sealed under it. A keyring that fails to
+/// answer is an error, never a missing key.
+fn sealing_key(
     storage: &SqliteSharedStorage,
     keychain_service: &str,
-) -> Result<(NetworkPolicyKeyRef, NetworkPolicyKey), AppError> {
-    let lost = match storage.network_policy_key().map_err(unavailable)? {
-        Some(key_ref) => match read_key(&key_ref)? {
-            Some(key) => return Ok((key_ref, key)),
-            None => Some(key_ref),
-        },
-        None => None,
-    };
-    let candidate = NetworkPolicyKeyRef {
+) -> Result<SealingKey, AppError> {
+    if let Some(key_ref) = storage.network_policy_key().map_err(unavailable)? {
+        let key = read_key(&key_ref)?.ok_or_else(missing_key)?;
+        return Ok(SealingKey {
+            key_ref,
+            key,
+            first: false,
+        });
+    }
+    let key_ref = NetworkPolicyKeyRef {
         key_id: format!("network-policy-key-{}", random_id()),
         service: keychain_service.trim().to_owned(),
     };
     let mut key = Zeroizing::new([0_u8; 32]);
     OsRng.fill_bytes(key.as_mut_slice());
-    let keys = NetworkPolicyKeyStore::new(&candidate.service).map_err(unavailable)?;
-    keys.write(&candidate.key_id, &key).map_err(unavailable)?;
-    let winner = match &lost {
-        Some(lost) => storage.replace_network_policy_key(lost, &candidate),
-        None => storage.set_network_policy_key_if_absent(&candidate),
-    }
-    .map_err(unavailable)?;
-    if winner == candidate {
-        return Ok((winner, key));
-    }
-    // Another save recorded the root's key first. Ours was never referenced.
-    let _ = keys.delete(&candidate.key_id);
-    let key = read_key(&winner)?
-        .ok_or_else(|| unavailable("the network policy key is missing from the keyring"))?;
-    Ok((winner, key))
+    NetworkPolicyKeyStore::new(&key_ref.service)
+        .and_then(|keys| keys.write(&key_ref.key_id, &key))
+        .map_err(unavailable)?;
+    Ok(SealingKey {
+        key_ref,
+        key,
+        first: true,
+    })
+}
+
+fn missing_key() -> AppError {
+    unavailable(
+        "the network policy key is missing from the keyring; reset this root to save credentials again",
+    )
 }
 
 fn read_key(key_ref: &NetworkPolicyKeyRef) -> Result<Option<NetworkPolicyKey>, AppError> {
@@ -401,13 +437,36 @@ fn open_credential(
 /// restart; any other saved policy fails closed rather than route by a policy
 /// the root did not choose; so does a root with no saved policy whose
 /// environment selects a different one.
+///
+/// Like [`load_network_policy`], this takes the root's runtime lease while it
+/// reads, so it refuses while a client or a reset holds the root.
 pub fn install_network_policy(root: impl AsRef<Path>) -> Result<(), AppError> {
-    install_network_policy_at(&resolve_root(root.as_ref())?)
+    let _guard = persist_lock();
+    let root = &resolve_root(root.as_ref())?;
+    let _lease = acquire_free_lease(root)?;
+    select_policy(root)
 }
 
-/// Install from the same canonical root the app leased and will keep.
+/// Install from the same canonical root whose lease the caller holds.
 pub(crate) fn install_network_policy_at(root: &Path) -> Result<(), AppError> {
     let _guard = persist_lock();
+    select_policy(root)
+}
+
+/// [`crate::PreparedMarmotRoot::install_network_policy`]: the prepared root
+/// proves nothing about who holds the root, so take its lease for the read.
+/// Shared where supported, so callers holding their own shared lease, such as
+/// the CLI and its daemon, still install.
+pub(crate) fn install_network_policy_on_prepared_root(root: &Path) -> Result<(), AppError> {
+    let _guard = persist_lock();
+    #[cfg(unix)]
+    let lease = crate::MarmotRootRuntimeLease::try_acquire_shared(root);
+    #[cfg(not(unix))]
+    let lease = crate::MarmotRootRuntimeLease::try_acquire(root);
+    let _lease = lease.map_err(|error| match error {
+        AppError::RuntimeBusy => unavailable("a client or a reset holds this root"),
+        other => unavailable(other),
+    })?;
     select_policy(root)
 }
 
@@ -418,19 +477,48 @@ pub enum NetworkPolicyKeyForget {
     NoKey,
     /// The key was deleted and no longer reads back.
     Removed,
+    /// The keyring accepted the deletion and no longer returns the key, but
+    /// its backend does not confirm that the deletion reached storage
+    /// (Android). The key may still load after a restart; it protects only
+    /// credentials the reset wiped.
+    RemovalUnconfirmed,
     /// The shared store could not be read, so the key, if any, could not be
     /// named. The files were wiped, but a keyring entry may remain.
     StoreUnreadable(String),
+    /// The keyring refused to delete the key. The files were wiped anyway:
+    /// the key protects only credentials the reset removed, and stopping
+    /// would leave the reset marker refusing the root on every retry while
+    /// the keyring keeps failing. The keyring entry may remain.
+    RemovalFailed(String),
 }
+
+/// Present while [`reset_local_root`] wipes a root. Opening the root refuses
+/// while it exists, so a reset cut short by an error or a process exit cannot
+/// leave accounts behind that a later launch opens with the environment's
+/// default policy instead of the one the reset was removing.
+const RESET_MARKER_FILE: &str = ".marmot-reset-in-progress";
 
 /// Wipe the root's data and forget its network policy key. The directory and
 /// runtime lock file remain in place: replacing the lock inode would let an
 /// opener acquire a new lock while the wipe still holds the old one. A missing
-/// root is left alone. A busy lease or failure deleting a known key stops the
-/// wipe; an unreadable shared store is reported in the outcome.
+/// root is left alone. A busy lease stops the reset before it changes
+/// anything; an unreadable shared store is reported in the outcome.
+///
+/// Before deleting the key or any file, the reset creates a marker in the
+/// root and syncs the directory. Until the reset finishes, opening the root
+/// and installing, loading or saving its policy fail with
+/// [`AppError::NetworkPolicyUnavailable`]; running the reset again finishes
+/// it. A keyring that refuses to delete the key does not stop the wipe
+/// ([`NetworkPolicyKeyForget::RemovalFailed`]). Once every file is
+/// removed, the directory is synced again before the marker goes, so the
+/// marker outlives the files it guards. Where directory sync is unavailable
+/// (outside Unix) the marker still guards against an interrupted process, but
+/// not against a system crash reordering those removals.
 ///
 /// Keyring confirmation reads this process's view. Android caches that view
-/// per process, so a wrapping key written by a different process may remain.
+/// per process, so a wrapping key written by a different process may remain,
+/// and its backend never confirms a deletion reached storage
+/// ([`NetworkPolicyKeyForget::RemovalUnconfirmed`]).
 pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget, AppError> {
     let root = std::path::absolute(root.as_ref())?;
     #[cfg(not(unix))]
@@ -455,19 +543,77 @@ pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget
         .into());
     }
     let _lease = crate::MarmotRootRuntimeLease::try_acquire(&root)?;
+    let marker = root.join(RESET_MARKER_FILE);
+    fs_private::write_private(&marker, b"")?;
+    sync_directory(&root)?;
     let outcome = forget_network_policy_key(&root)?;
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
-        if entry.file_name() == crate::MARMOT_ROOT_RUNTIME_LOCK_FILE {
+        let name = entry.file_name();
+        if name == crate::MARMOT_ROOT_RUNTIME_LOCK_FILE || name == RESET_MARKER_FILE {
             continue;
         }
+        #[cfg(test)]
+        interrupt_reset_at(&name)?;
         if entry.file_type()?.is_dir() {
             std::fs::remove_dir_all(entry.path())?;
         } else {
             std::fs::remove_file(entry.path())?;
         }
     }
+    sync_directory(&root)?;
+    std::fs::remove_file(&marker)?;
+    sync_directory(&root)?;
     Ok(outcome)
+}
+
+/// Make a directory's entries durable, so a marker written in it survives a
+/// crash before the files it guards are removed.
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Refuse a root whose reset has not finished.
+fn ensure_not_resetting(root: &Path) -> Result<(), AppError> {
+    match std::fs::symlink_metadata(root.join(RESET_MARKER_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(unavailable(error)),
+        Ok(_) => Err(unavailable(
+            "a reset of this root did not finish; run the reset again",
+        )),
+    }
+}
+
+/// The step at which the next reset in this process stops, for tests that
+/// interrupt a reset partway: an entry name, or [`RESET_KEY_FORGOTTEN`].
+#[cfg(test)]
+pub(crate) static INTERRUPT_RESET_AT: std::sync::Mutex<Option<&'static str>> =
+    std::sync::Mutex::new(None);
+
+/// The reset step right after the key is deleted, before any file is removed.
+#[cfg(test)]
+pub(crate) const RESET_KEY_FORGOTTEN: &str = "<key forgotten>";
+
+#[cfg(test)]
+fn interrupt_reset_at(name: &std::ffi::OsStr) -> std::io::Result<()> {
+    let interrupt = INTERRUPT_RESET_AT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if interrupt.is_some_and(|at| name == at) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "reset interrupted for a test",
+        ));
+    }
+    Ok(())
 }
 
 fn forget_network_policy_key(root: &Path) -> Result<NetworkPolicyKeyForget, AppError> {
@@ -478,13 +624,23 @@ fn forget_network_policy_key(root: &Path) -> Result<NetworkPolicyKeyForget, AppE
         Ok(None) => return Ok(NetworkPolicyKeyForget::NoKey),
         Err(error) => return Ok(NetworkPolicyKeyForget::StoreUnreadable(error.to_string())),
     };
-    NetworkPolicyKeyStore::new(&key_ref.service)
-        .and_then(|keys| keys.delete(&key_ref.key_id))
-        .map_err(unavailable)?;
-    Ok(NetworkPolicyKeyForget::Removed)
+    let deleted = NetworkPolicyKeyStore::new(&key_ref.service)
+        .and_then(|keys| keys.delete(&key_ref.key_id).map(|()| keys));
+    let keys = match deleted {
+        Ok(keys) => keys,
+        Err(error) => return Ok(NetworkPolicyKeyForget::RemovalFailed(error.to_string())),
+    };
+    #[cfg(test)]
+    interrupt_reset_at(std::ffi::OsStr::new(RESET_KEY_FORGOTTEN)).map_err(unavailable)?;
+    Ok(if keys.confirms_persistence() {
+        NetworkPolicyKeyForget::Removed
+    } else {
+        NetworkPolicyKeyForget::RemovalUnconfirmed
+    })
 }
 
 fn select_policy(root: &Path) -> Result<(), AppError> {
+    ensure_not_resetting(root)?;
     match proxy::installed_network_policy() {
         Some(Ok(live)) => match load_saved_policy(root)? {
             Some((saved, save_token)) => {

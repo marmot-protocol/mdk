@@ -2461,6 +2461,8 @@ impl MarmotApp {
 
     /// Open an app on the root the caller already prepared and leased. Load
     /// the policy from that same path before constructing the relay plane.
+    /// The caller's lease covers the read, so this takes none of its own and
+    /// works under an exclusive lease.
     #[doc(hidden)]
     pub fn with_prepared_root(
         root: &PreparedMarmotRoot,
@@ -2468,7 +2470,7 @@ impl MarmotApp {
         account_home: AccountHome,
         config: MarmotAppConfig,
     ) -> Result<Self, AppError> {
-        root.install_network_policy()?;
+        network_policy::install_network_policy_at(root.as_path())?;
         Ok(Self::with_resolved_root(
             root.as_path().to_path_buf(),
             relay_urls,

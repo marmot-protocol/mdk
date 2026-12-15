@@ -30,8 +30,15 @@ impl PreparedMarmotRoot {
         &self.0
     }
 
+    /// Install this root's saved policy, as the free
+    /// [`crate::install_network_policy`] does. It takes the root's lease for
+    /// the read, shared where the platform supports shared leases and
+    /// exclusive elsewhere, so it runs alongside other shared holders such as
+    /// CLI commands and the daemon, but fails with
+    /// [`AppError::NetworkPolicyUnavailable`] while a client or a reset holds
+    /// the root exclusively, before it installs anything.
     pub fn install_network_policy(&self) -> Result<(), AppError> {
-        crate::network_policy::install_network_policy_at(self.as_path())
+        crate::network_policy::install_network_policy_on_prepared_root(self.as_path())
     }
 }
 

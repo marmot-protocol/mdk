@@ -91,14 +91,20 @@ pub(crate) async fn run_daemon_command(cli: Cli, command: DaemonCommand) -> CliO
             logs_dir,
         } => {
             let home = resolve_home(cli.home.clone().or(data_dir));
+            // Resolve the installation once, so the default socket, the
+            // child's `--home` and its socket-directory check agree.
+            let root = match PreparedMarmotRoot::prepare(&home) {
+                Ok(root) => root,
+                Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
+            };
             let socket = cli
                 .socket
                 .clone()
                 .or_else(|| std::env::var_os("WN_SOCKET").map(PathBuf::from))
-                .unwrap_or_else(|| default_socket_path(&home));
+                .unwrap_or_else(|| default_socket_path(root.as_path()));
             start_daemon(
                 &cli,
-                &home,
+                &root,
                 &socket,
                 discovery_relays,
                 default_account_relays,
@@ -262,7 +268,7 @@ pub(crate) fn resolve_daemon_start_timeout(
 
 pub(crate) async fn start_daemon(
     cli: &Cli,
-    home: &Path,
+    root: &PreparedMarmotRoot,
     socket: &Path,
     mut discovery_relays: Vec<String>,
     mut default_account_relays: Vec<String>,
@@ -340,10 +346,6 @@ pub(crate) async fn start_daemon(
     }
 
     // Keep reset out while preparing the log and handing ownership to wnd.
-    let root = match PreparedMarmotRoot::prepare(home) {
-        Ok(root) => root,
-        Err(err) => return crate::command_output_result(cli.json, Err(err.into())),
-    };
     let _lease = match marmot_app::MarmotRootRuntimeLease::try_acquire_shared(root.as_path()) {
         Ok(lease) => lease,
         Err(err) => return crate::command_output_result(cli.json, Err(err.into())),

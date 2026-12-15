@@ -5,6 +5,11 @@ version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# A model of the Android keyring backend, for tests of network policy keys
+# under its persistence rules.
+test-support = []
+
 [dependencies]
 fs-private.workspace = true
 getrandom.workspace = true

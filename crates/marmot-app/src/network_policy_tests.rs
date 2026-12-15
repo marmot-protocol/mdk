@@ -106,6 +106,35 @@ fn status_before_startup_does_not_block_the_saved_policy() {
     }
 }
 
+/// A saved endpoint keeps only the address and port. An IPv6 endpoint with a
+/// flow label would reload as a different policy and then fail to open the
+/// root, so it is rejected before anything is saved or installed.
+#[test]
+fn an_ipv6_flow_label_is_rejected_before_saving() {
+    const TEST: &str = "network_policy_tests::an_ipv6_flow_label_is_rejected_before_saving";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    let labelled = NetworkPolicy::Required(ProxyConfig {
+        addr: std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "2001:db8::1".parse().unwrap(),
+            9050,
+            7,
+            0,
+        )),
+        credentials: None,
+        tor_egress: false,
+    });
+    assert!(matches!(
+        set_network_policy(&root, SERVICE, &labelled),
+        Err(crate::AppError::InvalidNetworkPolicy { .. })
+    ));
+    assert!(!root.join("shared.sqlite3").exists());
+    assert_eq!(proxy::installed_network_policy(), None);
+}
+
 /// Off and an unauthenticated proxy store no credential, so saving and
 /// loading them must not depend on the platform keyring. A blank service is
 /// rejected by the keyring constructor, which proves it was never opened.
@@ -443,8 +472,16 @@ fn a_missing_key_or_tampered_credential_fails_closed() {
     // Moving the sealed credential to another endpoint breaks its binding.
     let (mut moved, token) = stored(&root).network_policy_save().unwrap().unwrap();
     moved.proxy_endpoint = Some("127.0.0.1:9051".into());
+    let key = key_ref(&root);
     stored(&root)
-        .set_network_policy(&moved, Some(&key_ref(&root)), &token)
+        .set_network_policy(
+            &moved,
+            Some(storage_sqlite::NetworkPolicySealing {
+                key: &key,
+                first: false,
+            }),
+            &token,
+        )
         .unwrap();
     assert!(matches!(
         load_network_policy(&root),
@@ -519,12 +556,14 @@ fn forgetting_reports_an_unreadable_store_instead_of_failing() {
 }
 
 /// A key lost from the keyring (a restore without keychain items, a cleared
-/// keychain) fails loads closed, but must not strand the root: entering the
-/// credentials again replaces the key, and the policy loads again.
+/// keychain, or a process whose Android keyring cache predates the key) fails
+/// loads and authenticated saves closed. A save never replaces the recorded
+/// key, since writing one can overwrite keyring entries another process
+/// wrote; resetting the root is the way forward, after which a save creates a
+/// new key.
 #[test]
-fn a_lost_key_is_replaced_by_the_next_authenticated_save() {
-    const TEST: &str =
-        "network_policy_tests::a_lost_key_is_replaced_by_the_next_authenticated_save";
+fn a_lost_key_fails_saves_closed_until_reset() {
+    const TEST: &str = "network_policy_tests::a_lost_key_fails_saves_closed_until_reset";
     let Some((_, root)) = step() else {
         let dir = tempfile::tempdir().unwrap();
         run_step(TEST, "run", dir.path());
@@ -540,11 +579,17 @@ fn a_lost_key_is_replaced_by_the_next_authenticated_save() {
         load_network_policy(&root),
         Err(crate::AppError::NetworkPolicyUnavailable { .. })
     ));
+    let saved = stored(&root).network_policy_snapshot().unwrap();
+    assert!(matches!(
+        set_network_policy(&root, service, &authenticated("again")),
+        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+    ));
+    assert_eq!(stored(&root).network_policy_snapshot().unwrap(), saved);
+    assert!(keys.read(&lost.key_id).unwrap().is_none());
 
+    reset_local_root(&root).unwrap();
     set_network_policy(&root, service, &authenticated("again")).unwrap();
-    let replaced = key_ref(&root);
-    assert_ne!(replaced, lost);
-    assert!(keys.read(&replaced.key_id).unwrap().is_some());
+    assert_ne!(key_ref(&root), lost);
     assert_eq!(
         load_network_policy(&root).unwrap(),
         Some(authenticated("again"))
@@ -705,27 +750,465 @@ fn a_save_racing_close_finishes_or_is_refused() {
     assert!(app.storage_is_closed());
 }
 
-/// A root whose permissions the host manages keeps them: loading a policy
-/// from a root with nothing saved must not tighten it or create the store.
+/// A root whose permissions the host manages keeps them: loading a policy,
+/// installing it and opening a client must not tighten it, whether or not the
+/// root already has a shared store. The store's own files stay owner-only.
 #[cfg(unix)]
 #[test]
 fn an_existing_root_keeps_its_permissions() {
     use std::os::unix::fs::PermissionsExt;
     const TEST: &str = "network_policy_tests::an_existing_root_keeps_its_permissions";
-    let Some((_, root)) = step() else {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
-        fs_private::create_dir_all_private(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
-        run_step(TEST, "run", &root);
+    let Some((step, root)) = step() else {
+        for step in ["empty", "existing-store"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            fs_private::create_dir_all_private(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+            run_step(TEST, step, &root);
+        }
         return;
     };
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    if step == "existing-store" {
+        // A store with no override, as an earlier client leaves it.
+        stored(&root).close().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+    }
     assert_eq!(load_network_policy(&root).unwrap(), None);
     install_network_policy(&root).unwrap();
-    assert!(!root.join("shared.sqlite3").exists());
+    assert_eq!(mode(&root), 0o750);
+    if step == "empty" {
+        assert!(!root.join("shared.sqlite3").exists());
+    }
+    let app = crate::MarmotApp::try_with_relays_and_account_home_and_config(
+        &root,
+        Vec::new(),
+        marmot_account::AccountHome::open(&root),
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .unwrap();
+    assert_eq!(app.load_network_policy().unwrap(), None);
+    app.close_storage().unwrap();
+    assert_eq!(mode(&root), 0o750);
+    assert_eq!(mode(&root.join("shared.sqlite3")), 0o600);
+}
+
+/// The free installer and the prepared root's installer read the root's
+/// store, so they take the root's lease like the free load: while another
+/// holder, such as a client or a reset wiping the root, owns it exclusively,
+/// the call fails before it installs anything. The prepared root's installer
+/// takes a shared lease, so a CLI command or daemon holding its own shared
+/// lease still installs.
+#[test]
+fn the_installers_latch_nothing_while_the_root_is_leased() {
+    const TEST: &str =
+        "network_policy_tests::the_installers_latch_nothing_while_the_root_is_leased";
+    let Some((step, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "save", dir.path());
+        run_step(TEST, "free", dir.path());
+        run_step(TEST, "prepared", dir.path());
+        return;
+    };
+    match step.as_str() {
+        "save" => {
+            set_network_policy(&root, SERVICE, &required()).unwrap();
+        }
+        "free" => {
+            let lease = crate::MarmotRootRuntimeLease::try_acquire(&root).unwrap();
+            assert!(matches!(
+                install_network_policy(&root),
+                Err(crate::AppError::NetworkPolicyUnavailable { .. })
+            ));
+            assert_eq!(proxy::installed_network_policy(), None);
+            drop(lease);
+            install_network_policy(&root).unwrap();
+            assert_eq!(proxy::installed_network_policy(), Some(Ok(required())));
+        }
+        "prepared" => {
+            let prepared = crate::PreparedMarmotRoot::prepare(&root).unwrap();
+            let lease = crate::MarmotRootRuntimeLease::try_acquire(&root).unwrap();
+            assert!(matches!(
+                prepared.install_network_policy(),
+                Err(crate::AppError::NetworkPolicyUnavailable { .. })
+            ));
+            assert_eq!(proxy::installed_network_policy(), None);
+            drop(lease);
+            #[cfg(unix)]
+            let _shared = crate::MarmotRootRuntimeLease::try_acquire_shared(&root).unwrap();
+            prepared.install_network_policy().unwrap();
+            assert_eq!(proxy::installed_network_policy(), Some(Ok(required())));
+        }
+        other => panic!("unknown step {other}"),
+    }
+}
+
+#[test]
+fn a_preleased_root_opens_under_its_exclusive_lease() {
+    const TEST: &str = "network_policy_tests::a_preleased_root_opens_under_its_exclusive_lease";
+    let Some((step, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "save", dir.path());
+        run_step(TEST, "open", dir.path());
+        return;
+    };
+    if step == "save" {
+        set_network_policy(&root, SERVICE, &required()).unwrap();
+        return;
+    }
+    let prepared = crate::PreparedMarmotRoot::prepare(&root).unwrap();
+    let _lease = crate::MarmotRootRuntimeLease::try_acquire(prepared.as_path()).unwrap();
+    let home = marmot_account::AccountHome::open(prepared.as_path());
+    let _app = crate::MarmotApp::with_prepared_root(
+        &prepared,
+        Vec::new(),
+        home,
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .unwrap();
+    assert_eq!(proxy::installed_network_policy(), Some(Ok(required())));
+}
+
+/// A reset cut short after removing some files must not let the next launch
+/// open the accounts it left with the environment's default policy: the root
+/// chose Required, and a reset that may already have removed that choice is
+/// not finished. Running the reset again finishes it.
+#[test]
+fn an_interrupted_reset_blocks_startup_until_it_finishes() {
+    const TEST: &str =
+        "network_policy_tests::an_interrupted_reset_blocks_startup_until_it_finishes";
+    let Some((step, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        for step in ["save", "reset", "start", "finish"] {
+            run_step(TEST, step, dir.path());
+        }
+        return;
+    };
+    let account = root.join("accounts").join("account");
+    match step.as_str() {
+        "save" => {
+            set_network_policy(&root, SERVICE, &required()).unwrap();
+            fs_private::create_dir_all_private(&account).unwrap();
+            fs_private::write_private(&account.join("account.json"), b"{}").unwrap();
+        }
+        "reset" => {
+            // Remove the shared store first, as `read_dir` may, then stop
+            // before the accounts.
+            std::fs::remove_file(root.join("shared.sqlite3")).unwrap();
+            *crate::network_policy::INTERRUPT_RESET_AT.lock().unwrap() = Some("accounts");
+            assert!(reset_local_root(&root).is_err());
+            assert!(account.join("account.json").exists());
+        }
+        "start" => {
+            for result in [
+                install_network_policy(&root),
+                load_network_policy(&root).map(|_| ()),
+                set_network_policy(&root, SERVICE, &NetworkPolicy::Off).map(|_| ()),
+                crate::MarmotApp::try_with_relays_and_account_home_and_config(
+                    &root,
+                    Vec::new(),
+                    marmot_account::AccountHome::open(&root),
+                    crate::MarmotAppConfig::white_noise(),
+                )
+                .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+                    ),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(proxy::installed_network_policy(), None);
+            assert!(!root.join("shared.sqlite3").exists());
+        }
+        "finish" => {
+            assert_eq!(
+                reset_local_root(&root).unwrap(),
+                NetworkPolicyKeyForget::NoKey
+            );
+            assert!(!root.join("accounts").exists());
+            install_network_policy(&root).unwrap();
+            assert_eq!(
+                proxy::installed_network_policy(),
+                Some(Ok(NetworkPolicy::Off))
+            );
+        }
+        other => panic!("unknown step {other}"),
+    }
+}
+
+/// The reset marks the root before it deletes the key: a reset that stops
+/// right after deleting the key, with the shared store and accounts still in
+/// place, must still block the next launch. The saved policy needs no key, so
+/// without the marker that launch would open the accounts.
+#[test]
+fn a_reset_stopped_after_forgetting_the_key_blocks_startup() {
+    const TEST: &str =
+        "network_policy_tests::a_reset_stopped_after_forgetting_the_key_blocks_startup";
+    let Some((step, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        for step in ["reset", "start", "finish"] {
+            run_step(TEST, step, dir.path());
+        }
+        return;
+    };
+    install_mock_keyring();
+    let service = "mdk-test-network-policy-reset-order";
+    let account = root.join("accounts").join("account");
+    match step.as_str() {
+        "reset" => {
+            // The key outlives the credential that needed it.
+            set_network_policy(&root, service, &authenticated("user")).unwrap();
+            set_network_policy(&root, service, &required()).unwrap();
+            let key = key_ref(&root);
+            fs_private::create_dir_all_private(&account).unwrap();
+            fs_private::write_private(&account.join("account.json"), b"{}").unwrap();
+
+            *crate::network_policy::INTERRUPT_RESET_AT.lock().unwrap() =
+                Some(crate::network_policy::RESET_KEY_FORGOTTEN);
+            assert!(reset_local_root(&root).is_err());
+            let keys = marmot_account::NetworkPolicyKeyStore::new(service).unwrap();
+            assert!(keys.read(&key.key_id).unwrap().is_none());
+            assert!(root.join("shared.sqlite3").exists());
+            assert!(account.join("account.json").exists());
+        }
+        "start" => {
+            for result in [
+                install_network_policy(&root),
+                crate::PreparedMarmotRoot::prepare(&root)
+                    .and_then(|prepared| prepared.install_network_policy()),
+                crate::MarmotApp::try_with_relays_and_account_home_and_config(
+                    &root,
+                    Vec::new(),
+                    marmot_account::AccountHome::open(&root),
+                    crate::MarmotAppConfig::white_noise(),
+                )
+                .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+                    ),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(proxy::installed_network_policy(), None);
+        }
+        "finish" => {
+            reset_local_root(&root).unwrap();
+            assert!(!root.join("accounts").exists());
+            assert!(!root.join("shared.sqlite3").exists());
+            install_network_policy(&root).unwrap();
+            assert_eq!(
+                proxy::installed_network_policy(),
+                Some(Ok(NetworkPolicy::Off))
+            );
+        }
+        other => panic!("unknown step {other}"),
+    }
+}
+
+/// Make `process` this test process's keyring, as if the code ran in it.
+fn run_in(process: &std::sync::Arc<marmot_account::android_keyring_model::AndroidKeyringProcess>) {
+    marmot_account::android_keyring_model::run_in(process);
+}
+
+/// Android's keyring backend writes a process's whole cached copy of a
+/// `SharedPreferences` file back on every commit. Each root's key lives in
+/// its own file, so a process that started before key A existed loads A's
+/// file fresh, reuses A for its save, and a fresh process opens the result.
+#[test]
+fn a_process_started_before_the_key_reuses_it() {
+    use marmot_account::android_keyring_model::{
+        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
+    };
+    const TEST: &str = "network_policy_tests::a_process_started_before_the_key_reuses_it";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    let service = "mdk-test-network-policy-stale";
+    let disk = AndroidKeyringDisk::new();
+    // Started before any key exists, and still running later.
+    let stale = AndroidKeyringProcess::start(&disk, CommitFailure::Ignored);
+    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    set_network_policy(&root, service, &authenticated("first")).unwrap();
+    let first = key_ref(&root);
+
+    run_in(&stale);
+    set_network_policy(&root, service, &authenticated("second")).unwrap();
+
+    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    assert_eq!(key_ref(&root), first);
     assert_eq!(
-        std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
-        0o750
+        load_network_policy(&root).unwrap(),
+        Some(authenticated("second"))
+    );
+}
+
+/// A keyring that keeps refusing to delete the root's key must not leave the
+/// reset unfinished: its marker would then refuse the root on every retry.
+/// The key protects only credentials the wipe removes, so the reset reports
+/// it and finishes, and the root opens afterwards.
+#[test]
+fn a_keyring_refusing_the_key_delete_still_finishes_the_reset() {
+    use marmot_account::android_keyring_model::{
+        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
+    };
+    const TEST: &str =
+        "network_policy_tests::a_keyring_refusing_the_key_delete_still_finishes_the_reset";
+    let Some((step, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "reset", dir.path());
+        run_step(TEST, "open", dir.path());
+        return;
+    };
+    if step == "open" {
+        install_network_policy(&root).unwrap();
+        assert_eq!(
+            proxy::installed_network_policy(),
+            Some(Ok(NetworkPolicy::Off))
+        );
+        return;
+    }
+    let disk = AndroidKeyringDisk::new();
+    run_in(&AndroidKeyringProcess::start(
+        &disk,
+        CommitFailure::Reported,
+    ));
+    set_network_policy(&root, SERVICE, &authenticated("user")).unwrap();
+    let account = root.join("accounts").join("account");
+    fs_private::create_dir_all_private(&account).unwrap();
+    fs_private::write_private(&account.join("account.json"), b"{}").unwrap();
+
+    disk.fail_commits_after(0);
+    assert!(matches!(
+        reset_local_root(&root).unwrap(),
+        NetworkPolicyKeyForget::RemovalFailed(_)
+    ));
+    assert!(!root.join("accounts").exists());
+    assert!(!root.join("shared.sqlite3").exists());
+}
+
+#[test]
+fn a_stale_android_reset_leaves_another_roots_key_readable() {
+    use marmot_account::android_keyring_model::{
+        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
+    };
+    const TEST: &str =
+        "network_policy_tests::a_stale_android_reset_leaves_another_roots_key_readable";
+    let Some((_, parent)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    let a = parent.join("a");
+    let b = parent.join("b");
+    let disk = AndroidKeyringDisk::new();
+    let stale = AndroidKeyringProcess::start(&disk, CommitFailure::Ignored);
+    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    set_network_policy(&a, SERVICE, &authenticated("alice")).unwrap();
+    set_network_policy(&b, SERVICE, &authenticated("bob")).unwrap();
+
+    run_in(&stale);
+    assert_eq!(
+        reset_local_root(&a).unwrap(),
+        NetworkPolicyKeyForget::RemovalUnconfirmed
+    );
+    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    assert_eq!(load_network_policy(&b).unwrap(), Some(authenticated("bob")));
+}
+
+/// The pinned Android backend reports success for a write or delete whose
+/// disk commit failed, and nothing MDK sees tells the two apart. A first
+/// authenticated save therefore returns even though its key never reached
+/// disk; the next process fails to load it, closed, until the root is reset.
+/// A reset there reports its deletion as unconfirmed.
+#[test]
+fn the_pinned_android_backend_confirms_keys_only_by_a_later_load() {
+    use marmot_account::android_keyring_model::{
+        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
+    };
+    const TEST: &str =
+        "network_policy_tests::the_pinned_android_backend_confirms_keys_only_by_a_later_load";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    let service = "mdk-test-network-policy-pinned";
+    let disk = AndroidKeyringDisk::new();
+    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    disk.fail_commits_after(0);
+    assert_eq!(
+        set_network_policy(&root, service, &authenticated("user")).unwrap(),
+        NetworkPolicySave::Installed
+    );
+    disk.heal();
+
+    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    assert!(matches!(
+        load_network_policy(&root),
+        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+    ));
+
+    // Once the key is on disk, a reset deletes it but cannot confirm that.
+    reset_local_root(&root).unwrap();
+    set_network_policy(&root, service, &authenticated("user")).unwrap();
+    let key = key_ref(&root);
+    assert_eq!(
+        reset_local_root(&root).unwrap(),
+        NetworkPolicyKeyForget::RemovalUnconfirmed
+    );
+    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    assert!(
+        marmot_account::NetworkPolicyKeyStore::new(service)
+            .unwrap()
+            .read(&key.key_id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A backend that reports a failed disk commit fails the first authenticated
+/// save, which then records neither a key nor a policy, even though the
+/// process's in-memory keyring already holds the new key.
+#[test]
+fn a_reported_keyring_commit_failure_fails_the_save() {
+    use marmot_account::android_keyring_model::{
+        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
+    };
+    const TEST: &str = "network_policy_tests::a_reported_keyring_commit_failure_fails_the_save";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    let disk = AndroidKeyringDisk::new();
+    run_in(&AndroidKeyringProcess::start(
+        &disk,
+        CommitFailure::Reported,
+    ));
+    disk.fail_commits_after(0);
+    assert!(matches!(
+        set_network_policy(
+            &root,
+            "mdk-test-network-policy-reported",
+            &authenticated("user")
+        ),
+        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+    ));
+    assert_eq!(proxy::installed_network_policy(), None);
+    assert_eq!(
+        stored(&root).network_policy_snapshot().unwrap(),
+        storage_sqlite::NetworkPolicySnapshot {
+            saved: None,
+            key: None,
+        }
     );
 }
 

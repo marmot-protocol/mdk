@@ -157,13 +157,27 @@ Hosts install an installation-wide policy before constructing any runtime:
 - **Required** connects only through the configured numeric SOCKS5 endpoint. It never falls back to direct.
 
 `set_network_policy(root, keychain_service, policy)` stores the policy in the root's `shared.sqlite3` with one durable
-(`synchronous = FULL`) commit, so a save that returned survives a system crash. Proxy credentials are sealed there with
-ChaCha20-Poly1305 under the root's network policy key, bound to the endpoint and Tor flag. That key is the only secret in
-the platform keyring: the first authenticated save creates it under `keychain_service`, confirms it by reading it back,
-then records which entry holds it, and every later save reuses it. Saves therefore never write or delete keyring entries
-once the key exists, which keeps the stored policy and its credentials consistent across process kills, system crashes
-and Android's per-process keyring caches. Loading reads the key from the service that created it, so loading and
-installing take only the root.
+(`synchronous = FULL`) commit, so a save that returned survives a system crash. Once that commit succeeds the save
+returns success, even if restoring the connection's `synchronous` setting or closing the connection fails afterwards.
+Proxy credentials are sealed there with ChaCha20-Poly1305 under the root's network policy key, bound to the endpoint and
+Tor flag. That key is the only secret in the platform keyring. Only a root that records no key creates one: its first
+authenticated save writes a new key under `keychain_service` and records which entry holds it in the same commit as the
+credential sealed under it. If that commit fails, nothing is recorded and the new keyring entry is left unreferenced.
+Every later save reuses the recorded key and writes or deletes no keyring entry. A recorded key this process cannot
+read fails the save closed with `NetworkPolicyUnavailable`, exactly as it fails a load; a save never replaces it, so
+`reset_local_root` is the way forward. Loading reads the key from the service that created it, so loading and
+installing take only the root. The IPv6 endpoint's scope id and flow label must be zero, since the saved endpoint keeps
+neither.
+
+A keyring write or delete that the backend reports failed fails the save or reset. Android needs more care. Its pinned
+keyring backend keeps each named store in its own `SharedPreferences` file that each process loads into memory once; a
+write changes that copy, then writes the whole copy back to disk and discards whether the disk write succeeded. MDK
+keeps each root's key in its own named store, so a process holding a stale copy of one file can only write over that
+root's key, whose saves and resets the root's lease already serializes, never another root's. Opening a key's store
+creates it if it is missing, and each such store's file and Android Keystore key stay behind, empty, after a reset. MDK
+cannot see a failed disk write there, so a first
+authenticated save on Android is confirmed only when a later launch loads it; if the key did not reach disk, that
+launch fails closed with `NetworkPolicyUnavailable` until the root is reset.
 
 Every process opening that root, including notification extensions and background workers, loads and installs the
 policy before constructing a relay plane or HTTP client. An unreadable saved policy, a missing key or a credential that
@@ -175,15 +189,25 @@ that process opens on that root keep the live policy; a root whose saved policy 
 has no saved policy and whose `WN_SOCKS5_*` fallback differs, fails to open with `NetworkPolicyUnavailable` rather than
 route by a policy it did not choose.
 
-Before opening a client, use the free `set_network_policy` and `load_network_policy`. Each takes the root's runtime
-lease and refuses while a client holds it. With a client open, use `MarmotApp::set_network_policy` and
-`MarmotApp::load_network_policy`: they hold the client's storage admission, so `close_storage` waits for them and refuses
-later calls, and a closed client holds no lock in the root. Loads finish their SQLite read before any keyring I/O. A
-recorded key the keyring no longer holds, after a restore without keychain items for example, fails loads closed; the
-next authenticated save replaces it. `reset_local_root(root)` removes the policy key and wipes the root's data while
-holding its exclusive runtime lease. It leaves the directory and lock file in place, refuses while the root is in use,
-and reports an unreadable store as `NetworkPolicyKeyForget::StoreUnreadable` after wiping the data. A save whose
-sealing key was replaced before commit fails rather than save a credential no key can open.
+Before opening a client, use the free `set_network_policy`, `load_network_policy` and `install_network_policy`. Each
+takes the root's runtime lease and refuses while a client or a reset holds it. With a client open, use
+`MarmotApp::set_network_policy` and `MarmotApp::load_network_policy`: they hold the client's storage admission, so
+`close_storage` waits for them and refuses later calls, and a closed client holds no lock in the root. Loads finish their
+SQLite read before any keyring I/O.
+
+`reset_local_root(root)` removes the policy key and wipes the root's data while holding its exclusive runtime lease. It
+leaves the directory and lock file in place and refuses while the root is in use. Before deleting the key or any file it
+creates a reset marker in the root and syncs the directory; once every file is gone it syncs the directory again, then
+removes the marker and syncs once more. While the marker exists, opening the root and installing, loading or saving its
+policy fail with `NetworkPolicyUnavailable`, and running the reset again finishes it. Outside Unix, where directories
+cannot be synced, the marker covers an interrupted process but not a system crash. The reset reports an unreadable store
+as `NetworkPolicyKeyForget::StoreUnreadable` after wiping the data, and a key the keyring refused to delete as
+`NetworkPolicyKeyForget::RemovalFailed`, also after wiping it: the key protects only credentials the wipe removed, and a
+reset stopped by a failing keyring would refuse the root on every retry. On Android, whose keyring backend never
+confirms that a deletion reached disk, a deleted key is reported as `NetworkPolicyKeyForget::RemovalUnconfirmed`.
+
+Opening the shared store creates a missing root owner-only and leaves an existing root's mode as the host set it; the
+database and its sidecars are always owner-only.
 
 `tor_egress: true` is an explicit declaration that the endpoint provides Tor egress. Only then may HTTP use Tor's
 `RESOLVE` extension instead of local DNS. The returned address is still validated and pinned, and the HTTP connection

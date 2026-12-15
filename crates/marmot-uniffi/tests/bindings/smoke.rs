@@ -985,7 +985,11 @@ fn audit_log_binding_lists_local_jsonl_logs() {
     let files = kit.audit_log_files().expect("list audit logs");
 
     assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, audit_path.to_string_lossy());
+    // The client opens the root it resolved, so paths it reports are canonical.
+    assert_eq!(
+        files[0].path,
+        audit_path.canonicalize().unwrap().to_string_lossy()
+    );
     assert_eq!(files[0].file_name, "audit-binding.jsonl");
     assert!(files[0].size_bytes > 0);
 }

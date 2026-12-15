@@ -6240,12 +6240,60 @@ fn daemon_execute_failures_preserve_admission_state_and_output_channels() {
 
 #[test]
 fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
-    let home = tempfile::tempdir().expect("tempdir");
-    let socket = home.path().join("dev").join("wnd.sock");
+    use std::os::unix::fs::PermissionsExt;
+
+    // A relative `--home` whose `dev` directory already exists with
+    // group/other access, and logs kept elsewhere: the default socket must
+    // come from the resolved installation, which owns (and tightens) `dev`.
+    let caller = tempfile::tempdir().expect("tempdir");
+    let caller_dir = caller.path().canonicalize().unwrap();
+    let home_dir = caller_dir.join("profile");
+    let dev = home_dir.join("dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::set_permissions(&dev, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let logs = caller_dir.join("logs");
+    let socket = dev.join("wnd.sock");
 
     let _daemon = DaemonGuard::detached(&socket);
-    // A relative `--home` resolves against the command's working directory.
-    successful_output(daemon_start_command(Path::new("."), &socket).current_dir(home.path()));
+    // No `--socket`: the default must come from the resolved installation.
+    let start = cli_binary(env!("CARGO_BIN_EXE_wn"))
+        .current_dir(&caller_dir)
+        .env_remove("WN_SOCKET")
+        .arg("--home")
+        .arg("profile")
+        .arg("--secret-store")
+        .arg("file")
+        // Daemon tests drive an in-process test relay at loopback; production
+        // rejects non-public relay hosts unless this dev gate is set.
+        .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+        .arg("--json")
+        .args([
+            "daemon",
+            "start",
+            "--discovery-relays",
+            test_relay_url(),
+            "--default-account-relays",
+            test_relay_url(),
+            "--logs-dir",
+            "logs",
+        ])
+        .output()
+        .expect("wn daemon start should run");
+    assert!(
+        start.status.success(),
+        "daemon start failed\n{}",
+        command_output_summary(&start)
+    );
+    assert!(
+        socket.exists(),
+        "the default socket is under the resolved home"
+    );
+    assert_eq!(
+        std::fs::metadata(&dev).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "the daemon owns its home's dev directory"
+    );
+    assert!(logs.join("wnd.log").exists());
 
     let status = successful_output(wn_socket(&socket).args(["daemon", "status"]));
     let status_json: Value =
@@ -6255,7 +6303,7 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
         status_json["result"]["home"]
             .as_str()
             .map(std::path::Path::new),
-        Some(home.path().canonicalize().unwrap().as_path()),
+        Some(home_dir.as_path()),
         "the daemon should report its resolved installation directory"
     );
     assert!(status_json["result"]["pid"].as_u64().is_some());

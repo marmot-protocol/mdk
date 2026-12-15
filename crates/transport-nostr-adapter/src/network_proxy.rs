@@ -120,9 +120,12 @@ impl Credentials {
 }
 
 impl ProxyConfig {
+    /// A scope id or flow label has no text form in a saved endpoint, so a
+    /// policy carrying one would reload as a different policy.
     fn validate(&self) -> Result<(), &'static str> {
         if self.addr.port() == 0
-            || matches!(self.addr, std::net::SocketAddr::V6(addr) if addr.scope_id() != 0)
+            || matches!(self.addr, std::net::SocketAddr::V6(addr)
+                if addr.scope_id() != 0 || addr.flowinfo() != 0)
         {
             return Err(CONFIG_ERROR);
         }
@@ -1495,6 +1498,38 @@ mod tests {
             _ => Err(std::env::VarError::NotPresent),
         });
         assert_eq!(from_env.err(), Some(CONFIG_ERROR));
+    }
+
+    /// A saved endpoint keeps only the address and port, so a flow label
+    /// would make the reloaded policy differ from the one installed.
+    #[test]
+    fn ipv6_proxy_endpoints_with_a_flow_label_are_rejected() {
+        let labelled = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "2001:db8::1".parse().unwrap(),
+            9050,
+            1,
+            0,
+        ));
+        let policy = NetworkPolicy::Required(ProxyConfig {
+            addr: labelled,
+            credentials: None,
+            tor_egress: false,
+        });
+        assert_eq!(validate_network_policy(&policy), Err(CONFIG_ERROR));
+        let unlabelled = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "2001:db8::1".parse().unwrap(),
+            9050,
+            0,
+            0,
+        ));
+        assert_eq!(
+            validate_network_policy(&NetworkPolicy::Required(ProxyConfig {
+                addr: unlabelled,
+                credentials: None,
+                tor_egress: false,
+            })),
+            Ok(())
+        );
     }
     #[tokio::test]
     async fn native_wss_client_hello_offers_x25519mlkem768_first() {

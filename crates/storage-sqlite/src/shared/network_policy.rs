@@ -32,6 +32,18 @@ pub struct NetworkPolicyKeyRef {
     pub service: String,
 }
 
+/// The key a credential was sealed under, for
+/// [`SqliteSharedStorage::set_network_policy`].
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkPolicySealing<'a> {
+    /// The key the credential was sealed under. The root's recorded key must
+    /// be this one, or absent, when the row commits.
+    pub key: &'a NetworkPolicyKeyRef,
+    /// Whether `key` is new and the root records no key yet. The reference is
+    /// then recorded in the same transaction as the sealed row.
+    pub first: bool,
+}
+
 /// What [`SqliteSharedStorage::network_policy_snapshot`] read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkPolicySnapshot {
@@ -112,68 +124,44 @@ impl SqliteSharedStorage {
         Ok(NetworkPolicySnapshot { saved, key })
     }
 
-    /// Record the root's network policy key, durably. Only the first key is
-    /// kept: a concurrent creator that lost the race reads back the winner's
-    /// reference and must seal under that key instead of its own.
-    pub fn set_network_policy_key_if_absent(
-        &self,
-        key: &NetworkPolicyKeyRef,
-    ) -> StorageResult<NetworkPolicyKeyRef> {
-        self.durable_write(|tx| {
-            tx.execute(
-                "INSERT INTO network_policy_key (id, key_id, service) VALUES (1, ?1, ?2)
-                 ON CONFLICT(id) DO NOTHING",
-                params![key.key_id, key.service],
-            )
-            .storage()?;
-            tx.query_row(KEY_SQL, [], key_row).storage()
-        })
-    }
-
-    /// Replace the root's key reference, durably, only if it is still
-    /// `expected`: for a key the keyring no longer holds. A concurrent
-    /// replacement wins; the loser reads back the winner's reference.
-    pub fn replace_network_policy_key(
-        &self,
-        expected: &NetworkPolicyKeyRef,
-        key: &NetworkPolicyKeyRef,
-    ) -> StorageResult<NetworkPolicyKeyRef> {
-        self.durable_write(|tx| {
-            tx.execute(
-                "UPDATE network_policy_key SET key_id = ?3, service = ?4
-                 WHERE id = 1 AND key_id = ?1 AND service = ?2",
-                params![expected.key_id, expected.service, key.key_id, key.service],
-            )
-            .storage()?;
-            tx.query_row(KEY_SQL, [], key_row).storage()
-        })
-    }
-
     /// Atomically and durably replaces the installation's network policy
-    /// override: when this returns, the row survives a system crash.
+    /// override: when this returns `Ok`, the row survives a system crash.
     ///
-    /// The caller must validate the endpoint before passing it here. A
-    /// sealed credential needs `sealed_under`, the key it was sealed with,
-    /// which must still be the root's recorded key when the row commits;
-    /// otherwise this fails with [`StorageError::NotFound`] and nothing is
-    /// written, so no row is committed that its key cannot open. `save_token`
-    /// must be unique to this save; the caller generates it.
+    /// The caller must validate the endpoint before passing it here. A sealed
+    /// credential needs `sealing`, the key it was sealed under. That key must
+    /// already be the root's recorded key or, with `sealing.first`, the root
+    /// must record none, and the reference is recorded in the same transaction
+    /// as the row. Otherwise this fails with [`StorageError::NotFound`] and
+    /// nothing is written; a recorded key is never replaced. `save_token` must
+    /// be unique to this save; the caller generates it.
+    ///
+    /// An error means nothing was committed: once the transaction commits,
+    /// this returns `Ok`.
     pub fn set_network_policy(
         &self,
         policy: &StoredNetworkPolicy,
-        sealed_under: Option<&NetworkPolicyKeyRef>,
+        sealing: Option<NetworkPolicySealing<'_>>,
         save_token: &str,
     ) -> StorageResult<()> {
-        if policy.sealed_credential.is_some() != sealed_under.is_some() {
+        if policy.sealed_credential.is_some() != sealing.is_some() {
             return Err(StorageError::Backend(
                 "a sealed credential needs exactly the key it was sealed under".into(),
             ));
         }
         self.durable_write(|tx| {
-            if let Some(sealed_under) = sealed_under {
+            if let Some(sealing) = &sealing {
                 let current = tx.query_row(KEY_SQL, [], key_row).optional().storage()?;
-                if current.as_ref() != Some(sealed_under) {
-                    return Err(StorageError::NotFound);
+                match current {
+                    Some(current) if current == *sealing.key => {}
+                    None if sealing.first => {
+                        tx.execute(
+                            "INSERT INTO network_policy_key (id, key_id, service)
+                             VALUES (1, ?1, ?2)",
+                            params![sealing.key.key_id, sealing.key.service],
+                        )
+                        .storage()?;
+                    }
+                    _ => return Err(StorageError::NotFound),
                 }
             }
             tx.execute(
@@ -208,8 +196,10 @@ impl SqliteSharedStorage {
 
     /// Run `write` in an IMMEDIATE transaction committed with
     /// `synchronous = FULL`, so it is on disk when this returns even though
-    /// the shared store otherwise commits with `NORMAL`. The connection's
-    /// setting is restored afterwards.
+    /// the shared store otherwise commits with `NORMAL`. An error means the
+    /// transaction did not commit. Restoring `NORMAL` afterwards is best
+    /// effort: a connection left at `FULL` is only slower, and failing a
+    /// write that committed would tell the caller it did not.
     fn durable_write<T>(
         &self,
         mut write: impl FnMut(&rusqlite::Transaction<'_>) -> StorageResult<T>,
@@ -225,10 +215,14 @@ impl SqliteSharedStorage {
                 tx.commit().storage()?;
                 Ok(value)
             })();
-            let restored = conn.pragma_update(None, "synchronous", "NORMAL").storage();
-            let value = result?;
-            restored?;
-            Ok(value)
+            if conn.pragma_update(None, "synchronous", "NORMAL").is_err() {
+                tracing::warn!(
+                    target: "storage_sqlite::shared",
+                    method = "durable_write",
+                    "could not restore synchronous = NORMAL after a durable write",
+                );
+            }
+            result
         })
     }
 }
@@ -258,6 +252,17 @@ mod tests {
         }
     }
 
+    fn under(key: &NetworkPolicyKeyRef, first: bool) -> Option<NetworkPolicySealing<'_>> {
+        Some(NetworkPolicySealing { key, first })
+    }
+
+    fn other_key() -> NetworkPolicyKeyRef {
+        NetworkPolicyKeyRef {
+            key_id: "key-2".into(),
+            service: "service-b".into(),
+        }
+    }
+
     #[test]
     fn required_sealed_and_explicit_off_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -266,9 +271,8 @@ mod tests {
         assert_eq!(storage.network_policy().unwrap(), None);
         assert_eq!(storage.network_policy_key().unwrap(), None);
 
-        storage.set_network_policy_key_if_absent(&key()).unwrap();
         storage
-            .set_network_policy(&required(Some(sealed(1))), Some(&key()), "save-1")
+            .set_network_policy(&required(Some(sealed(1))), under(&key(), true), "save-1")
             .unwrap();
         storage.close().unwrap();
         let storage = SqliteSharedStorage::open(&path).unwrap();
@@ -291,74 +295,106 @@ mod tests {
         assert_eq!(storage.network_policy_key().unwrap(), Some(key()));
     }
 
+    /// The first key is recorded with the first sealed row, and only while
+    /// the root has none. A recorded key is never replaced: a save sealed
+    /// under any other key writes nothing.
     #[test]
-    fn the_first_key_wins_and_a_sealed_credential_needs_one() {
+    fn a_recorded_key_is_never_replaced() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
         assert!(matches!(
-            storage.set_network_policy(&required(Some(sealed(1))), Some(&key()), "t"),
-            Err(StorageError::NotFound)
+            storage.set_network_policy(&required(Some(sealed(1))), None, "t"),
+            Err(StorageError::Backend(_))
         ));
-        assert_eq!(storage.network_policy().unwrap(), None);
         // A credential-free policy needs no key.
         storage
             .set_network_policy(&required(None), None, "t")
             .unwrap();
-
-        assert_eq!(
-            storage.set_network_policy_key_if_absent(&key()).unwrap(),
-            key()
-        );
-        let loser = NetworkPolicyKeyRef {
-            key_id: "key-2".into(),
-            service: "service-b".into(),
-        };
-        assert_eq!(
-            storage.set_network_policy_key_if_absent(&loser).unwrap(),
-            key()
-        );
-        assert_eq!(storage.network_policy_key().unwrap(), Some(key()));
-
-        // A credential sealed under a key that is no longer the root's is
-        // refused, so no row is committed that its key cannot open.
+        // A key that is neither recorded nor new to a keyless root.
         assert!(matches!(
-            storage.set_network_policy(&required(Some(sealed(2))), Some(&loser), "t"),
+            storage.set_network_policy(&required(Some(sealed(1))), under(&key(), false), "t"),
             Err(StorageError::NotFound)
         ));
-        assert_eq!(storage.network_policy().unwrap(), Some(required(None)));
+
         storage
-            .set_network_policy(&required(Some(sealed(2))), Some(&key()), "t")
+            .set_network_policy(&required(Some(sealed(1))), under(&key(), true), "t")
+            .unwrap();
+        for first in [true, false] {
+            assert!(matches!(
+                storage.set_network_policy(
+                    &required(Some(sealed(2))),
+                    under(&other_key(), first),
+                    "u"
+                ),
+                Err(StorageError::NotFound)
+            ));
+        }
+        assert_eq!(
+            storage.network_policy_snapshot().unwrap(),
+            NetworkPolicySnapshot {
+                saved: Some((required(Some(sealed(1))), "t".to_owned())),
+                key: Some(key()),
+            }
+        );
+        // The recorded key seals later saves.
+        storage
+            .set_network_policy(&required(Some(sealed(2))), under(&key(), false), "u")
             .unwrap();
     }
 
+    /// A first sealed save that fails to commit records no key either.
     #[test]
-    fn a_key_is_replaced_only_while_it_is_the_expected_one() {
+    fn an_aborted_first_save_records_no_key() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
-        storage.set_network_policy_key_if_absent(&key()).unwrap();
-        let replacement = NetworkPolicyKeyRef {
-            key_id: "key-2".into(),
-            service: "service-b".into(),
-        };
-        assert_eq!(
+        let truncated = required(Some(SealedNetworkPolicyCredential {
+            nonce: [2; 12],
+            ciphertext: vec![2; 15],
+        }));
+        assert!(
             storage
-                .replace_network_policy_key(&key(), &replacement)
-                .unwrap(),
-            replacement
-        );
-        // A second replacement of the original lost the race and reads back
-        // the winner.
-        let late = NetworkPolicyKeyRef {
-            key_id: "key-3".into(),
-            service: "service-a".into(),
-        };
-        assert_eq!(
-            storage.replace_network_policy_key(&key(), &late).unwrap(),
-            replacement
+                .set_network_policy(&truncated, under(&key(), true), "new")
+                .is_err()
         );
         assert_eq!(
             storage.network_policy_snapshot().unwrap(),
             NetworkPolicySnapshot {
                 saved: None,
-                key: Some(replacement),
+                key: None,
+            }
+        );
+    }
+
+    /// Once the transaction commits, the save reports success even if the
+    /// connection's setting cannot be restored afterwards, so a caller never
+    /// undoes a committed save.
+    #[test]
+    fn a_committed_save_succeeds_when_restoring_the_setting_fails() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .authorizer(Some(
+                |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                    AuthAction::Pragma {
+                        pragma_name,
+                        pragma_value: Some(value),
+                    } if pragma_name.eq_ignore_ascii_case("synchronous")
+                        && value.eq_ignore_ascii_case("NORMAL") =>
+                    {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                },
+            ))
+            .unwrap();
+        storage
+            .set_network_policy(&required(Some(sealed(1))), under(&key(), true), "t")
+            .unwrap();
+        assert_eq!(
+            storage.network_policy_snapshot().unwrap(),
+            NetworkPolicySnapshot {
+                saved: Some((required(Some(sealed(1))), "t".to_owned())),
+                key: Some(key()),
             }
         );
     }
@@ -381,7 +417,9 @@ mod tests {
     #[test]
     fn invalid_policy_shapes_leave_previous_policy_intact() {
         let storage = SqliteSharedStorage::in_memory().unwrap();
-        storage.set_network_policy_key_if_absent(&key()).unwrap();
+        storage
+            .set_network_policy(&required(Some(sealed(1))), under(&key(), true), "t")
+            .unwrap();
         storage
             .set_network_policy(&required(None), None, "t")
             .unwrap();
@@ -413,9 +451,13 @@ mod tests {
                 ciphertext: vec![0; 15],
             })),
         ] {
-            let sealed_under = invalid.sealed_credential.as_ref().map(|_| key());
+            let key = key();
+            let sealing = invalid
+                .sealed_credential
+                .as_ref()
+                .and_then(|_| under(&key, false));
             assert!(matches!(
-                storage.set_network_policy(&invalid, sealed_under.as_ref(), "t"),
+                storage.set_network_policy(&invalid, sealing, "t"),
                 Err(StorageError::Backend(message))
                     if message.contains(&rusqlite::ffi::SQLITE_CONSTRAINT_CHECK.to_string())
             ));
