@@ -2,7 +2,7 @@
 
 Account identity, files and secrets for Marmot: the local account home, account records, signing-key storage and
 NIP-49 export. The account-device runtime that drives a session over a transport lives in
-[`marmot-session`](../marmot-session/). `marmot-app`, the bindings, the CLI and the agent connector use this crate for
+[`marmot-session`](../marmot-session/). `marmot-app`, the bindings and the CLI use this crate for
 account identity.
 
 ## What this crate does

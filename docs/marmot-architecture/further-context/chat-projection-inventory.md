@@ -188,7 +188,7 @@ described as a cross-database snapshot transaction.
 
 | Disposition | Candidates | Reason |
 | --- | --- | --- |
-| Preserve useful foundations | Raw app events, materialized timeline, account components, roster APIs, keyed message and peer lookup, cached identity APIs | Different consumers need different shapes. `wn-agent` already uses targeted/materialized timeline reads without the native chat-screen DTOs. |
+| Preserve useful foundations | Raw app events, materialized timeline, account components, roster APIs, keyed message and peer lookup, cached identity APIs | Different consumers need different shapes. External Rust consumers can use targeted/materialized timeline reads without the native chat-screen DTOs. |
 | Evolve into chat fast path | Existing durable chat rows, timeline window/subscription machinery, group snapshot and action-policy helpers | Much of the hard work already exists. A complete contract should compose/reuse it before introducing parallel screen stores. |
 | Consolidate presentation ownership | Direct/group title/avatar selection; sender/reply/system-actor presentation; shared display fallbacks; presentation invalidation | These are responsibilities for a common MDK presentation layer, not repeated client or binding-specific reconstructions. |
 | Treat as compatibility surface | Row-only `ChatListSubscription::next`; overlapping group/details convenience methods | A flawed event shape is a deprecation candidate; a cheap wrapper over shared implementation is not automatically redundant. Audit consumers before removal. |

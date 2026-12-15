@@ -528,7 +528,7 @@ pub(crate) async fn read_daemon_request(
     // one per byte. Cap the read at one byte past the limit so a client that
     // never sends a newline cannot make us buffer unbounded memory before the
     // size check runs (read_until on a Take adapter stops silently at the limit
-    // instead of erroring). Mirrors agent-control's `read_frame`.
+    // instead of erroring).
     //
     // `BufReader` may retain read-ahead bytes outside this `Zeroizing` buffer;
     // only the assembled frame payload is wiped on drop.

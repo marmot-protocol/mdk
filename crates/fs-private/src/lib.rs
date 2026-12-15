@@ -1534,7 +1534,7 @@ mod tests {
         };
         assert_eq!(parent.as_os_str().as_bytes().len(), 74);
 
-        for socket_name in ["wn-agent.sock", "usage-diagnostics.sock"] {
+        for socket_name in ["wnd-ctrl.sock", "usage-diagnostics.sock"] {
             let socket = parent.join(socket_name);
             let listener = bind_unix_listener_private(&socket, 0o600).unwrap();
             let client = UnixStream::connect(&socket).unwrap();
@@ -2903,7 +2903,7 @@ mod unix_tests {
     fn bind_unix_listener_private_applies_the_mode_and_leaves_no_staging() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("test.sock");
-        // Not 0600: the connector binds at a configured mode.
+        // Not 0600: callers may bind at a configured mode.
         let listener = bind_unix_listener_private(&socket, 0o660).unwrap();
         assert_eq!(mode_of(&socket), 0o660);
         assert!(

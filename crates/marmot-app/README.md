@@ -437,7 +437,7 @@ Storage failures propagate instead of being classified as unavailable recipients
 requested roster, but only selected accounts receive their requested role.
 `AppCreateGroupOptions::member_resolution` defaults to `Partial`; `Atomic` rejects the entire roster on its first
 recipient failure. `invite_members_with_initial_admins` takes the same policy explicitly. `start_direct_conversation`
-and stable agent-control v2 creation/invitation use atomic resolution, preserving their existing failure behavior.
+uses atomic resolution, preserving its existing failure behavior.
 Simulator app/process membership actions also use atomic resolution before mutating their tracked groups.
 
 - Cached packages are useful for discovery, but cannot authorize an invitation or substitute for a failed relay lookup.

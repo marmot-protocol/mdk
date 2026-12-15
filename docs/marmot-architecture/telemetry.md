@@ -726,7 +726,7 @@ Exporter timing:
 
 ## Tracing and logging
 
-The repo has the `tracing` and `tracing-subscriber` dependencies, but the current `wn`, `wnd`, `wn-agent`, and
+The repo has the `tracing` and `tracing-subscriber` dependencies, but the current `wn`, `wnd`, and
 `marmot-app` runtime source does not install a global tracing subscriber. As a result, these `tracing::*` calls are
 instrumentation points. They are collected only if a host application, test harness, or future binary initializes a
 subscriber.
@@ -759,14 +759,11 @@ Notable tracing targets currently present:
 | `cgka_engine::engine_metrics` | Snapshotting engine metrics. |
 | `cgka_engine::snapshot_guard` | Snapshot retention/cleanup warnings with safe counts/status only. |
 | `marmot_account::*` and `marmot_app::*` | Account/app lifecycle warnings and projection/cache method markers. |
-| `agent_connector::*` | Connector warning paths with safe error categories. |
 
 Direct CLI output:
 
 - `wn` and `wnd` write command outputs produced by `wn_cli` to stdout/stderr and print only a safe write-output
   failure message if writing fails.
-- `wn-agent` prints startup failures with safe error codes/details from argument parsing and token-file setup. Its
-  `ConnectorError` display path is reduced through `privacy_safe_code()` for startup failure output.
 
 ## What is deliberately not collected in telemetry/tracing
 

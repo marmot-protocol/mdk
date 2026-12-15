@@ -396,7 +396,7 @@ pub enum AppError {
     RatchetTreeBlobUploadFailed,
     /// A Blossom upload exhausted its bounded transfer/response budget before
     /// the caller had a valid media descriptor. No message publication can
-    /// begin until this operation succeeds, so connector callers may retry.
+    /// begin until this operation succeeds, so callers may retry.
     #[error("media upload timed out")]
     MediaUploadTimedOut,
     /// Pre-dial rejection for untrusted profile/media fetch URLs (SSRF boundary).

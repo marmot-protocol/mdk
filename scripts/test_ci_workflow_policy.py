@@ -2414,14 +2414,14 @@ class WorkflowYamlSyntaxTests(unittest.TestCase):
                       set -euo pipefail
                       echo "building"
 
-                  - name: Check OpenClaw container entrypoint syntax
-                    run: bash -n scripts/openclaw_marmot_container_entrypoint.sh
+                  - name: Check container entrypoint syntax
+                    run: bash -n scripts/example_entrypoint.sh
                       cat > manifest.json <<EOF
                       {
-                        "name": "openclaw-marmot-plugin"
+                        "name": "example-package"
                       }
                       EOF
-                      ( cd pkg && pnpm pack )
+                      ( cd pkg && tar -czf bundle.tar.gz . )
             """
         )
         with tempfile.TemporaryDirectory() as tmp:

@@ -472,7 +472,7 @@ fn account_records_and_key_security_markers_are_written_owner_only() {
     let accounts = [
         home.create_nostr_account().unwrap(),
         home.create_account("labelled").unwrap(),
-        // The `wn-agent import-identity` path.
+        // Idempotent labelled-account import path.
         home.import_account_idempotent("agent", nsec).unwrap(),
         home.add_external_signer_account(&nostr::prelude::Keys::generate().public_key().to_hex())
             .unwrap(),
