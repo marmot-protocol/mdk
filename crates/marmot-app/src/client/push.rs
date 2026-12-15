@@ -249,6 +249,12 @@ enum PushGossipGate {
     Void,
 }
 
+struct PushRemovalTarget<'a> {
+    platform: notifications::PushPlatform,
+    token_fingerprint: &'a str,
+    server_pubkey_hex: &'a str,
+}
+
 impl AppClient {
     pub(super) fn push_group_policy(
         &self,
@@ -408,12 +414,18 @@ impl AppClient {
             encrypted.clone().try_into().map_err(|_| {
                 AppError::InvalidPushToken("marmot-push-v2 encrypted token length mismatch".into())
             })?;
+        let group_token_fingerprint = notifications::push_token_fingerprint(
+            group_id.as_slice(),
+            account_id_hex,
+            reg.platform,
+            &stored_reg.token_bytes,
+        )?;
         let (server_pubkey, fingerprint, owner_ts) = self.prepare_own_v2_signing_inputs(
             account_id_hex,
             group_id_hex,
             ctx,
             reg.platform,
-            &reg.token_fingerprint,
+            &group_token_fingerprint,
             &reg.server_pubkey_hex,
         )?;
         let relay_hint = reg
@@ -440,7 +452,7 @@ impl AppClient {
                 leaf_index: signed.leaf_index,
                 leaf_instance_id_hex: hex::encode(signed.leaf_instance_id.as_bytes()),
                 platform: reg.platform,
-                token_fingerprint: reg.token_fingerprint.clone(),
+                token_fingerprint: group_token_fingerprint,
                 server_pubkey_hex: reg.server_pubkey_hex.clone(),
                 relay_hint,
                 encrypted_token: encrypted,
@@ -459,19 +471,19 @@ impl AppClient {
         group_id: &GroupId,
         group_id_hex: &str,
         ctx: &marmot_session::GroupPushV2Context,
-        retired: &crate::PushRegistration,
+        target: PushRemovalTarget<'_>,
     ) -> Result<notifications::StoredPushTokenTombstoneV2, AppError> {
         let (server_pubkey, fingerprint, owner_ts) = self.prepare_own_v2_signing_inputs(
             account_id_hex,
             group_id_hex,
             ctx,
-            retired.platform,
-            &retired.token_fingerprint,
-            &retired.server_pubkey_hex,
+            target.platform,
+            target.token_fingerprint,
+            target.server_pubkey_hex,
         )?;
         let signed = self.runtime.sign_push_record_v2(
             group_id,
-            retired.platform.platform_byte(),
+            target.platform.platform_byte(),
             server_pubkey,
             fingerprint,
             owner_ts,
@@ -484,9 +496,9 @@ impl AppClient {
                 member_id_hex: account_id_hex.to_owned(),
                 leaf_index: signed.leaf_index,
                 leaf_instance_id_hex: hex::encode(signed.leaf_instance_id.as_bytes()),
-                platform: retired.platform,
-                token_fingerprint: retired.token_fingerprint.clone(),
-                server_pubkey_hex: retired.server_pubkey_hex.clone(),
+                platform: target.platform,
+                token_fingerprint: target.token_fingerprint.to_owned(),
+                server_pubkey_hex: target.server_pubkey_hex.to_owned(),
                 owner_ts,
                 owner_sig: signed.owner_sig,
             },
@@ -499,14 +511,16 @@ impl AppClient {
         group_id_hex: &str,
         member_id_hex: &str,
         leaf_index: u32,
-        retired: &crate::PushRegistration,
+        target: PushRemovalTarget<'_>,
         nostr_signer: &Arc<dyn transport_nostr_peeler::MarmotNostrSigner>,
     ) -> Result<bool, AppError> {
         let (payload, removal_record) = notifications::local_token_removal_payload(
             group_id_hex,
             member_id_hex.to_owned(),
             leaf_index,
-            retired,
+            target.platform,
+            target.token_fingerprint.to_owned(),
+            target.server_pubkey_hex.to_owned(),
             nostr_signer.as_ref(),
         )
         .await?;
@@ -582,26 +596,57 @@ impl AppClient {
             let policy = self.push_group_policy(&ctx);
             let own_binding = PushV2LeafBinding::own(&account.account_id_hex, &ctx);
 
-            let has_own_v2_token = own_binding.as_ref().is_some_and(|own| {
+            let own_v2_token_fingerprint = own_binding.as_ref().and_then(|own| {
                 self.app
                     .active_group_push_tokens_v2(&account.label, &group_id_hex)
-                    .map(|tokens| {
-                        tokens.iter().any(|stored| {
-                            own.holds_token(stored)
+                    .ok()
+                    .and_then(|tokens| {
+                        tokens.into_iter().find_map(|stored| {
+                            (own.holds_token(&stored)
                                 && stored.record.platform == retired_registration.platform
                                 && stored.record.server_pubkey_hex
-                                    == retired_registration.server_pubkey_hex
+                                    == retired_registration.server_pubkey_hex)
+                                .then_some(stored.record.token_fingerprint)
                         })
                     })
-                    .unwrap_or(false)
             });
+            let has_own_v2_token = own_v2_token_fingerprint.is_some();
             let has_server_kem = self
                 .app
                 .push_server_kem_config(&account.label, &retired_registration.server_pubkey_hex)
                 .ok()
                 .flatten()
                 .is_some();
+            let fallback_removal_fingerprint = || -> Result<String, AppError> {
+                if let Some(current) = &registration
+                    && current.registration.platform == retired_registration.platform
+                    && current.registration.server_pubkey_hex
+                        == retired_registration.server_pubkey_hex
+                    && current.registration.token_fingerprint
+                        == retired_registration.token_fingerprint
+                {
+                    return notifications::push_token_fingerprint(
+                        group_id.as_slice(),
+                        &account.account_id_hex,
+                        retired_registration.platform,
+                        &current.token_bytes,
+                    );
+                }
+                notifications::removal_fallback_push_token_fingerprint(
+                    group_id.as_slice(),
+                    &account.account_id_hex,
+                    retired_registration.platform,
+                    &retired_registration.token_fingerprint,
+                )
+            };
+            let v2_removal_fingerprint = match own_v2_token_fingerprint {
+                Some(fp) => Ok(fp),
+                None => fallback_removal_fingerprint(),
+            };
+            let retired_updated_at_ms =
+                u64::try_from(retired_registration.updated_at_ms.max(0)).unwrap_or(0);
             let already_v2_tombstoned = own_binding.as_ref().is_some_and(|own| {
+                let target_fp = v2_removal_fingerprint.as_deref().ok();
                 self.app
                     .active_group_push_token_tombstones_v2(&account.label, &group_id_hex)
                     .map(|tombs| {
@@ -610,8 +655,10 @@ impl AppClient {
                                 && tomb.removal.platform == retired_registration.platform
                                 && tomb.removal.server_pubkey_hex
                                     == retired_registration.server_pubkey_hex
-                                && tomb.removal.token_fingerprint
-                                    == retired_registration.token_fingerprint
+                                && (target_fp
+                                    .is_some_and(|fp| tomb.removal.token_fingerprint == fp)
+                                    || (!has_own_v2_token
+                                        && tomb.removal.owner_ts >= retired_updated_at_ms))
                         })
                     })
                     .unwrap_or(false)
@@ -622,12 +669,28 @@ impl AppClient {
                 && (has_own_v2_token || policy == PushGroupPolicy::V2Only || has_server_kem);
             let mut v2_done = !need_v2_removal;
             if need_v2_removal {
+                let v2_removal_fp = match v2_removal_fingerprint {
+                    Ok(fp) => fp,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "share_push_registration",
+                            error_kind = err.privacy_safe_kind(),
+                            "push v2 removal fingerprint derivation failed",
+                        );
+                        continue;
+                    }
+                };
                 let tombstone = match self.sign_own_push_removal_v2(
                     &account.account_id_hex,
                     &group_id,
                     &group_id_hex,
                     &ctx,
-                    &retired_registration,
+                    PushRemovalTarget {
+                        platform: retired_registration.platform,
+                        token_fingerprint: &v2_removal_fp,
+                        server_pubkey_hex: &retired_registration.server_pubkey_hex,
+                    },
                 ) {
                     Ok(t) => t,
                     Err(err) => {
@@ -704,25 +767,43 @@ impl AppClient {
                 }
             }
 
-            let has_own_v1_token = if policy == PushGroupPolicy::Coexistence {
+            let own_v1_token_fingerprint = if policy == PushGroupPolicy::Coexistence {
                 self.app
                     .group_push_tokens(&account.label, &group_id_hex)
-                    .map(|tokens| {
-                        tokens.iter().any(|t| {
-                            t.member_id_hex == account.account_id_hex
+                    .ok()
+                    .and_then(|tokens| {
+                        tokens.into_iter().find_map(|t| {
+                            (t.member_id_hex == account.account_id_hex
                                 && t.leaf_index == ctx.own_leaf_index
                                 && t.platform == retired_registration.platform
-                                && t.server_pubkey_hex == retired_registration.server_pubkey_hex
+                                && t.server_pubkey_hex == retired_registration.server_pubkey_hex)
+                                .then_some(t.token_fingerprint)
                         })
                     })
-                    .unwrap_or(false)
             } else {
-                false
+                None
             };
+            let has_own_v1_token = own_v1_token_fingerprint.is_some();
             let need_v1_removal = policy == PushGroupPolicy::Coexistence
                 && (has_own_v1_token || (!has_own_v2_token && !has_server_kem));
             let mut v1_done = !need_v1_removal;
             if need_v1_removal {
+                let v1_removal_fp = match own_v1_token_fingerprint {
+                    Some(fp) => Ok(fp),
+                    None => fallback_removal_fingerprint(),
+                };
+                let v1_removal_fp = match v1_removal_fp {
+                    Ok(fp) => fp,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "marmot_app::notifications",
+                            method = "share_push_registration",
+                            error_kind = err.privacy_safe_kind(),
+                            "push token removal fingerprint derivation failed",
+                        );
+                        continue;
+                    }
+                };
                 let nostr_signer = self
                     .resolve_nostr_signer(&account, &mut cached_nostr_signer)?
                     .clone();
@@ -732,7 +813,11 @@ impl AppClient {
                         &group_id_hex,
                         &account.account_id_hex,
                         ctx.own_leaf_index,
-                        &retired_registration,
+                        PushRemovalTarget {
+                            platform: retired_registration.platform,
+                            token_fingerprint: &v1_removal_fp,
+                            server_pubkey_hex: &retired_registration.server_pubkey_hex,
+                        },
                         &nostr_signer,
                     )
                     .await
@@ -1011,10 +1096,6 @@ impl AppClient {
                                     == registration.registration.server_pubkey_hex
                         });
                     if let Some(stale_v1) = existing_v1_reg {
-                        let retired = crate::PushRegistration {
-                            token_fingerprint: stale_v1.token_fingerprint,
-                            ..registration.registration.clone()
-                        };
                         let nostr_signer = self
                             .resolve_nostr_signer(&account, &mut cached_nostr_signer)?
                             .clone();
@@ -1024,7 +1105,11 @@ impl AppClient {
                                 group_id_hex,
                                 &account.account_id_hex,
                                 ctx.own_leaf_index,
-                                &retired,
+                                PushRemovalTarget {
+                                    platform: registration.registration.platform,
+                                    token_fingerprint: &stale_v1.token_fingerprint,
+                                    server_pubkey_hex: &registration.registration.server_pubkey_hex,
+                                },
                                 &nostr_signer,
                             )
                             .await
@@ -2470,6 +2555,14 @@ impl AppClient {
                 PushV2LeafBinding::own(&account.account_id_hex, ctx),
                 kem_opt.as_ref(),
             ) {
+                let group_id_bytes = hex::decode(group_id_hex)
+                    .map_err(|_| AppError::InvalidPushGossip("group id must be hex".into()))?;
+                let group_token_fingerprint = notifications::push_token_fingerprint(
+                    &group_id_bytes,
+                    &account.account_id_hex,
+                    reg.platform,
+                    &stored_reg.token_bytes,
+                )?;
                 let active_v2 = self
                     .app
                     .active_group_push_tokens_v2(&account.label, group_id_hex)?;
@@ -2478,7 +2571,7 @@ impl AppClient {
                         existing,
                         reg.platform,
                         &reg.server_pubkey_hex,
-                        &reg.token_fingerprint,
+                        &group_token_fingerprint,
                         &reg.relay_hint,
                         &kem.server_key_id_hex,
                     )

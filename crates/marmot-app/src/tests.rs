@@ -15769,15 +15769,19 @@ fn ingest_applies_owner_signed_transitive_448_and_drops_spoof() {
     // attacker signs while naming the victim.
     let gossip_content =
         |signer: &nostr::prelude::Keys, claimed_owner: &str, owner_ts: i64| -> String {
+            let signer_hex = signer.public_key().to_hex();
             let mut record = GroupPushTokenRecord {
                 group_id_hex: group_id_hex.clone(),
-                member_id_hex: signer.public_key().to_hex(),
+                member_id_hex: signer_hex.clone(),
                 leaf_index: 1,
                 platform: PushPlatform::Apns,
                 token_fingerprint: crate::notifications::push_token_fingerprint(
+                    group_id.as_slice(),
+                    &signer_hex,
                     PushPlatform::Apns,
                     &owner_ts.to_be_bytes(),
-                ),
+                )
+                .unwrap(),
                 server_pubkey_hex: "dd".repeat(32),
                 relay_hint: Some("wss://relay.example".to_owned()),
                 encrypted_token: vec![0_u8; crate::notifications::PUSH_ENCRYPTED_TOKEN_LEN],

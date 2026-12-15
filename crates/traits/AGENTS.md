@@ -52,7 +52,7 @@ what lives here is in [`README.md`](README.md#what-lives-in-here).
 | `src/convergence_pass.rs` | Durable state for one bounded convergence pass. |
 | `src/maintenance.rs` | Durable maintenance and publication-recovery value types. |
 | `src/polls.rs` | Bounded Marmot profile of NIP-88 polls carried in MLS app messages. |
-| `src/push_notifications.rs` | `marmot-push-v2` constants (`0xf2e3`, `PUSH_ENCRYPTED_TOKEN_V2_LEN`, `PUSH_V2_KEM_ID`) and canonical `PushSignedRecordV2` / `record_digest_v2` / `SignWithLabel` preimage codec. |
+| `src/push_notifications.rs` | `marmot-push-v2` constants (`0xf2e3`, `PUSH_ENCRYPTED_TOKEN_V2_LEN`, `PUSH_V2_KEM_ID`), canonical `PushSignedRecordV2` / `record_digest_v2` / `SignWithLabel` preimage codec, and `(group_id, member_id)`-salted `push_token_fingerprint_v1` / local / removal-fallback fingerprint derivations. |
 | `src/ratchet_tree_reference.rs` | `RatchetTreeReference` / `RatchetTreeLocator`, `0xf2e1` capability marker (`RATCHET_TREE_REFERENCE_FEATURE`), exporter/AEAD constants, and canonical `blossom-v1` URL matching (`marmot-protocol/mdk#3516`). |
 | `src/threads.rs` | Marmot profile of NIP-22 thread messages: which kind-1111 events are comments, and the tags naming a thread's parent and root. |
 | `src/reporting.rs` | Typed group reports, dismissal labels, and admin deletion. |

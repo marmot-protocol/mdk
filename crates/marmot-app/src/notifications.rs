@@ -16,7 +16,7 @@ use nostr::prelude::{
     Event, EventBuilder, FinalizeEventAsync, FinalizeUnsignedEvent, Keys, Kind, PublicKey,
     Signature, Tag, Timestamp, UnsignedEvent,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng as _, RngCore, rngs::OsRng};
 use secp256k1::{
     Parity, PublicKey as SecpPublicKey, Secp256k1, SecretKey, XOnlyPublicKey, ecdh,
     schnorr::Signature as SchnorrSignature,
@@ -41,7 +41,8 @@ use cgka_traits::engine::{GroupEvent, GroupStateChange};
 use cgka_traits::group::ProtocolProfile;
 use cgka_traits::push_notifications::{
     PUSH_RECORD_V2_MAX_OWNER_TS, PUSH_RECORD_V2_MAX_RELAY_HINT_LEN, PUSH_RECORD_V2_MAX_SIG_LEN,
-    push_v2_have_prefix,
+    local_push_token_fingerprint_v1_str, push_token_fingerprint_v1_str, push_v2_have_prefix,
+    removal_fallback_push_token_fingerprint_v1_str,
 };
 #[cfg(test)]
 use cgka_traits::push_notifications::{
@@ -103,6 +104,10 @@ const PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS: usize = 32;
 // 20 tokens cross it. The protocol's 32-token rumor bound remains separate.
 const PUSH_GIFT_WRAP_TOKEN_LIMIT: usize = 19;
 const PUSH_OWNER_TS_MAX_FUTURE_MS: i64 = 3_600_000;
+/// NIP-59 randomized timestamp window (48 hours into the past) applied to
+/// inner `kind 446` notification rumors so triggers do not stamp the exact
+/// send second of the companion public `kind 445` group message.
+const NOTIFICATION_RUMOR_TIMESTAMP_TWEAK_SECS: u64 = 172_800;
 const PUSH_TOKEN_PLAINTEXT_LEN: usize = 1024;
 const PUSH_MAX_PROVIDER_TOKEN_LEN: usize = PUSH_TOKEN_PLAINTEXT_LEN - 3;
 const PUSH_CIPHERTEXT_LEN: usize = PUSH_TOKEN_PLAINTEXT_LEN + 16;
@@ -680,12 +685,48 @@ fn validate_provider_token_len(token: &[u8]) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn push_token_fingerprint(platform: PushPlatform, token_bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update([platform.platform_byte()]);
-    hasher.update(token_bytes);
-    let digest = hex::encode(hasher.finalize());
-    format!("sha256:{}", &digest[..24])
+/// Canonical `(group_id, member_id)`-salted wire `token_fingerprint` string
+/// (`"sha256:<24 lowercase hex>"`) per `features/push-notifications.md#token-fingerprint`.
+pub fn push_token_fingerprint(
+    group_id: &[u8],
+    member_id_hex: &str,
+    platform: PushPlatform,
+    token_bytes: &[u8],
+) -> Result<String, AppError> {
+    let member_id = decode_hex_32(member_id_hex, "member id")?;
+    push_token_fingerprint_v1_str(group_id, &member_id, platform.platform_byte(), token_bytes)
+        .map_err(AppError::InvalidPushToken)
+}
+
+/// Account-scoped local `token_fingerprint` string (`"sha256:<24 lowercase hex>"`)
+/// for local `push_registration` tracking (never sent on the wire).
+pub fn local_push_token_fingerprint(
+    member_id_hex: &str,
+    platform: PushPlatform,
+    token_bytes: &[u8],
+) -> Result<String, AppError> {
+    let member_id = decode_hex_32(member_id_hex, "member id")?;
+    local_push_token_fingerprint_v1_str(&member_id, platform.platform_byte(), token_bytes)
+        .map_err(AppError::InvalidPushToken)
+}
+
+/// Group-scoped fallback `token_fingerprint` string used when emitting a
+/// precautionary kind `449` removal for a group with no locally stored token
+/// record and no matching raw token bytes.
+pub(crate) fn removal_fallback_push_token_fingerprint(
+    group_id: &[u8],
+    member_id_hex: &str,
+    platform: PushPlatform,
+    fallback_fingerprint: &str,
+) -> Result<String, AppError> {
+    let member_id = decode_hex_32(member_id_hex, "member id")?;
+    removal_fallback_push_token_fingerprint_v1_str(
+        group_id,
+        &member_id,
+        platform.platform_byte(),
+        fallback_fingerprint.as_bytes(),
+    )
+    .map_err(AppError::InvalidPushToken)
 }
 
 pub fn encrypted_push_token(
@@ -1221,6 +1262,11 @@ pub(crate) fn padded_notification_trigger_chunks(
     })
 }
 
+fn fuzzed_notification_rumor_timestamp() -> Timestamp {
+    let offset = OsRng.gen_range(0..NOTIFICATION_RUMOR_TIMESTAMP_TWEAK_SECS);
+    Timestamp::from_secs(Timestamp::now().as_secs().saturating_sub(offset))
+}
+
 pub async fn build_notification_gift_wrap(
     server_pubkey_hex: &str,
     tokens: &[Vec<u8>],
@@ -1233,6 +1279,7 @@ pub async fn build_notification_gift_wrap(
     let rumor: UnsignedEvent =
         EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
             .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [PUSH_VERSION])])
+            .custom_created_at(fuzzed_notification_rumor_timestamp())
             .finalize_unsigned(seal_keys.public_key());
     let gift_wrap = GiftWrapBuilder::new(server_pubkey, rumor)
         .finalize_async(&seal_keys)
@@ -1249,6 +1296,14 @@ pub(crate) async fn local_token_gossip_payload(
     registration: &StoredPushRegistration,
     signer: &dyn MarmotNostrSigner,
 ) -> Result<(PushTokenGossipPayload, GroupPushTokenRecord), AppError> {
+    let group_id = hex::decode(&group_id_hex)
+        .map_err(|_| AppError::InvalidPushGossip("group id must be hex".into()))?;
+    let token_fingerprint = push_token_fingerprint(
+        &group_id,
+        &member_id_hex,
+        registration.registration.platform,
+        &registration.token_bytes,
+    )?;
     let encrypted_token = encrypted_push_token(
         registration.registration.platform,
         &registration.token_bytes,
@@ -1260,7 +1315,7 @@ pub(crate) async fn local_token_gossip_payload(
         member_id_hex,
         leaf_index,
         platform: registration.registration.platform,
-        token_fingerprint: registration.registration.token_fingerprint.clone(),
+        token_fingerprint,
         server_pubkey_hex: registration.registration.server_pubkey_hex.clone(),
         relay_hint: normalized_relay_hint(registration.registration.relay_hint.as_deref())
             .map(str::to_owned),
@@ -1281,15 +1336,17 @@ pub(crate) async fn local_token_removal_payload(
     group_id_hex: &str,
     member_id_hex: String,
     leaf_index: u32,
-    registration: &PushRegistration,
+    platform: PushPlatform,
+    token_fingerprint: String,
+    server_pubkey_hex: String,
     signer: &dyn MarmotNostrSigner,
 ) -> Result<(PushTokenRemovalPayload, PushTokenRemovalRecord), AppError> {
     let mut record = PushTokenRemovalRecord {
         member_id_hex,
         leaf_index,
-        platform: registration.platform,
-        token_fingerprint: registration.token_fingerprint.clone(),
-        server_pubkey_hex: registration.server_pubkey_hex.clone(),
+        platform,
+        token_fingerprint,
+        server_pubkey_hex,
         owner_ts: unix_now_ms(),
         owner_sig: String::new(),
     };
@@ -4207,6 +4264,7 @@ pub(crate) mod push_v2 {
         Ok(
             EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
                 .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [PUSH_VERSION_V2])])
+                .custom_created_at(fuzzed_notification_rumor_timestamp())
                 .finalize_unsigned(seal_pubkey),
         )
     }

@@ -22,13 +22,16 @@ fn bob_record(fx: &Fixture, server_index: usize, relay_hint: String) -> GroupPus
     let (member_id_hex, leaf_index) = fx.bob.leaf(&fx.group);
     let mut record = GroupPushTokenRecord {
         group_id_hex: fx.group_hex(),
-        member_id_hex,
+        member_id_hex: member_id_hex.clone(),
         leaf_index,
         platform: PushPlatform::Fcm,
         token_fingerprint: notifications::push_token_fingerprint(
+            fx.group.as_slice(),
+            &member_id_hex,
             PushPlatform::Fcm,
             &server_index.to_be_bytes(),
-        ),
+        )
+        .unwrap(),
         server_pubkey_hex: format!("{:064x}", server_index + 1),
         relay_hint: Some(relay_hint),
         encrypted_token: vec![0x5A; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
@@ -43,10 +46,16 @@ fn bob_record(fx: &Fixture, server_index: usize, relay_hint: String) -> GroupPus
 fn bob_removal(fx: &Fixture, server_index: usize) -> notifications::PushTokenRemovalRecord {
     let (member_id_hex, leaf_index) = fx.bob.leaf(&fx.group);
     let mut removal = notifications::PushTokenRemovalRecord {
-        member_id_hex,
+        member_id_hex: member_id_hex.clone(),
         leaf_index,
         platform: PushPlatform::Fcm,
-        token_fingerprint: notifications::push_token_fingerprint(PushPlatform::Fcm, &[9]),
+        token_fingerprint: notifications::push_token_fingerprint(
+            fx.group.as_slice(),
+            &member_id_hex,
+            PushPlatform::Fcm,
+            &[9],
+        )
+        .unwrap(),
         server_pubkey_hex: format!("{:064x}", server_index + 1),
         owner_ts: notifications::unix_now_ms(),
         owner_sig: String::new(),
