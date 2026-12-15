@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use cgka_conformance_simulator::{PRODUCTION_RELAY_INFORMATION, asks_for_information};
+use cgka_conformance_simulator::{
+    LoopbackBlossomServer, PRODUCTION_RELAY_INFORMATION, asks_for_information,
+};
 use convergence_campaign_runner::file_control_relay_builder;
 use nostr_relay_builder::LocalRelay;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
@@ -28,6 +30,8 @@ struct RelayOptions {
     bind: SocketAddr,
     advertise_ip: IpAddr,
     control_root: Option<PathBuf>,
+    blossom_bind: Option<SocketAddr>,
+    blossom_advertise_url: Option<String>,
 }
 
 #[tokio::main]
@@ -71,6 +75,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .parse::<SocketAddr>()?;
     let listener = TcpListener::bind(options.bind).await?;
     tokio::spawn(serve_front(listener, upstream));
+    let _blossom = if let Some(blossom_bind) = options.blossom_bind {
+        let blossom_listener = TcpListener::bind(blossom_bind).await?;
+        Some(LoopbackBlossomServer::from_listener(
+            blossom_listener,
+            options.blossom_advertise_url,
+            "",
+        )?)
+    } else {
+        None
+    };
     tracing::info!(
         target: "convergence_campaign_runner",
         method = "run_relay",
@@ -160,6 +174,8 @@ fn parse_relay_options(
     let mut bind = "0.0.0.0:8080".parse::<SocketAddr>()?;
     let mut advertise_ip = None;
     let mut control_root = None;
+    let mut blossom_bind = None;
+    let mut blossom_advertise_url = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -175,9 +191,17 @@ fn parse_relay_options(
                 control_root = Some(PathBuf::from(&args[index + 1]));
                 index += 2;
             }
+            "--blossom-bind" if index + 1 < args.len() => {
+                blossom_bind = Some(args[index + 1].parse()?);
+                index += 2;
+            }
+            "--blossom-advertise-url" if index + 1 < args.len() => {
+                blossom_advertise_url = Some(args[index + 1].clone());
+                index += 2;
+            }
             _ => {
                 return Err(
-                    "usage: cgka-conformance-relay [--bind IP:PORT] [--advertise-ip IP] [--control-root PATH]".into(),
+                    "usage: cgka-conformance-relay [--bind IP:PORT] [--advertise-ip IP] [--control-root PATH] [--blossom-bind IP:PORT] [--blossom-advertise-url URL]".into(),
                 );
             }
         }
@@ -196,6 +220,8 @@ fn parse_relay_options(
         bind,
         advertise_ip,
         control_root,
+        blossom_bind,
+        blossom_advertise_url,
     })
 }
 
@@ -283,6 +309,30 @@ mod tests {
         assert_eq!(
             options.control_root,
             Some(PathBuf::from("/campaign-relay-control"))
+        );
+        assert!(options.blossom_bind.is_none());
+    }
+
+    #[test]
+    fn blossom_bind_and_advertise_url_are_configurable() {
+        let options = parse_relay_options(
+            [
+                "--blossom-bind",
+                "127.0.0.1:8081",
+                "--blossom-advertise-url",
+                "http://127.0.0.1:18081",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(
+            options.blossom_bind,
+            Some("127.0.0.1:8081".parse().unwrap())
+        );
+        assert_eq!(
+            options.blossom_advertise_url.as_deref(),
+            Some("http://127.0.0.1:18081")
         );
     }
 }

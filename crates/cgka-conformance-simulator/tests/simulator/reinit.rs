@@ -314,6 +314,41 @@ mod pq_simulator {
         let carol_snapshot = carol.canonical_group_snapshot();
         assert_eq!(alice_snapshot, bob_snapshot);
         assert_eq!(bob_snapshot, carol_snapshot);
+        assert_eq!(alice_snapshot.ciphersuite, u16::from(PQ_SUITE));
+        let origin_snap = alice_snapshot
+            .reinit_origin
+            .as_ref()
+            .expect("ConformanceGroupSnapshot projects reinit_origin on G_new");
+        assert_eq!(
+            origin_snap.old_group_id_hex,
+            hex::encode(old_gid.as_slice())
+        );
+        let old_alice = alice
+            .engine()
+            .conformance_canonical_state_snapshot(&old_gid)
+            .expect("G_old ReInit tombstone snapshot");
+        let old_bob = bob
+            .engine()
+            .conformance_canonical_state_snapshot(&old_gid)
+            .expect("G_old ReInit tombstone snapshot");
+        let old_carol = carol
+            .engine()
+            .conformance_canonical_state_snapshot(&old_gid)
+            .expect("G_old ReInit tombstone snapshot");
+        assert_eq!(old_alice, old_bob);
+        assert_eq!(old_bob, old_carol);
+        match &old_alice {
+            cgka_conformance_simulator::ConformanceCanonicalStateSnapshot::Reinitialized(
+                reinit,
+            ) => {
+                assert_eq!(reinit.group_id_hex, hex::encode(old_gid.as_slice()));
+                assert_eq!(reinit.old_ciphersuite, u16::from(DEFAULT_CIPHERSUITE));
+                assert_eq!(reinit.new_group_id_hex, hex::encode(new_gid.as_slice()));
+                assert_eq!(reinit.new_ciphersuite, u16::from(PQ_SUITE));
+                assert_eq!(reinit.epoch, origin_snap.old_group_epoch);
+            }
+            other => panic!("expected Reinitialized canonical snapshot on G_old, got {other:?}"),
+        }
         let bob_own = bob_snapshot
             .leaves
             .iter()

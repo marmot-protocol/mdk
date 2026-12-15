@@ -31,6 +31,8 @@ async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
             participant: "alice".into(),
             root: root.path().to_path_buf(),
             relay_urls: vec![relay_url],
+            blossom_endpoints: Vec::new(),
+            relay_max_event_bytes: None,
         },
     )
     .await
@@ -147,6 +149,7 @@ async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
     );
     assert!(second.progress.stable_checkpoint_observations >= 2);
     assert_eq!(second.protocol.member_identities, vec!["alice"]);
+    cgka_conformance_simulator::assert_default_protocol_projection_pq(&second.protocol);
 
     server.shutdown().await;
 }

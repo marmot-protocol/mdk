@@ -45,6 +45,12 @@ pub struct ProcessNodeLaunchV1 {
     /// Root visible to the child. `None` means the host run root is visible at
     /// the same path, as it is for an ordinary local process.
     pub child_run_root: Option<PathBuf>,
+    /// Optional offline Blossom HTTP endpoints passed to every participant on
+    /// `Initialize`.
+    pub blossom_endpoints: Vec<String>,
+    /// Optional per-relay event-size ceiling override passed to every
+    /// participant on `Initialize`.
+    pub relay_max_event_bytes: Option<u64>,
 }
 
 impl ProcessNodeLaunchV1 {
@@ -54,7 +60,19 @@ impl ProcessNodeLaunchV1 {
             args: Vec::new(),
             args_by_participant: BTreeMap::new(),
             child_run_root: None,
+            blossom_endpoints: Vec::new(),
+            relay_max_event_bytes: None,
         }
+    }
+
+    pub fn with_blossom_endpoints(mut self, endpoints: Vec<String>) -> Self {
+        self.blossom_endpoints = endpoints;
+        self
+    }
+
+    pub fn with_relay_max_event_bytes(mut self, max_bytes: u64) -> Self {
+        self.relay_max_event_bytes = Some(max_bytes);
+        self
     }
 }
 
@@ -303,6 +321,8 @@ impl std::error::Error for ProcessOrchestratorError {}
 
 pub struct ProcessOrchestrator {
     node_launch: ProcessNodeLaunchV1,
+    _blossom_server: Option<crate::blossom_server::LoopbackBlossomServer>,
+    blossom_endpoints: Vec<String>,
     run_root: tempfile::TempDir,
     artifact_directory: PathBuf,
     compiled: CompiledScenarioV2,
@@ -403,7 +423,8 @@ impl ProcessOrchestrator {
         let compiled = compile_scenario(scenario).map_err(|error| {
             ProcessOrchestratorError::new("scenario_compile", error.to_string())
         })?;
-        let owns_relay_control = external_relay_urls.is_none() || external_relay_controls.is_some();
+        let local_relays = external_relay_urls.is_none();
+        let owns_relay_control = local_relays || external_relay_controls.is_some();
         preflight_process_compiled_scenario(
             &compiled,
             &process_subject_descriptor(owns_relay_control),
@@ -495,8 +516,20 @@ impl ProcessOrchestrator {
             .collect::<BTreeMap<_, _>>();
         let clients = compiled.clients.clone();
 
+        let (blossom_server, blossom_endpoints) =
+            if local_relays && node_launch.blossom_endpoints.is_empty() {
+                let server = crate::blossom_server::LoopbackBlossomServer::start()
+                    .await
+                    .map_err(environment_error)?;
+                let url = server.url().to_owned();
+                (Some(server), vec![url])
+            } else {
+                (None, node_launch.blossom_endpoints.clone())
+            };
         let mut orchestrator = Self {
             node_launch,
+            _blossom_server: blossom_server,
+            blossom_endpoints,
             run_root,
             artifact_directory,
             compiled,
@@ -1453,6 +1486,8 @@ impl ProcessOrchestrator {
                 participant: client.into(),
                 root: child_root,
                 relay_urls,
+                blossom_endpoints: self.blossom_endpoints.clone(),
+                relay_max_event_bytes: self.node_launch.relay_max_event_bytes,
             })
             .await?;
         let account_id = match response {
@@ -2309,6 +2344,8 @@ mod tests {
         };
         let mut orchestrator = ProcessOrchestrator {
             node_launch: ProcessNodeLaunchV1::executable(Path::new("/bin/sh")),
+            _blossom_server: None,
+            blossom_endpoints: Vec::new(),
             run_root: tempfile::tempdir().unwrap(),
             artifact_directory: artifacts.path().to_path_buf(),
             compiled: compile_scenario(&spec).unwrap(),
@@ -2598,6 +2635,8 @@ mod tests {
         };
         ProcessOrchestrator {
             node_launch: ProcessNodeLaunchV1::executable(Path::new("/bin/sh")),
+            _blossom_server: None,
+            blossom_endpoints: Vec::new(),
             run_root: tempfile::tempdir().unwrap(),
             artifact_directory: PathBuf::new(),
             compiled: compile_scenario(&spec).unwrap(),

@@ -89,6 +89,10 @@ pub(super) struct Init {
     /// Further endpoints of the same relay process.
     #[serde(default)]
     pub extra_relay_urls: Vec<String>,
+    #[serde(default)]
+    pub blossom_endpoints: Vec<String>,
+    #[serde(default)]
+    pub relay_max_event_bytes: Option<u64>,
     pub settlement_ms: Option<u64>,
     pub immediate_maintenance: bool,
     /// Post-quantum suite configured, with the automatic `ReInit` upgrade on
@@ -655,6 +659,9 @@ impl ParticipantServer {
         let app = super::app_for_root(
             &init.root,
             &relay_urls,
+            init.relay_max_event_bytes
+                .unwrap_or(super::HARNESS_RELAY_MAX_EVENT_BYTES),
+            &init.blossom_endpoints,
             init.settlement_ms,
             init.immediate_maintenance
                 .then(marmot_app::MaintenanceTiming::immediate),

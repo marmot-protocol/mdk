@@ -23,6 +23,7 @@
 pub mod app_runtime;
 mod assertion_wait;
 mod audit_capture;
+pub mod blossom_server;
 pub mod bus;
 mod campaign_metrics;
 pub mod client;
@@ -72,8 +73,10 @@ pub use app_runtime::{
     APP_RUNTIME_OBSERVATION_SCHEMA_VERSION, AppRuntimeApplicationProjectionV1, AppRuntimeHarness,
     AppRuntimeLocalDiagnosticsV1, AppRuntimeObservationV1, AppRuntimeProbe,
     AppRuntimeProtocolProjectionV1, ConcurrentMutation, ConcurrentMutationOutcome,
-    ConcurrentMutationReport, SupersededGroupChange,
+    ConcurrentMutationReport, SupersededGroupChange, assert_default_protocol_projection_pq,
+    expected_default_app_ciphersuite_id,
 };
+pub use blossom_server::{BlossomOpLog, LoopbackBlossomMetrics, LoopbackBlossomServer};
 pub use bus::{ClientId, DeliveryPolicy, TransportBus};
 pub use campaign_metrics::{
     CampaignHistogramBucketV1, CampaignHistogramV1, CampaignMeasurementsV1,
@@ -82,7 +85,8 @@ pub use campaign_metrics::{
 pub use cgka_engine::conformance_snapshot::{
     ConformanceAppComponent, ConformanceCanonicalStateSnapshot, ConformanceConstantSnapshot,
     ConformanceDisbandedGroupSnapshot, ConformanceGroupSnapshot, ConformanceLeafCapabilities,
-    ConformanceLeafSnapshot, ConformancePendingWorkSnapshot, ConformanceRequiredCapabilities,
+    ConformanceLeafSnapshot, ConformancePendingWorkSnapshot, ConformanceReInitOriginSnapshot,
+    ConformanceReinitializedGroupSnapshot, ConformanceRequiredCapabilities,
     ConformanceStructuralProgressSnapshot, conformance_constant_snapshot,
 };
 pub use cgka_engine::{canonicalization, convergence, openmls_projection};

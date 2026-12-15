@@ -291,6 +291,8 @@ pub fn container_node_launch(
         args: Vec::new(),
         args_by_participant,
         child_run_root: Some(PathBuf::from("/campaign")),
+        blossom_endpoints: Vec::new(),
+        relay_max_event_bytes: None,
     })
 }
 

@@ -9,9 +9,9 @@ use cgka_conformance_simulator::{
     AppRuntimeHarness, AppRuntimeObservationV1, GeneratedScenarioCase, GeneratedScenarioInputV1,
     GeneratedSubjectKind, HarnessStorageMode, RetainedRelaySubject, ScenarioAccountV2,
     ScenarioDeviceV2, ScenarioInputDisposition, ScenarioProcessV2, ScenarioRelayV2, ScenarioSpec,
-    ScenarioStep, ScenarioTopologyV2, TraceExpectation, compile_scenario,
-    node_protocol::NodeObservationV1, resolve_scenario_input_bytes, run_scenario_report,
-    run_scenario_report_with_subject,
+    ScenarioStep, ScenarioTopologyV2, TraceExpectation, assert_default_protocol_projection_pq,
+    compile_scenario, node_protocol::NodeObservationV1, resolve_scenario_input_bytes,
+    run_scenario_report, run_scenario_report_with_subject,
 };
 use cgka_traits::group::ProtocolProfile;
 
@@ -384,6 +384,7 @@ async fn orchestrator_runs_canonical_schedule_with_isolated_process_roots() {
         "{final_observations:#?}"
     );
     for observation in final_observations {
+        assert_default_protocol_projection_pq(&observation.protocol);
         assert_eq!(observation.protocol.member_identities, ["alice", "bob"]);
         assert_eq!(observation.protocol.group_name, "settled process group");
         assert_eq!(
@@ -416,6 +417,16 @@ async fn engine_app_runtime_and_process_adapters_reach_equivalent_public_state()
         let app = &app_observations[client];
         let process = &process_observations[client];
 
+        assert_default_protocol_projection_pq(&app.protocol);
+        assert_default_protocol_projection_pq(&process.protocol);
+        assert_eq!(
+            app.protocol.ciphersuite, process.protocol.ciphersuite,
+            "{client} app/process ciphersuite"
+        );
+        assert_eq!(
+            app.protocol.leaf_count, process.protocol.leaf_count,
+            "{client} app/process leaf count"
+        );
         assert_eq!(engine.epoch, app.protocol.epoch, "{client} app epoch");
         assert_eq!(
             engine.epoch, process.protocol.epoch,

@@ -92,6 +92,8 @@ fn push_all(expected: &mut Timeline, payload: &str) {
 /// the same public group commitment, the expected roster size, no pending
 /// confirmation, and an encrypted on-disk database.
 fn complete(observations: &[AppRuntimeObservationV1], expected: &Timeline, members: usize) -> bool {
+    let expected_ciphersuite = cgka_conformance_simulator::expected_default_app_ciphersuite_id();
+    let expects_pq = cgka_engine::provider::is_post_quantum_ciphersuite_id(expected_ciphersuite);
     observations.len() == expected.len()
         && !observations.is_empty()
         && observations.iter().all(|o| {
@@ -99,6 +101,12 @@ fn complete(observations: &[AppRuntimeObservationV1], expected: &Timeline, membe
                 multiset(&o.application.visible_plaintexts) == multiset(payloads)
             }) && !o.application.pending_confirmation
                 && o.protocol.member_count == members
+                && o.protocol.leaf_count == u32::try_from(members).unwrap_or(u32::MAX)
+                && o.protocol.ciphersuite == expected_ciphersuite
+                && (!expects_pq
+                    || o.protocol.required_app_components.contains(
+                        &cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+                    ))
                 && o.protocol.state_commitment_sha256
                     == observations[0].protocol.state_commitment_sha256
                 && o.local.database_exists

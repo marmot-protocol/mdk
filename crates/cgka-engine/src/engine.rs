@@ -1636,8 +1636,8 @@ impl<S: StorageProvider> Engine<S> {
         crate::conformance_snapshot::capture_group_snapshot(self, group_id, epoch_state)
     }
 
-    /// Capture exact canonical state for either a live group or an
-    /// authenticated terminal disband tombstone.
+    /// Capture exact canonical state for a live group or an authenticated
+    /// terminal disband or `ReInit` tombstone.
     #[cfg(feature = "test-conformance-snapshot")]
     pub fn conformance_canonical_state_snapshot(
         &self,
@@ -1648,6 +1648,15 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(
                 crate::conformance_snapshot::ConformanceCanonicalStateSnapshot::Disbanded(
                     crate::conformance_snapshot::capture_disbanded_group_snapshot(
+                        group_id, &tombstone,
+                    ),
+                ),
+            );
+        }
+        if let Some(tombstone) = self.live_group_record(group_id)?.reinitialized {
+            return Ok(
+                crate::conformance_snapshot::ConformanceCanonicalStateSnapshot::Reinitialized(
+                    crate::conformance_snapshot::capture_reinitialized_group_snapshot(
                         group_id, &tombstone,
                     ),
                 ),
