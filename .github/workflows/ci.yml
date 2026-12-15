@@ -90,6 +90,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       ci_mode: ${{ steps.mode.outputs.ci_mode }}
+      trailer_verdict: ${{ steps.trailers.outcome }}
       pr_base: ${{ steps.pr.outputs.base }}
       c_abi_key: ${{ steps.pr.outputs.abi_key }}
       is_team_pr: ${{ steps.trust.outputs.is_team_pr }}
@@ -314,44 +315,23 @@ jobs:
           path: ${{ runner.temp }}/c-abi.diff
           if-no-files-found: error
 
-  pr-trailers:
-    name: PR commit trailers
-    # Run separately from `changes` so draft `ci:apple` / `ci:full` stand-in PRs
-    # (opened before local review) and external PRs still receive test results
-    # while `Required CI` blocks merge until all trailers pass.
-    if: needs.changes.outputs.ci_mode != 'warm'
-    needs: changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Check out repository
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: ${{ inputs.source_sha }}
-
+      # Keep test dispatch independent of trailers. Required CI reads the
+      # outcome before continue-on-error turns a failure into success.
       - name: PR commit trailers
-        # Enforce Local-Checks, Local-Review, Release-Impact, and changelog
-        # consistency on every PR; require `just dependents-nextest` in
-        # Local-Checks on team fast PRs (where CI skips Rust tests), and keep
-        # it advisory on full-CI PRs (`ci:full` and external/fork PRs).
+        id: trailers
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
         env:
-          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
+          CI_MODE: ${{ steps.mode.outputs.ci_mode }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
-            args=(--base "$BASE_SHA" --head "$HEAD_SHA")
-            if [[ "$CI_MODE" != fast ]]; then
-              args+=(--advisory-dependents)
-            fi
-            python3 scripts/check_pr_trailers.py "${args[@]}"
+          args=(--base "${BASE_SHA:?}" --head "${HEAD_SHA:?}")
+          if [[ "$CI_MODE" == full ]]; then
+            args+=(--advisory-dependents)
           fi
+          python3 scripts/check_pr_trailers.py "${args[@]}"
 
   rust-format:
     name: Rust format
@@ -2004,7 +1984,6 @@ jobs:
     needs:
       - signatures
       - changes
-      - pr-trailers
       - rust-format
       - rust-audit
       - rust-wasm-check
@@ -2034,7 +2013,7 @@ jobs:
       # A full run selects every job, so a skip there means a broken condition
       # rather than an unaffected lane. External/fork PRs and `ci:full` PRs must
       # be full runs; team PRs in fast mode must still pass signatures, changes,
-      # pr-trailers, rust-format, and rust-audit.
+      # trailer validation, rust-format, and rust-audit.
       - name: Require every selected core CI job to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -2057,6 +2036,10 @@ jobs:
             echo "error: non-team pull request selected CI mode '$CI_MODE', not full" >&2
             exit 1
           fi
+          if [[ "$EVENT_NAME" == pull_request ]] && ! jq -e '.changes.outputs.trailer_verdict == "success"' <<<"$NEEDS" >/dev/null; then
+            echo "error: PR commit trailers did not pass. See Classify CI changes." >&2
+            exit 1
+          fi
           case "$CI_MODE" in
             full)
               jq --exit-status 'all(.[]; .result == "success")' <<<"$NEEDS"
@@ -2065,7 +2048,6 @@ jobs:
               jq --exit-status --arg apple "$APPLE_OPT_IN" --arg c "${RUN_C:-false}" '
                 .signatures.result == "success"
                 and .changes.result == "success"
-                and .["pr-trailers"].result == "success"
                 and .["rust-format"].result == "success"
                 and .["rust-audit"].result == "success"
                 and ($c != "true" or .["c-smoke"].result == "success")
