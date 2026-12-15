@@ -701,9 +701,10 @@ impl Nip46Adoption {
 }
 
 #[derive(Default)]
-struct Nip46Adoptions {
+pub(crate) struct Nip46Adoptions {
     closed: bool,
     active: Vec<Nip46Adoption>,
+    removing: HashMap<String, usize>,
 }
 
 #[derive(Clone)]

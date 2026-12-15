@@ -29,6 +29,7 @@ mod key_package_selection;
 mod message_journeys;
 #[cfg(feature = "test-policy-overrides")]
 mod multi_device_members;
+mod nip46_onboarding;
 mod nip46_restore;
 #[cfg(feature = "product-analytics-export")]
 mod observed_operations;

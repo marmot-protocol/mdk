@@ -286,9 +286,30 @@ impl WorkerReconcileReport {
     }
 }
 
-struct AccountTeardownGuard<'a> {
+pub(super) struct AccountTeardownGuard<'a> {
     manager: &'a AccountManager,
     account_id: String,
+}
+
+pub(super) struct Nip46RemovalGuard {
+    _transaction: tokio::sync::OwnedMutexGuard<()>,
+    adoptions: Arc<StdMutex<crate::Nip46Adoptions>>,
+    account_id: String,
+}
+
+impl Drop for Nip46RemovalGuard {
+    fn drop(&mut self) {
+        let mut adoptions = self
+            .adoptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = adoptions.removing.get_mut(&self.account_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                adoptions.removing.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -298,7 +319,7 @@ struct TrackedWorkerReaper {
 }
 
 impl<'a> AccountTeardownGuard<'a> {
-    fn new(manager: &'a AccountManager, account_id: String) -> Self {
+    pub(super) fn new(manager: &'a AccountManager, account_id: String) -> Self {
         manager.set_account_tearing_down(&account_id, true);
         Self {
             manager,
@@ -8111,12 +8132,12 @@ impl AccountManager {
         &self,
         gate: Arc<Mutex<()>>,
         account_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
+    ) -> Nip46RemovalGuard {
         let user = PublicKey::from_hex(account_id).ok();
         let acquisition = gate.lock_owned();
         tokio::pin!(acquisition);
         let ready = {
-            let adoptions = self
+            let mut adoptions = self
                 .app
                 .inner
                 .nip46_adoptions
@@ -8129,11 +8150,29 @@ impl AccountManager {
                     adoption.session.cancel();
                 }
             }
+            if ready.is_some() {
+                *adoptions.removing.entry(account_id.to_owned()).or_default() += 1;
+            }
             ready
         };
-        match ready {
+        let transaction = match ready {
             Some(guard) => guard,
-            None => acquisition.await,
+            None => {
+                let guard = acquisition.await;
+                let mut adoptions = self
+                    .app
+                    .inner
+                    .nip46_adoptions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *adoptions.removing.entry(account_id.to_owned()).or_default() += 1;
+                guard
+            }
+        };
+        Nip46RemovalGuard {
+            _transaction: transaction,
+            adoptions: Arc::clone(&self.app.inner.nip46_adoptions),
+            account_id: account_id.to_owned(),
         }
     }
 

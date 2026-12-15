@@ -3963,3 +3963,37 @@ fn account_labels_cannot_name_a_credential_directory() {
         ));
     }
 }
+
+#[test]
+fn restore_account_onboarding_requires_signed_out_and_restores_or_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let user = nostr::prelude::Keys::generate();
+    let account = home
+        .add_external_signer_account(&user.public_key().to_hex())
+        .unwrap();
+    home.set_account_onboarding(&account.label, b"{\"v\":1}")
+        .unwrap();
+
+    // Active (signed-in) accounts cannot have their onboarding gate cleared or overwritten.
+    assert!(matches!(
+        home.restore_account_onboarding(&account.label, None),
+        Err(AccountHomeError::AccountExists(_))
+    ));
+    assert_eq!(
+        home.account_onboarding(&account.label).unwrap().as_deref(),
+        Some(b"{\"v\":1}".as_slice())
+    );
+
+    // Once signed out, rollback can restore prior bytes or clear an uncommitted checkpoint.
+    home.set_account_signed_out(&account.label, true).unwrap();
+    home.restore_account_onboarding(&account.label, Some(b"{\"v\":2}"))
+        .unwrap();
+    assert_eq!(
+        home.account_onboarding(&account.label).unwrap().as_deref(),
+        Some(b"{\"v\":2}".as_slice())
+    );
+    home.restore_account_onboarding(&account.label, None)
+        .unwrap();
+    assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
+}
