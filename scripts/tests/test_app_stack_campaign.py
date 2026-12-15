@@ -25,6 +25,22 @@ class CampaignTests(unittest.TestCase):
         self.assertIn("--catalog ${{ matrix.catalog }} --generated-only --mode full", workflow)
         self.assertIn("name: app-catalog-${{ matrix.catalog }}-", workflow)
 
+    def test_weekly_app_catalog_catch_up_parallelism_fits_hosted_runner(self):
+        workflow = (campaign.REPO / ".github/workflows/convergence-hardening.yml").read_text()
+        app_catalog = workflow.split("\n  app-catalog:\n", 1)[1]
+        self.assertIn("runs-on: ubuntu-latest", app_catalog)
+        self.assertIn(
+            "MDK_APP_CATCH_UP_PARALLELISM: ${{ matrix.catch-up-parallelism }}",
+            app_catalog,
+        )
+        entries = dict(
+            re.findall(
+                r'-\s+catalog:\s+(\S+)\s*\n\s+catch-up-parallelism:\s+"?(\d+)"?',
+                app_catalog,
+            )
+        )
+        self.assertEqual(entries, {"baseline": "4", "expansion": "1"})
+
     def test_expansion_selection_excludes_baseline(self):
         args = campaign.parse_args(["unused", "--catalog", "expansion", "--generated-only", "--seeds", "7"])
         tasks = campaign.make_plan(args, {"cgka-conformance-campaign": "campaign"}, {})
