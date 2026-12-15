@@ -26,7 +26,6 @@ test = false
 
 [dependencies]
 cgka-traits.workspace = true
-chrono.workspace = true
 clap.workspace = true
 fs-private.workspace = true
 hex.workspace = true

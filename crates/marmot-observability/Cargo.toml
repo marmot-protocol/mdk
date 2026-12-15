@@ -22,7 +22,6 @@ test-support = []
 
 [dependencies]
 cgka-traits.workspace = true
-chrono.workspace = true
 hex.workspace = true
 marmot-forensics.workspace = true
 opentelemetry-proto = { workspace = true, optional = true }
@@ -33,6 +32,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
