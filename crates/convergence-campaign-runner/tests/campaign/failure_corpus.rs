@@ -181,6 +181,7 @@ fn distributed_product_failures_are_saved_with_a_process_reduction_candidate() {
                 id: id.into(),
                 build_id: "revision-a".into(),
                 container_image: None,
+                ciphersuite_mode: Default::default(),
             })
             .collect(),
         backend: DistributedBackendV1::Container(ContainerBackendV1 {
@@ -189,6 +190,7 @@ fn distributed_product_failures_are_saved_with_a_process_reduction_candidate() {
             allow_mutable_image_references: true,
             allow_cleartext_isolated_relay: true,
             enable_retained_relay_control: false,
+            enable_blossom_sidecar: false,
             default_participant_image: "current".into(),
             relay_image: "current".into(),
             relay_command: vec!["relay".into()],

@@ -9,12 +9,13 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
-    FaultPeerV1,
+    FaultPeerV1, ParticipantCiphersuiteModeV1,
 };
-use crate::{ISOLATED_RELAY_NETWORK_ALIAS, RunnerError};
+use crate::{ISOLATED_BLOSSOM_PORT, ISOLATED_RELAY_NETWORK_ALIAS, RunnerError};
 
 pub const DISTRIBUTED_EXECUTION_PLAN_VERSION: &str = "1";
 pub(crate) const NODE_RELAY_PROXY_LISTEN: &str = "127.0.0.1:18080";
+pub(crate) const NODE_BLOSSOM_PROXY_LISTEN: &str = "127.0.0.1:18081";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistributedExecutionPlanV1 {
@@ -165,6 +166,14 @@ fn container_plan(
         ]);
         relay_command.extend(["--control-root".into(), "/campaign-relay-control".into()]);
     }
+    if container.enable_blossom_sidecar {
+        relay_command.extend([
+            "--blossom-bind".into(),
+            format!("0.0.0.0:{ISOLATED_BLOSSOM_PORT}"),
+            "--blossom-advertise-url".into(),
+            format!("http://{NODE_BLOSSOM_PROXY_LISTEN}"),
+        ]);
+    }
     relay_args.push(container.relay_image.clone());
     relay_args.extend(relay_command);
     let setup = vec![
@@ -257,6 +266,23 @@ pub fn container_node_launch(
             .container_image
             .as_ref()
             .unwrap_or(&container.default_participant_image);
+        let mut node_args = container.node_command.clone();
+        node_args.extend([
+            "--allow-cleartext-isolated-relay".into(),
+            "--relay-proxy-listen".into(),
+            NODE_RELAY_PROXY_LISTEN.into(),
+        ]);
+        if container.enable_blossom_sidecar {
+            node_args.extend([
+                "--blossom-proxy-listen".into(),
+                NODE_BLOSSOM_PROXY_LISTEN.into(),
+                "--blossom-url".into(),
+                format!("http://{NODE_BLOSSOM_PROXY_LISTEN}"),
+            ]);
+        }
+        if participant.ciphersuite_mode == ParticipantCiphersuiteModeV1::ClassicalOnly {
+            node_args.push("--classical-only".into());
+        }
         let args = [
             vec![
                 "run".into(),
@@ -273,15 +299,7 @@ pub fn container_node_launch(
                 "type=bind,src={host_run_root},dst={child_run_root}".into(),
                 image.clone(),
             ],
-            [
-                container.node_command.clone(),
-                vec![
-                    "--allow-cleartext-isolated-relay".into(),
-                    "--relay-proxy-listen".into(),
-                    NODE_RELAY_PROXY_LISTEN.into(),
-                ],
-            ]
-            .concat(),
+            node_args,
         ]
         .concat();
         args_by_participant.insert(participant.id.clone(), args);
@@ -291,7 +309,11 @@ pub fn container_node_launch(
         args: Vec::new(),
         args_by_participant,
         child_run_root: Some(PathBuf::from("/campaign")),
-        blossom_endpoints: Vec::new(),
+        blossom_endpoints: if container.enable_blossom_sidecar {
+            vec![format!("http://{NODE_BLOSSOM_PROXY_LISTEN}")]
+        } else {
+            Vec::new()
+        },
         relay_max_event_bytes: None,
     })
 }
@@ -305,8 +327,19 @@ fn container_fault_commands(
     match fault {
         DistributedFaultV1::NetworkPartition { participant, peer } => {
             let container = participant_container(participant);
-            let peer = peer_container(peer, relay);
-            network_partition_commands(runtime, fault_injector_image, container, participant, peer)
+            let peer_id = peer_container(peer, relay);
+            let peer_ip_arg = match peer {
+                FaultPeerV1::Relay => "{relay_ip}".into(),
+                FaultPeerV1::Participant(_) => peer_id.clone(),
+            };
+            network_partition_commands(
+                runtime,
+                fault_injector_image,
+                container,
+                participant,
+                peer_id,
+                peer_ip_arg,
+            )
         }
         DistributedFaultV1::NetworkHeal { participant, peer } => {
             let container = participant_container(participant);
@@ -452,13 +485,21 @@ fn container_fault_rollback_commands(
             peer_container(peer, relay),
             true,
         ),
-        DistributedFaultV1::NetworkHeal { participant, peer } => network_partition_commands(
-            runtime,
-            fault_injector_image,
-            participant_container(participant),
-            participant,
-            peer_container(peer, relay),
-        ),
+        DistributedFaultV1::NetworkHeal { participant, peer } => {
+            let peer_id = peer_container(peer, relay);
+            let peer_ip_arg = match peer {
+                FaultPeerV1::Relay => "{relay_ip}".into(),
+                FaultPeerV1::Participant(_) => peer_id.clone(),
+            };
+            network_partition_commands(
+                runtime,
+                fault_injector_image,
+                participant_container(participant),
+                participant,
+                peer_id,
+                peer_ip_arg,
+            )
+        }
         _ => Vec::new(),
     }
 }
@@ -469,61 +510,17 @@ fn network_partition_commands(
     container: String,
     participant: &str,
     peer: String,
+    peer_ip_arg: String,
 ) -> Vec<PlannedCommandV1> {
     let chain = partition_chain(participant, &peer);
-    let peer_set = partition_set(participant, &peer);
     let inbound_rule = vec![
-        "-m".into(),
-        "set".into(),
-        "--match-set".into(),
-        peer_set.clone(),
-        "src".into(),
+        "-s".into(),
+        peer_ip_arg.clone(),
         "-j".into(),
         "REJECT".into(),
     ];
-    let outbound_rule = vec![
-        "-m".into(),
-        "set".into(),
-        "--match-set".into(),
-        peer_set.clone(),
-        "dst".into(),
-        "-j".into(),
-        "REJECT".into(),
-    ];
+    let outbound_rule = vec!["-d".into(), peer_ip_arg, "-j".into(), "REJECT".into()];
     vec![
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "create_network_partition_peer_set",
-            vec![
-                "ipset".into(),
-                "create".into(),
-                peer_set.clone(),
-                "hash:ip".into(),
-                "-exist".into(),
-            ],
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "reset_network_partition_peer_set",
-            vec!["ipset".into(), "flush".into(), peer_set.clone()],
-        ),
-        network_exec(
-            runtime,
-            image,
-            container.clone(),
-            "record_network_partition_peer_address",
-            vec![
-                "ipset".into(),
-                "add".into(),
-                peer_set.clone(),
-                peer,
-                "-exist".into(),
-            ],
-        ),
         network_exec_accepting(
             runtime,
             image,
@@ -675,7 +672,6 @@ fn network_heal_commands(
     allow_absence: bool,
 ) -> Vec<PlannedCommandV1> {
     let chain = partition_chain(participant, &peer);
-    let peer_set = partition_set(participant, &peer);
     let mutation_success_codes = if allow_absence { vec![0, 1] } else { vec![0] };
     vec![
         network_exec_accepting(
@@ -748,30 +744,14 @@ fn network_heal_commands(
             container.clone(),
             "remove_network_partition_chain",
             vec!["iptables".into(), "-X".into(), chain.clone()],
-            mutation_success_codes.clone(),
-        ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
-            "verify_network_partition_chain_removed",
-            vec!["iptables".into(), "-L".into(), chain],
-            vec![1],
-        ),
-        network_exec_accepting(
-            runtime,
-            image,
-            container.clone(),
-            "remove_network_partition_peer_set",
-            vec!["ipset".into(), "destroy".into(), peer_set.clone()],
             mutation_success_codes,
         ),
         network_exec_accepting(
             runtime,
             image,
             container,
-            "verify_network_partition_peer_set_removed",
-            vec!["ipset".into(), "list".into(), peer_set],
+            "verify_network_partition_chain_removed",
+            vec!["iptables".into(), "-L".into(), chain],
             vec![1],
         ),
     ]
@@ -874,11 +854,6 @@ fn peer_container(peer: &FaultPeerV1, relay: &str) -> String {
 fn partition_chain(participant: &str, peer: &str) -> String {
     let digest = Sha256::digest(format!("{participant}\0{peer}"));
     format!("MARMOT_{}", hex::encode(&digest[..8]).to_ascii_uppercase())
-}
-
-fn partition_set(participant: &str, peer: &str) -> String {
-    let digest = Sha256::digest(format!("{participant}\0{peer}"));
-    format!("MSET_{}", hex::encode(&digest[..8]).to_ascii_uppercase())
 }
 
 fn utf8_path<'a>(path: &'a std::path::Path, field: &str) -> Result<&'a str, RunnerError> {
