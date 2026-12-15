@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
+#define __STDC_WANT_LIB_EXT1__ 1
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,10 +15,30 @@
 
 #include "marmot.h"
 
+#ifndef MARMOT_DRIVER_HAS_DEVICE_SECURITY_STATUS
+#define MARMOT_DRIVER_HAS_DEVICE_SECURITY_STATUS 1
+#endif
+#ifndef MARMOT_DRIVER_HAS_REINIT_FIELDS
+#define MARMOT_DRIVER_HAS_REINIT_FIELDS 1
+#endif
+
 enum { KEY_HEX_SIZE = 65, CHAT_KIND = 9 };
 static const char vault_name[] = ".rc-upgrade-vault";
 static const char secret_temp[] = ".new";
 static pthread_mutex_t secret_write_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void zero_bytes(void *ptr, size_t len)
+{
+#if defined(__APPLE__)
+    (void)memset_s(ptr, len, 0, len);
+#elif defined(__GLIBC__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    explicit_bzero(ptr, len);
+#else
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--)
+        *p++ = 0;
+#endif
+}
 
 /* Synthetic credentials add a prefix to the generated account label. */
 struct credential {
@@ -130,7 +152,7 @@ static uint32_t write_secret(void *ctx, const char *label, const char *account, 
     if (unlinkat(vault, secret_temp, 0) == 0 || errno == ENOENT)
         fd = openat(vault, secret_temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     bool ok = fd >= 0 && transfer(fd, (char *)&record, sizeof(record), true) && fsync(fd) == 0;
-    explicit_bzero(&record, sizeof(record));
+    zero_bytes(&record, sizeof(record));
     if (fd >= 0 && close(fd) != 0)
         ok = false;
     ok = ok && renameat(vault, secret_temp, vault, account) == 0 && fsync(vault) == 0;
@@ -143,7 +165,7 @@ static uint32_t write_secret(void *ctx, const char *label, const char *account, 
 static void free_secret(void *ctx, char *secret)
 {
     (void)ctx;
-    explicit_bzero(secret, KEY_HEX_SIZE);
+    zero_bytes(secret, KEY_HEX_SIZE);
     free(secret);
 }
 
@@ -191,6 +213,48 @@ static void reply(MarmotStatus status)
 static const char *field(const char *value)
 {
     return value ? value : "-";
+}
+
+static void print_json_string(const char *value)
+{
+    if (!value) {
+        fputs("null", stdout);
+        return;
+    }
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)value; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            putchar('\\');
+            putchar((int)*p);
+        } else if (*p >= 0x20 && *p <= 0x7e) {
+            putchar((int)*p);
+        } else {
+            printf("\\u%04x", (unsigned int)*p);
+        }
+    }
+    putchar('"');
+}
+
+static void print_u16_array(const uint16_t *items, uintptr_t len)
+{
+    putchar('[');
+    for (uintptr_t i = 0; i < len; ++i) {
+        if (i)
+            putchar(',');
+        printf("%" PRIu16, items[i]);
+    }
+    putchar(']');
+}
+
+static void print_emoji_code(const MarmotDeviceLinkEmoji *code, uintptr_t len)
+{
+    putchar('[');
+    for (uintptr_t i = 0; i < len; ++i) {
+        if (i)
+            putchar(',');
+        print_json_string(code[i].description);
+    }
+    putchar(']');
 }
 
 static MarmotStatus approve_signer(MarmotNip46Session *session)
@@ -272,7 +336,7 @@ static MarmotStatus create_external(MarmotClient *client, const char *uri, const
 
     MarmotNip46Session *session = NULL;
     MarmotStatus status = marmot_nip46_new(client, config, &session);
-    explicit_bzero(config, (size_t)len);
+    zero_bytes(config, (size_t)len);
     free(config);
     if (status == MARMOT_STATUS_OK)
         status = approve_signer(session);
@@ -287,20 +351,31 @@ static MarmotStatus create_external(MarmotClient *client, const char *uri, const
     return status;
 }
 
-static void account_lookup(MarmotClient *client, char *account, bool setup, const char *bunker,
-                           const char *const *relays)
+enum account_mode {
+    ACCOUNT_OPEN,
+    ACCOUNT_CREATE,
+    ACCOUNT_LOGIN_NSEC,
+    ACCOUNT_LOGIN_EXTERNAL,
+};
+
+static void account_lookup(MarmotClient *client, char *account, enum account_mode mode,
+                           const char *credential, const char *const *relays)
 {
     MarmotAccountSummaryList *accounts = NULL;
     MarmotStatus status = marmot_list_accounts(client, &accounts);
     if (status == MARMOT_STATUS_OK) {
         MarmotAccountSummary *created = NULL;
         const char *id = NULL;
-        if (setup) {
+        if (mode != ACCOUNT_OPEN) {
             if (accounts->len != 0)
                 status = MARMOT_STATUS_DUPLICATE_IDENTITY;
             else {
-                status = bunker ? create_external(client, bunker, relays, &created)
-                                : marmot_create_identity(client, relays, 1, relays, 1, relays, 1, &created);
+                if (mode == ACCOUNT_LOGIN_EXTERNAL)
+                    status = create_external(client, credential, relays, &created);
+                else if (mode == ACCOUNT_LOGIN_NSEC)
+                    status = marmot_login(client, credential, relays, 1, relays, 1, relays, 1, &created);
+                else
+                    status = marmot_create_identity(client, relays, 1, relays, 1, relays, 1, &created);
                 if (status == MARMOT_STATUS_OK)
                     id = created->account_id_hex;
             }
@@ -503,6 +578,206 @@ static void welcome(MarmotClient *client, const char *account, const char *group
     marmot_pending_welcome_delivery_list_free(list);
 }
 
+static void run_maintenance(MarmotClient *client, const char *account)
+{
+    MarmotMaintenanceRunSummary *summary = NULL;
+    MarmotStatus status = marmot_run_due_maintenance(client, account, &summary);
+    if (status == MARMOT_STATUS_OK)
+        printf("OK\t%" PRIu32 "\t%" PRIu32 "\t%" PRIu32 "\t%" PRIu32 "\n",
+               summary->published, summary->deferred, summary->ambiguous_exposure, summary->failures);
+    else
+        reply(status);
+    marmot_maintenance_run_summary_free(summary);
+}
+
+static void group_mls(MarmotClient *client, const char *account, const char *id)
+{
+    MarmotGroupDetails *details = NULL;
+    MarmotStatus status = marmot_group_details(client, account, id, &details);
+    if (status == MARMOT_STATUS_UNKNOWN_GROUP) {
+        puts("OK\tabsent");
+    } else if (status != MARMOT_STATUS_OK) {
+        reply(status);
+    } else {
+        printf("OK\t{\"epoch\":%" PRIu64 ",\"member_count\":%" PRIu32
+               ",\"lifecycle_state\":%d,\"self_membership\":%d,\"required_app_components\":",
+               details->mls_state.epoch, details->mls_state.member_count,
+               (int)details->mls_state.lifecycle_state, (int)details->group.self_membership);
+        print_u16_array(details->mls_state.required_app_components,
+                        details->mls_state.required_app_components_len);
+#if MARMOT_DRIVER_HAS_REINIT_FIELDS
+        printf(",\"reinitialized\":%s,\"successor_group_id_hex\":",
+               details->group.reinitialized ? "true" : "false");
+        print_json_string(details->group.successor_group_id_hex);
+#else
+        fputs(",\"reinitialized\":null,\"successor_group_id_hex\":null", stdout);
+#endif
+        puts("}");
+    }
+    marmot_group_details_free(details);
+}
+
+static void link_snapshot(MarmotClient *client, const char *account)
+{
+    MarmotDeviceLinkSnapshot *snapshot = NULL;
+    MarmotStatus status = marmot_device_link_snapshot(client, account, &snapshot);
+    if (status != MARMOT_STATUS_OK) {
+        reply(status);
+        marmot_device_link_snapshot_free(snapshot);
+        return;
+    }
+    printf("OK\t{\"device_group_stalled\":%s,\"new_device\":",
+           snapshot->device_group_stalled ? "true" : "false");
+    if (!snapshot->new_device) {
+        fputs("null", stdout);
+    } else {
+        const MarmotNewDeviceLinkState *nd = snapshot->new_device;
+        switch (nd->tag) {
+        case MARMOT_NEW_DEVICE_LINK_STATE_WAITING_FOR_ANSWER:
+            fputs("{\"state\":\"waiting_for_answer\"}", stdout);
+            break;
+        case MARMOT_NEW_DEVICE_LINK_STATE_COMPARING:
+            fputs("{\"state\":\"comparing\",\"code\":", stdout);
+            print_emoji_code(nd->COMPARING.code, nd->COMPARING.code_len);
+            putchar('}');
+            break;
+        case MARMOT_NEW_DEVICE_LINK_STATE_WAITING_FOR_OTHER_DEVICE:
+            fputs("{\"state\":\"waiting_for_other_device\"}", stdout);
+            break;
+        case MARMOT_NEW_DEVICE_LINK_STATE_JOINING:
+            fputs("{\"state\":\"joining\"}", stdout);
+            break;
+        case MARMOT_NEW_DEVICE_LINK_STATE_LINKED:
+            fputs("{\"state\":\"linked\"}", stdout);
+            break;
+        case MARMOT_NEW_DEVICE_LINK_STATE_ENDED:
+            printf("{\"state\":\"ended\",\"reason\":%d}", (int)nd->ENDED.reason);
+            break;
+        default:
+            printf("{\"state\":\"other\",\"tag\":%d}", (int)nd->tag);
+            break;
+        }
+    }
+    fputs(",\"prompts\":[", stdout);
+    for (uintptr_t i = 0; i < snapshot->prompts_len; ++i) {
+        const MarmotDeviceLinkPrompt *p = &snapshot->prompts[i];
+        if (i)
+            putchar(',');
+        fputs("{\"prompt_id\":", stdout);
+        print_json_string(p->prompt_id);
+        fputs(",\"slot_id_hex\":", stdout);
+        print_json_string(p->slot_id_hex);
+        switch (p->state.tag) {
+        case MARMOT_DEVICE_LINK_PROMPT_STATE_PREPARING:
+            fputs(",\"state\":\"preparing\"}", stdout);
+            break;
+        case MARMOT_DEVICE_LINK_PROMPT_STATE_COMPARING:
+            fputs(",\"state\":\"comparing\",\"code\":", stdout);
+            print_emoji_code(p->state.COMPARING.code, p->state.COMPARING.code_len);
+            putchar('}');
+            break;
+        case MARMOT_DEVICE_LINK_PROMPT_STATE_LINKING:
+            fputs(",\"state\":\"linking\"}", stdout);
+            break;
+        case MARMOT_DEVICE_LINK_PROMPT_STATE_LINKED:
+            fputs(",\"state\":\"linked\"}", stdout);
+            break;
+        case MARMOT_DEVICE_LINK_PROMPT_STATE_ENDED:
+            printf(",\"state\":\"ended\",\"reason\":%d}", (int)p->state.ENDED.reason);
+            break;
+        default:
+            printf(",\"state\":\"other\",\"tag\":%d}", (int)p->state.tag);
+            break;
+        }
+    }
+    puts("]}");
+    marmot_device_link_snapshot_free(snapshot);
+}
+
+static void linked_devices(MarmotClient *client, const char *account)
+{
+    MarmotLinkedDeviceList *list = NULL;
+    MarmotStatus status = marmot_linked_devices(client, account, &list);
+    if (status != MARMOT_STATUS_OK) {
+        reply(status);
+        marmot_linked_device_list_free(list);
+        return;
+    }
+    fputs("OK\t[", stdout);
+    for (uintptr_t i = 0; i < list->len; ++i) {
+        const MarmotLinkedDevice *d = &list->items[i];
+        if (i)
+            putchar(',');
+        fputs("{\"slot_id_hex\":", stdout);
+        print_json_string(d->slot_id_hex);
+        printf(",\"is_this_device\":%s,\"status\":%d,\"inactive\":%s,\"removal_pending\":%s}",
+               d->is_this_device ? "true" : "false", (int)d->status,
+               d->inactive ? "true" : "false", d->removal_pending ? "true" : "false");
+    }
+    puts("]");
+    marmot_linked_device_list_free(list);
+}
+
+static void security_status(MarmotClient *client, const char *account)
+{
+#if MARMOT_DRIVER_HAS_DEVICE_SECURITY_STATUS
+    MarmotDeviceSecurityStatus *sec = NULL;
+    MarmotStatus status = marmot_device_security_status(client, account, &sec);
+    if (status != MARMOT_STATUS_OK) {
+        reply(status);
+        marmot_device_security_status_free(sec);
+        return;
+    }
+    fputs("OK\t{\"supported\":true,\"account_pq_key_hash_hex\":", stdout);
+    print_json_string(sec->account_pq_key_hash_hex);
+    fputs(",\"device_group\":", stdout);
+    if (!sec->device_group) {
+        fputs("null", stdout);
+    } else {
+        const MarmotDeviceGroupSecurity *dg = sec->device_group;
+        fputs("{\"group_id_hex\":", stdout);
+        print_json_string(dg->group_id_hex);
+        printf(",\"ciphersuite\":%" PRIu16 ",\"post_quantum\":%s,\"required_app_components\":",
+               dg->ciphersuite, dg->post_quantum ? "true" : "false");
+        print_u16_array(dg->required_app_components, dg->required_app_components_len);
+        fputs(",\"devices\":[", stdout);
+        for (uintptr_t i = 0; i < dg->devices_len; ++i) {
+            const MarmotDeviceGroupDeviceKey *dev = &dg->devices[i];
+            if (i)
+                putchar(',');
+            fputs("{\"slot_id_hex\":", stdout);
+            print_json_string(dev->slot_id_hex);
+            printf(",\"is_this_device\":%s,\"account_pq_key_hash_hex\":",
+                   dev->is_this_device ? "true" : "false");
+            print_json_string(dev->account_pq_key_hash_hex);
+            putchar('}');
+        }
+        fputs("]}", stdout);
+    }
+    fputs(",\"key_package_slots\":[", stdout);
+    for (uintptr_t i = 0; i < sec->key_package_slots_len; ++i) {
+        const MarmotKeyPackageSlotStatus *slot = &sec->key_package_slots[i];
+        if (i)
+            putchar(',');
+        printf("{\"ciphersuite\":%" PRIu16 ",\"primary\":%s,\"slot_id_hex\":",
+               slot->ciphersuite, slot->primary ? "true" : "false");
+        print_json_string(slot->slot_id_hex);
+        printf(",\"published\":%s,\"event_id_hex\":", slot->published ? "true" : "false");
+        print_json_string(slot->event_id_hex);
+        printf(",\"replacement_pending\":%s,\"account_pq_key_hash_hex\":",
+               slot->replacement_pending ? "true" : "false");
+        print_json_string(slot->account_pq_key_hash_hex);
+        putchar('}');
+    }
+    puts("]}");
+    marmot_device_security_status_free(sec);
+#else
+    (void)client;
+    (void)account;
+    puts("OK\t{\"supported\":false}");
+#endif
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -544,7 +819,9 @@ int main(int argc, char **argv)
     };
     MarmotClientOptions options = {
         .relay_policy = MARMOT_RELAY_POLICY_ALLOW_LOOPBACK,
+        .client_name = "rc-upgrade",
         .store = &store,
+        .device_platform = "desktop",
         .disable_public_avatar_acquisition = 1,
     };
     const char *relays[] = { argv[2] };
@@ -586,20 +863,31 @@ int main(int argc, char **argv)
             requested_close = true;
             break;
         }
-        if (n == 1 && strcmp(cmd, "start") == 0) {
+        if (n == 1 && strcmp(cmd, "capabilities") == 0) {
+            printf("OK\t{\"device_security_status\":%s,\"reinit_fields\":%s}\n",
+                   MARMOT_DRIVER_HAS_DEVICE_SECURITY_STATUS ? "true" : "false",
+                   MARMOT_DRIVER_HAS_REINIT_FIELDS ? "true" : "false");
+        } else if (n == 1 && strcmp(cmd, "start") == 0) {
             status = marmot_client_start(client);
             if (status == MARMOT_STATUS_OK)
                 started = true;
             reply(status);
-        } else if (n == 1 && (strcmp(cmd, "setup") == 0 || strcmp(cmd, "open") == 0)) {
-            account_lookup(client, account, strcmp(cmd, "setup") == 0, NULL, relays);
+        } else if (n == 1 && strcmp(cmd, "setup") == 0) {
+            account_lookup(client, account, ACCOUNT_CREATE, NULL, relays);
+        } else if (n == 1 && strcmp(cmd, "open") == 0) {
+            account_lookup(client, account, ACCOUNT_OPEN, NULL, relays);
+        } else if (n == 2 && strcmp(cmd, "login") == 0) {
+            account_lookup(client, account, ACCOUNT_LOGIN_NSEC, args[1], relays);
+            zero_bytes(args[1], strlen(args[1]));
         } else if (n == 2 && strcmp(cmd, "setup-external") == 0) {
-            account_lookup(client, account, true, args[1], relays);
-            explicit_bzero(args[1], strlen(args[1]));
+            account_lookup(client, account, ACCOUNT_LOGIN_EXTERNAL, args[1], relays);
+            zero_bytes(args[1], strlen(args[1]));
         } else if (!account[0]) {
             reply(MARMOT_STATUS_UNKNOWN_ACCOUNT);
         } else if (n == 1 && strcmp(cmd, "restore-signer") == 0) {
             restore_signer(client, account);
+        } else if (n == 1 && strcmp(cmd, "maintenance") == 0) {
+            run_maintenance(client, account);
         } else if (n == 3 && strcmp(cmd, "create") == 0) {
             create_group(client, account, args[1], args[2]);
         } else if (n == 2 && strcmp(cmd, "join") == 0) {
@@ -609,6 +897,29 @@ int main(int argc, char **argv)
             reply(status);
         } else if (n == 2 && strcmp(cmd, "group") == 0) {
             group(client, account, args[1], started);
+        } else if (n == 2 && strcmp(cmd, "group-mls") == 0) {
+            group_mls(client, account, args[1]);
+        } else if (n == 1 && strcmp(cmd, "link-start") == 0) {
+            MarmotDeviceLinkSnapshot *snapshot = NULL;
+            status = marmot_start_device_link(client, account, &snapshot);
+            marmot_device_link_snapshot_free(snapshot);
+            reply(status);
+        } else if (n == 1 && strcmp(cmd, "link-snapshot") == 0) {
+            link_snapshot(client, account);
+        } else if (n == 1 && strcmp(cmd, "link-confirm") == 0) {
+            MarmotDeviceLinkSnapshot *snapshot = NULL;
+            status = marmot_confirm_device_link_match(client, account, &snapshot);
+            marmot_device_link_snapshot_free(snapshot);
+            reply(status);
+        } else if (n == 3 && strcmp(cmd, "link-approve") == 0) {
+            MarmotDeviceLinkSnapshot *snapshot = NULL;
+            status = marmot_link_device(client, account, args[1], args[2], 1, 1, &snapshot);
+            marmot_device_link_snapshot_free(snapshot);
+            reply(status);
+        } else if (n == 1 && strcmp(cmd, "linked-devices") == 0) {
+            linked_devices(client, account);
+        } else if (n == 1 && strcmp(cmd, "security-status") == 0) {
+            security_status(client, account);
         } else if (n == 4 && strcmp(cmd, "send") == 0) {
             send_text(client, account, args[1], args[2], args[3]);
         } else if (n == 3 && strcmp(cmd, "send-status") == 0) {

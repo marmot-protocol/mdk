@@ -8,17 +8,22 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Literal
 
-from websockets.asyncio.client import connect
-from websockets.asyncio.server import serve
-from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosed, WebSocketException
-from websockets.http11 import Response
+try:
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+    from websockets.datastructures import Headers
+    from websockets.exceptions import ConnectionClosed, WebSocketException
+    from websockets.http11 import Response
+except ModuleNotFoundError:  # pragma: no cover - stdlib-only unit test environments
+    connect = serve = Headers = Response = None
+    ConnectionClosed = WebSocketException = OSError
 
 
 _LOOPBACK = "127.0.0.1"
 _NIP11 = "application/nostr+json"
 _IO_TIMEOUT = 5
 _CLOSE_TIMEOUT = 1
+DEFAULT_MAX_MESSAGE_LENGTH = 2 * 1024 * 1024
 # Debug logs from websockets include complete frames.
 _WS_LOGGER = logging.Logger("rc-upgrade.relay", level=logging.CRITICAL + 1)
 
@@ -120,14 +125,22 @@ class Fault:
 
 
 class Relay:
-    def __init__(self, relay_executable: str | Path):
+    def __init__(
+        self, relay_executable: str | Path, *, max_message_length: int = DEFAULT_MAX_MESSAGE_LENGTH
+    ):
+        if max_message_length <= 0:
+            raise ValueError("max_message_length must be positive")
         self._executable = Path(relay_executable).resolve()
+        self._max_message_length = max_message_length
         self._fault: Fault | None = None
         self._process = None
         self._stderr = None
         self._front = None
+        self._information = b""
 
     async def __aenter__(self):
+        if serve is None or connect is None:
+            raise ModuleNotFoundError("websockets is required to run the loopback relay")
         try:
             # The backend CLI doesn't report the bound port when given port 0.
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_socket:
@@ -145,10 +158,13 @@ class Relay:
             async with asyncio.timeout(_IO_TIMEOUT):
                 if not await ready:
                     raise RuntimeError("conformance relay exited before startup")
-                self._information = await _relay_information(port)
+                self._information = _augment_relay_information(
+                    await _relay_information(port), self._max_message_length
+                )
             self._front = await serve(
                 self._bridge, _LOOPBACK, 0, process_request=self._nip11,
                 open_timeout=_IO_TIMEOUT, close_timeout=_CLOSE_TIMEOUT,
+                max_size=self._max_message_length,
                 logger=_WS_LOGGER,
             )
             self.url = f"ws://{_LOOPBACK}:{self._front.sockets[0].getsockname()[1]}"
@@ -212,24 +228,36 @@ class Relay:
                     await frontend.send(frame)
             pending.clear()
 
-    async def retained(self, event_id: str) -> bool:
+    def information(self) -> dict:
+        return json.loads(self._information.decode("utf-8"))
+
+    async def query(self, filters: dict) -> list[dict]:
         try:
             async with asyncio.timeout(_IO_TIMEOUT), self._backend() as backend:
-                sub = "retained"
-                await backend.send(json.dumps(["REQ", sub, {"ids": [event_id], "limit": 1}]))
-                found = False
+                sub = "query"
+                await backend.send(json.dumps(["REQ", sub, filters]))
+                events: list[dict] = []
                 while True:
                     message = _message(await backend.recv())
                     if len(message) < 2 or message[1] != sub:
                         continue
                     if message[0] == "EOSE":
-                        return found
+                        return events
                     if message[0] == "CLOSED":
-                        raise RuntimeError("backend rejected the retention query")
+                        raise RuntimeError("backend rejected the query")
                     if len(message) == 3 and message[0] == "EVENT" and isinstance(message[2], dict):
-                        found |= message[2].get("id") == event_id
+                        events.append(message[2])
         except (OSError, WebSocketException):
+            raise RuntimeError("backend query failed") from None
+
+    async def retained(self, event_id: str) -> bool:
+        try:
+            events = await self.query({"ids": [event_id], "limit": 1})
+        except RuntimeError as error:
+            if "rejected" in str(error):
+                raise RuntimeError("backend rejected the retention query") from None
             raise RuntimeError("backend retention query failed") from None
+        return any(event.get("id") == event_id for event in events)
 
     def _nip11(self, _connection, request):
         if any("websocket" in value.lower() for value in request.headers.get_all("Upgrade")):
@@ -248,6 +276,7 @@ class Relay:
         return connect(
             self._backend_url, proxy=None, logger=_WS_LOGGER,
             open_timeout=_IO_TIMEOUT, close_timeout=_CLOSE_TIMEOUT,
+            max_size=self._max_message_length,
         )
 
     async def _bridge(self, frontend):
@@ -275,6 +304,26 @@ class Relay:
             fault = self._fault
             if fault is None or (fault._publication(frame) if outbound else fault._delivery(frame, destination)):
                 await destination.send(frame)
+
+
+def _augment_relay_information(raw: bytes, max_message_length: int = DEFAULT_MAX_MESSAGE_LENGTH) -> bytes:
+    """Ensure the NIP-11 document advertises `max_message_length` so PQ events are not clamped."""
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise RuntimeError("invalid NIP-11 response from the conformance relay") from None
+    if not isinstance(document, dict):
+        raise RuntimeError("invalid NIP-11 response from the conformance relay")
+    limitation = document.get("limitation")
+    if limitation is None:
+        limitation = {}
+    elif not isinstance(limitation, dict):
+        raise RuntimeError("invalid NIP-11 response from the conformance relay")
+    current = limitation.get("max_message_length")
+    if isinstance(current, bool) or not isinstance(current, int) or current < max_message_length:
+        limitation["max_message_length"] = max_message_length
+    document["limitation"] = limitation
+    return json.dumps(document, separators=(",", ":")).encode("utf-8")
 
 
 async def _relay_information(port: int) -> bytes:
