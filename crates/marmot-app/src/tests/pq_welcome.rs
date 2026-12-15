@@ -62,6 +62,7 @@ struct LocalBlossomState {
     blobs: HashMap<String, Vec<u8>>,
     puts: usize,
     gets: Vec<String>,
+    reject_puts: bool,
 }
 
 pub(super) struct LocalBlossomServer {
@@ -125,6 +126,11 @@ impl LocalBlossomServer {
 
     fn put_count(&self) -> usize {
         self.state.lock().unwrap().puts
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    fn set_reject_puts(&self, reject: bool) {
+        self.state.lock().unwrap().reject_puts = reject;
     }
 
     fn gets_for(&self, sha256: &[u8; 32]) -> usize {
@@ -192,10 +198,20 @@ async fn serve_local_blossom(
         "PUT" => {
             let sha_hex = hex::encode(Sha256::digest(&body));
             let size = body.len();
-            {
+            let rejected = {
                 let mut st = state.lock().unwrap();
                 st.puts += 1;
-                st.blobs.insert(sha_hex.clone(), body);
+                if st.reject_puts {
+                    true
+                } else {
+                    st.blobs.insert(sha_hex.clone(), body);
+                    false
+                }
+            };
+            if rejected {
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                return;
             }
             let url = format!("http://{addr}/{sha_hex}");
             let json = serde_json::json!({
@@ -2756,8 +2772,9 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::SystemWallClock;
     use cgka_traits::app_components::{
-        AppComponentData, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-        default_group_components, encode_nostr_routing_v1,
+        AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
+        default_group_components, encode_encrypted_media_policy_v2, encode_nostr_routing_v1,
     };
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::engine::{CreateGroupRequest, SendIntent, SendResult};
@@ -2768,10 +2785,11 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
 
     const PQ_SUITE_ID: u16 = 0x0020;
 
-    // Bob's deployment does not list the test Blossom server: he takes a
-    // `ReInit`'s tree from it only for a group he accepted. While the
-    // predecessor is still a pending invite, its sender chose that host, so
-    // Bob never dials it (mdk#4224).
+    // Bob's deployment does not list the test Blossom server, while the
+    // predecessor group's authenticated `encrypted-media.v2` policy does: he
+    // auto-fetches a `ReInit`'s tree from it only for a group he accepted.
+    // While the predecessor is still a pending invite, its sender chose that
+    // host, so Bob never dials it (mdk#4224, mdk#4432).
     for (inline_ratchet_tree, bob_accepts) in [(true, true), (false, true), (false, false)] {
         let blossom = LocalBlossomServer::start().await;
         let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -2798,6 +2816,7 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             GROUP_REINIT_COMPONENT_ID,
             NOSTR_ROUTING_COMPONENT_ID,
             NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
         ]);
         let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let mut alice = EngineBuilder::new(alice_storage.clone())
@@ -2852,7 +2871,11 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             counters: Arc::new(SignerCounters::default()),
         });
         let mut legacy_components = default_group_components();
-        legacy_components.extend([GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
+        legacy_components.extend([
+            GROUP_REINIT_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID,
+            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        ]);
         let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let mut carol = EngineBuilder::new(carol_storage.clone())
             .identity(carol_member.as_slice().to_vec())
@@ -2882,16 +2905,26 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
             &NostrRoutingV1::new([0x99; 32], vec!["wss://relay.example".into()]).unwrap(),
         )
         .unwrap();
+        let media_data = encode_encrypted_media_policy_v2(
+            &EncryptedMediaPolicyV2::blossom_default([blossom.base_url()]).unwrap(),
+        )
+        .unwrap();
         let (old_gid, created) = alice
             .create_group(CreateGroupRequest {
                 name: format!("app-pq-reinit-{inline_ratchet_tree}"),
                 description: String::new(),
                 members: vec![bob_kp, carol_kp],
                 required_features: vec![],
-                app_components: vec![AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: routing_data,
-                }],
+                app_components: vec![
+                    AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: routing_data,
+                    },
+                    AppComponentData {
+                        component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+                        data: media_data,
+                    },
+                ],
                 initial_admins: vec![],
             })
             .unwrap();
@@ -3295,18 +3328,36 @@ const OWED_PHASE2_PQ_SUITE_ID: u16 = 0x0020;
 fn owed_pq_reinit_phase2(
     synthetic_members: usize,
 ) -> impl std::future::Future<Output = OwedPqReInitPhase2> {
-    crate::client::boxed(move || owed_pq_reinit_phase2_unboxed(synthetic_members))
+    crate::client::boxed(move || async move {
+        let blossom = LocalBlossomServer::start().await;
+        let url = blossom.base_url();
+        owed_pq_reinit_phase2_unboxed(
+            synthetic_members,
+            blossom,
+            vec![url.clone()],
+            vec![url],
+            Vec::new(),
+        )
+        .await
+    })
 }
 
 /// [`owed_pq_reinit_phase2`]'s body, which callers await boxed.
-async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInitPhase2 {
+async fn owed_pq_reinit_phase2_unboxed(
+    synthetic_members: usize,
+    blossom: LocalBlossomServer,
+    alice_deploy_endpoints: Vec<String>,
+    bob_deploy_endpoints: Vec<String>,
+    group_media_endpoints: Vec<String>,
+) -> OwedPqReInitPhase2 {
     use cgka_engine::{EngineBuilder, OsEntropy};
     use cgka_traits::CgkaEngine as _;
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::SystemWallClock;
     use cgka_traits::app_components::{
-        AppComponentData, GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
-        default_group_components, encode_nostr_routing_v1,
+        AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
+        default_group_components, encode_encrypted_media_policy_v2, encode_nostr_routing_v1,
     };
     use cgka_traits::app_event::MarmotAppEvent;
     use cgka_traits::engine::{CreateGroupRequest, SendResult};
@@ -3317,22 +3368,20 @@ async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInit
     const PQ_SUITE_ID: u16 = OWED_PHASE2_PQ_SUITE_ID;
     let synthetic_members_count = synthetic_members;
 
-    let blossom = LocalBlossomServer::start().await;
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let config = MarmotAppConfig::white_noise()
-        .with_deployment(MarmotDeployment {
-            new_group_media_endpoints: vec![blossom.base_url()],
-            ..MarmotDeployment::white_noise()
-        })
-        .with_dev_settlement_quiescence_ms(0)
-        .with_allow_loopback_blob_endpoints(true)
-        .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
-    let open_app = |dir: &tempfile::TempDir| {
-        let mut app =
-            MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config.clone())
-                .with_test_relay_client(relay.clone())
-                .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
+    let open_app = |dir: &tempfile::TempDir, deploy_endpoints: Vec<String>| {
+        let config = MarmotAppConfig::white_noise()
+            .with_deployment(MarmotDeployment {
+                new_group_media_endpoints: deploy_endpoints,
+                ..MarmotDeployment::white_noise()
+            })
+            .with_dev_settlement_quiescence_ms(0)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
+        let mut app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+            .with_test_relay_client(relay.clone())
+            .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
         app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             None,
             relay.clone(),
@@ -3367,13 +3416,13 @@ async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInit
     let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
     let alice_sealer =
         NostrInboxSealer::new(Arc::new(alice_keys.clone()), Arc::new(SystemWallClock));
-    let alice_app = open_app(&alice_dir);
+    let alice_app = open_app(&alice_dir, alice_deploy_endpoints);
 
     let bob_dir = tempfile::tempdir().unwrap();
     let bob_home = AccountHome::open(bob_dir.path());
     let bob_id = bob_home.create_account("bob").unwrap().account_id_hex;
     let bob_keys = bob_home.load_signing_keys("bob").unwrap();
-    let bob_app = open_app(&bob_dir);
+    let bob_app = open_app(&bob_dir, bob_deploy_endpoints);
     remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
     remember_test_member_inbox(&alice_app, &bob_id, "wss://relay.example");
 
@@ -3396,7 +3445,11 @@ async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInit
     );
 
     let mut member_components = default_group_components();
-    member_components.extend([GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
+    member_components.extend([
+        GROUP_REINIT_COMPONENT_ID,
+        NOSTR_ROUTING_COMPONENT_ID,
+        GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+    ]);
     let mut members = Vec::with_capacity(synthetic_members_count);
     let mut member_kps = vec![bob_kp];
     for index in 0..synthetic_members_count {
@@ -3423,16 +3476,27 @@ async fn owed_pq_reinit_phase2_unboxed(synthetic_members: usize) -> OwedPqReInit
         &NostrRoutingV1::new([0x41; 32], vec!["wss://relay.example".into()]).unwrap(),
     )
     .unwrap();
+    let mut app_components = vec![AppComponentData {
+        component_id: NOSTR_ROUTING_COMPONENT_ID,
+        data: routing,
+    }];
+    if !group_media_endpoints.is_empty() {
+        let media = encode_encrypted_media_policy_v2(
+            &EncryptedMediaPolicyV2::blossom_default(group_media_endpoints).unwrap(),
+        )
+        .unwrap();
+        app_components.push(AppComponentData {
+            component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            data: media,
+        });
+    }
     let (old_gid, created) = alice
         .create_group(CreateGroupRequest {
             name: "pq phase 2 over 64 KiB".into(),
             description: String::new(),
             members: member_kps,
             required_features: vec![],
-            app_components: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: routing,
-            }],
+            app_components,
             initial_admins: vec![],
         })
         .unwrap();
@@ -3700,4 +3764,557 @@ async fn a_failed_successor_projection_after_phase_2_is_retried_without_reopenin
             .is_some(),
         "the retained batch retries the successor projection: Alice's chat moves to G_new"
     );
+}
+
+/// mdk#4432: pre-verification `ReInit` external ratchet-tree fetches may only
+/// auto-dial deployment-trusted hosts (`TreeHosts::Deployment`) plus an
+/// accepted predecessor group's already-authenticated `encrypted-media.v2`
+/// `default_blob_endpoints`. Unknown third-party locators must be held for
+/// explicit user approval with zero pre-verification HTTP GETs.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_external_tree_holds_untrusted_host_for_consent_and_auto_fetches_trusted_hosts() {
+    use cgka_engine::{EngineBuilder, OsEntropy};
+    use cgka_traits::CgkaEngine as _;
+    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
+    use cgka_traits::SystemWallClock;
+    use cgka_traits::app_components::{
+        AppComponentData, EncryptedMediaPolicyV2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        GROUP_REINIT_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1,
+        default_group_components, encode_encrypted_media_policy_v2, encode_nostr_routing_v1,
+    };
+    use cgka_traits::app_event::MarmotAppEvent;
+    use cgka_traits::engine::{CreateGroupRequest, SendResult};
+    use cgka_traits::group::ProtocolProfile;
+    use cgka_traits::ingest::IngestOutcome;
+
+    const PQ_SUITE_ID: u16 = 0x0020;
+
+    #[derive(Clone, Copy, Debug)]
+    enum ReInitHostCase {
+        /// Accepted predecessor with `group_blossom`, Welcome arrives after
+        /// Phase 1 settles carrying ONLY `untrusted_blossom`: must hold for
+        /// consent with 0 HTTP GETs, then join after explicit user consent.
+        UntrustedOnlyAfterSettle,
+        /// Accepted predecessor with `group_blossom`, Welcome arrives BEFORE
+        /// Phase 1 settles carrying ONLY `untrusted_blossom`: once Phase 1
+        /// settles, must flip to awaiting consent with 0 HTTP GETs.
+        UntrustedOnlyDeferredBeforeSettle,
+        /// Accepted predecessor with `group_blossom` (not in Bob's deployment),
+        /// Welcome lists `[untrusted_blossom, group_blossom]`: must auto-fetch
+        /// ONLY from `group_blossom` without contacting `untrusted_blossom`.
+        PredecessorEndpointPreferredOverUntrusted,
+        /// Unaccepted predecessor (`pending_confirmation == true`) with
+        /// `group_blossom`: must NOT auto-fetch from `group_blossom`.
+        UnacceptedPredecessorEndpointHeldForConsent,
+        /// Accepted predecessor WITHOUT `encrypted-media.v2`, Welcome lists
+        /// `[untrusted_blossom, deploy_blossom]`: must auto-fetch ONLY from
+        /// `deploy_blossom` without contacting `untrusted_blossom`.
+        DeploymentEndpointTrustedWithoutPredecessorMedia,
+    }
+
+    for case in [
+        ReInitHostCase::UntrustedOnlyAfterSettle,
+        ReInitHostCase::UntrustedOnlyDeferredBeforeSettle,
+        ReInitHostCase::PredecessorEndpointPreferredOverUntrusted,
+        ReInitHostCase::UnacceptedPredecessorEndpointHeldForConsent,
+        ReInitHostCase::DeploymentEndpointTrustedWithoutPredecessorMedia,
+    ] {
+        let deploy_blossom = LocalBlossomServer::start().await;
+        let group_blossom = LocalBlossomServer::start().await;
+        let untrusted_blossom = LocalBlossomServer::start().await;
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+
+        let alice_dir = tempfile::tempdir().unwrap();
+        let alice_home = AccountHome::open(alice_dir.path());
+        let alice_acc = alice_home.create_account("alice").unwrap();
+        let alice_keys = alice_home.load_signing_keys("alice").unwrap();
+        let alice_id = alice_acc.account_id_hex.clone();
+        let alice_member = MemberId::new(hex::decode(&alice_id).unwrap());
+        let alice_signer = Arc::new(CountingExternalSigner {
+            keys: alice_keys.clone(),
+            counters: Arc::new(SignerCounters::default()),
+        });
+        let alice_sealer = NostrInboxSealer::new(
+            Arc::clone(&alice_signer) as Arc<dyn MarmotNostrSigner>,
+            Arc::new(SystemWallClock),
+        );
+        let mut pq_components = default_group_components();
+        pq_components.extend([
+            GROUP_REINIT_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID,
+            NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        ]);
+        let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let mut alice = EngineBuilder::new(alice_storage.clone())
+            .identity(alice_member.as_slice().to_vec())
+            .account_identity_proof_signer(
+                Arc::clone(&alice_signer) as Arc<dyn AccountIdentityProofSigner>
+            )
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(app_feature_registry())
+            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
+            .supported_app_components(pq_components)
+            .peeler(Box::new(NostrMlsPeeler::new(
+                Arc::new(OsEntropy),
+                Arc::new(SystemWallClock),
+            )))
+            .build()
+            .unwrap();
+
+        let bob_dir = tempfile::tempdir().unwrap();
+        let bob_home = AccountHome::open(bob_dir.path());
+        let bob_acc = bob_home.create_account("bob").unwrap();
+        let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+        let bob_id = bob_acc.account_id_hex.clone();
+        let bob_member = MemberId::new(hex::decode(&bob_id).unwrap());
+        let bob_cfg = MarmotAppConfig::white_noise()
+            .with_deployment(MarmotDeployment {
+                new_group_media_endpoints: vec![deploy_blossom.base_url()],
+                ..MarmotDeployment::white_noise()
+            })
+            .with_dev_settlement_quiescence_ms(0)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID]);
+        let mut bob_app =
+            MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", bob_cfg)
+                .with_test_relay_client(relay.clone())
+                .with_extra_supported_app_components_for_test([GROUP_REINIT_COMPONENT_ID]);
+        bob_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            relay.clone(),
+            fetcher.clone(),
+            false,
+        );
+        remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
+
+        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
+            .await
+            .unwrap();
+        let bob_kp = bob.publish_key_package().await.unwrap();
+
+        let routing_data = encode_nostr_routing_v1(
+            &NostrRoutingV1::new([0x77; 32], vec!["wss://relay.example".into()]).unwrap(),
+        )
+        .unwrap();
+        let mut app_components = vec![AppComponentData {
+            component_id: NOSTR_ROUTING_COMPONENT_ID,
+            data: routing_data,
+        }];
+        if !matches!(
+            case,
+            ReInitHostCase::DeploymentEndpointTrustedWithoutPredecessorMedia
+        ) {
+            let media_data = encode_encrypted_media_policy_v2(
+                &EncryptedMediaPolicyV2::blossom_default([group_blossom.base_url()]).unwrap(),
+            )
+            .unwrap();
+            app_components.push(AppComponentData {
+                component_id: GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+                data: media_data,
+            });
+        }
+        let (old_gid, created) = alice
+            .create_group(CreateGroupRequest {
+                name: format!("reinit-host-policy-{case:?}"),
+                description: String::new(),
+                members: vec![bob_kp],
+                required_features: vec![],
+                app_components,
+                initial_admins: vec![],
+            })
+            .unwrap();
+        let SendResult::FoundingGroupCreated { welcomes } = created else {
+            panic!("expected FoundingGroupCreated");
+        };
+        let w_bob_founding = welcomes
+            .iter()
+            .find(|w| w.recipient == bob_member)
+            .unwrap()
+            .clone();
+        let bob_founding_msg = alice_sealer.seal_welcome(&w_bob_founding).await.unwrap();
+        let bob_founding_ev =
+            NostrTransportEvent::from_transport_message(&bob_founding_msg).unwrap();
+        deliver_event_at(&mut bob, &bob_founding_ev, Timestamp(unix_now_seconds())).await;
+        bob.sync().await.unwrap();
+        if !matches!(
+            case,
+            ReInitHostCase::UnacceptedPredecessorEndpointHeldForConsent
+        ) {
+            bob.accept_group_invite(&old_gid).unwrap();
+        }
+        drop(bob);
+
+        let pq_suite = openmls::prelude::Ciphersuite::try_from(PQ_SUITE_ID).unwrap();
+        let req_id = "ef".repeat(32);
+        let req_ts = unix_now_seconds();
+        let SendResult::ApplicationMessage { msg: req_msg, .. } = alice
+            .send_reinit_key_package_request(&old_gid, pq_suite, Some(req_id.clone()))
+            .unwrap()
+        else {
+            panic!("expected kind 462 ApplicationMessage");
+        };
+        let alice_leaf_idx = MlsGroup::load(
+            alice_storage.mls_storage(),
+            &openmls::group::GroupId::from_slice(old_gid.as_slice()),
+        )
+        .unwrap()
+        .unwrap()
+        .own_leaf_index()
+        .u32();
+        let req_app_ev = MarmotAppEvent::new(
+            alice_id.clone(),
+            req_ts,
+            cgka_engine::reinit::KIND_REINIT_KEY_PACKAGE_REQUEST,
+            Vec::new(),
+            cgka_engine::reinit::ReInitKeyPackageRequestV1::new(PQ_SUITE_ID, req_id)
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let bob_storage = bob_app.account_storage("bob").unwrap();
+        let bob_signer = Arc::new(CountingExternalSigner {
+            keys: bob_keys.clone(),
+            counters: Arc::new(SignerCounters::default()),
+        });
+        let mut bob_tmp = EngineBuilder::new(bob_storage.clone())
+            .identity(bob_member.as_slice().to_vec())
+            .account_identity_proof_signer(bob_signer)
+            .protocol_profile(ProtocolProfile::Current)
+            .feature_registry(app_feature_registry())
+            .supported_ciphersuite_ids([DEFAULT_CIPHERSUITE_ID, PQ_SUITE_ID])
+            .supported_app_components(bob_app.supported_app_component_ids())
+            .peeler(Box::new(NostrMlsPeeler::new(
+                Arc::new(OsEntropy),
+                Arc::new(SystemWallClock),
+            )))
+            .build()
+            .unwrap();
+        bob_tmp.hydrate_all_stored_groups().unwrap();
+        assert_eq!(bob_tmp.ingest(req_msg).unwrap(), IngestOutcome::Processed);
+        let Some(SendResult::ApplicationMessage {
+            msg: bob_offer_msg, ..
+        }) = bob_tmp
+            .respond_to_reinit_request(&old_gid, alice_leaf_idx, &alice_member, &req_app_ev)
+            .unwrap()
+        else {
+            panic!("expected kind 463 offer");
+        };
+        drop(bob_tmp);
+        assert_eq!(
+            alice.ingest(bob_offer_msg).unwrap(),
+            IngestOutcome::Processed
+        );
+
+        let SendResult::GroupEvolution {
+            msg: p1_msg,
+            pending: p1_pending,
+            ..
+        } = alice
+            .prepare_reinit_commit(&old_gid, pq_suite, None)
+            .unwrap()
+        else {
+            panic!("expected Phase 1 ReInit Commit");
+        };
+        alice.confirm_published(p1_pending).unwrap();
+        alice
+            .converge_stored_openmls_messages_at(&old_gid, u64::MAX)
+            .unwrap();
+
+        let prepared = alice.prepare_reinit_phase2_reference(&old_gid).unwrap();
+        let sha256 = *prepared.blob_sha256();
+        let staged = alice.outbound_ratchet_tree_blob(&sha256).unwrap().unwrap();
+        for server in [&deploy_blossom, &group_blossom, &untrusted_blossom] {
+            server.set_bytes(&sha256, staged.ciphertext.clone());
+        }
+        let locators = match case {
+            ReInitHostCase::UntrustedOnlyAfterSettle
+            | ReInitHostCase::UntrustedOnlyDeferredBeforeSettle => {
+                vec![untrusted_blossom.locator(&sha256)]
+            }
+            ReInitHostCase::PredecessorEndpointPreferredOverUntrusted => vec![
+                untrusted_blossom.locator(&sha256),
+                group_blossom.locator(&sha256),
+            ],
+            ReInitHostCase::UnacceptedPredecessorEndpointHeldForConsent => {
+                vec![group_blossom.locator(&sha256)]
+            }
+            ReInitHostCase::DeploymentEndpointTrustedWithoutPredecessorMedia => vec![
+                untrusted_blossom.locator(&sha256),
+                deploy_blossom.locator(&sha256),
+            ],
+        };
+        alice
+            .attach_staged_ratchet_tree_locators(&sha256, &locators)
+            .unwrap();
+        let mut phase2 = alice.commit_prepared_reinit_phase2(prepared, None).unwrap();
+        let reference = alice
+            .outbound_ratchet_tree_blob(&sha256)
+            .unwrap()
+            .unwrap()
+            .to_reference(unix_now_seconds() + 86_400)
+            .unwrap();
+        for w in &mut phase2.welcomes {
+            if let Some(meta) = &mut w.metadata {
+                meta.ratchet_tree_reference = Some(reference.clone());
+            }
+        }
+        let new_gid = phase2.new_group_id.clone();
+        let new_gid_hex = hex::encode(new_gid.as_slice());
+        let w_bob = phase2
+            .welcomes
+            .iter()
+            .find(|w| w.recipient == bob_member)
+            .unwrap();
+        let bob_welcome_msg = alice_sealer.seal_welcome(w_bob).await.unwrap();
+        let bob_wrap_ev = NostrTransportEvent::from_transport_message(&bob_welcome_msg).unwrap();
+        let p1_ev = NostrTransportEvent::from_transport_message(&p1_msg).unwrap();
+
+        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
+            .await
+            .unwrap();
+
+        async fn settle_phase1(
+            bob: &mut AppClient,
+            p1_ev: &NostrTransportEvent,
+            old_gid: &GroupId,
+        ) {
+            deliver_event_at(bob, p1_ev, Timestamp(unix_now_seconds())).await;
+            bob.sync().await.unwrap();
+            bob.retry_group_convergence(old_gid).await.unwrap();
+        }
+
+        match case {
+            ReInitHostCase::UntrustedOnlyAfterSettle => {
+                settle_phase1(&mut bob, &p1_ev, &old_gid).await;
+                deliver_event_at(&mut bob, &bob_wrap_ev, Timestamp(unix_now_seconds())).await;
+                bob.sync().await.unwrap();
+                assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+                assert_eq!(
+                    untrusted_blossom.gets_for(&sha256),
+                    0,
+                    "untrusted ReInit host must NEVER be dialed before verification"
+                );
+                let pending = bob.pending_external_tree_invites().unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].delivery_id_hex, bob_wrap_ev.id);
+                let outcome = bob
+                    .accept_external_tree_invite(&bob_wrap_ev.id)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    crate::ExternalTreeInviteAcceptOutcome::Joined {
+                        group_id_hex: new_gid_hex.clone(),
+                    }
+                );
+                assert_eq!(untrusted_blossom.gets_for(&sha256), 1);
+                assert!(bob_app.group("bob", &new_gid_hex).unwrap().is_some());
+            }
+            ReInitHostCase::UntrustedOnlyDeferredBeforeSettle => {
+                deliver_event_at(&mut bob, &bob_wrap_ev, Timestamp(unix_now_seconds())).await;
+                bob.sync().await.unwrap();
+                assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+                assert_eq!(untrusted_blossom.gets_for(&sha256), 0);
+                settle_phase1(&mut bob, &p1_ev, &old_gid).await;
+                assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+                assert_eq!(
+                    untrusted_blossom.gets_for(&sha256),
+                    0,
+                    "deferred untrusted ReInit host must hold for consent after Phase 1 settles"
+                );
+                let pending = bob.pending_external_tree_invites().unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].delivery_id_hex, bob_wrap_ev.id);
+                assert!(bob_app.group("bob", &new_gid_hex).unwrap().is_none());
+
+                // A held untrusted ReInit Welcome leaves Bob's ReInit offer &
+                // resumption PSK intact so the legitimate delivery on the
+                // predecessor's trusted Blossom server still auto-fetches.
+                let mut trusted_w_bob = w_bob.clone();
+                if let Some(meta) = &mut trusted_w_bob.metadata {
+                    meta.ratchet_tree_reference = Some(RatchetTreeReference {
+                        locators: vec![group_blossom.locator(&sha256)],
+                        ..reference.clone()
+                    });
+                }
+                let trusted_msg = alice_sealer.seal_welcome(&trusted_w_bob).await.unwrap();
+                let trusted_ev = NostrTransportEvent::from_transport_message(&trusted_msg).unwrap();
+                deliver_event_at(&mut bob, &trusted_ev, Timestamp(unix_now_seconds())).await;
+                bob.sync().await.unwrap();
+                assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+                assert_eq!(group_blossom.gets_for(&sha256), 1);
+                assert_eq!(untrusted_blossom.gets_for(&sha256), 0);
+                assert!(bob_app.group("bob", &new_gid_hex).unwrap().is_some());
+            }
+            ReInitHostCase::PredecessorEndpointPreferredOverUntrusted => {
+                settle_phase1(&mut bob, &p1_ev, &old_gid).await;
+                deliver_event_at(&mut bob, &bob_wrap_ev, Timestamp(unix_now_seconds())).await;
+                bob.sync().await.unwrap();
+                assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+                assert_eq!(
+                    untrusted_blossom.gets_for(&sha256),
+                    0,
+                    "untrusted locator listed ahead of predecessor endpoint must never be dialed"
+                );
+                assert_eq!(group_blossom.gets_for(&sha256), 1);
+                assert!(bob_app.group("bob", &new_gid_hex).unwrap().is_some());
+            }
+            ReInitHostCase::UnacceptedPredecessorEndpointHeldForConsent => {
+                settle_phase1(&mut bob, &p1_ev, &old_gid).await;
+                deliver_event_at(&mut bob, &bob_wrap_ev, Timestamp(unix_now_seconds())).await;
+                bob.sync().await.unwrap();
+                assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+                assert_eq!(
+                    group_blossom.gets_for(&sha256),
+                    0,
+                    "unaccepted predecessor's media endpoint must not auto-fetch"
+                );
+                assert_eq!(bob.pending_external_tree_invites().unwrap().len(), 1);
+                assert!(bob_app.group("bob", &new_gid_hex).unwrap().is_none());
+            }
+            ReInitHostCase::DeploymentEndpointTrustedWithoutPredecessorMedia => {
+                settle_phase1(&mut bob, &p1_ev, &old_gid).await;
+                deliver_event_at(&mut bob, &bob_wrap_ev, Timestamp(unix_now_seconds())).await;
+                bob.sync().await.unwrap();
+                assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+                assert_eq!(
+                    untrusted_blossom.gets_for(&sha256),
+                    0,
+                    "untrusted locator listed ahead of deployment endpoint must never be dialed"
+                );
+                assert_eq!(deploy_blossom.gets_for(&sha256), 1);
+                assert!(bob_app.group("bob", &new_gid_hex).unwrap().is_some());
+            }
+        }
+    }
+}
+
+/// mdk#4432: once Phase 1 settles and deletes `G_old`'s live MLS state, the
+/// creator's production Phase 2 maintenance (`complete_owed_reinit_phase2`)
+/// must read the predecessor group's `encrypted-media.v2` `default_blob_endpoints`
+/// from the settled `ReInitTombstone` first so surviving members on different
+/// deployments auto-fetch and migrate without a consent prompt, while falling
+/// back to the creator's deployment server if the predecessor's server rejects
+/// uploads so the terminal group is never stranded before `abandonment_deadline`.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_reinit_phase2_uploads_to_predecessor_group_endpoint_for_cross_deployment_auto_join() {
+    for group_server_rejects_puts in [false, true] {
+        let alice_deploy_blossom = LocalBlossomServer::start().await;
+        let bob_deploy_blossom = LocalBlossomServer::start().await;
+        let group_blossom = LocalBlossomServer::start().await;
+        if group_server_rejects_puts {
+            group_blossom.set_reject_puts(true);
+        }
+        let group_url = group_blossom.base_url();
+
+        let OwedPqReInitPhase2 {
+            blossom: group_blossom,
+            relay,
+            _alice_dir,
+            _bob_dir,
+            alice_app,
+            bob_app,
+            old_gid,
+            phase1,
+        } = crate::client::boxed(|| {
+            owed_pq_reinit_phase2_unboxed(
+                24,
+                group_blossom,
+                vec![alice_deploy_blossom.base_url()],
+                vec![bob_deploy_blossom.base_url()],
+                vec![group_url],
+            )
+        })
+        .await;
+
+        let mut alice = crate::client::boxed(|| alice_app.client("alice"))
+            .await
+            .unwrap();
+        alice.run_due_maintenance().await.unwrap();
+        assert_eq!(
+            group_blossom.put_count(),
+            1,
+            "Phase 2 must always try the predecessor group's tombstone endpoint first (reject={group_server_rejects_puts})"
+        );
+        let expected_deploy_puts = usize::from(group_server_rejects_puts);
+        assert_eq!(
+            alice_deploy_blossom.put_count(),
+            expected_deploy_puts,
+            "Phase 2 must fall back to the creator's deployment server iff the predecessor endpoint fails (reject={group_server_rejects_puts})"
+        );
+        let new_gid = alice
+            .runtime
+            .reinit_successor(&old_gid)
+            .unwrap()
+            .expect("G_old is reinitialized")
+            .successor_group_id;
+        assert_eq!(
+            alice.runtime.group_ciphersuite_id(&new_gid).unwrap(),
+            OWED_PHASE2_PQ_SUITE_ID
+        );
+        let new_gid_hex = hex::encode(new_gid.as_slice());
+        assert!(
+            alice_app.group("alice", &new_gid_hex).unwrap().is_some(),
+            "Alice must create and project G_new (reject={group_server_rejects_puts})"
+        );
+
+        let mut bob = crate::client::boxed(|| bob_app.client("bob"))
+            .await
+            .unwrap();
+        let phase1 = NostrTransportEvent::from_transport_message(&phase1).unwrap();
+        deliver_event_at(&mut bob, &phase1, Timestamp(unix_now_seconds())).await;
+        bob.sync().await.unwrap();
+        bob.retry_group_convergence(&old_gid).await.unwrap();
+
+        let mut cursor = 0;
+        deliver_new_events(&mut bob, &relay, &mut cursor).await;
+        bob.sync().await.unwrap();
+        if !group_server_rejects_puts {
+            assert_eq!(
+                bob.drive_ratchet_tree_fetches_for_test().await.unwrap(),
+                1,
+                "Bob on a different deployment must auto-fetch G_new from the shared predecessor group endpoint"
+            );
+            assert!(
+                bob.pending_external_tree_invites().unwrap().is_empty(),
+                "legitimate cross-deployment ReInit must not hold for consent"
+            );
+        } else {
+            assert_eq!(
+                bob.drive_ratchet_tree_fetches_for_test().await.unwrap(),
+                0,
+                "Bob on a different deployment must not auto-dial Alice's fallback deployment server"
+            );
+            let pending = bob.pending_external_tree_invites().unwrap();
+            assert_eq!(
+                pending.len(),
+                1,
+                "fallback upload to creator deployment must remain recoverable via explicit consent"
+            );
+            let outcome = bob
+                .accept_external_tree_invite(&pending[0].delivery_id_hex)
+                .await
+                .unwrap();
+            assert_eq!(
+                outcome,
+                crate::ExternalTreeInviteAcceptOutcome::Joined {
+                    group_id_hex: new_gid_hex.clone(),
+                }
+            );
+        }
+        let bob_new_group = bob_app
+            .group("bob", &new_gid_hex)
+            .unwrap()
+            .expect("Bob must join G_new");
+        assert!(!bob_new_group.pending_confirmation);
+        assert_eq!(
+            bob.runtime.group_ciphersuite_id(&new_gid).unwrap(),
+            OWED_PHASE2_PQ_SUITE_ID
+        );
+    }
 }

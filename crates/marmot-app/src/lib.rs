@@ -2988,6 +2988,7 @@ impl MarmotApp {
             ratchet_tree_receive: Box::default(),
             ratchet_tree_custody_changed: Default::default(),
             ratchet_tree_custody_in_flight: HashSet::new(),
+            ratchet_tree_repair_failed_locators: HashMap::new(),
             backups_configured: None,
             encrypted_media_not_required_epochs: HashMap::new(),
             checkpoint_route_refresh_recomputes: 0,

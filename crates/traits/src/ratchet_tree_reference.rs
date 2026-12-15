@@ -73,8 +73,13 @@ pub const RATCHET_TREE_CUSTODY_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 /// Maximum Blossom endpoints targeted per external ratchet-tree blob upload.
 pub const RATCHET_TREE_MAX_UPLOAD_ENDPOINTS: usize = 2;
 
-/// Default interval between periodic `HEAD` availability checks during custody.
-pub const RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+/// Default minimum interval between jittered `HEAD` availability checks during
+/// custody while at least one invitee lacks completion evidence (7 days;
+/// scheduled checks are jittered in `[interval, 2 * interval]`, i.e., 7–14
+/// days, yielding at most 3–4 scheduled checks over the 30-day custody window,
+/// each with a small bounded quick-retry burst on failure before waiting for
+/// the next 7–14 day jittered slot).
+pub const RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// One ordered storage locator for an external ratchet-tree blob.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -627,7 +632,8 @@ pub struct RatchetTreeInviteCustodyRecord {
     pub observed_at: u64,
 }
 
-/// Configurable sender-custody policy (defaults to 30 days retention and 6h checks).
+/// Configurable sender-custody policy (defaults to 30 days retention and
+/// 7-day minimum interval between jittered checks while invitees remain unjoined).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RatchetTreeCustodyPolicy {
     pub retention_secs: u64,

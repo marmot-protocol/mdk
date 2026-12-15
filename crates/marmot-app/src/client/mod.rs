@@ -1639,6 +1639,17 @@ pub struct AppClient {
     /// An outbound ratchet-tree custody blob or deadline changed (`#3516` PR 5).
     pub(crate) ratchet_tree_custody_changed: std::sync::atomic::AtomicBool,
     pub(crate) ratchet_tree_custody_in_flight: HashSet<[u8; 32]>,
+    /// Failed locators (plus the unix timestamp recorded) from the most recent
+    /// `VerifyAndRepair` attempt on a blob during its bounded quick-retry
+    /// burst, so quick retries only re-probe failing servers while stale
+    /// entries after a long suspend fall back to full verification (`mdk#4432`).
+    pub(crate) ratchet_tree_repair_failed_locators: HashMap<
+        [u8; 32],
+        (
+            u64,
+            Vec<cgka_traits::ratchet_tree_reference::RatchetTreeLocator>,
+        ),
+    >,
     /// Whether the backup pass last found backups configured, and what
     /// decided it then. History dispatch counts backup deadlines only while
     /// they may be (mdk#2923).

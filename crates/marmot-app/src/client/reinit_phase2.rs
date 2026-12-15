@@ -5,8 +5,11 @@
 //! The session runtime leaves owed Phase 2s to this pass
 //! (`set_reinit_phase2_by_host`), because only the app uploads to Blossom.
 
+use std::collections::HashSet;
+
 use cgka_traits::MemberId;
 
+use super::ratchet_tree_custody::deployment_ratchet_tree_upload_endpoints;
 use super::{AppClient, boxed};
 use crate::AppError;
 
@@ -27,14 +30,32 @@ impl AppClient {
 
     /// Phase 2 of `old_group_id`: inline unless its inline Welcomes pass the
     /// inline threshold or a relay's limit, every offer can take the tree by
-    /// reference, and a Blossom endpoint is configured. A failed upload falls
-    /// back to inline only when inline fits the relays.
+    /// reference, and a Blossom endpoint is configured. Uploads try the
+    /// predecessor tombstone's authenticated `encrypted-media.v2` endpoints
+    /// first so cross-deployment members auto-fetch, falling back to the
+    /// creator's deployment endpoints if that upload fails (`mdk#4432`), and
+    /// falling back to inline only when inline fits the relays.
     async fn complete_reinit_phase2(
         &mut self,
         old_group_id: &cgka_traits::GroupId,
     ) -> Result<marmot_session::AccountDeviceEffects, AppError> {
-        let endpoints = self.ratchet_tree_upload_endpoints(Some(old_group_id));
-        let measured = if endpoints.is_empty() {
+        let predecessor_endpoints =
+            self.reinit_predecessor_ratchet_tree_upload_endpoints(old_group_id);
+        let deployment_endpoints = deployment_ratchet_tree_upload_endpoints(&self.app);
+        let (primary_endpoints, fallback_endpoints) = if predecessor_endpoints.is_empty() {
+            (deployment_endpoints, Vec::new())
+        } else {
+            let tried: HashSet<String> = predecessor_endpoints
+                .iter()
+                .map(|ep| ep.to_ascii_lowercase())
+                .collect();
+            let fallback: Vec<String> = deployment_endpoints
+                .into_iter()
+                .filter(|ep| !tried.contains(&ep.to_ascii_lowercase()))
+                .collect();
+            (predecessor_endpoints, fallback)
+        };
+        let measured = if primary_endpoints.is_empty() {
             None
         } else {
             self.runtime
@@ -72,14 +93,26 @@ impl AppClient {
         let prepared = self.runtime.prepare_reinit_phase2_reference(old_group_id)?;
         let blob_sha256 = *prepared.blob_sha256();
         let uploaded = match self.runtime.outbound_ratchet_tree_blob(&blob_sha256)? {
-            Some(blob) => self
-                .upload_ratchet_tree_blob_to_endpoints(&endpoints, &blob)
-                .await
-                .and_then(|locators| {
+            Some(blob) => {
+                let uploaded_locators = match self
+                    .upload_ratchet_tree_blob_to_endpoints(&primary_endpoints, &blob)
+                    .await
+                {
+                    Ok(locators) => Ok(locators),
+                    Err(AppError::RatchetTreeBlobUploadFailed)
+                        if !fallback_endpoints.is_empty() =>
+                    {
+                        self.upload_ratchet_tree_blob_to_endpoints(&fallback_endpoints, &blob)
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
+                uploaded_locators.and_then(|locators| {
                     Ok(self
                         .runtime
                         .attach_staged_ratchet_tree_locators(&blob_sha256, &locators)?)
-                }),
+                })
+            }
             None => Err(AppError::RatchetTreeBlobUploadFailed),
         };
         let result = match uploaded {

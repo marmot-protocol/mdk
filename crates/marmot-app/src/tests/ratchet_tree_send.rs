@@ -2174,7 +2174,7 @@ async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
         .runtime
         .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
             retention_secs: 30 * 24 * 60 * 60,
-            repair_check_interval_secs: 1,
+            repair_check_interval_secs: 0,
         });
     blossom.set_fail_heads(true);
 
@@ -3629,4 +3629,416 @@ mod sibling_v4_send {
             "phone must join external founding group created right before laptop crash/reopen"
         );
     }
+}
+
+/// mdk#4432: sender custody must not beacon `HEAD` every 6 hours over the
+/// 30-day retention window. Default checks must be low-frequency and heavily
+/// jittered (at most a few probes over 30 days), never fire immediately after
+/// upload, stay stable across restarts, and stop entirely once all invitees
+/// for a blob have completion evidence (while still never deleting early).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_once_invitees_complete()
+ {
+    let policy = RatchetTreeCustodyPolicy::default();
+    assert!(
+        policy.repair_check_interval_secs >= 7 * 24 * 60 * 60,
+        "default repair check interval must not be a 6-hour beacon (got {}s)",
+        policy.repair_check_interval_secs
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let blossom = SendBlossomServer::start();
+    // Tight inbox relay limit forces a 2-member founding create to deliver Bob's
+    // Welcome by external ratchet-tree reference so this blob has Bob as its sole invitee.
+    let app = app_with_send_config(
+        &dir,
+        relay.clone(),
+        Some(fetcher.clone()),
+        vec![blossom.base_url.clone()],
+        &[("wss://tight-custody.example", 8_192)],
+    );
+    let home = app.account_home();
+    home.create_account("alice").unwrap();
+    home.create_account("bob").unwrap();
+
+    let mut bob = app.client("bob").await.unwrap();
+    let (bob_acc, _) = create_account_kp_variant(
+        &app,
+        "bob",
+        &mut bob,
+        &relay,
+        &fetcher,
+        true,
+        true,
+        "wss://tight-custody.example",
+    )
+    .await;
+
+    let mut alice = app.client("alice").await.unwrap();
+    let group_id = alice
+        .create_group("custody-cadence", &[bob_acc.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    assert_eq!(
+        blossom.put_count(),
+        1,
+        "founding Welcome must use external blob"
+    );
+
+    let blob = alice
+        .runtime
+        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("released blob exists");
+    let uploaded_at = blob.uploaded_at.unwrap_or(blob.created_at);
+    let available_until = blob.available_until.expect("released blob has deadline");
+
+    // 1. No immediate HEAD probe after PUT under default policy.
+    assert_eq!(
+        alice.run_ratchet_tree_custody_pass_now().await.unwrap(),
+        0,
+        "freshly uploaded blob must not fire an immediate HEAD probe"
+    );
+    assert_eq!(blossom.head_count(), 0);
+
+    // 2. First scheduled check falls in `[uploaded_at + interval, uploaded_at + 2 * interval]`
+    //    and stays identical across a restart on the same database.
+    let min_first = uploaded_at + policy.repair_check_interval_secs;
+    let max_first = uploaded_at + policy.repair_check_interval_secs * 2;
+    let first_next_at = alice
+        .ratchet_tree_custody_next_at()
+        .expect("custody wakeup scheduled");
+    assert!(
+        first_next_at >= min_first && first_next_at <= max_first.min(available_until),
+        "first check ({first_next_at}) must fall in [{min_first}, {max_first}] (available_until={available_until})"
+    );
+    drop(alice);
+    let mut alice = app.client("alice").await.unwrap();
+    assert_eq!(
+        alice.ratchet_tree_custody_next_at(),
+        Some(first_next_at),
+        "jittered check schedule must remain stable across restarts"
+    );
+
+    // 3. Stepping simulated verification timestamps across the entire 30-day window
+    //    produces at most 4 probes (never ~120 fixed 6h probes), with intervals in
+    //    `[interval, 2 * interval]`.
+    let storage = app.account_storage("alice").unwrap();
+    let mut simulated_probes = 0usize;
+    let mut intervals = Vec::new();
+    let mut prev_anchor = uploaded_at;
+    let mut cursor_due = first_next_at;
+    while cursor_due < available_until {
+        simulated_probes += 1;
+        let delta = cursor_due - prev_anchor;
+        assert!(
+            delta >= policy.repair_check_interval_secs
+                && delta <= policy.repair_check_interval_secs * 2,
+            "probe interval {delta}s out of jittered range [{}, {}]",
+            policy.repair_check_interval_secs,
+            policy.repair_check_interval_secs * 2
+        );
+        intervals.push(delta);
+        storage
+            .record_ratchet_tree_blob_verification(&blob.blob_sha256, cursor_due)
+            .unwrap();
+        prev_anchor = cursor_due;
+        cursor_due = alice
+            .ratchet_tree_custody_next_at()
+            .expect("deadline or next check scheduled");
+        assert!(
+            simulated_probes <= 4,
+            "30-day custody window must schedule at most 4 probes, exceeded at {simulated_probes}"
+        );
+    }
+    assert_eq!(
+        cursor_due, available_until,
+        "after the last jittered probe, next wakeup must be available_until"
+    );
+    assert!(
+        (1..=4).contains(&simulated_probes),
+        "expected 1..=4 jittered probes over 30 days, got {simulated_probes}"
+    );
+    // Restore original pre-verification state before testing completion-evidence gating.
+    storage.put_outbound_ratchet_tree_blob(&blob).unwrap();
+
+    // 4. Once Bob joins and provides MLS completion evidence (zero Active invitees
+    //    remain), HEAD probing stops completely even if the interval elapses or is 0,
+    //    while the blob is still never deleted before `available_until`.
+    deliver_to_client(&mut bob, &relay).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    bob.accept_group_invite(&group_id).unwrap();
+    let _ = crate::client::boxed(|| {
+        bob.send_app_event(
+            &group_id,
+            AppMessageIntent::Chat {
+                content: "joined and active".to_owned(),
+            },
+        )
+    })
+    .await
+    .unwrap();
+    deliver_to_client(&mut alice, &relay).await;
+
+    let active_left = alice
+        .runtime
+        .list_ratchet_tree_invite_custody(
+            Some(&group_id),
+            Some(cgka_traits::RatchetTreeInviteCustodyState::Active),
+        )
+        .unwrap();
+    assert!(
+        active_left.is_empty(),
+        "Bob's canonical app message must complete his invite custody"
+    );
+
+    // Even with interval overridden to 0, zero HEAD probes may fire when no invitee is Active.
+    alice
+        .runtime
+        .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
+            retention_secs: policy.retention_secs,
+            repair_check_interval_secs: 0,
+        });
+    assert_eq!(
+        alice.ratchet_tree_custody_next_at(),
+        Some(available_until),
+        "with all invitees joined, next wakeup must be expiry only"
+    );
+    assert_eq!(alice.run_ratchet_tree_custody_pass_now().await.unwrap(), 0);
+    assert_eq!(blossom.head_count(), 0);
+    assert!(
+        blossom.delete_records().is_empty(),
+        "completed invitee custody must still never delete the blob early (R8)"
+    );
+
+    // Expiry at `available_until` still condemns and deletes the blob.
+    alice
+        .runtime
+        .reconcile_ratchet_tree_custody(available_until + 1)
+        .unwrap();
+    assert_eq!(alice.run_ratchet_tree_custody_pass_now().await.unwrap(), 1);
+    assert!(!blossom.has_blob(&hex::encode(blob.blob_sha256)));
+}
+
+/// mdk#4432: persistent Blossom `HEAD` failures must not revert sender custody
+/// into an hourly beacon or repeatedly re-probe a co-configured healthy server.
+/// Under default policy, a failing check allows only a small bounded quick-retry
+/// burst on failed locators, then falls back to the 7–14 day jittered cadence
+/// (persisted across restarts without falsifying `last_verified_at`), while
+/// expiry `DELETE` at `available_until` remains immediate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_healthy_server() {
+    let policy = RatchetTreeCustodyPolicy::default();
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let healthy_blossom = SendBlossomServer::start();
+    let failing_blossom = SendBlossomServer::start();
+    let app = app_with_send_config(
+        &dir,
+        relay.clone(),
+        Some(fetcher.clone()),
+        vec![
+            healthy_blossom.base_url.clone(),
+            failing_blossom.base_url.clone(),
+        ],
+        &[("wss://tight-custody-fail.example", 8_192)],
+    );
+    let home = app.account_home();
+    home.create_account("alice").unwrap();
+    home.create_account("bob").unwrap();
+
+    let mut bob = app.client("bob").await.unwrap();
+    let (bob_acc, _) = create_account_kp_variant(
+        &app,
+        "bob",
+        &mut bob,
+        &relay,
+        &fetcher,
+        true,
+        true,
+        "wss://tight-custody-fail.example",
+    )
+    .await;
+
+    let mut alice = app.client("alice").await.unwrap();
+    let group_id = alice
+        .create_group(
+            "custody-persistent-failure",
+            &[bob_acc.account_id_hex.as_str()],
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    assert_eq!(healthy_blossom.put_count(), 1);
+    assert_eq!(failing_blossom.put_count(), 1);
+
+    let blob = alice
+        .runtime
+        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("released blob exists");
+    let available_until = blob.available_until.expect("released blob has deadline");
+    assert_eq!(blob.locators.len(), 2);
+
+    // 1. Persistent HEAD failures on one server while the second stays healthy:
+    //    step through every due custody wakeup across the full 30-day window.
+    failing_blossom.set_fail_heads(true);
+    let mut passes = 0usize;
+    let mut verified_restart_after_burst = false;
+    while let Some(due) = alice.ratchet_tree_custody_next_at() {
+        if due >= available_until {
+            break;
+        }
+        passes += 1;
+        assert!(
+            passes <= 14,
+            "persistent HEAD failures must not beacon hourly across 30 days (pass={passes}, failing_heads={}, healthy_heads={})",
+            failing_blossom.head_count(),
+            healthy_blossom.head_count()
+        );
+        assert_eq!(
+            alice.run_ratchet_tree_custody_pass_at(due).await.unwrap(),
+            1
+        );
+        let updated = alice
+            .runtime
+            .outbound_ratchet_tree_blob(&blob.blob_sha256)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated.last_verified_at, None,
+            "failed checks must never falsify last_verified_at"
+        );
+        if updated.repair_attempts == 3 && !verified_restart_after_burst {
+            let next_slot = alice
+                .ratchet_tree_custody_next_at()
+                .expect("next jittered slot or deadline scheduled");
+            let gap = next_slot.saturating_sub(due);
+            assert!(
+                next_slot == available_until
+                    || (gap >= policy.repair_check_interval_secs
+                        && gap <= policy.repair_check_interval_secs * 2),
+                "after quick-retry burst finishes, next probe must wait a full jittered slot (gap={gap}s, interval={}s)",
+                policy.repair_check_interval_secs
+            );
+            // Reopening the client must preserve the persisted jittered next_retry_at
+            // without firing an hourly retry 1 hour later.
+            drop(alice);
+            alice = app.client("alice").await.unwrap();
+            assert_eq!(alice.ratchet_tree_custody_next_at(), Some(next_slot));
+            assert_eq!(
+                alice
+                    .run_ratchet_tree_custody_pass_at(due + 3_600)
+                    .await
+                    .unwrap(),
+                0,
+                "restart must not trigger an hourly HEAD retry after quick-retry burst"
+            );
+            verified_restart_after_burst = true;
+        }
+    }
+    assert!(
+        verified_restart_after_burst,
+        "test must have exercised the post-burst jittered fallback"
+    );
+    let failing_heads = failing_blossom.head_count();
+    let healthy_heads = healthy_blossom.head_count();
+    assert!(
+        (3..=12).contains(&failing_heads),
+        "failing server must see only bounded per-slot retries across 30 days (got {failing_heads})"
+    );
+    assert!(
+        (1..=4).contains(&healthy_heads),
+        "healthy server must see only 1 probe per jittered slot over 30 days (got {healthy_heads})"
+    );
+    assert!(
+        healthy_heads < failing_heads && failing_heads <= healthy_heads * 3,
+        "quick retries on failing server must not re-probe healthy server (healthy={healthy_heads}, failing={failing_heads})"
+    );
+    assert!(healthy_blossom.delete_records().is_empty());
+    assert!(failing_blossom.delete_records().is_empty());
+
+    // 2. Expiry at `available_until` condemns the blob (clearing any future
+    //    repair `next_retry_at`) and issues DELETE to both servers immediately.
+    assert_eq!(
+        alice
+            .run_ratchet_tree_custody_pass_at(available_until + 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!healthy_blossom.has_blob(&hex::encode(blob.blob_sha256)));
+    assert!(!failing_blossom.has_blob(&hex::encode(blob.blob_sha256)));
+
+    // 3. Recovery during a quick retry probes only the failed locator and
+    //    records verification once it succeeds.
+    let healthy_before = healthy_blossom.head_count();
+    let failing_before = failing_blossom.head_count();
+    let group_id2 = alice
+        .create_group(
+            "custody-quick-retry-recovery",
+            &[bob_acc.account_id_hex.as_str()],
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("second group created");
+    let blob2 = alice
+        .runtime
+        .list_outbound_ratchet_tree_blobs(Some(&group_id2), None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("second released blob exists");
+    let due1 = alice
+        .ratchet_tree_custody_next_at()
+        .expect("first slot for blob2");
+    assert_eq!(
+        alice.run_ratchet_tree_custody_pass_at(due1).await.unwrap(),
+        1
+    );
+    assert_eq!(healthy_blossom.head_count() - healthy_before, 1);
+    assert_eq!(failing_blossom.head_count() - failing_before, 1);
+    let after_fail = alice
+        .runtime
+        .outbound_ratchet_tree_blob(&blob2.blob_sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_fail.repair_attempts, 1);
+    assert_eq!(after_fail.last_verified_at, None);
+    let retry1 = after_fail.next_retry_at.expect("quick retry 1 scheduled");
+    assert_eq!(retry1, due1 + 15);
+
+    failing_blossom.set_fail_heads(false);
+    assert_eq!(
+        alice
+            .run_ratchet_tree_custody_pass_at(retry1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        healthy_blossom.head_count() - healthy_before,
+        1,
+        "quick retry must not re-probe the already-healthy server"
+    );
+    assert_eq!(failing_blossom.head_count() - failing_before, 2);
+    let recovered = alice
+        .runtime
+        .outbound_ratchet_tree_blob(&blob2.blob_sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.repair_attempts, 0);
+    assert_eq!(recovered.next_retry_at, None);
+    assert_eq!(recovered.last_verified_at, Some(retry1));
 }
