@@ -1,8 +1,17 @@
 {
   "schema_version": 1,
-  "state": "green",
-  "updated_at": "2026-11-27T12:31:12Z",
-  "reason": "hosted_canary recovered green on 622bd8522",
-  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/45990590288",
-  "incidents": {}
+  "state": "red",
+  "updated_at": "2026-12-15T02:16:16Z",
+  "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Convergence gates and simulator doctests` (step `Verify TLA liveness and counterexample`)",
+  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/49436710505",
+  "incidents": {
+    "hosted_canary": {
+      "source": "hosted_canary",
+      "tip_sha": "b6459ac6ae8da87e815a89ed3bff7782cb7bd70b",
+      "started_at": 1797300975.1923256,
+      "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Convergence gates and simulator doctests` (step `Verify TLA liveness and counterexample`)",
+      "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/49436710505",
+      "culprit_sha": null
+    }
+  }
 }
