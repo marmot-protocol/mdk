@@ -810,25 +810,68 @@ async fn cleanup_participants(
         return;
     };
     for participant in &manifest.participants {
-        let command = PlannedCommandV1 {
-            purpose: "remove_participant_container".into(),
-            program: container.runtime.executable().into(),
-            args: vec![
-                "rm".into(),
-                "--force".into(),
-                format!("{run_token}-{}", process_participant_token(&participant.id)),
-            ],
-            success_exit_codes: vec![0, 1],
-        };
-        match execute(&command, CommandContext::default()).await {
-            Ok(receipt) => receipts.push(receipt),
-            Err(failure) => {
-                if let Some(receipt) = failure.receipt {
-                    receipts.push(receipt);
-                }
-                failures.push(failure.error.code);
-            }
+        remove_participant_container(
+            container.runtime.executable(),
+            format!("{run_token}-{}", process_participant_token(&participant.id)),
+            receipts,
+            failures,
+        )
+        .await;
+    }
+}
+
+async fn remove_participant_container(
+    program: &str,
+    name: String,
+    receipts: &mut Vec<CommandReceiptV1>,
+    failures: &mut Vec<String>,
+) {
+    let remove = PlannedCommandV1 {
+        purpose: "remove_participant_container".into(),
+        program: program.into(),
+        args: vec!["rm".into(), "--force".into(), name],
+        success_exit_codes: vec![0],
+    };
+    let mut failure = match execute(&remove, CommandContext::default()).await {
+        Ok(receipt) => {
+            receipts.push(receipt);
+            return;
         }
+        Err(failure) => failure,
+    };
+    if let Some(mut receipt) = failure.receipt.take() {
+        if receipt.exit_code == Some(1) {
+            // Both runtimes can report an already-absent container as code 1.
+            let check = verify_participant_absent(program, &remove.args[2]).await;
+            receipt.accepted = check.accepted;
+            receipts.push(receipt);
+            let absent = check.accepted;
+            receipts.push(check);
+            if absent {
+                return;
+            }
+        } else {
+            receipts.push(receipt);
+        }
+    }
+    failures.push(failure.error.code);
+}
+
+async fn verify_participant_absent(program: &str, name: &str) -> CommandReceiptV1 {
+    let mut list = Command::new(program);
+    list.args(["container", "ls", "--all", "--quiet", "--filter"])
+        .arg(format!("name=^/?{name}$"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(INFRASTRUCTURE_COMMAND_TIMEOUT, list.output())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    CommandReceiptV1 {
+        purpose: "verify_participant_container_absent".into(),
+        exit_code: output.as_ref().and_then(|output| output.status.code()),
+        accepted: output.is_some_and(|output| output.status.success() && output.stdout.is_empty()),
     }
 }
 
@@ -1114,6 +1157,63 @@ mod tests {
             program: program.into(),
             args,
             success_exit_codes: vec![0],
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn participant_cleanup_requires_absence_after_ambiguous_removal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("oci-runtime");
+        fs_private::write_private(
+            &runtime,
+            br#"#!/bin/sh
+case "$*" in
+    'rm --force removed') exit 0 ;;
+    'rm --force '*) exit 1 ;;
+    'container ls --all --quiet --filter name=^/?absent$') exit 0 ;;
+    'container ls --all --quiet --filter name=^/?present$') printf 'container-id\n'; exit 0 ;;
+    'container ls --all --quiet --filter name=^/?unknown$') exit 125 ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        for (name, remove_code, listed_code, accepted) in [
+            ("removed", 0, None, true),
+            ("absent", 1, Some(0), true),
+            ("present", 1, Some(0), false),
+            ("unknown", 1, Some(125), false),
+        ] {
+            let mut receipts = Vec::new();
+            let mut failures = Vec::new();
+            remove_participant_container(
+                runtime.to_str().unwrap(),
+                name.into(),
+                &mut receipts,
+                &mut failures,
+            )
+            .await;
+            assert_eq!(receipts[0].exit_code, Some(remove_code), "{name}");
+            assert_eq!(receipts[0].accepted, accepted, "{name}");
+            assert_eq!(
+                receipts.get(1).and_then(|row| row.exit_code),
+                listed_code,
+                "{name}"
+            );
+            assert_eq!(
+                failures,
+                if accepted {
+                    &[][..]
+                } else {
+                    &["command_failed"][..]
+                },
+                "{name}"
+            );
         }
     }
 
