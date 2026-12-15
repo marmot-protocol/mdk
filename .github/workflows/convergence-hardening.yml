@@ -279,8 +279,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Match the 4-vCPU ubuntu-latest runner: 8 concurrent 50-member PQ
+          # catch-ups oversubscribe CPU and ext4 SQLCipher fsyncs and can push
+          # a participant past the 45 s APP_RUNTIME_ACCOUNT_READY_WAIT timeout.
           - catalog: baseline
-            catch-up-parallelism: "8"
+            catch-up-parallelism: "4"
           - catalog: expansion
             catch-up-parallelism: "1"
     runs-on: ubuntu-latest
