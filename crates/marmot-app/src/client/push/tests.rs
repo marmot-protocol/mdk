@@ -5,7 +5,7 @@
 use crate::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use nostr_relay_builder::builder::{RateLimit, RelayBuilderNip42, RelayBuilderNip42Mode};
+use nostr_relay_builder::builder::RateLimit;
 use nostr_relay_builder::prelude::{BoxedFuture, PolicyResult, WritePolicy};
 use nostr_relay_builder::{LocalRelay, RelayBuilder};
 use nostr_sdk::prelude::{Client, Event, Filter, Keys, Kind};
@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 enum PushRelay {
     LiveSubscriptions,
     StoppedSubscriptions,
-    Authenticated,
     MixedEndpoints,
     RejectFirstChunk,
 }
@@ -61,9 +60,6 @@ async fn push_batch_case(
         ..Default::default()
     });
     let builder = match mode {
-        PushRelay::Authenticated => builder.nip42(RelayBuilderNip42 {
-            mode: RelayBuilderNip42Mode::Write,
-        }),
         PushRelay::RejectFirstChunk => builder.write_policy(rejection.clone()),
         _ => builder,
     };
@@ -236,7 +232,6 @@ async fn push_batch_delivery() {
         push_batch_case(tokens, PushRelay::LiveSubscriptions, 1, None).await;
     }
     push_batch_case(128, PushRelay::StoppedSubscriptions, 1, None).await;
-    push_batch_case(33, PushRelay::Authenticated, 1, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -508,4 +503,223 @@ fn the_sent_event_decides_whether_members_wake() {
     };
     assert!(!wakes(comment_under(&"aa".repeat(32))));
     assert!(wakes(comment_under(&"cc".repeat(32))));
+}
+
+/// Real WebSocket relay that sends NIP-42 `AUTH` on connect, rejects every
+/// `EVENT` with `auth-required:`, and records every `EVENT` and `AUTH` frame.
+async fn spawn_auth_required_push_relay() -> (
+    String,
+    Arc<tokio::sync::Mutex<Vec<(u64, String)>>>,
+    Arc<tokio::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use futures::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let received_events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let received_auth_pubkeys = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let events_sink = received_events.clone();
+    let auth_sink = received_auth_pubkeys.clone();
+    let server = tokio::spawn(async move {
+        let mut sockets = tokio::task::JoinSet::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            let events_sink = events_sink.clone();
+            let auth_sink = auth_sink.clone();
+            sockets.spawn(async move {
+                let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut authenticated = false;
+                let challenge = serde_json::json!(["AUTH", "push-auth-challenge-4428"]);
+                if socket.send(challenge.to_string().into()).await.is_err() {
+                    return;
+                }
+                while let Some(Ok(message)) = socket.next().await {
+                    let Ok(text) = message.into_text() else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    match value[0].as_str() {
+                        Some("AUTH") => {
+                            let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                            let pubkey = value[1]["pubkey"].as_str().unwrap_or_default().to_owned();
+                            if value[1]["kind"].as_u64() == Some(22242) {
+                                authenticated = true;
+                            }
+                            auth_sink.lock().await.push(pubkey);
+                            let ok = serde_json::json!(["OK", id, true, ""]);
+                            if socket.send(ok.to_string().into()).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some("EVENT") => {
+                            let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                            let kind = value[1]["kind"].as_u64().unwrap_or_default();
+                            events_sink.lock().await.push((kind, id.clone()));
+                            let ok = if authenticated {
+                                serde_json::json!(["OK", id, true, ""])
+                            } else {
+                                serde_json::json!([
+                                    "OK",
+                                    id,
+                                    false,
+                                    "auth-required: write authentication required"
+                                ])
+                            };
+                            if socket.send(ok.to_string().into()).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    (url, received_events, received_auth_pubkeys, server)
+}
+
+/// Regression for #4428: `kind:1059` (`kind:446`) push triggers (both v1 and
+/// v2) whose peer-supplied `relay_hint` returns NIP-42 `AUTH` + `OK false
+/// "auth-required: ..."` must fail with typed `AuthRequired` and never send a
+/// `kind:22242` event signed by the sender's account key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_triggers_never_authenticate_on_auth_required_relay() {
+    let public_relay = LocalRelay::new(RelayBuilder::default());
+    public_relay.run().await.unwrap();
+    let public_url = public_relay.url().await.to_string();
+    let (auth_url, received_events, received_auth_pubkeys, auth_server) =
+        spawn_auth_required_push_relay().await;
+
+    let home = tempfile::tempdir().unwrap();
+    let alice = AccountHome::open(home.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relays_and_config(
+        home.path(),
+        vec![public_url.clone()],
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("push auth regression", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    let server_pubkey_hex = Keys::generate().public_key().to_hex();
+
+    // 1. Push v1 trigger to an auth-required peer relay_hint alone.
+    let v1_auth_only = vec![GroupPushTokenRecord {
+        group_id_hex: group_hex.clone(),
+        member_id_hex: "bb".repeat(32),
+        leaf_index: 1,
+        platform: PushPlatform::Fcm,
+        token_fingerprint: "token-v1-auth".to_owned(),
+        server_pubkey_hex: server_pubkey_hex.clone(),
+        relay_hint: Some(auth_url.clone()),
+        encrypted_token: vec![0x11; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+        owner_ts: 1,
+        owner_sig: String::new(),
+        updated_at_ms: 1,
+    }];
+    let v1_err = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.publish_notification_trigger_tokens(v1_auth_only.clone()),
+    )
+    .await
+    .expect("v1 push trigger must finish within deadline")
+    .expect_err("auth-required push relay must be refused, not authenticated");
+    match &v1_err {
+        AppError::Transport(cgka_traits::TransportAdapterError::PublishEndpoints(failure)) => {
+            assert!(
+                failure.endpoint_failures.iter().any(|endpoint_failure| {
+                    endpoint_failure.rejection_category
+                        == Some(cgka_traits::TransportEndpointRejectionCategory::AuthRequired)
+                }),
+                "expected typed AuthRequired refusal, got: {failure:?}"
+            );
+        }
+        other => panic!("expected PublishEndpoints(AuthRequired), got: {other:?}"),
+    }
+
+    // 2. Push v2 trigger to an auth-required peer relay_hint alone.
+    let v2_auth_only = vec![notifications::StoredGroupPushTokenV2 {
+        record: notifications::push_v2::GroupPushTokenRecordV2 {
+            group_id_hex: group_hex.clone(),
+            member_id_hex: "cc".repeat(32),
+            leaf_index: 2,
+            leaf_instance_id_hex: "cc".repeat(32),
+            platform: PushPlatform::Apns,
+            token_fingerprint: "token-v2-auth".to_owned(),
+            server_pubkey_hex: server_pubkey_hex.clone(),
+            relay_hint: Some(auth_url.clone()),
+            encrypted_token: vec![
+                0x22;
+                cgka_traits::push_notifications::PUSH_ENCRYPTED_TOKEN_V2_LEN
+            ],
+            owner_ts: 1_800_000_000_000,
+            owner_sig: vec![0xaa; 64],
+        },
+        leaf_sig_key_hash_hex: "dd".repeat(32),
+        record_digest: "ee".repeat(32),
+    }];
+    let v2_err = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.publish_notification_trigger_v2_tokens(v2_auth_only.clone()),
+    )
+    .await
+    .expect("v2 push trigger must finish within deadline")
+    .expect_err("auth-required push v2 relay must be refused, not authenticated");
+    match &v2_err {
+        AppError::Transport(cgka_traits::TransportAdapterError::PublishEndpoints(failure)) => {
+            assert!(
+                failure.endpoint_failures.iter().any(|endpoint_failure| {
+                    endpoint_failure.rejection_category
+                        == Some(cgka_traits::TransportEndpointRejectionCategory::AuthRequired)
+                }),
+                "expected typed AuthRequired refusal, got: {failure:?}"
+            );
+        }
+        other => panic!("expected PublishEndpoints(AuthRequired), got: {other:?}"),
+    }
+
+    // 3. Mixed peer relay hints [auth_url, public_url]: succeeds on public_url
+    // without authenticating to auth_url.
+    let mut mixed_v1 = v1_auth_only;
+    mixed_v1.push(GroupPushTokenRecord {
+        member_id_hex: "dd".repeat(32),
+        leaf_index: 3,
+        token_fingerprint: "token-v1-public".to_owned(),
+        relay_hint: Some(public_url.clone()),
+        encrypted_token: vec![0x33; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
+        ..mixed_v1[0].clone()
+    });
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.publish_notification_trigger_tokens(mixed_v1),
+    )
+    .await
+    .expect("mixed push trigger must finish")
+    .expect("public relay hint must satisfy quorum without authenticating");
+
+    let events = received_events.lock().await.clone();
+    assert!(
+        events.iter().filter(|(kind, _)| *kind == 1059).count() >= 2,
+        "auth relay must have observed both v1 and v2 kind:1059 trigger attempts: {events:?}"
+    );
+    let auth_pubkeys = received_auth_pubkeys.lock().await.clone();
+    assert!(
+        auth_pubkeys.is_empty(),
+        "push trigger publishes must never send NIP-42 AUTH (saw pubkeys: {auth_pubkeys:?}, account={})",
+        alice.account_id_hex
+    );
+
+    client.relay_plane.shutdown().await;
+    auth_server.abort();
 }

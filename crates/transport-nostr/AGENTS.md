@@ -107,10 +107,12 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   forwarders, drains in-flight `delivery_spill.rs` writers (rejecting new spill spawns once shutdown begins and
   transferring any unfinished in-flight/queued spill items into durable queue loss before aborting a timed-out writer),
   and awaits `loss_marker_tasks` and evicted/dropped publish-client shutdowns up to `RELAY_PLANE_SHUTDOWN_WAIT`.
-  Adapter-owned `anonymous_publish_clients` stay live across receive-plane `shutdown()` while an adapter is still held
-  (so group writes and push triggers survive receive shutdown) and tear down when the last adapter clone drops or when
-  `deactivate_account_context` runs (which also tears down that account's cached and retired signer-bound publish
-  clients). Unfinished `loss_marker_tasks` are never aborted on
+  Adapter-owned `anonymous_publish_clients` (one anonymous group-write / read-back pool and one isolated anonymous
+  inbox/gift-wrap write pool per account adapter) stay live across receive-plane `shutdown()` while an adapter is still
+  held (so group writes, Welcomes, group recovery, push triggers, and device pairing survive receive shutdown without
+  ever answering NIP-42 `AUTH` challenges with the account key or letting blocked inbox writes stall group publishes)
+  and tear down when the last adapter clone drops or when `deactivate_account_context` runs (which also tears down that
+  account's cached and retired signer-bound publish clients). Unfinished `loss_marker_tasks` are never aborted on
   timeout; bounded shutdown still cannot guarantee marker persistence if storage stays `Retryable` until the host
   closes SQLite (write-ahead cursor fencing for that case is tracked in `#3813`). Active coalesced directory fetch
   tasks are cancelled and joined within `RELAY_PLANE_SHUTDOWN_WAIT` (`DirectoryRelayPlane::shutdown`). The plane

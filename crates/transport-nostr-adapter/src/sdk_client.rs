@@ -32,7 +32,8 @@ use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at};
 use transport_nostr_peeler::{
-    KIND_MARMOT_GROUP_MESSAGE, MarmotNostrSigner, NostrTransportEvent, SdkSigner,
+    KIND_MARMOT_GROUP_MESSAGE, KIND_NIP59_GIFT_WRAP, MarmotNostrSigner, NostrTransportEvent,
+    SdkSigner,
 };
 
 #[cfg(test)]
@@ -3443,10 +3444,11 @@ impl NostrSdkRelayClient {
                     earlier_retryable_answer |=
                         failure.kind == TransportEndpointFailureKind::RetryableUnavailable;
                     // An anonymous connection cannot satisfy NIP-42 by waiting
-                    // and resending. Return its explicit rejection so the
-                    // account owner can perform its authenticated fallback.
-                    // Opaque clients and all configured authenticators retain
-                    // retries because their authentication may be in flight.
+                    // and resending. Return its explicit rejection immediately
+                    // instead of retrying or authenticating with the account
+                    // key. Opaque clients and all configured authenticators
+                    // retain retries because their authentication may be in
+                    // flight.
                     if failure.rejection_category
                         == Some(TransportEndpointRejectionCategory::AuthRequired)
                         && matches!(
@@ -4859,12 +4861,19 @@ async fn event_for_publish_with_signer(
             .map_err(|e| TransportAdapterError::Publish(format!("invalid signed event: {e}")));
     }
 
-    // An unsigned kind-445 must never fall through to the account signer:
-    // group messages require a fresh per-event ephemeral key.
+    // An unsigned kind-445 or kind-1059 must never fall through to the account
+    // signer: both envelopes require a fresh per-event ephemeral key.
     if event.kind == KIND_MARMOT_GROUP_MESSAGE {
         return Err(TransportAdapterError::Publish(
             "refusing to sign unsigned kind-445 group event with the account identity: \
              kind-445 events must arrive pre-signed by the peeler's per-event ephemeral key"
+                .to_owned(),
+        ));
+    }
+    if event.kind == KIND_NIP59_GIFT_WRAP {
+        return Err(TransportAdapterError::Publish(
+            "refusing to sign unsigned kind-1059 gift-wrap event with the account identity: \
+             kind-1059 events must arrive pre-signed by a fresh per-event ephemeral key"
                 .to_owned(),
         ));
     }
@@ -10612,11 +10621,34 @@ mod tests {
         assert!(matches!(err, TransportAdapterError::Publish(_)));
         assert!(err.to_string().contains("kind-445"));
         assert!(
-            sign_transport_event_for_publish(Arc::new(keys), &dto)
+            sign_transport_event_for_publish(Arc::new(keys.clone()), &dto)
                 .await
                 .expect_err("shared signing path must reject unsigned kind-445")
                 .to_string()
                 .contains("kind-445")
+        );
+
+        let gift_wrap = NostrTransportEvent {
+            id: "33".repeat(32),
+            pubkey: "44".repeat(32),
+            created_at: 1_700_000_010,
+            kind: KIND_NIP59_GIFT_WRAP,
+            tags: vec![vec!["p".into(), "55".repeat(32)]],
+            content: "outer encrypted gift wrap".into(),
+            sig: None,
+        };
+        let err = sdk
+            .event_for_publish(&gift_wrap)
+            .await
+            .expect_err("unsigned kind-1059 must be rejected");
+        assert!(matches!(err, TransportAdapterError::Publish(_)));
+        assert!(err.to_string().contains("kind-1059"));
+        assert!(
+            sign_transport_event_for_publish(Arc::new(keys), &gift_wrap)
+                .await
+                .expect_err("shared signing path must reject unsigned kind-1059")
+                .to_string()
+                .contains("kind-1059")
         );
     }
 

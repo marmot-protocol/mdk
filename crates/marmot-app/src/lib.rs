@@ -6618,7 +6618,8 @@ impl MarmotApp {
                     Some(recovery_marker),
                     Some(spill_store),
                 )
-                .with_event_limits(self.relay_event_limits());
+                .with_event_limits(self.relay_event_limits())
+                .with_publish_gate(self.account_publish_gate(&account.account_id_hex));
             // The router spills what a raised cursor alone stopped a restart from
             // fetching again, measured from this persisted floor.
             adapter.open_transport_cursor(state.last_transport_timestamp);

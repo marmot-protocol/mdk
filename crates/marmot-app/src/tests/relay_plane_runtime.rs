@@ -1234,3 +1234,479 @@ async fn relay_health_changed_follows_lists_not_liveness() {
     runtime.shutdown().await;
     receive.shutdown();
 }
+
+/// Real WebSocket relay that always sends NIP-42 `AUTH` on connect, records
+/// every `EVENT` (with its peer socket address and JSON) and `AUTH` frame (with
+/// its peer socket address and pubkey) across all connections, and either
+/// rejects unauthenticated `EVENT`s with `auth-required:` or accepts them.
+struct RecordingAuthRelay {
+    url: String,
+    received_events: Arc<tokio::sync::Mutex<Vec<(std::net::SocketAddr, serde_json::Value)>>>,
+    received_auths: Arc<tokio::sync::Mutex<Vec<(std::net::SocketAddr, String)>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl RecordingAuthRelay {
+    async fn start(reject_with_auth_required: bool) -> Self {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let received_events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let received_auths = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let events_sink = received_events.clone();
+        let auth_sink = received_auths.clone();
+        let server = tokio::spawn(async move {
+            let mut sockets = tokio::task::JoinSet::new();
+            while let Ok((stream, peer_addr)) = listener.accept().await {
+                let events_sink = events_sink.clone();
+                let auth_sink = auth_sink.clone();
+                sockets.spawn(async move {
+                    let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    let mut authenticated = false;
+                    let challenge = serde_json::json!(["AUTH", "inbox-auth-challenge-4428"]);
+                    if socket.send(challenge.to_string().into()).await.is_err() {
+                        return;
+                    }
+                    while let Some(Ok(message)) = socket.next().await {
+                        let Ok(text) = message.into_text() else {
+                            continue;
+                        };
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        match value[0].as_str() {
+                            Some("AUTH") => {
+                                let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                                let pubkey =
+                                    value[1]["pubkey"].as_str().unwrap_or_default().to_owned();
+                                if value[1]["kind"].as_u64() == Some(22242) {
+                                    authenticated = true;
+                                }
+                                auth_sink.lock().await.push((peer_addr, pubkey));
+                                let ok = serde_json::json!(["OK", id, true, ""]);
+                                if socket.send(ok.to_string().into()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some("EVENT") => {
+                                let id = value[1]["id"].as_str().unwrap_or_default().to_owned();
+                                events_sink.lock().await.push((peer_addr, value[1].clone()));
+                                let ok = if reject_with_auth_required && !authenticated {
+                                    serde_json::json!([
+                                        "OK",
+                                        id,
+                                        false,
+                                        "auth-required: write authentication required"
+                                    ])
+                                } else {
+                                    serde_json::json!(["OK", id, true, ""])
+                                };
+                                if socket.send(ok.to_string().into()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Some("REQ") => {
+                                let sub_id = value[1].as_str().unwrap_or_default().to_owned();
+                                let eose = serde_json::json!(["EOSE", sub_id]);
+                                if socket.send(eose.to_string().into()).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            url,
+            received_events,
+            received_auths,
+            server,
+        }
+    }
+
+    fn stop(self) {
+        self.server.abort();
+    }
+}
+
+/// Regression for #4428: real `kind:444` classical Welcomes, real `kind:442`
+/// PQ Welcomes, and `device_pairing` `kind:1059` gift wraps must never answer
+/// a relay's NIP-42 `AUTH` challenge with the sender's account key (whether
+/// the relay rejects writes with `auth-required:` or proactively sends `AUTH`
+/// on connect), and unlinked accounts must still be refused on the SDK plane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn welcome_and_pairing_publishes_never_send_nip42_auth() {
+    use cgka_traits::{CgkaEngine as _, TransportAdapter as _};
+    use nostr::event::FinalizeEvent as _;
+    use nostr::prelude::Event as NostrEvent;
+
+    let public_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let public_url = public_relay.url().await.to_string();
+    let auth_reject_relay = RecordingAuthRelay::start(true).await;
+    let auth_accept_relay = RecordingAuthRelay::start(false).await;
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_account = marmot_account::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_home = marmot_account::AccountHome::open(bob_dir.path());
+    let bob_account = bob_home.create_account("bob").unwrap();
+    let bob_keys = bob_home.load_signing_keys("bob").unwrap();
+
+    let alice_classical_dir = tempfile::tempdir().unwrap();
+    let alice_classical_account = marmot_account::AccountHome::open(alice_classical_dir.path())
+        .create_account("alice-classical")
+        .unwrap();
+    let alice_classical_app = crate::MarmotApp::with_relay_and_config(
+        alice_classical_dir.path(),
+        public_url.clone(),
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+    );
+
+    // Publish Bob's PQ/0x8014 KeyPackages (producing kind:442 Welcomes) and
+    // Carol's legacy non-0x8014 KeyPackage (producing kind:444 Welcomes) onto
+    // `public_relay`, with both accounts' kind-10050 inbox relays pointing at
+    // `auth_reject_relay`.
+    let carol_keys = nostr::prelude::Keys::generate();
+    let carol_id_hex = carol_keys.public_key().to_hex();
+    let carol_kp = {
+        struct SimpleProofSigner(nostr::prelude::Keys);
+        impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for SimpleProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                let ev = request
+                    .proof_event()
+                    .and_then(|ev| ev.finalize(&self.0).map_err(|e| e.to_string()))?;
+                request.signature_from_signed_event(ev)
+            }
+        }
+        let legacy_store = storage_sqlite::SqliteAccountStorage::in_memory().unwrap();
+        let legacy_components: Vec<u16> = alice_classical_app
+            .supported_app_component_ids()
+            .into_iter()
+            .filter(|id| {
+                *id != cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID
+                    && *id != cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID
+            })
+            .collect();
+        let mut engine = cgka_engine::EngineBuilder::new(legacy_store)
+            .identity(carol_keys.public_key().to_bytes().to_vec())
+            .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+            .account_identity_proof_signer(Arc::new(SimpleProofSigner(carol_keys.clone())))
+            .feature_registry(crate::app_feature_registry())
+            .supported_app_components(legacy_components)
+            .build()
+            .unwrap();
+        engine.fresh_key_package().unwrap()
+    };
+    let bob_app = crate::MarmotApp::with_relay_and_config(
+        bob_dir.path(),
+        public_url.clone(),
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut bob_client = crate::client::boxed(|| bob_app.client("bob"))
+        .await
+        .unwrap();
+    bob_client.publish_key_package().await.unwrap();
+    {
+        let pub_client = crate::network_proxy::nostr_builder().build();
+        pub_client.add_relay(&public_url).await.unwrap();
+        pub_client.connect().await;
+        for keys in [&bob_keys, &carol_keys] {
+            let nip65 = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::RelayList, "")
+                .tags([nostr::prelude::Tag::parse(["r", &public_url]).unwrap()])
+                .finalize(keys)
+                .unwrap();
+            let inbox = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::InboxRelays, "")
+                .tags([nostr::prelude::Tag::parse(["relay", &auth_reject_relay.url]).unwrap()])
+                .finalize(keys)
+                .unwrap();
+            pub_client.send_event(&nip65).await.unwrap();
+            pub_client.send_event(&inbox).await.unwrap();
+        }
+        let carol_meta = marmot_session::key_package_metadata(&carol_kp).unwrap();
+        let carol_kp_pub = transport_nostr_adapter::NostrKeyPackagePublication {
+            client_name: None,
+            account_id: MemberId::new(carol_keys.public_key().to_bytes().to_vec()),
+            key_package_slot_id: "aa".repeat(32),
+            key_package_ref: carol_meta.key_package_ref_hex,
+            key_package: carol_kp,
+            mls_ciphersuite: format!("0x{:04x}", carol_meta.ciphersuite),
+            mls_extensions: carol_meta
+                .mls_extensions
+                .iter()
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            mls_proposals: carol_meta
+                .mls_proposals
+                .iter()
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            app_components: carol_meta
+                .app_components
+                .iter()
+                .filter(|id| {
+                    **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
+                })
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            publish_endpoints: vec![TransportEndpoint(public_url.clone())],
+        };
+        let carol_kp_unsigned = carol_kp_pub.to_event().unwrap();
+        let carol_kp_signed = nostr::prelude::EventBuilder::new(
+            nostr::prelude::Kind::from(carol_kp_unsigned.kind as u16),
+            carol_kp_unsigned.content,
+        )
+        .tags(
+            carol_kp_unsigned
+                .tags
+                .into_iter()
+                .map(|tag| nostr::prelude::Tag::parse(tag).unwrap()),
+        )
+        .finalize(&carol_keys)
+        .unwrap();
+        pub_client.send_event(&carol_kp_signed).await.unwrap();
+        pub_client.shutdown().await;
+    }
+
+    let mut inbox_lists = crate::AccountRelayListStatus::empty();
+    inbox_lists.nip65.relays = vec![public_url.clone()];
+    inbox_lists.nip65.created_at = 1_700_000_000;
+    inbox_lists.inbox.relays = vec![auth_reject_relay.url.clone()];
+    inbox_lists.inbox.created_at = 1_700_000_000;
+    inbox_lists.refresh();
+
+    // 1. Classical 0x0001 group inviting legacy peer Carol -> kind:444 Welcome.
+    alice_classical_app
+        .directory()
+        .remember_directory_relay_lists(&carol_id_hex, &inbox_lists)
+        .unwrap();
+    let mut alice_classical =
+        crate::client::boxed(|| alice_classical_app.client("alice-classical"))
+            .await
+            .unwrap();
+    let classical_group = alice_classical
+        .create_group_with_options(
+            "classical-welcome-auth",
+            &[],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![public_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("classical group created");
+    alice_classical
+        .invite_members(&classical_group, &[carol_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("classical invite staged and committed");
+
+    // 2. Post-quantum 0x0020 group inviting PQ peer Bob -> kind:442 PQ Welcome.
+    let alice_app = crate::MarmotApp::with_relay_and_config(
+        alice_dir.path(),
+        public_url.clone(),
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    alice_app
+        .directory()
+        .remember_directory_relay_lists(&bob_account.account_id_hex, &inbox_lists)
+        .unwrap();
+    let mut alice_client = crate::client::boxed(|| alice_app.client("alice"))
+        .await
+        .unwrap();
+    let pq_group = alice_client
+        .create_group_with_options(
+            "pq-welcome-auth",
+            &[],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![public_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("pq group created");
+    alice_client
+        .invite_members(&pq_group, &[bob_account.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("pq invite staged and committed");
+
+    // Decrypt the attempted kind:1059 Welcomes observed by `auth_reject_relay`
+    // to prove BOTH kind:444 (Carol) and kind:442 (Bob) actually reached the relay.
+    let observed_welcomes = auth_reject_relay.received_events.lock().await.clone();
+    let mut observed_welcome_rumor_kinds = Vec::new();
+    for (_, raw) in &observed_welcomes {
+        if raw["kind"].as_u64() != Some(1059) {
+            continue;
+        }
+        let wrap = NostrEvent::from_json(raw.to_string()).unwrap();
+        let recipient_keys = [&bob_keys, &carol_keys]
+            .into_iter()
+            .find(|keys| {
+                nostr::nips::nip44::decrypt(keys.secret_key(), &wrap.pubkey, &wrap.content).is_ok()
+            })
+            .expect("wrap must decrypt for Bob or Carol");
+        let seal_json =
+            nostr::nips::nip44::decrypt(recipient_keys.secret_key(), &wrap.pubkey, &wrap.content)
+                .unwrap();
+        let seal = NostrEvent::from_json(&seal_json).unwrap();
+        let rumor_json =
+            nostr::nips::nip44::decrypt(recipient_keys.secret_key(), &seal.pubkey, &seal.content)
+                .unwrap();
+        let rumor: serde_json::Value = serde_json::from_str(&rumor_json).unwrap();
+        if let Some(kind) = rumor["kind"].as_u64() {
+            observed_welcome_rumor_kinds.push(kind);
+        }
+    }
+    assert!(
+        observed_welcome_rumor_kinds.contains(&444),
+        "auth_reject_relay must have received a kind:444 Welcome attempt: {observed_welcome_rumor_kinds:?}"
+    );
+    assert!(
+        observed_welcome_rumor_kinds.contains(&442),
+        "auth_reject_relay must have received a kind:442 PQ Welcome attempt: {observed_welcome_rumor_kinds:?}"
+    );
+    let welcome_auth = auth_reject_relay.received_auths.lock().await.clone();
+    assert!(
+        welcome_auth.is_empty(),
+        "kind:444 / kind:442 Welcomes must never send NIP-42 AUTH (saw auths: {welcome_auth:?}, classical={}, pq={})",
+        alice_classical_account.account_id_hex,
+        alice_account.account_id_hex
+    );
+
+    // 3. Device pairing kind:1059 gift wrap (`publish_pairing_message`):
+    //    (a) against `auth_reject_relay` -> write socket never sends NIP-42 AUTH
+    //        (separate from any inbox receive REQ socket),
+    //    (b) against `auth_accept_relay` (proactive AUTH challenge, open write) ->
+    //        pairing gift wrap is accepted with zero NIP-42 AUTH frames.
+    let pairing_dir = tempfile::tempdir().unwrap();
+    let pairing_account = marmot_account::AccountHome::open(pairing_dir.path())
+        .create_account("alice-pairing")
+        .unwrap();
+    let pairing_app = crate::MarmotApp::with_relay_and_config(
+        pairing_dir.path(),
+        public_url.clone(),
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_device_groups(true),
+    );
+    let mut pairing_lists = crate::AccountRelayListStatus::empty();
+    pairing_lists.nip65.relays = vec![public_url.clone()];
+    pairing_lists.nip65.created_at = 1_700_000_000;
+    pairing_lists.inbox.relays = vec![auth_reject_relay.url.clone()];
+    pairing_lists.inbox.created_at = 1_700_000_000;
+    pairing_lists.refresh();
+    pairing_app
+        .directory()
+        .remember_directory_relay_lists(&pairing_account.account_id_hex, &pairing_lists)
+        .unwrap();
+    let mut pairing_client = crate::client::boxed(|| pairing_app.client("alice-pairing"))
+        .await
+        .unwrap();
+    let reject_events_before = auth_reject_relay.received_events.lock().await.len();
+    let _ = pairing_client
+        .device_link_live(crate::client::device_pairing::DeviceLinkOp::Start, None)
+        .await
+        .unwrap();
+    let pairing_attempts: Vec<_> =
+        auth_reject_relay.received_events.lock().await[reject_events_before..].to_vec();
+    assert!(
+        pairing_attempts
+            .iter()
+            .any(|(_, raw)| raw["kind"].as_u64() == Some(1059)),
+        "device pairing must attempt publishing its kind:1059 gift wrap: {pairing_attempts:?}"
+    );
+    let reject_auths = auth_reject_relay.received_auths.lock().await.clone();
+    for (write_addr, _) in &pairing_attempts {
+        assert!(
+            !reject_auths
+                .iter()
+                .any(|(auth_addr, _)| auth_addr == write_addr),
+            "device pairing write socket {write_addr} must never send NIP-42 AUTH (saw auths: {reject_auths:?})"
+        );
+    }
+
+    // Now point Alice's inbox to `auth_accept_relay` (proactive AUTH challenge
+    // on connect, accepts writes) and flush the still-queued pairing message.
+    pairing_lists.inbox.relays = vec![auth_accept_relay.url.clone()];
+    pairing_lists.inbox.created_at = 1_700_000_001;
+    pairing_lists.refresh();
+    pairing_app
+        .directory()
+        .remember_directory_relay_lists(&pairing_account.account_id_hex, &pairing_lists)
+        .unwrap();
+    pairing_client
+        .drive_device_pairing_at(crate::unix_now_seconds())
+        .await;
+    let accepted_pairing = auth_accept_relay.received_events.lock().await.clone();
+    assert!(
+        accepted_pairing
+            .iter()
+            .any(|(_, raw)| raw["kind"].as_u64() == Some(1059)),
+        "device pairing kind:1059 gift wrap must succeed on an open-write relay without answering AUTH"
+    );
+    assert!(
+        auth_accept_relay.received_auths.lock().await.is_empty(),
+        "device pairing gift wrap must never proactively answer NIP-42 AUTH on third-party relays"
+    );
+
+    // 4. D67 unlinked publish gate must still refuse SDK-plane anonymous
+    //    Welcome and group publishes once the account is stopped.
+    alice_app.stop_unlinked_account_publishing(&alice_account.account_id_hex);
+    let accepted_before_stop = auth_accept_relay.received_events.lock().await.len();
+    let dummy_welcome =
+        nostr::prelude::EventBuilder::new(nostr::prelude::Kind::GiftWrap, "blocked")
+            .tags([nostr::prelude::Tag::public_key(bob_keys.public_key())])
+            .finalize(&nostr::prelude::Keys::generate())
+            .unwrap();
+    let stop_err = alice_client
+        .adapter
+        .publish(cgka_traits::TransportPublishRequest {
+            account_id: MemberId::new(hex::decode(&alice_account.account_id_hex).unwrap()),
+            message: NostrTransportEvent::from_nostr_event(&dummy_welcome)
+                .unwrap()
+                .to_transport_message()
+                .unwrap(),
+            target: cgka_traits::TransportPublishTarget::Inbox {
+                recipient: MemberId::new(hex::decode(&bob_account.account_id_hex).unwrap()),
+                endpoints: vec![TransportEndpoint(auth_accept_relay.url.clone())],
+            },
+            required_acks: 1,
+        })
+        .await
+        .expect_err("unlinked account must not publish Welcomes on the SDK plane");
+    assert!(
+        stop_err.to_string().contains("unlinked"),
+        "expected unlinked refusal, got: {stop_err}"
+    );
+    assert_eq!(
+        auth_accept_relay.received_events.lock().await.len(),
+        accepted_before_stop,
+        "unlinked refusal must not send any event to the relay"
+    );
+
+    alice_classical_app.inner.relay_plane.shutdown().await;
+    alice_app.inner.relay_plane.shutdown().await;
+    bob_app.inner.relay_plane.shutdown().await;
+    pairing_app.inner.relay_plane.shutdown().await;
+    auth_reject_relay.stop();
+    auth_accept_relay.stop();
+}
