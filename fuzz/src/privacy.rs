@@ -83,6 +83,9 @@ const ALLOWED_TARGETS: &[&str] = &[
     "nip19_references",
     "attachment_sniff",
     "pq_welcome",
+    "marmot_pairing",
+    "app_components",
+    "pq_app_wire",
 ];
 const ALLOWED_STATUSES: &[&str] = &["ok", "failed"];
 const ALLOWED_ERROR_CLASSES: &[&str] = &[

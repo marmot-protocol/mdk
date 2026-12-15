@@ -3478,6 +3478,7 @@ dependencies = [
  "marmot-account",
  "marmot-app",
  "marmot-markdown",
+ "marmot-pairing",
  "marmot-uniffi",
  "nostr 0.45.7",
  "nostr-directory",

@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cgka_traits::engine::{OutboundWelcome, WelcomeMetadata};
+use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
-use cgka_traits::ingest::PeeledContent;
+use cgka_traits::ingest::{PeeledContent, PqWelcomeProvenance};
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
+use cgka_traits::ratchet_tree_reference::{RatchetTreeLocator, RatchetTreeReference};
 use cgka_traits::transport::{EncryptedPayload, Timestamp, TransportEnvelope};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use cgka_traits::{EntropySource, TransportEndpoint, WallClock};
@@ -17,11 +19,12 @@ use nostr::prelude::{
 };
 use tokio::runtime::{Builder, Runtime};
 use transport_nostr_peeler::{
-    DEFAULT_EXPORTER_LABEL, KIND_MARMOT_GROUP_MESSAGE, KIND_MARMOT_WELCOME_RUMOR,
-    KIND_NIP59_GIFT_WRAP, NostrInboxSealer, NostrMlsPeeler, NostrTransportEvent, gift_wrap_rumor,
-    sealed_welcome_event_len,
+    DEFAULT_EXPORTER_LABEL, KIND_MARMOT_GROUP_MESSAGE, KIND_MARMOT_PQ_WELCOME_RUMOR,
+    KIND_MARMOT_WELCOME_RUMOR, KIND_NIP59_GIFT_WRAP, NostrInboxSealer, NostrMlsPeeler,
+    NostrTransportEvent, gift_wrap_rumor, sealed_welcome_event_len,
 };
 
+use super::pq_welcome::{WRAP_SLOTS, retained_wrap_key_source, wrap_target};
 use crate::MAX_INPUT_BYTES;
 use crate::cursor::BoundedCursor;
 use crate::json_bounds::validate_default_json_bounds;
@@ -86,9 +89,18 @@ fn bounded_peeler() -> NostrMlsPeeler {
 }
 
 /// Bounded entrypoint for Seam 1 (`transport-nostr-peeler`).
+///
+/// Bit 7 of the selector byte routes to the PQ `kind 442` (`pq_wrap: Some(...)`)
+/// inbox-sealer arm while keeping `(selector & 0x7f) % 4` intact for modes 0..=3
+/// so existing corpora and regressions retain their exact routing.
 pub fn fuzz_nostr_peeler(raw: &[u8]) {
     let mut cursor = BoundedCursor::new(&raw[..raw.len().min(MAX_INPUT_BYTES)]);
-    match cursor.take_u8() % 4 {
+    let selector = cursor.take_u8();
+    if (selector & 0x80) != 0 {
+        fuzz_pq_inbox_sealer(&mut cursor);
+        return;
+    }
+    match (selector & 0x7f) % 4 {
         0 => fuzz_raw_event_json(&cursor),
         1 => fuzz_structured_event_and_duplicate_tags(&mut cursor),
         2 => fuzz_group_peeler_roundtrip_and_tampering(&mut cursor),
@@ -452,6 +464,131 @@ fn fuzz_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
                 assert!(
                     receiver_sealer.unseal_with_provenance(&msg).await.is_err(),
                     "malformed or duplicate-tagged Welcome rumor must fail closed"
+                );
+            }
+        });
+    });
+}
+
+fn fuzz_pq_inbox_sealer(cursor: &mut BoundedCursor<'_>) {
+    let sender = fixed_keys(SENDER_SECRET);
+    let receiver = fixed_keys(RECEIVER_SECRET);
+    let clock = Arc::new(FixedClock(FIXED_TIMESTAMP));
+    let sender_sealer = NostrInboxSealer::new(Arc::new(sender.clone()), clock.clone());
+    let receiver_sealer = NostrInboxSealer::new(Arc::new(receiver.clone()), clock)
+        .with_welcome_wrap_key_source(retained_wrap_key_source());
+
+    let slot = WRAP_SLOTS[usize::from(cursor.take_u8()) % WRAP_SLOTS.len()];
+    let target = wrap_target(slot);
+
+    let welcome_len = cursor.take_len(4096).max(1);
+    let mut welcome_bytes = cursor.take_bytes(welcome_len);
+    if welcome_bytes.is_empty() {
+        welcome_bytes.push(0x42);
+    }
+
+    let ratchet_tree = cursor.take_bool().then(|| {
+        let blob_sha256 = cursor.take_exact::<32>();
+        let valid_locator = cursor.take_bool();
+        let locators = if valid_locator {
+            vec![
+                RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &blob_sha256)
+                    .expect("canonical blossom locator"),
+            ]
+        } else {
+            vec![RatchetTreeLocator {
+                kind: cursor.take_string(32),
+                value: cursor.take_string(96),
+            }]
+        };
+        RatchetTreeReference {
+            version: if valid_locator {
+                1
+            } else {
+                cursor.take_u8() % 3
+            },
+            blob_sha256,
+            blob_size: u32::from_be_bytes(cursor.take_exact::<4>()).max(1),
+            available_until: FIXED_TIMESTAMP.0 + 3_600,
+            locators,
+        }
+    });
+
+    let outbound = OutboundWelcome {
+        local_id: MessageId::new([0x09; 32]),
+        recipient: MemberId::new(receiver.public_key().to_bytes().to_vec()),
+        payload: EncryptedPayload {
+            ciphertext: welcome_bytes.clone(),
+            aad: Vec::new(),
+        },
+        metadata: Some(WelcomeMetadata {
+            key_package_event_id: MessageId::new([0x44; 32]),
+            key_package_ref: Some(target.key_package_ref.clone()),
+            relays: vec![TransportEndpoint("wss://relay.example".into())],
+            ratchet_tree_reference: ratchet_tree.clone(),
+            pq_wrap: Some(target.clone()),
+        }),
+    };
+
+    PEELER_RT.with(|rt| {
+        let rt = rt.borrow();
+        rt.block_on(async {
+            match sender_sealer.seal_welcome(&outbound).await {
+                Ok(sealed) => {
+                    assert_eq!(sealed.payload.len(), sealed_welcome_event_len(&outbound));
+                    // Wrong recipient sealer must fail closed.
+                    assert!(sender_sealer.open_account_gift_wrap(&sealed).await.is_err());
+                    let unsealed = receiver_sealer.unseal_with_provenance(&sealed).await;
+                    if slot.opens() {
+                        let (peeled, prov) =
+                            unsealed.expect("valid PQ Welcome sealed to retained key unseals");
+                        assert!(prov.is_some());
+                        assert_eq!(
+                            peeled.content,
+                            PeeledContent::Welcome {
+                                created_at: None,
+                                bytes: welcome_bytes,
+                                key_package_event_id: None,
+                                ratchet_tree_reference: ratchet_tree,
+                                key_package_ref: None,
+                                pq_welcome: Some(PqWelcomeProvenance {
+                                    delivery_kind: target.delivery_kind,
+                                    key_package_ref: target.key_package_ref,
+                                }),
+                            }
+                        );
+                    } else {
+                        assert!(
+                            matches!(unsealed, Err(PeelerError::NotAddressedToThisDevice)),
+                            "PQ Welcome sealed to expired or unretained key must fail as NotAddressedToThisDevice"
+                        );
+                    }
+                }
+                Err(_) => {
+                    // Invalid ratchet-tree references must fail closed without panicking.
+                }
+            }
+
+            // Adversarial kind-442 rumor (tagged or non-envelope payload) must fail closed.
+            let tags = if cursor.take_bool() {
+                vec![Tag::custom("e", [hex::encode([0x55_u8; 32])])]
+            } else {
+                Vec::new()
+            };
+            let rumor = EventBuilder::new(
+                Kind::Custom(KIND_MARMOT_PQ_WELCOME_RUMOR),
+                cursor.take_string(128),
+            )
+            .tags(tags)
+            .custom_created_at(NostrTimestamp::from_secs(FIXED_TIMESTAMP.0))
+            .finalize_unsigned(sender.public_key());
+            if let Ok(wrap) = gift_wrap_rumor(Arc::new(sender), receiver.public_key(), rumor).await
+                && let Ok(dto) = NostrTransportEvent::from_nostr_event(&wrap)
+                && let Ok(msg) = dto.to_transport_message()
+            {
+                assert!(
+                    receiver_sealer.unseal_with_provenance(&msg).await.is_err(),
+                    "malformed or tagged kind-442 PQ Welcome rumor must fail closed"
                 );
             }
         });

@@ -27,6 +27,7 @@ keyring-core.workspace = true
 marmot-account.workspace = true
 marmot-app = { workspace = true, features = ["test-support"] }
 marmot-markdown.workspace = true
+marmot-pairing.workspace = true
 marmot-uniffi = { workspace = true, features = ["test-support"] }
 nostr.workspace = true
 nostr-directory = { workspace = true, features = ["test-support"] }

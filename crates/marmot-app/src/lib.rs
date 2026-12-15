@@ -277,9 +277,20 @@ pub use client::{
     ExternalTreeInviteAcceptOutcome, ExternalTreeInviteHost, PendingExternalTreeInvite,
 };
 
+/// Post-quantum app wire parsers (`marmot-push-v2`, kind `478` PQ seed, and
+/// kind `473` `HistoryDelivery`). Exposed for `test-support` harnesses.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use client::account_pq_seed::{
+    SeedMessage as AccountPqSeedMessage, decode as decode_account_pq_seed,
+    encode as encode_account_pq_seed,
+};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use groups::decode_received_event;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use history_delivery::{DeliveredBundle, HistoryDelivery, MAX_HISTORY_DELIVERY_CONTENT_BYTES};
 /// Header checks that run on fetched image bytes before any tap: sticker and
 /// custom-emoji assets, and avatars. Exposed for the fuzz harness (mdk#4221).
 #[cfg(feature = "test-support")]
@@ -293,6 +304,14 @@ pub use media::attachment_type::{Sniffed, sniff, sniff_bytes};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use media::avatar::validate as validate_avatar_image;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use notifications::push_v2::{
+    GroupPushTokenRecordV2, PUSH_V2_MAX_NOTIFICATION_TRIGGER_B64_LEN,
+    PUSH_V2_MAX_NOTIFICATION_TRIGGER_BYTES, PushGossipActionV2, PushTokenRemovalRecordV2,
+    parse_encrypted_token_v2_header, parse_notification_trigger_parts_v2,
+    parse_notification_trigger_rumor_v2, parse_push_gossip_v2, parse_push_repair_ask_v2,
+};
 
 /// How many account read-state publishes the test oracle checked in this
 /// process (mdk#3273). The oracle runs only in marmot-app's own tests, so a
