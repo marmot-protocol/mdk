@@ -99,6 +99,25 @@ fn scheduled_workflows_collect_and_enforce_lane_observations() {
     }
     assert!(nightly.contains("timeout-minutes: 165"));
     assert!(hardening.contains("timeout-minutes: 360"));
+    let rolling_pq_job = nightly
+        .split_once("\n  rolling-upgrade-pq-containers:\n")
+        .expect("rolling-upgrade-pq-containers job")
+        .1
+        .split_once("\n  relay-runtime-offline-replay:\n")
+        .expect("relay-runtime-offline-replay job")
+        .0;
+    for contract in [
+        "observe-step",
+        "collect-observation",
+        "check-budget nightly",
+        "observed-usage.v1.json",
+        "budget-evaluation.v1.json",
+    ] {
+        assert!(
+            rolling_pq_job.contains(contract),
+            "rolling-upgrade-pq-containers must retain lane budget enforcement: {contract}"
+        );
+    }
     for (lane, job_timeout_minutes) in [
         (CampaignLaneV1::Nightly, 165),
         (CampaignLaneV1::WeeklyManual, 360),
@@ -316,15 +335,17 @@ fn nightly_cpu_budget_regression() {
 fn nightly_wall_clock_budget_regression() {
     let config = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly);
     // RC run 49603813408 passed all 725 cases but used 7,782s wall clock
-    // (7,018s excluding the split fast-image rolling-upgrade PQ container steps)
-    // against the former 7,200s cap. Keep roughly 20% headroom above 7,018s.
+    // against the former 7,200s cap. Subtracting the split fast-image
+    // rolling-upgrade PQ container steps leaves 7,018s across 724 cases; the
+    // remaining resource fields keep the full-run upper bounds from
+    // observed-usage.v1.json. Keep roughly 20% headroom above 7,018s.
     let observation = CampaignLaneObservationV1 {
         wall_clock_seconds: 7018,
         cpu_seconds: 12450,
         peak_rss_bytes: 3606953984,
         disk_bytes: 14831057974,
         artifact_bytes: 2090126,
-        executed_cases: 725,
+        executed_cases: 724,
         flaky_cases: 1,
         flake_retries: 1,
     };

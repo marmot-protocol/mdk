@@ -839,8 +839,27 @@ class RcReleasePolicyTests(unittest.TestCase):
         rolling_job = sim_doc["jobs"]["rolling-upgrade-pq-containers"]
         self.assertNotIn("needs", rolling_job)
         self.assertEqual(rolling_job["if"], "${{ !inputs.recovery_only }}")
+        step_timeouts = sum(
+            step["timeout-minutes"]
+            for step in rolling_job["steps"]
+            if "timeout-minutes" in step
+        )
+        self.assertGreaterEqual(
+            rolling_job["timeout-minutes"],
+            step_timeouts + 15,
+            "job timeout must leave setup/upload/alert headroom above timed steps",
+        )
         rolling_job_block = sim_blocks["rolling-upgrade-pq-containers"]
         self.assertIn("ref: ${{ inputs.source_sha }}", rolling_job_block)
+        for required_in_rolling in (
+            "cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked",
+            "cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked --no-run",
+            "collect-observation",
+            "check-budget nightly",
+            "observed-usage.v1.json",
+            "budget-evaluation.v1.json",
+        ):
+            self.assertIn(required_in_rolling, rolling_job_block)
         for expected in (
             "container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor",
             "--build-arg CARGO_FEATURES=test-policy-overrides",

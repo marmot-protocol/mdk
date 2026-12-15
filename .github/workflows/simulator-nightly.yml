@@ -235,9 +235,10 @@ jobs:
     name: Rolling-upgrade PQ container campaign
     if: ${{ !inputs.recovery_only }}
     runs-on: ubuntu-latest
-    # Above the step budgets (35 + 20) plus setup, evidence upload, and alert so
-    # a step timeout fails the job and files the issue instead of cancelling it.
-    timeout-minutes: 60
+    # Above the step budgets (30 + 30 + 15) plus setup, budget collection,
+    # evidence upload, and alert so a step timeout fails the job and files the
+    # issue instead of cancelling it.
+    timeout-minutes: 95
 
     steps:
       - name: Check out repository
@@ -276,8 +277,17 @@ jobs:
             "$CGKA_LANE_EVIDENCE_DIR/steps" \
             target/cgka-distributed-container-evidence
 
+      - name: Build host campaign runner and rolling-upgrade test binary
+        id: build_host
+        # Budget a cold compile (no Rust cache) separately from the cold Docker
+        # image build and container campaign execution steps.
+        timeout-minutes: 30
+        run: |
+          cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked
+          cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked --no-run
+
       - name: Build fast-maintenance distributed campaign image
-        timeout-minutes: 35
+        timeout-minutes: 30
         run: |
           cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
             observe-step \
@@ -288,7 +298,7 @@ jobs:
               -t marmot-conformance:local-fast .
 
       - name: Run rolling-upgrade PQ container campaign
-        timeout-minutes: 20
+        timeout-minutes: 15
         env:
           CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast
           CGKA_DISTRIBUTED_ARTIFACTS_DIR: ${{ github.workspace }}/target/cgka-distributed-container-evidence
@@ -300,6 +310,23 @@ jobs:
             -- cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked \
               --run-ignored ignored-only --no-tests fail \
               -E 'test(=container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor)'
+
+      - name: Collect rolling-upgrade PQ container observation
+        if: always() && steps.build_host.outcome == 'success'
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            collect-observation \
+            --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
+            --artifact-root target/cgka-distributed-container-evidence \
+            --disk-root target \
+            --output "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json"
+
+      - name: Enforce rolling-upgrade PQ container lane budget
+        if: always() && steps.build_host.outcome == 'success'
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            check-budget nightly "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \
+            --output "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json"
 
       - name: Upload rolling-upgrade PQ container evidence
         if: always()
