@@ -1,17 +1,8 @@
 {
   "schema_version": 1,
-  "state": "red",
-  "updated_at": "2026-12-15T04:08:06Z",
-  "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Tamarin proofs` (step `Verify pairing authentication and model controls`)",
-  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/49452237274",
-  "incidents": {
-    "hosted_canary": {
-      "source": "hosted_canary",
-      "tip_sha": "06a1dac781e9723896ae0f111311770a21c49648",
-      "started_at": 1797300975.1923256,
-      "reason": "2 consecutive red hosted_canary runs on unreproducible job `Full cross-platform CI (6 shards) / Tamarin proofs` (step `Verify pairing authentication and model controls`)",
-      "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/49452237274",
-      "culprit_sha": null
-    }
-  }
+  "state": "green",
+  "updated_at": "2026-12-15T05:23:02Z",
+  "reason": "hosted_canary recovered green on 2f5dcebf1",
+  "run_url": "https://github.com/marmot-protocol/mdk/actions/runs/49462388757",
+  "incidents": {}
 }
