@@ -48,7 +48,7 @@ jobs:
     name: Full simulator, campaigns, and vectors
     if: ${{ !inputs.recovery_only }}
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 165
 
     steps:
       - name: Check out repository
@@ -97,7 +97,7 @@ jobs:
       - name: Run nightly convergence lane
         id: convergence_lane
         continue-on-error: true
-        # Stay inside the 150-minute job budget with room for setup, the
+        # Stay inside the 165-minute job budget with room for setup, the
         # 15-minute capture and the always() steps. A job timeout cancels the
         # job, which skips the failure report below; a step timeout is a
         # failure outcome that the propagate step turns into a reported failure.
@@ -160,29 +160,6 @@ jobs:
             -- cargo nextest run -p convergence-campaign-runner --test campaign --locked \
               --run-ignored ignored-only --no-tests fail \
               -E 'test(=container_runtime::real_container_nodes_survive_network_shaping_and_reach_exact_state) | test(=container_runtime::four_party_cross_route_recovery_containers_match_unified_route) | test(=container_runtime::mixed_classical_and_pq_containers_converge_on_classical_under_faults_and_restart)'
-
-      - name: Build fast-maintenance distributed campaign image
-        run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
-            observe-step \
-            --name distributed-fast-image-build \
-            --output "$CGKA_LANE_EVIDENCE_DIR/steps/distributed-fast-image-build.json" \
-            -- docker build -f Dockerfile.convergence-campaign \
-              --build-arg CARGO_FEATURES=test-policy-overrides \
-              -t marmot-conformance:local-fast .
-
-      - name: Run rolling-upgrade PQ container campaign
-        env:
-          CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast
-          CGKA_DISTRIBUTED_ARTIFACTS_DIR: ${{ github.workspace }}/target/cgka-distributed-container-evidence
-        run: |
-          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
-            observe-step \
-            --name rolling-upgrade-pq-container-campaign \
-            --output "$CGKA_LANE_EVIDENCE_DIR/steps/rolling-upgrade-pq-container-campaign.json" \
-            -- cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked \
-              --run-ignored ignored-only --no-tests fail \
-              -E 'test(=container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor)'
 
       - name: Run encrypted file-backed vector report
         run: |
@@ -250,6 +227,129 @@ jobs:
             --repo "${{ github.repository }}" \
             --title "Simulator nightly failed (${run_date})" \
             --body "The simulator nightly failed. Run: ${RUN_URL}"
+
+  rolling-upgrade-pq-containers:
+    # Run the fast-maintenance rolling-upgrade PQ container campaign in parallel
+    # with the main nightly job so its second image build does not serialize
+    # against the nightly lane wall-clock budget.
+    name: Rolling-upgrade PQ container campaign
+    if: ${{ !inputs.recovery_only }}
+    runs-on: ubuntu-latest
+    # Above the step budgets (30 + 30 + 15) plus setup, budget collection,
+    # evidence upload, and alert so a step timeout fails the job and files the
+    # issue instead of cancelling it.
+    timeout-minutes: 95
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Install pinned Odin for legacy source (if required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/install-odin.sh ]]; then
+            destination="$RUNNER_TEMP/legacy-odin"
+            bash scripts/install-odin.sh "$destination"
+            echo "ODIN=$destination/odin" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Prepare private evidence roots
+        run: |
+          install -d -m 700 \
+            "$CGKA_LANE_EVIDENCE_DIR/steps" \
+            target/cgka-distributed-container-evidence
+
+      - name: Build host campaign runner and rolling-upgrade test binary
+        id: build_host
+        # Budget a cold compile (no Rust cache) separately from the cold Docker
+        # image build and container campaign execution steps.
+        timeout-minutes: 30
+        run: |
+          cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked
+          cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked --no-run
+
+      - name: Build fast-maintenance distributed campaign image
+        timeout-minutes: 30
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            observe-step \
+            --name distributed-fast-image-build \
+            --output "$CGKA_LANE_EVIDENCE_DIR/steps/distributed-fast-image-build.json" \
+            -- docker build -f Dockerfile.convergence-campaign \
+              --build-arg CARGO_FEATURES=test-policy-overrides \
+              -t marmot-conformance:local-fast .
+
+      - name: Run rolling-upgrade PQ container campaign
+        timeout-minutes: 15
+        env:
+          CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast
+          CGKA_DISTRIBUTED_ARTIFACTS_DIR: ${{ github.workspace }}/target/cgka-distributed-container-evidence
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            observe-step \
+            --name rolling-upgrade-pq-container-campaign \
+            --output "$CGKA_LANE_EVIDENCE_DIR/steps/rolling-upgrade-pq-container-campaign.json" \
+            -- cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked \
+              --run-ignored ignored-only --no-tests fail \
+              -E 'test(=container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor)'
+
+      - name: Collect rolling-upgrade PQ container observation
+        if: always() && steps.build_host.outcome == 'success'
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            collect-observation \
+            --step-dir "$CGKA_LANE_EVIDENCE_DIR/steps" \
+            --artifact-root target/cgka-distributed-container-evidence \
+            --disk-root target \
+            --output "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json"
+
+      - name: Enforce rolling-upgrade PQ container lane budget
+        if: always() && steps.build_host.outcome == 'success'
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            check-budget nightly "$CGKA_LANE_EVIDENCE_DIR/observed-usage.v1.json" \
+            --output "$CGKA_LANE_EVIDENCE_DIR/budget-evaluation.v1.json"
+
+      - name: Upload rolling-upgrade PQ container evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: cgka-rolling-upgrade-pq-container-evidence
+          path: |
+            target/cgka-distributed-container-evidence
+            target/cgka-nightly-lane-evidence
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Report scheduled rolling-upgrade PQ container failure
+        if: ${{ failure() && inputs.report_failure == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          run_date="$(date -u +%F)"
+          gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "Rolling-upgrade PQ container nightly failed (${run_date})" \
+            --body "The rolling-upgrade PQ container campaign failed. Run: ${RUN_URL}"
 
   relay-runtime-offline-replay:
     # The CI relay-runtime lane ignores this 1,600-message case
