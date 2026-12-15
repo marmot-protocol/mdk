@@ -183,12 +183,10 @@ up to twice, before it replies or sends, under the same server rules as the firs
 upload. The returned references, and a `send` message, then use the epoch current
 when the upload finished. When a ReInit replaced the group meanwhile and this
 device has joined the successor, that is the successor's current epoch, and the
-references and the message belong to the successor. Each re-upload asks the signer for a new Blossom
-authorization per attachment, and `processed_bytes` keeps its maximum meanwhile.
-A signer that does not answer an authorization fails the upload with
-`ExternalSignerUnanswered`. A commit still held in convergence when the upload
-finishes is not seen then; admission can apply it and reject the references in
-the same call.
+references and the message belong to the successor. Each re-upload uses a fresh
+Blossom upload key for each new ciphertext, and `processed_bytes` keeps its
+maximum meanwhile. A commit still held in convergence when the upload finishes
+is not seen then; admission can apply it and reject the references in the same call.
 
 Each uploaded attachment holds a staging row until a message admits it or the
 row expires after seven days, and an account with 256 such rows refuses further

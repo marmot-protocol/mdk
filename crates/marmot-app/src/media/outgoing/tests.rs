@@ -9,6 +9,7 @@ use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use media_store::memory::MemoryCatalog;
 use std::path::PathBuf;
+use transport_nostr_peeler::MarmotNostrSigner;
 
 fn store() -> (tempfile::TempDir, MemoryCatalog, MediaStore<MemoryCatalog>) {
     let directory = tempfile::tempdir().unwrap();
@@ -188,7 +189,10 @@ enum Reply {
 /// completely and its SHA-256 reported, so tests can prove identical retries.
 async fn scripted_upload_server(
     replies: Vec<Reply>,
-) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -225,7 +229,8 @@ async fn scripted_upload_server(
                 request.extend_from_slice(&buffer[..count]);
             }
             let hash = hex::encode(Sha256::digest(&request[end..end + size]));
-            let _ = bodies.send(hash.clone());
+            let author = crate::media::tests::blossom_upload_author(&headers, &server_url, &hash);
+            let _ = bodies.send((hash.clone(), author));
             let (status, body) = match reply {
                 Reply::Status(status) => (status, String::new()),
                 Reply::Descriptor => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "sha256": hash, "size": size}).to_string()),
@@ -247,25 +252,15 @@ async fn upload_with(
     sources: Vec<StagedSource>,
     control: Arc<MediaFileTransferControl>,
 ) -> Result<MediaUploadResult, AppError> {
-    upload_signed(
-        media,
-        servers,
-        sources,
-        control,
-        UploadRules::File,
-        &nostr::prelude::Keys::generate(),
-    )
-    .await
+    upload_with_rules(media, servers, sources, control, UploadRules::File).await
 }
 
-/// [`upload_with`] under `rules`, authorized by `signer`.
-async fn upload_signed(
+async fn upload_with_rules(
     media: &MediaStore<MemoryCatalog>,
     servers: &[String],
     sources: Vec<StagedSource>,
     control: Arc<MediaFileTransferControl>,
     rules: UploadRules,
-    signer: &dyn MarmotNostrSigner,
 ) -> Result<MediaUploadResult, AppError> {
     let allowed = ["blossom-v1".to_owned()];
     upload_staged(
@@ -274,7 +269,6 @@ async fn upload_signed(
         servers,
         42,
         &[7u8; 32],
-        signer,
         MediaOperationPolicy {
             version: EncryptedMediaVersion::V2,
             default_endpoints: &[],
@@ -287,122 +281,6 @@ async fn upload_signed(
         &crate::runtime::account_worker::WorkerTaskScope::new(),
     )
     .await
-}
-
-/// An account signer that takes a blocking thread to sign, as a host signer
-/// behind the UniFFI adapter does.
-#[derive(Debug)]
-struct BlockingSigner(nostr::prelude::Keys);
-
-impl MarmotNostrSigner for BlockingSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        MarmotNostrSigner::get_public_key(&self.0)
-    }
-
-    fn sign_event(
-        &self,
-        unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        let keys = self.0.clone();
-        Box::pin(async move {
-            let keys = tokio::task::spawn_blocking(move || keys)
-                .await
-                .map_err(|error| {
-                    transport_nostr_peeler::MarmotSignerError::from(error.to_string())
-                })?;
-            MarmotNostrSigner::sign_event(&keys, unsigned).await
-        })
-    }
-
-    fn nip04_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        MarmotNostrSigner::nip04_encrypt(&self.0, public_key, content)
-    }
-
-    fn nip04_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        MarmotNostrSigner::nip04_decrypt(&self.0, public_key, payload)
-    }
-
-    fn nip44_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        MarmotNostrSigner::nip44_encrypt(&self.0, public_key, content)
-    }
-
-    fn nip44_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        MarmotNostrSigner::nip44_decrypt(&self.0, public_key, payload)
-    }
-}
-
-/// A staged body starts streaming only after Blossom has resolved the host
-/// and signed. On a runtime with one blocking thread, a signer that needs that
-/// thread, as a host signer does, is never stuck behind a body producer that
-/// fills its channel and waits for a PUT that cannot start.
-#[test]
-fn a_staged_body_waits_for_its_signature_on_one_blocking_thread() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let directory = tempfile::tempdir().unwrap();
-        let (_store_dir, catalog, media) = store();
-        let (path, _) = generated_source(directory.path(), 8 * FILE_TRANSFER_BUFFER_BYTES);
-        let staged = stage_generated(&catalog, &media, &path, 0);
-        let (server, mut bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
-        let signer = BlockingSigner(nostr::prelude::Keys::generate());
-        let uploaded = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            upload_signed(
-                &media,
-                &[server],
-                vec![staged],
-                Arc::default(),
-                UploadRules::File,
-                &signer,
-            ),
-        )
-        .await
-        .expect("the signature is not stuck behind the body producer");
-        assert!(uploaded.is_ok(), "{:?}", uploaded.err());
-        assert!(bodies.try_recv().is_ok(), "the body reached the server");
-    });
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -431,11 +309,9 @@ async fn staged_upload_fails_over_413_then_500_then_succeeds_with_identical_ciph
         second.recv().await.unwrap(),
         third.recv().await.unwrap(),
     ];
-    assert!(
-        bodies
-            .iter()
-            .all(|hash| *hash == reference.ciphertext_sha256)
-    );
+    assert_eq!(bodies[0].0, reference.ciphertext_sha256);
+    assert_eq!(bodies[1], bodies[0]);
+    assert_eq!(bodies[2], bodies[0]);
     let digest = <[u8; 32]>::from(Sha256::digest(&plain));
     assert_eq!(reference.plaintext_sha256, hex::encode(digest));
     // The streamed body is exactly the in-memory cipher's wire bytes.
@@ -526,13 +402,12 @@ async fn byte_rules_accept_a_bare_descriptor_that_file_rules_refuse() {
     let (_store_dir, catalog, media) = store();
     let (path, _) = generated_source(directory.path(), 1024);
     let (bare, _a) = scripted_upload_server(vec![Reply::BareDescriptor]).await;
-    let refused = upload_signed(
+    let refused = upload_with_rules(
         &media,
         &[bare],
         vec![stage_generated(&catalog, &media, &path, 0)],
         Arc::default(),
         UploadRules::File,
-        &nostr::prelude::Keys::generate(),
     )
     .await
     .err()
@@ -542,13 +417,12 @@ async fn byte_rules_accept_a_bare_descriptor_that_file_rules_refuse() {
         "{refused:?}"
     );
     let (bare, _b) = scripted_upload_server(vec![Reply::BareDescriptor]).await;
-    let result = upload_signed(
+    let result = upload_with_rules(
         &media,
         std::slice::from_ref(&bare),
         vec![stage_generated(&catalog, &media, &path, 1)],
         Arc::default(),
         UploadRules::Bytes,
-        &nostr::prelude::Keys::generate(),
     )
     .await
     .unwrap();
@@ -651,97 +525,6 @@ impl MarmotNostrSigner for StubSigner {
         Result<String, transport_nostr_peeler::MarmotSignerError>,
     > {
         MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
-    }
-}
-
-/// A signer that never answers the Blossom authorization fails the upload as
-/// unanswered for its account after three minutes, not before, and the upload
-/// neither sends a body nor asks the signer again for the next server.
-#[tokio::test(start_paused = true)]
-async fn a_signer_that_never_answers_fails_the_upload_after_three_minutes() {
-    let directory = tempfile::tempdir().unwrap();
-    let (_store_dir, catalog, media) = store();
-    let (path, _) = generated_source(directory.path(), 1024);
-    let (first, mut first_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
-    let (second, mut second_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
-    let keys = nostr::prelude::Keys::generate();
-    let signer = StubSigner::new(&keys, None);
-    let started = tokio::time::Instant::now();
-    // Bounded so a missing signing deadline fails here instead of hanging.
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(400),
-        upload_signed(
-            &media,
-            &[first, second],
-            vec![stage_generated(&catalog, &media, &path, 0)],
-            Arc::default(),
-            UploadRules::File,
-            &signer,
-        ),
-    )
-    .await
-    .expect("the signing deadline ends the upload")
-    .err()
-    .unwrap();
-    assert_eq!(started.elapsed(), std::time::Duration::from_secs(180));
-    assert!(
-        matches!(&error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
-        "{error:?}"
-    );
-    assert_eq!(error.sync_error_class(), crate::SyncErrorClass::Timeout);
-    assert!(first_bodies.try_recv().is_err() && second_bodies.try_recv().is_err());
-    assert_eq!(signer.signs.load(std::sync::atomic::Ordering::SeqCst), 1);
-}
-
-/// A signer that never answered counts as unanswered: a NIP-46 request that
-/// timed out (through NIP-46's own signer error), a host adapter refusing a
-/// signature, or a host callback that returned `ExternalSignerUnanswered`
-/// fails the upload as unanswered for its account after that one request,
-/// without asking the signer again for the next server or sending a body.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unanswered_signer_stops_the_upload_without_asking_the_next_server() {
-    // A NIP-46 timeout, the UniFFI adapter's refusal, and a host callback that
-    // returned `ExternalSignerUnanswered` itself, as the adapter reports each.
-    let refusals = [
-        crate::nip46::Nip46Error::Timeout.signer_error().to_string(),
-        format!(
-            "external signer has not returned from earlier requests: {}",
-            crate::EXTERNAL_SIGNER_UNANSWERED
-        ),
-        format!(
-            "external signer did not answer for account host: {}",
-            crate::EXTERNAL_SIGNER_UNANSWERED
-        ),
-    ];
-    for refusal in refusals {
-        let directory = tempfile::tempdir().unwrap();
-        let (_store_dir, catalog, media) = store();
-        let (path, _) = generated_source(directory.path(), 1024);
-        let (first, mut first_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
-        let (second, mut second_bodies) = scripted_upload_server(vec![Reply::Descriptor]).await;
-        let keys = nostr::prelude::Keys::generate();
-        let signer = StubSigner::new(&keys, Some(refusal.clone()));
-        let error = upload_signed(
-            &media,
-            &[first, second],
-            vec![stage_generated(&catalog, &media, &path, 0)],
-            Arc::default(),
-            UploadRules::File,
-            &signer,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(
-            matches!(&error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
-            "{refusal}: {error:?}"
-        );
-        assert_eq!(
-            signer.signs.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "{refusal}"
-        );
-        assert!(first_bodies.try_recv().is_err() && second_bodies.try_recv().is_err());
     }
 }
 

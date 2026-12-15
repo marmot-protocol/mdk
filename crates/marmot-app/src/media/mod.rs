@@ -768,7 +768,6 @@ pub(crate) async fn upload_encrypted_media(
     request: MediaUploadRequest,
     source_epoch: u64,
     media_secret: &[u8],
-    signer: &dyn MarmotNostrSigner,
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
 ) -> Result<MediaUploadResult, AppError> {
@@ -786,7 +785,6 @@ pub(crate) async fn upload_encrypted_media(
                 attachment,
                 source_epoch,
                 media_secret,
-                signer,
                 &upload_servers,
                 policy,
                 transport,
@@ -850,7 +848,6 @@ async fn upload_encrypted_media_attachment(
     request: MediaUploadAttachmentRequest,
     source_epoch: u64,
     media_secret: &[u8],
-    signer: &dyn MarmotNostrSigner,
     upload_servers: &[String],
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
@@ -894,7 +891,6 @@ async fn upload_encrypted_media_attachment(
         upload_servers,
         Bytes::from(encrypted),
         &ciphertext_sha256,
-        signer,
         transport,
     )
     .await?;
@@ -943,9 +939,10 @@ async fn upload_blossom_blob_with_fallback(
     servers: &[String],
     encrypted: Bytes,
     encrypted_hash_hex: &str,
-    signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
 ) -> Result<String, AppError> {
+    // One identity for this ciphertext, independent of the sending account.
+    let upload_keys = nostr::prelude::Keys::generate();
     let mut failures = Vec::new();
     let mut timed_out = false;
     for (idx, server) in servers.iter().enumerate() {
@@ -953,13 +950,12 @@ async fn upload_blossom_blob_with_fallback(
             server,
             encrypted.clone(),
             encrypted_hash_hex,
-            signer,
+            &upload_keys,
             transport,
         )
         .await
         {
             Ok(url) => return Ok(url),
-            Err(err) if err.stops_server_fallback() => return Err(err),
             Err(err) => {
                 timed_out |= matches!(err, AppError::MediaUploadTimedOut);
                 failures.push(format!(

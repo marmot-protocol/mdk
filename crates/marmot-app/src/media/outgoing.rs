@@ -19,7 +19,6 @@ use media_store::{
 use openssl::symm::{Cipher, Crypter, Mode};
 use sha2::{Digest, Sha256};
 use storage_sqlite::{AttachmentUploadOwner, SqliteAccountStorage};
-use transport_nostr_peeler::MarmotNostrSigner;
 use zeroize::Zeroizing;
 
 use super::blossom::{FileUploadBody, FileUploadStream};
@@ -443,10 +442,8 @@ fn ciphertext_digest<C: MediaCatalog>(
 /// The second pass, once per server attempt: the wire ciphertext streamed
 /// from the staged file by a blocking task, through a small bounded channel.
 /// A ciphertext that differs from the first pass ends the stream with an
-/// error before its last chunk. The task starts on the body's first read,
-/// once Blossom has resolved the host and signed: a producer that filled its
-/// channel holds a blocking thread, and a host signer behind the UniFFI
-/// adapter signs on the same pool.
+/// error before its last chunk. The task starts on the body's first read so
+/// a failed dial does not occupy a blocking thread for an unread body.
 fn stream_staged<C: MediaCatalog + 'static>(
     media: MediaStore<C>,
     file: FileId,
@@ -540,7 +537,6 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
     servers: &[String],
     source_epoch: u64,
     media_secret: &[u8],
-    signer: &dyn MarmotNostrSigner,
     policy: MediaOperationPolicy<'_>,
     transport: &BlossomHttpTransport,
     control: Arc<MediaFileTransferControl>,
@@ -595,6 +591,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                 ))
             }),
         };
+        let upload_keys = nostr::prelude::Keys::generate();
         let mut failures = Vec::new();
         let mut uploaded = None;
         let mut timed_out = false;
@@ -603,7 +600,7 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
             match super::blossom::upload_blossom_file(
                 server,
                 &body,
-                signer,
+                &upload_keys,
                 transport,
                 control.clone(),
                 rules,
@@ -614,7 +611,6 @@ pub(crate) async fn upload_staged<C: MediaCatalog + 'static>(
                     uploaded = Some(url);
                     break;
                 }
-                Err(error) if error.stops_server_fallback() => return Err(error),
                 Err(error) => {
                     control.check()?;
                     timed_out |= matches!(error, AppError::MediaUploadTimedOut);

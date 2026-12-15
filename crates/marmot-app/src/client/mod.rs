@@ -31,7 +31,6 @@ use rand::rngs::OsRng;
 use storage_sqlite::{
     PreparedGroupImageUploadRecord, PreparedGroupImageUploadState, PreparedGroupImageUploadStatus,
 };
-use transport_nostr_peeler::MarmotNostrSigner;
 use zeroize::Zeroizing;
 
 use crate::groups::{
@@ -320,7 +319,6 @@ pub(crate) struct EncryptedMediaUploadHttp {
     source_epoch: u64,
     source_epoch_identity: String,
     media_secret: SecretBytes,
-    nostr_signer: Arc<dyn MarmotNostrSigner>,
     version: EncryptedMediaVersion,
     default_endpoints: Vec<AppBlobEndpoint>,
     allowed_locator_kinds: Vec<String>,
@@ -495,7 +493,6 @@ impl EncryptedMediaUploadHttp {
                     &servers,
                     self.source_epoch,
                     self.media_secret.as_ref(),
-                    self.nostr_signer.as_ref(),
                     policy,
                     &self.transport,
                     control,
@@ -547,7 +544,6 @@ impl EncryptedMediaUploadHttp {
                     request,
                     self.source_epoch,
                     self.media_secret.as_ref(),
-                    self.nostr_signer.as_ref(),
                     policy,
                     &self.transport,
                 )
@@ -656,7 +652,6 @@ pub(crate) struct StagedReupload {
     source_epoch: u64,
     source_epoch_identity: String,
     media_secret: SecretBytes,
-    nostr_signer: Arc<dyn MarmotNostrSigner>,
     version: EncryptedMediaVersion,
     default_endpoints: Vec<AppBlobEndpoint>,
     allowed_locator_kinds: Vec<String>,
@@ -789,7 +784,6 @@ impl StagedReupload {
             &servers,
             self.source_epoch,
             self.media_secret.as_ref(),
-            self.nostr_signer.as_ref(),
             policy,
             &self.transport,
             control,
@@ -7653,8 +7647,6 @@ impl AppClient {
         // No await or engine mutation separates these reads on the worker.
         // Both methods include a pending commit's epoch, if one exists.
         let source_pin = self.runtime.epoch_pin(group_id)?;
-        let account = self.app.account_home().account(&self.state.label)?;
-        let signer = self.app.account_signer_for_summary(&account)?;
         crate::messages::validate_message_tags(request.tags())?;
         let message_tags = request.tags().to_vec();
         let should_send = request.send();
@@ -7679,7 +7671,6 @@ impl AppClient {
                 source_epoch,
                 source_epoch_identity: hex::encode(source_pin.identity),
                 media_secret: media_secret.clone(),
-                nostr_signer: signer.as_nostr_signer(),
                 version: policy.version,
                 default_endpoints,
                 allowed_locator_kinds: policy.allowed_locator_kinds,
@@ -7822,8 +7813,6 @@ impl AppClient {
         let (source_epoch, media_secret) = self.encrypted_media_secret(&group_id)?;
         // As in prepare: no await or engine mutation separates these reads.
         let source_pin = self.runtime.epoch_pin(&group_id)?;
-        let account = self.app.account_home().account(&self.state.label)?;
-        let signer = self.app.account_signer_for_summary(&account)?;
         let storage = self.app.account_storage(&self.state.label)?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
         finish.group_id = group_id.clone();
@@ -7842,7 +7831,6 @@ impl AppClient {
             source_epoch,
             source_epoch_identity: hex::encode(source_pin.identity),
             media_secret,
-            nostr_signer: signer.as_nostr_signer(),
             version: policy.version,
             default_endpoints,
             allowed_locator_kinds: policy.allowed_locator_kinds,

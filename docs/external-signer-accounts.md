@@ -253,9 +253,13 @@ Clients should expect signer callbacks during:
 - NIP-42 relay authentication and any Nostr transport event publish (`signEvent`)
 - relay-list, KeyPackage, user metadata, and follow-list publication (`signEvent`)
 - push registration/removal owner proofs and notification triggers (`signEvent`)
-- Blossom/media upload authorization events (`signEvent`)
+- Blossom authorization for public profile image uploads, history bundle uploads,
+  and backup blob uploads and deletions (`signEvent`)
 - welcome wrapping/decryption or other encrypted app-data paths that require
   Nostr encryption/decryption (`nip44Encrypt` / `nip44Decrypt`)
+
+Encrypted chat attachment uploads use a fresh upload key per encrypted blob
+and do not ask the account signer to authorize the upload.
 
 The exact number of prompts depends on the platform signer. For Amber-like
 signers, clients should use the signer's permission/remember model where

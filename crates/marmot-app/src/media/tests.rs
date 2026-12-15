@@ -658,14 +658,58 @@ fn spawn_roundtrip_blob_server() -> (String, mpsc::Receiver<(u64, String)>) {
     (format!("http://{addr}"), rx)
 }
 
-fn spawn_hashing_upload_response(response: Vec<u8>) -> (String, mpsc::Receiver<(u64, String)>) {
+pub(crate) fn blossom_upload_author(
+    headers: &str,
+    server: &str,
+    hash: &str,
+) -> nostr::prelude::PublicKey {
+    use base64::Engine as _;
+    let token = headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.trim().strip_prefix("Nostr "))
+        .expect("signed Blossom authorization");
+    let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .unwrap();
+    let event: nostr::prelude::Event = serde_json::from_slice(&json).unwrap();
+    event.verify().unwrap();
+    assert_eq!(event.kind.as_u16(), 24242);
+    let server = url::Url::parse(server).unwrap();
+    for (tag, expected) in [
+        ("t", "upload"),
+        ("x", hash),
+        ("server", server.host_str().unwrap()),
+    ] {
+        assert!(
+            event
+                .tags
+                .iter()
+                .any(|item| item.as_slice() == [tag, expected]),
+            "missing signed {tag} scope"
+        );
+    }
+    event.pubkey
+}
+
+fn spawn_hashing_upload_response(
+    host: &str,
+    response: Vec<u8>,
+) -> (
+    String,
+    mpsc::Receiver<(u64, String, nostr::prelude::PublicKey)>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind upload test server");
     let addr = listener.local_addr().expect("upload test server addr");
+    let url = format!("http://{host}:{}", addr.port());
+    let server_url = url.clone();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept upload");
         let mut stream = BufReader::new(stream);
         let mut content_length = None;
+        let mut headers = String::new();
         loop {
             let mut line = String::new();
             stream.read_line(&mut line).expect("read upload header");
@@ -678,6 +722,7 @@ fn spawn_hashing_upload_response(response: Vec<u8>) -> (String, mpsc::Receiver<(
             {
                 content_length = Some(value.trim().parse::<u64>().expect("content length"));
             }
+            headers.push_str(&line);
         }
         let content_length = content_length.expect("upload content length header");
         let mut remaining = content_length;
@@ -695,10 +740,12 @@ fn spawn_hashing_upload_response(response: Vec<u8>) -> (String, mpsc::Receiver<(
             .get_mut()
             .write_all(&response)
             .expect("write upload response");
-        tx.send((content_length, hex::encode(hash.finalize())))
+        let hash = hex::encode(hash.finalize());
+        let author = blossom_upload_author(&headers, &server_url, &hash);
+        tx.send((content_length, hash, author))
             .expect("report upload body");
     });
-    (format!("http://{addr}"), rx)
+    (url, rx)
 }
 
 #[derive(Clone, Copy)]
@@ -861,13 +908,11 @@ async fn upload_encrypted_media_falls_back_to_second_blossom_endpoint() {
     ];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let result = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -887,73 +932,77 @@ async fn upload_encrypted_media_falls_back_to_second_blossom_endpoint() {
     );
 }
 
-/// A signer that did not answer stops a byte upload and a history upload at
-/// their first server with `ExternalSignerUnanswered`, after one signing
-/// request each, instead of asking the signer again for the next server.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unanswered_signer_stops_byte_and_history_upload_fallback() {
-    let servers = [
-        spawn_http_response(http_json_response("{}")),
-        spawn_http_response(http_json_response("{}")),
+/// History still uses the account's signer. A refusal, signer timeout or
+/// expired signing deadline must not ask it again at the next server.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_signer_stops_history_upload_fallback() {
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let servers =
+        [&first, &second].map(|server| format!("http://{}", server.local_addr().unwrap()));
+    let keys = nostr::prelude::Keys::generate();
+    let refusals = [
+        None,
+        Some(crate::nip46::Nip46Error::Timeout.signer_error().to_string()),
+        Some(format!(
+            "host refused Blossom authorization: {}",
+            crate::EXTERNAL_SIGNER_UNANSWERED
+        )),
     ];
-    let endpoints = servers.clone().map(blossom_endpoint);
-    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
-    let secret = media_secret();
-    let keys = signing_keys();
-    let unanswered = |error: &AppError| matches!(error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex());
-    let timed_out = || Some(crate::nip46::Nip46Error::Timeout.signer_error().to_string());
-    let signer = crate::media::outgoing::tests::StubSigner::new(&keys, timed_out());
-    let error = upload_encrypted_media(
-        media_upload_request(None),
-        42,
-        &secret,
-        &signer,
-        operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert!(unanswered(&error), "{error:?}");
-    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
-
-    let signer = crate::media::outgoing::tests::StubSigner::new(&keys, timed_out());
-    let error = upload_history_blob(
-        &servers,
-        bytes::Bytes::from_static(b"history"),
-        &hex::encode([7u8; 32]),
-        &signer,
-        &BlossomHttpTransport::new(true),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert!(unanswered(&error), "{error:?}");
-    assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+    for refusal in refusals {
+        let never_answered = refusal.is_none();
+        let signer = crate::media::outgoing::tests::StubSigner::new(&keys, refusal);
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(400),
+            upload_history_blob(
+                &servers,
+                bytes::Bytes::from_static(b"history"),
+                &hex::encode([7u8; 32]),
+                &signer,
+                &BlossomHttpTransport::new(true),
+            ),
+        )
+        .await
+        .expect("the signing deadline ends the upload")
+        .unwrap_err();
+        assert!(
+            matches!(&error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
+            "{error:?}"
+        );
+        if never_answered {
+            assert_eq!(started.elapsed(), Duration::from_secs(180));
+        }
+        assert_eq!(error.sync_error_class(), crate::SyncErrorClass::Timeout);
+        assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blossom_fallback_reuses_the_identical_encrypted_body() {
     let (failing, first_body) =
-        spawn_hashing_upload_response(http_status_response(500, "Internal Server Error"));
-    let (succeeding, second_body) = spawn_hashing_upload_response(http_json_response("{}"));
+        spawn_hashing_upload_response("127.0.0.1", http_status_response(401, "Unauthorized"));
+    let (succeeding, second_body) =
+        spawn_hashing_upload_response("localhost", http_json_response("{}"));
     let endpoints = [blossom_endpoint(failing), blossom_endpoint(succeeding)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
     .await
     .expect("second Blossom endpoint should accept the retry body");
 
-    assert_eq!(first_body.recv().unwrap(), second_body.recv().unwrap());
+    assert_eq!(
+        first_body.recv().unwrap(),
+        second_body.recv().unwrap(),
+        "an auth rejection tries the next server with the same ciphertext and upload key"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1004,7 +1053,6 @@ async fn encrypted_media_round_trip_crosses_the_previous_64_mib_limit() {
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
     let plaintext_len = 64 * 1024 * 1024 + 1;
     let request = MediaUploadRequest {
         message_tags: Vec::new(),
@@ -1024,7 +1072,6 @@ async fn encrypted_media_round_trip_crosses_the_previous_64_mib_limit() {
         request,
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1060,7 +1107,6 @@ async fn encrypted_media_download_records_network_integrity_and_crypto_phases() 
         media_upload_request(None),
         42,
         &secret,
-        &signing_keys(),
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1111,7 +1157,6 @@ async fn an_imported_file_key_opens_the_download_without_the_epoch_secret() {
         media_upload_request(None),
         42,
         &secret,
-        &signing_keys(),
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1155,7 +1200,6 @@ async fn encrypted_media_v2_upload_emits_v2_and_fresh_nonces() {
     let endpoints = [blossom_endpoint(server)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
     let mut request = media_upload_request(None);
     request.attachments[0].file_name = " Diagram.PNG ".to_owned();
     request.attachments[0].media_type = " IMAGE/JPG ; charset=utf-8".to_owned();
@@ -1164,7 +1208,6 @@ async fn encrypted_media_v2_upload_emits_v2_and_fresh_nonces() {
         request.clone(),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1174,7 +1217,6 @@ async fn encrypted_media_v2_upload_emits_v2_and_fresh_nonces() {
         request,
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -1465,13 +1507,11 @@ async fn upload_encrypted_media_reports_all_blossom_endpoint_failures() {
         blossom_endpoint(second.clone()),
     ];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let err = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1503,13 +1543,11 @@ async fn upload_encrypted_media_preserves_privacy_safe_blossom_rejection_reason(
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1536,13 +1574,11 @@ async fn upload_encrypted_media_drops_sensitive_blossom_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1569,13 +1605,11 @@ async fn upload_encrypted_media_drops_punctuated_hash_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1600,13 +1634,11 @@ async fn upload_encrypted_media_drops_uuid_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1628,13 +1660,11 @@ async fn upload_encrypted_media_drops_non_http_url_scheme_rejection_reason() {
     ));
     let endpoints = [blossom_endpoint(rejecting)];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let error = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -1672,13 +1702,11 @@ async fn explicit_blossom_server_override_skips_default_endpoint_failover() {
     let default_server = spawn_http_response(http_json_response("{}"));
     let endpoints = [blossom_endpoint(default_server.clone())];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let err = upload_encrypted_media(
         media_upload_request(Some(override_server.clone())),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &[], true),
         &BlossomHttpTransport::new(true),
     )
@@ -3444,7 +3472,6 @@ async fn decryption_failure_is_a_download_failure_not_a_reference_error() {
         media_upload_request(None),
         42,
         &secret,
-        &signing_keys(),
         operation_policy(EncryptedMediaVersion::V2, &endpoints, &allowed, true),
         &BlossomHttpTransport::new(true),
     )
@@ -4010,14 +4037,12 @@ async fn blossom_upload_dns_lookup_times_out_at_startup_bound() {
         BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let started = tokio::time::Instant::now();
     let error = upload_encrypted_media(
         media_upload_request(Some("http://localhost:9".to_owned())),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
         &transport,
     )
@@ -4049,7 +4074,6 @@ async fn blossom_concurrent_same_origin_uploads_all_fail_within_one_startup_boun
         BlossomHttpTransport::for_test_with_resolver(true, Duration::from_secs(60), bound, never);
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let started = tokio::time::Instant::now();
     let results = futures::future::join_all((0..4).map(|_| {
@@ -4057,7 +4081,6 @@ async fn blossom_concurrent_same_origin_uploads_all_fail_within_one_startup_boun
             media_upload_request(Some("http://localhost:9".to_owned())),
             42,
             &secret,
-            &keys,
             operation_policy(EncryptedMediaVersion::V1, &[], &allowed, true),
             &transport,
         )
@@ -4085,7 +4108,7 @@ async fn blossom_concurrent_same_origin_uploads_all_fail_within_one_startup_boun
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blossom_upload_fails_over_past_stalled_dns_host() {
-    let (succeeding, _body) = spawn_hashing_upload_response(http_json_response("{}"));
+    let (succeeding, _body) = spawn_hashing_upload_response("127.0.0.1", http_json_response("{}"));
     let stalled_lookups = Arc::new(AtomicUsize::new(0));
     let resolver_lookups = Arc::clone(&stalled_lookups);
     let resolver: super::blossom::DnsResolver = Arc::new(move |domain, _port| {
@@ -4105,13 +4128,11 @@ async fn blossom_upload_fails_over_past_stalled_dns_host() {
     ];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let result = upload_encrypted_media(
         media_upload_request(None),
         42,
         &secret,
-        &keys,
         operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
         &transport,
     )
@@ -4190,7 +4211,6 @@ async fn blossom_concurrent_same_origin_uploads_both_fall_back_within_one_startu
     ];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
 
     let started = tokio::time::Instant::now();
     let (first, second) = tokio::join!(
@@ -4198,7 +4218,6 @@ async fn blossom_concurrent_same_origin_uploads_both_fall_back_within_one_startu
             media_upload_request(None),
             42,
             &secret,
-            &keys,
             operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
             &transport,
         ),
@@ -4206,7 +4225,6 @@ async fn blossom_concurrent_same_origin_uploads_both_fall_back_within_one_startu
             media_upload_request(None),
             42,
             &secret,
-            &keys,
             operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
             &transport,
         ),
@@ -4348,11 +4366,7 @@ async fn profile_dns_pool_exhaustion_does_not_block_blossom_lookups() {
         super::BoundedDnsLookupPool::blossom_and_profile_pools_are_distinct(),
         "production Blossom and profile-image DNS lookups must use separate bounded pools"
     );
-    let (succeeding, _body) = spawn_hashing_upload_response(http_json_response("{}"));
-    let server_port = reqwest::Url::parse(&succeeding)
-        .expect("fallback server URL")
-        .port_or_known_default()
-        .expect("fallback server port");
+    let (succeeding, _body) = spawn_hashing_upload_response("localhost", http_json_response("{}"));
 
     let (profile_entered_tx, profile_entered_rx) = tokio::sync::oneshot::channel::<()>();
     let profile_entered_tx = Arc::new(std::sync::Mutex::new(Some(profile_entered_tx)));
@@ -4400,17 +4414,15 @@ async fn profile_dns_pool_exhaustion_does_not_block_blossom_lookups() {
 
     // While the profile DNS pool has zero free permits, a Blossom upload that
     // requires DNS resolution must still succeed immediately on its own pool.
-    let endpoints = [blossom_endpoint(format!("http://localhost:{server_port}"))];
+    let endpoints = [blossom_endpoint(succeeding)];
     let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
     let secret = media_secret();
-    let keys = signing_keys();
     let uploaded = tokio::time::timeout(
         Duration::from_secs(5),
         upload_encrypted_media(
             media_upload_request(None),
             42,
             &secret,
-            &keys,
             operation_policy(EncryptedMediaVersion::V1, &endpoints, &allowed, true),
             &transport,
         ),
