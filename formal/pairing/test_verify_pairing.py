@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,7 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
-from verify_pairing import check, mutations
+from verify_pairing import check, main, mutations
 
 
 COUNTER_PREAMBLE = """\
@@ -222,6 +224,93 @@ class PairingModelAndMutationsContract(unittest.TestCase):
             with self.subTest(label):
                 self.assertIn(target_lemma, lemmas)
                 self.assertNotEqual(mutant, model_source)
+
+    def test_main_verifies_baseline_in_single_pass_then_runs_all_controls(self):
+        pairing_dir = Path(__file__).resolve().parent
+        model_source = (pairing_dir / "device_pairing_v1.spthy").read_text()
+        lemmas = re.findall(r"^lemma\s+(\w+)(?:\s*\[[^\]]+\])?:", model_source, re.M)
+        controls = mutations(model_source)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            invocations = root / "invocations.jsonl"
+            prover = root / "fake-tamarin"
+            prover.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, re, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']:\n"
+                "    print('tamarin-prover 1.12.0')\n"
+                "    sys.exit(0)\n"
+                "with pathlib.Path(os.environ['INVOCATIONS_FILE']).open('a') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "model = pathlib.Path(args[0]).read_text()\n"
+                "prove_arg = next(a for a in args if a.startswith('--prove'))\n"
+                "print('summary of summaries:')\n"
+                "if prove_arg == '--prove':\n"
+                "    for name in re.findall(r'^lemma\\s+(\\w+)', model, re.M):\n"
+                "        print(f'  {name} (all-traces): verified (2 steps)')\n"
+                "else:\n"
+                "    target = prove_arg.split('=', 1)[1]\n"
+                "    print(f'  {target} (all-traces): falsified - found trace (4 steps)')\n"
+            )
+            prover.chmod(0o700)
+            out_dir = root / "out"
+            with (
+                patch.dict(os.environ, {"INVOCATIONS_FILE": str(invocations)}),
+                patch("sys.argv", ["verify_pairing.py", "--out", str(out_dir), "--tamarin", str(prover)]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = main()
+
+            self.assertEqual(rc, 0)
+            recorded = [json.loads(line) for line in invocations.read_text().splitlines()]
+            # One single-pass --prove for baseline plus one targeted --prove=<lemma> per control.
+            self.assertEqual(len(recorded), 1 + len(controls))
+            self.assertIn("--prove", recorded[0])
+            for call_args, (_, _, target_lemma) in zip(recorded[1:], controls):
+                self.assertIn(f"--prove={target_lemma}", call_args)
+
+            reports = list(out_dir.glob("*/report.json"))
+            self.assertEqual(len(reports), 1)
+            report = json.loads(reports[0].read_text())
+            self.assertTrue(report["passed"])
+            self.assertEqual(set(report["results"]["baseline"]["outcomes"].keys()), set(lemmas))
+            self.assertEqual(len(report["results"]), 1 + len(controls))
+
+    def test_main_fails_closed_when_single_pass_baseline_omits_a_lemma(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            invocations = root / "invocations.jsonl"
+            prover = root / "fake-tamarin"
+            prover.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, re, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']:\n"
+                "    print('tamarin-prover 1.12.0')\n"
+                "    sys.exit(0)\n"
+                "with pathlib.Path(os.environ['INVOCATIONS_FILE']).open('a') as f:\n"
+                "    f.write(json.dumps(args) + '\\n')\n"
+                "model = pathlib.Path(args[0]).read_text()\n"
+                "names = re.findall(r'^lemma\\s+(\\w+)', model, re.M)\n"
+                "print('summary of summaries:')\n"
+                "for name in names[:-1]:\n"
+                "    print(f'  {name} (all-traces): verified (2 steps)')\n"
+            )
+            prover.chmod(0o700)
+            out_dir = root / "out"
+            with (
+                patch.dict(os.environ, {"INVOCATIONS_FILE": str(invocations)}),
+                patch("sys.argv", ["verify_pairing.py", "--out", str(out_dir), "--tamarin", str(prover)]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = main()
+
+            self.assertEqual(rc, 1)
+            recorded = [json.loads(line) for line in invocations.read_text().splitlines()]
+            # Controls must not run when baseline fails.
+            self.assertEqual(len(recorded), 1)
 
 
 if __name__ == "__main__":
