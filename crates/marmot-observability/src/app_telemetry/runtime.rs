@@ -9,18 +9,18 @@ use super::*;
 const TRACKED_STARTS: usize = 64;
 
 macro_rules! operations {
-    ($($variant:ident => $name:literal),+ $(,)?) => {
+    ($($(#[$attr:meta])* $variant:ident => $name:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum RuntimePerformanceOperation { $($variant),+ }
+        pub enum RuntimePerformanceOperation { $($(#[$attr])* $variant),+ }
         impl RuntimePerformanceOperation {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub const ALL: &'static [Self] = &[$($(#[$attr])* Self::$variant),+];
             pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $name),+ }
+                match self { $($(#[$attr])* Self::$variant => $name),+ }
             }
             #[cfg(feature = "app-performance-telemetry")]
             pub(crate) const fn metric_names(self) -> [&'static str; 11] {
-                match self { $(Self::$variant => [
+                match self { $($(#[$attr])* Self::$variant => [
                     concat!("app_runtime_", $name, "_started"),
                     concat!("app_runtime_", $name, "_completed"),
                     concat!("app_runtime_", $name, "_successes"),
@@ -257,6 +257,10 @@ operations! {
     HostLinuxVaultCreate => "host_linux_vault_create",
     HostLinuxVaultPersist => "host_linux_vault_persist",
     HostSettingsSave => "host_settings_save",
+    #[cfg(any(test, feature = "test-support"))]
+    ForgetAdmissionToEngine => "forget_admission_to_engine",
+    #[cfg(any(test, feature = "test-support"))]
+    ForgetEngine => "forget_engine",
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

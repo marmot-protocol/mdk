@@ -569,6 +569,10 @@ impl SharedHostQueue {
             drop(permit);
             return Err(Box::new(command));
         }
+        #[cfg(test)]
+        if let AccountWorkerCommand::ForgetGroupLocal { group_id, .. } = &command {
+            super::isolation_tests::admitted(group_id);
+        }
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1);
         let queued = QueuedCommand { command, wait, seq };
