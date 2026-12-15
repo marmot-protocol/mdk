@@ -9513,7 +9513,7 @@ mod tests {
                     .stored
                     .values()
                     .flat_map(|relays| relays.values())
-                    .map(|stored| stored.events)
+                    .map(|stored| stored.tally().events)
                     .sum::<usize>(),
                 3
             );
@@ -9543,8 +9543,9 @@ mod tests {
                     .stored
                     .values()
                     .flat_map(|relays| relays.values())
-                    .filter(|stored| stored.events > 0)
-                    .all(|stored| stored.oldest == Some(event.created_at.as_secs()))
+                    .map(|stored| stored.tally())
+                    .filter(|tally| tally.events > 0)
+                    .all(|tally| tally.oldest == Some(event.created_at.as_secs()))
             );
         }
         for notification in deferred {
@@ -9632,7 +9633,8 @@ mod tests {
                     .stored
                     .values()
                     .flat_map(|relays| relays.values())
-                    .all(|stored| stored.events == 0 && stored.oldest.is_none())
+                    .map(|stored| stored.tally())
+                    .all(|tally| tally.events == 0 && tally.oldest.is_none())
             );
         }
         sdk.client().shutdown().await;

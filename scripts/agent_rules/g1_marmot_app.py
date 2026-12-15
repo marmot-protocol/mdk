@@ -12,7 +12,7 @@
   reach an app artifact: they are enabled only from dev-dependencies, a test
   harness crate, or a `test-*` feature that no `default` reaches.
 - marmot-app-cursor-seal: the checkpointed transport cursor moves only through
-  `AppClient::seal_transport_cursor` / `abandon_transport_cursor`.
+  `AppClient::seal_transport_cursor` / `finish_transport_cursor`.
 - marmot-app-read-classes-doc: the "Host read classes" table in
   docs/marmot-architecture/runtime-latency-telemetry.md lists every
   `AccountManager` read in `runtime/commands.rs` under its `ReadClass`, and
@@ -175,7 +175,7 @@ def check_test_features(root: Path) -> list[str]:
 # --- marmot-app-cursor-seal -------------------------------------------------
 
 CURSOR_WRITE = re.compile(r"\bcheckpointed_transport_timestamp\s*=(?!=)")
-CURSOR_WRITERS = {"seal_transport_cursor", "abandon_transport_cursor"}
+CURSOR_WRITERS = ("seal_transport_cursor", "finish_transport_cursor")
 
 
 def check_cursor_seal(root: Path) -> list[str]:
@@ -192,7 +192,7 @@ def check_cursor_seal(root: Path) -> list[str]:
                 continue
             violations.append(
                 f"{rel.as_posix()}:{index + 1}: checkpointed_transport_timestamp moves only through "
-                "seal_transport_cursor/abandon_transport_cursor [marmot-app-cursor-seal]"
+                f"{'/'.join(CURSOR_WRITERS)} [marmot-app-cursor-seal]"
             )
     return violations
 

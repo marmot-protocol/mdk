@@ -68,6 +68,11 @@ fn ingest_product_outcome(outcome: &IngestOutcome) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static PAUSE_BEFORE_SESSION_INGEST: ();
+}
+
 /// The worker consumes committed output; direct clients retain full summaries.
 pub(crate) struct CommittedSyncProgress<'a> {
     pub(crate) publish: &'a (dyn Fn(&mut AppClient, &SyncSummary) + Send + Sync),
@@ -305,19 +310,12 @@ pub(crate) fn incomplete_full_history_repair(
 }
 
 /// The cursor a commit chose, from [`AppClient::seal_transport_cursor`].
-#[derive(Clone, Copy, Debug)]
+#[must_use = "finish the cursor seal with the save result"]
 pub(crate) struct SealedTransportCursor {
     /// The cursor the commit replaced, restored if its save fails.
     previous: Option<u64>,
     /// What the commit reached on its own; `None` when a fence held it.
     reached: Option<u64>,
-}
-
-impl SealedTransportCursor {
-    /// The cursor the commit replaced.
-    pub(crate) fn previous(&self) -> Option<u64> {
-        self.previous
-    }
 }
 
 /// What one delivery's ingest settled, for the two seams that decide whether the
@@ -1338,10 +1336,7 @@ impl AppClient {
     /// after it, while the save runs, sees the raised floor, and if it falls
     /// below the router spills it instead of queueing it.
     ///
-    /// A live ingest seals for its own save and leaves the floor raised. A
-    /// drain checkpoint, settled loss or retired notice follows a successful
-    /// save with [`Self::settle_transport_cursor`]. Every caller undoes a
-    /// failed save with [`Self::abandon_transport_cursor`].
+    /// Finish the seal with the synchronous save's result before another await.
     pub(crate) fn seal_transport_cursor(&mut self) -> SealedTransportCursor {
         #[cfg(test)]
         self.probe_cursor_seal(super::CursorSeal::Before);
@@ -1358,26 +1353,34 @@ impl AppClient {
         SealedTransportCursor { previous, reached }
     }
 
-    /// The save that would have persisted a sealed cursor failed, so the
-    /// cursor it replaced is still the persisted one. Keep it, and lower the
-    /// restart floor the seal raised back to it.
-    pub(crate) fn abandon_transport_cursor(&mut self, sealed: SealedTransportCursor) {
-        self.checkpointed_transport_timestamp = sealed.previous;
-        self.adapter.unseal_transport_cursor(sealed.previous);
-    }
-
-    /// A drain checkpoint, settled loss or retired notice saved its sealed
-    /// cursor. Only what it reached on its own becomes the settled floor: a
-    /// cursor an earlier live promotion left persisted must not, or the router
-    /// would stop spilling what only that promotion exposed. A live ingest's
-    /// save never settles.
-    pub(crate) fn settle_transport_cursor(
+    pub(crate) fn finish_transport_cursor(
         &mut self,
-        sealed: SealedTransportCursor,
+        sealed: Option<SealedTransportCursor>,
         trigger: marmot_forensics::TransportCursorTrigger,
-    ) {
-        self.adapter.settle_transport_cursor(sealed.reached);
-        self.record_transport_cursor_advanced(trigger, &sealed);
+        saved: Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        use marmot_forensics::TransportCursorTrigger;
+
+        if let Some(sealed) = sealed {
+            match &saved {
+                Ok(()) => {
+                    match trigger {
+                        TransportCursorTrigger::LivePromotion => {}
+                        TransportCursorTrigger::DrainCheckpoint
+                        | TransportCursorTrigger::LossSettled
+                        | TransportCursorTrigger::NoticeRetired => {
+                            self.adapter.settle_transport_cursor(sealed.reached);
+                        }
+                    }
+                    self.record_transport_cursor_advanced(trigger, sealed.previous);
+                }
+                Err(_) => {
+                    self.checkpointed_transport_timestamp = sealed.previous;
+                    self.adapter.unseal_transport_cursor(sealed.previous);
+                }
+            }
+        }
+        saved
     }
 
     #[cfg(test)]
@@ -3545,26 +3548,21 @@ impl AppClient {
             // fail, matching the catch-up checkpoint below.
             if routes_dirty {
                 let sealed = promote.then(|| self.seal_transport_cursor());
-                if let Err(error) =
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()
-                {
-                    if let Some(sealed) = sealed {
-                        self.abandon_transport_cursor(sealed);
-                    }
-                    return Err((
-                        Box::new(summary),
+                let saved = self.save_state_with_pending_local_group_deletion_frontier_clears();
+                self.finish_transport_cursor(
+                    sealed,
+                    marmot_forensics::TransportCursorTrigger::LivePromotion,
+                    saved,
+                )
+                .map_err(|error| {
+                    (
+                        Box::new(std::mem::take(&mut summary)),
                         true,
                         routes_dirty,
                         error,
                         SyncFailureStage::StatePersist,
-                    ));
-                }
-                if let Some(sealed) = sealed {
-                    self.record_transport_cursor_advanced(
-                        marmot_forensics::TransportCursorTrigger::LivePromotion,
-                        &sealed,
-                    );
-                }
+                    )
+                })?;
             }
             let refresh = match self.refresh_group_routes() {
                 Ok(refresh) => refresh,
@@ -3586,26 +3584,21 @@ impl AppClient {
             if !routes_dirty || refresh.state_pruned {
                 // With dirty routes the first save already persisted it.
                 let sealed = (promote && !routes_dirty).then(|| self.seal_transport_cursor());
-                if let Err(error) =
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()
-                {
-                    if let Some(sealed) = sealed {
-                        self.abandon_transport_cursor(sealed);
-                    }
-                    return Err((
-                        Box::new(summary),
+                let saved = self.save_state_with_pending_local_group_deletion_frontier_clears();
+                self.finish_transport_cursor(
+                    sealed,
+                    marmot_forensics::TransportCursorTrigger::LivePromotion,
+                    saved,
+                )
+                .map_err(|error| {
+                    (
+                        Box::new(std::mem::take(&mut summary)),
                         true,
                         routes_dirty,
                         error,
                         SyncFailureStage::StatePersist,
-                    ));
-                }
-                if let Some(sealed) = sealed {
-                    self.record_transport_cursor_advanced(
-                        marmot_forensics::TransportCursorTrigger::LivePromotion,
-                        &sealed,
-                    );
-                }
+                    )
+                })?;
             }
             self.pending_runtime_group_subscription_refresh |=
                 routes_dirty || refresh.routing_changed;
@@ -4205,18 +4198,12 @@ impl AppClient {
         } else {
             self.save_state_with_pending_local_group_deletion_frontier_clears()
         };
-        if let Err(error) = checkpoint {
-            if let Some(sealed) = sealed {
-                self.abandon_transport_cursor(sealed);
-            }
-            return Err(SyncCheckpointError::BeforePersistence(error));
-        }
-        if let Some(sealed) = sealed {
-            self.settle_transport_cursor(
-                sealed,
-                marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
-            );
-        }
+        self.finish_transport_cursor(
+            sealed,
+            marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
+            checkpoint,
+        )
+        .map_err(SyncCheckpointError::BeforePersistence)?;
         if settle_cursor {
             self.ordinary_drain_yielded_cursor_fence = false;
         }
@@ -4425,6 +4412,10 @@ impl AppClient {
             if let Some(receive) = probe_receive.clone() {
                 slot.arm(&delivery.message, receive);
             }
+        }
+        #[cfg(test)]
+        if PAUSE_BEFORE_SESSION_INGEST.try_with(|()| ()).is_ok() {
+            std::future::pending::<()>().await;
         }
         let ingest = client
             .runtime

@@ -3499,6 +3499,19 @@ async fn replacement_after_retirement_shares_an_in_flight_spill_write() {
             replacement.delivery_loss_blocks_cursor(),
             "{outcome:?}: the replacement is fenced by the retired writer's batch"
         );
+        let bob = MemberId::new(vec![0xB2; 32]);
+        let other = relay_plane.account_adapter_with_recovery_marker(
+            bob.clone(),
+            Arc::new(RecordingRelayClient::default()),
+            None,
+            None,
+        );
+        let unrelated =
+            cursor_floor_delivery(&bob, 1, OPENED_CURSOR, TransportDeliveryPlane::Group);
+        relay_plane.route_account_delivery_for_test(unrelated.clone());
+        assert_eq!(take_queued(&other).message.id, unrelated.message.id);
+        assert!(!other.delivery_loss_blocks_cursor());
+
         release.store(true, Ordering::SeqCst);
         let woke = timeout(
             Duration::from_secs(5),
@@ -4871,17 +4884,22 @@ async fn a_new_queue_generation_drops_the_pins_of_the_last() {
         None,
         Some(store),
     );
-    // The new route fetches the same event again, and another delivery with
-    // the same key arrives behind it.
     route(1, key_at);
-    route(2, key_at);
+    route(2, key_at + 1);
     let again = take_queued(&replacement);
     assert_eq!(again.message.id, failed.message.id);
+    let candidate = Some(OPENED_CURSOR + 4_000);
+    first.release_account_delivery(&failed.message.id);
+    assert_eq!(
+        replacement.seal_transport_cursor(candidate, |_| true),
+        Some(key_at + CURSOR_LOOKBACK),
+        "the old queue's release cannot clear the new pin for the same ID"
+    );
     replacement.release_account_delivery(&again.message.id);
     assert_eq!(
-        replacement.seal_transport_cursor(Some(OPENED_CURSOR + 4_000), |_| true),
-        Some(key_at + CURSOR_LOOKBACK),
-        "the other delivery, still queued, caps the commit"
+        replacement.seal_transport_cursor(candidate, |_| true),
+        Some(key_at + 1 + CURSOR_LOOKBACK),
+        "the next delivery, still queued, caps the commit"
     );
 }
 

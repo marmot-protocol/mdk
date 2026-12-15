@@ -179,6 +179,9 @@ class CursorSeal(TreeTest):
                     self.checkpointed_transport_timestamp = Some(2);
                     if self.checkpointed_transport_timestamp == Some(2) {}
                 }
+                fn finish_transport_cursor(&mut self) {
+                    self.checkpointed_transport_timestamp = None;
+                }
             }
         """)
         found = rules.check_cursor_seal(self.root)

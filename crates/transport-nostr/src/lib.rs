@@ -813,9 +813,8 @@ struct AccountDeliveryOverflowInner {
     /// [`MAX_DELIVERY_LOSS_ROUTES`], which empties the map.
     notification_routes: BTreeMap<DeliveryRoute, u64>,
     notification_routes_unknown: bool,
-    /// What the account queue holds, and the restart floors a cursor commit
-    /// must keep over it.
-    admission: AccountDeliveryAdmission,
+    queue_pins: AccountQueuePins,
+    routing_floors: CursorRoutingFloors,
 }
 
 /// The account queue as a restart would see it, and the restart floors a
@@ -830,7 +829,7 @@ struct AccountDeliveryOverflowInner {
 /// `created_at`, or for the inbox its `created_at` plus the NIP-59 widening
 /// the inbox REQ adds.
 #[derive(Debug, Default)]
-struct AccountDeliveryAdmission {
+struct AccountQueuePins {
     /// The queue generation `queued` describes. A replaced route's queue
     /// dies with its receiver.
     epoch: u64,
@@ -842,6 +841,10 @@ struct AccountDeliveryAdmission {
     /// released, so its key keeps capping commits for the rest of the queue
     /// generation, unless a redelivery of the same event is released.
     taken: HashMap<MessageId, u64>,
+}
+
+#[derive(Debug, Default)]
+struct CursorRoutingFloors {
     /// The persisted cursor's restart `since`. Every seal raises it before
     /// its commit saves, so it covers a cursor still being written too.
     durable_since: Option<u64>,
@@ -857,7 +860,7 @@ struct AccountDeliveryAdmission {
     settled_since: Option<u64>,
 }
 
-impl AccountDeliveryAdmission {
+impl AccountQueuePins {
     /// One delivery keyed `key` no longer caps a commit.
     fn remove_queued(&mut self, key: u64) {
         if let std::collections::btree_map::Entry::Occupied(mut count) = self.queued.entry(key) {
@@ -870,14 +873,28 @@ impl AccountDeliveryAdmission {
     }
 }
 
-/// Where the router puts one delivery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl CursorRoutingFloors {
+    fn needs_spill(&self, key: u64) -> bool {
+        self.durable_since.is_some_and(|durable| {
+            key < durable && self.settled_since.is_none_or(|settled| settled <= key)
+        })
+    }
+
+    fn raise_to(&mut self, since: u64) {
+        self.durable_since = self.durable_since.max(Some(since));
+    }
+}
+
+/// Which owner takes responsibility before the adapter's placement ACK.
 enum AccountDeliveryPlacement {
     Queue,
-    /// The durable spill. The cursor fence already counts it.
-    Spill,
-    /// Queue loss, because no spill can take it.
-    Omit,
+    SpillPinned,
+    RecordLoss,
+}
+
+enum SettledCursor {
+    Opened,
+    Checkpoint,
 }
 
 /// The lowest restart `since` that fetches `delivery` again.
@@ -987,13 +1004,10 @@ impl AccountDeliveryOverflowState {
         spill: bool,
     ) -> AccountDeliveryPlacement {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let admission = &mut state.admission;
-        let below_durable_floor = admission.durable_since.is_some_and(|durable| {
-            key < durable && admission.settled_since.is_none_or(|settled| settled <= key)
-        });
-        if !queue_full && !below_durable_floor {
-            if admission.epoch == epoch {
-                *admission.queued.entry(key).or_default() += 1;
+        if !queue_full && !state.routing_floors.needs_spill(key) {
+            let pins = &mut state.queue_pins;
+            if pins.epoch == epoch {
+                *pins.queued.entry(key).or_default() += 1;
             }
             return AccountDeliveryPlacement::Queue;
         }
@@ -1007,18 +1021,18 @@ impl AccountDeliveryOverflowState {
                 },
                 1,
             );
-            AccountDeliveryPlacement::Spill
+            AccountDeliveryPlacement::SpillPinned
         } else {
-            AccountDeliveryPlacement::Omit
+            AccountDeliveryPlacement::RecordLoss
         }
     }
 
     /// A delivery `place` queued never reached the queue: its send failed.
     fn unqueue(&self, epoch: u64, key: u64) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let admission = &mut state.admission;
-        if admission.epoch == epoch {
-            admission.remove_queued(key);
+        let pins = &mut state.queue_pins;
+        if pins.epoch == epoch {
+            pins.remove_queued(key);
         }
     }
 
@@ -1029,34 +1043,34 @@ impl AccountDeliveryOverflowState {
     /// pin that failure left.
     fn take(&self, epoch: u64, key: u64, id: &MessageId) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let admission = &mut state.admission;
-        if admission.epoch != epoch {
+        let pins = &mut state.queue_pins;
+        if pins.epoch != epoch {
             return;
         }
-        let spare = match admission.taken.get_mut(id) {
+        let spare = match pins.taken.get_mut(id) {
             Some(held) => {
                 let spare = (*held).max(key);
                 *held = (*held).min(key);
                 spare
             }
             None => {
-                admission.taken.insert(id.clone(), key);
+                pins.taken.insert(id.clone(), key);
                 return;
             }
         };
-        admission.remove_queued(spare);
+        pins.remove_queued(spare);
     }
 
     /// A taken delivery's ingest is durable, or its consumer dropped it on
     /// purpose, so it no longer caps a commit.
     fn release(&self, epoch: u64, id: &MessageId) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let admission = &mut state.admission;
-        if admission.epoch != epoch {
+        let pins = &mut state.queue_pins;
+        if pins.epoch != epoch {
             return;
         }
-        if let Some(key) = admission.taken.remove(id) {
-            admission.remove_queued(key);
+        if let Some(key) = pins.taken.remove(id) {
+            pins.remove_queued(key);
         }
     }
 
@@ -1067,11 +1081,11 @@ impl AccountDeliveryOverflowState {
     /// past them, so they fetch them again.
     fn open_queue(&self) -> u64 {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let admission = &mut state.admission;
-        admission.epoch = admission.epoch.wrapping_add(1);
-        admission.queued.clear();
-        admission.taken.clear();
-        admission.epoch
+        let pins = &mut state.queue_pins;
+        pins.epoch = pins.epoch.wrapping_add(1);
+        pins.queued.clear();
+        pins.taken.clear();
+        pins.epoch
     }
 
     /// How far a commit may promote the cursor, decided under the placement
@@ -1097,7 +1111,7 @@ impl AccountDeliveryOverflowState {
         if replay.pending || replay.spill_pending || !authorize(replay) {
             return None;
         }
-        if state.pending || state.spill_in_flight > 0 || state.admission.epoch != epoch {
+        if state.pending || state.queue_pins.epoch != epoch {
             return None;
         }
         let candidate = candidate?;
@@ -1106,12 +1120,12 @@ impl AccountDeliveryOverflowState {
             // a delivery from a restart.
             return Some(candidate);
         };
-        let admission = &mut state.admission;
-        let covered = admission.durable_since.unwrap_or(0);
+        let covered = state.routing_floors.durable_since.unwrap_or(0);
         // A frame a fence holds in the adapter is in no queue yet: it caps
         // the commit like a queued delivery.
         let held = replay.fence_held_since(covered);
-        let cap = admission
+        let cap = state
+            .queue_pins
             .queued
             .range(covered..)
             .next()
@@ -1122,7 +1136,7 @@ impl AccountDeliveryOverflowState {
             .map(|key| key.saturating_add(lookback));
         let reached = cap.map_or(candidate, |cap| candidate.min(cap));
         let since = reached.saturating_sub(lookback);
-        admission.durable_since = Some(admission.durable_since.map_or(since, |d| d.max(since)));
+        state.routing_floors.raise_to(since);
         Some(reached)
     }
 
@@ -1135,10 +1149,10 @@ impl AccountDeliveryOverflowState {
             return;
         };
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let admission = &mut state.admission;
-        admission.durable_since = restored
+        let floors = &mut state.routing_floors;
+        floors.durable_since = restored
             .map(|restored| restored.saturating_sub(lookback))
-            .max(admission.settled_since);
+            .max(floors.settled_since);
     }
 
     /// Record a cursor that is durable without live promotion: one a settled
@@ -1148,19 +1162,22 @@ impl AccountDeliveryOverflowState {
     /// account opened with: it seeds the settled floor only when this process
     /// has none, because a reopened client inherits whatever live promotion an
     /// earlier one made.
-    fn settle_cursor(&self, lookback: Option<u64>, reached: Option<u64>, opened: bool) {
+    fn settle_cursor(&self, lookback: Option<u64>, reached: Option<u64>, settled: SettledCursor) {
         let (Some(lookback), Some(reached)) = (lookback, reached) else {
             return;
         };
         let since = reached.saturating_sub(lookback);
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let admission = &mut state.admission;
-        admission.durable_since = Some(admission.durable_since.map_or(since, |d| d.max(since)));
-        admission.settled_since = match admission.settled_since {
-            Some(settled) if opened => Some(settled),
-            Some(settled) => Some(settled.max(since)),
-            None => Some(since),
-        };
+        let floors = &mut state.routing_floors;
+        floors.raise_to(since);
+        match settled {
+            SettledCursor::Opened => {
+                floors.settled_since.get_or_insert(since);
+            }
+            SettledCursor::Checkpoint => {
+                floors.settled_since = floors.settled_since.max(Some(since))
+            }
+        }
     }
 
     fn finish_spill(&self, settled: u64, stored: u64, already_seen: u64) {
@@ -4928,15 +4945,21 @@ impl MarmotRelayPlaneAccountAdapter {
     /// live promotion's. A live commit never settles.
     #[doc(hidden)]
     pub fn settle_transport_cursor(&self, reached: Option<u64>) {
-        self.delivery_overflow
-            .settle_cursor(self.cursor_lookback_secs(), reached, false);
+        self.delivery_overflow.settle_cursor(
+            self.cursor_lookback_secs(),
+            reached,
+            SettledCursor::Checkpoint,
+        );
     }
 
     /// Record the cursor the account opened with.
     #[doc(hidden)]
     pub fn open_transport_cursor(&self, persisted: Option<u64>) {
-        self.delivery_overflow
-            .settle_cursor(self.cursor_lookback_secs(), persisted, true);
+        self.delivery_overflow.settle_cursor(
+            self.cursor_lookback_secs(),
+            persisted,
+            SettledCursor::Opened,
+        );
     }
 
     /// Whether the account has a settled cursor floor: the one it opened
@@ -4949,7 +4972,7 @@ impl MarmotRelayPlaneAccountAdapter {
             .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .admission
+            .routing_floors
             .settled_since
             .is_some()
     }
@@ -5439,7 +5462,7 @@ fn route_account_delivery(transport: &RelayPlaneTransport, delivery: TransportDe
                 }
             }
         }
-        AccountDeliveryPlacement::Spill => {
+        AccountDeliveryPlacement::SpillPinned => {
             let spilled = route
                 .spill
                 .as_ref()
@@ -5451,7 +5474,7 @@ fn route_account_delivery(transport: &RelayPlaneTransport, delivery: TransportDe
                 route.overflow.finish_spill(1, 0, 0);
             }
         }
-        AccountDeliveryPlacement::Omit => {
+        AccountDeliveryPlacement::RecordLoss => {
             omit_account_delivery(&route, Some(created_at), delivery_route, Some(transport))
         }
     }
