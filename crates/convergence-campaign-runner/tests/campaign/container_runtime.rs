@@ -28,8 +28,15 @@ struct ContainerArtifactRoot {
 
 impl ContainerArtifactRoot {
     fn for_campaign(campaign: &str) -> Self {
-        if let Some(base) = std::env::var_os("CGKA_DISTRIBUTED_ARTIFACTS_DIR") {
-            let path = PathBuf::from(base).join(campaign);
+        Self::for_campaign_in(
+            std::env::var_os("CGKA_DISTRIBUTED_ARTIFACTS_DIR").map(PathBuf::from),
+            campaign,
+        )
+    }
+
+    fn for_campaign_in(base: Option<PathBuf>, campaign: &str) -> Self {
+        if let Some(base) = base {
+            let path = base.join(campaign);
             fs_private::create_dir_all_private(&path).unwrap();
             return Self {
                 _temporary: None,
@@ -681,28 +688,113 @@ impl RollingContainerEnv<'_> {
 }
 
 #[cfg(feature = "test-policy-overrides")]
+struct RollingContainerPaths {
+    artifact_root: ContainerArtifactRoot,
+    // Kept outside `artifact_root` (`CGKA_DISTRIBUTED_ARTIFACTS_DIR`) so
+    // bind-mounted account homes (`secret.json` and SQLCipher DBs) never enter
+    // uploaded CI evidence, even if a container step fails or unwinds.
+    _state_root: tempfile::TempDir,
+    alice_host_dir: PathBuf,
+    bob_host_dir: PathBuf,
+    log_dir: PathBuf,
+}
+
+#[cfg(feature = "test-policy-overrides")]
+impl RollingContainerPaths {
+    fn new(artifact_root: ContainerArtifactRoot) -> Self {
+        let state_root = tempfile::Builder::new()
+            .prefix("mdk-rolling-container-state-")
+            .tempdir()
+            .unwrap();
+        let alice_host_dir = state_root.path().join("alice");
+        let bob_host_dir = state_root.path().join("bob");
+        let log_dir = artifact_root.path().join("logs");
+        fs_private::create_dir_all_private(&alice_host_dir).unwrap();
+        fs_private::create_dir_all_private(&bob_host_dir).unwrap();
+        fs_private::create_dir_all_private(&log_dir).unwrap();
+        let canonical_artifact_root = std::fs::canonicalize(artifact_root.path()).unwrap();
+        let alice_host_dir = std::fs::canonicalize(&alice_host_dir).unwrap();
+        let bob_host_dir = std::fs::canonicalize(&bob_host_dir).unwrap();
+        assert!(
+            !alice_host_dir.starts_with(&canonical_artifact_root),
+            "alice account home must stay outside uploaded artifact root"
+        );
+        assert!(
+            !bob_host_dir.starts_with(&canonical_artifact_root),
+            "bob account home must stay outside uploaded artifact root"
+        );
+        Self {
+            artifact_root,
+            _state_root: state_root,
+            alice_host_dir,
+            bob_host_dir,
+            log_dir,
+        }
+    }
+}
+
+#[cfg(feature = "test-policy-overrides")]
+#[test]
+fn rolling_container_paths_keep_account_homes_outside_artifact_root() {
+    let retained_parent = tempfile::tempdir().unwrap();
+    let artifact_root = ContainerArtifactRoot::for_campaign_in(
+        Some(retained_parent.path().to_path_buf()),
+        "rolling-upgrade-pq-container-v1",
+    );
+    let artifact_dir = artifact_root.path().to_path_buf();
+    let (alice_secret, bob_secret, log_file);
+    {
+        let paths = RollingContainerPaths::new(artifact_root);
+        let canonical_artifact = std::fs::canonicalize(paths.artifact_root.path()).unwrap();
+        assert!(!paths.alice_host_dir.starts_with(&canonical_artifact));
+        assert!(!paths.bob_host_dir.starts_with(&canonical_artifact));
+        assert!(paths.log_dir.starts_with(&artifact_dir));
+
+        alice_secret = paths.alice_host_dir.join("accounts/alice/secret.json");
+        bob_secret = paths.bob_host_dir.join("accounts/bob/secret.json");
+        fs_private::create_dir_all_private(alice_secret.parent().unwrap()).unwrap();
+        fs_private::create_dir_all_private(bob_secret.parent().unwrap()).unwrap();
+        fs_private::write_private(&alice_secret, b"{\"synthetic\":true}").unwrap();
+        fs_private::write_private(&bob_secret, b"{\"synthetic\":true}").unwrap();
+        log_file = paths.log_dir.join("alice-phase1.log");
+        fs_private::write_private(&log_file, b"ok\n").unwrap();
+
+        assert!(alice_secret.is_file());
+        assert!(bob_secret.is_file());
+    }
+    assert!(
+        !alice_secret.exists() && !bob_secret.exists(),
+        "ephemeral container account homes must be removed on drop"
+    );
+    assert!(log_file.is_file(), "sanitized stderr log stays retained");
+    let retained_entries: Vec<_> = std::fs::read_dir(&artifact_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(retained_entries, vec![std::ffi::OsString::from("logs")]);
+}
+
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires `docker build -f Dockerfile.convergence-campaign --build-arg CARGO_FEATURES=test-policy-overrides -t marmot-conformance:local-fast .`"]
 async fn rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor() {
     let expected_pq = cgka_conformance_simulator::expected_default_app_ciphersuite_id();
     assert_ne!(expected_pq, CLASSICAL_CIPHERSUITE_ID);
 
-    let root = ContainerArtifactRoot::for_campaign("rolling-upgrade-pq-container-v1");
-    let alice_host_dir = root.path().join("alice");
-    let bob_host_dir = root.path().join("bob");
-    let log_dir = root.path().join("logs");
-    fs_private::create_dir_all_private(&alice_host_dir).unwrap();
-    fs_private::create_dir_all_private(&bob_host_dir).unwrap();
-    fs_private::create_dir_all_private(&log_dir).unwrap();
-    let alice_host_dir = std::fs::canonicalize(&alice_host_dir).unwrap();
-    let bob_host_dir = std::fs::canonicalize(&bob_host_dir).unwrap();
+    // Declared before `DockerResourcesGuard` so unwind drops containers before
+    // deleting the ephemeral bind-mounted account homes in `_state_root`.
+    let paths = RollingContainerPaths::new(ContainerArtifactRoot::for_campaign(
+        "rolling-upgrade-pq-container-v1",
+    ));
 
     let image = std::env::var("CGKA_CONVERGENCE_FAST_IMAGE")
         .unwrap_or_else(|_| "marmot-conformance:local-fast".into());
     let token = format!(
         "marmot-rolling-{}-{}",
         std::process::id(),
-        hex::encode(&sha2::Sha256::digest(root.path().to_string_lossy().as_bytes())[..4])
+        hex::encode(
+            &sha2::Sha256::digest(paths.artifact_root.path().to_string_lossy().as_bytes())[..4]
+        )
     );
     let network = format!("{token}-net");
     let relay_name = format!("{token}-relay");
@@ -759,9 +851,9 @@ async fn rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor
         network: &network,
         user: &user,
         image: &image,
-        alice_host_dir: &alice_host_dir,
-        bob_host_dir: &bob_host_dir,
-        log_dir: &log_dir,
+        alice_host_dir: &paths.alice_host_dir,
+        bob_host_dir: &paths.bob_host_dir,
+        log_dir: &paths.log_dir,
     };
     let container_state_root = PathBuf::from("/campaign");
     crate::node_driver::run_rolling_upgrade_reinit_journey(

@@ -279,10 +279,11 @@ simulator-full: simulator-filter-contract
 simulator-fast-maintenance:
     cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member)'
 
-# A direct message and a group, two co-admins firing together, upgrade to the
-# post-quantum suite through the public app runtime (mdk#3976).
+# Post-quantum auto-upgrade and fast-maintenance journeys through the public app
+# runtime and distributed process campaign (mdk#3976, multi-device ReInit & Push v2).
 simulator-pq-auto-upgrade:
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor)'
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --no-tests fail --test app_runtime_journeys -E 'test(=app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor) | test(=pq_multi_device_journeys::pq_md_02_staggered_reinit_upgrade_across_devices_and_restart) | test(=pq_multi_device_journeys::pq_md_05_push_v2_kem_hold_and_reinit_unblock)'
+    cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --locked --profile ci --no-tests fail --test campaign -E 'test(=mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor)'
 
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:
