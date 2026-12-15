@@ -1879,6 +1879,14 @@ impl ProcessOrchestrator {
         } else {
             self.shared_account_nsecs.get(client).cloned()
         };
+        let expected_import_account_id = import_nsec
+            .as_deref()
+            .map(|nsec| {
+                NostrKeys::parse(nsec)
+                    .map(|keys| keys.public_key().to_hex())
+                    .map_err(environment_error)
+            })
+            .transpose()?;
         let response = node
             .send(NodeCommandV1::Initialize {
                 participant: client.into(),
@@ -1901,6 +1909,14 @@ impl ProcessOrchestrator {
                 ));
             }
         };
+        if let Some(expected) = expected_import_account_id.as_deref()
+            && account_id != expected
+        {
+            return Err(ProcessOrchestratorError::new(
+                "shared_account_import_ignored",
+                "node initialized a different account identity than the supplied shared import_nsec",
+            ));
+        }
         if let Some(previous) = self.account_ids.get(client)
             && previous != &account_id
         {
@@ -3255,5 +3271,55 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(overflow.code, "relay_action_publication_count_mismatch");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_participant_rejects_node_that_ignores_shared_import_nsec() {
+        let relay = Arc::new(FakeRelayControl::default());
+        let mut orchestrator = relay_attribution_orchestrator(&[("relay:a", Arc::clone(&relay))]);
+        orchestrator
+            .relay_urls
+            .insert("relay:a".into(), "ws://127.0.0.1:8080".into());
+        orchestrator
+            .processes
+            .insert("alice:phone".into(), "proc:alice:phone".into());
+        let shared_keys = NostrKeys::generate();
+        let unrelated_keys = NostrKeys::generate();
+        assert_ne!(
+            shared_keys.public_key().to_hex(),
+            unrelated_keys.public_key().to_hex()
+        );
+        orchestrator.shared_account_nsecs.insert(
+            "alice:phone".into(),
+            shared_keys.secret_key().to_bech32().unwrap(),
+        );
+        let response = serde_json::to_string(&NodeResponseV1 {
+            protocol: NODE_PROTOCOL_VERSION.into(),
+            request_id: "alice:phone:1".into(),
+            participant: Some("alice:phone".into()),
+            body: NodeResponseBodyV1::Initialized {
+                account_id: unrelated_keys.public_key().to_hex(),
+            },
+        })
+        .unwrap();
+        let response_path = orchestrator.run_root.path().join("mock-response.json");
+        fs_private::write_private(&response_path, format!("{response}\n").as_bytes()).unwrap();
+        let mut launch = ProcessNodeLaunchV1::executable(Path::new("/bin/sh"));
+        launch.args = vec![
+            "-c".into(),
+            "IFS= read -r _req; cat \"$1\"".into(),
+            "mock-legacy-node".into(),
+            response_path.to_string_lossy().into_owned(),
+        ];
+        orchestrator.node_launch = launch;
+
+        let err = orchestrator
+            .launch_participant("alice:phone", "launch")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "shared_account_import_ignored");
+        assert!(orchestrator.account_ids.is_empty());
+        assert!(orchestrator.nodes.is_empty());
     }
 }

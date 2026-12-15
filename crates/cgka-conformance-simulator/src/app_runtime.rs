@@ -1051,6 +1051,7 @@ impl AppRuntimeHarness {
             Topology::default(),
             HARNESS_RELAY_MAX_EVENT_BYTES,
             true,
+            true,
         )
         .await
     }
@@ -1068,6 +1069,7 @@ impl AppRuntimeHarness {
             true,
             Topology::default(),
             HARNESS_RELAY_MAX_EVENT_BYTES,
+            true,
             true,
         )
         .await
@@ -1103,10 +1105,15 @@ impl AppRuntimeHarness {
             topology,
             relay_max_event_bytes,
             enable_blossom,
+            false,
         )
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor fanning out multi-device harness execution options"
+    )]
     async fn new_multi_device_with_execution(
         specs: &[AppParticipantSpec],
         settlement_quiescence_ms: Option<u64>,
@@ -1115,6 +1122,7 @@ impl AppRuntimeHarness {
         topology: Topology,
         relay_max_event_bytes: u64,
         enable_blossom: bool,
+        retain_account_secrets: bool,
     ) -> Result<Self, SubjectError> {
         // Opt-in scheduling experiment; ordinary acceptance keeps its serial order.
         let catch_up_parallelism = match std::env::var("MDK_APP_CATCH_UP_PARALLELISM") {
@@ -1153,7 +1161,8 @@ impl AppRuntimeHarness {
             *account_counts.entry(spec.account.as_str()).or_default() += 1;
         }
         let mut logical_nsecs: BTreeMap<String, String> = BTreeMap::new();
-        let has_multi_device = account_counts.values().any(|&count| count > 1);
+        let has_multi_device =
+            retain_account_secrets || account_counts.values().any(|&count| count > 1);
         for spec in specs {
             if (has_multi_device || account_counts[spec.account.as_str()] > 1)
                 && !logical_nsecs.contains_key(&spec.account)
@@ -1467,6 +1476,27 @@ impl AppRuntimeHarness {
     /// all, independently of any participant's projection.
     pub async fn relay_admitted_events(&self) -> Result<usize, SubjectError> {
         self.relay_publication_cursor().await
+    }
+
+    /// Number of `Kind::MlsGroupMessage` (kind 445) events the shared relay has
+    /// admitted so far, optionally filtered to a specific `#h` Nostr routing id.
+    pub async fn relay_admitted_mls_messages(
+        &self,
+        nostr_group_id_hex: Option<&str>,
+    ) -> Result<usize, SubjectError> {
+        let events = self.relay_control.diagnostic_publications().await?;
+        Ok(events
+            .iter()
+            .filter(|event| event.kind == nostr::prelude::Kind::MlsGroupMessage)
+            .filter(|event| match nostr_group_id_hex {
+                None => true,
+                Some(route) => event.tags.iter().any(|tag| {
+                    let slice = tag.as_slice();
+                    slice.first().map(String::as_str) == Some("h")
+                        && slice.get(1).map(String::as_str) == Some(route)
+                }),
+            })
+            .count())
     }
 
     async fn set_all_maintenance_paused(&self, paused: bool) -> Result<(), SubjectError> {

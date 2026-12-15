@@ -404,27 +404,49 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
             .confirm_device_link_match()
             .await?;
 
-        // Wait until alice:tablet joins the device group and commits its own
-        // leaf, while holding off alice:phone's seed upkeep until tablet is offline.
+        // Wait until alice:tablet joins the device group AND commits its own
+        // tagged leaf (and alice:phone catches up to that commit), while
+        // holding off alice:phone's seed upkeep until tablet is offline.
+        let before_tablet_join = subject.relay_admitted_mls_messages(None).await?;
+        let mut saw_tablet_commit = false;
+        let mut quiet_rounds = 0u8;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
+            let before_round = subject.relay_admitted_mls_messages(None).await?;
             subject.catch_up(&phone_and_tablet).await?;
             subject
                 .run_due_maintenance(&labels(&["alice:tablet"]))
                 .await?;
+            subject.catch_up(&phone_and_tablet).await?;
+            let after_round = subject.relay_admitted_mls_messages(None).await?;
             let tablet_devices = subject.probe("alice:tablet")?.linked_devices().await?;
-            if tablet_devices.len() == 3 {
-                break;
+            let phone_devices = subject.probe("alice:phone")?.linked_devices().await?;
+            if after_round > before_tablet_join {
+                saw_tablet_commit = true;
+            }
+            if tablet_devices.len() == 3 && phone_devices.len() == 3 && saw_tablet_commit {
+                if after_round == before_round {
+                    quiet_rounds += 1;
+                    if quiet_rounds >= 2 {
+                        break;
+                    }
+                } else {
+                    quiet_rounds = 0;
+                }
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("alice:tablet did not join the 3-device group".into());
+                return Err(
+                    "alice:tablet did not join the 3-device group and publish its tagged leaf"
+                        .into(),
+                );
             }
         }
 
         // Verify alice:tablet still holds its original unlinked PQ key (no
         // kind-478 seed adopted yet), take alice:tablet offline, resume
         // alice:phone's maintenance so kind-478 is published while tablet is
-        // closed, then reopen tablet and verify seed adoption + persistence.
+        // closed, then reopen tablet with phone offline and verify retained
+        // seed adoption + persistence.
         let tablet_before_offline = subject
             .probe("alice:tablet")?
             .device_security_status()
@@ -441,24 +463,73 @@ async fn journey_01_pq_device_pairing_and_seed_sync() -> TestResult {
         );
         subject.set_online("alice:tablet", false).await?;
         subject.probe("alice:phone")?.resume_maintenance().await?;
-        let before_seed_publish = subject.relay_admitted_events().await?;
+        let before_seed_publish = subject.relay_admitted_mls_messages(None).await?;
+        let mut seed_quiet_rounds = 0u8;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
+            let before_round = subject.relay_admitted_mls_messages(None).await?;
             subject.catch_up(&labels(&["alice:phone"])).await?;
             subject
                 .run_due_maintenance(&labels(&["alice:phone"]))
                 .await?;
-            if subject.relay_admitted_events().await? > before_seed_publish {
-                break;
+            let after_round = subject.relay_admitted_mls_messages(None).await?;
+            if after_round > before_seed_publish {
+                if after_round == before_round {
+                    seed_quiet_rounds += 1;
+                    if seed_quiet_rounds >= 2 {
+                        break;
+                    }
+                } else {
+                    seed_quiet_rounds = 0;
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(
-                    "alice:phone did not publish kind-478 seed while alice:tablet was offline"
+                    "alice:phone did not publish kind-478 seed MLS message while alice:tablet was offline"
                         .into(),
                 );
             }
         }
+        // Take alice:phone offline BEFORE bringing alice:tablet back online
+        // (with alice:laptop already offline) so alice:tablet can adopt the
+        // kind-478 seed only from retained relay storage published during its
+        // offline window, never via live retransmission after reopen.
+        subject.set_online("alice:phone", false).await?;
         subject.set_online("alice:tablet", true).await?;
+        let tablet_only = labels(&["alice:tablet"]);
+        let deadline = tokio::time::Instant::now() + STEP_BUDGET;
+        loop {
+            subject.catch_up(&tablet_only).await?;
+            subject.run_due_maintenance(&tablet_only).await?;
+            subject.catch_up(&tablet_only).await?;
+            let status = subject
+                .probe("alice:tablet")?
+                .device_security_status()
+                .await?;
+            let own_matches =
+                status.account_pq_key_hash_hex.as_deref() == Some(phone_key_before.as_str());
+            let slots_match = !status.key_package_slots.is_empty()
+                && status.key_package_slots.iter().all(|slot| {
+                    slot.published
+                        && slot.account_pq_key_hash_hex.as_deref()
+                            == Some(phone_key_before.as_str())
+                });
+            let roster_matches = status
+                .device_group
+                .as_ref()
+                .is_some_and(|group| group.devices.len() == 3);
+            if own_matches && slots_match && roster_matches {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(
+                    "alice:tablet did not adopt kind-478 seed from retained relay storage while linker was offline"
+                        .into(),
+                );
+            }
+        }
+
+        subject.set_online("alice:phone", true).await?;
         subject.set_online("alice:laptop", true).await?;
 
         let all_alice = labels(&["alice:phone", "alice:laptop", "alice:tablet"]);
@@ -690,32 +761,63 @@ async fn journey_02_staggered_reinit_upgrade_across_devices() -> TestResult {
         subject
             .reopen_post_quantum("alice:laptop", ReInitAutoUpgradeTiers::all())
             .await?;
-        let before_reinit_requests = subject.relay_admitted_events().await?;
+        let chat_route = subject
+            .probe("alice:laptop")?
+            .nostr_route(&chat)
+            .await?
+            .ok_or("missing chat nostr route")?;
+        let notes_route = subject
+            .probe("alice:laptop")?
+            .nostr_route(&notes)
+            .await?
+            .ok_or("missing notes nostr route")?;
+        let before_chat_462 = subject.relay_admitted_mls_messages(Some(&chat_route)).await?;
+        let before_notes_462 = subject
+            .relay_admitted_mls_messages(Some(&notes_route))
+            .await?;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
             subject
                 .run_due_maintenance(&labels(&["alice:laptop"]))
                 .await?;
-            if subject.relay_admitted_events().await? > before_reinit_requests {
+            let chat_msgs = subject.relay_admitted_mls_messages(Some(&chat_route)).await?;
+            let notes_msgs = subject
+                .relay_admitted_mls_messages(Some(&notes_route))
+                .await?;
+            if chat_msgs > before_chat_462 && notes_msgs > before_notes_462 {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("alice:laptop did not publish kind-462 ReInit requests".into());
+                return Err(
+                    "alice:laptop did not publish kind-462 ReInit requests to both chats".into(),
+                );
             }
         }
         subject.probe("alice:laptop")?.pause_maintenance().await?;
-        let after_reinit_requests = subject.relay_admitted_events().await?;
+        let after_chat_462 = subject.relay_admitted_mls_messages(Some(&chat_route)).await?;
+        let after_notes_462 = subject
+            .relay_admitted_mls_messages(Some(&notes_route))
+            .await?;
         let deadline = tokio::time::Instant::now() + STEP_BUDGET;
         loop {
             subject.catch_up(&labels(&["alice:phone", "bob"])).await?;
             subject
                 .run_due_maintenance(&labels(&["alice:phone", "bob"]))
                 .await?;
-            if subject.relay_admitted_events().await? > after_reinit_requests {
+            let chat_msgs = subject.relay_admitted_mls_messages(Some(&chat_route)).await?;
+            let notes_msgs = subject
+                .relay_admitted_mls_messages(Some(&notes_route))
+                .await?;
+            // chat expects kind-463 offers from both alice:phone and bob;
+            // notes expects a kind-463 offer from alice:phone.
+            if chat_msgs >= after_chat_462 + 2 && notes_msgs > after_notes_462 {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err("alice:phone and bob did not publish kind-463 ReInit offers".into());
+                return Err(
+                    "alice:phone and bob did not publish kind-463 ReInit offers to both chats"
+                        .into(),
+                );
             }
         }
 
@@ -1640,5 +1742,29 @@ async fn pq_md_05_push_v2_kem_hold_and_reinit_unblock() {
     )
     .await
     .expect("journey 05 exceeded 300s watchdog");
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_device_multi_device_harness_spawns_first_sibling() {
+    let result: TestResult = async {
+        let mut subject = AppRuntimeHarness::new_multi_device(&[
+            AppParticipantSpec::pq("alice:phone", "alice"),
+            AppParticipantSpec::pq("bob", "bob"),
+        ])
+        .await?;
+        subject
+            .spawn_sibling_device("alice:laptop", "alice:phone", false)
+            .await?;
+        let phone_id = subject.account_identity("alice:phone")?.to_owned();
+        let laptop_id = subject.account_identity("alice:laptop")?.to_owned();
+        assert_eq!(
+            phone_id, laptop_id,
+            "first spawned sibling must share the original single-device account identity"
+        );
+        subject.shutdown().await?;
+        Ok(())
+    }
+    .await;
     assert!(result.is_ok(), "{result:?}");
 }
