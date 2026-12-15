@@ -17,6 +17,7 @@ publish.workspace = true
 aead-3b31131e45eafb45 = { package = "aead", version = "0.6", default-features = false, features = ["alloc", "getrandom"] }
 aead-d8f496e17d97b5cb = { package = "aead", version = "0.5", default-features = false, features = ["getrandom", "std"] }
 aes-gcm = { version = "0.11" }
+ahash = { version = "0.8", features = ["serde"] }
 base16ct = { version = "1", default-features = false, features = ["alloc"] }
 base64 = { version = "0.22" }
 bit-set = { version = "0.8" }

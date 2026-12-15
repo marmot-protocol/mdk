@@ -10,6 +10,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio_util::sync::CancellationToken;
 
 static CATALOGUE: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
@@ -751,9 +753,11 @@ impl ProductAnalytics {
         timestamp: u64,
     ) {
         let m = &s.config.metadata;
-        let timestamp = chrono::DateTime::from_timestamp(timestamp as i64, 0)
-            .unwrap_or_default()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let timestamp = i64::try_from(timestamp)
+            .ok()
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+            .and_then(|date| date.format(&Rfc3339).ok())
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
         let props = props
             .into_iter()
             .chain([
@@ -836,12 +840,12 @@ impl ProductAnalytics {
         let Some(stamp) = payload
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .and_then(|v| OffsetDateTime::parse(v, &Rfc3339).ok())
         else {
             return false;
         };
         let now = self.clock.wall_seconds();
-        let seconds = stamp.timestamp();
+        let seconds = stamp.unix_timestamp();
         if seconds < 0
             || seconds as u64 > now.saturating_add(600)
             || now.saturating_sub(seconds as u64) > 86400

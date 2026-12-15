@@ -48,7 +48,6 @@ hpke-rs.workspace = true
 hpke-rs-crypto.workspace = true
 hpke-rs-rust-crypto.workspace = true
 image.workspace = true
-jsonschema.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true
 marmot-markdown.workspace = true
@@ -83,6 +82,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+jsonschema.workspace = true
 # Production code names no engine item; tests reach into the engine directly.
 cgka-engine.workspace = true
 transport-nostr = { workspace = true, features = ["test-support"] }

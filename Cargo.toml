@@ -81,7 +81,7 @@ quote = "1"
 syn = { version = "2", features = ["full"] }
 
 # utils
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -146,7 +146,7 @@ flate2 = "1"
 proptest = "1"
 insta = { version = "1", features = ["json"] }
 stateright = "0.31.0"
-criterion = { version = "0.5", features = ["async_tokio"] }
+criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support", "rayon"] }
 
 # workspace-internal
 fs-private = { path = "crates/fs-private" }
