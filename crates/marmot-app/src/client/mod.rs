@@ -1395,6 +1395,9 @@ pub struct AppClient {
     pub(crate) pending_applied_sync_summary: crate::SyncSummary,
     /// Committed batches retained until every app projection write succeeds.
     pub(super) pending_applied_effects: std::collections::VecDeque<sync::PendingAppliedEffects>,
+    /// Groups awaiting a deferred settled deleted `app_events` scrub once no
+    /// retained batch holds unprojected events for them (SC-083).
+    pub(super) pending_settled_scrub_groups: Vec<GroupId>,
     /// Consecutive failures of the head retained batch. The worker stops
     /// reading deliveries while any batch is retained, so this is how long
     /// the account's receives have been held.
@@ -6900,6 +6903,15 @@ impl AppClient {
                         published.is_some(),
                     )?;
                     on_local_projection(update);
+                    if published.is_some()
+                        && matches!(
+                            event.kind,
+                            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE
+                                | cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REMOVE
+                        )
+                    {
+                        self.scrub_deleted_app_events_by_control(group_id, &event.id)?;
+                    }
                     self.prune_plaintext_retention_for_group(group_id)
                 })();
                 if let Err(error) = projection {

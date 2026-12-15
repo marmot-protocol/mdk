@@ -13,6 +13,7 @@ mod presentation;
 mod removal_validation;
 #[cfg(test)]
 mod removal_validation_tests;
+pub(crate) mod scrub;
 mod threads;
 pub use chat_history::{
     AppEventImport, BackupHistorySource, HistoryExportEvent, HistoryExportRow,
@@ -26,6 +27,7 @@ pub use opening::{
     ConversationOpenTarget, ConversationWindowQuery,
 };
 pub use presentation::ConversationPresentationPage;
+pub use scrub::ScrubDeletedAppEventsResult;
 
 use crate::app::group_system::AUTHENTICATED_TIMELINE_SYSTEM_SQL;
 
@@ -865,29 +867,50 @@ impl SqliteAppStorage {
                 recipient_confirmed_ids_tx(&conn, &event.group_id_hex, &affected_message_ids)?;
             let materialized_before =
                 materialized_timeline_ids_tx(&conn, &event.group_id_hex, &affected_message_ids)?;
+            let late_edit_for_scrubbed_target = event.kind == MARMOT_APP_EVENT_KIND_EDIT
+                && scrub::edit_target_is_scrubbed_tx(&conn, &event.group_id_hex, &event.tags)?;
+            let stored_plaintext = if late_edit_for_scrubbed_target {
+                ""
+            } else {
+                event.plaintext.as_str()
+            };
+            let stored_tags_json = if late_edit_for_scrubbed_target {
+                "[]".to_owned()
+            } else {
+                tags_json(&event.tags)?
+            };
             conn.execute_cached(
                 "INSERT INTO app_events (
                     group_id_hex, message_id_hex, source_message_id_hex, source_epoch, direction, sender,
                     plaintext, kind, tags_json, recorded_at, received_at, origin_commit_id,
-                    moderation_grant, retention_seconds, retention_expires_at
+                    moderation_grant, retention_seconds, retention_expires_at, content_scrubbed
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(group_id_hex, message_id_hex) DO UPDATE SET
                     source_message_id_hex = COALESCE(app_events.source_message_id_hex, excluded.source_message_id_hex),
                     source_epoch = COALESCE(app_events.source_epoch, excluded.source_epoch),
                     direction = excluded.direction,
                     sender = excluded.sender,
-                    plaintext = CASE WHEN EXISTS (
-                        SELECT 1 FROM content_pruned_controls p
-                        WHERE p.group_id_hex = app_events.group_id_hex
-                          AND p.message_id_hex = app_events.message_id_hex
-                    ) THEN app_events.plaintext ELSE excluded.plaintext END,
+                    plaintext = CASE
+                        WHEN excluded.content_scrubbed != 0 THEN ''
+                        WHEN app_events.content_scrubbed != 0 OR EXISTS (
+                            SELECT 1 FROM content_pruned_controls p
+                            WHERE p.group_id_hex = app_events.group_id_hex
+                              AND p.message_id_hex = app_events.message_id_hex
+                        ) THEN app_events.plaintext
+                        ELSE excluded.plaintext
+                    END,
                     kind = excluded.kind,
-                    tags_json = CASE WHEN EXISTS (
-                        SELECT 1 FROM content_pruned_controls p
-                        WHERE p.group_id_hex = app_events.group_id_hex
-                          AND p.message_id_hex = app_events.message_id_hex
-                    ) THEN app_events.tags_json ELSE excluded.tags_json END,
+                    tags_json = CASE
+                        WHEN excluded.content_scrubbed != 0 THEN '[]'
+                        WHEN app_events.content_scrubbed != 0 OR EXISTS (
+                            SELECT 1 FROM content_pruned_controls p
+                            WHERE p.group_id_hex = app_events.group_id_hex
+                              AND p.message_id_hex = app_events.message_id_hex
+                        ) THEN app_events.tags_json
+                        ELSE excluded.tags_json
+                    END,
+                    content_scrubbed = MAX(app_events.content_scrubbed, excluded.content_scrubbed),
                     recorded_at = excluded.recorded_at,
                     received_at = excluded.received_at,
                     origin_commit_id = COALESCE(excluded.origin_commit_id, app_events.origin_commit_id),
@@ -920,9 +943,9 @@ impl SqliteAppStorage {
                     optional_u64_to_i64(event.source_epoch)?,
                     &event.direction,
                     &event.sender,
-                    &event.plaintext,
+                    stored_plaintext,
                     u64_to_i64(event.kind)?,
-                    tags_json(&event.tags)?,
+                    stored_tags_json,
                     u64_to_i64(event.recorded_at)?,
                     u64_to_i64(event.received_at)?,
                     &event.origin_commit_id,
@@ -934,6 +957,7 @@ impl SqliteAppStorage {
                         .and_then(|decision| decision.expires_at)
                         .map(u64_to_i64)
                         .transpose()?,
+                    i64::from(late_edit_for_scrubbed_target),
                 ],
             )
             .storage()?;
@@ -968,8 +992,19 @@ impl SqliteAppStorage {
                 removal_validation::record(&conn, event)?;
             }
             reports::rescrub_control(&conn, &event.group_id_hex, &event.message_id_hex)?;
+            let content_scrubbed: bool = conn
+                .query_row_cached(
+                    "SELECT content_scrubbed != 0
+                     FROM app_events
+                     WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+                    params![&event.group_id_hex, &event.message_id_hex],
+                    |row| row.get(0),
+                )
+                .storage()?;
             replace_encrypted_media_secret_references_tx(&conn, event)?;
-            upsert_message_modifier_edges_tx(&conn, event)?;
+            if !content_scrubbed {
+                upsert_message_modifier_edges_tx(&conn, event)?;
+            }
             for message_id in &affected_message_ids {
                 upsert_message_timeline_projection_for_message_tx(
                     &conn,
@@ -2253,9 +2288,17 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
         (chain.len() > 1).then_some(&chain_set),
     );
     let kept_receipts = kept_recipient_receipts_chain_tx(tx, &chain)?;
+    let scrubbed_ids = scrubbed_app_event_ids_chain_tx(tx, &chain)?;
     for row in &mut rows {
         let receipt_kept = kept_receipts.contains(&row.message_id_hex);
         settle_recipient_confirmed_send(row, receipt_kept);
+        if !row.deleted && scrubbed_ids.contains(&row.message_id_hex) {
+            row.deleted = true;
+            row.plaintext.clear();
+            row.edit = None;
+            row.media = None;
+            row.reactions = TimelineReactionSummary::default();
+        }
     }
     rows.retain(|row| !is_deleted_failed_send(row));
     let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
@@ -2631,6 +2674,35 @@ pub(crate) fn secure_prune_expired_app_events_tx(
         "secure_delete must be ON before the prune transaction is opened"
     );
     let pruned_events = expired_app_events_tx(tx, group_id_hex, now)?;
+    secure_prune_selected_app_events_tx(
+        tx,
+        group_id_hex,
+        pruned_events,
+        local_account_id_hex,
+        mention_classifier,
+    )
+}
+
+/// Like [`secure_prune_expired_app_events_tx`], but excludes rows still
+/// protected as unread (and `kind IN (7, 1009, 1018)` modifiers targeting an
+/// expired unread row) so unread messages never block pruning of eligible
+/// already-read expired rows in the same group (mdk#4433).
+pub(crate) fn secure_prune_read_expired_app_events_tx(
+    tx: &Connection,
+    group_id_hex: &str,
+    now: u64,
+    local_account_id_hex: &str,
+    mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+) -> StorageResult<SecurePruneAppEventsResult> {
+    let group_id_hex = canonical_group_id_hex(group_id_hex);
+    let group_id_hex = group_id_hex.as_ref();
+    debug_assert_eq!(
+        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0),
+        1,
+        "secure_delete must be ON before the prune transaction is opened"
+    );
+    let pruned_events = read_expired_app_events_tx(tx, group_id_hex, now, local_account_id_hex)?;
     secure_prune_selected_app_events_tx(
         tx,
         group_id_hex,
@@ -3508,6 +3580,34 @@ fn apply_message_removals_in_chain_tx(
         row.deleted_peer_reaction |= peer_reacted(row);
         row.reactions = TimelineReactionSummary::default();
     }
+    if !row.deleted && row.plaintext.is_empty() && !chain.is_empty() {
+        let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+        let mut values: Vec<rusqlite::types::Value> = chain
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        values.push(rusqlite::types::Value::Text(row.message_id_hex.clone()));
+        let scrubbed: bool = tx
+            .prepare_cached(&format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM app_events
+                    WHERE {group_clause}
+                      AND message_id_hex = ?
+                      AND content_scrubbed != 0
+                 )"
+            ))
+            .storage()?
+            .query_row(params_from_iter(values.iter()), |r| r.get(0))
+            .storage()?;
+        if scrubbed {
+            row.deleted = true;
+            row.plaintext.clear();
+            row.edit = None;
+            row.media = None;
+            row.reactions = TimelineReactionSummary::default();
+        }
+    }
     Ok(())
 }
 
@@ -3763,6 +3863,43 @@ fn expired_app_events_tx(
     .storage()?
     .collect::<Result<Vec<_>, _>>()
     .storage()
+}
+
+fn read_expired_app_events_tx(
+    tx: &Connection,
+    group_id_hex: &str,
+    now: u64,
+    local_account_id_hex: &str,
+) -> StorageResult<Vec<PrunedAppEvent>> {
+    let Some((unread_sql, unread_params)) =
+        crate::app::chat_list::unread_protected_app_event_predicate_tx(
+            tx,
+            local_account_id_hex,
+            group_id_hex,
+            now,
+            3,
+        )?
+    else {
+        return expired_app_events_tx(tx, group_id_hex, now);
+    };
+    let sql = format!(
+        "SELECT e.message_id_hex, e.kind, e.source_epoch, e.tags_json
+         FROM app_events AS e
+         WHERE e.group_id_hex = ?1
+           AND e.retention_expires_at IS NOT NULL
+           AND e.retention_expires_at <= ?2
+           AND NOT ({unread_sql})
+         ORDER BY e.retention_expires_at, e.message_id_hex, e.insert_order"
+    );
+    let mut values = Vec::with_capacity(2 + unread_params.len());
+    values.push(rusqlite::types::Value::Text(group_id_hex.to_owned()));
+    values.push(rusqlite::types::Value::Integer(u64_to_i64(now)?));
+    values.extend(unread_params);
+    let mut stmt = tx.prepare_cached(&sql).storage()?;
+    stmt.query_map(params_from_iter(values.iter()), pruned_app_event_from_row)
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()
 }
 
 /// The targets `message_modifier_edges` holds for one modifier: its `e` tags as
@@ -5626,6 +5763,30 @@ fn project_group_events_in_chain(
             .then_with(|| a.message_id_hex.cmp(&b.message_id_hex))
     });
     rows
+}
+
+fn scrubbed_app_event_ids_chain_tx(
+    tx: &Connection,
+    chain: &[String],
+) -> StorageResult<HashSet<String>> {
+    if chain.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let group_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let mut stmt = tx
+        .prepare_cached(&format!(
+            "SELECT message_id_hex
+             FROM app_events
+             WHERE {group_clause}
+               AND content_scrubbed != 0"
+        ))
+        .storage()?;
+    stmt.query_map(params_from_iter(chain.iter().map(String::as_str)), |row| {
+        row.get::<_, String>(0)
+    })
+    .storage()?
+    .collect::<Result<HashSet<_>, _>>()
+    .storage()
 }
 
 /// Whether `message_id_hex` is an own send that failed and no relay accepted,

@@ -511,6 +511,8 @@ mod migration_0259_external_tree_invite_consent;
 mod migration_0260_automatic_fetch_policy;
 #[path = "migrations/0261_salted_push_token_fingerprints.rs"]
 mod migration_0261_salted_push_token_fingerprints;
+#[path = "migrations/0262_app_event_content_scrubbed.rs"]
+mod migration_0262_app_event_content_scrubbed;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1931,6 +1933,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0261_salted_push_token_fingerprints",
         suspend_foreign_keys: &[],
         apply: migration_0261_salted_push_token_fingerprints::apply,
+    },
+    Migration {
+        version: 262,
+        name: "0262_app_event_content_scrubbed",
+        suspend_foreign_keys: &[],
+        apply: migration_0262_app_event_content_scrubbed::apply,
     },
 ];
 

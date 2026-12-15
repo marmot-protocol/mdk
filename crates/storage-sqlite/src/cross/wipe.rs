@@ -696,6 +696,11 @@ fn forget_single_hop_tx(
     )
     .storage()?;
     cleanup_hop_continuity_tx(tx, hop_hex)?;
+    // `small_state_items` and `invitation_decisions` stay intact on non-forget
+    // local wipes (for example, `decline_group_invite` calls
+    // `delete_local_group_data` so `unsent = 1` declines still replicate to
+    // siblings). Explicit `forget_group_local_data` irreversibly purges them
+    // (including `unsent = 1` rows, which single-device accounts never clear).
     for table in [
         "local_group_deletion_frontiers",
         "device_groups",
@@ -712,12 +717,38 @@ fn forget_single_hop_tx(
         "message_drafts",
         "app_prepared_group_image_upload",
         "chat_pin_positions",
+        "small_state_items",
+        "invitation_decisions",
     ] {
-        tx.execute_cached(
-            &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+        deleted = deleted.saturating_add(
+            tx.execute_cached(
+                &format!("DELETE FROM {table} WHERE group_id_hex = ?1"),
+                params![hop_hex],
+            )
+            .storage()?,
+        );
+    }
+    // Runs after `wipe_hop_app_tables_tx` so both pre-existing rows and entries
+    // inserted by the `attachment_acquisition` delete trigger are detected.
+    // Removing only this hop's rows would hide its removals from hosts whose
+    // persisted cursor sits at or after an older surviving group's journal row
+    // (`attachment_removals` only sets `reset_required=true` when the cursor
+    // falls below the oldest remaining row). Clearing the whole journal while
+    // keeping `attachment_body_removal_meta.high_water` erases every forgotten
+    // group id and forces every cursor strictly below `high_water` to perform
+    // one full derivative-cache reconciliation.
+    let has_body_removals: bool = tx
+        .query_row_cached(
+            "SELECT EXISTS(SELECT 1 FROM attachment_body_removals WHERE group_id_hex = ?1)",
             params![hop_hex],
+            |row| row.get(0),
         )
         .storage()?;
+    if has_body_removals {
+        deleted = deleted.saturating_add(
+            tx.execute_cached("DELETE FROM attachment_body_removals", [])
+                .storage()?,
+        );
     }
     Ok(deleted)
 }

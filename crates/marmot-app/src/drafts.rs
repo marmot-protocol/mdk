@@ -429,7 +429,7 @@ impl MarmotApp {
     ) -> Result<T, AppError> {
         let files = self.draft_files(storage, group);
         let result = write()?;
-        self.unlink_released_draft_files(account_ref, storage, &files);
+        self.unlink_released_media_files(account_ref, storage, &files);
         Ok(result)
     }
     /// The staged files a group's draft owns now. Best effort: a failed read
@@ -446,7 +446,7 @@ impl MarmotApp {
     }
     /// Unlinks those of `files` whose rows are gone. Best effort; the sweep
     /// removes anything left. Blocking.
-    pub(crate) fn unlink_released_draft_files(
+    pub(crate) fn unlink_released_media_files(
         &self,
         account_ref: &str,
         storage: &storage_sqlite::SqliteAccountStorage,
@@ -556,7 +556,7 @@ impl MarmotApp {
             &attachments,
         );
         if result.is_ok() {
-            self.unlink_released_draft_files(&account.label, &storage, &files);
+            self.unlink_released_media_files(&account.label, &storage, &files);
         }
         match result {
             Ok(draft) => {

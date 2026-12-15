@@ -11318,21 +11318,37 @@ async fn sweep_keeps_unread_message_in_read_marker_wall_second() {
         .expect("retention decision pins an expiry")
         + 6)
         * 1_000;
+    // The first sweep prunes the read message (and any earlier read rows) while
+    // keeping the same-second unread message intact (mdk#2425, mdk#4433).
     let report = bob.sweep_expired_retention(sweep_now_ms).unwrap();
     let outcome = report
         .groups
         .iter()
         .find(|outcome| outcome.group_id_hex == group_id_hex)
         .expect("sweep reports the group");
-    assert_eq!(outcome.status, RetentionSweepStatus::DeferredUnread);
+    assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
+    assert!(outcome.pruned_messages >= 1);
+    let remaining_ids: Vec<String> = bob_timeline(&app)
+        .into_iter()
+        .map(|message| message.message_id_hex)
+        .collect();
     assert!(
-        bob_timeline(&app)
-            .iter()
-            .any(|message| message.message_id_hex == unread_id),
+        !remaining_ids.contains(&read_id),
+        "the already-read expired message must be pruned despite the same-second unread message"
+    );
+    assert!(
+        remaining_ids.contains(&unread_id),
         "the message the projection counts unread must survive the sweep"
     );
-    // An expired row deferred as unread has no deadline: it waits for a read,
-    // so no sweep is due now (mdk#3986).
+    // With only the unread expired message left, a follow-up sweep defers as
+    // unread and no sweep is due now (mdk#3986).
+    let repeat_report = bob.sweep_expired_retention(sweep_now_ms).unwrap();
+    let repeat_outcome = repeat_report
+        .groups
+        .iter()
+        .find(|outcome| outcome.group_id_hex == group_id_hex)
+        .expect("repeat sweep reports the group");
+    assert_eq!(repeat_outcome.status, RetentionSweepStatus::DeferredUnread);
     let due = bob.next_retention_sweep_due(sweep_now_ms).unwrap();
     assert!(
         due.is_none_or(|due| due > sweep_now_ms),
@@ -11344,7 +11360,7 @@ async fn sweep_keeps_unread_message_in_read_marker_wall_second() {
     assert_eq!(
         bob.next_retention_sweep_due(sweep_now_ms).unwrap(),
         Some(sweep_now_ms),
-        "once read, the expired pair makes a sweep due now"
+        "once read, the remaining expired message makes a sweep due now"
     );
     let report = bob.sweep_expired_retention(sweep_now_ms).unwrap();
     let outcome = report
@@ -11353,12 +11369,12 @@ async fn sweep_keeps_unread_message_in_read_marker_wall_second() {
         .find(|outcome| outcome.group_id_hex == group_id_hex)
         .expect("sweep reports the group");
     assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
-    assert!(outcome.pruned_messages >= 2);
+    assert!(outcome.pruned_messages >= 1);
     assert!(
         !bob_timeline(&app)
             .iter()
             .any(|message| message.message_id_hex == unread_id),
-        "once read, the expired pair prunes"
+        "once read, the remaining expired message prunes"
     );
     let due = bob.next_retention_sweep_due(sweep_now_ms).unwrap();
     assert!(
@@ -19838,6 +19854,186 @@ async fn offline_member_recovers_dismissal_label_after_admin_demotion() {
     alice.shutdown().await;
     bob.shutdown().await;
     carol.shutdown().await;
+}
+
+/// Regression for #4433: a local user delete (`kind:5` or admin `kind:4891`)
+/// scrubs the target's and its edits' `app_events` plaintext/tags immediately
+/// on the deleter's device, while a peer receiving that delete preserves raw
+/// `app_events` within the convergence rollback horizon (SC-083) and scrubs
+/// eagerly once `max_rewind_commits + 1` epochs advance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_message_scrubs_locally_immediately_and_peer_scrubs_past_rollback_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    home.create_account("bob").unwrap();
+
+    let (_relay, app, _url) = mock_app(&dir).await;
+    let mut bob = app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    let mut alice = app.client("alice").await.unwrap();
+    let group_id = alice
+        .create_group("delete scrub horizon", &["bob"])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    bob.sync().await.unwrap();
+
+    // Bob (non-admin) sends a chat and a tagged custom event carrying `imeta`,
+    // then deletes both with kind:5.
+    let bob_msg_id = bob
+        .send(&group_id, b"bob secret original")
+        .await
+        .unwrap()
+        .message_ids
+        .into_iter()
+        .next()
+        .expect("bob chat accepted");
+    let bob_tagged_id = bob
+        .send_custom_event(
+            &group_id,
+            30_078,
+            vec![vec![
+                "imeta".to_owned(),
+                "url https://blossom.example/bob-secret".to_owned(),
+                "filename bob-secret.png".to_owned(),
+                "m image/png".to_owned(),
+                format!("x {}", "55".repeat(32)),
+                "n 01020304".to_owned(),
+                "v mip04-v2".to_owned(),
+            ]],
+            "bob tagged secret".to_owned(),
+        )
+        .await
+        .unwrap()
+        .message_ids
+        .into_iter()
+        .next()
+        .expect("bob custom event accepted");
+
+    // Alice (admin) sends a chat and removes it with admin kind:4891.
+    let alice_msg_id = alice
+        .send(&group_id, b"alice admin-removed secret")
+        .await
+        .unwrap()
+        .message_ids
+        .into_iter()
+        .next()
+        .expect("alice chat accepted");
+
+    // Sync both so each holds the other's live messages before deletion.
+    alice.sync().await.unwrap();
+    bob.sync().await.unwrap();
+
+    // Bob deletes both of his messages (kind:5): Bob's local app_events scrub immediately!
+    bob.delete_message(&group_id, &bob_msg_id).await.unwrap();
+    bob.delete_message(&group_id, &bob_tagged_id).await.unwrap();
+    let bob_rows = app.messages("bob").unwrap();
+    let bob_local_msg = bob_rows
+        .iter()
+        .find(|m| m.message_id_hex == bob_msg_id)
+        .expect("bob keeps deleted chat row tombstone");
+    assert!(bob_local_msg.plaintext.is_empty());
+    assert!(bob_local_msg.tags.is_empty());
+    let bob_local_tagged = bob_rows
+        .iter()
+        .find(|m| m.message_id_hex == bob_tagged_id)
+        .expect("bob keeps deleted tagged row tombstone");
+    assert!(bob_local_tagged.plaintext.is_empty());
+    assert!(bob_local_tagged.tags.is_empty());
+
+    // Alice removes her message (admin kind:4891): Alice's local app_events scrub immediately!
+    alice
+        .delete_message(&group_id, &alice_msg_id)
+        .await
+        .unwrap();
+    let alice_rows = app.messages("alice").unwrap();
+    let alice_local_msg = alice_rows
+        .iter()
+        .find(|m| m.message_id_hex == alice_msg_id)
+        .expect("alice keeps deleted row tombstone");
+    assert!(alice_local_msg.plaintext.is_empty());
+
+    // Peer sync inside rollback horizon: Alice receives Bob's kind:5 deletes and
+    // Bob receives Alice's kind:4891 removal; both retain raw app_events inside
+    // the rollback horizon (SC-083).
+    alice.sync().await.unwrap();
+    bob.sync().await.unwrap();
+
+    let alice_peer_view = app.messages("alice").unwrap();
+    let alice_copy_of_bob = alice_peer_view
+        .iter()
+        .find(|m| m.message_id_hex == bob_msg_id)
+        .expect("alice holds bob's chat");
+    assert_eq!(
+        alice_copy_of_bob.plaintext, "bob secret original",
+        "within rollback horizon, peer retains raw plaintext for convergence withdrawal safety"
+    );
+    let alice_copy_of_tagged = alice_peer_view
+        .iter()
+        .find(|m| m.message_id_hex == bob_tagged_id)
+        .expect("alice holds bob's tagged message");
+    assert_eq!(alice_copy_of_tagged.plaintext, "bob tagged secret");
+    assert!(
+        !alice_copy_of_tagged.tags.is_empty(),
+        "within rollback horizon, peer retains raw tags for convergence withdrawal safety"
+    );
+    let bob_peer_view = app.messages("bob").unwrap();
+    let bob_copy_of_alice = bob_peer_view
+        .iter()
+        .find(|m| m.message_id_hex == alice_msg_id)
+        .expect("bob holds alice's message");
+    assert_eq!(
+        bob_copy_of_alice.plaintext, "alice admin-removed secret",
+        "within rollback horizon, peer retains admin-removed plaintext for withdrawal safety"
+    );
+
+    // Advance max_rewind_commits + 1 (6) epochs so all deletes cross the rollback horizon.
+    let max_rewind = marmot_session::CanonicalizationPolicy::default()
+        .convergence
+        .max_rewind_commits;
+    for step in 0..=max_rewind {
+        alice
+            .update_group_profile(&group_id, Some(&format!("horizon-{step}")), None)
+            .await
+            .unwrap();
+        let target_epoch = alice.group_mls_state(&group_id).unwrap().epoch;
+        sync_to_epoch(&mut bob, &group_id, target_epoch).await;
+    }
+
+    // Both peers have now eagerly scrubbed raw app_events plaintext and tags!
+    let alice_after = app.messages("alice").unwrap();
+    let alice_bob_msg = alice_after
+        .iter()
+        .find(|m| m.message_id_hex == bob_msg_id)
+        .expect("alice keeps bob chat tombstone");
+    assert!(
+        alice_bob_msg.plaintext.is_empty(),
+        "settled peer kind:5 delete must scrub chat plaintext"
+    );
+    let alice_bob_tagged = alice_after
+        .iter()
+        .find(|m| m.message_id_hex == bob_tagged_id)
+        .expect("alice keeps bob tagged tombstone");
+    assert!(
+        alice_bob_tagged.plaintext.is_empty(),
+        "settled peer kind:5 delete must scrub tagged plaintext"
+    );
+    assert!(
+        alice_bob_tagged.tags.is_empty(),
+        "settled peer kind:5 delete must scrub imeta tags"
+    );
+
+    let bob_after = app.messages("bob").unwrap();
+    let bob_alice_msg = bob_after
+        .iter()
+        .find(|m| m.message_id_hex == alice_msg_id)
+        .expect("bob keeps alice tombstone");
+    assert!(
+        bob_alice_msg.plaintext.is_empty(),
+        "settled peer kind:4891 removal must scrub plaintext"
+    );
 }
 
 #[path = "relay_runtime/attachment_retention.rs"]

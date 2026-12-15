@@ -2895,6 +2895,7 @@ impl MarmotApp {
             reinit_lineage_revision: 0,
             pending_applied_sync_summary: SyncSummary::default(),
             pending_applied_effects: Default::default(),
+            pending_settled_scrub_groups: Vec::new(),
             retained_projection_failures: 0,
             pending_resumed_message_notifications: Default::default(),
             pending_push_leaf_reconciliations: Default::default(),
@@ -9275,24 +9276,90 @@ impl MarmotApp {
         group_id_hex: &str,
         now: u64,
     ) -> Result<SecureDeleteExpiredResult, AppError> {
+        self.secure_prune_account_app_events_impl(label, group_id_hex, now, false)
+    }
+
+    pub(crate) fn secure_prune_read_expired_account_app_events(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        now: u64,
+    ) -> Result<SecureDeleteExpiredResult, AppError> {
+        self.secure_prune_account_app_events_impl(label, group_id_hex, now, true)
+    }
+
+    fn secure_prune_account_app_events_impl(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        now: u64,
+        read_only: bool,
+    ) -> Result<SecureDeleteExpiredResult, AppError> {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         let storage = self.account_storage(&account.label)?.app_storage();
         let policy = self.timeline_read_policy(&account.label);
         policy.commit_timeline_change(|| {
-            let result = storage.secure_prune_expired_app_events_with_commit(
-                group_id_hex,
-                now,
-                &account.account_id_hex,
-                &classifier,
-                || {
-                    policy
-                        .revision
-                        .send_modify(|revision| revision.prune = revision.prune.wrapping_add(1));
-                },
-            )?;
+            let bump_revision = || {
+                policy
+                    .revision
+                    .send_modify(|revision| revision.prune = revision.prune.wrapping_add(1));
+            };
+            let result = if read_only {
+                storage.secure_prune_read_expired_app_events_with_commit(
+                    group_id_hex,
+                    now,
+                    &account.account_id_hex,
+                    &classifier,
+                    bump_revision,
+                )?
+            } else {
+                storage.secure_prune_expired_app_events_with_commit(
+                    group_id_hex,
+                    now,
+                    &account.account_id_hex,
+                    &classifier,
+                    bump_revision,
+                )?
+            };
             Ok(result.into())
         })
+    }
+
+    pub(crate) fn scrub_settled_deleted_account_app_events(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        settled_before_epoch: Option<u64>,
+        retire_media_before_epoch: Option<u64>,
+    ) -> Result<storage_sqlite::ScrubDeletedAppEventsResult, AppError> {
+        let account = self.account_home().account(label)?;
+        let storage = self.account_storage(&account.label)?;
+        let result = storage.app_storage().scrub_settled_deleted_app_events(
+            group_id_hex,
+            settled_before_epoch,
+            retire_media_before_epoch,
+        )?;
+        self.unlink_released_media_files(&account.label, &storage, &result.released_media_files);
+        Ok(result)
+    }
+
+    pub(crate) fn scrub_deleted_account_app_events_by_control(
+        &self,
+        label: &str,
+        group_id_hex: &str,
+        control_message_id_hex: &str,
+        retire_media_before_epoch: Option<u64>,
+    ) -> Result<storage_sqlite::ScrubDeletedAppEventsResult, AppError> {
+        let account = self.account_home().account(label)?;
+        let storage = self.account_storage(&account.label)?;
+        let result = storage.app_storage().scrub_deleted_app_events_by_control(
+            group_id_hex,
+            control_message_id_hex,
+            retire_media_before_epoch,
+        )?;
+        self.unlink_released_media_files(&account.label, &storage, &result.released_media_files);
+        Ok(result)
     }
 
     /// Drop one failed own send from storage; see

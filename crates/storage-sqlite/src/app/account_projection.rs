@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 const SECURE_DELETE_RETENTION_OPERATION: &str = "retention";
+const SECURE_DELETE_SCRUB_OPERATION: &str = "deleted_app_event_scrub";
 pub(crate) const SECURE_DELETE_LOCAL_GROUP_OPERATION: &str = "local_group";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +331,7 @@ enum AppMessageRead {
 enum SecurePruneAppEventsMode {
     RecordedBefore(u64),
     ExpiredAt(u64),
+    ReadExpiredAt(u64),
 }
 
 impl SecurePruneAppEventsMode {
@@ -337,6 +339,7 @@ impl SecurePruneAppEventsMode {
         match self {
             Self::RecordedBefore(_) => "secure_prune_app_events_before",
             Self::ExpiredAt(_) => "secure_prune_expired_app_events",
+            Self::ReadExpiredAt(_) => "secure_prune_read_expired_app_events",
         }
     }
 }
@@ -2213,6 +2216,194 @@ impl SqliteAppStorage {
         )
     }
 
+    /// Delete expired app events at or before `now` while preserving any row
+    /// still protected as unread (and its `kind IN (7, 1009, 1018)` modifiers).
+    pub fn secure_prune_read_expired_app_events(
+        &self,
+        group_id_hex: &str,
+        now: u64,
+        local_account_id_hex: &str,
+        mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+    ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
+        self.secure_prune_read_expired_app_events_with_commit(
+            group_id_hex,
+            now,
+            local_account_id_hex,
+            mention_classifier,
+            || {},
+        )
+    }
+
+    /// Like [`Self::secure_prune_read_expired_app_events`], invoking
+    /// `on_commit` as soon as a pruning transaction commits.
+    pub fn secure_prune_read_expired_app_events_with_commit(
+        &self,
+        group_id_hex: &str,
+        now: u64,
+        local_account_id_hex: &str,
+        mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
+        on_commit: impl Fn(),
+    ) -> StorageResult<crate::app::timeline::SecurePruneAppEventsResult> {
+        self.secure_prune_app_events(
+            group_id_hex,
+            SecurePruneAppEventsMode::ReadExpiredAt(now),
+            local_account_id_hex,
+            mention_classifier,
+            on_commit,
+        )
+    }
+
+    /// Scrub deleted `app_events` rows (and dependent edits/media references)
+    /// whose authorizing `kind: 5` delete or `kind: 4891` removal has settled
+    /// strictly before `settled_before_epoch`, and retire unreferenced
+    /// `retention_managed = 1` media epoch secrets strictly before
+    /// `retire_media_before_epoch`.
+    ///
+    /// Takes a read-only fast path when no unscrubbed targets, retireable
+    /// secrets, or pending WAL checkpoint intents exist.
+    pub fn scrub_settled_deleted_app_events(
+        &self,
+        group_id_hex: &str,
+        settled_before_epoch: Option<u64>,
+        retire_media_before_epoch: Option<u64>,
+    ) -> StorageResult<crate::app::timeline::ScrubDeletedAppEventsResult> {
+        self.scrub_deleted_app_events_with(
+            group_id_hex,
+            "scrub_settled_deleted_app_events",
+            |tx| {
+                crate::app::timeline::scrub::has_settled_scrub_work_tx(
+                    tx,
+                    group_id_hex,
+                    settled_before_epoch,
+                    retire_media_before_epoch,
+                )
+            },
+            |tx| {
+                crate::app::timeline::scrub::scrub_settled_deleted_app_events_tx(
+                    tx,
+                    group_id_hex,
+                    settled_before_epoch,
+                    retire_media_before_epoch,
+                )
+            },
+        )
+    }
+
+    /// Immediately scrub the authorized targets (and dependent edits/media
+    /// references) of a specific `kind: 5` or `kind: 4891` control, used when
+    /// the local user publishes a delete/removal. Media epoch secrets are only
+    /// retired for epochs strictly before `retire_media_before_epoch`.
+    pub fn scrub_deleted_app_events_by_control(
+        &self,
+        group_id_hex: &str,
+        control_message_id_hex: &str,
+        retire_media_before_epoch: Option<u64>,
+    ) -> StorageResult<crate::app::timeline::ScrubDeletedAppEventsResult> {
+        self.scrub_deleted_app_events_with(
+            group_id_hex,
+            "scrub_deleted_app_events_by_control",
+            |tx| {
+                crate::app::timeline::scrub::has_control_scrub_work_tx(
+                    tx,
+                    group_id_hex,
+                    control_message_id_hex,
+                    retire_media_before_epoch,
+                )
+            },
+            |tx| {
+                crate::app::timeline::scrub::scrub_deleted_app_events_by_control_tx(
+                    tx,
+                    group_id_hex,
+                    control_message_id_hex,
+                    retire_media_before_epoch,
+                )
+            },
+        )
+    }
+
+    /// Cheap PK lookup returning `true` when `(group_id_hex, message_id_hex)`
+    /// stores a non-invalidated `kind: 5` delete or `kind: 4891` admin removal.
+    pub fn is_delete_or_remove_app_event(
+        &self,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> StorageResult<bool> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        self.lock()?
+            .query_row_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM app_events
+                    WHERE group_id_hex = ?1
+                      AND message_id_hex = ?2
+                      AND kind IN (5, 4891)
+                      AND invalidated = 0
+                 )",
+                params![group_id_hex.as_ref(), message_id_hex],
+                |row| row.get(0),
+            )
+            .storage()
+    }
+
+    fn scrub_deleted_app_events_with(
+        &self,
+        group_id_hex: &str,
+        method: &'static str,
+        has_work: impl Fn(&rusqlite::Connection) -> StorageResult<bool>,
+        scrub: impl Fn(
+            &rusqlite::Connection,
+        ) -> StorageResult<crate::app::timeline::ScrubDeletedAppEventsResult>,
+    ) -> StorageResult<crate::app::timeline::ScrubDeletedAppEventsResult> {
+        let group_id_hex = canonical_group_id_hex(group_id_hex);
+        let (work_needed, pending_intent) = self.connection.with_deferred_read_only(|conn| {
+            let work = has_work(conn)?;
+            let pending =
+                secure_delete_intent(conn, SECURE_DELETE_SCRUB_OPERATION, &group_id_hex)?.is_some();
+            Ok((work, pending))
+        })?;
+        if !work_needed && !pending_intent {
+            return Ok(crate::app::timeline::ScrubDeletedAppEventsResult::default());
+        }
+        let outcome = if work_needed {
+            retry_on_busy(|| {
+                let mut conn = self.lock()?;
+                let original = secure_delete_pragma(&conn)?;
+                conn.execute_batch("PRAGMA secure_delete = ON;").storage()?;
+                let scrub_outcome = (|| {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .storage()?;
+                    let outcome = scrub(&tx)?;
+                    if outcome.did_work() {
+                        merge_secure_scrub_intent_tx(&tx, &group_id_hex, &outcome)?;
+                    }
+                    tx.commit().storage()?;
+                    Ok(outcome)
+                })();
+                let restore = restore_secure_delete_pragma(&conn, original);
+                combine_secure_delete_operation_and_restore(scrub_outcome, restore)
+            })?
+        } else {
+            crate::app::timeline::ScrubDeletedAppEventsResult::default()
+        };
+        let released_media_files = outcome.released_media_files.clone();
+        let finish = finish_secure_delete_checkpoint_intent::<
+            crate::app::timeline::ScrubDeletedAppEventsResult,
+        >(self, SECURE_DELETE_SCRUB_OPERATION, &group_id_hex)?;
+        let mut final_outcome = finish.result.unwrap_or(outcome);
+        final_outcome.released_media_files = released_media_files;
+        final_outcome.erasure_pending = finish.erasure_pending;
+        if final_outcome.did_work() {
+            tracing::debug!(
+                target: "storage_sqlite::app::account_projection",
+                method = method,
+                scrubbed_events = final_outcome.scrubbed_events,
+                pruned_media_epoch_secrets = final_outcome.pruned_media_epoch_secrets,
+                "scrubbed deleted app events"
+            );
+        }
+        Ok(final_outcome)
+    }
+
     /// Drop one own send that reached no one, at the user's request: its
     /// source row, edits, media references and timeline row, securely, as
     /// retention drops an expired message. Nothing is published. `None` when
@@ -2274,6 +2465,15 @@ impl SqliteAppStorage {
                 }
                 SecurePruneAppEventsMode::ExpiredAt(now) => {
                     crate::app::timeline::secure_prune_expired_app_events_tx(
+                        tx,
+                        group_id_hex,
+                        now,
+                        local_account_id_hex,
+                        mention_classifier,
+                    )?
+                }
+                SecurePruneAppEventsMode::ReadExpiredAt(now) => {
+                    crate::app::timeline::secure_prune_read_expired_app_events_tx(
                         tx,
                         group_id_hex,
                         now,
@@ -4529,6 +4729,32 @@ fn merge_secure_prune_intent_tx(
     upsert_secure_delete_intent_tx(
         tx,
         SECURE_DELETE_RETENTION_OPERATION,
+        &group_id_hex,
+        &result_json,
+    )
+}
+
+fn merge_secure_scrub_intent_tx(
+    tx: &Connection,
+    group_id_hex: &str,
+    new_result: &crate::app::timeline::ScrubDeletedAppEventsResult,
+) -> StorageResult<()> {
+    let group_id_hex = canonical_group_id_hex(group_id_hex);
+    let mut merged = crate::app::timeline::ScrubDeletedAppEventsResult::default();
+    if let Some(intent) = secure_delete_intent(tx, SECURE_DELETE_SCRUB_OPERATION, &group_id_hex)? {
+        let existing = serde_json::from_str::<crate::app::timeline::ScrubDeletedAppEventsResult>(
+            &intent.result_json,
+        )
+        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+        merged.merge_from(existing);
+    }
+    merged.merge_from(new_result.clone());
+    merged.erasure_pending = false;
+    let result_json = serde_json::to_string(&merged)
+        .map_err(|error| StorageError::Serialization(error.to_string()))?;
+    upsert_secure_delete_intent_tx(
+        tx,
+        SECURE_DELETE_SCRUB_OPERATION,
         &group_id_hex,
         &result_json,
     )
