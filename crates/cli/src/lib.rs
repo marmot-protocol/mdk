@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ pub(crate) fn write_private_file(path: &Path, bytes: impl AsRef<[u8]>) -> std::i
     if let Some(parent) = private_parent_dir(path) {
         create_private_dir_all(parent)?;
     }
-    write_private_file_contents(path, bytes)
+    fs_private::write_private(path, bytes.as_ref())
 }
 
 /// Write a caller-chosen output file — a decrypted download — with private
@@ -77,7 +77,7 @@ pub(crate) fn write_private_output_file(
     if let Some(parent) = private_parent_dir(path) {
         create_missing_dirs_private(parent)?;
     }
-    write_private_file_contents(path, bytes)
+    fs_private::write_private(path, bytes.as_ref())
 }
 
 /// `create_dir_all` whose newly created directories are `0700`. Directories
@@ -95,22 +95,6 @@ fn create_missing_dirs_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, PRIVATE_DIR_MODE);
     builder.create(path)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "caller-chosen output paths may be symlinks; OpenOptionsExt::mode creates the file 0600"
-)]
-fn write_private_file_contents(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(PRIVATE_FILE_MODE);
-    let mut file = options.open(path)?;
-    file.write_all(bytes.as_ref())?;
-    #[cfg(unix)]
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-    Ok(())
 }
 
 #[expect(
@@ -2387,6 +2371,13 @@ mod tests {
             "the plaintext file itself stays private"
         );
 
+        // Replacing an existing destination must not preserve its permissive mode.
+        std::fs::set_permissions(&direct, std::fs::Permissions::from_mode(0o644)).unwrap();
+        crate::write_private_output_file(&direct, b"replacement")
+            .expect("download overwrites an existing regular file");
+        assert_eq!(std::fs::read(&direct).unwrap(), b"replacement");
+        assert_eq!(mode(&direct), 0o600);
+
         // Directories the download has to create are private; the existing
         // ancestor above them is still untouched.
         let nested = shared.join("a").join("b").join("note.txt");
@@ -2401,6 +2392,20 @@ mod tests {
         let home_file = dir.path().join("home").join("state.json");
         crate::write_private_file(&home_file, b"ok").expect("home write");
         assert_eq!(mode(&dir.path().join("home")), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_output_file_refuses_a_destination_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing.txt");
+        let output = dir.path().join("output.txt");
+        crate::write_private_output_file(&existing, b"original").unwrap();
+        std::os::unix::fs::symlink(&existing, &output).unwrap();
+
+        assert!(crate::write_private_output_file(&output, b"download").is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        assert_eq!(std::fs::read_link(&output).unwrap(), existing);
     }
 
     #[test]

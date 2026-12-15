@@ -601,7 +601,8 @@ local identity; recipients derive the media key from the delivering message's ep
 
 **Download.** `media download` resolves a projected media reference by plaintext hash, fetches, verifies, and decrypts
 the blob, and writes the plaintext file. `--output` is a file path or an existing directory (which receives the
-attachment's own file name); without it the file lands in the current directory. The file is written `0600`; existing
+attachment's own file name); without it the file lands in the current directory. On Unix, media and group-image
+downloads set the destination file to `0600` before writing and refuse a symlink in place of the file. Existing
 directories keep their permissions, and only directories the download creates are made private.
 
 **File paths.** `media upload`, `media download --output`, `groups set-image`, `groups create --image`, and
