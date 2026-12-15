@@ -10,11 +10,12 @@ use crate::{
     BidirectionalDecryptabilityObservation, CapturedTransportArtifactV1, CapturedTransportWindowV1,
     ClientBuilder, ClientObservation, DecryptabilityProbeSendStatus,
     DirectionalDecryptabilityProbe, EngineByteReplayV1, HarnessClient, HarnessStorageMode,
-    ScenarioAdminPolicyObservation, ScenarioInputLedgerEntry, ScenarioStep,
-    SubjectProgressSnapshot, SubjectTerminalBlocker, TransportBus, observe_client,
+    ScenarioAdminPolicyObservation, ScenarioGroupCiphersuiteObservation, ScenarioInputLedgerEntry,
+    ScenarioStep, SubjectProgressSnapshot, SubjectTerminalBlocker, TransportBus, observe_client,
     observe_client_exact,
 };
 use async_trait::async_trait;
+use cgka_engine::Ciphersuite;
 use cgka_engine::engine_metrics::EngineMetricsSnapshot;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
@@ -65,6 +66,11 @@ pub enum SubjectCapability {
     RetainedRelayConfiguration,
     /// Per-client `marmot.group.account-devices.v1` support and activation.
     AccountDevices,
+    /// Per-client ciphersuite and PQ/0x8010/0x8011/0x8014 capability
+    /// configuration plus group ciphersuite observation.
+    CiphersuiteConfiguration,
+    /// Two-phase `marmot.group.reinit.v1` (`0x8010`) group ciphersuite upgrade.
+    GroupReinit,
 }
 
 impl SubjectCapability {
@@ -98,6 +104,8 @@ impl SubjectCapability {
             Self::RetainedRelayControl => "retained_relay_control",
             Self::RetainedRelayConfiguration => "retained_relay_configuration",
             Self::AccountDevices => "account_devices",
+            Self::CiphersuiteConfiguration => "ciphersuite_configuration",
+            Self::GroupReinit => "group_reinit",
         }
     }
 
@@ -240,6 +248,41 @@ pub struct SubjectRemoveOwnAccountDevices<'a> {
     pub client: &'a str,
     pub devices: &'a [String],
     pub pending: &'a str,
+}
+
+/// Reconfigure per-client ciphersuite and PQ/0x8010/0x8011/0x8014 capabilities
+/// and restart the client so later KeyPackages and groups adopt them.
+pub struct SubjectConfigureClientCapabilities<'a> {
+    pub client: &'a str,
+    pub ciphersuite: Option<u16>,
+    pub supported_ciphersuites: Option<&'a [u16]>,
+    pub reinit_supported: Option<bool>,
+    pub welcome_wrap_key_supported: Option<bool>,
+    pub account_identity_proof_v3_supported: Option<bool>,
+}
+
+/// Exchange `kind 462` / `kind 463` ReInit KeyPackage offers for `target_ciphersuite`.
+pub struct SubjectExchangeReinitOffers<'a> {
+    pub action_id: &'a str,
+    pub requester: &'a str,
+    pub target_ciphersuite: u16,
+    pub peers: &'a [String],
+}
+
+/// Stage the Phase-1 `ReInit` Commit on the active group.
+pub struct SubjectPrepareReinitCommit<'a> {
+    pub action_id: &'a str,
+    pub initiator: &'a str,
+    pub target_ciphersuite: u16,
+    pub pending: &'a str,
+}
+
+/// Complete Phase-2 `ReInit` (`G_new` creation + Welcome publication/join).
+pub struct SubjectCompleteReinit<'a> {
+    pub action_id: &'a str,
+    pub initiator: &'a str,
+    pub inline_ratchet_tree: bool,
+    pub peers: &'a [String],
 }
 
 pub struct SubjectUpdateAdminPolicy<'a> {
@@ -395,6 +438,36 @@ pub trait ConvergenceSubject: Send {
         Err(SubjectError::unsupported(SubjectCapability::AccountDevices))
     }
 
+    fn configure_client_capabilities(
+        &mut self,
+        _action: SubjectConfigureClientCapabilities<'_>,
+    ) -> Result<(), SubjectError> {
+        Err(SubjectError::unsupported(
+            SubjectCapability::CiphersuiteConfiguration,
+        ))
+    }
+
+    async fn exchange_reinit_offers(
+        &mut self,
+        _action: SubjectExchangeReinitOffers<'_>,
+    ) -> Result<(), SubjectError> {
+        Err(SubjectError::unsupported(SubjectCapability::GroupReinit))
+    }
+
+    async fn prepare_reinit_commit(
+        &mut self,
+        _action: SubjectPrepareReinitCommit<'_>,
+    ) -> Result<(), SubjectError> {
+        Err(SubjectError::unsupported(SubjectCapability::GroupReinit))
+    }
+
+    async fn complete_reinit(
+        &mut self,
+        _action: SubjectCompleteReinit<'_>,
+    ) -> Result<(), SubjectError> {
+        Err(SubjectError::unsupported(SubjectCapability::GroupReinit))
+    }
+
     async fn send_application(
         &mut self,
         _action: SubjectSendApplication<'_>,
@@ -505,6 +578,15 @@ pub trait ConvergenceSubject: Send {
     ) -> Result<Vec<ScenarioAdminPolicyObservation>, SubjectError> {
         Err(SubjectError::unsupported(
             SubjectCapability::AdminPolicyObservation,
+        ))
+    }
+
+    fn observe_group_ciphersuite(
+        &self,
+        _clients: &[String],
+    ) -> Result<Vec<ScenarioGroupCiphersuiteObservation>, SubjectError> {
+        Err(SubjectError::unsupported(
+            SubjectCapability::CiphersuiteConfiguration,
         ))
     }
 
@@ -770,6 +852,21 @@ pub fn required_capabilities(step: &ScenarioStep) -> Vec<SubjectCapability> {
             SubjectCapability::AccountDevices,
             SubjectCapability::CrashReopen,
         ]
+    } else if matches!(step, ScenarioStep::ConfigureClientCapabilities { .. }) {
+        vec![
+            SubjectCapability::CiphersuiteConfiguration,
+            SubjectCapability::CrashReopen,
+        ]
+    } else if matches!(
+        step,
+        ScenarioStep::ExchangeReinitOffers { .. }
+            | ScenarioStep::PrepareReinitCommit { .. }
+            | ScenarioStep::CompleteReinit { .. }
+    ) {
+        vec![
+            SubjectCapability::GroupReinit,
+            SubjectCapability::GroupMutation,
+        ]
     } else if matches!(
         step,
         ScenarioStep::RequireAccountDevices { .. }
@@ -789,6 +886,7 @@ pub fn required_capabilities(step: &ScenarioStep) -> Vec<SubjectCapability> {
         vec![match step {
             ScenarioStep::CreateGroup { .. }
             | ScenarioStep::InviteMembers { .. }
+            | ScenarioStep::ExpectInviteMembersError { .. }
             | ScenarioStep::RemoveMembers { .. }
             | ScenarioStep::SelfUpdate { .. }
             | ScenarioStep::UpdateGroupData { .. }
@@ -796,6 +894,9 @@ pub fn required_capabilities(step: &ScenarioStep) -> Vec<SubjectCapability> {
             | ScenarioStep::UpdateAdminPolicy { .. }
             | ScenarioStep::ExpectUpdateAdminPolicyError { .. }
             | ScenarioStep::Leave { .. } => SubjectCapability::GroupMutation,
+            ScenarioStep::ObserveGroupCiphersuite { .. } => {
+                SubjectCapability::CiphersuiteConfiguration
+            }
             ScenarioStep::AcknowledgeOutbound { .. } => SubjectCapability::OutboundPublication,
             ScenarioStep::SendAppMessage { .. } => SubjectCapability::ApplicationMessaging,
             ScenarioStep::DeliverAll | ScenarioStep::Tick { .. } => {
@@ -844,7 +945,11 @@ pub fn required_capabilities(step: &ScenarioStep) -> Vec<SubjectCapability> {
             ScenarioStep::SetAccountDevicesSupport { .. }
             | ScenarioStep::RequireAccountDevices { .. }
             | ScenarioStep::ExpectRequireAccountDevicesError { .. }
-            | ScenarioStep::RemoveOwnAccountDevices { .. } => {
+            | ScenarioStep::RemoveOwnAccountDevices { .. }
+            | ScenarioStep::ConfigureClientCapabilities { .. }
+            | ScenarioStep::ExchangeReinitOffers { .. }
+            | ScenarioStep::PrepareReinitCommit { .. }
+            | ScenarioStep::CompleteReinit { .. } => {
                 unreachable!("handled above")
             }
             ScenarioStep::InGroup { .. } => unreachable!("handled above"),
@@ -1102,6 +1207,8 @@ impl EngineHarnessSubject {
             SubjectCapability::ClientStateAssertion,
             SubjectCapability::MultiGroup,
             SubjectCapability::AccountDevices,
+            SubjectCapability::CiphersuiteConfiguration,
+            SubjectCapability::GroupReinit,
         ]);
         Ok(Self {
             descriptor: SubjectDescriptor {
@@ -1345,20 +1452,82 @@ impl EngineHarnessSubject {
             })
     }
 
-    async fn fresh_key_packages(
+    async fn fresh_key_packages_for_ciphersuite(
         &mut self,
         labels: &[String],
+        ciphersuite: Ciphersuite,
     ) -> Result<Vec<KeyPackage>, SubjectError> {
         let mut key_packages = Vec::with_capacity(labels.len());
         for label in labels {
             key_packages.push(
                 self.client_mut(label)?
-                    .try_fresh_key_package()
+                    .try_fresh_key_package_for_ciphersuite(ciphersuite)
                     .await
                     .map_err(subject_engine_error)?,
             );
         }
         Ok(key_packages)
+    }
+
+    pub(crate) fn send_reinit_request_for_client(
+        &mut self,
+        requester: &str,
+        target_ciphersuite: u16,
+    ) -> Result<(), SubjectError> {
+        let suite = parse_ciphersuite_id(target_ciphersuite)?;
+        self.client_mut(requester)?
+            .try_send_reinit_key_package_request(suite)
+            .map_err(subject_engine_error)
+    }
+
+    pub(crate) fn respond_to_reinit_requests_for_client(
+        &mut self,
+        client: &str,
+    ) -> Result<usize, SubjectError> {
+        self.client_mut(client)?
+            .try_respond_to_reinit_requests()
+            .map_err(subject_engine_error)
+    }
+
+    pub(crate) async fn complete_reinit_phase2_and_publish(
+        &mut self,
+        initiator: &str,
+        inline_ratchet_tree: bool,
+    ) -> Result<cgka_engine::reinit::ReInitPhase2Output, SubjectError> {
+        let old_gid = self
+            .client(initiator)?
+            .replay_group_id()
+            .cloned()
+            .ok_or_else(|| {
+                SubjectError::new("missing_group", "must create or join a group first")
+            })?;
+        let phase2 = self
+            .client_mut(initiator)?
+            .complete_reinit_phase2(&old_gid, inline_ratchet_tree)
+            .map_err(subject_engine_error)?;
+        self.client_mut(initiator)?
+            .publish_reinit_welcomes(&phase2)
+            .await
+            .map_err(subject_engine_error)?;
+        self.client_mut(initiator)?
+            .select_default_group(phase2.new_group_id.clone());
+        if let Some(group) = &self.active_scenario_group {
+            self.scenario_groups
+                .insert(group.clone(), phase2.new_group_id.clone());
+        }
+        Ok(phase2)
+    }
+
+    pub(crate) async fn tick_client_with_ratchet_tree(
+        &mut self,
+        client: &str,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<(), SubjectError> {
+        let outcomes = self
+            .client_mut(client)?
+            .tick_ingest_only_with_ratchet_tree(ratchet_tree)
+            .await;
+        ensure_tick_succeeded(outcomes)
     }
 
     fn member_ids(&self, labels: &[String]) -> Result<Vec<MemberId>, SubjectError> {
@@ -1639,7 +1808,10 @@ impl ConvergenceSubject for EngineHarnessSubject {
             ));
         }
         let initial_admins = self.member_ids(action.initial_admins)?;
-        let key_packages = self.fresh_key_packages(action.invitees).await?;
+        let creator_ciphersuite = self.client(action.creator)?.engine().ciphersuite();
+        let key_packages = self
+            .fresh_key_packages_for_ciphersuite(action.invitees, creator_ciphersuite)
+            .await?;
         let required_features = required_features_from_names(action.required_features)?;
         let creator = self.client_mut(action.creator)?;
         creator.name_next_scenario_input(action.action_id);
@@ -1674,7 +1846,13 @@ impl ConvergenceSubject for EngineHarnessSubject {
         &mut self,
         action: SubjectInviteMembers<'_>,
     ) -> Result<(), SubjectError> {
-        let key_packages = self.fresh_key_packages(action.invitees).await?;
+        let group_ciphersuite = self
+            .client(action.inviter)?
+            .group_ciphersuite()
+            .map_err(subject_engine_error)?;
+        let key_packages = self
+            .fresh_key_packages_for_ciphersuite(action.invitees, group_ciphersuite)
+            .await?;
         let inviter = self.client_mut(action.inviter)?;
         inviter.name_next_scenario_input(action.action_id);
         let pending_ref = inviter
@@ -1791,6 +1969,75 @@ impl ConvergenceSubject for EngineHarnessSubject {
             .await
             .map_err(subject_engine_error)?;
         self.insert_pending(action.pending, action.client, pending_ref)
+    }
+
+    fn configure_client_capabilities(
+        &mut self,
+        action: SubjectConfigureClientCapabilities<'_>,
+    ) -> Result<(), SubjectError> {
+        let ciphersuite = action.ciphersuite.map(parse_ciphersuite_id).transpose()?;
+        let supported_ciphersuites = action
+            .supported_ciphersuites
+            .map(|ids| {
+                ids.iter()
+                    .copied()
+                    .map(parse_ciphersuite_id)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        self.client_mut(action.client)?.configure_pq_capabilities(
+            ciphersuite,
+            supported_ciphersuites,
+            action.reinit_supported,
+            action.welcome_wrap_key_supported,
+            action.account_identity_proof_v3_supported,
+        );
+        ConvergenceSubject::restart(self, action.client)
+    }
+
+    async fn exchange_reinit_offers(
+        &mut self,
+        action: SubjectExchangeReinitOffers<'_>,
+    ) -> Result<(), SubjectError> {
+        self.send_reinit_request_for_client(action.requester, action.target_ciphersuite)?;
+        self.bus.deliver_all();
+        for peer in action.peers {
+            let outcomes = self.client_mut(peer)?.tick().await;
+            ensure_tick_succeeded(outcomes)?;
+            self.respond_to_reinit_requests_for_client(peer)?;
+        }
+        self.bus.deliver_all();
+        let outcomes = self.client_mut(action.requester)?.tick().await;
+        ensure_tick_succeeded(outcomes)
+    }
+
+    async fn prepare_reinit_commit(
+        &mut self,
+        action: SubjectPrepareReinitCommit<'_>,
+    ) -> Result<(), SubjectError> {
+        let suite = parse_ciphersuite_id(action.target_ciphersuite)?;
+        let client = self.client_mut(action.initiator)?;
+        client.name_next_scenario_input(action.action_id);
+        let pending_ref = client
+            .try_prepare_reinit_commit(suite)
+            .await
+            .map_err(subject_engine_error)?;
+        self.insert_pending(action.pending, action.initiator, pending_ref)
+    }
+
+    async fn complete_reinit(
+        &mut self,
+        action: SubjectCompleteReinit<'_>,
+    ) -> Result<(), SubjectError> {
+        let phase2 = self
+            .complete_reinit_phase2_and_publish(action.initiator, action.inline_ratchet_tree)
+            .await?;
+        self.bus.deliver_all();
+        let ext_tree = phase2.external_ratchet_tree.as_deref();
+        for peer in action.peers {
+            self.tick_client_with_ratchet_tree(peer, ext_tree).await?;
+        }
+        Ok(())
     }
 
     async fn send_application(
@@ -2172,11 +2419,9 @@ impl ConvergenceSubject for EngineHarnessSubject {
         let mut sends = BTreeMap::new();
         for sender in labels {
             let payload = format!("cgka-decryptability-probe/v1/{step_index}/{sender}");
-            let status = match self
-                .client_mut(sender)?
-                .try_send_app(payload.clone().into_bytes())
-                .await
-            {
+            let client = self.client_mut(sender)?;
+            client.name_next_scenario_input(format!("probe/{step_index}/{sender}"));
+            let status = match client.try_send_app(payload.clone().into_bytes()).await {
                 Ok((status, logical_id)) => (status, Some(logical_id)),
                 Err(error) => (
                     DecryptabilityProbeSendStatus::Failed {
@@ -2288,6 +2533,34 @@ impl ConvergenceSubject for EngineHarnessSubject {
                 Ok(ScenarioAdminPolicyObservation {
                     client: label.clone(),
                     admins: self.client(label)?.admin_labels(),
+                })
+            })
+            .collect()
+    }
+
+    fn observe_group_ciphersuite(
+        &self,
+        clients: &[String],
+    ) -> Result<Vec<ScenarioGroupCiphersuiteObservation>, SubjectError> {
+        clients
+            .iter()
+            .map(|label| {
+                let client = self.client(label)?;
+                let suite = client.group_ciphersuite().map_err(subject_engine_error)?;
+                let snapshot = client.canonical_group_snapshot();
+                let mut leaf_advertised = BTreeSet::new();
+                if let Some((first, rest)) = snapshot.leaves.split_first() {
+                    leaf_advertised.extend(first.capabilities.app_components.iter().copied());
+                    for leaf in rest {
+                        leaf_advertised.retain(|id| leaf.capabilities.app_components.contains(id));
+                    }
+                }
+                Ok(ScenarioGroupCiphersuiteObservation {
+                    client: label.clone(),
+                    ciphersuite: u16::from(suite),
+                    is_post_quantum: cgka_engine::provider::is_post_quantum_ciphersuite(suite),
+                    required_app_components: snapshot.required_capabilities.app_components,
+                    leaf_advertised_app_components: leaf_advertised.into_iter().collect(),
                 })
             })
             .collect()
@@ -2616,6 +2889,16 @@ pub(crate) fn classify_engine_error(error: &EngineError) -> (SubjectFailureCateg
     (category, observe_engine_error(error))
 }
 
+fn parse_ciphersuite_id(id: u16) -> Result<Ciphersuite, SubjectError> {
+    Ciphersuite::try_from(id).map_err(|_| {
+        SubjectError::classified(
+            SubjectFailureCategory::ExpectedRefusal,
+            "unsupported_ciphersuite",
+            format!("unsupported MLS ciphersuite id 0x{id:04x}"),
+        )
+    })
+}
+
 fn subject_engine_error(error: EngineError) -> SubjectError {
     let (category, code) = classify_engine_error(&error);
     SubjectError::classified(
@@ -2692,6 +2975,11 @@ fn observe_engine_error(error: &EngineError) -> String {
         EngineError::GroupNotHydrated(_) => "group_not_hydrated",
         EngineError::UnknownMember { .. } => "unknown_member",
         EngineError::NotAMember { .. } => "not_a_member",
+        EngineError::Other(message)
+            if message.contains("an account holds more than") && message.contains("leaves") =>
+        {
+            "account_devices_leaf_limit_exceeded"
+        }
         EngineError::Other(_) => "other",
         EngineError::Backend(_) => "backend",
         EngineError::Storage(_) => "storage",

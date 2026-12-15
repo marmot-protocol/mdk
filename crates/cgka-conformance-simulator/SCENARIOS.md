@@ -169,6 +169,52 @@ These are the scenarios another implementation should be able to load from JSON 
   Bob is removed and not observed. A rule that gave the same-account Commit the admin class would leave the digest to
   decide.
 
+### `account-devices-sibling-mutual-removal-race/v1`
+
+- File: `vectors/account-devices-sibling-mutual-removal-race.v1.json`
+- Setup: Alice and Bob's two devices (`bob-phone`, `bob-laptop`) found a group requiring `0x800d`. From epoch 1,
+  `bob-phone` stages `remove_own_account_devices(["bob-laptop"])` while `bob-laptop` concurrently stages
+  `remove_own_account_devices(["bob-phone"])`.
+- Pressure: two sibling devices of one account mutually remove each other from the same parent. Both commits share
+  `ordinary` priority and the same authenticated committer identity, forcing tie-breaking down to `tip_digest`.
+- Expected: Alice records a settled `tip_digest` convergence decision at epoch 2 with 2 surviving leaves, `0x800d`
+  required and valid, and no pending work.
+
+### `account-devices-leaf-limit-boundary/v1`
+
+- File: `vectors/account-devices-leaf-limit-boundary.v1.json`
+- Setup: Alice (initially without `0x800d`) creates a 22-member group with 21 devices of Bob (`bob-01`..`bob-21`).
+  Alice then enables `0x800d`, refreshes her leaf, and attempts `require_account_devices`. After `bob-21` departs via
+  `SelfRemove` (leaving exactly 20 Bob leaves), Alice activates `0x800d` and attempts to re-invite `bob-21`.
+- Pressure: exact enforcement of `MAX_LEAVES_PER_ACCOUNT = 20` on both activation and post-activation invitations.
+- Expected: activation with 21 leaves fails with `account_devices_activation_refused`; once `bob-21` departs to 20
+  leaves, activation succeeds; re-inviting `bob-21` as a 21st leaf is refused with `account_devices_leaf_limit_exceeded`; Alice and `bob-01` reach exact canonical
+  equivalence at epoch 4 with 21 total leaves, `0x800d` required, and no pending work.
+
+### `pq-native-founding-and-messaging/v1`
+
+- File: `vectors/pq-native-founding-and-messaging.v1.json`
+- Setup: Alice, Bob, and Carol configure native `0x0020` (`MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`)
+  with `0x8010`, `0x8011`, and `0x8014` under the `current` profile. Alice founds a native `0x0020` group, members
+  exchange application messages, Bob rotates via `self_update`, and Carol sends post-rotation traffic.
+- Pressure: native post-quantum founding, `0x8014` Welcome wrapping, `0x8011` hybrid proof enforcement, and key
+  rotation without classical fallback.
+- Expected: all three clients reach exact canonical equivalence at epoch 2 with 3 members, observe `0x0020`
+  (`is_post_quantum = true`), require `0x8011`, advertise `0x8010`/`0x8011`/`0x8014`, pass bidirectional
+  decryptability probes, and retain no pending work.
+
+### `pq-reinit-0x0001-to-0x0020-convergence/v1`
+
+- File: `vectors/pq-reinit-0x0001-to-0x0020-convergence.v1.json`
+- Setup: Alice, Bob, and Carol configure primary `0x0001` with supported `[0x0001, 0x0020]` and `0x8010`/`0x8011`/
+  `0x8014`. Alice founds a `0x0001` group, exchanges `kind 462`/`kind 463` ReInit KeyPackage offers for `0x0020`,
+  commits and settles Phase-1 `ReInit`, completes Phase-2 successor creation, and runs a post-upgrade `self_update` and
+  application message exchange.
+- Pressure: full two-phase `0x8010` ciphersuite migration from classical `0x0001` to post-quantum `0x0020`.
+- Expected: all three clients converge on the successor group at epoch 2 with exact canonical equivalence, observe
+  `0x0020` (`is_post_quantum = true`) requiring `0x8010` and `0x8011` with `0x8014` leaf advertisement, pass active
+  bidirectional decryptability, and retain no pending work.
+
 ### `cross-route-own-commit-recovery/v1`
 
 - File: `vectors/cross-route-own-commit-recovery.v1.json`
@@ -965,6 +1011,21 @@ That fixture persists `GeneratedScenarioInputV1` first, then replays it with the
 (`--worker --input FILE --storage file --out NEW_DIR`) and checks the strict report and fixture candidate.
 Do not commit generated replay artifacts or checkpoints.
 
+### `pq-large-group-pressure/v1`
+
+- Generator: `generate_pq_large_group_pressure_family` (generator version `1`, workload-profile version `1`).
+- Setup: mirrors the six-arm cost-ordered size/admin/traffic catalog of `large-group-pressure/v1` under
+  `ProtocolProfile::Current` with every member configured for native `0x0020`
+  (`MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`), `0x8010`, `0x8011`, and `0x8014` before founding.
+  Keeping it as a separate versioned family preserves `large-group-pressure/v1` case hashes unchanged.
+- Pressure: ML-DSA-44 / X-Wing wire sizes, ratchet-tree thresholds, `0x8014` Welcome wrapping, `0x8011` hybrid identity
+  proof enforcement, and multi-member fanout and churn under native `0x0020`.
+- Expected: exact canonical equivalence across every live member, `0x0020` (`is_post_quantum = true`) observed with
+  `0x8011` required and `0x8010`/`0x8011`/`0x8014` advertised, exact payload multisets on the representative cohort,
+  active bidirectional decryptability, and exact pending-work closure. Ordinary executable canaries run the 10- and
+  16-member arms in `tests/simulator/pq_pressure_and_chaos.rs`, with a 32-member arm available as an explicit ignored
+  stress test.
+
 ### `convergence-chaos/v1`
 
 - Generator: `generate_convergence_chaos_family` (generator version `6`).
@@ -1111,6 +1172,19 @@ The active decryptability probe drains bounded transport turns for messages publ
 requires publication evidence plus exact recipient delivery. Queued admission alone remains a failed probe.
 Run with `cargo test --release --locked -p cgka-conformance-simulator --test simulator offline_catchup_regression::`.
 This engine-and-retained-relay regression does not establish app queue, SDK delivery, or relay pagination behavior.
+
+### `pq-offline-catchup-pressure/v1`
+
+- Generator: `generate_pq_offline_catchup_pressure_family` (generator version `1`, workload-profile version `1`).
+- Setup: mirrors the four-tier, six-arm `offline-catchup-pressure/v1` retained-relay catalog under
+  `ProtocolProfile::Current` with every member configured for native `0x0020`, `0x8010`, `0x8011`, and `0x8014`, while
+  keeping `offline-catchup-pressure/v1` case hashes untouched.
+- Pressure: offline retained-relay catch-up over larger ML-DSA-44/X-Wing envelopes, reverse-order multi-copy
+  redelivery, competing commit waves, and `E3` deferred-peel byte budgets across encrypted file-backed restarts.
+- Expected: Bob receives the full backlog payload multiset exactly once, converges to exact canonical equality with no
+  pending work, observes `0x0020` (`is_post_quantum = true`) with `0x8011` required, and passes active bidirectional
+  decryptability. Ordinary file-backed executable canaries in `tests/simulator/pq_pressure_and_chaos.rs` exercise the
+  smoke-24 natural, reverse-3x-duplicate, and competing-waves arms.
 
 ### General Simulator Integrity Checks
 

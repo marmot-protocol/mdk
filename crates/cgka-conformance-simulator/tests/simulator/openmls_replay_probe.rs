@@ -13,9 +13,11 @@ use cgka_conformance_simulator::openmls_projection::{
     canonicalize_stored_openmls_messages, materialize_openmls_candidate_paths,
     persist_openmls_canonicalization_dispositions, project_mls_message, replay_openmls_messages,
 };
-use cgka_conformance_simulator::{ClientBuilder, HarnessClient, TransportBus};
+use cgka_conformance_simulator::{
+    ClientBuilder, HarnessClient, POST_QUANTUM_CIPHERSUITE, TransportBus,
+};
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
+use cgka_engine::provider::{EngineOpenMlsProvider, is_post_quantum_ciphersuite, new_crypto};
 use cgka_engine::{DEFAULT_CIPHERSUITE, openmls_projection::OpenMlsProjectionError};
 use cgka_traits::app_components::{GROUP_PROFILE_COMPONENT_ID, encode_component_vectors};
 use cgka_traits::capabilities::{
@@ -1891,4 +1893,172 @@ fn store_created_message(
             deferred_peel: None,
         })
         .expect("message stored");
+}
+
+#[tokio::test]
+async fn native_pq_0x0020_openmls_replay_probe_materializes_witnessed_branch_and_rolls_back_cleanly()
+ {
+    let bus = TransportBus::ordered();
+    let mut alice = ClientBuilder::new(pad32(b"pq-probe-alice"))
+        .registry(selfremove_registry())
+        .current_pq_defaults()
+        .attach(&bus);
+    let mut bob = ClientBuilder::new(pad32(b"pq-probe-bob"))
+        .registry(selfremove_registry())
+        .current_pq_defaults()
+        .attach(&bus);
+    let mut carol = ClientBuilder::new(pad32(b"pq-probe-carol"))
+        .registry(selfremove_registry())
+        .current_pq_defaults()
+        .attach(&bus);
+    let mut observer = ClientBuilder::new(pad32(b"pq-probe-observer"))
+        .registry(selfremove_registry())
+        .current_pq_defaults()
+        .attach(&bus);
+
+    let bob_kp = bob
+        .fresh_key_package_for_ciphersuite(POST_QUANTUM_CIPHERSUITE)
+        .await;
+    let carol_kp = carol
+        .fresh_key_package_for_ciphersuite(POST_QUANTUM_CIPHERSUITE)
+        .await;
+    let observer_kp = observer
+        .fresh_key_package_for_ciphersuite(POST_QUANTUM_CIPHERSUITE)
+        .await;
+    let (group_id, pending) = alice
+        .create_group_with_admins_maybe_pending(
+            "pq-replay-probe",
+            vec![bob_kp, carol_kp, observer_kp],
+            vec![],
+            vec![bob.member_id()],
+        )
+        .await;
+    assert!(pending.is_none());
+    bus.deliver_all();
+    for client in [&mut bob, &mut carol, &mut observer] {
+        let outcomes = client.tick().await;
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        let suite = client.group_ciphersuite().expect("PQ group ciphersuite");
+        assert_eq!(suite, POST_QUANTUM_CIPHERSUITE);
+        assert!(is_post_quantum_ciphersuite(suite));
+    }
+
+    let base_epoch = observer.epoch().0;
+    let alice_pending = alice.update_group_data("pq-witnessed-branch").await;
+    let _bob_pending = bob.update_group_data("pq-quiet-branch").await;
+    let commit_messages = queued_commit_messages(&observer, &bus).await;
+    assert_eq!(
+        commit_messages.len(),
+        2,
+        "expected two racing 0x0020 commits"
+    );
+    assert_projected_kind(&commit_messages[0], OpenMlsContentKind::Commit, base_epoch);
+    assert_projected_kind(&commit_messages[1], OpenMlsContentKind::Commit, base_epoch);
+
+    let wrapped_alice_commit = bus
+        .queued_messages()
+        .into_iter()
+        .find(|msg| msg.id == commit_messages[0].id)
+        .expect("wrapped alice PQ commit queued");
+    alice.confirm(alice_pending).await;
+    bus.inject(carol.bus_id, wrapped_alice_commit);
+    assert!(carol.tick().await.iter().all(Result::is_ok));
+    assert_eq!(carol.epoch().0, base_epoch + 1);
+
+    let alice_witness = alice.send_app_capture(b"pq-witness-alice".to_vec()).await;
+    let alice_witness = openmls_projection_message(&alice, &alice_witness).await;
+    let carol_witness = carol.send_app_capture(b"pq-witness-carol".to_vec()).await;
+    let carol_witness = openmls_projection_message(&carol, &carol_witness).await;
+    assert_projected_kind(
+        &alice_witness,
+        OpenMlsContentKind::Application,
+        base_epoch + 1,
+    );
+    assert_projected_kind(
+        &carol_witness,
+        OpenMlsContentKind::Application,
+        base_epoch + 1,
+    );
+
+    // 1. Replay probe rolls back storage after materializing both 0x0020 branches.
+    let replayed = replay_openmls_messages(
+        observer.storage(),
+        &group_id,
+        &[commit_messages[0].clone(), alice_witness.clone()],
+    )
+    .expect("0x0020 OpenMLS replay succeeds");
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(
+        stored_openmls_epoch(observer.storage(), &group_id),
+        base_epoch,
+        "0x0020 replay must roll back storage cleanly"
+    );
+
+    // 2. Full batch canonicalization selects the witnessed 0x0020 branch regardless of order.
+    let forward = canonicalize_openmls_batch(
+        observer.storage(),
+        &group_id,
+        OpenMlsCanonicalizationBatch {
+            state: CanonicalizationState {
+                current_tip_epoch: base_epoch,
+                retained_anchor_epoch: base_epoch,
+                last_convergence_relevant_input_ms: 0,
+                seen_message_ids: BTreeSet::new(),
+            },
+            candidate_paths: vec![
+                OpenMlsCandidatePath {
+                    branch_id: "pq-alice-witnessed".into(),
+                    messages: vec![commit_messages[0].clone()],
+                },
+                OpenMlsCandidatePath {
+                    branch_id: "pq-bob-quiet".into(),
+                    messages: vec![commit_messages[1].clone()],
+                },
+            ],
+            pending_messages: vec![alice_witness.clone(), carol_witness.clone()],
+            already_delivered_app_ids: BTreeSet::new(),
+            outbound_intents: vec![],
+            policy: base_test_policy(),
+            now_ms: 2_000,
+        },
+    )
+    .expect("0x0020 canonicalize_openmls_batch succeeds");
+    assert_eq!(
+        forward.selected_branch_id.as_deref(),
+        Some("pq-alice-witnessed")
+    );
+    assert_eq!(forward.convergence_status, ConvergenceStatus::Settled);
+    assert_eq!(forward.accepted_app_messages.len(), 2);
+    assert_eq!(
+        stored_openmls_epoch(observer.storage(), &group_id),
+        base_epoch,
+        "canonicalize_openmls_batch must leave observer storage untouched"
+    );
+
+    // 3. Durable stored-message canonicalization reproduces the exact same selection on 0x0020.
+    store_created_message(observer.storage(), &group_id, &commit_messages[1]);
+    store_created_message(observer.storage(), &group_id, &commit_messages[0]);
+    store_created_message(observer.storage(), &group_id, &carol_witness);
+    store_created_message(observer.storage(), &group_id, &alice_witness);
+    let stored = canonicalize_stored_openmls_messages(
+        observer.storage(),
+        &group_id,
+        CanonicalizationState {
+            current_tip_epoch: base_epoch,
+            retained_anchor_epoch: base_epoch,
+            last_convergence_relevant_input_ms: 0,
+            seen_message_ids: BTreeSet::new(),
+        },
+        vec![],
+        base_test_policy(),
+        2_000,
+    )
+    .expect("0x0020 stored canonicalization succeeds");
+    assert_eq!(stored.convergence_status, ConvergenceStatus::Settled);
+    assert_eq!(stored.selected_tip, Some(base_epoch + 1));
+    assert_eq!(stored.accepted_app_messages.len(), 2);
+    assert_eq!(
+        observer.group_ciphersuite().expect("still 0x0020"),
+        POST_QUANTUM_CIPHERSUITE
+    );
 }

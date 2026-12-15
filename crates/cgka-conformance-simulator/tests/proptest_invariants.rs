@@ -45,9 +45,17 @@ use cgka_conformance_simulator::convergence::{
 };
 use cgka_conformance_simulator::proptest_support::{
     ConfirmOutcome, DeliveryProfile, HarnessIntent, confirm_outcome, delivery_profile, intent_seq,
+    multi_device_intent_seq,
 };
-use cgka_conformance_simulator::{ClientBuilder, HarnessClient, TransportBus};
+use cgka_conformance_simulator::{
+    ClientBuilder, HarnessClient, POST_QUANTUM_CIPHERSUITE, TransportBus,
+};
 use cgka_engine::feature_registry::FeatureRegistry;
+use cgka_engine::provider::is_post_quantum_ciphersuite;
+use cgka_traits::app_components::{
+    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, MAX_LEAVES_PER_ACCOUNT,
+    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+};
 use cgka_traits::capabilities::{
     Capability, CapabilityRequirement, Feature, FeatureStatus, RequirementLevel, TransportKind,
 };
@@ -1136,6 +1144,61 @@ async fn setup_group_with_standby(
     clients
 }
 
+/// Set up a native `0x0020` (`ProtocolProfile::Current` + `0x8011` + `0x8014` + `0x8010`)
+/// group with `active` founding members and `total - active` standby clients.
+/// `account_labels` lets callers map multiple devices onto one shared account identity.
+async fn setup_pq_group_with_accounts(
+    account_labels: &[&str],
+    active: usize,
+    bus: &TransportBus,
+    initial_admin_indices: &[usize],
+    account_devices_supported: bool,
+) -> Vec<HarnessClient> {
+    assert!(
+        active >= 2 && active <= account_labels.len(),
+        "need active in 2..=account_labels.len()"
+    );
+    let mut clients: Vec<HarnessClient> = account_labels
+        .iter()
+        .map(|label| {
+            ClientBuilder::new(pad32(label.as_bytes()))
+                .registry(registry())
+                .current_pq_defaults()
+                .account_devices_supported(account_devices_supported)
+                .attach(bus)
+        })
+        .collect();
+    let initial_admins = initial_admin_indices
+        .iter()
+        .copied()
+        .filter(|index| *index > 0 && *index < active)
+        .map(|index| clients[index].member_id())
+        .collect::<Vec<_>>();
+    let mut invite_kps = Vec::with_capacity(active - 1);
+    for c in clients.iter_mut().take(active).skip(1) {
+        invite_kps.push(
+            c.fresh_key_package_for_ciphersuite(POST_QUANTUM_CIPHERSUITE)
+                .await,
+        );
+    }
+    // `Current` founding creation is canonical immediately (`pending == None`).
+    let (_gid, pending) = clients[0]
+        .create_group_with_admins_maybe_pending("prop-pq", invite_kps, vec![], initial_admins)
+        .await;
+    assert!(
+        pending.is_none(),
+        "Current founding creation must return no pending ref"
+    );
+    bus.deliver_all();
+    for c in clients.iter_mut().take(active).skip(1) {
+        c.tick().await;
+    }
+    for c in clients.iter_mut() {
+        c.drain_events();
+    }
+    clients
+}
+
 /// Result of replaying an intent schedule against the harness clients.
 struct DriveOutcome {
     /// `initial_founder[i]` marks clients that started the scenario as founding members.
@@ -1442,7 +1505,12 @@ async fn drive_intents(
                     continue;
                 }
                 let is_admin = local_is_admin(&clients[inviter]);
-                let kp = clients[invitee].fresh_key_package().await;
+                let suite = clients[inviter]
+                    .group_ciphersuite()
+                    .expect("active inviter reads group ciphersuite");
+                let kp = clients[invitee]
+                    .fresh_key_package_for_ciphersuite(suite)
+                    .await;
                 let res = clients[inviter].try_invite(vec![kp]).await;
                 if !is_admin {
                     assert!(
@@ -1485,11 +1553,25 @@ async fn drive_intents(
                     continue;
                 }
                 let target_id = clients[target].member_id();
-                if !client_sees_member(&clients[remover], &target_id) {
+                if target_id == clients[remover].member_id()
+                    || !client_sees_member(&clients[remover], &target_id)
+                {
+                    continue;
+                }
+                let remaining_after_remove = (0..n)
+                    .filter(|&i| {
+                        still_member[i]
+                            && clients[i].has_active_group()
+                            && clients[i].member_id() != target_id
+                    })
+                    .count();
+                if remaining_after_remove < 2 {
                     continue;
                 }
                 let is_admin = local_is_admin(&clients[remover]);
-                let res = clients[remover].try_remove_members(vec![target_id]).await;
+                let res = clients[remover]
+                    .try_remove_members(vec![target_id.clone()])
+                    .await;
                 if !is_admin {
                     assert!(
                         matches!(res, Err(EngineError::NotGroupAdmin { .. })),
@@ -1497,6 +1579,72 @@ async fn drive_intents(
                     );
                 } else if let Ok(pending) = res {
                     clients[remover].confirm(pending).await;
+                    for i in 0..n {
+                        if clients[i].member_id() == target_id {
+                            still_member[i] = false;
+                            continuous_founder[i] = false;
+                            ever_removed[i] = true;
+                            invited_in_flight[i] = false;
+                        }
+                    }
+                    record_confirmed_commit(
+                        clients,
+                        bus,
+                        &mut invited_in_flight,
+                        &mut commits_authored,
+                        drain_each_commit,
+                    )
+                    .await;
+                } else if drain_each_commit {
+                    panic!(
+                        "admin Remove for client-{remover} -> client-{target} must succeed in sequential mode: {res:?}"
+                    );
+                }
+            }
+            HarnessIntent::RemoveOwnAccountDevices {
+                sender_idx,
+                target_idx,
+            } => {
+                let sender = sender_idx % n;
+                let target = target_idx % n;
+                if sender == target
+                    || !still_member[sender]
+                    || !still_member[target]
+                    || !clients[sender].has_active_group()
+                    || !clients[target].has_active_group()
+                    || active_member_count(clients, &still_member) <= 2
+                {
+                    continue;
+                }
+                let Ok(target_leaf_key) = clients[target].own_leaf_signature_key() else {
+                    continue;
+                };
+                let same_account = clients[sender].member_id() == clients[target].member_id();
+                if !same_account {
+                    // Cross-account RemoveOwnAccountDevices must be rejected.
+                    let res = clients[sender]
+                        .try_remove_own_account_devices(vec![target_leaf_key])
+                        .await;
+                    assert!(
+                        res.is_err(),
+                        "cross-account RemoveOwnAccountDevices from client-{sender} to client-{target} must fail"
+                    );
+                    continue;
+                }
+                let target_leaf_hex = hex::encode(&target_leaf_key);
+                let sender_sees_leaf = clients[sender]
+                    .canonical_group_snapshot()
+                    .leaves
+                    .iter()
+                    .any(|leaf| leaf.signature_public_key_hex == target_leaf_hex);
+                if !sender_sees_leaf {
+                    continue;
+                }
+                let res = clients[sender]
+                    .try_remove_own_account_devices(vec![target_leaf_key])
+                    .await;
+                if let Ok(pending) = res {
+                    clients[sender].confirm(pending).await;
                     still_member[target] = false;
                     continuous_founder[target] = false;
                     ever_removed[target] = true;
@@ -1511,7 +1659,7 @@ async fn drive_intents(
                     .await;
                 } else if drain_each_commit {
                     panic!(
-                        "admin Remove for client-{remover} -> client-{target} must succeed in sequential mode: {res:?}"
+                        "same-account RemoveOwnAccountDevices for client-{sender} -> client-{target} must succeed in sequential mode: {res:?}"
                     );
                 }
             }
@@ -1604,12 +1752,15 @@ async fn assert_live_clients_converged(
             if !clients[i].has_active_group() {
                 return false;
             }
-            let gid = clients[i].group_id();
-            let self_id = clients[i].member_id();
+            let Ok(own_leaf_key) = clients[i].own_leaf_signature_key() else {
+                return false;
+            };
+            let own_leaf_hex = hex::encode(own_leaf_key);
             clients[i]
-                .engine()
-                .members(&gid)
-                .is_ok_and(|members| members.iter().any(|m| m.id == self_id))
+                .canonical_group_snapshot()
+                .leaves
+                .iter()
+                .any(|leaf| leaf.signature_public_key_hex == own_leaf_hex)
         })
         .collect();
     assert!(
@@ -1627,14 +1778,17 @@ async fn assert_live_clients_converged(
                 .find(|&i| outcome.initial_founder[i])
         })
         .unwrap_or(all_active[0]);
-    let canonical_roster: BTreeSet<Vec<u8>> = clients[anchor_idx]
-        .members()
+    let canonical_leaf_keys: BTreeSet<String> = clients[anchor_idx]
+        .canonical_group_snapshot()
+        .leaves
         .into_iter()
-        .map(|m| m.id.as_slice().to_vec())
+        .map(|leaf| leaf.signature_public_key_hex)
         .collect();
-    let (live, displaced): (Vec<usize>, Vec<usize>) = all_active
-        .into_iter()
-        .partition(|&i| canonical_roster.contains(clients[i].member_id().as_slice()));
+    let (live, displaced): (Vec<usize>, Vec<usize>) = all_active.into_iter().partition(|&i| {
+        clients[i]
+            .own_leaf_signature_key()
+            .is_ok_and(|key| canonical_leaf_keys.contains(&hex::encode(key)))
+    });
     assert!(
         live.len() >= 2,
         "expected at least 2 live members on the converged branch, got live={live:?} displaced={displaced:?}"
@@ -1665,6 +1819,7 @@ async fn assert_live_clients_converged(
         .map(|&i| clients[i].member_id().as_slice().to_vec())
         .collect();
     expected_live_ids.sort();
+    expected_live_ids.dedup();
 
     let state_fingerprint = |c: &HarnessClient| {
         let gid = c.group_id();
@@ -1675,6 +1830,7 @@ async fn assert_live_clients_converged(
             .map(|m| m.id.as_slice().to_vec())
             .collect();
         member_ids.sort();
+        member_ids.dedup();
         let group_name = c.group_name();
         let mut admins = c
             .engine()
@@ -1851,6 +2007,200 @@ proptest! {
         profile in delivery_profile(),
     ) {
         convergence_under_profile(intents, profile);
+    }
+}
+
+fn assert_pq_group_invariants(
+    clients: &[HarnessClient],
+    outcome: &DriveOutcome,
+    require_account_devices: bool,
+) {
+    let active: Vec<usize> = (0..clients.len())
+        .filter(|&i| {
+            clients[i].has_active_group()
+                && clients[i].own_leaf_signature_key().is_ok_and(|key| {
+                    let hex_key = hex::encode(key);
+                    clients[i]
+                        .canonical_group_snapshot()
+                        .leaves
+                        .iter()
+                        .any(|leaf| leaf.signature_public_key_hex == hex_key)
+                })
+        })
+        .collect();
+    assert!(
+        active.len() >= 2,
+        "expected at least 2 active PQ members, got {}",
+        active.len()
+    );
+    let anchor_idx = active
+        .iter()
+        .copied()
+        .find(|&i| outcome.continuous_founder[i])
+        .or_else(|| active.iter().copied().find(|&i| outcome.initial_founder[i]))
+        .unwrap_or(active[0]);
+    let anchor = clients[anchor_idx].canonical_group_snapshot();
+    let canonical_leaf_keys: BTreeSet<&str> = anchor
+        .leaves
+        .iter()
+        .map(|leaf| leaf.signature_public_key_hex.as_str())
+        .collect();
+    let live: Vec<&HarnessClient> = active
+        .into_iter()
+        .filter(|&i| {
+            clients[i]
+                .own_leaf_signature_key()
+                .is_ok_and(|key| canonical_leaf_keys.contains(hex::encode(key).as_str()))
+        })
+        .map(|i| &clients[i])
+        .collect();
+    assert!(
+        live.len() >= 2,
+        "expected at least 2 canonical live PQ members, got {}",
+        live.len()
+    );
+    for client in &live {
+        let suite = client
+            .group_ciphersuite()
+            .expect("live PQ member reads group ciphersuite");
+        prop_assert(
+            suite,
+            POST_QUANTUM_CIPHERSUITE,
+            "live PQ group must remain on 0x0020",
+        );
+        assert!(
+            is_post_quantum_ciphersuite(suite),
+            "engine provider must classify suite as post-quantum"
+        );
+        let snap = client.canonical_group_snapshot();
+        assert!(
+            snap.required_capabilities
+                .app_components
+                .contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID),
+            "native 0x0020 + Current group must require 0x8011"
+        );
+        for leaf in &snap.leaves {
+            assert!(
+                leaf.capabilities
+                    .app_components
+                    .contains(&NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID),
+                "native PQ leaves must advertise 0x8014 Welcome wrap key"
+            );
+        }
+        if require_account_devices {
+            assert!(
+                snap.required_capabilities
+                    .app_components
+                    .contains(&ACCOUNT_DEVICES_COMPONENT_ID),
+                "multi-device group must keep requiring 0x800d"
+            );
+            let mut per_account: BTreeMap<&str, usize> = BTreeMap::new();
+            for leaf in &snap.leaves {
+                *per_account
+                    .entry(leaf.account_identity_hex.as_str())
+                    .or_default() += 1;
+            }
+            assert!(
+                per_account
+                    .values()
+                    .all(|&count| count <= MAX_LEAVES_PER_ACCOUNT),
+                "0x800d leaf cap violated: {per_account:?}"
+            );
+        }
+        prop_assert(
+            snap.leaves.len(),
+            anchor.leaves.len(),
+            "live PQ members must agree on leaf count",
+        );
+        prop_assert(
+            snap.exporter_commitment_sha256,
+            anchor.exporter_commitment_sha256.clone(),
+            "live PQ members must agree on canonical exporter commitment",
+        );
+    }
+}
+
+fn pq_convergence_under_profile(intents: Vec<HarnessIntent>, profile: DeliveryProfile) {
+    rt().block_on(async {
+        let policy: DeliveryPolicy = profile.into_policy();
+        let bus = TransportBus::with_policy(policy);
+        let mut clients = setup_pq_group_with_accounts(
+            &["pq-client-0", "pq-client-1", "pq-client-2", "pq-client-3"],
+            3,
+            &bus,
+            &[],
+            false,
+        )
+        .await;
+        let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
+        drain_quiescence(&mut clients, &bus).await;
+
+        let check_payload_conservation = outcome.commits_authored == 0;
+        assert_live_clients_converged(&mut clients, &bus, &outcome, check_payload_conservation)
+            .await;
+        assert_pq_group_invariants(&clients, &outcome, false);
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: if cfg!(feature = "conformance-slow") { 200 } else { 8 },
+        .. ProptestConfig::default()
+    })]
+
+    /// Property (b-pq) — native `0x0020` + `ProtocolProfile::Current` + `0x8011`
+    /// + `0x8014` convergence and bidirectional decryptability across FIFO,
+    /// reverse, and seeded-random delivery profiles.
+    #[test]
+    fn prop_pq_convergence_under_varied_delivery(
+        intents in intent_seq(4, 1..8),
+        profile in delivery_profile(),
+    ) {
+        pq_convergence_under_profile(intents, profile);
+    }
+}
+
+fn pq_multi_device_account_devices_convergence(
+    intents: Vec<HarnessIntent>,
+    profile: DeliveryProfile,
+) {
+    rt().block_on(async {
+        let policy: DeliveryPolicy = profile.into_policy();
+        let bus = TransportBus::with_policy(policy);
+        // N:1 devices-per-account: alice (2 devices), bob (2 devices), carol (1 device).
+        let mut clients = setup_pq_group_with_accounts(
+            &["pq-alice", "pq-alice", "pq-bob", "pq-bob", "pq-carol"],
+            5,
+            &bus,
+            &[2],
+            true,
+        )
+        .await;
+        let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
+        drain_quiescence(&mut clients, &bus).await;
+
+        let check_payload_conservation = outcome.commits_authored == 0;
+        assert_live_clients_converged(&mut clients, &bus, &outcome, check_payload_conservation)
+            .await;
+        assert_pq_group_invariants(&clients, &outcome, true);
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: if cfg!(feature = "conformance-slow") { 120 } else { 6 },
+        .. ProptestConfig::default()
+    })]
+
+    /// Property (b-multidevice) — N:1 devices-per-account under native `0x0020`
+    /// + `0x800d` + `0x8011` + `0x8014` with concurrent sends, self-updates,
+    /// admin removes, and `RemoveOwnAccountDevices` under varied delivery.
+    #[test]
+    fn prop_pq_multi_device_account_devices_convergence(
+        intents in multi_device_intent_seq(5, 1..8),
+        profile in delivery_profile(),
+    ) {
+        pq_multi_device_account_devices_convergence(intents, profile);
     }
 }
 
@@ -2049,6 +2399,106 @@ proptest! {
         committer_idx in 0usize..2,
     ) {
         stored_convergence_restart_equivalence(name, committer_idx);
+    }
+}
+
+fn pq_stored_convergence_restart_equivalence(name: String, committer_idx: usize) {
+    rt().block_on(async {
+        let bus = TransportBus::ordered();
+        let committer_idx = committer_idx % 2;
+        let initial_admin_indices = if committer_idx == 0 {
+            Vec::new()
+        } else {
+            vec![committer_idx]
+        };
+        let mut clients = setup_pq_group_with_accounts(
+            &["pq-restart-0", "pq-restart-1", "pq-restart-2"],
+            3,
+            &bus,
+            &initial_admin_indices,
+            false,
+        )
+        .await;
+        let group_id = clients[0].group_id();
+        let res = clients[committer_idx]
+            .engine_mut()
+            .send(SendIntent::UpdateGroupData {
+                group_id: group_id.clone(),
+                name: Some(name.clone()),
+                description: None,
+            })
+            .expect("committer creates PQ group-data update");
+        let (commit, pending) = match res {
+            SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
+            other => panic!("expected GroupEvolution, got {other:?}"),
+        };
+        clients[committer_idx].confirm(pending).await;
+        let commit = reroute(commit, &group_id);
+        clients[2]
+            .engine_mut()
+            .ingest(commit)
+            .expect("observer buffers stored PQ convergence input");
+        clients[2].freeze_convergence_pass(&group_id);
+        clients[2].checkpoint_convergence(&group_id, "pq-restart-equivalence");
+        let live_result = clients[2].converge_stored_at(&group_id, 1_000_000);
+        let live_epoch = clients[2].epoch().0;
+        let live_name = clients[2].group_name();
+        let live_member_count = clients[2].members().len();
+        let live_suite = clients[2].group_ciphersuite().expect("PQ suite");
+        prop_assert(
+            live_suite,
+            POST_QUANTUM_CIPHERSUITE,
+            "live PQ stored convergence must stay on 0x0020",
+        );
+
+        clients[2].restore_convergence_checkpoint("pq-restart-equivalence");
+        let restarted_result = clients[2].converge_stored_at(&group_id, 1_000_000);
+
+        prop_assert(
+            restarted_result,
+            live_result,
+            "restart should not change PQ stored convergence result",
+        );
+        prop_assert(
+            clients[2].epoch().0,
+            live_epoch,
+            "restart should not change PQ converged epoch",
+        );
+        prop_assert(
+            clients[2].group_name(),
+            live_name,
+            "restart should not change PQ converged group name",
+        );
+        prop_assert(
+            clients[2].members().len(),
+            live_member_count,
+            "restart should not change PQ converged membership",
+        );
+        prop_assert(
+            clients[2]
+                .group_ciphersuite()
+                .expect("PQ suite after restart"),
+            POST_QUANTUM_CIPHERSUITE,
+            "restart should preserve 0x0020 ciphersuite",
+        );
+    });
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: if cfg!(feature = "conformance-slow") { 40 } else { 6 },
+        .. ProptestConfig::default()
+    })]
+
+    /// Property (k-pq) — stored convergence input under native `0x0020` +
+    /// `ProtocolProfile::Current` + `0x8011` + `0x8014` produces the same
+    /// result before and after rebuilding the engine over the same storage.
+    #[test]
+    fn prop_pq_stored_convergence_restart_equivalence(
+        name in ascii_label(12),
+        committer_idx in 0usize..2,
+    ) {
+        pq_stored_convergence_restart_equivalence(name, committer_idx);
     }
 }
 
