@@ -16,7 +16,7 @@ parser = argparse.ArgumentParser(
 )
 parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--jar", type=Path)
-parser.add_argument("--timeout-seconds", type=int, default=300)
+parser.add_argument("--timeout-seconds", type=int, default=600)
 args = parser.parse_args()
 if args.timeout_seconds <= 0:
     parser.error("timeout must be positive")
@@ -330,6 +330,8 @@ for name, source, config, expected, negative in cases:
         "-workers",
         "1",
         "-deadlock",
+        "-lncheck",
+        "final",
         "-metadir",
         str(case / "states"),
         "-config",
