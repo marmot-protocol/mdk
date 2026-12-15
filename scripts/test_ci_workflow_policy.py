@@ -822,18 +822,35 @@ class RcReleasePolicyTests(unittest.TestCase):
             "mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor",
         ):
             self.assertIn(expected, pq_recipe)
-        sim_text = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
+        sim_doc = _load_workflow_yaml(".github/workflows/simulator-nightly.yml")
+        sim_blocks = _workflow_job_blocks(".github/workflows/simulator-nightly.yml")
+        main_job_block = sim_blocks["simulator-nightly"]
         for expected in (
             "container_runtime::real_container_nodes_survive_network_shaping_and_reach_exact_state",
             "container_runtime::four_party_cross_route_recovery_containers_match_unified_route",
             "container_runtime::mixed_classical_and_pq_containers_converge_on_classical_under_faults_and_restart",
+        ):
+            self.assertIn(expected, main_job_block)
+
+        # The fast-image rolling-upgrade PQ container campaign runs in its own
+        # parallel job so its second image build does not serialize against the
+        # main nightly lane wall-clock budget.
+        self.assertIn("rolling-upgrade-pq-containers", sim_blocks)
+        rolling_job = sim_doc["jobs"]["rolling-upgrade-pq-containers"]
+        self.assertNotIn("needs", rolling_job)
+        self.assertEqual(rolling_job["if"], "${{ !inputs.recovery_only }}")
+        rolling_job_block = sim_blocks["rolling-upgrade-pq-containers"]
+        self.assertIn("ref: ${{ inputs.source_sha }}", rolling_job_block)
+        for expected in (
             "container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor",
             "--build-arg CARGO_FEATURES=test-policy-overrides",
             "CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast",
             "--name distributed-fast-image-build",
             "--name rolling-upgrade-pq-container-campaign",
+            "name: cgka-rolling-upgrade-pq-container-evidence",
         ):
-            self.assertIn(expected, sim_text)
+            self.assertIn(expected, rolling_job_block)
+            self.assertNotIn(expected, main_job_block)
         rc_upgrade_run = (ROOT / "scripts/rc-upgrade/run.py").read_text()
         self.assertIn("CASES = ALL_CASES", rc_upgrade_run)
         self.assertEqual(
@@ -863,6 +880,7 @@ class RcReleasePolicyTests(unittest.TestCase):
         )
         for step_name in (
             "Report nightly failure",
+            "Report scheduled rolling-upgrade PQ container failure",
             "Report scheduled relay runtime failure",
             "Report scheduled recovery failure",
         ):

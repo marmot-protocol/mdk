@@ -41,13 +41,19 @@ fn workflow_artifact_retention_matches_lane_policy() {
         nightly.contains("--vectors crates/cgka-conformance-simulator/vectors"),
         "nightly CI must retain the complete file-backed vector report"
     );
+    let nightly_retention = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly)
+        .budgets
+        .artifact_retention_days
+        .to_string();
     assert_artifact_retention(
         nightly,
         "name: cgka-conformance-simulator-nightly-reports",
-        &CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly)
-            .budgets
-            .artifact_retention_days
-            .to_string(),
+        &nightly_retention,
+    );
+    assert_artifact_retention(
+        nightly,
+        "name: cgka-rolling-upgrade-pq-container-evidence",
+        &nightly_retention,
     );
 
     let weekly = CampaignLaneConfigV1::builtin(CampaignLaneV1::WeeklyManual)
@@ -91,19 +97,20 @@ fn scheduled_workflows_collect_and_enforce_lane_observations() {
         assert!(workflow.contains("CARGO_PROFILE_DEV_DEBUG: \"0\""));
         assert!(workflow.contains("CARGO_PROFILE_TEST_DEBUG: \"0\""));
     }
-    assert!(nightly.contains("timeout-minutes: 150"));
+    assert!(nightly.contains("timeout-minutes: 165"));
     assert!(hardening.contains("timeout-minutes: 360"));
-    for lane in [
-        CampaignLaneV1::WeeklyManual,
-        CampaignLaneV1::ReleaseHardening,
+    for (lane, job_timeout_minutes) in [
+        (CampaignLaneV1::Nightly, 165),
+        (CampaignLaneV1::WeeklyManual, 360),
+        (CampaignLaneV1::ReleaseHardening, 360),
     ] {
         let wall_budget_minutes = CampaignLaneConfigV1::builtin(lane)
             .budgets
             .max_wall_clock_seconds
             / 60;
         assert!(
-            wall_budget_minutes < 360,
-            "{lane} wall budget must leave evidence-collection headroom below the hosted-runner limit"
+            wall_budget_minutes < job_timeout_minutes,
+            "{lane} wall budget must leave evidence-collection headroom below the job timeout"
         );
     }
     let release_collection = hardening
@@ -301,6 +308,44 @@ fn nightly_cpu_budget_regression() {
             "cpu_seconds:{}>{}",
             config.budgets.max_cpu_seconds + 1,
             config.budgets.max_cpu_seconds
+        )]
+    );
+}
+
+#[test]
+fn nightly_wall_clock_budget_regression() {
+    let config = CampaignLaneConfigV1::builtin(CampaignLaneV1::Nightly);
+    // RC run 49603813408 passed all 725 cases but used 7,782s wall clock
+    // (7,018s excluding the split fast-image rolling-upgrade PQ container steps)
+    // against the former 7,200s cap. Keep roughly 20% headroom above 7,018s.
+    let observation = CampaignLaneObservationV1 {
+        wall_clock_seconds: 7018,
+        cpu_seconds: 12450,
+        peak_rss_bytes: 3606953984,
+        disk_bytes: 14831057974,
+        artifact_bytes: 2090126,
+        executed_cases: 725,
+        flaky_cases: 1,
+        flake_retries: 1,
+    };
+    let evaluation = config.evaluate(observation);
+    assert!(evaluation.passed, "{:?}", evaluation.violations);
+    assert!(
+        config.budgets.max_wall_clock_seconds >= 8400,
+        "nightly wall-clock cap ({}) must keep ~20% headroom above the 7,018s post-split baseline",
+        config.budgets.max_wall_clock_seconds
+    );
+
+    let mut observation = evaluation.observation;
+    observation.wall_clock_seconds = config.budgets.max_wall_clock_seconds + 1;
+    let evaluation = config.evaluate(observation);
+    assert!(!evaluation.passed);
+    assert_eq!(
+        evaluation.violations,
+        [format!(
+            "wall_clock_seconds:{}>{}",
+            config.budgets.max_wall_clock_seconds + 1,
+            config.budgets.max_wall_clock_seconds
         )]
     );
 }
