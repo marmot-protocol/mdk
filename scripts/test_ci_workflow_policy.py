@@ -796,6 +796,7 @@ class RcReleasePolicyTests(unittest.TestCase):
         self.assertNotIn("hashFiles(", workflow)
         self.assertIn("uses: ./.github/workflows/simulator-nightly.yml", workflow)
         self.assertIn("uses: ./.github/workflows/convergence-hardening.yml", workflow)
+        self.assertIn("--suite all", upgrade_job)
         self.assertIn("  group: rc-releases\n", workflow)
         self.assertNotIn("git push", workflow)
         bindings = (ROOT / ".github/workflows/bindings.yaml").read_text()
@@ -810,6 +811,42 @@ class RcReleasePolicyTests(unittest.TestCase):
             self.assertIn("ref: ${{ inputs.source_sha }}", text)
         sim_text = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
         self.assertNotIn("\n  schedule:\n", sim_text)
+
+    def test_nightly_pq_auto_upgrade_and_container_campaigns_stay_wired(self):
+        justfile = (ROOT / "Justfile").read_text()
+        pq_recipe = justfile.split("\nsimulator-pq-auto-upgrade:\n", 1)[1].split("\n\n", 1)[0]
+        for expected in (
+            "app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor",
+            "pq_multi_device_journeys::pq_md_02_staggered_reinit_upgrade_across_devices_and_restart",
+            "pq_multi_device_journeys::pq_md_05_push_v2_kem_hold_and_reinit_unblock",
+            "mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor",
+        ):
+            self.assertIn(expected, pq_recipe)
+        sim_text = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
+        for expected in (
+            "container_runtime::real_container_nodes_survive_network_shaping_and_reach_exact_state",
+            "container_runtime::four_party_cross_route_recovery_containers_match_unified_route",
+            "container_runtime::mixed_classical_and_pq_containers_converge_on_classical_under_faults_and_restart",
+            "container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor",
+            "--build-arg CARGO_FEATURES=test-policy-overrides",
+            "CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast",
+            "--name distributed-fast-image-build",
+            "--name rolling-upgrade-pq-container-campaign",
+        ):
+            self.assertIn(expected, sim_text)
+        rc_upgrade_run = (ROOT / "scripts/rc-upgrade/run.py").read_text()
+        self.assertIn("CASES = ALL_CASES", rc_upgrade_run)
+        self.assertEqual(
+            rc_release.UPGRADE_CASES,
+            (
+                "queued-send",
+                "owed-welcome",
+                "owed-unsealed-welcome",
+                "unsettled-commit",
+                "two-peer-upgrade",
+                "linked-device-upgrade",
+            ),
+        )
 
     def test_simulator_nightly_alerts_via_explicit_workflow_call_input_from_scheduled_rc(self):
         sim = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
@@ -1125,7 +1162,14 @@ class RcPublishTests(unittest.TestCase):
             "candidate": {**candidate, "bundle_sha256": FakeRcGitHub.C_ARCHIVE_SHA},
             "results": [
                 {"case": case, "mode": mode, "status": "passed"}
-                for case in ("queued-send", "owed-welcome", "owed-unsealed-welcome", "unsettled-commit")
+                for case in (
+                    "queued-send",
+                    "owed-welcome",
+                    "owed-unsealed-welcome",
+                    "unsettled-commit",
+                    "two-peer-upgrade",
+                    "linked-device-upgrade",
+                )
                 for mode in ("upgrade", "same-version")
             ] + [{"case": "owed-welcome", "mode": "resume-disabled", "status": "rejected"}],
         }

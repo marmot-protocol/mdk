@@ -131,8 +131,15 @@ class CliAndJobsTest(unittest.TestCase):
             for case in rc_release.UPGRADE_CASES
             for mode in ("same-version", "upgrade")
         ] + [("owed-welcome", "resume-disabled")]
+        self.assertEqual(rc_release.UPGRADE_CASES, rc_run.ALL_CASES)
         self.assertEqual(jobs, expected)
-        self.assertEqual(rc_run.select_jobs(None, "core"), expected)
+        self.assertEqual(rc_run.select_jobs(None, "all"), expected)
+        core_expected = [
+            (case, mode)
+            for case in rc_run.CORE_CASES
+            for mode in ("same-version", "upgrade")
+        ] + [("owed-welcome", "resume-disabled")]
+        self.assertEqual(rc_run.select_jobs(None, "core"), core_expected)
 
     def test_extended_and_all_suites(self) -> None:
         ext_args = rc_run.parse_args(self._base_argv() + ["--suite", "extended", "--reinit-wait-secs", "15"])
@@ -511,6 +518,15 @@ class ReportSchemaCompatibilityTest(unittest.TestCase):
             rc_release.upgrade_candidate_digest(inputs, report, "0.24.0-rc.1", candidate_sha),
             candidate_digest,
         )
+
+        core_only_report = {
+            **report,
+            "results": [
+                row for row in report["results"] if row["case"] in rc_run.CORE_CASES
+            ],
+        }
+        with self.assertRaisesRegex(rc_release.ReleaseError, "every required case"):
+            rc_release.upgrade_candidate_digest(inputs, core_only_report, "0.24.0-rc.1", candidate_sha)
 
 
 if __name__ == "__main__":

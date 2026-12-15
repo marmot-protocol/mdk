@@ -23,7 +23,7 @@ from relay import DEFAULT_MAX_MESSAGE_LENGTH, Relay
 CORE_CASES = ("queued-send", "owed-welcome", "owed-unsealed-welcome", "unsettled-commit")
 EXTENDED_CASES = ("two-peer-upgrade", "linked-device-upgrade")
 ALL_CASES = CORE_CASES + EXTENDED_CASES
-CASES = CORE_CASES
+CASES = ALL_CASES
 SUITES = {
     "core": CORE_CASES,
     "extended": EXTENDED_CASES,
@@ -1023,7 +1023,7 @@ async def run_case(case, mode, stable, candidate, relay_bin, root, result, *, re
 
 
 def select_jobs(cases: list[str] | None, suite: str | None) -> list[tuple[str, str]]:
-    selected = tuple(cases) if cases else SUITES[suite or "core"]
+    selected = tuple(cases) if cases else SUITES[suite or "all"]
     jobs = [(case, mode) for case in selected for mode in ("same-version", "upgrade")]
     if "owed-welcome" in selected:
         jobs.append(("owed-welcome", "resume-disabled"))
@@ -1070,7 +1070,7 @@ def parse_args(argv=None):
     parser.add_argument("--case", choices=ALL_CASES, action="append", help="Run only this case and its controls")
     parser.add_argument(
         "--suite", choices=tuple(SUITES), default=None,
-        help="Select a predefined case suite (default: core)",
+        help="Select a predefined case suite (default: all)",
     )
     parser.add_argument(
         "--reinit-wait-secs", type=int, default=0,

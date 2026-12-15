@@ -79,7 +79,14 @@ LEGACY_NIGHTLY_TAG = re.compile(
 )
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
-UPGRADE_CASES = ("queued-send", "owed-welcome", "owed-unsealed-welcome", "unsettled-commit")
+UPGRADE_CASES = (
+    "queued-send",
+    "owed-welcome",
+    "owed-unsealed-welcome",
+    "unsettled-commit",
+    "two-peer-upgrade",
+    "linked-device-upgrade",
+)
 
 
 class ReleaseError(RuntimeError):

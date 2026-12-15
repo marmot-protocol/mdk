@@ -287,6 +287,7 @@ jobs:
             --relay-bin "$GITHUB_WORKSPACE/target/debug/cgka-conformance-relay" \
             --stable-sha "$STABLE_SHA" \
             --candidate-sha "$CANDIDATE_SHA" \
+            --suite all \
             --evidence "$RUNNER_TEMP/rc-upgrade/rc-upgrade-evidence.json"
 
       - name: Upload sanitized upgrade verdict

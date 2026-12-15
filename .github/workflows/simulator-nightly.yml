@@ -159,7 +159,30 @@ jobs:
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/selected-container-campaigns.json" \
             -- cargo nextest run -p convergence-campaign-runner --test campaign --locked \
               --run-ignored ignored-only --no-tests fail \
-              -E 'test(=container_runtime::real_container_nodes_survive_network_shaping_and_reach_exact_state) | test(=container_runtime::four_party_cross_route_recovery_containers_match_unified_route)'
+              -E 'test(=container_runtime::real_container_nodes_survive_network_shaping_and_reach_exact_state) | test(=container_runtime::four_party_cross_route_recovery_containers_match_unified_route) | test(=container_runtime::mixed_classical_and_pq_containers_converge_on_classical_under_faults_and_restart)'
+
+      - name: Build fast-maintenance distributed campaign image
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            observe-step \
+            --name distributed-fast-image-build \
+            --output "$CGKA_LANE_EVIDENCE_DIR/steps/distributed-fast-image-build.json" \
+            -- docker build -f Dockerfile.convergence-campaign \
+              --build-arg CARGO_FEATURES=test-policy-overrides \
+              -t marmot-conformance:local-fast .
+
+      - name: Run rolling-upgrade PQ container campaign
+        env:
+          CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast
+          CGKA_DISTRIBUTED_ARTIFACTS_DIR: ${{ github.workspace }}/target/cgka-distributed-container-evidence
+        run: |
+          cargo run -p convergence-campaign-runner --bin cgka-distributed-campaign --locked -- \
+            observe-step \
+            --name rolling-upgrade-pq-container-campaign \
+            --output "$CGKA_LANE_EVIDENCE_DIR/steps/rolling-upgrade-pq-container-campaign.json" \
+            -- cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked \
+              --run-ignored ignored-only --no-tests fail \
+              -E 'test(=container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor)'
 
       - name: Run encrypted file-backed vector report
         run: |
