@@ -67,6 +67,25 @@ pub(crate) enum SendQueuePolicy {
     },
 }
 
+enum OutboundAdmission {
+    RecordDisband(GroupId),
+    RecordAdminLeave(GroupId),
+    ExistingLeaveRequest {
+        group_id: GroupId,
+        request: LeaveRequest,
+    },
+    ExistingQueuedLeave {
+        group_id: GroupId,
+        intent_id: MessageId,
+    },
+    Prepare(SendIntent),
+    Retain {
+        group_id: GroupId,
+        intent: SendIntent,
+        reason: OutboundQueueReason,
+    },
+}
+
 use crate::convergence_input::{ClassifiedConvergenceInput, ConvergenceInputContext};
 use crate::engine::{Engine, ScheduledSelfRemoveAutoCommit};
 use crate::engine_metrics::DeferredPeelCapacityResource;
@@ -83,8 +102,8 @@ use cgka_traits::message::{
     DeferredMessageMetadata, MessageRecord, MessageState, StoredMessagePayload,
 };
 use cgka_traits::storage::{
-    DeferredPeelGeneration, LeaveBlockReason, OpenMlsContentFilter, QueuedOutboundIntent,
-    StorageError, StorageProvider,
+    DeferredPeelGeneration, LeaveBlockReason, LeaveRequest, OpenMlsContentFilter,
+    QueuedOutboundIntent, StorageError, StorageProvider,
 };
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
@@ -731,12 +750,9 @@ pub(crate) enum LeaveRedrive {
     SteppedDown,
 }
 
-/// Where an admin's leave reaches `do_request_admin_leave`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdminLeaveEntry {
-    /// A send, which queues behind an intent queued earlier.
+/// Whether recording an admin's leave must replace a queued intent.
+enum AdminLeaveEntry {
     Send,
-    /// The drain preparing that queued leave.
     Prepare,
 }
 
@@ -1095,26 +1111,93 @@ impl<S: StorageProvider> Engine<S> {
         ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
         queue_policy: SendQueuePolicy,
     ) -> Result<SendResult, EngineError> {
+        match self.admit_outbound_send(intent, ratchet_tree_mode, queue_policy)? {
+            OutboundAdmission::RecordDisband(group_id) => self.do_request_disband(group_id),
+            OutboundAdmission::RecordAdminLeave(group_id) => {
+                self.record_admin_leave_request(group_id, AdminLeaveEntry::Send)
+            }
+            OutboundAdmission::ExistingLeaveRequest { group_id, request } => {
+                self.schedule_pending_convergence_group(&group_id);
+                Ok(SendResult::LeaveRequested { request })
+            }
+            OutboundAdmission::ExistingQueuedLeave {
+                group_id,
+                intent_id,
+            } => Ok(SendResult::Queued {
+                group_id,
+                intent_id,
+            }),
+            OutboundAdmission::Retain {
+                group_id,
+                intent,
+                reason,
+            } => self.retain_outbound_intent(group_id, intent, reason),
+            OutboundAdmission::Prepare(intent) => {
+                let prepare_started = self.monotonic.elapsed();
+                let result = self.do_send_ready_with_ratchet_tree_mode(intent, ratchet_tree_mode);
+                self.engine_metrics
+                    .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
+                result
+            }
+        }
+    }
+
+    /// Decide the next writer action in gate order. A refusal returns its
+    /// typed error; preparation still checks the selected MLS state.
+    fn admit_outbound_send(
+        &mut self,
+        intent: SendIntent,
+        ratchet_tree_mode: cgka_traits::ratchet_tree_reference::OutboundRatchetTreeMode,
+        queue_policy: SendQueuePolicy,
+    ) -> Result<OutboundAdmission, EngineError> {
         let group_id = self.validate_send_acceptance(&intent)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
-        // Disband is an intent-persistence operation, not a Commit-preparation
-        // operation. It remains acceptable while another staged Commit owns
-        // the group and while Unrecoverable is paused.
-        if matches!(&intent, SendIntent::Disband { .. }) {
-            return self.do_request_disband(group_id);
+        // Disband can be recorded while a publish owns the group or the
+        // ordinary send path is halted.
+        if matches!(intent, SendIntent::Disband { .. }) {
+            return Ok(OutboundAdmission::RecordDisband(group_id));
         }
-        // So is an admin's leave: the request is recorded before anything is
-        // published, in any epoch state, and the leave re-drive stages its
-        // step-down and SelfRemove. Behind an intent queued earlier it queues
-        // instead. Anyone else sends an ordinary Leave.
-        let intent = match intent {
-            SendIntent::StepDownAndLeave { group_id } => {
-                if let Some(requested) =
-                    self.do_request_admin_leave(&group_id, AdminLeaveEntry::Send)?
-                {
-                    return Ok(requested);
+
+        let mut intent = match intent {
+            SendIntent::StepDownAndLeave {
+                group_id: leave_group,
+            } => {
+                if let Some(request) = self.load_leave_request_state(&group_id)? {
+                    return Ok(OutboundAdmission::ExistingLeaveRequest { group_id, request });
                 }
-                SendIntent::Leave { group_id }
+                // A queued leave answers a repeat even if the admin list changed.
+                if let Some(record) = self
+                    .storage
+                    .list_queued_outbound_intents(&group_id)?
+                    .into_iter()
+                    .find(|record| matches!(record.intent, SendIntent::StepDownAndLeave { .. }))
+                {
+                    return Ok(OutboundAdmission::ExistingQueuedLeave {
+                        group_id,
+                        intent_id: record.id,
+                    });
+                }
+                let authority = self.capture_group_authority_facts(&group_id)?;
+                if authority.is_admin {
+                    if authority.admin_count < 2 {
+                        return Err(EngineError::AdminDepletion { group_id });
+                    }
+                    // A recorded leave would gate the drain and strand
+                    // intents that still precede it.
+                    if self.has_queued_intent_awaiting_preparation(&group_id)? {
+                        return Ok(OutboundAdmission::Retain {
+                            group_id,
+                            intent: SendIntent::StepDownAndLeave {
+                                group_id: leave_group,
+                            },
+                            reason: OutboundQueueReason::EarlierIntentQueued,
+                        });
+                    }
+                    return Ok(OutboundAdmission::RecordAdminLeave(group_id));
+                }
+                SendIntent::Leave {
+                    group_id: leave_group,
+                }
             }
             intent => intent,
         };
@@ -1189,29 +1272,16 @@ impl<S: StorageProvider> Engine<S> {
             // retries with the copy as it then stands. One that forwards
             // nothing for this copy queues as exactly that, so a repair before
             // the drain cannot revive a confirmation its generation dropped.
-            let intent = match intent {
-                SendIntent::AddOwnAccountDevices {
-                    group_id: chat,
-                    siblings,
-                    forwarded,
-                } => {
-                    let generation = self
-                        .storage
-                        .invitation_admission(&chat)?
-                        .map(|admission| admission.generation);
-                    if !crate::own_account_devices::sent_forwarded(&forwarded, generation)
-                        .is_empty()
-                    {
-                        return Err(EngineError::SiblingAddUnsettled { group_id });
-                    }
-                    SendIntent::AddOwnAccountDevices {
-                        group_id: chat,
-                        siblings,
-                        forwarded: Default::default(),
-                    }
+            if let SendIntent::AddOwnAccountDevices { forwarded, .. } = &mut intent {
+                let generation = self
+                    .storage
+                    .invitation_admission(&group_id)?
+                    .map(|admission| admission.generation);
+                if !crate::own_account_devices::sent_forwarded(forwarded, generation).is_empty() {
+                    return Err(EngineError::SiblingAddUnsettled { group_id });
                 }
-                intent => intent,
-            };
+                *forwarded = Default::default();
+            }
             // An activation the current state already refuses is answered now,
             // not accepted and then refused at drain.
             if matches!(&intent, SendIntent::EnableAccountDevices { .. }) {
@@ -1221,9 +1291,11 @@ impl<S: StorageProvider> Engine<S> {
             self.check_queued_key_packages(&intent)?;
             // And a same-account Add's siblings; see `check_queued_sibling_add`.
             self.check_queued_sibling_add(&intent)?;
-            let queued = self.queue_outbound_intent(group_id, intent, 0)?;
-            reason.trace();
-            return Ok(queued);
+            return Ok(OutboundAdmission::Retain {
+                group_id,
+                intent,
+                reason,
+            });
         }
 
         if let SendQueuePolicy::RejectIfUnsettledOrStateChanged {
@@ -1246,11 +1318,7 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
 
-        let prepare_started = self.monotonic.elapsed();
-        let result = self.do_send_ready_with_ratchet_tree_mode(intent, ratchet_tree_mode);
-        self.engine_metrics
-            .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
-        result
+        Ok(OutboundAdmission::Prepare(intent))
     }
 
     pub(crate) fn do_queue_app_message(
@@ -1288,8 +1356,17 @@ impl<S: StorageProvider> Engine<S> {
                 },
             ));
         }
+        self.retain_outbound_intent(group_id, intent, OutboundQueueReason::ExplicitQueueRequest)
+    }
+
+    fn retain_outbound_intent(
+        &mut self,
+        group_id: GroupId,
+        intent: SendIntent,
+        reason: OutboundQueueReason,
+    ) -> Result<SendResult, EngineError> {
         let queued = self.queue_outbound_intent(group_id, intent, 0)?;
-        OutboundQueueReason::ExplicitQueueRequest.trace();
+        reason.trace();
         Ok(queued)
     }
 
@@ -1593,14 +1670,13 @@ impl<S: StorageProvider> Engine<S> {
             let result = match prepared {
                 Ok(result) => result,
                 Err(error) => {
-                    // A refusal by the settled state retires the intent, as a
-                    // direct send's refusal leaves nothing behind; anything
-                    // else keeps it queued (mdk#2694, `queued_intent_refusal`).
-                    let refused = self.queued_preparation_failure(group_id, &error)
-                        == QueuedPreparationFailure::Refused;
-                    if refused {
-                        self.retire_refused_queued_intent(&record, &error)?;
-                    }
+                    let held = match self.queued_preparation_failure(group_id, &error) {
+                        QueuedPreparationFailure::RetireRefused => {
+                            self.retire_refused_queued_intent(&record, &error)?;
+                            None
+                        }
+                        QueuedPreparationFailure::Hold => Some(error),
+                    };
                     if reservation.is_available() {
                         // The protocol grants one preparation attempt, not an
                         // indefinite reservation. Consume the slot and let
@@ -1608,13 +1684,12 @@ impl<S: StorageProvider> Engine<S> {
                         reservation.consume_attempt(self, group_id, false)?;
                         break;
                     }
-                    if refused {
-                        continue;
+                    if let Some(error) = held {
+                        return Err(error);
                     }
-                    return Err(error);
+                    continue;
                 }
             };
-            let pauses_for_pending_publish = matches!(result, SendResult::GroupEvolution { .. });
             // The queued path bypasses the public send entry point. Record
             // preparation only once a real transport artifact exists, using
             // the same logical identity retained in the queued payload.
@@ -1637,43 +1712,31 @@ impl<S: StorageProvider> Engine<S> {
                     crate::audit_helpers::send_outcome_event("app_message".into(), &result),
                 );
             }
-            match &result {
+            // A prepared artifact is in flight. Publication settlement still
+            // owns its durable row.
+            let in_flight_evolution = match &result {
                 SendResult::ApplicationMessage { msg, .. } | SendResult::Proposal { msg } => {
                     self.queued_intent_by_message
-                        .insert(msg.id.clone(), (record.group_id.clone(), record.id.clone()));
+                        .insert(msg.id.clone(), (record.group_id, record.id));
+                    false
                 }
                 SendResult::GroupEvolution { pending, .. } => {
                     self.queued_intent_by_pending
-                        .insert(*pending, (record.group_id.clone(), record.id.clone()));
+                        .insert(*pending, (record.group_id, record.id));
+                    true
                 }
-                // The settled state already holds the change, and with nothing
-                // to publish no confirmation will retire the record. Kept, it
-                // would wait forever and hold every later send behind it. If
-                // the delete fails, the record stays for the next drain to
-                // retire: failing this one would drop what it has prepared.
                 SendResult::NoChange { .. } => {
-                    if self
-                        .storage
-                        .delete_queued_outbound_intent(&record.id)
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            target: "cgka_engine::message_processor",
-                            method = "converge_and_drain_with_deadline",
-                            error_kind = "queued_no_change_retirement",
-                            "could not retire a queued intent that drained to no change"
-                        );
-                        self.schedule_pending_convergence_group(group_id);
-                    }
+                    self.retire_unchanged_queued_intent(group_id, &record.id);
+                    false
                 }
-                // Recording an admin's leave request retired its queued row in
-                // the same transaction (`do_request_admin_leave`).
-                SendResult::LeaveRequested { .. } => {}
-                SendResult::GroupCreated { .. }
+                // Recording an admin's leave already retired its queued row
+                // in the request transaction.
+                SendResult::LeaveRequested { .. }
+                | SendResult::GroupCreated { .. }
                 | SendResult::FoundingGroupCreated { .. }
                 | SendResult::DisbandRequested { .. }
-                | SendResult::Queued { .. } => {}
-            }
+                | SendResult::Queued { .. } => false,
+            };
             drained.push(result);
             if reservation.is_available() {
                 reservation.consume_attempt(self, group_id, true)?;
@@ -1681,7 +1744,7 @@ impl<S: StorageProvider> Engine<S> {
                     break;
                 }
             }
-            if pauses_for_pending_publish {
+            if in_flight_evolution {
                 break;
             }
         }
@@ -1696,6 +1759,24 @@ impl<S: StorageProvider> Engine<S> {
             }
         }
         Ok(drained)
+    }
+
+    fn retire_unchanged_queued_intent(&mut self, group_id: &GroupId, intent_id: &MessageId) {
+        // Nothing was published. A failed delete leaves the row for the
+        // next drain; returning the error would hide other prepared output.
+        if self
+            .storage
+            .delete_queued_outbound_intent(intent_id)
+            .is_err()
+        {
+            tracing::warn!(
+                target: "cgka_engine::message_processor",
+                method = "converge_and_drain_with_deadline",
+                error_kind = "queued_no_change_retirement",
+                "could not retire a queued intent that drained to no change"
+            );
+            self.schedule_pending_convergence_group(group_id);
+        }
     }
 
     fn prepare_convergence_input_advance(
