@@ -2405,8 +2405,9 @@ per-endpoint network deadlines still apply.
 
 `maxFileMediaCiphertextBytes` includes a 16-byte AEAD tag for each attachment in
 the batch. This is a finite implementation bound, not a claimed server maximum.
-Uploads try policy endpoints in order; ordinary rejection or invalid descriptors
-fall through, while signer denial and cancellation stop the operation. An
+Uploads try policy endpoints in order. A server rejection or invalid descriptor
+moves the upload to the next endpoint, with the same ciphertext and upload key.
+MDK never falls back to the account key. Cancellation stops the operation. An
 explicit endpoint override intentionally selects only that endpoint. Receiver
 acquisition streams large bodies into private files, resumes protected ciphertext
 where valid, and authenticates before publishing bounded readable local assets.

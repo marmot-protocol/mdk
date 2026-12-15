@@ -157,6 +157,7 @@ fn fault_connection(app: &MarmotApp) -> rusqlite::Connection {
 pub(crate) struct UploadGate {
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
+    authorizations: Option<tokio::sync::mpsc::UnboundedSender<nostr::prelude::PublicKey>>,
 }
 
 impl Default for UploadGate {
@@ -165,6 +166,7 @@ impl Default for UploadGate {
         Self {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
+            authorizations: None,
         }
     }
 }
@@ -188,7 +190,7 @@ pub(crate) struct EndpointReplies {
     /// the test, since retained uploads must never be fetched back.
     pub(crate) serve_downloads: bool,
     /// Answer the PUT with this 1-based number, and every later one, with
-    /// HTTP 500.
+    /// HTTP 401.
     pub(crate) refuse_from_put: Option<usize>,
 }
 
@@ -262,11 +264,16 @@ pub(crate) async fn gated_upload_endpoint(
             }
             let put = ledger.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             if let Some(gate) = &gate {
+                if let Some(captured) = &gate.authorizations {
+                    let author =
+                        crate::media::tests::blossom_upload_author(&headers, &server_url, &hash);
+                    captured.send(author).unwrap();
+                }
                 gate.entered.notify_one();
                 gate.release.acquire().await.unwrap().forget();
             }
             if replies.refuse_from_put.is_some_and(|first| put >= first) {
-                let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                let _ = socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                 continue;
             }
             let body = if replies.bare_descriptor {
@@ -1901,7 +1908,11 @@ async fn abandoning_uploads_keeps_those_a_message_owns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_overtaken_by_a_commit_is_sent_at_the_new_epoch() {
     for bare_descriptor in [false, true] {
-        let gate = Arc::new(UploadGate::default());
+        let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(UploadGate {
+            authorizations: Some(authorizations),
+            ..UploadGate::default()
+        });
         let replies = EndpointReplies {
             bare_descriptor,
             ..EndpointReplies::default()
@@ -1921,6 +1932,25 @@ async fn an_upload_overtaken_by_a_commit_is_sent_at_the_new_epoch() {
         assert_eq!(f.epoch(), before + 1);
         assert_eq!(sent.attachments[0].reference.source_epoch, before + 1);
         assert_eq!(f.puts(), 2, "the first upload and one at the new epoch");
+        let account = f
+            .app
+            .account_home()
+            .account("alice")
+            .unwrap()
+            .account_id_hex;
+        let first = captured.try_recv().unwrap();
+        let retry = captured.try_recv().unwrap();
+        assert_ne!(
+            first.to_hex(),
+            account,
+            "byte upload disclosed the account key"
+        );
+        assert_ne!(
+            retry.to_hex(),
+            account,
+            "epoch re-upload disclosed the account key"
+        );
+        assert_ne!(first, retry, "new ciphertext must use a fresh upload key");
         let id = sent.sent.unwrap().message_ids[0].clone();
         assert_eq!(f.promoted_bytes(&id).await, vec![1; 1024]);
         assert_eq!(
@@ -2042,7 +2072,7 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
     use cgka_traits::engine::SendIntent;
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
-    home.create_account("alice").unwrap();
+    let alice_account = home.create_account("alice").unwrap();
     let bob_account = home.create_account("bob").unwrap();
     let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
     let app = MarmotApp::with_relay_and_config(
@@ -2082,7 +2112,11 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
     };
     let before = alice_epoch();
 
-    let gate = Arc::new(UploadGate::default());
+    let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(UploadGate {
+        authorizations: Some(authorizations),
+        ..UploadGate::default()
+    });
     let replies = EndpointReplies {
         serve_downloads: true,
         ..EndpointReplies::default()
@@ -2168,6 +2202,11 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
     .unwrap();
     assert_eq!(alice_epoch(), before + 1);
     assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let upload_keys = (0..4)
+        .map(|_| captured.try_recv().unwrap().to_hex())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(!upload_keys.contains(&alice_account.account_id_hex));
+    assert_eq!(upload_keys.len(), 4, "one key per encrypted blob");
     for attachment in &sent.attachments {
         assert_eq!(attachment.reference.source_epoch, before + 1);
     }
@@ -2207,13 +2246,16 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_upload_or_re_upload_leaves_the_host_control_uncancelled() {
     for refused_put in [1, 2] {
-        let gate = Arc::new(UploadGate::default());
+        let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
+        let gate = Arc::new(UploadGate {
+            authorizations: Some(authorizations),
+            ..UploadGate::default()
+        });
         let replies = EndpointReplies {
             refuse_from_put: Some(refused_put),
             ..EndpointReplies::default()
         };
-        let f =
-            UploadFixture::with_endpoint((refused_put > 1).then(|| gate.clone()), replies).await;
+        let f = UploadFixture::with_endpoint(Some(gate.clone()), replies).await;
         let sources = tempfile::tempdir().unwrap();
         let path = sources.path().join("fixture.bin");
         std::fs::write(&path, vec![7u8; 1024]).unwrap();
@@ -2239,13 +2281,26 @@ async fn a_failed_upload_or_re_upload_leaves_the_host_control_uncancelled() {
         let error = if refused_put > 1 {
             f.overtake_first_put(&gate, upload).await.err()
         } else {
-            upload.await.err()
+            gate.release.add_permits(2);
+            tokio::time::timeout(std::time::Duration::from_secs(10), upload)
+                .await
+                .expect("the refused upload settled")
+                .err()
         };
         assert!(
             matches!(error, Some(AppError::BlobStore(_))),
             "refused_put={refused_put}: {error:?}"
         );
         assert_eq!(f.puts(), refused_put);
+        let account = f
+            .app
+            .account_home()
+            .account("alice")
+            .unwrap()
+            .account_id_hex;
+        for _ in 0..refused_put {
+            assert_ne!(captured.try_recv().unwrap().to_hex(), account);
+        }
         assert!(
             !control.is_cancelled(),
             "refused_put={refused_put}: a failure is not a cancellation"
