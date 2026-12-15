@@ -9951,7 +9951,7 @@ fn devices_link_across_daemon_commands_at_production_timing() {
         let plain_status = String::from_utf8(plain_status.stdout).unwrap();
         assert!(
             plain_status.contains(&format!(
-                "device group {group_id}: suite 0x0020 (post-quantum)"
+                "device group {group_id}: suite 0x0020 (quantum-safe)"
             )),
             "plain status names the device group"
         );
