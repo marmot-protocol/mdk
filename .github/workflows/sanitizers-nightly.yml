@@ -181,70 +181,70 @@ jobs:
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "0/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 1/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "1/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 2/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "2/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 3/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "3/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 4/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "4/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 5/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "5/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 6/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "6/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 7/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "7/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 8/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "8/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "cgka-engine/app_components.rs (shard 9/10)"
             crate: cgka-engine
             file: crates/cgka-engine/src/app_components.rs
             cargo_args: "--lib --test=engine --features=test-policy-overrides"
             timeout: "90"
             shard: "9/10"
-            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_identity_proof_v3::/) | test(/^multi_suite::reinit::/) | test(/^push_v2::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
           - label: "marmot-app/recovery_coverage.rs (shard 0/10)"
             crate: marmot-app
             file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
@@ -315,6 +315,166 @@ jobs:
             timeout: "120"
             shard: "9/10"
             nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "cgka-engine/push_v2.rs (shard 0/2)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/push_v2.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "90"
+            shard: "0/2"
+            nextest_filter: "test(/^push_v2::/) | test(=account_identity_proof_v3::key_package_metadata_exposes_pq_pubkey_and_push_v2_advertisement) | test(=multi_suite::pq::pq_0x0020_reinit_produces_fresh_leaf_instances_and_isolates_old_group_records) | test(=multi_suite::pq::pq_0x0020_reinit_rejects_required_0xf2e3_in_new_group_context)"
+          - label: "cgka-engine/push_v2.rs (shard 1/2)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/push_v2.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "90"
+            shard: "1/2"
+            nextest_filter: "test(/^push_v2::/) | test(=account_identity_proof_v3::key_package_metadata_exposes_pq_pubkey_and_push_v2_advertisement) | test(=multi_suite::pq::pq_0x0020_reinit_produces_fresh_leaf_instances_and_isolates_old_group_records) | test(=multi_suite::pq::pq_0x0020_reinit_rejects_required_0xf2e3_in_new_group_context)"
+          - label: "cgka-engine/reinit.rs (shard 0/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "0/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 1/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "1/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 2/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "2/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 3/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "3/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 4/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "4/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 5/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "5/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 6/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "6/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 7/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "7/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 8/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "8/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 9/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "9/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 10/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "10/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "cgka-engine/reinit.rs (shard 11/12)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/reinit.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "120"
+            shard: "11/12"
+            nextest_filter: "test(/^reinit::/) | test(/^multi_suite::reinit::/) | test(/^multi_suite::pq::.*reinit/) | test(/^account_identity_proof_v3::.*reinit/) | test(=group_creation::reinit_terminal_wipe_retains_guard_and_rejects_old_branch_welcome_default)"
+          - label: "marmot-session/reinit_auto_upgrade.rs (shard 0/4)"
+            crate: marmot-session
+            file: crates/marmot-session/src/runtime/reinit_auto_upgrade.rs
+            cargo_args: "--lib --test=session"
+            timeout: "90"
+            shard: "0/4"
+            nextest_filter: "test(/^runtime::reinit_auto_upgrade::/)"
+          - label: "marmot-session/reinit_auto_upgrade.rs (shard 1/4)"
+            crate: marmot-session
+            file: crates/marmot-session/src/runtime/reinit_auto_upgrade.rs
+            cargo_args: "--lib --test=session"
+            timeout: "90"
+            shard: "1/4"
+            nextest_filter: "test(/^runtime::reinit_auto_upgrade::/)"
+          - label: "marmot-session/reinit_auto_upgrade.rs (shard 2/4)"
+            crate: marmot-session
+            file: crates/marmot-session/src/runtime/reinit_auto_upgrade.rs
+            cargo_args: "--lib --test=session"
+            timeout: "90"
+            shard: "2/4"
+            nextest_filter: "test(/^runtime::reinit_auto_upgrade::/)"
+          - label: "marmot-session/reinit_auto_upgrade.rs (shard 3/4)"
+            crate: marmot-session
+            file: crates/marmot-session/src/runtime/reinit_auto_upgrade.rs
+            cargo_args: "--lib --test=session"
+            timeout: "90"
+            shard: "3/4"
+            nextest_filter: "test(/^runtime::reinit_auto_upgrade::/)"
+          - label: "marmot-app/account_pq_seed.rs (shard 0/4)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/account_pq_seed.rs
+            cargo_args: "--lib --features=test-policy-overrides"
+            timeout: "120"
+            shard: "0/4"
+            nextest_filter: "test(/^client::account_pq_seed::/) | test(/^tests::device_pairing::account_pq_seed::/)"
+          - label: "marmot-app/account_pq_seed.rs (shard 1/4)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/account_pq_seed.rs
+            cargo_args: "--lib --features=test-policy-overrides"
+            timeout: "120"
+            shard: "1/4"
+            nextest_filter: "test(/^client::account_pq_seed::/) | test(/^tests::device_pairing::account_pq_seed::/)"
+          - label: "marmot-app/account_pq_seed.rs (shard 2/4)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/account_pq_seed.rs
+            cargo_args: "--lib --features=test-policy-overrides"
+            timeout: "120"
+            shard: "2/4"
+            nextest_filter: "test(/^client::account_pq_seed::/) | test(/^tests::device_pairing::account_pq_seed::/)"
+          - label: "marmot-app/account_pq_seed.rs (shard 3/4)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/account_pq_seed.rs
+            cargo_args: "--lib --features=test-policy-overrides"
+            timeout: "120"
+            shard: "3/4"
+            nextest_filter: "test(/^client::account_pq_seed::/) | test(/^tests::device_pairing::account_pq_seed::/)"
+          - label: "marmot-app/push_v2_readiness.rs"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/push_v2_readiness.rs
+            cargo_args: "--lib --features=test-policy-overrides"
+            timeout: "120"
+            nextest_filter: "test(/^client::push_v2_readiness::/) | test(/^tests::pq_push_v2_readiness::/) | test(=tests::pq_creator_selection::pq_suite_selection::pq_creator_founds_classical_while_its_push_server_key_is_missing) | test(=tests::push_v2::push_v2_pq_ciphersuite_enforces_strict_anti_downgrade) | test(=tests::push_v2::push_v2_deployment_key_reaches_v2_only_groups_and_a_pinned_key_wins)"
 
     steps:
       - name: Check out repository

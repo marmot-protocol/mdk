@@ -1573,7 +1573,7 @@ jobs:
       - name: Run real relay CLI E2E
         env:
           MDK_E2E_REQUIRE_RELAYS: "1"
-        run: python3 scripts/ci_runner.py run relay-e2e -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile ci -E 'test(=real_local_relays_deliver_cli_messages_over_sdk_path)'
+        run: python3 scripts/ci_runner.py run relay-e2e -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile ci -E 'test(=real_local_relays_deliver_cli_messages_over_sdk_path) | test(=daemon_real_relay_keeps_live_subscriptions_without_polling_knobs)'
 
       - name: Dump local relay logs
         if: failure()
