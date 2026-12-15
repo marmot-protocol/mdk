@@ -159,7 +159,7 @@ def stamp_workspace_version(root: Path, new_version: str) -> None:
                 vec_path.write_text(updated, encoding="utf-8")
 
 
-def stamp_install_pins_and_docs(
+def stamp_release_docs(
     root: Path,
     *,
     stable_version: str,
@@ -167,7 +167,7 @@ def stamp_install_pins_and_docs(
     report: dict[str, Any],
     delta: dict[str, Any],
 ) -> None:
-    """Write `docs/release/<v>.md`, `docs/integration/<v>.md`, index links, and installer pins."""
+    """Write `docs/release/<v>.md`, `docs/integration/<v>.md`, and index links."""
     release_doc = root / "docs/release" / f"{stable_version}.md"
     integration_doc = root / "docs/integration" / f"{stable_version}.md"
     release_doc.parent.mkdir(parents=True, exist_ok=True)
@@ -325,7 +325,7 @@ def command_stamp(args: argparse.Namespace) -> int:
         raise PromoteError("changelog fold failed: " + "; ".join(cl_errors))
 
     stamp_workspace_version(root, version)
-    stamp_install_pins_and_docs(
+    stamp_release_docs(
         root,
         stable_version=version,
         baseline_version=report["baseline_version"],
@@ -675,7 +675,7 @@ def command_open_sync_pr(args: argparse.Namespace) -> int:
         "body": (
             f"## Problem\n\n"
             f"`v{version}` was promoted from verified RC `{args.rc_version}` (`{args.rc_source_sha}`). "
-            f"`master` needs the finalized release/integration docs, folded changelogs, updated install pins, "
+            f"`master` needs the finalized release/integration docs, folded changelogs, "
             f"and `{next_dev}` development version.\n\n"
             f"## Fix\n\n"
             f"Automated metadata-only sync from release commit `{release_sha}`.\n"

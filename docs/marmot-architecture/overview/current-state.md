@@ -252,7 +252,7 @@ another group.
 This workspace is the Marmot Development Kit (MDK). Release `0.9.0` unifies every workspace crate under one version
 cohort above the previous `0.8.0` MDK layout (`mdk-core`, `mdk-sqlite-storage`, and related crates). The current
 crate tree under `crates/` is the production-shaped replacement: OpenMLS-backed engine, SQLCipher storage, Nostr
-transports, multi-account app runtime, CLI/daemon, agent connector stack, UniFFI bindings, and conformance tooling.
+transports, multi-account app runtime, CLI/daemon, UniFFI bindings, and conformance tooling.
 The app runtime exposes an explicit prepared founding-image path: image validation/encryption and durable staging,
 idempotent Blossom upload, and canonical group creation are separate host-visible operations. The final create uses
 uploaded founding metadata and performs no media transfer; the older all-in-one founding-image API keeps its existing

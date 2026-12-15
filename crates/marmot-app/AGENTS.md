@@ -1268,7 +1268,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - Callers reach the directory through `app.directory()`, whose methods return `DirectoryError`; `MarmotApp` has no
   directory delegates. `From<DirectoryError> for AppError` in `src/error.rs` restores the variant, message and
   `privacy_safe_kind` the directory reported before it had its own type, so app paths that return `AppError` convert
-  with `?`; `error::directory_error_tests` covers every variant. The CLI, agent connector and bindings convert
+  with `?`; `error::directory_error_tests` covers every variant. The CLI and bindings convert
   `DirectoryError` through `AppError` too, so their error codes don't depend on which layer failed.
 - Directory tests that need a real `MarmotApp` or runtime live in `src/directory_tests/`, one module per directory
   file; tests that need only the directory live in `nostr-directory`. They reach directory internals through its

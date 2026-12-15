@@ -442,7 +442,7 @@ impl MarmotAppConfig {
 
     /// Reject every non-loopback relay endpoint across transport activation,
     /// directory discovery, group sync, publish, and NIP-11 lookups. Used by
-    /// dev/debug connector modes so only local loopback (or no) relays can be
+    /// dev/debug and test modes so only local loopback (or no) relays can be
     /// contacted.
     pub fn with_loopback_only_relay_endpoints(mut self, loopback_only: bool) -> Self {
         self.loopback_only_relay_endpoints = loopback_only;

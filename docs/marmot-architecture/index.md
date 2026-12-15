@@ -179,10 +179,6 @@ These are longer working documents. Go here when you need depth, not orientation
   - **What it covers:** Current ownership, durability, reconciliation, legacy-import, and migration contracts for the
     session, account-directory, and shared SQLite stores.
 
-- **Doc:** [`further-context/local-daemon-protocol-boundaries.md`](./further-context/local-daemon-protocol-boundaries.md)
-  - **What it covers:** Detailed comparison of the `wnd` and `marmot.agent-control.v2` local socket protocols and the
-    narrow boundary for any future shared framing helper.
-
 - **Doc:** [`further-context/dial-safety-collector-inventory.md`](./further-context/dial-safety-collector-inventory.md)
   - **What it covers:** Per-attempt collector and forensic-audit HTTP inventory behind the dial-safety overview:
     structural URL gates, resolve/validate/pin, disabled redirects and proxies, timeout budgets, and privacy-safe

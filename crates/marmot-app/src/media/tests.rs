@@ -31,7 +31,7 @@ fn media_plaintext_limit_accounts_for_the_aead_tag_without_allocating_the_bounda
 }
 
 #[test]
-fn media_upload_batch_enforces_the_same_aggregate_bound_as_the_connector() {
+fn media_upload_batch_enforces_the_aggregate_blob_bound() {
     let max_plaintext = MAX_ENCRYPTED_MEDIA_BLOB_BYTES - 16;
     assert!(validate_media_upload_batch_lengths([max_plaintext]).is_ok());
     assert!(validate_media_upload_batch_lengths([max_plaintext - 3, 3]).is_ok());

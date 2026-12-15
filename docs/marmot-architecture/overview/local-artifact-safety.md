@@ -212,7 +212,7 @@ which `just lint-escape-gate` checks. A call that must stay, such as an async op
 `#[expect(clippy::disallowed_methods, reason = "...")]` naming its mode at creation, and the gate keeps the number of
 such escapes in production code from growing. Test modules escape the ban as a whole for their fixtures.
 
-On-disk mode tests accompany each artifact path: `fs-private` unit tests, the daemon/connector socket tests, the
+On-disk mode tests accompany each artifact path: `fs-private` unit tests, the daemon socket tests, the
 `storage-sqlite` DB/sidecar and media-store mode tests, the `marmot-forensics` audit-file tests, and the `marmot-app`
 device-id/key-reveal/salt/cache tests. All assert `mode & 0o777` on the real files.
 

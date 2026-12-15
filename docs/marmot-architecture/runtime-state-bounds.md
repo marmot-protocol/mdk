@@ -7,7 +7,7 @@ tags: [marmot, architecture, runtime, daemon, memory]
 
 # Long-lived runtime state — bounds and reclamation
 
-The `wn-agent` and `wnd` daemons and the app runtime are long-lived processes. Every long-lived
+The `wnd` daemon and the app runtime are long-lived processes. Every long-lived
 collection, handle set, counter, and temp artifact they hold must have a defined lifecycle: creation, accounting,
 eviction/expiry, and reclamation, with an enforced bound. Unbounded growth is a contract violation, not a latent leak.
 Tracking issue: marmot-protocol/mdk#381.
@@ -134,15 +134,6 @@ Explicit secure erasure intentionally retains these minimal moderation identifie
 it does not promise to erase every trace of a moderation decision. Message bodies, report/review explanations and media remain subject to
 secure erasure. The moderation replay fence applies only to targets with this retained evidence. Ordinary message
 re-delivery and expiry continue through the existing ingress deduplication and retention lifecycle.
-
-### `agent-connector` / `wn-agent` (`src/lib.rs` and modules)
-
-| Structure | Bound | Reclamation |
-| --- | --- | --- |
-| Control-socket connections | `max_connections` semaphore (default `MAX_CONTROL_CONNECTIONS` = 64, `--max-connections`) | Over-cap connections are closed at accept time (mdk#390); each served connection holds one permit for its whole session, released on disconnect. A zero cap is rejected as unsafe config. |
-| `DeliveredInboundCursor` (per `SubscribeInbound` session) | 4096 ids (`DELIVERED_INBOUND_CURSOR_CAPACITY`) | FIFO eviction of oldest ids; dropped with the session. |
-| `SendIdempotencyStore` | 1024 entries, persisted | FIFO eviction on insert. |
-| Decrypted-media temp dirs (`$TMPDIR/marmot-media/<hash>/`) | TTL 1 h (`MEDIA_TEMP_MAX_AGE`) | Swept every 60 s, keyed on the newest mtime within the per-blob dir so an in-place re-download refreshes liveness (mdk#374); un-inspectable dirs are skipped, never swept blind. |
 
 ### Presented chat-list subscriptions (`marmot-app/src/runtime/presented_chat_list.rs`)
 

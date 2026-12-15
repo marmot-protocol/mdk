@@ -280,8 +280,8 @@ jobs:
       APP_PERFORMANCE_TELEMETRY: ${{ needs.metadata.outputs.app_performance_telemetry }}
     strategy:
       fail-fast: false
-      # Leave capacity for WN Agent on a five-slot macOS plan. This bounds this
-      # run only; avoid overlapping snapshot and cohort builds during releases.
+      # Leave macOS runner capacity for other jobs on a five-slot macOS plan. This
+      # bounds this run only; avoid overlapping snapshot and cohort builds during releases.
       # Cold rehearsal 35506538221 queued the fourth input for ~12 minutes.
       max-parallel: 3
       matrix:

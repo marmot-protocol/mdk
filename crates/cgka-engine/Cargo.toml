@@ -20,7 +20,7 @@ test-crash-hooks = []
 test-conformance-snapshot = []
 # The post-quantum MLS ciphersuite 0x0020 (X-Wing + ML-DSA-44, draft-ietf-mls-pq-ciphersuites-08
 # codepoints; marmot-protocol/mdk#3974, #3973 Option A). On by default since #3973, so every
-# build that depends on this crate (bindings, CLI, wn-agent, WASM) operates and publishes it next
+# build that depends on this crate (bindings, CLI, WASM) operates and publishes it next
 # to 0x0001. `default-features = false` builds a classical-only engine, which no shipped artifact
 # uses; it treats a sibling's 0x0020 KeyPackage slot as retired. The marmot-session, marmot-app
 # and simulator features of the same name are backwards-compatible forwarding no-ops.

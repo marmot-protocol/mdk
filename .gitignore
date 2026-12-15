@@ -1,7 +1,7 @@
 /target
 .DS_Store
 
-# Python bytecode (Hermes plugin tests, etc.)
+# Python bytecode
 __pycache__/
 *.py[cod]
 
