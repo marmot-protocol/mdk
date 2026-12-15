@@ -15072,14 +15072,17 @@ fn replay_fences_cursor_on_save() {
         // candidate while group ciphertext is still held outside the router.
         fixture.client.state.last_transport_timestamp = Some(fixture.cursor_before + 4_000);
         let sealed = fixture.client.seal_transport_cursor();
+        let saved = fixture
+            .client
+            .save_state_with_pending_local_group_deletion_frontier_clears();
         fixture
             .client
-            .save_state_with_pending_local_group_deletion_frontier_clears()
+            .finish_transport_cursor(
+                Some(sealed),
+                marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
+                saved,
+            )
             .unwrap();
-        fixture.client.settle_transport_cursor(
-            sealed,
-            marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
-        );
         assert_eq!(fixture.persisted(), Some(fixture.cursor_before));
 
         let reopened = fixture.reopen().await;

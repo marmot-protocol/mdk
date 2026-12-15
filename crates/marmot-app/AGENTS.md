@@ -1350,9 +1350,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   before the save, so the router spills a delivery that arrives during the save and falls below it; before the
   account's first settled floor that is every older delivery. A live ingest promotes with its own save only when
   the owner's completed/explicitly retired native goal matches the guarded source generation and the account
-  has a settled floor, and leaves the floor raised. A drain
-  checkpoint, settled loss or retired notice confirms what its seal reached with `settle_transport_cursor` once its save
-  succeeds, which ends the spilling. Every failed save undoes its seal with `abandon_transport_cursor`. Keep every
+  has a settled floor, and leaves the floor raised. `AppClient::finish_transport_cursor` settles the adapter
+  at the sealed cursor after a drain checkpoint, settled loss, or retired notice saves successfully. This ends
+  the spilling. If a save fails, the same method restores the previous cursor and undoes the seal. Keep every
   condition cursor safety relies on inside the seal: anything read before an `.await` or a save is stale by the time
   that save commits. See `docs/marmot-architecture/further-context/account-recovery.md` section 6.
 - With no durable transport cursor, activation requests retained history rather than inventing a recent-tail floor.

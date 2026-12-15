@@ -213,16 +213,12 @@ impl AppClient {
                 // the existing large-promotion rule avoids per-message audit rows.
                 let previous = self.checkpointed_transport_timestamp;
                 let sealed = self.seal_transport_cursor();
-                if let Err(error) =
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()
-                {
-                    self.abandon_transport_cursor(sealed);
-                    return Err(error);
-                }
-                self.record_transport_cursor_advanced(
+                let saved = self.save_state_with_pending_local_group_deletion_frontier_clears();
+                self.finish_transport_cursor(
+                    Some(sealed),
                     marmot_forensics::TransportCursorTrigger::LivePromotion,
-                    &sealed,
-                );
+                    saved,
+                )?;
                 if self.recovery_owner.native_cursor_target <= self.checkpointed_transport_timestamp
                 {
                     self.recovery_owner.native_cursor_target = None;
@@ -333,21 +329,10 @@ impl AppClient {
                     .retained_spill
                     .remove(&delivery.message.id);
             }
-            Ok((
-                ingested,
-                matches!(
-                    settled,
-                    super::RecoveredDelivery::AlreadyHeld
-                        | super::RecoveredDelivery::Ingested {
-                            unpersisted: false,
-                            ..
-                        }
-                ),
-                inventory_record,
-            ))
+            Ok((settled, inventory_record))
         }
         .await;
-        let (ingested, durable, inventory_record) = match result {
+        let (settled, inventory_record) = match result {
             Ok(settled) => settled,
             Err(error) => {
                 // Explicit callers keep the failed frame pinned and observe
@@ -358,8 +343,15 @@ impl AppClient {
             }
         };
         batch.acknowledge().await;
-        if durable {
-            if !ingested {
+        let ingested = matches!(settled, super::RecoveredDelivery::Ingested { .. });
+        if !matches!(
+            settled,
+            super::RecoveredDelivery::Ingested {
+                unpersisted: true,
+                ..
+            }
+        ) {
+            if matches!(settled, super::RecoveredDelivery::AlreadyHeld) {
                 self.remember_transport_cursor(timestamp);
             }
             if !suppress_cursor_promotion {

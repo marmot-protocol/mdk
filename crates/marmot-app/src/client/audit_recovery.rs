@@ -21,7 +21,6 @@ use marmot_forensics::{
 use storage_sqlite::{RecoveryCause, RecoveryDemandTicket};
 
 use super::AppClient;
-use super::sync::SealedTransportCursor;
 use crate::AppError;
 
 pub(crate) fn obligation_cause(cause: RecoveryCause) -> RecoveryObligationCause {
@@ -87,7 +86,7 @@ impl AppClient {
     pub(crate) fn record_transport_cursor_advanced(
         &mut self,
         trigger: TransportCursorTrigger,
-        sealed: &SealedTransportCursor,
+        before: Option<u64>,
     ) {
         if !self.audit_v5_enabled() {
             return;
@@ -95,7 +94,6 @@ impl AppClient {
         let Some(after) = self.checkpointed_transport_timestamp else {
             return;
         };
-        let before = sealed.previous();
         let advance = after.saturating_sub(before.unwrap_or(0));
         if advance == 0 || before.is_some_and(|before| after <= before) {
             return;

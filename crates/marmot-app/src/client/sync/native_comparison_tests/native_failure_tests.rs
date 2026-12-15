@@ -20,6 +20,167 @@ fn fault_connection(client: &AppClient) -> rusqlite::Connection {
     connection
 }
 
+fn reject_cursor_save(connection: &rusqlite::Connection) {
+    connection.execute_batch(
+        "CREATE TRIGGER fail_native_cursor BEFORE UPDATE OF last_transport_timestamp ON account_state
+         WHEN NEW.last_transport_timestamp > OLD.last_transport_timestamp
+         BEGIN SELECT RAISE(FAIL, 'injected native cursor failure'); END;",
+    ).unwrap();
+}
+
+fn receipt_count(connection: &rusqlite::Connection, id: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM seen_events WHERE event_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_rejected_cursor_seal_preserves_the_during_save_spill_on_reopen() {
+    use crate::client::audit_recovery::recorded_v5_rows;
+    use crate::tests::{LiveCursorFixture, run_composed_app_runtime_test_on_one_thread};
+    use transport_nostr::{AccountDeliveryReceive, AccountDeliveryWait};
+
+    // The synchronous seal probe must run without another task holding the adapter lock.
+    run_composed_app_runtime_test_on_one_thread("rejected-cursor-with-spill", || async {
+        let mut fixture = LiveCursorFixture::open_audited().await;
+        let cursor = fixture.cursor_before;
+        let prefix = fixture
+            .delivery(fixture.probe(cursor + 4_000, "prefix"))
+            .await;
+        fixture
+            .client
+            .admit_recovered_delivery(&prefix, InventoryWrite::Immediate)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.client.state.last_transport_timestamp,
+            Some(cursor + 4_000)
+        );
+        assert_eq!(fixture.persisted(), Some(cursor));
+
+        let db = fault_connection(&fixture.client);
+        reject_cursor_save(&db);
+        let spill = fixture.probe(cursor + 1_000, "during rejected save");
+        let delivery = fixture.delivery(spill.clone()).await;
+        fixture.land_during_seal(crate::client::CursorSeal::After, delivery);
+        let result = fixture
+            .client
+            .checkpoint_sync_prefix(&mut SyncSummary::default(), false, 1)
+            .await;
+        assert!(
+            matches!(result, Err(SyncCheckpointError::BeforePersistence(error))
+            if error.to_string().contains("injected native cursor failure"))
+        );
+        assert_eq!(fixture.persisted(), Some(cursor));
+        assert_eq!(
+            fixture.client.checkpointed_transport_timestamp,
+            Some(cursor)
+        );
+        assert!(recorded_v5_rows(&fixture.app, "transport_cursor_advanced").is_empty());
+        assert!(
+            fixture
+                .client
+                .adapter
+                .try_receive_account_delivery()
+                .is_none()
+        );
+        let wake = timeout(
+            Duration::from_secs(5),
+            fixture.client.adapter.receive_account_delivery_or_spill(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(wake, AccountDeliveryWait::SpillReady));
+        fixture.wait_for_spilled(&spill.id).await;
+        assert_eq!(receipt_count(&db, &spill.id), 0);
+
+        let after = fixture
+            .delivery(fixture.probe(cursor + 1_001, "after rollback"))
+            .await;
+        let plane = fixture.app.inner.relay_plane.clone();
+        plane.route_account_delivery_for_test(after.clone());
+        let Some(AccountDeliveryReceive::Delivery(queued)) =
+            fixture.client.adapter.try_receive_account_delivery()
+        else {
+            panic!("a successful rollback lets this input queue again");
+        };
+        assert_eq!(queued.message.id, after.message.id);
+        let seal = fixture.client.seal_transport_cursor();
+        assert_eq!(
+            fixture.client.checkpointed_transport_timestamp,
+            Some(cursor + 1_121)
+        );
+        let rollback = fixture.client.finish_transport_cursor(
+            Some(seal),
+            marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
+            Err(AppError::BlockingTask("discard cursor probe".into())),
+        );
+        assert!(matches!(rollback, Err(AppError::BlockingTask(_))));
+        assert_eq!(
+            fixture.client.checkpointed_transport_timestamp,
+            Some(cursor)
+        );
+        let below_probe = fixture
+            .delivery(fixture.probe(cursor + 1_000, "after probe rollback"))
+            .await;
+        plane.route_account_delivery_for_test(below_probe.clone());
+        let Some(AccountDeliveryReceive::Delivery(queued)) =
+            fixture.client.adapter.try_receive_account_delivery()
+        else {
+            panic!("discarding the probe must restore the routing floor");
+        };
+        assert_eq!(queued.message.id, below_probe.message.id);
+        let below_settled = fixture
+            .delivery(fixture.probe(cursor - 121, "below settled floor"))
+            .await;
+        let below_settled_id = below_settled.message.id.clone();
+        plane.route_account_delivery_for_test(below_settled);
+        let Some(AccountDeliveryReceive::Delivery(queued)) =
+            fixture.client.adapter.try_receive_account_delivery()
+        else {
+            panic!("rollback must keep the settled floor below which input queues");
+        };
+        assert_eq!(queued.message.id, below_settled_id);
+        db.execute_batch("DROP TRIGGER fail_native_cursor").unwrap();
+        assert_eq!(fixture.persisted(), Some(cursor));
+        drop(db);
+
+        let mut reopened = fixture.reopen().await;
+        assert_eq!(
+            reopened
+                .client
+                .subscription_rebuild_since()
+                .map(|since| since.0),
+            Some(cursor - 120)
+        );
+        reopened.client.sync().await.unwrap();
+        assert!(
+            reopened
+                .client
+                .transport_receipts()
+                .unwrap()
+                .contains(&spill.id)
+        );
+        let db = fault_connection(&reopened.client);
+        assert_eq!(receipt_count(&db, &spill.id), 1);
+        assert!(
+            reopened
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .spilled_account_deliveries(8, i64::MAX as u64)
+                .unwrap()
+                .deliveries
+                .is_empty()
+        );
+    });
+}
+
 fn fail_message(connection: &rusqlite::Connection, group: &GroupId) {
     connection
         .execute_batch(&format!(
@@ -60,11 +221,7 @@ async fn native_cursor_save_retry() {
         .unwrap();
     fixture.receiver.state.last_transport_timestamp = Some(baseline);
     fixture.receiver.checkpointed_transport_timestamp = Some(baseline);
-    connection.execute_batch(
-        "CREATE TRIGGER fail_native_cursor BEFORE UPDATE OF last_transport_timestamp ON account_state
-         WHEN NEW.last_transport_timestamp > OLD.last_transport_timestamp
-         BEGIN SELECT RAISE(FAIL, 'injected native cursor failure'); END;",
-    ).unwrap();
+    reject_cursor_save(&connection);
     lease_native(&mut fixture.receiver, &fixture.group, vec![event.clone()]).await;
     assert!(
         fixture.receiver.next_event().await.is_err(),
@@ -270,6 +427,157 @@ async fn native_spill_ack_is_durable() {
         "an acknowledged spill must not publish duplicate plaintext"
     );
     assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_native_ack_retries_the_durable_front_before_its_suffix() {
+    use super::super::native_ingress::NativeFrontier;
+    use std::{future::Future, task::Poll};
+
+    let mut fixture = crypto_fixture().await;
+    let (mut events, expected) =
+        encrypted_text_prefix(&mut fixture.sender, &fixture.group, 3).await;
+    events.sort_unstable_by(|a, b| a.event.id.cmp(&b.event.id));
+    let ids = events
+        .iter()
+        .map(|frame| frame.event.id.clone())
+        .collect::<Vec<_>>();
+    let delivery = fixture
+        .receiver
+        .adapter
+        .recovered_deliveries(events[0].clone())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let storage = fixture
+        .receiver
+        .app
+        .account_storage("receiver")
+        .unwrap()
+        .app_storage();
+    storage
+        .spill_account_deliveries(
+            std::slice::from_ref(&delivery),
+            crate::client::delivery_spill::ACCOUNT_DELIVERY_SPILL_LIMITS,
+            unix_now_seconds(),
+        )
+        .unwrap();
+    let seq = storage
+        .spilled_account_deliveries(8, i64::MAX as u64)
+        .unwrap()
+        .deliveries[0]
+        .seq;
+    lease_native(&mut fixture.receiver, &fixture.group, events).await;
+    fixture
+        .receiver
+        .recovery_owner
+        .retained_spill
+        .insert(delivery.message.id.clone(), seq);
+    let db = fault_connection(&fixture.receiver);
+    let before = fixture.receiver.checkpointed_transport_timestamp;
+    {
+        let ingest = PAUSE_BEFORE_SESSION_INGEST.scope((), fixture.receiver.admit_native_frame());
+        tokio::pin!(ingest);
+        assert!(futures::poll!(&mut ingest).is_pending());
+    }
+    assert_eq!(receipt_count(&db, &ids[0]), 0);
+    assert_eq!(fixture.receiver.checkpointed_transport_timestamp, before);
+    assert_eq!(fixture.receiver.recovery_owner.native_cursor_target, None);
+    assert!(matches!(
+        fixture
+            .receiver
+            .take_native_batch(Some(&fixture.group))
+            .await,
+        NativeFrontier::Ready
+    ));
+    assert_eq!(
+        fixture
+            .receiver
+            .recovery_owner
+            .native_batch
+            .as_ref()
+            .unwrap()
+            .delivery()
+            .unwrap()
+            .message
+            .id,
+        delivery.message.id,
+    );
+
+    let adapter = fixture.receiver.adapter.clone();
+    let guard = adapter.replay_admission().await;
+    {
+        let mut ingest = std::pin::pin!(fixture.receiver.admit_native_frame());
+        timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                assert!(
+                    ingest.as_mut().poll(cx).is_pending(),
+                    "the guard must block ACK"
+                );
+                if receipt_count(&db, &ids[0]) == 1
+                    && storage
+                        .spilled_account_deliveries(8, i64::MAX as u64)
+                        .unwrap()
+                        .deliveries
+                        .is_empty()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("receipt and row settlement finish before ACK");
+    }
+    drop(guard);
+    assert_eq!(fixture.receiver.recovery_owner.native_cursor_target, None);
+    assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+    assert!(matches!(
+        fixture
+            .receiver
+            .take_native_batch(Some(&fixture.group))
+            .await,
+        NativeFrontier::Ready
+    ));
+    for (index, id) in ids.iter().enumerate() {
+        let front = fixture
+            .receiver
+            .recovery_owner
+            .native_batch
+            .as_ref()
+            .unwrap()
+            .delivery()
+            .unwrap();
+        assert_eq!(hex::encode(front.message.id.as_slice()), *id);
+        let (ingested, _) = fixture.receiver.admit_native_frame().await.unwrap();
+        assert_eq!(ingested, index != 0, "retry skips only the committed front");
+    }
+    assert!(matches!(
+        fixture
+            .receiver
+            .take_native_batch(Some(&fixture.group))
+            .await,
+        NativeFrontier::Empty
+    ));
+    let messages = fixture
+        .receiver
+        .take_pending_applied_sync_summary()
+        .messages;
+    assert_eq!(messages.len(), ids.len());
+    let unique = messages
+        .iter()
+        .map(|message| &message.message_id_hex)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(unique.len(), ids.len());
+    for message in messages {
+        assert_eq!(
+            expected.get(&message.message_id_hex),
+            Some(&message.plaintext)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

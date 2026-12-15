@@ -104,11 +104,11 @@ for reconnect/backoff and relay status mechanics.
   than that. The relay leaving `Connected` (`NostrSdkNotification::Disconnected`, which a client shutdown sends for
   every connection still open before it aborts the monitors) or a relay `CLOSED` ends the count as
   `ReplayEndedCount`, only if its boundary was admitted, and an EOSE still in flight for that serial installs none
-  (`ReplayEndpoint::stopped`). A `CLOSED` the SDK keeps to send again (AUTH, a rate limit) ends the count without
+  (`ReplayEndpoint::reply_source` is `ReplayReplySource::Stopped`). A `CLOSED` the SDK keeps to send again (AUTH, a rate limit) ends the count without
   stopping the serial: the restored REQ's EOSE counts only its own reply (after the serial's first EOSE, through
-  `ReplayEndpoint::recount`). A count's `live_from`, where its provisional tail may start, is `requested_at` only
+  `ReplayReplySource::Recounting`). A count's `live_from`, where its provisional tail may start, is `requested_at` only
   when the adapter issued the REQ in that serial; for a REQ the SDK sent (a reconnect, a kept `CLOSED`) it is the
-  second the adapter recorded its EOSE (`ReplayEndpoint::sent_again`), because the SDK reports `Connected` before it
+  second the adapter recorded its EOSE (`ReplayReplySource::Resent`), because the SDK reports `Connected` before it
   counts the connection and records its time, so that stamp can be the previous connection's or missing. A reconnect
   without a reported disconnect and receiver loss drop it. Never carry a count
   into the next serial.

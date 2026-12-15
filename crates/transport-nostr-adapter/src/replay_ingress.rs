@@ -45,7 +45,7 @@ struct ReplayBatchData {
     deliveries: VecDeque<ReplayFrame>,
     bytes: usize,
     scope: Arc<AtomicBool>,
-    gate: Arc<AtomicBool>,
+    loan_revoked: Arc<AtomicBool>,
 }
 
 struct ReplayFrame {
@@ -119,8 +119,23 @@ impl ReplayBatchData {
 
 struct ReplayGroupSlot {
     batch: u64,
-    ready: Option<u64>,
-    gate: Arc<AtomicBool>,
+    position: ReplayGroupPosition,
+    loan_revoked: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy)]
+enum ReplayGroupPosition {
+    Queued(u64),
+    Borrowed,
+}
+
+impl ReplayGroupSlot {
+    fn ready_serial(&self) -> Option<u64> {
+        match self.position {
+            ReplayGroupPosition::Queued(serial) => Some(serial),
+            ReplayGroupPosition::Borrowed => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,14 +161,14 @@ impl ReplayIngressQueue {
         self.next_ready = self.next_ready.checked_add(1).expect("native ready serial");
         if let Some(slot) = self.groups.get_mut(&data.group) {
             slot.batch = data.id;
-            slot.ready = Some(self.next_ready);
+            slot.position = ReplayGroupPosition::Queued(self.next_ready);
         } else {
             self.groups.insert(
                 data.group.clone(),
                 ReplayGroupSlot {
                     batch: data.id,
-                    ready: Some(self.next_ready),
-                    gate: data.gate.clone(),
+                    position: ReplayGroupPosition::Queued(self.next_ready),
+                    loan_revoked: data.loan_revoked.clone(),
                 },
             );
         }
@@ -165,8 +180,8 @@ impl ReplayIngressQueue {
         self.groups
             .get_mut(&data.group)
             .expect("queued native group")
-            .ready = None;
-        data.gate.store(true, Ordering::Release);
+            .position = ReplayGroupPosition::Borrowed;
+        data.loan_revoked.store(false, Ordering::Release);
         Some(data)
     }
 
@@ -239,7 +254,7 @@ impl ReplayIngressState {
             .unwrap_or_else(|p| p.into_inner())
             .groups
             .get(group)
-            .is_some_and(|slot| slot.ready.is_some())
+            .is_some_and(|slot| matches!(slot.position, ReplayGroupPosition::Queued(_)))
     }
 
     pub(super) fn invalidate_group(&self, group: &GroupId) {
@@ -250,13 +265,13 @@ impl ReplayIngressState {
             .groups
             .get(group)
         {
-            slot.gate.store(false, Ordering::Release);
+            slot.loan_revoked.store(true, Ordering::Release);
         }
     }
 
     fn take_queued(&self, group: &GroupId) -> Option<ReplayBatchData> {
         let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        let serial = queue.groups.get(group)?.ready?;
+        let serial = queue.groups.get(group)?.ready_serial()?;
         let data = queue.take_serial(serial)?;
         queue.items -= data.deliveries.len();
         queue.bytes -= data.bytes;
@@ -374,7 +389,7 @@ impl ReplayIngress {
                 Some(group) => queue
                     .groups
                     .get(group)
-                    .and_then(|slot| slot.ready)
+                    .and_then(ReplayGroupSlot::ready_serial)
                     .filter(|serial| queue.ready.get(serial).is_some_and(allowed)),
                 None => queue
                     .ready
@@ -427,7 +442,7 @@ impl ReplayBatch {
     /// Durable supplements survive closure; discarded remote input retains loss.
     pub fn delivery(&self) -> Option<&TransportDelivery> {
         let data = self.data.as_ref()?;
-        if !data.scope.load(Ordering::Acquire) || !data.gate.load(Ordering::Acquire) {
+        if !data.scope.load(Ordering::Acquire) || data.loan_revoked.load(Ordering::Acquire) {
             return None;
         }
         data.deliveries.front().map(|frame| &frame.delivery)
@@ -840,7 +855,7 @@ impl AccountReplayCoverage {
                     deliveries: VecDeque::new(),
                     bytes: 0,
                     scope: self.scope.clone(),
-                    gate: Arc::new(AtomicBool::new(true)),
+                    loan_revoked: Arc::new(AtomicBool::new(false)),
                 });
             data.merge(deliveries, bytes);
             for frame in &data.deliveries {
@@ -1129,6 +1144,9 @@ mod tests {
     #[tokio::test]
     async fn lease_drop_preserves_order() {
         let (state, mut ingress, id) = fixture(&[]);
+        let first = ready(&mut ingress).await;
+        assert_eq!(first.delivery().unwrap().message.timestamp, Timestamp(10));
+        drop(first);
         let mut batch = ready(&mut ingress).await;
         assert_eq!(batch.delivery().unwrap().message.timestamp, Timestamp(10));
         let (tx, mut rx) = mpsc::channel(1);
@@ -1146,20 +1164,22 @@ mod tests {
         ));
 
         let guard = state.write().await;
-        let task = tokio::spawn(async move {
-            batch.acknowledge().await;
-        });
-        tokio::task::yield_now().await;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        {
+            let ack = batch.acknowledge();
+            tokio::pin!(ack);
+            assert!(futures::poll!(&mut ack).is_pending());
+        }
+        drop(batch);
         drop(guard);
 
         let mut retry = ready(&mut ingress).await;
         assert_eq!(retry.delivery().unwrap().message.timestamp, Timestamp(10));
         retry.acknowledge().await;
-        assert_eq!(retry.delivery().unwrap().message.timestamp, Timestamp(20));
-        retry.acknowledge().await;
         drop(retry);
+        let mut suffix = ready(&mut ingress).await;
+        assert_eq!(suffix.delivery().unwrap().message.timestamp, Timestamp(20));
+        suffix.acknowledge().await;
+        drop(suffix);
         let mut later = ready(&mut ingress).await;
         assert_eq!(later.delivery().unwrap().message.timestamp, Timestamp(30));
         later.acknowledge().await;
@@ -1231,6 +1251,45 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_closed_loan_does_not_acknowledge_its_replacement() {
+        let (state, mut ingress, _) = fixture(&[]);
+        let mut old = ready(&mut ingress).await;
+        let mut fresh_copy = old.delivery().unwrap().clone();
+        let (tx, mut rx) = mpsc::channel(1);
+        {
+            let mut state = state.write().await;
+            state.account_replay_coverage.remove(&ingress.account);
+            let (mut fresh, new_req) = coverage(&state, ingress.shared.clone());
+            // This replacement has no native ingress and hands the copy to the router.
+            fresh.ingress = None;
+            fresh_copy.source.subscription_id = Some(new_req.clone());
+            fresh.record_eose(&new_req, RelayIndex(0));
+            fresh
+                .stage_delivery(fresh_copy.clone(), None, ReplayInput::Untracked, &tx)
+                .unwrap();
+            state
+                .account_replay_coverage
+                .insert(ingress.account.clone(), fresh);
+        }
+        assert!(old.delivery().is_none());
+        let placed = rx.try_recv().unwrap();
+        assert_eq!(placed.message.id, fresh_copy.message.id);
+        old.acknowledge().await;
+        drop(old);
+        let mut state = state.write().await;
+        let replacement = state
+            .account_replay_coverage
+            .get_mut(&ingress.account)
+            .unwrap();
+        assert!(
+            replacement.admission_pending(),
+            "the new copy still needs placement"
+        );
+        replacement.ack_placement(&placed.message.id);
+        assert!(!replacement.admission_pending());
     }
 
     #[tokio::test]
