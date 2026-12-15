@@ -870,7 +870,13 @@ async fn push_v2_rollback_horizon_inactive_tombstones_and_purge() {
     alice.deliver(&relay).await;
 
     let other_server = Keys::generate().public_key().to_hex();
-    let fp_str = notifications::push_token_fingerprint(PushPlatform::Fcm, b"bob-retired-fcm");
+    let fp_str = notifications::push_token_fingerprint(
+        group.as_slice(),
+        &bob.account_id_hex,
+        PushPlatform::Fcm,
+        b"bob-retired-fcm",
+    )
+    .unwrap();
     let rem_ts = notifications::unix_now_ms() as u64;
     let rem_signed = bob
         .client
@@ -1389,7 +1395,13 @@ async fn push_v2_signature_key_rotation_reconciles_and_rejects_old_key_replay() 
     )
     .unwrap();
     let enc_arr: [u8; PUSH_ENCRYPTED_TOKEN_V2_LEN] = encrypted.clone().try_into().unwrap();
-    let fp_str = notifications::push_token_fingerprint(PushPlatform::Apns, &[0x04_u8; 32]);
+    let fp_str = notifications::push_token_fingerprint(
+        group.as_slice(),
+        &hex::encode(bob_member_id),
+        PushPlatform::Apns,
+        &[0x04_u8; 32],
+    )
+    .unwrap();
     let server_pubkey: [u8; 32] = hex::decode(&server_hex).unwrap().try_into().unwrap();
     let owner_ts = notifications::unix_now_ms() as u64 + 10;
     let signed_rec = PushSignedRecordV2 {
@@ -1789,7 +1801,13 @@ async fn push_v2_anti_downgrade_rejects_v1_in_strict_groups() {
         member_id_hex: bob.account_id_hex.clone(),
         leaf_index: bob.client.runtime.own_leaf_index(&group).unwrap(),
         platform: PushPlatform::Apns,
-        token_fingerprint: notifications::push_token_fingerprint(PushPlatform::Apns, b"bob-v1"),
+        token_fingerprint: notifications::push_token_fingerprint(
+            group.as_slice(),
+            &bob.account_id_hex,
+            PushPlatform::Apns,
+            b"bob-v1",
+        )
+        .unwrap(),
         server_pubkey_hex: server_hex.clone(),
         relay_hint: Some(RELAY.to_owned()),
         encrypted_token: vec![0x5a; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
@@ -1973,7 +1991,13 @@ async fn push_v2_pq_ciphersuite_enforces_strict_anti_downgrade() {
         member_id_hex: bob.account_id_hex.clone(),
         leaf_index: bob.client.runtime.own_leaf_index(&group).unwrap(),
         platform: PushPlatform::Fcm,
-        token_fingerprint: notifications::push_token_fingerprint(PushPlatform::Fcm, b"pq-v1"),
+        token_fingerprint: notifications::push_token_fingerprint(
+            group.as_slice(),
+            &bob.account_id_hex,
+            PushPlatform::Fcm,
+            b"pq-v1",
+        )
+        .unwrap(),
         server_pubkey_hex: server_hex.clone(),
         relay_hint: Some(RELAY.to_owned()),
         encrypted_token: vec![0x5a; notifications::PUSH_ENCRYPTED_TOKEN_LEN],
@@ -2277,7 +2301,13 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
     alice.deliver(&relay).await;
 
     let other_server = Keys::generate().public_key().to_hex();
-    let fp_str = notifications::push_token_fingerprint(PushPlatform::Fcm, b"bob-snap-rem");
+    let fp_str = notifications::push_token_fingerprint(
+        group.as_slice(),
+        &bob.account_id_hex,
+        PushPlatform::Fcm,
+        b"bob-snap-rem",
+    )
+    .unwrap();
     let ts_now = notifications::unix_now_ms() as u64;
     let rem_signed = bob
         .client
@@ -2487,4 +2517,199 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
                 && v["v"] == PUSH_VERSION_V2
         }));
     }
+}
+
+/// Regression: a device sharing the same platform token across two groups (or
+/// two accounts sharing a device token in the same group) must emit distinct
+/// `(group_id, member_id)`-salted wire `token_fingerprint` values, never the
+/// legacy unsalted `SHA-256(platform || token)` or the local registration
+/// fingerprint, and kind `449` removals must carry the group-scoped fingerprint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_v2_token_fingerprint_is_group_and_member_salted_across_shares_and_removals() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let mut cfg = default_cfg();
+    cfg.require_push_v2_only = true;
+    let app = app_at_with_config(&dir, relay.clone(), cfg);
+    let mut alice = PushV2Device::create(&home, &app, "alice", &relay).await;
+    let mut bob = PushV2Device::create(&home, &app, "bob", &relay).await;
+    let mut carol = PushV2Device::create(&home, &app, "carol", &relay).await;
+
+    let server_hex = Keys::generate().public_key().to_hex();
+    let (_sk, pk) = derive_test_xwing_keypair(0x52);
+
+    // Two distinct groups with Alice, Bob, and Carol.
+    let g1 = alice
+        .client
+        .create_group(
+            "Salted Group 1",
+            &[&bob.account_id_hex, &carol.account_id_hex],
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let g1_hex = hex::encode(g1.as_slice());
+    bob.join(&relay, &g1).await;
+    carol.join(&relay, &g1).await;
+    bob.self_update(&g1).await;
+    carol.deliver(&relay).await;
+    carol.self_update(&g1).await;
+    bob.deliver(&relay).await;
+    alice.deliver(&relay).await;
+
+    let g2 = alice
+        .client
+        .create_group(
+            "Salted Group 2",
+            &[&bob.account_id_hex, &carol.account_id_hex],
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let g2_hex = hex::encode(g2.as_slice());
+    bob.join(&relay, &g2).await;
+    carol.join(&relay, &g2).await;
+    bob.self_update(&g2).await;
+    carol.deliver(&relay).await;
+    carol.self_update(&g2).await;
+    bob.deliver(&relay).await;
+    alice.deliver(&relay).await;
+
+    // Both Bob and Carol register the exact same raw FCM token (simulating two
+    // accounts on the same physical device).
+    let shared_raw_token = "same-physical-device-fcm-token";
+    app.set_native_push_enabled("bob", true).unwrap();
+    let bob_reg = bob
+        .client
+        .upsert_and_share_push_registration_v2(
+            PushPlatform::Fcm,
+            shared_raw_token,
+            &server_hex,
+            Some(&pk),
+            Some(RELAY.to_owned()),
+        )
+        .await
+        .unwrap()
+        .registration;
+    app.set_native_push_enabled("carol", true).unwrap();
+    let carol_reg = carol
+        .client
+        .upsert_and_share_push_registration_v2(
+            PushPlatform::Fcm,
+            shared_raw_token,
+            &server_hex,
+            Some(&pk),
+            Some(RELAY.to_owned()),
+        )
+        .await
+        .unwrap()
+        .registration;
+    alice.deliver(&relay).await;
+
+    // Local registration fingerprints are account-salted and distinct per account.
+    assert_ne!(bob_reg.token_fingerprint, carol_reg.token_fingerprint);
+
+    let bob_g1_tokens = app.active_group_push_tokens_v2("alice", &g1_hex).unwrap();
+    let bob_g2_tokens = app.active_group_push_tokens_v2("alice", &g2_hex).unwrap();
+    let bob_g1_fp = bob_g1_tokens
+        .iter()
+        .find(|t| t.record.member_id_hex == bob.account_id_hex)
+        .expect("bob token in g1")
+        .record
+        .token_fingerprint
+        .clone();
+    let carol_g1_fp = bob_g1_tokens
+        .iter()
+        .find(|t| t.record.member_id_hex == carol.account_id_hex)
+        .expect("carol token in g1")
+        .record
+        .token_fingerprint
+        .clone();
+    let bob_g2_fp = bob_g2_tokens
+        .iter()
+        .find(|t| t.record.member_id_hex == bob.account_id_hex)
+        .expect("bob token in g2")
+        .record
+        .token_fingerprint
+        .clone();
+
+    let expected_bob_g1 = notifications::push_token_fingerprint(
+        g1.as_slice(),
+        &bob.account_id_hex,
+        PushPlatform::Fcm,
+        shared_raw_token.as_bytes(),
+    )
+    .unwrap();
+    let expected_bob_g2 = notifications::push_token_fingerprint(
+        g2.as_slice(),
+        &bob.account_id_hex,
+        PushPlatform::Fcm,
+        shared_raw_token.as_bytes(),
+    )
+    .unwrap();
+    let expected_carol_g1 = notifications::push_token_fingerprint(
+        g1.as_slice(),
+        &carol.account_id_hex,
+        PushPlatform::Fcm,
+        shared_raw_token.as_bytes(),
+    )
+    .unwrap();
+
+    assert_eq!(bob_g1_fp, expected_bob_g1);
+    assert_eq!(bob_g2_fp, expected_bob_g2);
+    assert_eq!(carol_g1_fp, expected_carol_g1);
+    assert_ne!(bob_g1_fp, bob_g2_fp, "cross-group fingerprints must differ");
+    assert_ne!(
+        bob_g1_fp, carol_g1_fp,
+        "same-device cross-account fingerprints in one group must differ"
+    );
+    assert_ne!(bob_g1_fp, bob_reg.token_fingerprint);
+    assert_ne!(bob_g2_fp, bob_reg.token_fingerprint);
+
+    // Unchanged reconciliation after a completed share must recognize the
+    // group-salted stored record and stay idle (no redundant re-share queued).
+    let _ = bob.client.take_queued_push_registration_share();
+    let bob_g1_ctx = bob.client.runtime.group_push_v2_context(&g1).unwrap();
+    bob.client
+        .reconcile_push_v2_with_context(&g1_hex, &bob_g1_ctx)
+        .unwrap();
+    assert!(
+        !bob.client.take_queued_push_registration_share(),
+        "unchanged v2 reconciliation must not re-queue a completed salted share"
+    );
+    assert!(
+        app.pending_push_registration_shares(
+            "bob",
+            &bob_reg.token_fingerprint,
+            bob_reg.updated_at_ms
+        )
+        .unwrap()
+        .is_empty(),
+        "unchanged v2 reconciliation must leave pending_push_registration_shares empty"
+    );
+
+    // Clearing Bob's registration emits kind 449 removals carrying each group's
+    // own salted token_fingerprint.
+    bob.client
+        .clear_and_share_push_registration()
+        .await
+        .unwrap();
+    alice.deliver(&relay).await;
+    let g1_tombs = app
+        .active_group_push_token_tombstones_v2("alice", &g1_hex)
+        .unwrap();
+    let g2_tombs = app
+        .active_group_push_token_tombstones_v2("alice", &g2_hex)
+        .unwrap();
+    assert_eq!(g1_tombs.len(), 1);
+    assert_eq!(g2_tombs.len(), 1);
+    assert_eq!(g1_tombs[0].removal.token_fingerprint, expected_bob_g1);
+    assert_eq!(g2_tombs[0].removal.token_fingerprint, expected_bob_g2);
+    assert_ne!(
+        g1_tombs[0].removal.token_fingerprint,
+        g2_tombs[0].removal.token_fingerprint
+    );
 }

@@ -451,17 +451,22 @@ fn measure_members(app: &MarmotApp, members: usize) -> Row {
 /// A push-v2 token record as a post-quantum member signs it: a 2,170-byte
 /// encrypted token and a 2,420-byte ML-DSA-44 owner signature.
 fn pq_push_token(group_id_hex: &str, leaf_index: u32) -> StoredGroupPushTokenV2 {
+    let group_id = hex::decode(group_id_hex).unwrap();
+    let member_id_hex = format!("{leaf_index:064x}");
     StoredGroupPushTokenV2 {
         record: GroupPushTokenRecordV2 {
             group_id_hex: group_id_hex.to_owned(),
-            member_id_hex: format!("{leaf_index:064x}"),
+            member_id_hex: member_id_hex.clone(),
             leaf_index,
             leaf_instance_id_hex: format!("{leaf_index:064x}"),
             platform: crate::PushPlatform::Apns,
             token_fingerprint: crate::notifications::push_token_fingerprint(
+                &group_id,
+                &member_id_hex,
                 crate::PushPlatform::Apns,
                 &leaf_index.to_be_bytes(),
-            ),
+            )
+            .unwrap(),
             server_pubkey_hex: "cd".repeat(32),
             relay_hint: Some("wss://relay.example.com".to_owned()),
             encrypted_token: vec![

@@ -670,7 +670,21 @@ async fn sibling_devices_reshare_their_own_records() {
         .collect::<BTreeSet<_>>();
     let record = |device: &Device| {
         let (member, leaf) = device.leaf(&group);
-        (member, leaf, device.registration().token_fingerprint)
+        let stored = device
+            .client
+            .app
+            .stored_push_registration(&device.label)
+            .unwrap()
+            .unwrap();
+        let expected_fp = notifications::push_token_fingerprint(
+            group.as_slice(),
+            &member,
+            stored.registration.platform,
+            &stored.token_bytes,
+        )
+        .unwrap();
+        assert_ne!(expected_fp, stored.registration.token_fingerprint);
+        (member, leaf, expected_fp)
     };
     assert_eq!(
         carol_records,

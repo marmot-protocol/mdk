@@ -130,14 +130,19 @@ pub use polls::{
     validate_poll_selection,
 };
 pub use push_notifications::{
-    PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_NOTIFICATIONS_V2_CAPABILITY,
-    PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE, PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_PLATFORM_APNS_BYTE,
-    PUSH_PLATFORM_FCM_BYTE, PUSH_RECORD_DIGEST_V2_DOMAIN, PUSH_RECORD_V2_MAX_GROUP_ID_LEN,
-    PUSH_RECORD_V2_MAX_OWNER_TS, PUSH_RECORD_V2_MAX_RELAY_HINT_LEN, PUSH_RECORD_V2_MAX_SIG_KEY_LEN,
-    PUSH_RECORD_V2_MAX_SIG_LEN, PUSH_RECORD_V2_MIN_GROUP_ID_LEN, PUSH_RECORD_V2_MIN_SIG_KEY_LEN,
-    PUSH_RECORD_V2_MLS_SIGN_LABEL, PUSH_RECORD_V2_SIGN_LABEL, PUSH_V2_KEM_ID, PushRecordTypeV2,
-    PushSignedRecordV2, PushSignedRecordV2Payload, encode_push_signed_record_v2,
-    push_record_v2_sign_content, push_v2_have_prefix, record_digest_v2,
+    PUSH_ENCRYPTED_TOKEN_V2_LEN, PUSH_LOCAL_TOKEN_FINGERPRINT_V1_DOMAIN,
+    PUSH_NOTIFICATIONS_V2_CAPABILITY, PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE,
+    PUSH_NOTIFICATIONS_V2_FEATURE, PUSH_PLATFORM_APNS_BYTE, PUSH_PLATFORM_FCM_BYTE,
+    PUSH_RECORD_DIGEST_V2_DOMAIN, PUSH_RECORD_V2_MAX_GROUP_ID_LEN, PUSH_RECORD_V2_MAX_OWNER_TS,
+    PUSH_RECORD_V2_MAX_RELAY_HINT_LEN, PUSH_RECORD_V2_MAX_SIG_KEY_LEN, PUSH_RECORD_V2_MAX_SIG_LEN,
+    PUSH_RECORD_V2_MIN_GROUP_ID_LEN, PUSH_RECORD_V2_MIN_SIG_KEY_LEN, PUSH_RECORD_V2_MLS_SIGN_LABEL,
+    PUSH_RECORD_V2_SIGN_LABEL, PUSH_REMOVAL_FALLBACK_FINGERPRINT_V1_DOMAIN,
+    PUSH_TOKEN_FINGERPRINT_MAX_TOKEN_LEN, PUSH_TOKEN_FINGERPRINT_V1_DOMAIN, PUSH_V2_KEM_ID,
+    PushRecordTypeV2, PushSignedRecordV2, PushSignedRecordV2Payload, encode_push_signed_record_v2,
+    format_push_token_fingerprint, local_push_token_fingerprint_v1,
+    local_push_token_fingerprint_v1_str, push_record_v2_sign_content, push_token_fingerprint_v1,
+    push_token_fingerprint_v1_str, push_v2_have_prefix, record_digest_v2,
+    removal_fallback_push_token_fingerprint_v1_str,
 };
 pub use ratchet_tree_reference::{
     OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,

@@ -307,9 +307,12 @@ async fn push_trigger_wakes_each_sibling_device_once() {
                 leaf_index,
                 platform: PushPlatform::Apns,
                 token_fingerprint: notifications::push_token_fingerprint(
+                    group.as_slice(),
+                    member,
                     PushPlatform::Apns,
                     device_token.as_bytes(),
-                ),
+                )
+                .unwrap(),
                 server_pubkey_hex: server.public_key().to_hex(),
                 relay_hint: Some(url.clone()),
                 encrypted_token,

@@ -121,12 +121,19 @@ fn device_token_record(
     device_token: &[u8],
     owner_ts: i64,
 ) -> GroupPushTokenRecord {
+    let group_id = [0xee_u8; 32];
     GroupPushTokenRecord {
-        group_id_hex: "ee".repeat(32),
+        group_id_hex: hex::encode(group_id),
         member_id_hex: member_id_hex.to_owned(),
         leaf_index,
         platform: PushPlatform::Apns,
-        token_fingerprint: push_token_fingerprint(PushPlatform::Apns, device_token),
+        token_fingerprint: push_token_fingerprint(
+            &group_id,
+            member_id_hex,
+            PushPlatform::Apns,
+            device_token,
+        )
+        .unwrap(),
         server_pubkey_hex: "aa".repeat(32),
         relay_hint: Some("wss://hint.example".to_owned()),
         encrypted_token: vec![leaf_index as u8; PUSH_ENCRYPTED_TOKEN_LEN],
@@ -391,7 +398,12 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
             account_ref: "alice".to_owned(),
             account_id_hex: owner.public_key().to_hex(),
             platform: PushPlatform::Fcm,
-            token_fingerprint: push_token_fingerprint(PushPlatform::Fcm, &token_bytes),
+            token_fingerprint: local_push_token_fingerprint(
+                &owner.public_key().to_hex(),
+                PushPlatform::Fcm,
+                &token_bytes,
+            )
+            .unwrap(),
             server_pubkey_hex: Keys::generate().public_key().to_hex(),
             relay_hint: Some(" \twss://relay.example\n".to_owned()),
             created_at_ms: 1,
@@ -401,8 +413,9 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
         token_bytes,
     };
 
+    let group_id = [0xef_u8; 16];
     let (payload, record) = local_token_gossip_payload(
-        "ef".repeat(16),
+        hex::encode(group_id),
         owner.public_key().to_hex(),
         1,
         &registration,
@@ -410,6 +423,21 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
     )
     .await
     .unwrap();
+
+    assert_eq!(
+        record.token_fingerprint,
+        push_token_fingerprint(
+            &group_id,
+            &owner.public_key().to_hex(),
+            PushPlatform::Fcm,
+            &registration.token_bytes,
+        )
+        .unwrap()
+    );
+    assert_ne!(
+        record.token_fingerprint,
+        registration.registration.token_fingerprint
+    );
 
     assert_eq!(record.relay_hint.as_deref(), Some("wss://relay.example"));
     assert_eq!(
@@ -536,6 +564,83 @@ async fn kind_446_rumor_only_carries_version_tag_and_no_routing_metadata() {
 
     let decoded = BASE64_STANDARD.decode(&rumor.content).unwrap();
     assert_eq!(decoded.len(), PUSH_ENCRYPTED_TOKEN_LEN * 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kind_446_rumor_v1_and_v2_timestamps_are_fuzzed_within_nip59_window() {
+    use nostr::nips::nip59::UnwrappedGift;
+
+    let secret = server_secret();
+    let server_pubkey_hex = server_pubkey_hex(&secret);
+    let server_keys = Keys::new(nostr::prelude::SecretKey::from(secret));
+    let v1_token = vec![7_u8; PUSH_ENCRYPTED_TOKEN_LEN];
+    let v2_token = vec![9_u8; push_v2::PUSH_ENCRYPTED_TOKEN_V2_LEN];
+
+    let before = Timestamp::now().as_secs();
+    let mut v1_timestamps = Vec::with_capacity(8);
+    let mut v2_direct_timestamps = Vec::with_capacity(8);
+    let mut v2_wrapped_timestamps = Vec::with_capacity(8);
+
+    for _ in 0..8 {
+        let wrap_v1 =
+            build_notification_gift_wrap(&server_pubkey_hex, std::slice::from_ref(&v1_token))
+                .await
+                .unwrap();
+        let UnwrappedGift {
+            rumor: v1_rumor, ..
+        } = UnwrappedGift::from_gift_wrap(
+            &server_keys,
+            &wrap_v1.to_verified_nostr_event().unwrap(),
+        )
+        .unwrap();
+        v1_timestamps.push(v1_rumor.created_at.as_secs());
+
+        let v2_rumor_direct = push_v2::build_notification_rumor_v2(
+            Keys::generate().public_key(),
+            std::slice::from_ref(&v2_token),
+        )
+        .unwrap();
+        v2_direct_timestamps.push(v2_rumor_direct.created_at.as_secs());
+
+        let wrap_v2 = push_v2::build_notification_gift_wrap_v2(
+            &server_pubkey_hex,
+            std::slice::from_ref(&v2_token),
+        )
+        .await
+        .unwrap();
+        let UnwrappedGift {
+            rumor: v2_rumor, ..
+        } = UnwrappedGift::from_gift_wrap(
+            &server_keys,
+            &wrap_v2.to_verified_nostr_event().unwrap(),
+        )
+        .unwrap();
+        v2_wrapped_timestamps.push(v2_rumor.created_at.as_secs());
+    }
+    let after = Timestamp::now().as_secs();
+    let min_allowed = before.saturating_sub(172_800);
+
+    for (label, timestamps) in [
+        ("v1 gift wrap", &v1_timestamps),
+        ("v2 direct rumor", &v2_direct_timestamps),
+        ("v2 gift wrap", &v2_wrapped_timestamps),
+    ] {
+        for &ts in timestamps {
+            assert!(
+                (min_allowed..=after).contains(&ts),
+                "{label} created_at {ts} outside NIP-59 fuzz window [{min_allowed}, {after}]"
+            );
+        }
+        assert!(
+            timestamps.iter().any(|&ts| ts < before.saturating_sub(60)),
+            "{label} rumor timestamps were not fuzzed into the past: {timestamps:?}"
+        );
+        let distinct: HashSet<u64> = timestamps.iter().copied().collect();
+        assert!(
+            distinct.len() > 1,
+            "{label} rumor timestamps must be randomized across triggers: {timestamps:?}"
+        );
+    }
 }
 
 #[test]
@@ -1232,13 +1337,21 @@ fn widest_token(group_id_hex: &str, server_index: usize, hint_len: usize) -> Sto
         .cycle()
         .take(hint_len)
         .collect::<String>();
+    let group_id = hex::decode(group_id_hex).unwrap();
+    let member_id_hex = "ab".repeat(32);
     StoredGroupPushToken {
         record: GroupPushTokenRecord {
             group_id_hex: group_id_hex.to_owned(),
-            member_id_hex: "ab".repeat(32),
+            member_id_hex: member_id_hex.clone(),
             leaf_index: u32::MAX,
             platform: PushPlatform::Apns,
-            token_fingerprint: push_token_fingerprint(PushPlatform::Apns, &[1]),
+            token_fingerprint: push_token_fingerprint(
+                &group_id,
+                &member_id_hex,
+                PushPlatform::Apns,
+                &[1],
+            )
+            .unwrap(),
             server_pubkey_hex: format!("{server_index:064x}"),
             relay_hint: Some(hint),
             encrypted_token: vec![0xFF; PUSH_ENCRYPTED_TOKEN_LEN],
@@ -1363,14 +1476,22 @@ fn push_gossip_lists_split_worst_case_entries_by_size_and_count() {
         );
     }
 
-    let group_id_hex = hex::encode([0xEF; 16]);
+    let group_id = [0xEF_u8; 16];
+    let group_id_hex = hex::encode(group_id);
     let removals = (0..70)
         .map(|index| {
+            let member_id_hex = "ab".repeat(32);
             let removal = PushTokenRemovalRecord {
-                member_id_hex: "ab".repeat(32),
+                member_id_hex: member_id_hex.clone(),
                 leaf_index: u32::MAX,
                 platform: PushPlatform::Apns,
-                token_fingerprint: push_token_fingerprint(PushPlatform::Apns, &[1]),
+                token_fingerprint: push_token_fingerprint(
+                    &group_id,
+                    &member_id_hex,
+                    PushPlatform::Apns,
+                    &[1],
+                )
+                .unwrap(),
                 server_pubkey_hex: format!("{index:064x}"),
                 owner_ts: i64::MIN,
                 owner_sig: "ef".repeat(64),
@@ -1718,16 +1839,41 @@ fn mixed_entry_permutations_apply_the_same_valid_winner() {
 }
 
 #[test]
-fn token_fingerprint_is_redacted_and_stable() {
+fn token_fingerprint_is_redacted_salted_and_stable() {
     let token = b"provider-token-secret";
-    let fingerprint = push_token_fingerprint(PushPlatform::Fcm, token);
+    let group_a = [0x11_u8; 16];
+    let group_b = [0x22_u8; 16];
+    let member_a = "aa".repeat(32);
+    let member_b = "bb".repeat(32);
+    let fingerprint =
+        push_token_fingerprint(&group_a, &member_a, PushPlatform::Fcm, token).unwrap();
     assert!(fingerprint.starts_with("sha256:"));
     assert_eq!(fingerprint.len(), "sha256:".len() + 24);
     assert!(!fingerprint.contains("provider"));
     assert_eq!(
         fingerprint,
-        push_token_fingerprint(PushPlatform::Fcm, token)
+        push_token_fingerprint(&group_a, &member_a, PushPlatform::Fcm, token).unwrap()
     );
+    assert_ne!(
+        fingerprint,
+        push_token_fingerprint(&group_b, &member_a, PushPlatform::Fcm, token).unwrap()
+    );
+    assert_ne!(
+        fingerprint,
+        push_token_fingerprint(&group_a, &member_b, PushPlatform::Fcm, token).unwrap()
+    );
+    let local_fp = local_push_token_fingerprint(&member_a, PushPlatform::Fcm, token).unwrap();
+    assert_ne!(fingerprint, local_fp);
+    assert_ne!(
+        local_fp,
+        local_push_token_fingerprint(&member_b, PushPlatform::Fcm, token).unwrap()
+    );
+    let mut unsalted = Sha256::new();
+    unsalted.update([PushPlatform::Fcm.platform_byte()]);
+    unsalted.update(token);
+    let unsalted_fp = format!("sha256:{}", &hex::encode(unsalted.finalize())[..24]);
+    assert_ne!(fingerprint, unsalted_fp);
+    assert_ne!(local_fp, unsalted_fp);
 }
 
 #[test]
@@ -2831,13 +2977,21 @@ fn signed_token_record(
     server_pubkey_hex: &str,
     owner_ts: i64,
 ) -> GroupPushTokenRecord {
+    let group_id = hex::decode(group_id_hex).unwrap();
+    let member_id_hex = keys.public_key().to_hex();
     let mut record = GroupPushTokenRecord {
         group_id_hex: group_id_hex.to_owned(),
-        member_id_hex: keys.public_key().to_hex(),
+        member_id_hex: member_id_hex.clone(),
         leaf_index,
         platform: PushPlatform::Apns,
         // Vary the fingerprint by stamp so distinct records get distinct digests.
-        token_fingerprint: push_token_fingerprint(PushPlatform::Apns, &owner_ts.to_be_bytes()),
+        token_fingerprint: push_token_fingerprint(
+            &group_id,
+            &member_id_hex,
+            PushPlatform::Apns,
+            &owner_ts.to_be_bytes(),
+        )
+        .unwrap(),
         server_pubkey_hex: server_pubkey_hex.to_owned(),
         relay_hint: Some("wss://relay.example".to_owned()),
         encrypted_token: vec![0_u8; PUSH_ENCRYPTED_TOKEN_LEN],
@@ -2856,11 +3010,19 @@ fn signed_removal_record(
     server_pubkey_hex: &str,
     owner_ts: i64,
 ) -> PushTokenRemovalRecord {
+    let group_id = hex::decode(group_id_hex).unwrap();
+    let member_id_hex = keys.public_key().to_hex();
     let mut record = PushTokenRemovalRecord {
-        member_id_hex: keys.public_key().to_hex(),
+        member_id_hex: member_id_hex.clone(),
         leaf_index,
         platform: PushPlatform::Apns,
-        token_fingerprint: push_token_fingerprint(PushPlatform::Apns, &[1, 2, 3]),
+        token_fingerprint: push_token_fingerprint(
+            &group_id,
+            &member_id_hex,
+            PushPlatform::Apns,
+            &[1, 2, 3],
+        )
+        .unwrap(),
         server_pubkey_hex: server_pubkey_hex.to_owned(),
         owner_ts,
         owner_sig: String::new(),
@@ -4800,7 +4962,13 @@ fn push_v2_end_to_end_engine_sign_wire_round_trip_and_verify() {
     let enc_token =
         encrypted_push_token_v2(PushPlatform::Fcm, b"e2e-fcm-token", &server_pk_hex, &pk).unwrap();
     let enc_token_arr: [u8; PUSH_ENCRYPTED_TOKEN_V2_LEN] = enc_token.clone().try_into().unwrap();
-    let fp_str = push_token_fingerprint(PushPlatform::Fcm, b"e2e-fcm-token");
+    let fp_str = push_token_fingerprint(
+        gid.as_slice(),
+        &hex::encode(alice.self_id().as_slice()),
+        PushPlatform::Fcm,
+        b"e2e-fcm-token",
+    )
+    .unwrap();
     let fp_bytes = fingerprint_bytes(&fp_str).unwrap();
 
     // Sign a Token record in cgka-engine with raw non-trimmed relay_hint.

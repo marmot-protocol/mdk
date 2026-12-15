@@ -475,7 +475,8 @@ pub use notifications::{
     NotificationWakeSource, PUSH_ENCRYPTED_TOKEN_LEN, PUSH_VERSION, PushPlatform, PushRegistration,
     PushRegistrationShareOutcome, PushRegistrationShareStatus, PushRegistrationSyncResult,
     PushServerKemConfig, build_notification_gift_wrap, build_notification_rumor_content,
-    encrypted_push_token, parse_provider_token, push_token_fingerprint,
+    encrypted_push_token, local_push_token_fingerprint, parse_provider_token,
+    push_token_fingerprint,
 };
 pub use profile_pseudonyms::{default_profile_pseudonym, random_profile_pseudonym};
 pub use relay_health::{
@@ -5070,7 +5071,11 @@ impl MarmotApp {
             account_ref: account.label.clone(),
             account_id_hex: account.account_id_hex.clone(),
             platform,
-            token_fingerprint: push_token_fingerprint(platform, &token_bytes),
+            token_fingerprint: local_push_token_fingerprint(
+                &account.account_id_hex,
+                platform,
+                &token_bytes,
+            )?,
             server_pubkey_hex: server_pubkey.to_hex(),
             relay_hint: relay_hint.and_then(|relay| {
                 let relay = relay.trim().to_owned();
@@ -9361,7 +9366,14 @@ impl MarmotApp {
                 settings.native_push_enabled,
             )?;
         }
-        if let Some(registration) = legacy.push_registration(label)? {
+        if let Some(mut registration) = legacy.push_registration(label)? {
+            if let Ok(salted_fp) = local_push_token_fingerprint(
+                &registration.registration.account_id_hex,
+                registration.registration.platform,
+                &registration.token_bytes,
+            ) {
+                registration.registration.token_fingerprint = salted_fp;
+            }
             app.upsert_push_registration(
                 account_push_registration_from_app(registration.registration),
                 registration.token_bytes,

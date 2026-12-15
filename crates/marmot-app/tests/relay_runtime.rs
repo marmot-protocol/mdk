@@ -5622,18 +5622,23 @@ async fn push_token_gossip_register_replace_and_remove_lifecycle() {
         .unwrap();
     assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
+    let first_group_fp = marmot_app::push_token_fingerprint(
+        group_id.as_slice(),
+        &bob.account.account_id_hex,
+        PushPlatform::Fcm,
+        b"first-fcm-token",
+    )
+    .unwrap();
+    assert_ne!(first_group_fp, first.token_fingerprint);
     let alice_view = wait_for_group_push_registration(
         &runtime,
         &alice.account.account_id_hex,
         &group_id,
-        Some(&first.token_fingerprint),
+        Some(&first_group_fp),
     )
     .await;
     assert_eq!(alice_view.active_token_count, 1);
-    assert_eq!(
-        alice_view.tokens[0].token_fingerprint,
-        first.token_fingerprint
-    );
+    assert_eq!(alice_view.tokens[0].token_fingerprint, first_group_fp);
 
     let second = app
         .upsert_push_registration(
@@ -5650,18 +5655,23 @@ async fn push_token_gossip_register_replace_and_remove_lifecycle() {
         .unwrap();
     assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
+    let second_group_fp = marmot_app::push_token_fingerprint(
+        group_id.as_slice(),
+        &bob.account.account_id_hex,
+        PushPlatform::Fcm,
+        b"second-fcm-token",
+    )
+    .unwrap();
+    assert_ne!(second_group_fp, second.token_fingerprint);
     let alice_view = wait_for_group_push_registration(
         &runtime,
         &alice.account.account_id_hex,
         &group_id,
-        Some(&second.token_fingerprint),
+        Some(&second_group_fp),
     )
     .await;
     assert_eq!(alice_view.active_token_count, 1);
-    assert_eq!(
-        alice_view.tokens[0].token_fingerprint,
-        second.token_fingerprint
-    );
+    assert_eq!(alice_view.tokens[0].token_fingerprint, second_group_fp);
 
     runtime
         .remove_push_registration(&bob.account.account_id_hex, second)
@@ -5758,18 +5768,23 @@ async fn push_registration_before_join_is_automatically_shared_without_catch_up(
     // No host retry/share/catch-up follows creation: the worker-owned receive
     // tail must discover and drain the new group's durable push outbox itself.
     wait_for_push_group_member(&app, &bob.account.label, &group).await;
+    let expected_group_fp = marmot_app::push_token_fingerprint(
+        group.as_slice(),
+        &bob.account.account_id_hex,
+        PushPlatform::Fcm,
+        b"registration-before-group-join",
+    )
+    .unwrap();
+    assert_ne!(expected_group_fp, registration.token_fingerprint);
     let view = wait_for_group_push_registration(
         &runtime,
         &alice.account.account_id_hex,
         &group,
-        Some(&registration.token_fingerprint),
+        Some(&expected_group_fp),
     )
     .await;
     assert_eq!(view.active_token_count, 1);
-    assert_eq!(
-        view.tokens[0].token_fingerprint,
-        registration.token_fingerprint
-    );
+    assert_eq!(view.tokens[0].token_fingerprint, expected_group_fp);
     // Alice can receive the token before Bob's publication completion commits.
     // Observe that durable completion without initiating another share or retry.
     timeout(Duration::from_secs(20), async {
@@ -6245,7 +6260,7 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
         .unwrap();
-    let registration = app
+    let _registration = app
         .upsert_push_registration(
             &bob.account.account_id_hex,
             PushPlatform::Fcm,
@@ -6260,11 +6275,18 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
         .unwrap();
     assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
+    let expected_group_fp = marmot_app::push_token_fingerprint(
+        group_id.as_slice(),
+        &bob.account.account_id_hex,
+        PushPlatform::Fcm,
+        b"bob-wake-token",
+    )
+    .unwrap();
     wait_for_group_push_registration(
         &runtime,
         &alice.account.account_id_hex,
         &group_id,
-        Some(&registration.token_fingerprint),
+        Some(&expected_group_fp),
     )
     .await;
 
@@ -6324,7 +6346,7 @@ async fn remove_members_succeeds_when_wake_publish_fails() {
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
         .unwrap();
-    let registration = app
+    let _registration = app
         .upsert_push_registration(
             &bob.account.account_id_hex,
             PushPlatform::Fcm,
@@ -6339,11 +6361,18 @@ async fn remove_members_succeeds_when_wake_publish_fails() {
         .unwrap();
     assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
+    let expected_group_fp = marmot_app::push_token_fingerprint(
+        group_id.as_slice(),
+        &bob.account.account_id_hex,
+        PushPlatform::Fcm,
+        b"failing-wake-token",
+    )
+    .unwrap();
     wait_for_group_push_registration(
         &runtime,
         &alice.account.account_id_hex,
         &group_id,
-        Some(&registration.token_fingerprint),
+        Some(&expected_group_fp),
     )
     .await;
 
@@ -6406,7 +6435,7 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
         .unwrap();
-    let registration = app
+    let _registration = app
         .upsert_push_registration(
             &bob.account.account_id_hex,
             PushPlatform::Fcm,
@@ -6421,11 +6450,18 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
         .unwrap();
     assert_push_share_complete(share);
     runtime.catch_up_accounts().await.unwrap();
+    let expected_group_fp = marmot_app::push_token_fingerprint(
+        group_id.as_slice(),
+        &bob.account.account_id_hex,
+        PushPlatform::Fcm,
+        b"bob-admin-token",
+    )
+    .unwrap();
     wait_for_group_push_registration(
         &runtime,
         &alice.account.account_id_hex,
         &group_id,
-        Some(&registration.token_fingerprint),
+        Some(&expected_group_fp),
     )
     .await;
 

@@ -28,6 +28,22 @@ pub const PUSH_RECORD_V2_MLS_SIGN_LABEL: &[u8] = b"MLS 1.0 MarmotPushRecordV2";
 /// 28-byte ASCII domain prefix (no null terminator) for `record_digest_v2`.
 pub const PUSH_RECORD_DIGEST_V2_DOMAIN: &[u8] = b"marmot-push-record-digest-v2";
 
+/// 32-byte ASCII domain prefix (no null terminator) for group-and-member-scoped
+/// `token_fingerprint` derivation (`features/push-notifications.md#token-fingerprint`).
+pub const PUSH_TOKEN_FINGERPRINT_V1_DOMAIN: &[u8] = b"marmot-push-token-fingerprint-v1";
+
+/// 38-byte ASCII domain prefix (no null terminator) for local account-scoped
+/// push registration fingerprints (never sent on the wire).
+pub const PUSH_LOCAL_TOKEN_FINGERPRINT_V1_DOMAIN: &[u8] = b"marmot-local-push-token-fingerprint-v1";
+
+/// 37-byte ASCII domain prefix (no null terminator) for group-scoped removal
+/// fallback fingerprints when no stored group token record exists locally.
+pub const PUSH_REMOVAL_FALLBACK_FINGERPRINT_V1_DOMAIN: &[u8] =
+    b"marmot-push-token-removal-fallback-v1";
+
+/// Maximum raw platform token length in bytes (`TokenPlaintext` 1024 - 3 header bytes).
+pub const PUSH_TOKEN_FINGERPRINT_MAX_TOKEN_LEN: usize = 1021;
+
 /// `MLKEM768-X25519` (`X-Wing`, `draft-ietf-hpke-pq`) HPKE KEM identifier.
 pub const PUSH_V2_KEM_ID: u16 = 0x647a;
 
@@ -194,6 +210,132 @@ pub fn push_v2_have_prefix(digest: &[u8; 32]) -> [u8; 8] {
     let mut prefix = [0_u8; 8];
     prefix.copy_from_slice(&digest[..8]);
     prefix
+}
+
+/// Format a 12-byte token fingerprint as `"sha256:<24 lowercase hex>"`.
+pub fn format_push_token_fingerprint(bytes: &[u8; 12]) -> String {
+    format!("sha256:{}", hex::encode(bytes))
+}
+
+/// Canonical `(group_id, member_id)`-salted wire `token_fingerprint` bytes:
+/// `SHA-256("marmot-push-token-fingerprint-v1" || group_id<1..255> || member_id[32] || platform[1] || device_token<1..1021>)[0..12]`.
+pub fn push_token_fingerprint_v1(
+    group_id: &[u8],
+    member_id: &[u8; 32],
+    platform: u8,
+    device_token: &[u8],
+) -> Result<[u8; 12], String> {
+    if !(PUSH_RECORD_V2_MIN_GROUP_ID_LEN..=PUSH_RECORD_V2_MAX_GROUP_ID_LEN)
+        .contains(&group_id.len())
+    {
+        return Err("push token fingerprint group_id length out of bounds (1..=255)".to_owned());
+    }
+    if !matches!(platform, PUSH_PLATFORM_APNS_BYTE | PUSH_PLATFORM_FCM_BYTE) {
+        return Err("push token fingerprint platform byte must be 0x01 or 0x02".to_owned());
+    }
+    if !(1..=PUSH_TOKEN_FINGERPRINT_MAX_TOKEN_LEN).contains(&device_token.len()) {
+        return Err(
+            "push token fingerprint device_token length out of bounds (1..=1021)".to_owned(),
+        );
+    }
+    let mut preimage = Vec::with_capacity(
+        PUSH_TOKEN_FINGERPRINT_V1_DOMAIN.len() + 38 + group_id.len() + device_token.len(),
+    );
+    preimage.extend_from_slice(PUSH_TOKEN_FINGERPRINT_V1_DOMAIN);
+    encode_var_bytes(group_id, &mut preimage);
+    preimage.extend_from_slice(member_id);
+    preimage.push(platform);
+    encode_var_bytes(device_token, &mut preimage);
+    let digest = Sha256::digest(&preimage);
+    let mut out = [0_u8; 12];
+    out.copy_from_slice(&digest[..12]);
+    Ok(out)
+}
+
+/// Canonical `(group_id, member_id)`-salted wire `token_fingerprint` string
+/// (`"sha256:<24 lowercase hex>"`).
+pub fn push_token_fingerprint_v1_str(
+    group_id: &[u8],
+    member_id: &[u8; 32],
+    platform: u8,
+    device_token: &[u8],
+) -> Result<String, String> {
+    push_token_fingerprint_v1(group_id, member_id, platform, device_token)
+        .map(|bytes| format_push_token_fingerprint(&bytes))
+}
+
+/// Account-scoped local `token_fingerprint` bytes for `push_registration`
+/// tracking (never sent on the wire):
+/// `SHA-256("marmot-local-push-token-fingerprint-v1" || member_id[32] || platform[1] || device_token<1..1021>)[0..12]`.
+pub fn local_push_token_fingerprint_v1(
+    member_id: &[u8; 32],
+    platform: u8,
+    device_token: &[u8],
+) -> Result<[u8; 12], String> {
+    if !matches!(platform, PUSH_PLATFORM_APNS_BYTE | PUSH_PLATFORM_FCM_BYTE) {
+        return Err("local push token fingerprint platform byte must be 0x01 or 0x02".to_owned());
+    }
+    if !(1..=PUSH_TOKEN_FINGERPRINT_MAX_TOKEN_LEN).contains(&device_token.len()) {
+        return Err(
+            "local push token fingerprint device_token length out of bounds (1..=1021)".to_owned(),
+        );
+    }
+    let mut preimage =
+        Vec::with_capacity(PUSH_LOCAL_TOKEN_FINGERPRINT_V1_DOMAIN.len() + 36 + device_token.len());
+    preimage.extend_from_slice(PUSH_LOCAL_TOKEN_FINGERPRINT_V1_DOMAIN);
+    preimage.extend_from_slice(member_id);
+    preimage.push(platform);
+    encode_var_bytes(device_token, &mut preimage);
+    let digest = Sha256::digest(&preimage);
+    let mut out = [0_u8; 12];
+    out.copy_from_slice(&digest[..12]);
+    Ok(out)
+}
+
+/// Account-scoped local `token_fingerprint` string (`"sha256:<24 lowercase hex>"`).
+pub fn local_push_token_fingerprint_v1_str(
+    member_id: &[u8; 32],
+    platform: u8,
+    device_token: &[u8],
+) -> Result<String, String> {
+    local_push_token_fingerprint_v1(member_id, platform, device_token)
+        .map(|bytes| format_push_token_fingerprint(&bytes))
+}
+
+/// Deterministic group-scoped fallback `token_fingerprint` string used only when
+/// emitting a precautionary kind `449` removal for a group that holds no local
+/// token record and no matching raw token bytes.
+pub fn removal_fallback_push_token_fingerprint_v1_str(
+    group_id: &[u8],
+    member_id: &[u8; 32],
+    platform: u8,
+    fallback_material: &[u8],
+) -> Result<String, String> {
+    if !(PUSH_RECORD_V2_MIN_GROUP_ID_LEN..=PUSH_RECORD_V2_MAX_GROUP_ID_LEN)
+        .contains(&group_id.len())
+    {
+        return Err(
+            "removal fallback fingerprint group_id length out of bounds (1..=255)".to_owned(),
+        );
+    }
+    if !matches!(platform, PUSH_PLATFORM_APNS_BYTE | PUSH_PLATFORM_FCM_BYTE) {
+        return Err("removal fallback fingerprint platform byte must be 0x01 or 0x02".to_owned());
+    }
+    let mut preimage = Vec::with_capacity(
+        PUSH_REMOVAL_FALLBACK_FINGERPRINT_V1_DOMAIN.len()
+            + 38
+            + group_id.len()
+            + fallback_material.len(),
+    );
+    preimage.extend_from_slice(PUSH_REMOVAL_FALLBACK_FINGERPRINT_V1_DOMAIN);
+    encode_var_bytes(group_id, &mut preimage);
+    preimage.extend_from_slice(member_id);
+    preimage.push(platform);
+    encode_var_bytes(fallback_material, &mut preimage);
+    let digest = Sha256::digest(&preimage);
+    let mut out = [0_u8; 12];
+    out.copy_from_slice(&digest[..12]);
+    Ok(format_push_token_fingerprint(&out))
 }
 
 #[cfg(test)]
@@ -390,6 +532,135 @@ mod tests {
                 owner_ts: PUSH_RECORD_V2_MAX_OWNER_TS + 1,
                 ..base
             })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn push_token_fingerprint_v1_matches_spec_vector_and_isolates_groups_and_members() {
+        let group_id =
+            hex::decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+                .unwrap();
+        let member_id: [u8; 32] =
+            hex::decode("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let device_token =
+            hex::decode("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+                .unwrap();
+
+        let fp = push_token_fingerprint_v1_str(
+            &group_id,
+            &member_id,
+            PUSH_PLATFORM_APNS_BYTE,
+            &device_token,
+        )
+        .unwrap();
+        assert_eq!(fp, "sha256:6f84acbda1460b2190f07460");
+
+        // Unsalted SHA-256(platform || device_token) must not match.
+        let mut unsalted = Sha256::new();
+        unsalted.update([PUSH_PLATFORM_APNS_BYTE]);
+        unsalted.update(&device_token);
+        let unsalted_fp = format!("sha256:{}", &hex::encode(unsalted.finalize())[..24]);
+        assert_ne!(fp, unsalted_fp);
+
+        // Distinct group, member, platform, or token produces a distinct fingerprint.
+        let mut other_group = group_id.clone();
+        other_group[0] ^= 0x01;
+        assert_ne!(
+            fp,
+            push_token_fingerprint_v1_str(
+                &other_group,
+                &member_id,
+                PUSH_PLATFORM_APNS_BYTE,
+                &device_token
+            )
+            .unwrap()
+        );
+        let mut other_member = member_id;
+        other_member[0] ^= 0x01;
+        assert_ne!(
+            fp,
+            push_token_fingerprint_v1_str(
+                &group_id,
+                &other_member,
+                PUSH_PLATFORM_APNS_BYTE,
+                &device_token
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            fp,
+            push_token_fingerprint_v1_str(
+                &group_id,
+                &member_id,
+                PUSH_PLATFORM_FCM_BYTE,
+                &device_token
+            )
+            .unwrap()
+        );
+
+        // Local fingerprint is account-salted and domain-separated from both unsalted and group fps.
+        let local_fp =
+            local_push_token_fingerprint_v1_str(&member_id, PUSH_PLATFORM_APNS_BYTE, &device_token)
+                .unwrap();
+        assert_ne!(local_fp, unsalted_fp);
+        assert_ne!(local_fp, fp);
+        assert_ne!(
+            local_fp,
+            local_push_token_fingerprint_v1_str(
+                &other_member,
+                PUSH_PLATFORM_APNS_BYTE,
+                &device_token
+            )
+            .unwrap()
+        );
+
+        // Removal fallback is group- and member-scoped.
+        let rem_a = removal_fallback_push_token_fingerprint_v1_str(
+            &group_id,
+            &member_id,
+            PUSH_PLATFORM_APNS_BYTE,
+            local_fp.as_bytes(),
+        )
+        .unwrap();
+        let rem_b = removal_fallback_push_token_fingerprint_v1_str(
+            &other_group,
+            &member_id,
+            PUSH_PLATFORM_APNS_BYTE,
+            local_fp.as_bytes(),
+        )
+        .unwrap();
+        assert_ne!(rem_a, rem_b);
+        assert_ne!(rem_a, local_fp);
+
+        // Bounds checks.
+        assert!(
+            push_token_fingerprint_v1(&[], &member_id, PUSH_PLATFORM_APNS_BYTE, &device_token)
+                .is_err()
+        );
+        assert!(
+            push_token_fingerprint_v1(
+                &[1; 256],
+                &member_id,
+                PUSH_PLATFORM_APNS_BYTE,
+                &device_token
+            )
+            .is_err()
+        );
+        assert!(push_token_fingerprint_v1(&group_id, &member_id, 0x03, &device_token).is_err());
+        assert!(
+            push_token_fingerprint_v1(&group_id, &member_id, PUSH_PLATFORM_APNS_BYTE, &[]).is_err()
+        );
+        assert!(
+            push_token_fingerprint_v1(
+                &group_id,
+                &member_id,
+                PUSH_PLATFORM_APNS_BYTE,
+                &[1; PUSH_TOKEN_FINGERPRINT_MAX_TOKEN_LEN + 1]
+            )
             .is_err()
         );
     }
