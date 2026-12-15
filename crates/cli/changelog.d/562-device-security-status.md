@@ -1,6 +1,6 @@
 ### Added
 
-- `wn devices status` shows the device group's id, ciphersuite and required components, the SHA-256 of the account post-quantum key each device's leaf carries, this device's own key, and each KeyPackage slot, so testers can compare devices after linking (`marmot#562`).
+- `wn devices status` shows the device group's id, ciphersuite and required components, the SHA-256 of the account quantum-safe key each device's leaf carries, this device's own key, and each KeyPackage slot, so testers can compare devices after linking (`marmot#562`).
 
 ### Changed
 

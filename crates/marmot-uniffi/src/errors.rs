@@ -152,7 +152,7 @@ pub enum MarmotKitError {
     /// Stable host-facing rejection for stale notification actions (mdk#1606).
     #[error("group invite is not pending")]
     GroupInviteNotPending,
-    #[error("a peer's post-quantum key changed and is not yet confirmed")]
+    #[error("a peer's quantum-safe key changed and is not yet confirmed")]
     PeerPqKeyUnconfirmed,
     /// Canonical creation succeeded, but its derived chat row was not durable.
     /// Refresh account state; retrying creation would produce a duplicate.

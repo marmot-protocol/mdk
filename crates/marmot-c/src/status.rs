@@ -917,6 +917,10 @@ mod tests {
             138
         );
         assert_eq!(
+            take_last_error().as_deref(),
+            Some("a peer's quantum-safe key changed and is not yet confirmed")
+        );
+        assert_eq!(
             status_from_error(&MarmotKitError::HeldForBlockedAccount) as i32,
             139
         );

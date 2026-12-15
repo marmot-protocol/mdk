@@ -171,7 +171,7 @@ pub enum AppError {
     /// for it, or none while pinned (mdk#4157). The user confirms the
     /// key from the peer key alerts before trying again; an invite stays
     /// pending.
-    #[error("a peer's post-quantum key changed and is not yet confirmed")]
+    #[error("a peer's quantum-safe key changed and is not yet confirmed")]
     PeerPqKeyUnconfirmed,
     /// Canonical MLS creation completed, but the host-facing derived row could
     /// not be committed. The group id lets detailed callers refresh instead of

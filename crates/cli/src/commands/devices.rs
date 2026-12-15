@@ -150,7 +150,7 @@ fn device_security_plain(status: &DeviceSecurityStatus) -> String {
                 group.group_id_hex,
                 group.ciphersuite,
                 if group.post_quantum {
-                    " (post-quantum)"
+                    " (quantum-safe)"
                 } else {
                     ""
                 },
@@ -452,5 +452,24 @@ mod tests {
         assert!(plain.contains(": added_elsewhere"));
         assert!(plain.contains(": cannot_link"));
         assert!(plain.contains("missing: app_component:0x800e, app_component:0x8004"));
+    }
+
+    #[test]
+    fn device_security_plain_labels_quantum_safe_suites() {
+        let plain = device_security_plain(&DeviceSecurityStatus {
+            device_group: Some(marmot_app::DeviceGroupSecurity {
+                group_id_hex: "aa".repeat(16),
+                ciphersuite: 0x0020,
+                post_quantum: true,
+                required_app_components: vec![0x800e, 0x8011],
+                devices: Vec::new(),
+            }),
+            account_pq_key_hash_hex: None,
+            key_package_slots: Vec::new(),
+        });
+        assert!(plain.contains(&format!(
+            "device group {}: suite 0x0020 (quantum-safe) required 0x800e,0x8011",
+            "aa".repeat(16)
+        )));
     }
 }
