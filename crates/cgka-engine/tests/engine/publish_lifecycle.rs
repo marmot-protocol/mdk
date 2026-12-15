@@ -765,6 +765,76 @@ fn demoted_disband_request_fails_durably_and_is_acknowledged_once() {
 }
 
 #[test]
+fn disband_request_takes_precedence_over_an_active_leave() {
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let mut alice = current_client(b"leaving-disband", storage.clone(), &clock);
+    let mut bob = current_client(
+        b"remaining-admin",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        &clock,
+    );
+    let (gid, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "two admins".into(),
+            description: String::new(),
+            members: vec![bob.fresh_key_package().unwrap()],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![bob.self_id()],
+        })
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("founding create")
+    };
+    let mut welcomes = seal_and_bind(&mut alice, &welcomes);
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+
+    let app = SendIntent::AppMessage {
+        group_id: gid.clone(),
+        payload: app_payload_for(&alice, "refuse while departing"),
+        expected_epoch: None,
+        only_to_members: None,
+    };
+    let SendResult::LeaveRequested { request: leave } = alice
+        .send(SendIntent::StepDownAndLeave {
+            group_id: gid.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("admin leave must record a request")
+    };
+    assert!(matches!(
+        alice.send(app.clone()),
+        Err(EngineError::InvalidTransition(transition)) if transition.from == "Leaving"
+    ));
+    assert!(
+        storage
+            .list_queued_outbound_intents(&gid)
+            .unwrap()
+            .is_empty()
+    );
+
+    assert!(matches!(
+        alice.send(SendIntent::Disband {
+            group_id: gid.clone(),
+        }),
+        Ok(SendResult::DisbandRequested { .. })
+    ));
+    assert_eq!(storage.leave_request(&gid).unwrap(), Some(leave));
+    assert!(matches!(
+        alice.send(app),
+        Err(EngineError::InvalidTransition(transition)) if transition.from == "Disbanding"
+    ));
+    assert!(
+        storage
+            .list_queued_outbound_intents(&gid)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn disband_request_preserves_a_held_publish_and_retires_queued_plaintext() {
     for confirm in [false, true] {
         let clock = ManualConvergenceClock::new(1_000, 10_000);

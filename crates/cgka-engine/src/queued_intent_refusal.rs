@@ -74,12 +74,11 @@ impl QueuedIntentRetirement<'_> {
 }
 
 /// What a failed drain-time preparation means for the queued record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueuedPreparationFailure {
     /// The settled state refused the intent: retire it and tell the host.
-    Refused,
+    RetireRefused,
     /// The device or the group could not send anything now: keep it queued.
-    Held,
+    Hold,
 }
 
 /// Whether `error` reports the device or the group's lifecycle rather than
@@ -178,9 +177,9 @@ impl<S: StorageProvider> Engine<S> {
         error: &EngineError,
     ) -> QueuedPreparationFailure {
         if reports_the_device(error) || self.group_send_gate_closed(group_id).unwrap_or(true) {
-            QueuedPreparationFailure::Held
+            QueuedPreparationFailure::Hold
         } else {
-            QueuedPreparationFailure::Refused
+            QueuedPreparationFailure::RetireRefused
         }
     }
 
