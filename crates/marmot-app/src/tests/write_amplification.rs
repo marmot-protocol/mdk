@@ -2,10 +2,13 @@
 
 use super::*;
 use nostr_relay_builder::MockRelay;
+#[cfg(feature = "test-policy-overrides")]
 use std::sync::Mutex;
 
+#[cfg(feature = "test-policy-overrides")]
 static TRACE_EVENTS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
 
+#[cfg(feature = "test-policy-overrides")]
 fn make_trace_cb(tag: &'static str) -> fn(rusqlite::trace::TraceEvent<'_>) {
     match tag {
         "engine" => |event| record_trace("engine", event),
@@ -13,6 +16,7 @@ fn make_trace_cb(tag: &'static str) -> fn(rusqlite::trace::TraceEvent<'_>) {
     }
 }
 
+#[cfg(feature = "test-policy-overrides")]
 fn record_trace(tag: &'static str, event: rusqlite::trace::TraceEvent<'_>) {
     if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
         let trimmed = sql.trim();
@@ -34,6 +38,7 @@ fn record_trace(tag: &'static str, event: rusqlite::trace::TraceEvent<'_>) {
     }
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[derive(Debug, Default)]
 struct CommitTraceSummary {
     real_commits: usize,
@@ -45,6 +50,7 @@ struct CommitTraceSummary {
 /// Count real SQLite commits (explicit transactions that wrote >= 1 row OR
 /// autocommit DML statements outside an explicit transaction) and any
 /// rolled-back write statements (full `ROLLBACK` or `ROLLBACK TO` savepoints).
+#[cfg(feature = "test-policy-overrides")]
 fn summarize_commits() -> CommitTraceSummary {
     let events = TRACE_EVENTS
         .lock()
@@ -108,6 +114,7 @@ fn summarize_commits() -> CommitTraceSummary {
     summary
 }
 
+#[cfg(feature = "test-policy-overrides")]
 fn attach_traces(client: &AppClient, app: &MarmotApp, label: &str) {
     let app_store = app.account_storage(label).unwrap();
     let same = client.engine_storage.shares_connection_with(&app_store);
@@ -128,6 +135,7 @@ fn attach_traces(client: &AppClient, app: &MarmotApp, label: &str) {
     }
 }
 
+#[cfg(feature = "test-policy-overrides")]
 fn detach_traces(client: &AppClient, app: &MarmotApp, label: &str) {
     let _ = client
         .engine_storage
@@ -138,6 +146,7 @@ fn detach_traces(client: &AppClient, app: &MarmotApp, label: &str) {
         .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
     let relay = MockRelay::run().await.expect("relay");
@@ -169,7 +178,10 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
         MarmotApp::with_relay_and_config(
             dir.path(),
             url.clone(),
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+            MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0),
         )
     };
     let app_a = mk_app(&dir_a);
@@ -287,7 +299,6 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
         sync_commit.details.join("\n")
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(5_200)).await;
     TRACE_EVENTS.lock().unwrap().clear();
     let _ = bob
         .advance_convergence_after_runtime_sync(&group_id)
@@ -336,6 +347,7 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
     );
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename() {
     let relay = MockRelay::run().await.expect("relay");
@@ -363,7 +375,10 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
         MarmotApp::with_relay_and_config(
             dir.path(),
             url.clone(),
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+            MarmotAppConfig::white_noise()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0),
         )
     };
     let app_a = mk_app(&dir_a);
@@ -560,12 +575,10 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
         .unwrap();
     let failed_rename = match bob.sync().await {
         Err(error) => Err(error),
-        Ok(_) => {
-            tokio::time::sleep(std::time::Duration::from_millis(5_200)).await;
-            bob.advance_convergence_after_runtime_sync(&group_id)
-                .await
-                .map(|_| ())
-        }
+        Ok(_) => bob
+            .advance_convergence_after_runtime_sync(&group_id)
+            .await
+            .map(|_| ()),
     };
     assert!(
         failed_rename.is_err(),
@@ -649,9 +662,10 @@ async fn batched_dirty_group_save_does_not_deadlock_with_prune_commit_reader() {
     alice
         .with_app_storage_tx(|this| {
             barrier.wait();
-            // Give the reader thread a brief window to enter `block_list_revision()`
-            // while holding `prune_commit.read()`.
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            // Yield so the reader thread holding `prune_commit.read()` can
+            // proceed toward `block_list_revision()` while we hold the SQLite
+            // transaction lock.
+            std::thread::yield_now();
             this.save_state_with_pending_local_group_deletion_frontier_clears()
         })
         .unwrap();

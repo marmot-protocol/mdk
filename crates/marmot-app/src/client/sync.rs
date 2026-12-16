@@ -1112,6 +1112,9 @@ impl AppClient {
                 error_kind = error.privacy_safe_kind(),
                 "native membership projection deferred"
             );
+            if finish.is_none() {
+                return Err(finalizer_error.unwrap_or(error));
+            }
         }
         if let Some(error) = finalizer_error {
             return Err(error);
