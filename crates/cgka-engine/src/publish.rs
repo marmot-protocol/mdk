@@ -242,39 +242,25 @@ impl<S: StorageProvider> Engine<S> {
                             self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     }
-                    // Ensure the pre-commit epoch has a retained anchor before
-                    // merging, inside this transaction. Skip rewriting an
-                    // already-persisted anchor when no pending proposals need
-                    // capturing (e.g., normal invites/updates); refresh when
-                    // pending proposals are present (e.g., SelfRemove
-                    // auto-commits) so rival commits can still resolve them.
-                    // Some staging paths (such as SelfRemove auto-commits)
-                    // pre-project the target epoch onto `cgka_groups` before
-                    // confirm; align the record with `source_epoch` before
-                    // snapping so the anchor carries matching pre-merge state
-                    // (line 350 writes the final post-merge record in this
-                    // same transaction).
-                    let force_refresh_pre_commit = mls_group.has_pending_proposals();
-                    let pre_commit_needs_snapshot = force_refresh_pre_commit
-                        || !crate::openmls_projection::has_retained_anchor(
-                            storage,
-                            &group_id,
-                            source_epoch.0,
-                        )?;
-                    if pre_commit_needs_snapshot {
-                        let mut pre_record = self.live_group_record_in(storage, &group_id)?;
-                        if pre_record.epoch != source_epoch {
-                            pre_record.epoch = source_epoch;
-                            pre_record.members = crate::group_lifecycle::marmot_members(&mls_group);
-                            storage.put_group_keeping_roster(&pre_record)?;
-                        }
-                        self.ensure_epoch_snapshot_retained_on_storage(
-                            storage,
-                            &group_id,
-                            source_epoch.0,
-                            true,
-                        )?;
+                    // Capture the leaving pre-commit epoch anchor inside this
+                    // transaction before merging. Some staging paths (such as
+                    // SelfRemove auto-commits) pre-project the target epoch onto
+                    // `cgka_groups` before confirm; align the record with
+                    // `source_epoch` before snapping so the anchor carries
+                    // matching pre-merge state (the final post-merge record is
+                    // written below in this same transaction). On SQLite,
+                    // `create_group_state_snapshot` skips the row rewrite when
+                    // the leaving state is byte-identical to the existing
+                    // anchor, while refreshing immediately whenever ratchets,
+                    // pending proposals, or ReInit offers changed during
+                    // `source_epoch`.
+                    let mut pre_record = self.live_group_record_in(storage, &group_id)?;
+                    if pre_record.epoch != source_epoch {
+                        pre_record.epoch = source_epoch;
+                        pre_record.members = crate::group_lifecycle::marmot_members(&mls_group);
+                        storage.put_group_keeping_roster(&pre_record)?;
                     }
+                    self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
                     let tx_provider =
                         EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
                     let roster_before = crate::device_roster_departures::capture(&mls_group)?;

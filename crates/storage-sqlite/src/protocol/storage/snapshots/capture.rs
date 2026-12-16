@@ -123,6 +123,19 @@ fn create_on_connection(
 ) -> StorageResult<()> {
     let snapshot = capture_snapshot(conn, group_id, scope)?;
     let snapshot_blob = snapshot_format::encode(&snapshot)?;
+    let unchanged = conn
+        .query_row_cached(
+            "SELECT snapshot FROM cgka_group_snapshots
+             WHERE group_id = ?1 AND name = ?2",
+            params![group_id.as_slice(), name],
+            |row| Ok(row.get_ref(0)?.as_blob()? == snapshot_blob.as_slice()),
+        )
+        .optional()
+        .storage()?
+        .unwrap_or(false);
+    if unchanged {
+        return Ok(());
+    }
     conn.execute_cached(
         "INSERT OR REPLACE INTO cgka_group_snapshots (group_id, name, snapshot)
              VALUES (?1, ?2, ?3)",

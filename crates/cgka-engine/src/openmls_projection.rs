@@ -1543,7 +1543,6 @@ pub(crate) fn process_current_openmls_application<S: StorageProvider>(
             retain_anchors: None,
             sibling_context: None,
             known_departures: None,
-            ensure_tip_anchor: false,
         }),
         None,
     )?
@@ -3561,7 +3560,6 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
                 retain_anchors: Some(retention),
                 sibling_context,
                 known_departures: Some(&current_record.self_removed_sibling_slots),
-                ensure_tip_anchor: result.selected_tip.is_some(),
             },
             profile_policy,
         )?;
@@ -3988,18 +3986,6 @@ pub(crate) fn recover_interrupted_apply_snapshot<S: StorageProvider>(
     rollback_and_release_group_snapshot(storage, group_id, snapshot)
 }
 
-pub(crate) fn has_retained_anchor<S: StorageProvider>(
-    storage: &S,
-    group_id: &GroupId,
-    epoch: u64,
-) -> Result<bool, StorageError> {
-    let expected = retained_anchor_snapshot_name(epoch);
-    Ok(storage
-        .list_group_snapshots(group_id)?
-        .iter()
-        .any(|name| name == &expected))
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "runs on a canonical advance inside a gated pass or confirm, or on a rewind window's rewound state"
@@ -4010,28 +3996,6 @@ pub(crate) fn retain_current_group_epoch_snapshot<S: StorageProvider>(
     max_retained_anchor_rewind: u64,
 ) -> Result<(), StorageError> {
     let epoch = storage.get_group(group_id)?.epoch.0;
-    retain_current_group_epoch_snapshot_at_epoch(
-        storage,
-        group_id,
-        epoch,
-        max_retained_anchor_rewind,
-    )
-}
-
-/// Retain `openmls-retained-anchor-{epoch}` for `group_id` only when it is
-/// missing or `force_refresh` is set (for example, when pending proposals were
-/// stored at `epoch` and must be captured for rival commits). Avoids rewriting
-/// an already-persisted anchor on clean commits.
-pub(crate) fn ensure_group_epoch_snapshot_retained_at_epoch<S: StorageProvider>(
-    storage: &S,
-    group_id: &GroupId,
-    epoch: u64,
-    max_retained_anchor_rewind: u64,
-    force_refresh: bool,
-) -> Result<(), StorageError> {
-    if !force_refresh && has_retained_anchor(storage, group_id, epoch)? {
-        return Ok(());
-    }
     retain_current_group_epoch_snapshot_at_epoch(
         storage,
         group_id,
@@ -4121,9 +4085,6 @@ struct ReplayAcceptance<'a> {
     retain_anchors: Option<AnchorRetention>,
     sibling_context: Option<&'a crate::membership_effects::SiblingSelfRemovalContext>,
     known_departures: Option<&'a BTreeSet<cgka_traits::app_components::DeviceSlotId>>,
-    /// Ensure an anchor exists at the resulting tip even when zero new commits
-    /// merged in this pass (for example, an incumbent tip on a legacy DB).
-    ensure_tip_anchor: bool,
 }
 
 /// Atomically merge replay messages, refresh canonical group state and persist dispositions.
@@ -4829,7 +4790,6 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     let mut group_changes = Vec::new();
     let mut roster_tag_keys = Vec::new();
     let mut disband_former_members = None;
-    let mut epoch_needs_anchor = false;
     let mut epoch_record_dirty = false;
     let mut tracked_reinit_state = if retain_replayed_anchors.is_some() {
         Some(storage.get_group(group_id)?)
@@ -4957,7 +4917,6 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     max_rewind,
                     tracked_reinit_state.as_ref(),
                     &self_removed_slots,
-                    &mut epoch_needs_anchor,
                     &mut epoch_record_dirty,
                 )?;
             }
@@ -5040,7 +4999,6 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 )
                 .map_err(|error| OpenMlsProjectionError::Storage(format!("{error:?}")))?;
                 roster_tag_keys.extend(crate::roster_tag_keys::roster_tag_keys(&mls_group));
-                epoch_needs_anchor = true;
                 epoch_record_dirty = true;
             }
             continue;
@@ -5228,16 +5186,12 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     source_epoch,
                     proposal_ref,
                 });
-                if retain_replayed_anchors.is_some() {
-                    // A rival at this epoch may consume this proposal *by
-                    // reference* — the SelfRemove auto-commit shape, where
-                    // every peer that sees one `Leave` commits the same
-                    // `ProposalRef`. Mark the epoch dirty so its retained
-                    // anchor is refreshed before the next commit merges or at
-                    // the end of the pass, capturing all proposals stored at
-                    // this epoch in a single snapshot write.
-                    epoch_needs_anchor = true;
-                }
+                // A rival at this epoch may consume this proposal *by
+                // reference* — the SelfRemove auto-commit shape, where every
+                // peer that sees one `Leave` commits the same `ProposalRef`.
+                // `retain_epoch_anchor_before_advance` refreshes the leaving
+                // anchor before any subsequent commit merges, and the final
+                // retention pass captures it if this epoch remains the tip.
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if reject_legacy_group_additions && staged.add_proposals().next().is_some() {
@@ -5442,7 +5396,6 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         max_rewind,
                         tracked_reinit_state.as_ref(),
                         &self_removed_slots,
-                        &mut epoch_needs_anchor,
                         &mut epoch_record_dirty,
                     )?;
                 }
@@ -5554,7 +5507,6 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     // before any subsequent commit advances past them, and the
                     // final epoch is anchored once after `ReplayedRecord::Final`.
                     roster_tag_keys.extend(crate::roster_tag_keys::roster_tag_keys(&mls_group));
-                    epoch_needs_anchor = true;
                     epoch_record_dirty = true;
                 }
             }
@@ -5599,7 +5551,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         let valid_offer = if let (Some(g), Some(ret), Some(leaf_idx)) =
                             (tracked_reinit_state.as_mut(), retention, sender_leaf_index)
                         {
-                            crate::reinit::record_valid_reinit_offer_in_group(
+                            let recorded = crate::reinit::record_valid_reinit_offer_in_group(
                                 &crypto,
                                 &mls_group,
                                 g,
@@ -5608,7 +5560,11 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                                 &app_event,
                                 ret.applied_at.0,
                             )
-                            .is_ok()
+                            .is_ok();
+                            if recorded {
+                                epoch_record_dirty = true;
+                            }
+                            recorded
                         } else {
                             crate::reinit::ReInitKeyPackageOfferV1::decode_base64(
                                 &app_event.content,
@@ -5726,23 +5682,16 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             sibling_context,
             ReplayedRecord::Final,
         )?;
-        if epoch_needs_anchor || accepted.is_some_and(|a| a.ensure_tip_anchor) {
-            ensure_group_epoch_snapshot_retained_at_epoch(
-                storage,
-                group_id,
-                output.final_epoch,
-                max_rewind,
-                epoch_needs_anchor,
-            )?;
-        }
+        retain_current_group_epoch_snapshot_at_epoch(
+            storage,
+            group_id,
+            output.final_epoch,
+            max_rewind,
+        )?;
     }
     Ok(output)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "flushes the deferred intermediate group record and source-epoch anchor before advancing epoch"
-)]
 fn retain_epoch_anchor_before_advance<S: StorageProvider>(
     storage: &S,
     group_id: &GroupId,
@@ -5750,16 +5699,9 @@ fn retain_epoch_anchor_before_advance<S: StorageProvider>(
     max_rewind: u64,
     tracked_reinit_state: Option<&cgka_traits::group::Group>,
     self_removed_slots: &BTreeSet<cgka_traits::app_components::DeviceSlotId>,
-    epoch_needs_anchor: &mut bool,
     epoch_record_dirty: &mut bool,
 ) -> Result<(), OpenMlsProjectionError> {
     let pre_epoch = mls_group.epoch().as_u64();
-    let must_write = *epoch_needs_anchor
-        || mls_group.has_pending_proposals()
-        || !has_retained_anchor(storage, group_id, pre_epoch)?;
-    if !must_write {
-        return Ok(());
-    }
     if *epoch_record_dirty {
         let intermediate = OpenMlsReplayOutput {
             observations: Vec::new(),
@@ -5783,7 +5725,6 @@ fn retain_epoch_anchor_before_advance<S: StorageProvider>(
         *epoch_record_dirty = false;
     }
     retain_current_group_epoch_snapshot_at_epoch(storage, group_id, pre_epoch, max_rewind)?;
-    *epoch_needs_anchor = false;
     Ok(())
 }
 

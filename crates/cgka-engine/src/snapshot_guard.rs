@@ -17,7 +17,12 @@
 //!   transaction). No row is written to `cgka_group_snapshots`, no
 //!   `secure_delete` overflow-page zeroing occurs, no `COMMIT`/`fsync` runs,
 //!   and process death cannot strand a guard snapshot. Nested contained
-//!   windows push and pop SQLite's LIFO savepoint stack.
+//!   windows push and pop SQLite's LIFO savepoint stack. Holding SQLite's
+//!   `BEGIN IMMEDIATE` across a contained/rewound slice does not block WAL
+//!   readers; production convergence and sweep callers bound slice duration via
+//!   their replay deadline (resumable slices yield the lock between slices),
+//!   and eliminating disk-backed snapshot writes and `fsync`s makes each window
+//!   substantially shorter than the previous committing guard-snapshot path.
 //!   Elsewhere nothing can contain the window, so it commits as it goes and
 //!   writes only the guard's own snapshot, the one open-time recovery restores
 //!   after a crash: the savepoint's fallback snapshot would be a second, and

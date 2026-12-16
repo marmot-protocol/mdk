@@ -38,9 +38,8 @@ use crate::openmls_projection::{
     ReplayProfilePolicy, StoredCanonicalizationOptions,
     apply_openmls_canonicalization_result_with_profile_policy,
     canonicalize_stored_openmls_messages_with_profile_policy,
-    ensure_group_epoch_snapshot_retained_at_epoch, openmls_canonicalization_dispositions,
-    project_mls_message, retain_current_group_epoch_snapshot,
-    retire_stale_convergence_deferred_commits,
+    openmls_canonicalization_dispositions, project_mls_message,
+    retain_current_group_epoch_snapshot, retire_stale_convergence_deferred_commits,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -596,30 +595,6 @@ impl<S: StorageProvider> Engine<S> {
             storage,
             group_id,
             policy.convergence.max_rewind_commits,
-        )
-        .map_err(cgka_traits::error::EngineError::Storage)
-    }
-
-    pub(crate) fn ensure_epoch_snapshot_retained_on_storage(
-        &self,
-        storage: &S,
-        group_id: &GroupId,
-        epoch: u64,
-        force_refresh: bool,
-    ) -> Result<(), cgka_traits::error::EngineError> {
-        let policy = self
-            .convergence_policy_for_group_on_storage(storage, group_id)
-            .map_err(|error| {
-                cgka_traits::error::EngineError::Backend(format!(
-                    "load convergence policy: {error}"
-                ))
-            })?;
-        ensure_group_epoch_snapshot_retained_at_epoch(
-            storage,
-            group_id,
-            epoch,
-            policy.convergence.max_rewind_commits,
-            force_refresh,
         )
         .map_err(cgka_traits::error::EngineError::Storage)
     }

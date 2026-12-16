@@ -3337,17 +3337,6 @@ impl<S: StorageProvider> Engine<S> {
         rows
     }
 
-    /// Insert one transport route into the in-memory resolver AND the durable
-    /// route table (mdk#1161), stamped with the group epoch that observed the
-    /// route as current, then retire durable rows the retained-history window
-    /// has moved past (routing-v1: a prior address is accepted only until no
-    /// epoch using it remains in either retained window).
-    ///
-    /// The durable writes are best-effort with the same policy as every route
-    /// refresh: a failure only forfeits the next cold-start route seed, never
-    /// routing correctness — the in-memory insert stays authoritative for
-    /// this session, and the session-open seed detects the resulting stale
-    /// epoch stamp and schedules a backfill repair.
     /// Persist the current transport route for `group_id` inside an already-open
     /// transaction (best-effort, matching [`Self::index_transport_group_route`])
     /// and return the route bytes so the caller can update the in-memory index
@@ -3372,6 +3361,17 @@ impl<S: StorageProvider> Engine<S> {
         Some(transport_group_id)
     }
 
+    /// Insert one transport route into the in-memory resolver AND the durable
+    /// route table (mdk#1161), stamped with the group epoch that observed the
+    /// route as current, then retire durable rows the retained-history window
+    /// has moved past (routing-v1: a prior address is accepted only until no
+    /// epoch using it remains in either retained window).
+    ///
+    /// The durable writes are best-effort with the same policy as every route
+    /// refresh: a failure only forfeits the next cold-start route seed, never
+    /// routing correctness — the in-memory insert stays authoritative for
+    /// this session, and the session-open seed detects the resulting stale
+    /// epoch stamp and schedules a backfill repair.
     pub(crate) fn index_transport_group_route(
         &mut self,
         transport_group_id: Vec<u8>,
