@@ -1,0 +1,6 @@
+### Fixed
+
+- **Large post-quantum groups incur far less SQLite write amplification during probes, commits, and sends (`cgka-engine`, `#4414`)**:
+  - Speculative/read-only probes (`SnapshotRollbackGuard::contained` and `with_rewound_anchor` for replay probes, retained-anchor passes, candidate-branch sweeps, resumable slices, and historical peel context capture) now roll back via SQLite savepoints instead of writing, restoring, and `secure_delete`-zeroing ~1.8 MB rows in `cgka_group_snapshots`, while preserving the guard-snapshot fallback on backends without atomic group savepoints and open-time recovery of legacy stranded snapshots.
+  - Clean commit application and confirmation no longer rewrite an already-persisted `openmls-retained-anchor-(E-1)` (still refreshing when pending proposals must be captured, and fixing pre-projected `SelfRemove` auto-commit anchor naming) and write `openmls-retained-anchor-E` once inside the enclosing commit/confirm transaction.
+  - Commit staging (`Invite`, `RemoveMembers`, `SelfUpdate`, `UpdateGroupData`, `UpdateAppComponents`, `EnableAccountIdentityProofV3`), commit confirmation/application (including transport route indexing), and application message sends now batch their OpenMLS and Marmot persistence writes into minimal SQLite transactions.

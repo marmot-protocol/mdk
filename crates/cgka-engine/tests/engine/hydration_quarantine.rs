@@ -974,6 +974,9 @@ impl MessageStorage for FlakyGroupRecordStorage {
     fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.inner.create_group_snapshot(group_id, name)
     }
+    fn create_group_state_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
+        self.inner.create_group_state_snapshot(group_id, name)
+    }
     fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>> {
         self.inner.list_group_snapshots(group_id)
     }
@@ -989,6 +992,23 @@ impl MessageStorage for FlakyGroupRecordStorage {
         }
         self.check_snapshot_operation(SnapshotOperation::Restore, name)?;
         self.inner.rollback_group_to_snapshot(group_id, name)
+    }
+    fn rollback_group_state_to_snapshot(
+        &self,
+        group_id: &GroupId,
+        name: &str,
+    ) -> StorageResult<()> {
+        let crash = self
+            .crash_at_restore
+            .lock()
+            .unwrap()
+            .take_if(|prefix| name.starts_with(*prefix));
+        if crash.is_some() {
+            self.inner.close()?;
+            return Err(StorageError::Backend("the test process died here".into()));
+        }
+        self.check_snapshot_operation(SnapshotOperation::Restore, name)?;
+        self.inner.rollback_group_state_to_snapshot(group_id, name)
     }
     fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.check_snapshot_operation(SnapshotOperation::Release, name)?;

@@ -515,143 +515,6 @@ impl<S: StorageProvider> Engine<S> {
                     }),
             )
             .collect::<Vec<_>>();
-        let commit_out = match purpose {
-            AppDataCommitPurpose::Ordinary => self.stage_commit_with_app_data_updates(
-                &mut mls_group,
-                &provider,
-                Vec::new(),
-                Vec::new(),
-                proposals,
-                "app_data_update",
-            )?,
-            AppDataCommitPurpose::Isolated { context } => self.stage_app_data_commit(
-                &mut mls_group,
-                &provider,
-                Vec::new(),
-                Vec::new(),
-                proposals,
-                false,
-                None,
-                context,
-                true,
-            )?,
-            AppDataCommitPurpose::MoveStatus(slot) => {
-                // Only this status operation tags from the authenticated old
-                // roster. Ordinary old queued work may have replaced its tag
-                // after the global name changed; it must not strand cleanup.
-                let roster =
-                    crate::app_components::device_roster_of_group(&mls_group).ok_or_else(|| {
-                        EngineError::DeviceEntryChanged {
-                            group_id: group_id.clone(),
-                        }
-                    })?;
-                let group_ciphersuite = mls_group.ciphersuite();
-                let own_key = self
-                    .signer_key_pair_for_ciphersuite(group_ciphersuite)?
-                    .public();
-                let own = crate::device_tag::OwnDeviceTag::find(
-                    roster,
-                    Some(slot),
-                    group_ciphersuite,
-                    own_key,
-                )
-                .ok_or_else(|| EngineError::DeviceEntryChanged {
-                    group_id: group_id.clone(),
-                })?;
-                let leaf =
-                    mls_group
-                        .own_leaf_node()
-                        .ok_or_else(|| EngineError::DeviceEntryChanged {
-                            group_id: group_id.clone(),
-                        })?;
-                let parameters = if own.reads_as_own(leaf) {
-                    openmls::prelude::LeafNodeParameters::default()
-                } else {
-                    let tag = self.seal_own_device_tag_for_ciphersuite(&own, group_ciphersuite)?;
-                    // Keep the current support list and every unrelated leaf
-                    // field; this is not an ordinary capability refresh.
-                    let advertised = crate::app_components::app_components_of_leaf(leaf)?;
-                    let extensions = crate::leaf_advertisement::own_leaf_refresh_extensions(
-                        leaf,
-                        &advertised,
-                        Some(tag),
-                        None,
-                    )?
-                    .ok_or_else(|| EngineError::DeviceEntryChanged {
-                        group_id: group_id.clone(),
-                    })?;
-                    openmls::prelude::LeafNodeParameters::builder()
-                        .with_extensions(extensions)
-                        .build()
-                };
-                self.stage_app_data_commit(
-                    &mut mls_group,
-                    &provider,
-                    Vec::new(),
-                    Vec::new(),
-                    proposals,
-                    false,
-                    Some(parameters),
-                    "move_status",
-                    true,
-                )?
-            }
-        }
-        .0;
-        let staged_commit = mls_group.pending_commit().ok_or_else(|| {
-            EngineError::Backend("app data update produced no pending commit".into())
-        })?;
-        crate::commit_class::authorize_own_staged_commit(
-            &mls_group,
-            &group_id,
-            self.identity.self_id(),
-            staged_commit,
-        )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            &mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged_commit,
-            mls_group.own_leaf_index(),
-        )?;
-        let commit_bytes = commit_out
-            .tls_serialize_detached()
-            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-
-        let wrapped = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.clone(),
-                    aad: vec![],
-                },
-                &pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
-        let wrapped = TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: pre_commit_ctx
-                    .transport_group_id()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| group_id.as_slice().to_vec()),
-            },
-            ..wrapped
-        };
-        // Derive the app projection before writing any outbound rows. The
-        // synchronous staging unit commits both before installing pending state.
-        let mut group = self.live_group_record(&group_id)?;
-        for update in &updates {
-            if update.component_id == GROUP_PROFILE_COMPONENT_ID {
-                let (name, description) =
-                    crate::app_components::decode_group_profile(&update.data)?;
-                group.name = name;
-                group.description = description;
-            }
-        }
         let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
         let staged = StagedCommitHandle::from_bytes(group_id.as_slice().to_vec());
         let prepared_pending = self.epoch_manager.prepare_pending(
@@ -663,12 +526,157 @@ impl<S: StorageProvider> Engine<S> {
             self.current_audit_context.clone(),
         )?;
         let pending_ref = prepared_pending.pending_ref();
-        self.record_sent_openmls_message_with_group(
-            &wrapped,
-            commit_bytes.as_slice(),
-            &group,
-            pre_commit_epoch,
-        )?;
+        let (wrapped, content_id) = self.storage.with_transaction(|storage| {
+            let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            let commit_out = match purpose {
+                AppDataCommitPurpose::Ordinary => self.stage_commit_with_app_data_updates(
+                    &mut mls_group,
+                    &tx_provider,
+                    Vec::new(),
+                    Vec::new(),
+                    proposals,
+                    "app_data_update",
+                )?,
+                AppDataCommitPurpose::Isolated { context } => self.stage_app_data_commit(
+                    &mut mls_group,
+                    &tx_provider,
+                    Vec::new(),
+                    Vec::new(),
+                    proposals,
+                    false,
+                    None,
+                    context,
+                    true,
+                )?,
+                AppDataCommitPurpose::MoveStatus(slot) => {
+                    // Only this status operation tags from the authenticated old
+                    // roster. Ordinary old queued work may have replaced its tag
+                    // after the global name changed; it must not strand cleanup.
+                    let roster = crate::app_components::device_roster_of_group(&mls_group)
+                        .ok_or_else(|| EngineError::DeviceEntryChanged {
+                            group_id: group_id.clone(),
+                        })?;
+                    let group_ciphersuite = mls_group.ciphersuite();
+                    let own_key = self
+                        .signer_key_pair_for_ciphersuite(group_ciphersuite)?
+                        .public();
+                    let own = crate::device_tag::OwnDeviceTag::find(
+                        roster,
+                        Some(slot),
+                        group_ciphersuite,
+                        own_key,
+                    )
+                    .ok_or_else(|| EngineError::DeviceEntryChanged {
+                        group_id: group_id.clone(),
+                    })?;
+                    let leaf = mls_group.own_leaf_node().ok_or_else(|| {
+                        EngineError::DeviceEntryChanged {
+                            group_id: group_id.clone(),
+                        }
+                    })?;
+                    let parameters = if own.reads_as_own(leaf) {
+                        openmls::prelude::LeafNodeParameters::default()
+                    } else {
+                        let tag =
+                            self.seal_own_device_tag_for_ciphersuite(&own, group_ciphersuite)?;
+                        // Keep the current support list and every unrelated leaf
+                        // field; this is not an ordinary capability refresh.
+                        let advertised = crate::app_components::app_components_of_leaf(leaf)?;
+                        let extensions = crate::leaf_advertisement::own_leaf_refresh_extensions(
+                            leaf,
+                            &advertised,
+                            Some(tag),
+                            None,
+                        )?
+                        .ok_or_else(|| {
+                            EngineError::DeviceEntryChanged {
+                                group_id: group_id.clone(),
+                            }
+                        })?;
+                        openmls::prelude::LeafNodeParameters::builder()
+                            .with_extensions(extensions)
+                            .build()
+                    };
+                    self.stage_app_data_commit(
+                        &mut mls_group,
+                        &tx_provider,
+                        Vec::new(),
+                        Vec::new(),
+                        proposals,
+                        false,
+                        Some(parameters),
+                        "move_status",
+                        true,
+                    )?
+                }
+            }
+            .0;
+            let staged_commit = mls_group.pending_commit().ok_or_else(|| {
+                EngineError::Backend("app data update produced no pending commit".into())
+            })?;
+            crate::commit_class::authorize_own_staged_commit(
+                &mls_group,
+                &group_id,
+                self.identity.self_id(),
+                staged_commit,
+            )?;
+            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
+                staged_commit,
+                &mls_group,
+                self.identity.self_id(),
+                mls_group.ciphersuite(),
+            )?;
+            crate::app_components::validate_current_profile_invariants_for_staged_commit(
+                &mls_group,
+                staged_commit,
+                mls_group.own_leaf_index(),
+            )?;
+            let commit_bytes = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+
+            let wrapped = self
+                .peeler
+                .wrap_group_message(
+                    &EncryptedPayload {
+                        ciphertext: commit_bytes.clone(),
+                        aad: vec![],
+                    },
+                    &pre_commit_ctx,
+                )
+                .map_err(EngineError::Peeler)?;
+            let wrapped = TransportMessage {
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: pre_commit_ctx
+                        .transport_group_id()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| group_id.as_slice().to_vec()),
+                },
+                ..wrapped
+            };
+            // Derive the app projection before writing any outbound rows. The
+            // synchronous staging unit commits both before installing pending state.
+            let mut group = self.live_group_record_in(storage, &group_id)?;
+            for update in &updates {
+                if update.component_id == GROUP_PROFILE_COMPONENT_ID {
+                    let (name, description) =
+                        crate::app_components::decode_group_profile(&update.data)?;
+                    group.name = name;
+                    group.description = description;
+                }
+            }
+            let content_id = self.persist_sent_openmls_message_with_application_stamp(
+                &wrapped,
+                commit_bytes.as_slice(),
+                &group.id,
+                pre_commit_epoch,
+                None,
+            )?;
+            storage.put_group_keeping_roster(&group)?;
+            Ok::<_, EngineError>((wrapped, content_id))
+        })?;
+        self.sent_message_ids.insert(wrapped.id.clone());
+        self.sent_message_ids.insert(content_id);
         self.invalidate_deferred_peel_candidate_cache(&group_id);
         self.epoch_manager.commit_pending(prepared_pending);
         self.audit_group(
@@ -853,15 +861,19 @@ impl<S: StorageProvider> Engine<S> {
             builder.app_data_update_proposals(),
         )?;
         builder.with_app_data_dictionary_updates(app_data.changes());
-        let commit_bundle = builder
-            .build(
-                <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(provider),
-                &signer,
-                |_| true,
-            )
-            .map_err(|e| EngineError::Backend(format!("{context} build: {e:?}")))?
-            .stage_commit(provider)
-            .map_err(|e| EngineError::Backend(format!("{context} stage: {e:?}")))?;
+        let commit_bundle = self.storage.with_transaction(|_| {
+            builder
+                .build(
+                    <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
+                        provider,
+                    ),
+                    &signer,
+                    |_| true,
+                )
+                .map_err(|e| EngineError::Backend(format!("{context} build: {e:?}")))?
+                .stage_commit(provider)
+                .map_err(|e| EngineError::Backend(format!("{context} stage: {e:?}")))
+        })?;
         let (commit_out, welcome_opt, _gi) = commit_bundle.into_messages();
         Ok((commit_out, welcome_opt))
     }

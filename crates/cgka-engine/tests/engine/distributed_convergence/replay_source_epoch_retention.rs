@@ -688,23 +688,18 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
         "standalone replay past source epoch must resolve source retention from retained anchor"
     );
     let expected_anchor = format!("openmls-retained-anchor-{}", e_zero.0);
-    let anchor_pos = replay_restores
-        .iter()
-        .position(|(name, in_tx)| name == &expected_anchor && *in_tx)
-        .expect("retained anchor restored inside exclusive replay transaction");
-    let probe_pos = replay_restores
-        .iter()
-        .position(|(name, in_tx)| name.starts_with("openmls-probe-") && *in_tx)
-        .expect("replay guard snapshot restored inside exclusive replay transaction");
     assert!(
-        anchor_pos < probe_pos,
-        "anchor read must occur inside the replay window before final restore: {replay_restores:?}"
+        replay_restores
+            .iter()
+            .any(|(name, in_tx)| name == &expected_anchor && *in_tx),
+        "retained anchor restored inside exclusive replay transaction: {replay_restores:?}"
     );
     assert!(
         replay_restores
             .iter()
-            .all(|(name, _)| !name.starts_with("encrypted-media-source-restore-")),
-        "late replay enrichment must not reopen a separate outside guard: {replay_restores:?}"
+            .all(|(name, _)| !name.starts_with("openmls-probe-")
+                && !name.starts_with("encrypted-media-source-restore-")),
+        "SQLite savepoint replay must not restore disk-backed guard snapshots: {replay_restores:?}"
     );
 
     // Case A: shortening (`60 -> 15`), extending (`15 -> 300`), disabling (`300 -> 0`).

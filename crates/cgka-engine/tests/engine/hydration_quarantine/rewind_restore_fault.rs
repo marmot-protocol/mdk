@@ -1,11 +1,13 @@
 //! A committing rewind whose restore fails (mdk#3272).
 //!
-//! The pass, the deferred-peel sweep and their resumable slices rewind live
-//! group state onto a retained anchor outside any transaction. When their
-//! restore fails, the group is
+//! On backends without atomic group savepoints, the pass, the deferred-peel
+//! sweep, and their resumable slices rewind live group state onto a retained
+//! anchor outside any transaction. When their restore fails, the group is
 //! quarantined for `RewindRestoreFailed` for the rest of the session, with its
 //! input retained, and the next open restores the live image the window
-//! snapshotted. Historical peel uses a contained transaction instead.
+//! snapshotted. On SQLite (`has_atomic_group_savepoints() == true`), all of
+//! these speculative probes plus historical peel run inside rolled-back
+//! savepoints and write zero guard snapshots.
 //!
 //! A backend without atomic group savepoints commits a contained window as it
 //! goes too, so the window must leave only what that open restores, and fail
@@ -21,9 +23,9 @@ use std::sync::atomic::AtomicUsize;
 use support::raw_inbox::raw_unseal;
 
 /// Carol observes a group Alice and Bob administer.
-struct Fork {
+struct Fork<S: StorageProvider = SqliteAccountStorage> {
     alice: Engine<SqliteAccountStorage>,
-    carol: Engine<SqliteAccountStorage>,
+    carol: Engine<S>,
     storage: SqliteAccountStorage,
     group: GroupId,
     alice_commit: TransportMessage,
@@ -249,9 +251,28 @@ impl Window {
         fork
     }
 
+    /// Carol reopened on a non-savepoint backend (`FlakyGroupRecordStorage`) so
+    /// `Pass`, `PassSlice`, and `Sweep` exercise the committing
+    /// `SnapshotRollbackGuard::rewind` path and its `RewindRestoreFailed`
+    /// quarantine invariants.
+    fn committing_fixture(self) -> Fork<FlakyGroupRecordStorage> {
+        let fork = self.fixture();
+        let (mut carol, _) = carol_without_savepoints(fork.storage.clone());
+        carol.hydrate_all_stored_groups().expect("hydrate");
+        Fork {
+            alice: fork.alice,
+            carol,
+            storage: fork.storage,
+            group: fork.group,
+            alice_commit: fork.alice_commit,
+            alice_pending: fork.alice_pending,
+            bob_commit: fork.bob_commit,
+        }
+    }
+
     /// Run the entry point once. Its result is beside the point: the fault
     /// fails it.
-    fn open(self, fork: &mut Fork) {
+    fn open<S: StorageProvider>(self, fork: &mut Fork<S>) {
         match self {
             Self::Pass => {
                 let _ = fork
@@ -286,10 +307,7 @@ fn arm(storage: &SqliteAccountStorage, window: Window, exit: Exit) -> Arc<Atomic
     let counted = hits.clone();
     let unwind = Arc::new(AtomicBool::new(matches!(exit, Exit::Unwind)));
     storage.fail_snapshot_restores_for_test(Some(Arc::new(move |_, name, in_transaction| {
-        if in_transaction
-            && name.starts_with("openmls-probe-")
-            && unwind.swap(false, Ordering::SeqCst)
-        {
+        if name.starts_with("openmls-probe-") && unwind.swap(false, Ordering::SeqCst) {
             panic!("injected panic inside a committing window");
         }
         if !in_transaction && name.starts_with(window.prefix()) {
@@ -341,7 +359,7 @@ fn ledger(
     rows
 }
 
-fn alice_app_message(fork: &mut Fork) -> TransportMessage {
+fn alice_app_message<S: StorageProvider>(fork: &mut Fork<S>) -> TransportMessage {
     fork.alice
         .confirm_published(fork.alice_pending)
         .expect("alice confirms her invite");
@@ -378,8 +396,11 @@ fn unknown<T: std::fmt::Debug>(result: Result<T, EngineError>, surface: &str, gr
 
 /// Fail `window`'s restore through `exit`, then run every live path the
 /// session still has against the group. Returns the retained input.
-fn fail_then_use_the_session(window: Window, exit: Exit) -> (Fork, Image, MessageId) {
-    let mut fork = window.fixture();
+fn fail_then_use_the_session(
+    window: Window,
+    exit: Exit,
+) -> (Fork<FlakyGroupRecordStorage>, Image, MessageId) {
+    let mut fork = window.committing_fixture();
     let before = image(&fork.storage, &fork.group);
     let hits = arm(&fork.storage, window, exit);
     // The first sweep may only normalize its rows; the second enumerates.
@@ -541,7 +562,12 @@ fn fail_then_use_the_session(window: Window, exit: Exit) -> (Fork, Image, Messag
 /// The next open restores the kept snapshot before it hydrates: the live
 /// image is back, nothing was applied on the anchor, and the retained input
 /// replays.
-fn reopen_restores_the_live_image(fork: &Fork, before: &Image, retained: &MessageId, label: &str) {
+fn reopen_restores_the_live_image<S: StorageProvider>(
+    fork: &Fork<S>,
+    before: &Image,
+    retained: &MessageId,
+    label: &str,
+) {
     let mut reopened = build_carol(fork.storage.clone());
     reopened.hydrate_all_stored_groups().expect("hydrate");
     assert!(reopened.quarantined_groups().is_empty(), "{label}");
@@ -626,7 +652,7 @@ fn past_peel_failure_is_atomic() {
     let counted = hits.clone();
     fork.storage
         .fail_snapshot_restores_for_test(Some(Arc::new(move |_, name, in_transaction| {
-            if name.starts_with(Window::PastPeel.prefix()) {
+            if name.starts_with("openmls-retained-anchor-") {
                 assert!(
                     in_transaction,
                     "historical context derivation must be contained"
@@ -638,21 +664,18 @@ fn past_peel_failure_is_atomic() {
             }
             Ok(())
         })));
-    for _ in 0..2 {
-        let result = fork.carol.retry_deferred_peels(&fork.group);
-        if hits.load(Ordering::SeqCst) > 0 {
-            assert!(
-                matches!(&result, Err(EngineError::Storage(StorageError::Busy(detail)))
+    let result = fork
+        .carol
+        .ingest(opaque_input(&fork.group, b"faulted-past-peel"));
+    assert!(
+        matches!(&result, Err(EngineError::Storage(StorageError::Busy(detail)))
             if detail == "injected contained peel restore fault"),
-                "surface the contained restore fault, got {result:?}"
-            );
-            break;
-        }
-    }
+        "surface the contained restore fault, got {result:?}"
+    );
     fork.storage.fail_snapshot_restores_for_test(None);
     assert!(
         hits.load(Ordering::SeqCst) > 0,
-        "the contained restore was reached"
+        "the contained anchor rewind was reached"
     );
     let after = image(&fork.storage, &fork.group);
     assert_eq!(after.group, before.group, "exact live group record");
@@ -664,15 +687,20 @@ fn past_peel_failure_is_atomic() {
     assert!(fork.carol.quarantined_groups().is_empty());
     assert_eq!(fork.carol.epoch(&fork.group).unwrap(), EpochId(2));
 
-    // A healed derive must run again, rather than reuse a context from the rolled-back window.
+    // A healed derive must run again, rather than reuse a context from the
+    // rolled-back window, and must write zero guard snapshots.
     let retries = Arc::new(AtomicUsize::new(0));
     let counted = retries.clone();
     fork.storage
         .fail_snapshot_restores_for_test(Some(Arc::new(move |_, name, in_transaction| {
-            if name.starts_with(Window::PastPeel.prefix()) {
+            if name.starts_with("openmls-retained-anchor-") {
                 assert!(in_transaction);
                 counted.fetch_add(1, Ordering::SeqCst);
             }
+            assert!(
+                !name.starts_with(Window::PastPeel.prefix()),
+                "SQLite past peel must not restore a disk-backed guard snapshot: {name}"
+            );
             Ok(())
         })));
     fork.carol
@@ -763,8 +791,8 @@ fn past_peel_excludes_writers() {
     let counted = derives.clone();
     fork.storage
         .fail_snapshot_restores_for_test(Some(Arc::new(move |_, name, in_transaction| {
-            if name.starts_with(Window::PastPeel.prefix()) {
-                assert!(in_transaction, "rewind and restore share the write lock");
+            if name.starts_with("openmls-retained-anchor-") {
+                assert!(in_transaction, "rewind and savepoint share the write lock");
                 counted.fetch_add(1, Ordering::SeqCst);
                 if armed.swap(false, Ordering::SeqCst) {
                     attempt.send(()).unwrap();
@@ -772,9 +800,13 @@ fn past_peel_excludes_writers() {
                         .lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(30))
-                        .expect("foreign writes finish while the restore is paused");
+                        .expect("foreign writes finish while the rewind is paused");
                 }
             }
+            assert!(
+                !name.starts_with(Window::PastPeel.prefix()),
+                "SQLite past peel must not restore a disk-backed guard snapshot: {name}"
+            );
             Ok(())
         })));
 
@@ -813,8 +845,8 @@ fn past_peel_excludes_writers() {
 }
 
 /// Fail the pass's restore and leave the fault disarmed.
-fn fail_the_pass() -> (Fork, Image) {
-    let mut fork = Window::Pass.fixture();
+fn fail_the_pass() -> (Fork<FlakyGroupRecordStorage>, Image) {
+    let mut fork = Window::Pass.committing_fixture();
     let before = image(&fork.storage, &fork.group);
     let hits = arm(&fork.storage, Window::Pass, Exit::Commit);
     Window::Pass.open(&mut fork);
@@ -849,7 +881,7 @@ fn a_failed_restore_retains_input_whatever_the_anchor_record_reads() {
 }
 
 /// Alice removes Carol and adds her back: the Welcome a re-join answers.
-fn readd_welcome(fork: &mut Fork) -> TransportMessage {
+fn readd_welcome<S: StorageProvider + 'static>(fork: &mut Fork<S>) -> TransportMessage {
     let (_, removal) = evolution(
         fork.alice
             .send(SendIntent::RemoveMembers {
@@ -914,7 +946,7 @@ fn a_failed_restore_refuses_a_rejoin_until_the_next_open() {
 // refused until the next open, which offers it again against live state.
 #[test]
 fn a_failed_restore_hides_a_rejoin_offer_until_the_next_open() {
-    let mut fork = Window::Pass.fixture();
+    let mut fork = Window::Pass.committing_fixture();
     fork.alice
         .confirm_published(fork.alice_pending)
         .expect("alice confirms her invite");
@@ -989,7 +1021,7 @@ fn a_failed_restore_hides_a_rejoin_offer_until_the_next_open() {
 // it, so the group is quarantined until then and nothing advances past it.
 #[test]
 fn a_failed_release_after_a_restore_quarantines_the_group_until_the_next_open() {
-    let mut fork = Window::Pass.fixture();
+    let mut fork = Window::Pass.committing_fixture();
     let before = image(&fork.storage, &fork.group);
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
@@ -1042,11 +1074,11 @@ enum Stranded {
 /// holding her live state, and the anchor's record reading removed (a copy
 /// removed at that epoch) while her live copy is a member. Returns the live
 /// image the snapshot holds.
-fn stranded(how: Stranded) -> (Fork, Image) {
+fn stranded(how: Stranded) -> (Fork<FlakyGroupRecordStorage>, Image) {
     let (fork, before) = match how {
         Stranded::FailedRestore => fail_the_pass(),
         Stranded::Crash => {
-            let fork = Window::Pass.fixture();
+            let fork = Window::Pass.committing_fixture();
             let before = image(&fork.storage, &fork.group);
             // What a process killed inside the pass leaves on disk, as
             // `crash_recovery_sqlite`'s kill tests show: the guard's snapshot
@@ -1082,7 +1114,7 @@ fn stranded(how: Stranded) -> (Fork, Image) {
 
 /// Reopen as the app does, seeding without hydrating, so entry points run
 /// before any group's full hydration.
-fn reopen_without_hydrating(fork: &Fork) -> Engine<SqliteAccountStorage> {
+fn reopen_without_hydrating<S: StorageProvider>(fork: &Fork<S>) -> Engine<SqliteAccountStorage> {
     let mut reopened = build_carol(fork.storage.clone());
     reopened
         .hydrate_stable_groups_from_storage()
@@ -1177,7 +1209,11 @@ fn fail_restores(storage: &SqliteAccountStorage, prefix: &'static str, in_tx: bo
     })));
 }
 
-fn assert_live_and_unchanged(fork: &Fork, before: &Image, label: &str) {
+fn assert_live_and_unchanged<S: StorageProvider + 'static>(
+    fork: &Fork<S>,
+    before: &Image,
+    label: &str,
+) {
     assert!(
         guard_snapshots(&fork.storage, &fork.group).is_empty(),
         "{label}"
@@ -1191,10 +1227,27 @@ fn assert_live_and_unchanged(fork: &Fork, before: &Image, label: &str) {
 }
 
 // The rewind is a window's first step and commits nothing when it fails, so
-// the guard releases its snapshot and the group stays live.
+// SQLite rolls back the savepoint and non-savepoint backends release the guard
+// snapshot; both leave the group live.
 #[test]
 fn a_rewind_that_fails_leaves_the_group_live() {
+    // SQLite savepoint path (rewind runs inside the savepoint transaction).
     let mut fork = carol_with_a_late_rival();
+    let before = image(&fork.storage, &fork.group);
+    fail_restores(&fork.storage, "openmls-retained-anchor-", true);
+    assert!(
+        fork.carol
+            .converge_stored_openmls_messages_at(&fork.group, 3_000_000)
+            .is_err()
+    );
+    fork.storage.fail_snapshot_restores_for_test(None);
+    assert_live_and_unchanged(&fork, &before, "failed sqlite savepoint rewind");
+    fork.carol
+        .converge_stored_openmls_messages_at(&fork.group, 3_000_000)
+        .expect("the next pass runs");
+
+    // Non-savepoint committing fallback (rewind runs outside a transaction).
+    let mut fork = Window::Pass.committing_fixture();
     let before = image(&fork.storage, &fork.group);
     fail_restores(&fork.storage, "openmls-retained-anchor-", false);
     assert!(
@@ -1203,7 +1256,7 @@ fn a_rewind_that_fails_leaves_the_group_live() {
             .is_err()
     );
     fork.storage.fail_snapshot_restores_for_test(None);
-    assert_live_and_unchanged(&fork, &before, "failed rewind");
+    assert_live_and_unchanged(&fork, &before, "failed committing rewind");
     fork.carol
         .converge_stored_openmls_messages_at(&fork.group, 3_000_000)
         .expect("the next pass runs");
@@ -1224,17 +1277,30 @@ fn carol_with_unsettled_rivals(storage: SqliteAccountStorage) -> Fork {
     fork
 }
 
-// A contained window's restore runs inside its savepoint, so a failed restore
-// undoes the whole window: alone on live state, or nested in a pass.
+// On SQLite, contained windows roll back via SQLite savepoints without writing
+// guard snapshots: alone on live state, or nested inside a retained-anchor pass,
+// live state is unchanged and zero `cgka_group_snapshots` rows are written.
 #[test]
 fn a_failed_contained_restore_leaves_live_state_unchanged() {
-    // Alone.
+    // Alone on live state: forbid all writes to `cgka_group_snapshots` while
+    // running the deferred-peel sweep's candidate probes.
     let mut fork = carol_with_unsettled_rivals(SqliteAccountStorage::in_memory_for_test().unwrap());
     let before = image(&fork.storage, &fork.group);
-    fail_restores(&fork.storage, "openmls-probe-", true);
-    let _ = fork.carol.retry_deferred_peels(&fork.group);
-    let _ = fork.carol.retry_deferred_peels(&fork.group);
-    fork.storage.fail_snapshot_restores_for_test(None);
+    fork.storage
+        .app_storage()
+        .execute_batch_for_test(
+            "CREATE TRIGGER forbid_probe_snap_ins BEFORE INSERT ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected probe snapshot insert'); END;
+             CREATE TRIGGER forbid_probe_snap_del BEFORE DELETE ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected probe snapshot delete'); END;",
+        )
+        .unwrap();
+    fork.carol
+        .retry_deferred_peels(&fork.group)
+        .expect("normalize deferred row without guard snapshots");
+    fork.carol
+        .retry_deferred_peels(&fork.group)
+        .expect("sweep unsettled rivals without guard snapshots");
     assert_eq!(
         image(&fork.storage, &fork.group).state,
         before.state,
@@ -1246,10 +1312,11 @@ fn a_failed_contained_restore_leaves_live_state_unchanged() {
     );
     assert_eq!(fork.carol.epoch(&fork.group).unwrap(), EpochId(1), "alone");
 
-    // Nested in the pass's committing window.
+    // Nested in a retained-anchor pass: an anchor-restore failure inside the
+    // savepoint rolls back atomically and leaves live state unchanged.
     let mut fork = carol_with_a_late_rival();
     let before = image(&fork.storage, &fork.group);
-    fail_restores(&fork.storage, "openmls-probe-", true);
+    fail_restores(&fork.storage, "openmls-retained-anchor-", true);
     assert!(
         fork.carol
             .converge_stored_openmls_messages_at(&fork.group, 3_000_000)

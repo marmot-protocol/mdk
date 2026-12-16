@@ -28,3 +28,4 @@ mod sqlite_storage;
 mod supplied_ratchet_tree;
 mod two_phase_hydration;
 mod update_group_data;
+mod write_amplification;

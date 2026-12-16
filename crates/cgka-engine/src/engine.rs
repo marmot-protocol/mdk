@@ -3348,6 +3348,30 @@ impl<S: StorageProvider> Engine<S> {
     /// routing correctness — the in-memory insert stays authoritative for
     /// this session, and the session-open seed detects the resulting stale
     /// epoch stamp and schedules a backfill repair.
+    /// Persist the current transport route for `group_id` inside an already-open
+    /// transaction (best-effort, matching [`Self::index_transport_group_route`])
+    /// and return the route bytes so the caller can update the in-memory index
+    /// once that transaction commits.
+    pub(crate) fn persist_transport_group_route_in(
+        &self,
+        storage: &S,
+        group_id: &GroupId,
+        mls_group: &openmls::group::MlsGroup,
+    ) -> Option<Vec<u8>> {
+        let transport_group_id =
+            crate::app_components::transport_group_id_of_group(mls_group).ok()?;
+        let source_epoch = EpochId(mls_group.epoch().as_u64());
+        let _ = storage.put_transport_group_route(&transport_group_id, group_id, source_epoch);
+        if source_epoch != EpochId(0)
+            && let Ok(policy) = self.convergence_policy_for_group_on_storage(storage, group_id)
+            && source_epoch.0 > policy.convergence.max_rewind_commits
+        {
+            let cutoff = EpochId(source_epoch.0 - policy.convergence.max_rewind_commits);
+            let _ = storage.delete_transport_group_routes_below_epoch(group_id, cutoff);
+        }
+        Some(transport_group_id)
+    }
+
     pub(crate) fn index_transport_group_route(
         &mut self,
         transport_group_id: Vec<u8>,
@@ -3356,21 +3380,20 @@ impl<S: StorageProvider> Engine<S> {
     ) {
         self.transport_group_id_index
             .insert(transport_group_id.clone(), group_id.clone());
-        let _ = self
-            .storage
-            .put_transport_group_route(&transport_group_id, group_id, source_epoch);
-        // Durable retirement: rows last observed current before the retained
-        // horizon can no longer carry acceptable traffic. (The in-memory map
-        // stays session-scoped; its growth is tracked separately as #896.)
-        if source_epoch != EpochId(0)
-            && let Ok(policy) = self.convergence_policy_for_group_ungated(group_id)
-            && source_epoch.0 > policy.convergence.max_rewind_commits
-        {
-            let cutoff = EpochId(source_epoch.0 - policy.convergence.max_rewind_commits);
-            let _ = self
-                .storage
-                .delete_transport_group_routes_below_epoch(group_id, cutoff);
-        }
+        let _ = self.storage.with_transaction(|storage| {
+            let _ = storage.put_transport_group_route(&transport_group_id, group_id, source_epoch);
+            // Durable retirement: rows last observed current before the retained
+            // horizon can no longer carry acceptable traffic. (The in-memory map
+            // stays session-scoped; its growth is tracked separately as #896.)
+            if source_epoch != EpochId(0)
+                && let Ok(policy) = self.convergence_policy_for_group_on_storage(storage, group_id)
+                && source_epoch.0 > policy.convergence.max_rewind_commits
+            {
+                let cutoff = EpochId(source_epoch.0 - policy.convergence.max_rewind_commits);
+                let _ = storage.delete_transport_group_routes_below_epoch(group_id, cutoff);
+            }
+            Ok::<(), cgka_traits::storage::StorageError>(())
+        });
     }
 
     /// Additively refresh a group's `transport_group_id_index` entry from live
