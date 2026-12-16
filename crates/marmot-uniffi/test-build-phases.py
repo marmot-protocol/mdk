@@ -113,6 +113,8 @@ class BuildPhases(unittest.TestCase):
         fixtures["write_ar"](archive, [("obj.o", fixtures["macho64"](True, b"__TEXT"))])
         self.crate = self.root / "crates/marmot-uniffi"
         self.crate.mkdir(parents=True)
+        (self.crate / "bindgen").mkdir()
+        (self.crate / "bindgen/Cargo.toml").touch()
         (self.crate / "Cargo.toml").write_text("[features]\n")
         for folder in ["apple-privacy", "kotlin-support", "swift-support"]:
             shutil.copytree(TOOLS / folder, self.crate / folder)
@@ -193,7 +195,21 @@ class BuildPhases(unittest.TestCase):
                     for command in commands:
                         features = {feature for i, arg in enumerate(command) if arg == "--features"
                             for feature in command[i + 1].split(",")}
+                        if command[0] == "run":
+                            self.assertEqual(command[command.index("-p") + 1], "marmot-uniffi-bindgen")
+                            self.assertFalse(features, command)
+                            continue
                         self.assertEqual("app-performance-telemetry" in features, enabled == "1", command)
+
+    def test_older_packaged_source_uses_its_own_generator(self):
+        shutil.rmtree(self.crate / "bindgen")
+        self.run_phase("xcframework.sh", "generate")
+        host, generator = [c["args"] for c in self.commands()]
+        self.assertEqual(generator[generator.index("-p") + 1], "marmot-uniffi")
+        self.assertIn("cli", generator)
+        for i, arg in enumerate(host):
+            if arg == "--features":
+                self.assertIn(host[i + 1], generator)
 
     def test_swift_generation_needs_no_native_target(self):
         self.run_phase("xcframework.sh", "generate")

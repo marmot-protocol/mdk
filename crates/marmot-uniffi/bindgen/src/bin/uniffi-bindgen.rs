@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[path = "../swift_awaits_completion.rs"]
+#[path = "../../../src/swift_awaits_completion.rs"]
 mod swift_awaits_completion;
 use swift_awaits_completion::SWIFT_AWAITS_COMPLETION;
 
@@ -199,7 +199,8 @@ fn forward_cancellation_in(path: &Path) -> Result<(), String> {
 fn forward_cancellation(source: &str) -> Result<String, String> {
     if source.matches(UPSTREAM_RUST_CALL_ASYNC).count() != 1 {
         return Err(
-            "UniFFI's uniffiRustCallAsync changed; update src/bin/uniffi-bindgen.rs".to_owned(),
+            "UniFFI's uniffiRustCallAsync changed; update bindgen/src/bin/uniffi-bindgen.rs"
+                .to_owned(),
         );
     }
     let source = source.replace(UPSTREAM_RUST_CALL_ASYNC, CANCELLABLE_RUST_CALL_ASYNC);

@@ -3,7 +3,7 @@
 //! Each is `#[marmot_uniffi_macros::survives_cancellation]`: its work starts on
 //! the future's first poll, which a pre-cancelled Swift call would skip, and
 //! hosts rely on it having finished (storage closed before suspension, an
-//! account wiped). `src/bin/uniffi-bindgen.rs` leaves these Swift calls
+//! account wiped). `bindgen/src/bin/uniffi-bindgen.rs` leaves these Swift calls
 //! uncancellable; `tokio_runtime` tests keep the list equal to the marked
 //! exports.
 

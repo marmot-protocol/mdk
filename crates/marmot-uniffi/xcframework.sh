@@ -67,20 +67,7 @@ CRATE_NAME="marmot-uniffi"
 LIB_BASENAME="marmot_uniffi"
 FRAMEWORK_NAME="MarmotKit"
 
-FEATURE_ARGS=()
-BINDGEN_FEATURES="cli"
-if [[ "${OTLP_EXPORT:-0}" == "1" || "${OTLP_EXPORT:-}" == "true" ]]; then
-  FEATURE_ARGS=(--features otlp-export)
-  BINDGEN_FEATURES="cli,otlp-export"
-fi
-if [[ "${PRODUCT_ANALYTICS_EXPORT:-0}" == "1" || "${PRODUCT_ANALYTICS_EXPORT:-}" == "true" ]]; then
-  FEATURE_ARGS+=(--features product-analytics-export)
-  BINDGEN_FEATURES="${BINDGEN_FEATURES},product-analytics-export"
-fi
-if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
-  FEATURE_ARGS+=(--features app-performance-telemetry)
-  BINDGEN_FEATURES="${BINDGEN_FEATURES},app-performance-telemetry"
-fi
+source "$TOOL_DIR/binding-features.sh"
 
 # Run from the workspace root so cargo resolves the right Cargo.toml no
 # matter where this script was invoked from (e.g. the iOS repo's
@@ -100,7 +87,7 @@ if [[ "$MODE" == generate ]]; then
   cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Swift bindings"
-  cargo run --locked --release --timings -p "$CRATE_NAME" --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- \
+  cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
     generate \
     --library "$TARGET_DIR/release/lib${LIB_BASENAME}.dylib" \
     --language swift \
@@ -126,7 +113,7 @@ if [[ "$MODE" == all ]]; then
   cargo rustc --locked --release --timings -p "$CRATE_NAME" --target aarch64-apple-ios-sim --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Swift bindings"
-  cargo run --locked --release --timings -p "$CRATE_NAME" --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- \
+  cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
     generate \
     --library "$TARGET_DIR/release/lib${LIB_BASENAME}.dylib" \
     --language swift \

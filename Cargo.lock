@@ -3576,6 +3576,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "marmot-uniffi-bindgen"
+version = "0.24.0-dev"
+dependencies = [
+ "uniffi",
+ "workspace-hack",
+]
+
+[[package]]
 name = "marmot-uniffi-macros"
 version = "0.24.0-dev"
 dependencies = [

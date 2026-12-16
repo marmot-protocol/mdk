@@ -146,6 +146,7 @@ still land on the same epoch and group state. The engine — not relay order or 
 | | [`marmot-markdown-ast`](crates/marmot-markdown-ast/README.md) | Owned Markdown types and serde implementations |
 | | [`marmot-forensics`](crates/marmot-forensics/README.md) | Append-only JSONL forensic audit schema |
 | Bindings | [`marmot-uniffi`](crates/marmot-uniffi/README.md) | MarmotKit: Swift and Kotlin bindings; [native-host test recipe](crates/marmot-uniffi/NATIVE-HOST-TESTS.md) |
+| | [`marmot-uniffi-bindgen`](crates/marmot-uniffi/bindgen) | Generates Swift and Kotlin from the MarmotKit host library |
 | | [`marmot-uniffi-macros`](crates/marmot-uniffi-macros/README.md) | Runs MarmotKit's async exports on its own Tokio runtime |
 | | [`marmot-c`](crates/marmot-c/README.md) | C ABI bindings |
 | Front ends | [`cli`](crates/cli/README.md) (`wn-cli`) | `wn` and `wnd` |

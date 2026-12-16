@@ -22,6 +22,7 @@ members = [
     "crates/marmot-app",
     "crates/marmot-app/tests",
     "crates/marmot-uniffi",
+    "crates/marmot-uniffi/bindgen",
     "crates/marmot-uniffi-macros",
     "crates/marmot-c",
     "crates/cli",
@@ -43,6 +44,7 @@ allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 
 [workspace.dependencies]
+uniffi = "0.29.4"
 # Offline audit-schema validation; never enable remote reference resolution.
 jsonschema = { version = "0.56.0", default-features = false }
 # OpenMLS family — exact-pinned to an upstream main commit. It carries the
