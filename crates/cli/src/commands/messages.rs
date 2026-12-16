@@ -84,6 +84,27 @@ pub(crate) fn reject_misplaced_client_token(
     Ok(())
 }
 
+/// As [`reject_misplaced_reply_to`], for `--text-stdin`: text that swallowed
+/// the flag would be sent as the message, and what waits on stdin dropped.
+pub(crate) fn reject_misplaced_text_stdin(text: &[String]) -> Result<(), WnError> {
+    if text.iter().any(|token| token == "--text-stdin") {
+        return Err(WnError::TextStdinAfterMessageText);
+    }
+    Ok(())
+}
+
+/// The text of `messages send --text-stdin`, as read from the caller's stdin:
+/// taken as it is, less one line ending at its end.
+pub(crate) fn message_text_from_stdin(mut read: String) -> String {
+    if read.ends_with('\n') {
+        read.pop();
+        if read.ends_with('\r') {
+            read.pop();
+        }
+    }
+    read
+}
+
 /// How long `messages send --client-token` waits for its send to complete
 /// before it reports the send as still held. The send stays durable either
 /// way; a running `wnd`, or a repeat of the command, goes on with it.
@@ -220,20 +241,31 @@ pub(crate) async fn message_command_with_runtime(
             group_flag,
             reply_to,
             client_token,
+            text_stdin,
+            stdin_text,
             args,
         } => {
             let (group, text) = message_target_and_text(group_flag, args)?;
-            if text.is_empty() {
+            let payload = if text_stdin {
+                if !text.is_empty() {
+                    return Err(WnError::TextStdinWithMessageText);
+                }
+                // Not argv: text from stdin cannot have swallowed a flag.
+                stdin_text.unwrap_or_default()
+            } else {
+                reject_misplaced_reply_to(reply_to.as_deref(), &text)?;
+                reject_misplaced_client_token(client_token.as_deref(), &text)?;
+                reject_misplaced_text_stdin(&text)?;
+                text.join(" ")
+            };
+            if payload.is_empty() {
                 return Err(WnError::EmptyMessage);
             }
-            reject_misplaced_reply_to(reply_to.as_deref(), &text)?;
-            reject_misplaced_client_token(client_token.as_deref(), &text)?;
             let account = resolve_account(account_home, account_flag)?;
             ensure_signing_ready(runtime, &account).await?;
             app.status(&account.label)?;
             let group_id_hex = normalize_group_id_hex(&group)?;
             let group_id = GroupId::new(hex::decode(&group_id_hex)?);
-            let payload = text.join(" ");
             if let Some(client_token) = client_token {
                 let status = send_with_client_token(
                     runtime,
@@ -1546,6 +1578,8 @@ mod tests {
                 group_flag: Some(group_id),
                 reply_to: None,
                 client_token: None,
+                text_stdin: false,
+                stdin_text: None,
                 args: vec!["hello".into()],
             },
             Some(alice.clone()),
@@ -1594,6 +1628,8 @@ mod tests {
                     group_flag: Some(group_id.clone()),
                     reply_to: reply_to.map(str::to_owned),
                     client_token: Some(token.into()),
+                    text_stdin: false,
+                    stdin_text: None,
                     args: vec![text.into()],
                 },
                 Some(alice.clone()),
@@ -1693,5 +1729,96 @@ mod tests {
         }
         assert!(reject_misplaced_client_token(Some("alert-1"), &text(&["hello"])).is_ok());
         assert!(reject_misplaced_client_token(None, &text(&["hello"])).is_ok());
+    }
+
+    /// Text on stdin is the message as given: nothing in it is read as a
+    /// flag, and only the line ending a shell adds is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn text_from_stdin_is_sent_as_given() {
+        assert_eq!(message_text_from_stdin("two\nlines\n".into()), "two\nlines");
+        assert_eq!(message_text_from_stdin("dos\r\n".into()), "dos");
+        assert_eq!(message_text_from_stdin("kept\n\n".into()), "kept\n");
+        assert_eq!(message_text_from_stdin(" as is ".into()), " as is ");
+
+        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let account_home = AccountHome::open(home.path());
+        let alice = account_home.create_account("alice").unwrap().account_id_hex;
+        let config =
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+        let app =
+            MarmotApp::with_relay_and_config(home.path(), relay.url().await.to_string(), config);
+        let created = crate::commands::groups::group_command(
+            &account_home,
+            &app,
+            crate::GroupCommand::Create {
+                name: "alerts".into(),
+                members: Vec::new(),
+                description: None,
+            },
+            Some(alice.clone()),
+            crate::commands::groups::AcceptedGroupChangeRisks::default(),
+        )
+        .await
+        .unwrap();
+        let group_id = created.json["group_id"].as_str().unwrap().to_owned();
+        let send = |stdin_text: Option<&str>, args: &[&str]| {
+            message_command(
+                &account_home,
+                &app,
+                MessageCommand::Send {
+                    group_flag: Some(group_id.clone()),
+                    reply_to: None,
+                    client_token: None,
+                    text_stdin: true,
+                    stdin_text: stdin_text.map(str::to_owned),
+                    args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                },
+                Some(alice.clone()),
+            )
+        };
+        let code = |err: WnError| crate::wn_error_json(&err)["code"].clone();
+
+        let flag_like = "--reply-to=nothing --client-token x\n-- second line";
+        let sent = send(Some(flag_like), &[]).await.unwrap();
+        assert_eq!(sent.json["message_ids"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            code(send(Some(""), &[]).await.unwrap_err()),
+            "empty_message"
+        );
+        assert_eq!(
+            code(send(Some("stdin"), &["argv"]).await.unwrap_err()),
+            "text_stdin_with_message_text"
+        );
+        assert_eq!(
+            code(reject_misplaced_text_stdin(&["hi".into(), "--text-stdin".into()]).unwrap_err()),
+            "text_stdin_after_message_text"
+        );
+
+        let listed = message_command(
+            &account_home,
+            &app,
+            MessageCommand::List {
+                group_id: Some(group_id.clone()),
+                group: None,
+                kinds: vec![9],
+                before: None,
+                before_message_id: None,
+                after: None,
+                after_message_id: None,
+                limit: None,
+            },
+            Some(alice),
+        )
+        .await
+        .unwrap();
+        let texts = listed.json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["plaintext"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, [flag_like]);
+        relay.shutdown();
     }
 }

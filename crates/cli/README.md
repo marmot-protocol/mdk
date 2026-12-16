@@ -449,6 +449,7 @@ wn --account <npub-or-hex> messages send <group-hex> "hello"
 wn --account <npub-or-hex> messages send --group <group-hex> "--text that starts with a dash"
 wn --account <npub-or-hex> messages send --group <group-hex> --reply-to <message-id> "replying to you"
 wn --account <npub-or-hex> messages send --group <group-hex> --client-token <token> "sent at most once"
+printf '%s' "$text" | wn --account <npub-or-hex> messages send --text-stdin --group <group-hex>
 wn --account <npub-or-hex> messages send-status <group-hex> <token>
 wn --account <npub-or-hex> messages list
 wn --account <npub-or-hex> messages list <group-hex> --limit 20
@@ -503,6 +504,12 @@ The response has the fields of a plain send plus `client_token`, `message_id` an
 A send MDK refused fails with `send_rejected`, on every repeat too; the reason is not kept, and the text needs a new
 token. `messages send-status <group-hex> <token>` reads the same fields without sending anything. Its `status` is
 also `rejected` (with `message_id` `null`), or `unknown` for a token the group has not seen.
+
+**Text from stdin.** `messages send --text-stdin --group <group-hex>` reads the message text from stdin instead of the
+arguments. Use it from a program: other users of the machine can read a command's arguments while it runs, and text
+given this way is never read as a flag, so text holding `--reply-to` or `--client-token` goes through. The text must be
+UTF-8 and is sent as given, except that one line ending at the very end (`\n` or `\r\n`) is dropped. Put `--text-stdin`
+before the group and give no text arguments; empty text is refused as usual.
 
 **Reactions.** `messages react` is idempotent for an already-active reaction and reports `published=0`; the emoji
 defaults to `+`. `messages unreact` removes all of the account's active reactions from the target in one deletion

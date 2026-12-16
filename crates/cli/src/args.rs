@@ -1141,6 +1141,16 @@ pub(crate) enum MessageCommand {
         )]
         client_token: Option<String>,
         #[arg(
+            long = "text-stdin",
+            help = "Read the message text from stdin, not the arguments (before the group)"
+        )]
+        text_stdin: bool,
+        /// What `--text-stdin` read. The client fills it in before the command
+        /// runs or is forwarded to `wnd`, whose stdin is not the caller's.
+        #[arg(skip)]
+        #[serde(default)]
+        stdin_text: Option<String>,
+        #[arg(
             value_name = "GROUP_OR_TEXT",
             allow_hyphen_values = true,
             help = "Either GROUP TEXT... or TEXT... when --group is provided"

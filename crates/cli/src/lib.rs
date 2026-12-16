@@ -233,6 +233,10 @@ async fn run_cli_with_secrets(
     if let Ok(caller_dir) = std::env::current_dir() {
         resolve_relative_paths(&mut cli, &caller_dir);
     }
+    // Likewise the caller's stdin: `wnd` has its own.
+    if let Err(err) = read_message_text_for_cli(&mut cli) {
+        return command_output_result(cli.json, Err(err));
+    }
 
     let home = resolve_home(cli.home.clone());
     if is_messages_subscribe(&cli) {
@@ -537,6 +541,25 @@ pub(crate) fn validate_materialized_secret_identity(
 ) -> Result<(), WnError> {
     if identity.as_deref().is_some_and(is_nostr_secret) && !nsec_stdin {
         return Err(WnError::SecretArgumentRejected { command });
+    }
+    Ok(())
+}
+
+/// Read what `messages send --text-stdin` asks for from the caller's stdin
+/// into the command, before it runs here or is forwarded to `wnd`.
+fn read_message_text_for_cli(cli: &mut Cli) -> Result<(), WnError> {
+    let (Command::Message { command } | Command::Messages { command }) = &mut cli.command else {
+        return Ok(());
+    };
+    if let MessageCommand::Send {
+        text_stdin: true,
+        stdin_text,
+        ..
+    } = command
+    {
+        let mut read = String::new();
+        std::io::stdin().read_to_string(&mut read)?;
+        *stdin_text = Some(commands::messages::message_text_from_stdin(read));
     }
     Ok(())
 }

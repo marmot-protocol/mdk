@@ -51,6 +51,12 @@ pub(crate) enum WnError {
     ReplyToAfterMessageText,
     #[error("--client-token must come before the message text; it was read as literal text here")]
     ClientTokenAfterMessageText,
+    #[error(
+        "--text-stdin must come before the group and the text; it was read as literal text here"
+    )]
+    TextStdinAfterMessageText,
+    #[error("--text-stdin reads the message text from stdin; remove the text arguments")]
+    TextStdinWithMessageText,
     #[error("the message sent with this client token was rejected and will not be sent")]
     SendRejected,
     #[error("custom event kind {0} is reserved for Marmot protocol use")]
@@ -516,6 +522,17 @@ pub(crate) fn wn_error_json(err: &WnError) -> Value {
             "repair": {
                 "reorder": "put --client-token before the text: wn messages send --group <group> --client-token <token> <text>",
             },
+        }),
+        WnError::TextStdinAfterMessageText => json!({
+            "code": "text_stdin_after_message_text",
+            "message": err.to_string(),
+            "repair": {
+                "reorder": "put --text-stdin first: wn messages send --text-stdin --group <group> < text",
+            },
+        }),
+        WnError::TextStdinWithMessageText => json!({
+            "code": "text_stdin_with_message_text",
+            "message": err.to_string(),
         }),
         WnError::SendRejected => json!({
             "code": "send_rejected",
