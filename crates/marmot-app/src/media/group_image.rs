@@ -518,15 +518,9 @@ mod tests {
         use chacha20poly1305::aead::{Aead, Payload};
         use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 
-        // Build a valid 2x2 JPEG and inject EXIF (with GPS/camera strings + Orientation=1),
+        // Start from a valid 2x1 JPEG and inject EXIF (with GPS/camera strings + Orientation=1),
         // XMP, a COM comment, and trailing bytes after EOI.
-        let mut base = Vec::new();
-        let img = image::DynamicImage::new_rgb8(2, 2);
-        img.write_to(
-            &mut std::io::Cursor::new(&mut base),
-            image::ImageFormat::Jpeg,
-        )
-        .unwrap();
+        let base = include_bytes!("../../tests/fixtures/images/2x1.jpg");
         assert_eq!(&base[..2], &[0xFF, 0xD8]);
 
         let mut jpeg = vec![0xFF, 0xD8];
@@ -582,8 +576,9 @@ mod tests {
                 String::from_utf8_lossy(secret)
             );
         }
-        let decoded = image::load_from_memory_with_format(&decrypted, image::ImageFormat::Jpeg)
-            .expect("sanitized group JPEG must remain valid and decodable");
-        assert_eq!((decoded.width(), decoded.height()), (2, 2));
+        let inspected = crate::image_inspect::inspect_image(&decrypted)
+            .expect("sanitized group JPEG must remain valid");
+        assert_eq!(inspected.mime, "image/jpeg");
+        assert_eq!((inspected.width, inspected.height), (2, 1));
     }
 }

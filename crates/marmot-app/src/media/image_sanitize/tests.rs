@@ -4,23 +4,21 @@
 )]
 
 use std::borrow::Cow;
-use std::io::{Cursor, Read};
+use std::io::Read;
 
-use image::ImageDecoder;
-use image::metadata::Orientation;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::image_inspect::inspect_image;
+
+const JPEG_2X1: &[u8] = include_bytes!("../../../tests/fixtures/images/2x1.jpg");
+const PNG_1X1: &[u8] = include_bytes!("../../../tests/fixtures/images/1x1.png");
+const PNG_2X1: &[u8] = include_bytes!("../../../tests/fixtures/images/2x1.png");
+const WEBP_2X1: &[u8] = include_bytes!("../../../tests/fixtures/images/2x1.webp");
+const GIF_2X1: &[u8] = include_bytes!("../../../tests/fixtures/images/2x1.gif");
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-fn encode_base(format: image::ImageFormat, width: u32, height: u32) -> Vec<u8> {
-    let img = image::DynamicImage::new_rgb8(width, height);
-    let mut out = Cursor::new(Vec::new());
-    img.write_to(&mut out, format).unwrap();
-    out.into_inner()
 }
 
 /// Builds a TIFF EXIF payload carrying `Make`, `Orientation`, and a trailing
@@ -113,7 +111,7 @@ fn webp_container(chunks: &[Vec<u8>]) -> Vec<u8> {
 
 #[test]
 fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
-    let base = encode_base(image::ImageFormat::Jpeg, 4, 3);
+    let base = JPEG_2X1;
     assert_eq!(&base[..2], &[0xFF, 0xD8]);
 
     let mut jpeg = vec![0xFF, 0xD8];
@@ -178,8 +176,9 @@ fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
     assert!(contains_subslice(&cleaned, adobe_payload));
     assert!(contains_subslice(&cleaned, b"JFIF\0"));
 
-    let decoded = image::load_from_memory_with_format(&cleaned, image::ImageFormat::Jpeg).unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (4, 3));
+    let inspected = inspect_image(&cleaned).unwrap();
+    assert_eq!(inspected.mime, "image/jpeg");
+    assert_eq!((inspected.width, inspected.height), (2, 1));
 
     // Idempotent and zero-copy on second pass.
     let second = sanitize_image_bytes(&cleaned).unwrap();
@@ -189,18 +188,9 @@ fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
 
 #[test]
 fn jpeg_preserves_canonical_orientation_only_for_non_default_orientations() {
-    let base = encode_base(image::ImageFormat::Jpeg, 4, 2);
-    let expected = [
-        (2_u8, Orientation::FlipHorizontal),
-        (3_u8, Orientation::Rotate180),
-        (4_u8, Orientation::FlipVertical),
-        (5_u8, Orientation::Rotate90FlipH),
-        (6_u8, Orientation::Rotate90),
-        (7_u8, Orientation::Rotate270FlipH),
-        (8_u8, Orientation::Rotate270),
-    ];
+    let base = JPEG_2X1;
 
-    for (orient, expected_orientation) in expected {
+    for orient in 2_u8..=8 {
         for big_endian in [false, true] {
             let mut jpeg = vec![0xFF, 0xD8];
             let mut exif = EXIF_HEADER.to_vec();
@@ -215,20 +205,21 @@ fn jpeg_preserves_canonical_orientation_only_for_non_default_orientations() {
             let cleaned = sanitize_image_bytes(&jpeg).unwrap();
             assert!(!contains_subslice(&cleaned, b"GPS:48.8566"));
             assert!(!contains_subslice(&cleaned, b"SecretCamera"));
-            // Endianness is canonicalized to big-endian MM regardless of source.
-            assert!(contains_subslice(&cleaned, b"Exif\0\0MM\0*"));
-
-            let mut decoder = image::ImageReader::with_format(
-                Cursor::new(cleaned.as_ref()),
-                image::ImageFormat::Jpeg,
-            )
-            .into_decoder()
-            .unwrap();
-            assert_eq!(
-                decoder.orientation().unwrap(),
-                expected_orientation,
+            // Endianness is canonicalized to big-endian MM regardless of source,
+            // retaining only the exact 36-byte canonical Orientation APP1 segment.
+            let canonical_app1 = minimal_jpeg_exif_app1(orient);
+            assert!(
+                contains_subslice(&cleaned, &canonical_app1),
                 "orientation {orient}, big_endian={big_endian}"
             );
+            assert_eq!(
+                parse_tiff_orientation(&canonical_app1[10..]),
+                Some(orient),
+                "orientation {orient}, big_endian={big_endian}"
+            );
+            let inspected = inspect_image(&cleaned).unwrap();
+            assert_eq!(inspected.mime, "image/jpeg");
+            assert_eq!((inspected.width, inspected.height), (2, 1));
 
             // Second pass hits the zero-copy Unchanged fast path.
             let second = sanitize_image_bytes(&cleaned).unwrap();
@@ -281,7 +272,7 @@ fn jpeg_entropy_scan_handles_64kib_boundary_stuffing_restarts_and_progressive_sc
 
 #[test]
 fn png_strips_metadata_chunks_preserves_color_apng_and_canonical_orientation() {
-    let base = encode_base(image::ImageFormat::Png, 3, 2);
+    let base = PNG_2X1;
     // Split after IHDR (8 signature + 25 IHDR = 33 bytes).
     let (head, tail) = base.split_at(33);
     let iend_pos = tail.len() - 12;
@@ -330,13 +321,18 @@ fn png_strips_metadata_chunks_preserves_color_apng_and_canonical_orientation() {
     assert!(contains_subslice(&cleaned, &srgb));
     assert!(!contains_subslice(&cleaned, b"tIME"));
 
-    let mut decoder =
-        image::ImageReader::with_format(Cursor::new(cleaned.as_ref()), image::ImageFormat::Png)
-            .into_decoder()
-            .unwrap();
-    assert_eq!(decoder.orientation().unwrap(), Orientation::Rotate90);
-    let decoded = image::load_from_memory_with_format(&cleaned, image::ImageFormat::Png).unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (3, 2));
+    let canonical_exif = minimal_png_exif_chunk(6);
+    assert_eq!(&cleaned[33..33 + canonical_exif.len()], &canonical_exif[..]);
+    let mut crc_hasher = crc32fast::Hasher::new();
+    crc_hasher.update(b"eXIf");
+    crc_hasher.update(&canonical_exif[8..34]);
+    assert_eq!(
+        u32::from_be_bytes(canonical_exif[34..38].try_into().unwrap()),
+        crc_hasher.finalize()
+    );
+    let inspected = inspect_image(&cleaned).unwrap();
+    assert_eq!(inspected.mime, "image/png");
+    assert_eq!((inspected.width, inspected.height), (2, 1));
 
     // Second pass is zero-copy Unchanged.
     assert!(matches!(
@@ -347,13 +343,13 @@ fn png_strips_metadata_chunks_preserves_color_apng_and_canonical_orientation() {
 
 #[test]
 fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and_anmf() {
-    let simple = encode_base(image::ImageFormat::WebP, 4, 2);
+    let simple = WEBP_2X1;
     // Simple WebP payload starts at offset 12.
     let image_chunk = simple[12..].to_vec();
 
     // Case 1: Extended WebP with EXIF (Orientation=1) + XMP + unknown chunk -> downgrades to simple WebP.
     let mut vp8x_flags_exif_xmp = vec![0x0C, 0x01, 0x02, 0x03]; // EXIF|XMP + non-zero reserved bytes
-    vp8x_flags_exif_xmp.extend_from_slice(&[3, 0, 0, 1, 0, 0]); // 4x2 canvas
+    vp8x_flags_exif_xmp.extend_from_slice(&[1, 0, 0, 0, 0, 0]); // 2x1 canvas
     let mut ext1 = webp_container(&[
         webp_chunk(b"VP8X", &vp8x_flags_exif_xmp),
         image_chunk.clone(),
@@ -379,9 +375,9 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
     ] {
         assert!(!contains_subslice(&cleaned1, secret));
     }
-    let decoded1 =
-        image::load_from_memory_with_format(&cleaned1, image::ImageFormat::WebP).unwrap();
-    assert_eq!((decoded1.width(), decoded1.height()), (4, 2));
+    let inspected1 = inspect_image(&cleaned1).unwrap();
+    assert_eq!(inspected1.mime, "image/webp");
+    assert_eq!((inspected1.width, inspected1.height), (2, 1));
     assert!(matches!(
         sanitize_image_bytes(&cleaned1).unwrap(),
         Cow::Borrowed(_)
@@ -389,7 +385,7 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
 
     // Case 2: Extended WebP with ICCP + EXIF (Orientation=8 + GPS) + XMP -> keeps ICCP + canonical EXIF.
     let mut vp8x_iccp_exif = vec![0x2C, 0, 0, 0]; // ICCP | EXIF | XMP
-    vp8x_iccp_exif.extend_from_slice(&[3, 0, 0, 1, 0, 0]);
+    vp8x_iccp_exif.extend_from_slice(&[1, 0, 0, 0, 0, 0]);
     let iccp_data = b"FakeIccProfilePayload";
     let ext2 = webp_container(&[
         webp_chunk(b"VP8X", &vp8x_iccp_exif),
@@ -408,11 +404,11 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
     assert!(contains_subslice(&cleaned2, iccp_data));
     // VP8X flags should now be ICCP (0x20) | EXIF (0x08) = 0x28, XMP cleared.
     assert_eq!(cleaned2[20], 0x28);
-    let mut decoder =
-        image::ImageReader::with_format(Cursor::new(cleaned2.as_ref()), image::ImageFormat::WebP)
-            .into_decoder()
-            .unwrap();
-    assert_eq!(decoder.orientation().unwrap(), Orientation::Rotate270);
+    let canonical_webp_exif = minimal_webp_exif_chunk(8);
+    assert!(cleaned2.ends_with(&canonical_webp_exif));
+    let inspected2 = inspect_image(&cleaned2).unwrap();
+    assert_eq!(inspected2.mime, "image/webp");
+    assert_eq!((inspected2.width, inspected2.height), (2, 1));
     assert!(matches!(
         sanitize_image_bytes(&cleaned2).unwrap(),
         Cow::Borrowed(_)
@@ -420,10 +416,10 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
 
     // Case 3: Animated WebP with a hidden metadata sub-chunk inside ANMF.
     let mut vp8x_anim = vec![0x0A, 0, 0, 0]; // ANIM | EXIF
-    vp8x_anim.extend_from_slice(&[3, 0, 0, 1, 0, 0]);
+    vp8x_anim.extend_from_slice(&[1, 0, 0, 0, 0, 0]);
     let mut anmf_payload = vec![0_u8; 16];
-    anmf_payload[6..9].copy_from_slice(&[3, 0, 0]); // width - 1
-    anmf_payload[9..12].copy_from_slice(&[1, 0, 0]); // height - 1
+    anmf_payload[6..9].copy_from_slice(&[1, 0, 0]); // width - 1
+    anmf_payload[9..12].copy_from_slice(&[0, 0, 0]); // height - 1
     anmf_payload.extend(webp_chunk(b"XMP ", b"HiddenInsideAnmf"));
     anmf_payload.extend(&image_chunk);
     let anim = webp_container(&[
@@ -441,7 +437,7 @@ fn webp_strips_exif_and_xmp_downgrades_simple_and_preserves_iccp_orientation_and
 
 #[test]
 fn gif_strips_comments_xmp_magic_trailer_and_keeps_netscape_looping() {
-    let base = encode_base(image::ImageFormat::Gif, 2, 2);
+    let base = GIF_2X1;
     assert_eq!(base.last(), Some(&0x3B));
     let before_trailer = &base[..base.len() - 1];
 
@@ -480,8 +476,9 @@ fn gif_strips_comments_xmp_magic_trailer_and_keeps_netscape_looping() {
     assert!(contains_subslice(&cleaned, netscape));
     assert_eq!(cleaned.last(), Some(&0x3B));
 
-    let decoded = image::load_from_memory_with_format(&cleaned, image::ImageFormat::Gif).unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (2, 2));
+    let inspected = inspect_image(&cleaned).unwrap();
+    assert_eq!(inspected.mime, "image/gif");
+    assert_eq!((inspected.width, inspected.height), (2, 1));
     assert!(matches!(
         sanitize_image_bytes(&cleaned).unwrap(),
         Cow::Borrowed(_)
@@ -491,7 +488,7 @@ fn gif_strips_comments_xmp_magic_trailer_and_keeps_netscape_looping() {
 #[test]
 fn streaming_file_plan_matches_in_memory_and_honors_cancellation() {
     let dir = tempfile::tempdir().unwrap();
-    let base = encode_base(image::ImageFormat::Jpeg, 4, 4);
+    let base = JPEG_2X1;
     let mut jpeg = vec![0xFF, 0xD8];
     let mut exif = EXIF_HEADER.to_vec();
     exif.extend(build_rich_exif_tiff(
@@ -561,7 +558,7 @@ fn malformed_supported_images_fail_closed_while_non_raster_attachments_pass_thro
     }
 
     // PNG with an unknown critical chunk fails closed.
-    let base_png = encode_base(image::ImageFormat::Png, 1, 1);
+    let base_png = PNG_1X1;
     let mut bad_critical = base_png[..33].to_vec();
     bad_critical.extend(png_chunk(b"CRiT", b"unknown"));
     bad_critical.extend_from_slice(&base_png[33..]);

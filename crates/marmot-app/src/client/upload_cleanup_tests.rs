@@ -2801,13 +2801,7 @@ async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
     assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // Retry via bytes API with a different image still conflicts on the token.
-    let other_img = {
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(2, 2)
-            .write_to(&mut out, image::ImageFormat::Jpeg)
-            .unwrap();
-        out.into_inner()
-    };
+    let other_img = include_bytes!("../../tests/fixtures/images/progressive.jpg").to_vec();
     let conflict = runtime
         .upload_media_with_client_token(
             "alice",

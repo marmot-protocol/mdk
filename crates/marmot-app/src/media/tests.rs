@@ -1462,7 +1462,7 @@ async fn profile_image_upload_rejects_mismatched_raster_bytes_before_network() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_uses_media_extension_and_accepts_test_loopback_policy() {
-    let png = test_png_bytes(1, 1);
+    let png = test_png_bytes();
     let server = spawn_http_response(http_json_response("{}"));
     let url = upload_profile_image_with_policy(
         &png,
@@ -1480,7 +1480,7 @@ async fn profile_image_upload_uses_media_extension_and_accepts_test_loopback_pol
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_rejects_cross_site_descriptor_url() {
-    let png = test_png_bytes(1, 1);
+    let png = test_png_bytes();
     let hash = hex::encode(Sha256::digest(&png));
     let descriptor = serde_json::json!({
         "url": format!("https://attacker.example/{hash}.png"),
@@ -1497,18 +1497,12 @@ async fn profile_image_upload_rejects_cross_site_descriptor_url() {
     );
 }
 
-fn test_png_bytes(width: u32, height: u32) -> Vec<u8> {
-    let img = image::DynamicImage::new_rgb8(width, height);
-    let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
-    out.into_inner()
+fn test_png_bytes() -> Vec<u8> {
+    include_bytes!("../../tests/fixtures/images/1x1.png").to_vec()
 }
 
 pub(crate) fn test_jpeg_with_exif_secret(orientation: u8, secret: &[u8]) -> Vec<u8> {
-    let img = image::DynamicImage::new_rgb8(4, 3);
-    let mut base = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut base, image::ImageFormat::Jpeg).unwrap();
-    let base = base.into_inner();
+    let base = include_bytes!("../../tests/fixtures/images/2x1.jpg");
     let mut out = vec![0xFF, 0xD8];
     // Big-endian TIFF IFD0 with Orientation + trailing secret ASCII tag payload.
     let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x02".to_vec();
@@ -1545,7 +1539,6 @@ pub(crate) fn test_jpeg_with_exif_secret(orientation: u8, secret: &[u8]) -> Vec<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_strips_exif_metadata_and_rejects_malformed_containers() {
-    use image::ImageDecoder;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // Truncated PNG must be rejected before any network call.
@@ -1612,14 +1605,17 @@ async fn profile_image_upload_strips_exif_metadata_and_rejects_malformed_contain
         assert!(!uploaded.windows(secret.len()).any(|w| w == secret));
     }
     assert!(url.contains(&hex::encode(Sha256::digest(&uploaded))));
-    let mut decoder =
-        image::ImageReader::with_format(std::io::Cursor::new(&uploaded), image::ImageFormat::Jpeg)
-            .into_decoder()
-            .unwrap();
-    assert_eq!(
-        decoder.orientation().unwrap(),
-        image::metadata::Orientation::Rotate90
+    let canonical_orient6 =
+        b"\xFF\xE1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    assert!(
+        uploaded
+            .windows(canonical_orient6.len())
+            .any(|w| w == canonical_orient6),
+        "sanitized profile JPEG must retain canonical Orientation=6 APP1"
     );
+    let inspected = crate::image_inspect::inspect_image(&uploaded).unwrap();
+    assert_eq!(inspected.mime, "image/jpeg");
+    assert_eq!((inspected.width, inspected.height), (2, 1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1788,10 +1784,9 @@ async fn upload_encrypted_media_strips_exif_from_images_and_rejects_malformed_im
         upload.attachments[0].reference.plaintext_sha256,
         hex::encode(Sha256::digest(&downloaded_jpeg.plaintext))
     );
-    let decoded =
-        image::load_from_memory_with_format(&downloaded_jpeg.plaintext, image::ImageFormat::Jpeg)
-            .unwrap();
-    assert_eq!((decoded.width(), decoded.height()), (4, 3));
+    let inspected = crate::image_inspect::inspect_image(&downloaded_jpeg.plaintext).unwrap();
+    assert_eq!(inspected.mime, "image/jpeg");
+    assert_eq!((inspected.width, inspected.height), (2, 1));
 
     let downloaded_doc = download_encrypted_media(
         upload.attachments[1].reference.clone(),
