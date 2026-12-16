@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use cgka_traits::transport::TransportMessage;
 use cgka_traits::{
     GroupId, MemberId, TransportAccountActivation, TransportAdapter, TransportAdapterError,
-    TransportEndpoint, TransportGroupSubscription, TransportPublishReport, TransportPublishRequest,
-    TransportPublishTarget,
+    TransportEndpoint, TransportEndpointRejectionCategory, TransportGroupSubscription,
+    TransportPublishReport, TransportPublishRequest, TransportPublishTarget,
 };
 use tokio::sync::oneshot;
 use transport_nostr_adapter::{NostrPublishOutcome, NostrRelayClient};

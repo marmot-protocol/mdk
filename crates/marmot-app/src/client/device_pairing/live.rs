@@ -19,7 +19,7 @@ use cgka_traits::app_components::{
 use cgka_traits::engine::SendIntent;
 use cgka_traits::storage::{MaintenanceStorage as _, StorageError};
 use cgka_traits::{
-    EngineError, EpochState, GroupCapabilities, GroupId, KeyPackage, MemberId, MessageId, Timestamp,
+    EngineError, EpochState, GroupCapabilities, GroupId, KeyPackage, MessageId, Timestamp,
 };
 use marmot_pairing::{
     AccountKey, CancelReason, ConfirmedLink, EndReason, ExistingDeviceEvent, ExistingDevicePairing,
@@ -2758,7 +2758,9 @@ impl AppClient {
     }
 
     /// Gift-wrap `message` to the account and publish it to the account's
-    /// inbox relays, where every device of the account reads it.
+    /// inbox relays, where every device of the account reads it. Uses the
+    /// isolated unauthenticated inbox publisher so `kind:1059` pairing writes
+    /// do not answer NIP-42 `AUTH` challenges on third-party relays.
     async fn publish_pairing_message(
         &self,
         message: &PairingMessage,
@@ -2776,12 +2778,11 @@ impl AppClient {
         let endpoints = self
             .app
             .account_inbox_endpoints(&self.state.label, &relay_lists);
-        let account_id = MemberId::new(hex::decode(&account.account_id_hex)?);
-        let outcome = self
-            .app
-            .relay_client_for_account_id(&account.account_id_hex, self.transport_signer.clone())
-            .publish_event_for_account(&account_id, &endpoints, &event, 1)
-            .await?;
+        let endpoints = self
+            .relay_plane
+            .sanitize_relay_endpoints(endpoints, "device pairing publish")
+            .map_err(|err| AppError::Transport(cgka_traits::TransportAdapterError::Publish(err)))?;
+        let outcome = self.publish_anonymous_gift_wrap(&endpoints, &event).await?;
         if outcome.accepted.is_empty() {
             return Err(AppError::Publish(
                 "no account relay acknowledged a pairing message".into(),

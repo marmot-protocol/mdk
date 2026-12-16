@@ -11,9 +11,8 @@ use cgka_traits::transport::Timestamp;
 use cgka_traits::{
     MemberId, MessageId, TransportAccountActivation, TransportAdapter, TransportAdapterError,
     TransportDelivery, TransportDeliveryPlane, TransportEndpoint, TransportEndpointFailure,
-    TransportEndpointFailureKind, TransportEndpointRejectionCategory, TransportGroupSubscription,
-    TransportGroupSync, TransportMessage, TransportPublishFailure, TransportPublishReport,
-    TransportPublishRequest, TransportReadBack,
+    TransportEndpointFailureKind, TransportGroupSubscription, TransportGroupSync, TransportMessage,
+    TransportPublishFailure, TransportPublishReport, TransportPublishRequest, TransportReadBack,
 };
 use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use nostr_sdk::prelude::{
@@ -40,7 +39,7 @@ pub use transport_nostr_adapter::{
     DeliveryRoute, MAX_DELIVERY_LOSS_ROUTES, RelayLiveness, RelayLivenessStatus,
     ReplayAdmissionStatus, ReplayFence, ReplayFencePlan, ReplayFenceTicket,
 };
-use transport_nostr_peeler::NostrTransportEvent;
+use transport_nostr_peeler::{KIND_NIP59_GIFT_WRAP, NostrTransportEvent};
 
 mod delivery_spill;
 mod directory;
@@ -128,55 +127,6 @@ const RELAY_NOTIFICATION_EVENT_QUEUE_CAPACITY: usize = 4096;
 
 const ACCOUNT_PUBLISH_WAIT: Duration = Duration::from_secs(20);
 
-/// What a relay's answer to the anonymous attempt before an authenticated
-/// retry proves, carried into the retry's own failure (mdk#2332).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EarlierAttempt {
-    /// No earlier attempt, or one that sent nothing.
-    Unexposed,
-    /// The relay answered it (`auth-required:`), so it received the event.
-    Answered,
-    /// Its outcome is unknown: it may have stored the event.
-    Ambiguous,
-}
-
-impl EarlierAttempt {
-    fn of<'a>(failures: impl Iterator<Item = &'a TransportEndpointFailure> + Clone) -> Self {
-        if failures
-            .clone()
-            .any(|failure| failure.kind == TransportEndpointFailureKind::PossiblyExposed)
-        {
-            Self::Ambiguous
-        } else if failures
-            .into_iter()
-            .any(|failure| !failure.proves_nothing_sent())
-        {
-            Self::Answered
-        } else {
-            Self::Unexposed
-        }
-    }
-
-    /// The retry's failure, given what the earlier attempt left. After an
-    /// answer, no later failure proves the event unseen, so none is pre-send;
-    /// a retryable one stays retryable and is retried as promptly as any such
-    /// answer, and a definitive refusal reads as unknown. After an unknown
-    /// outcome, every failure reads as unknown.
-    fn carry_into(self, mut failure: TransportEndpointFailure) -> TransportEndpointFailure {
-        let retryable = failure.kind == TransportEndpointFailureKind::RetryableUnavailable;
-        match self {
-            Self::Unexposed => return failure,
-            Self::Answered if retryable => {}
-            Self::Answered | Self::Ambiguous => {
-                failure.kind = TransportEndpointFailureKind::PossiblyExposed;
-                failure.size_class = None;
-            }
-        }
-        failure.pre_send = false;
-        failure
-    }
-}
-
 /// The process-wide relay plane every account shares.
 ///
 /// Construct it inside a Tokio runtime. The constructors start the
@@ -207,12 +157,12 @@ struct MarmotRelayPlaneInner {
     /// by callers keyed by canonical lowercase account hex so account
     /// deactivation and plane shutdown tear down every live client atomically.
     publish_clients: std::sync::Mutex<PublishClientRegistry>,
-    /// Each account's anonymous group-publish / read-back clients (current and
-    /// any retained earlier adapter clones), tracked weakly per account so
-    /// adapter clones keep working while held (including across receive-plane
-    /// `shutdown()`), dropping the last clone tears the pool down, and explicit
-    /// account deactivation tears down every live pool for that account right
-    /// away.
+    /// Each account's anonymous group-publish / read-back and inbox-publish
+    /// clients (current and any retained earlier adapter clones), tracked
+    /// weakly per account so adapter clones keep working while held (including
+    /// across receive-plane `shutdown()`), dropping the last clone tears each
+    /// pool down, and explicit account deactivation tears down every live pool
+    /// for that account right away.
     anonymous_publish_clients:
         std::sync::Mutex<HashMap<MemberId, Vec<Weak<ManagedSdkPublishClient>>>>,
     /// Each account's read-back REQs to each relay in the last hour, shared
@@ -652,6 +602,8 @@ pub struct MarmotRelayPlaneAccountAdapter {
     relay_plane: MarmotRelayPlane,
     publish_client: Arc<dyn NostrRelayClient>,
     anonymous_publish_client: Option<Arc<ManagedSdkPublishClient>>,
+    anonymous_inbox_publish_client: Option<Arc<ManagedSdkPublishClient>>,
+    publish_gate: Option<Arc<dyn Fn() -> Result<(), TransportAdapterError> + Send + Sync>>,
     delivery_rx: Arc<Mutex<mpsc::Receiver<AccountDeliveryEvent>>>,
     delivery_overflow: Arc<AccountDeliveryOverflowState>,
     /// The queue generation `delivery_rx` belongs to.
@@ -2099,32 +2051,45 @@ impl MarmotRelayPlane {
             enqueue_account_delivery_overflow_signal(&signal_tx, &delivery_overflow, generation);
         }
         drop(routes);
-        // Never share a socket with the authenticated receive pool or Welcome
-        // publisher. Adapter clones own this account's anonymous WRITE pool so
-        // it stays usable across receive-plane `shutdown()` while held;
-        // dropping the last clone tears it down, and explicit account
+        // Never share a socket with the authenticated receive pool or a
+        // signer-bound account publisher, and keep group writes isolated from
+        // inbox/gift-wrap writes so a blocked inbox relay cannot stall group
+        // publishes. Adapter clones own both unauthenticated WRITE pools so
+        // they stay usable across receive-plane `shutdown()` while held;
+        // dropping the last clone tears them down, and explicit account
         // deactivation tears down every live pool for this account immediately.
-        let anonymous_publish_client = self.inner.transport.sdk_relay_client.as_ref().map(|_| {
-            let client = ManagedSdkPublishClient::new(
-                account_id.clone(),
-                NostrSdkRelayClient::from_builder(nostr_builder()),
-                &self.inner.transport,
-            );
-            let mut by_account = self
-                .inner
-                .anonymous_publish_clients
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entries = by_account.entry(account_id.clone()).or_default();
-            entries.retain(|existing| existing.strong_count() > 0);
-            entries.push(Arc::downgrade(&client));
-            client
-        });
+        let (anonymous_publish_client, anonymous_inbox_publish_client) =
+            if self.inner.transport.sdk_relay_client.is_some() {
+                let group_client = ManagedSdkPublishClient::new(
+                    account_id.clone(),
+                    NostrSdkRelayClient::from_builder(nostr_builder()),
+                    &self.inner.transport,
+                );
+                let inbox_client = ManagedSdkPublishClient::new(
+                    account_id.clone(),
+                    NostrSdkRelayClient::from_builder(nostr_builder()),
+                    &self.inner.transport,
+                );
+                let mut by_account = self
+                    .inner
+                    .anonymous_publish_clients
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entries = by_account.entry(account_id.clone()).or_default();
+                entries.retain(|existing| existing.strong_count() > 0);
+                entries.push(Arc::downgrade(&group_client));
+                entries.push(Arc::downgrade(&inbox_client));
+                (Some(group_client), Some(inbox_client))
+            } else {
+                (None, None)
+            };
         MarmotRelayPlaneAccountAdapter {
             account_id,
             relay_plane: self.clone(),
             publish_client,
             anonymous_publish_client,
+            anonymous_inbox_publish_client,
+            publish_gate: None,
             delivery_rx: Arc::new(Mutex::new(delivery_rx)),
             delivery_overflow,
             delivery_epoch,
@@ -4184,6 +4149,17 @@ impl MarmotRelayPlaneAccountAdapter {
         self
     }
 
+    /// Gate anonymous SDK publishes before any relay is contacted (for
+    /// example, refusing publishes after this device is unlinked, mdk#2628 D67).
+    #[doc(hidden)]
+    pub fn with_publish_gate(
+        mut self,
+        gate: Arc<dyn Fn() -> Result<(), TransportAdapterError> + Send + Sync>,
+    ) -> Self {
+        self.publish_gate = Some(gate);
+        self
+    }
+
     /// `publish`, or with `commit` set `publish_commit`: a commit also meets
     /// the size floor where a relay's limit is unknown (mdk#2332).
     async fn publish_request(
@@ -4219,7 +4195,7 @@ impl MarmotRelayPlaneAccountAdapter {
         let (endpoints, refused, held) = if commit {
             let admission = admit_commit(
                 self.event_limits.as_deref(),
-                self.group_event_client(&event),
+                self.group_event_client(),
                 request.target.endpoints(),
                 event_bytes,
             )
@@ -4264,25 +4240,21 @@ impl MarmotRelayPlaneAccountAdapter {
         } else {
             request.required_acks.min(endpoints.len())
         };
-        // Welcome fanout keeps its account publisher; a blocked inbox write
-        // cannot stall the independent anonymous group publisher.
+        // Ephemeral group (`kind:445`) and inbox (`kind:1059` Welcomes and
+        // group recovery) writes both run on unauthenticated pools so relays
+        // never receive a NIP-42 AUTH signed by the account key, while staying
+        // on separate pools so a blocked inbox write cannot stall group sends.
         let publication = async {
-            if matches!(
+            let pool = if matches!(
                 request.target,
                 cgka_traits::TransportPublishTarget::Group { .. }
             ) {
-                self.publish_signed_event(
-                    self.publish_client.as_ref(),
-                    &endpoints,
-                    &event,
-                    required_acks,
-                )
-                .await
+                self.anonymous_publish_client.as_deref()
             } else {
-                self.publish_client
-                    .publish_event_for_account(&self.account_id, &endpoints, &event, required_acks)
-                    .await
-            }
+                self.anonymous_inbox_publish_client.as_deref()
+            };
+            self.publish_on_anonymous_pool(pool, &endpoints, &event, required_acks)
+                .await
         };
         let outcome = match self
             .relay_plane
@@ -4338,37 +4310,85 @@ impl MarmotRelayPlaneAccountAdapter {
         Ok(report)
     }
 
-    /// The client a group event is sent with, as `publish_signed_event`
-    /// chooses it; its connections are the ones a commit's floor asks about.
-    fn group_event_client(&self, event: &NostrTransportEvent) -> &dyn NostrRelayClient {
-        match self
-            .anonymous_publish_client
-            .as_ref()
-            .filter(|_| event.sig.is_some())
-        {
-            Some(client) => client.as_ref(),
+    /// The client a group event is sent with; its connections are the ones a
+    /// commit's floor asks about.
+    fn group_event_client(&self) -> &dyn NostrRelayClient {
+        match self.anonymous_publish_client.as_deref() {
+            Some(client) => client,
             None => self.publish_client.as_ref(),
         }
     }
 
+    /// Publish an already-signed ephemeral event (for example, `kind:1059`
+    /// push triggers or device-pairing gift wraps) without NIP-42 account
+    /// authentication. On an SDK plane, `kind:1059` writes use the isolated
+    /// unauthenticated inbox pool and enforce the adapter's publish gate and
+    /// known relay event limits; non-SDK injected transports delegate to
+    /// `self.publish_client`.
     #[doc(hidden)]
     pub async fn publish_signed_event(
         &self,
-        fallback: &dyn NostrRelayClient,
         endpoints: &[TransportEndpoint],
         event: &NostrTransportEvent,
         required_acks: usize,
     ) -> Result<NostrPublishOutcome, TransportAdapterError> {
-        let Some(publisher) = self
-            .anonymous_publish_client
-            .as_ref()
-            .filter(|_| event.sig.is_some())
-        else {
-            // Unsigned events and custom transports retain their supplied publisher.
-            return fallback
+        let pool = if event.kind == KIND_NIP59_GIFT_WRAP {
+            self.anonymous_inbox_publish_client.as_deref()
+        } else {
+            self.anonymous_publish_client.as_deref()
+        };
+        let Some(publisher) = pool else {
+            return self
+                .publish_client
                 .publish_event_for_account(&self.account_id, endpoints, event, required_acks)
                 .await;
         };
+        if let Some(gate) = &self.publish_gate {
+            gate()?;
+        }
+        let (sendable, refused) = refuse_over_known_limits(
+            self.event_limits.as_deref(),
+            endpoints,
+            event_json_bytes(event),
+        )
+        .await;
+        if sendable.is_empty() && !refused.is_empty() {
+            return Err(refused_everywhere(endpoints, refused, event));
+        }
+        match self
+            .publish_on_anonymous_pool(Some(publisher), &sendable, event, required_acks)
+            .await
+        {
+            Ok(mut outcome) => {
+                outcome.failed.extend(refused);
+                Ok(outcome)
+            }
+            Err(error) => Err(join_refusals(error, endpoints, refused)),
+        }
+    }
+
+    async fn publish_on_anonymous_pool(
+        &self,
+        publisher: Option<&ManagedSdkPublishClient>,
+        endpoints: &[TransportEndpoint],
+        event: &NostrTransportEvent,
+        required_acks: usize,
+    ) -> Result<NostrPublishOutcome, TransportAdapterError> {
+        let Some(publisher) = publisher else {
+            // Custom/injected non-SDK transports retain their supplied publisher.
+            return self
+                .publish_client
+                .publish_event_for_account(&self.account_id, endpoints, event, required_acks)
+                .await;
+        };
+        if let Some(gate) = &self.publish_gate {
+            gate()?;
+        }
+        if event.sig.is_none() {
+            return Err(TransportAdapterError::Publish(
+                "ephemeral transport event must arrive pre-signed".to_owned(),
+            ));
+        }
         let deadline = tokio::time::Instant::now() + ACCOUNT_PUBLISH_WAIT;
         let required_acks = required_acks.max(1);
         let unknown = |endpoint: &TransportEndpoint| TransportEndpointFailure {
@@ -4381,132 +4401,59 @@ impl MarmotRelayPlaneAccountAdapter {
             rejection_category: None,
         };
         let mut outcome = NostrPublishOutcome::default();
+        let mut unique_endpoints = Vec::with_capacity(endpoints.len());
         let mut pending = HashSet::new();
         let mut publishes = FuturesUnordered::new();
-        let mut retrying = HashSet::new();
-        let mut retries = FuturesUnordered::new();
         for endpoint in endpoints {
             if !pending.insert(endpoint) {
                 continue;
             }
-            // The SDK aggregate error cannot carry partial acknowledgements.
-            // Race endpoint results instead so public and authenticated receipts
-            // can satisfy the same quorum without discarding either.
+            unique_endpoints.push(endpoint.clone());
+            // Race each endpoint independently so a slow or auth-requiring
+            // relay cannot stall quorum from healthy public relays, and keep
+            // `auth-required:` as a typed refusal rather than authenticating
+            // with the account key.
             publishes.push(async move {
                 let result = publisher
                     .publish_event(std::slice::from_ref(endpoint), event, 1)
                     .await;
-                (endpoint, EarlierAttempt::Unexposed, result)
+                (endpoint, result)
             });
         }
-        while !publishes.is_empty() || !retries.is_empty() {
-            let (is_retry, next) = tokio::select! {
-                next = timeout_at(deadline, publishes.next()), if !publishes.is_empty() => (false, next),
-                next = timeout_at(deadline, retries.next()), if !retries.is_empty() => (true, next),
-            };
-            match next {
-                Ok(Some((endpoint, earlier, result))) => {
-                    if is_retry {
-                        retrying.remove(endpoint);
-                    } else {
-                        pending.remove(endpoint);
-                    }
-                    let earlier_exposure = earlier != EarlierAttempt::Unexposed;
-                    let preserve_prior_exposure = |failure: TransportEndpointFailure| {
-                        if failure.endpoint == *endpoint {
-                            earlier.carry_into(failure)
-                        } else {
-                            failure
-                        }
-                    };
+        let mut timed_out = false;
+        while !publishes.is_empty() {
+            match timeout_at(deadline, publishes.next()).await {
+                Ok(Some((endpoint, result))) => {
+                    pending.remove(endpoint);
                     match result {
                         Ok(receipt) => {
-                            let endpoint_accepted = receipt
-                                .accepted
-                                .iter()
-                                .any(|accepted| accepted.endpoint == *endpoint);
                             outcome.message_id = receipt.message_id.or(outcome.message_id);
                             outcome.accepted.extend(receipt.accepted);
-                            outcome.failed.extend(
-                                receipt
-                                    .failed
-                                    .into_iter()
-                                    .filter(|failure| {
-                                        // A matching ACK settles this endpoint even
-                                        // if a supplied receipt retains old failures.
-                                        !(earlier_exposure
-                                            && endpoint_accepted
-                                            && failure.endpoint == *endpoint)
-                                    })
-                                    .map(preserve_prior_exposure),
-                            );
+                            outcome.failed.extend(receipt.failed);
                         }
                         Err(error) => {
                             outcome.message_id =
                                 error.publish_message_id().cloned().or(outcome.message_id);
-                            let auth_required = !is_retry
-                                && error.publish_endpoint_failures().iter().any(|failure| {
-                                    failure.endpoint == *endpoint
-                                        && failure.rejection_category
-                                            == Some(
-                                                TransportEndpointRejectionCategory::AuthRequired,
-                                            )
-                                });
-                            if auth_required {
-                                let earlier = EarlierAttempt::of(
-                                    error
-                                        .publish_endpoint_failures()
-                                        .iter()
-                                        .filter(|failure| failure.endpoint == *endpoint),
-                                );
-                                retrying.insert(endpoint);
-                                retries.push(async move {
-                                    (
-                                        endpoint,
-                                        earlier,
-                                        fallback
-                                            .publish_event_for_account(
-                                                &self.account_id,
-                                                std::slice::from_ref(endpoint),
-                                                event,
-                                                1,
-                                            )
-                                            .await,
-                                    )
-                                });
-                            } else if error.publish_endpoint_failures().is_empty() {
-                                if !is_retry {
-                                    return Err(error);
-                                }
-                                outcome.failed.push(unknown(endpoint));
-                            } else {
-                                outcome.failed.extend(
-                                    error
-                                        .publish_endpoint_failures()
-                                        .iter()
-                                        .cloned()
-                                        .map(preserve_prior_exposure),
-                                );
+                            if error.publish_endpoint_failures().is_empty() {
+                                return Err(error);
                             }
+                            outcome
+                                .failed
+                                .extend(error.publish_endpoint_failures().iter().cloned());
                         }
                     }
                     if outcome.accepted.len() >= required_acks {
-                        // Quorum cancels unfinished publications, including
-                        // authenticated fallbacks. Their initial rejection no
-                        // longer proves non-exposure: retain the same unknown
-                        // evidence as deadline cancellation for exact-event retry.
+                        // Quorum cancels unfinished publications; retain unknown
+                        // acknowledgement evidence for exact-event retry (mdk#2255).
                         publishes.clear();
-                        retries.clear();
                         outcome.failed.extend(pending.drain().map(unknown));
-                        outcome.failed.extend(retrying.drain().map(unknown));
                     }
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    // This includes in-flight authenticated retries. Keeping
-                    // their earlier AuthRequired would falsely prove no send.
+                    timed_out = true;
+                    publishes.clear();
                     outcome.failed.extend(pending.drain().map(unknown));
-                    outcome.failed.extend(retrying.drain().map(unknown));
                     break;
                 }
             }
@@ -4522,6 +4469,12 @@ impl MarmotRelayPlaneAccountAdapter {
             ),
             outcome.failed,
         );
+        if !timed_out && outcome.accepted.is_empty() {
+            failure.event_size_class = cgka_traits::EventSizeClass::from_rejected_targets(
+                &unique_endpoints,
+                &failure.endpoint_failures,
+            );
+        }
         failure.message_id = outcome
             .message_id
             .or_else(|| hex::decode(&event.id).ok().map(cgka_traits::MessageId::new));
@@ -5330,7 +5283,7 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
             return Vec::new();
         };
         let event_bytes = event_json_bytes(&event);
-        let connections = self.group_event_client(&event);
+        let connections = self.group_event_client();
         // Judge each endpoint as the one-endpoint request `publish_commit`
         // gets would reach it, and name it as `target` does. A held or unsafe
         // endpoint is the send's to report.

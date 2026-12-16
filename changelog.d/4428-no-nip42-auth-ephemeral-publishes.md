@@ -1,0 +1,3 @@
+### Security
+
+- Ephemeral-key-signed `kind:445` group publishes, `kind:1059` (`kind:446`) push notification triggers, `kind:1059` Welcomes (`kind:442` and `kind:444`), `kind:1059` group-recovery messages, and `kind:1059` device-pairing gift wraps no longer authenticate with the sender's long-term account key via NIP-42 `AUTH` on relay challenge or `auth-required:` rejection (`#4428`). Relays rejecting ephemeral writes with `auth-required:` are reported as typed `AuthRequired` refusals instead of retrying on the signer-bound account publisher, and outbound `kind:1059` writes run on an isolated unauthenticated inbox pool so blocked inbox relays cannot stall group publishes while preserving unlinked-account publish gating.

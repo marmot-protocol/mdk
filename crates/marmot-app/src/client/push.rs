@@ -2219,13 +2219,34 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Publish one already-signed ephemeral `kind:1059` gift wrap (push
+    /// triggers or device pairing) without NIP-42 account authentication,
+    /// enforcing the unlinked-account stop first (mdk#2628 D67).
+    pub(crate) async fn publish_anonymous_gift_wrap(
+        &self,
+        endpoints: &[TransportEndpoint],
+        event: &transport_nostr_peeler::NostrTransportEvent,
+    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
+        if self.device_unlinked {
+            return Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
+            ));
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "this helper refuses an unlinked account above and the adapter carries the account publish gate"
+        )]
+        self.adapter
+            .publish_signed_event(endpoints, event, 1)
+            .await
+            .map_err(AppError::Transport)
+    }
+
     async fn publish_notification_trigger_v2_tokens(
         &self,
         tokens: Vec<notifications::StoredGroupPushTokenV2>,
     ) -> Result<(), AppError> {
-        // An unlinked account wakes no one (mdk#2628 D67). Triggers go out
-        // through the adapter's anonymous publisher, which the account's
-        // publish stop does not cover.
+        // An unlinked account wakes no one (mdk#2628 D67).
         if self.device_unlinked {
             return Err(AppError::AccountHome(
                 marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
@@ -2236,11 +2257,6 @@ impl AppClient {
         if by_server.is_empty() {
             return Ok(());
         }
-        let signer = self.app.account_signer_for_summary(&account)?;
-        let nostr_signer = signer.as_nostr_signer();
-        let fallback = self
-            .app
-            .relay_client_for_account_id(&account.account_id_hex, nostr_signer);
         let mut first_error = None;
         for (server_pubkey_hex, records) in by_server {
             let endpoints = self.notification_trigger_target_relays(
@@ -2267,7 +2283,6 @@ impl AppClient {
                 notifications::push_v2::padded_notification_trigger_chunks_v2(&encrypted_tokens);
             if let Some(err) = self
                 .publish_trigger_chunks_for_server(
-                    fallback.as_ref(),
                     &server_pubkey_hex,
                     &endpoints,
                     chunks,
@@ -2285,9 +2300,7 @@ impl AppClient {
         &self,
         tokens: Vec<notifications::GroupPushTokenRecord>,
     ) -> Result<(), AppError> {
-        // An unlinked account wakes no one (mdk#2628 D67). Triggers go out
-        // through the adapter's anonymous publisher, which the account's
-        // publish stop does not cover.
+        // An unlinked account wakes no one (mdk#2628 D67).
         if self.device_unlinked {
             return Err(AppError::AccountHome(
                 marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
@@ -2298,11 +2311,6 @@ impl AppClient {
         if by_server.is_empty() {
             return Ok(());
         }
-        let signer = self.app.account_signer_for_summary(&account)?;
-        let nostr_signer = signer.as_nostr_signer();
-        let fallback = self
-            .app
-            .relay_client_for_account_id(&account.account_id_hex, nostr_signer);
         let mut first_error = None;
         for (server_pubkey_hex, records) in by_server {
             let endpoints = self.notification_trigger_target_relays(
@@ -2328,7 +2336,6 @@ impl AppClient {
             let chunks = notifications::padded_notification_trigger_chunks(&encrypted_tokens);
             if let Some(err) = self
                 .publish_trigger_chunks_for_server(
-                    fallback.as_ref(),
                     &server_pubkey_hex,
                     &endpoints,
                     chunks,
@@ -2344,7 +2351,6 @@ impl AppClient {
 
     async fn publish_trigger_chunks_for_server(
         &self,
-        fallback: &dyn transport_nostr_adapter::NostrRelayClient,
         server_pubkey_hex: &str,
         endpoints: &[TransportEndpoint],
         mut chunks: impl Iterator<Item = Vec<Vec<u8>>>,
@@ -2376,14 +2382,7 @@ impl AppClient {
                         "trigger",
                         crate::ProductUnit::Attempt,
                     );
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "callers refuse an unlinked account above"
-                    )]
-                    let result = self
-                        .adapter
-                        .publish_signed_event(fallback, endpoints, &event, 1)
-                        .await;
+                    let result = self.publish_anonymous_gift_wrap(endpoints, &event).await;
                     if let Some(observation) = observation {
                         observation.finish(if result.is_ok() {
                             "confirmed"
@@ -2391,7 +2390,7 @@ impl AppClient {
                             "failure"
                         });
                     }
-                    result.map(|_| ()).map_err(AppError::Transport)
+                    result.map(|_| ())
                 });
             }
             let Some(result) = publishes.next().await else {
