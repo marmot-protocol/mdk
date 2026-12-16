@@ -2246,6 +2246,7 @@ mod tests {
                         group_flag,
                         reply_to,
                         args,
+                        ..
                     },
             }
             | Command::Messages {
@@ -2254,10 +2255,37 @@ mod tests {
                         group_flag,
                         reply_to,
                         args,
+                        ..
                     },
             } => (group_flag, reply_to, args),
             other => panic!("expected a message send command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn message_send_client_token_is_a_flag_only_before_the_text() {
+        let client_token = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(argv.iter().copied()).expect("send args parse");
+            match cli.command {
+                Command::Messages {
+                    command:
+                        crate::MessageCommand::Send {
+                            client_token, args, ..
+                        },
+                } => (client_token, args),
+                other => panic!("expected a message send command, got {other:?}"),
+            }
+        };
+        let send = ["wn", "messages", "send", "--group", "GROUP"];
+        let (token, args) =
+            client_token(&[&send[..], &["--client-token", "alert-1", "hi"]].concat());
+        assert_eq!(token.as_deref(), Some("alert-1"));
+        assert_eq!(args, ["hi"]);
+        // After the text the flag is text, which the send then refuses.
+        let (token, args) =
+            client_token(&[&send[..], &["hi", "--client-token", "alert-1"]].concat());
+        assert_eq!(token, None);
+        assert_eq!(args, ["hi", "--client-token", "alert-1"]);
     }
 
     #[test]

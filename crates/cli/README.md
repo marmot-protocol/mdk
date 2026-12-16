@@ -448,6 +448,8 @@ is normally empty. `groups redeliver-welcome <message-id-hex>` re-publishes one 
 wn --account <npub-or-hex> messages send <group-hex> "hello"
 wn --account <npub-or-hex> messages send --group <group-hex> "--text that starts with a dash"
 wn --account <npub-or-hex> messages send --group <group-hex> --reply-to <message-id> "replying to you"
+wn --account <npub-or-hex> messages send --group <group-hex> --client-token <token> "sent at most once"
+wn --account <npub-or-hex> messages send-status <group-hex> <token>
 wn --account <npub-or-hex> messages list
 wn --account <npub-or-hex> messages list <group-hex> --limit 20
 wn --account <npub-or-hex> messages list <group-hex> --before <unix-seconds> --before-message-id <event-id>
@@ -479,6 +481,28 @@ message text is parsed hyphen-tolerantly, so a `--reply-to` (or `--reply-to=<id>
 as literal text. The CLI rejects that mis-ordering with `reply_to_after_message_text` instead of sending it. As a
 consequence, message text containing a bare `--reply-to` or `--reply-to=<id>` token anywhere (for example
 `hello --reply-to friend`) cannot be sent this way.
+
+**Sending at most once.** A script that cannot tell whether its send went out (a timeout, a crash, a lost reply) can
+repeat it safely with `messages send --client-token <token>`: the token (1 to 128 bytes, the caller's choice) names
+the send within its group, and the same token with the same text and reply target is the same send, whichever process
+repeats it and however much later. MDK keeps the send before the command answers and goes on publishing it after a
+restart. The same token with other text or another reply target fails with `invalid_app_message_payload` and sends
+nothing. Like `--reply-to`, the flag goes before the text with `--group`; placed after the text it is refused with
+`client_token_after_message_text` instead of being sent as text, so text holding a bare `--client-token` or
+`--client-token=<token>` cannot be sent this way.
+
+The response has the fields of a plain send plus `client_token`, `message_id` and `status`:
+
+- `completed`: the send went out. `published`, `message_ids` and `maintenance_disposition` are those of a plain send.
+- `queued`: after 30 seconds MDK still holds the send and has not published it. A running `wnd`, or the same command
+  again, goes on with it. `published` is 0, `message_ids` is empty and `maintenance_disposition` is `null`.
+- `engine_owned`: MDK's delivery queue has taken the send and delivers it, but the process that handed it over did not
+  live to record the result, and none will be recorded. Do not send it again under a new token. The other fields are
+  as for `queued`.
+
+A send MDK refused fails with `send_rejected`, on every repeat too; the reason is not kept, and the text needs a new
+token. `messages send-status <group-hex> <token>` reads the same fields without sending anything. Its `status` is
+also `rejected` (with `message_id` `null`), or `unknown` for a token the group has not seen.
 
 **Reactions.** `messages react` is idempotent for an already-active reaction and reports `published=0`; the emoji
 defaults to `+`. `messages unreact` removes all of the account's active reactions from the target in one deletion
