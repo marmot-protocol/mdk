@@ -10,7 +10,7 @@ UniFFI bindings (MarmotKit) for the Marmot app runtime. For integration concepts
 - `src/conversions/`: `…Ffi` records/enums and their conversions from `marmot-app` types, one module per family.
 - `src/subscriptions.rs`, `src/subscriptions/`: subscription objects and screen-window handles.
 - `src/markdown.rs` (Markdown display DTOs), `src/secret_store.rs` and
-  `src/external_signer.rs` (host callback traits), `src/bin/uniffi-bindgen.rs` (binding generator; it rewrites
+  `src/external_signer.rs` (host callback traits), `bindgen/src/bin/uniffi-bindgen.rs` (binding generator; it rewrites
   UniFFI's Swift async helper so throwing calls forward task cancellation, and fails generation if that helper
   changes). `swift-support/CancellableSubscriptions.swift` adds throwing receives for the non-throwing ones;
   `src/swift_awaits_completion.rs` lists the `survives_cancellation` exports Swift still awaits to completion.
@@ -47,7 +47,7 @@ Expose `marmot-app` behavior through bindings, following [MDK's host boundary](.
   to the release profile, Rust toolchain or measurement methodology must dispatch
   and link completed comparative evidence before merge.
 - Build scripts retain complete no-argument builds and expose generation/native/assembly phases for release CI.
-  Native and generator features must match in every phase. Never pass test-policy timing overrides.
+  Native and host library features must match in every phase. Never pass test-policy timing overrides.
   Keep `test-build-phases.py` covering phase isolation, required assembly inputs and deployment/strip behavior.
   Shared Swift generation feeds both Apple assemblers; transfer phase inputs only from the same workflow run.
 - Own the host Swift/Kotlin DTO round-trip checks: `chat-projections-smoke.sh`, `options-smoke.sh`,

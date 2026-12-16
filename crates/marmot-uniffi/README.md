@@ -2530,7 +2530,7 @@ The generated Swift file is platform-independent: `output/MarmotKit.swift` and `
 same UniFFI surface, and releases publish it once. The Kotlin binding is generated from the same host library metadata,
 so it exposes the same `Marmot` object, subscription objects, records, enums, and error variants.
 
-Generate Swift with this crate's `uniffi-bindgen`: it rewrites UniFFI's async helper so throwing calls forward task
+Generate Swift with `uniffi-bindgen` from `cargo build --locked -p marmot-uniffi-bindgen`: it rewrites UniFFI's async helper so throwing calls forward task
 cancellation, which UniFFI's own generator does not. Its output still lacks the Swift cancellation adapters. Use the
 packaged `MarmotKit.swift`, or concatenate the generated Swift and the matching support source into one file.
 Run `bash crates/marmot-uniffi/subscription-cancellation-smoke.sh` to exercise Swift cancellation against
