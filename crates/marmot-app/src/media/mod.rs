@@ -18,6 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use transport_nostr_peeler::MarmotNostrSigner;
 
+use crate::image_inspect::ImageFormat;
 use crate::{AppError, ChatListAttachmentKind, SendSummary};
 use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
@@ -276,17 +277,17 @@ pub(crate) async fn upload_profile_image_with_policy(
     let media_type = canonicalize_marmot_media_type(media_type)
         .map_err(|_| AppError::BlobStore("profile image has an invalid media type".into()))?;
     let (expected_format, extension) = match media_type.as_str() {
-        "image/jpeg" | "image/jpg" => (image::ImageFormat::Jpeg, ".jpg"),
-        "image/png" => (image::ImageFormat::Png, ".png"),
-        "image/webp" => (image::ImageFormat::WebP, ".webp"),
-        "image/gif" => (image::ImageFormat::Gif, ".gif"),
+        "image/jpeg" | "image/jpg" => (ImageFormat::Jpeg, ".jpg"),
+        "image/png" => (ImageFormat::Png, ".png"),
+        "image/webp" => (ImageFormat::WebP, ".webp"),
+        "image/gif" => (ImageFormat::Gif, ".gif"),
         _ => {
             return Err(AppError::BlobStore(
                 "profile image must be JPEG, PNG, WebP, or GIF".into(),
             ));
         }
     };
-    if image::guess_format(image).ok() != Some(expected_format) {
+    if ImageFormat::detect(image) != Some(expected_format) {
         return Err(AppError::BlobStore(
             "profile image bytes do not match the declared media type".into(),
         ));

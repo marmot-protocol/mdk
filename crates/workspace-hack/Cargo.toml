@@ -60,7 +60,6 @@ k256 = { version = "0.14", default-features = false, features = ["ecdh", "schnor
 libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["default-no-std"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
-miniz_oxide = { version = "0.8", features = ["simd"] }
 ml-dsa = { version = "0.1", features = ["zeroize"] }
 module-lattice = { version = "0.2", default-features = false, features = ["alloc", "ctutils", "zeroize"] }
 nostr-246d23c3039e19de = { package = "nostr", git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["nip46", "nip49", "nip59", "os-rng", "std"] }
@@ -92,7 +91,6 @@ serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["alloc", "float_roundtrip", "unbounded_depth"] }
 sha2 = { version = "0.11" }
 shake = { version = "0.1", default-features = false, features = ["zeroize"] }
-simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_generics"] }
 sponge-cursor = { version = "0.1", default-features = false, features = ["zeroize"] }
 subtle = { version = "2", default-features = false, features = ["const-generics", "i128"] }

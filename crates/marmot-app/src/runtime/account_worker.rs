@@ -14658,8 +14658,6 @@ mod tests {
     // Pauses the clock, which needs the current-thread runtime.
     #[tokio::test(flavor = "current_thread")]
     async fn full_media_capacity_queues() {
-        use image::ImageEncoder as _;
-
         let admission = Arc::new(Semaphore::new(super::super::MEDIA_COMMAND_QUEUE_LIMIT));
         let dir = tempfile::tempdir().unwrap();
         let account = AccountHome::open(dir.path())
@@ -14668,12 +14666,9 @@ mod tests {
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
         let client = app.client("alice").await.unwrap();
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-            .unwrap();
+        let png = include_bytes!("../../tests/fixtures/images/1x1.png");
         let staged = client
-            .stage_prepared_initial_group_image(&png, "image/png")
+            .stage_prepared_initial_group_image(png, "image/png")
             .unwrap();
         client
             .finish_initial_group_image_upload(&staged.upload_id, &Ok(()))
@@ -14947,8 +14942,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prepared_group_image_upload_failure_is_durable_and_returned_as_error() {
-        use image::ImageEncoder as _;
-
         let dir = tempfile::tempdir().unwrap();
         AccountHome::open(dir.path())
             .create_account("alice")
@@ -14956,12 +14949,9 @@ mod tests {
         let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
         let mut client = app.client("alice").await.unwrap();
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut png)
-            .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-            .unwrap();
+        let png = include_bytes!("../../tests/fixtures/images/1x1.png");
         let staged = client
-            .stage_prepared_initial_group_image(&png, "image/png")
+            .stage_prepared_initial_group_image(png, "image/png")
             .unwrap();
 
         let (media_http, _completions) = media_http_context(1);
