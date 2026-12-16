@@ -1367,12 +1367,16 @@ async fn a_deferred_worker_attributes_an_accepted_sibling_departure() {
         persisted_groups.len()
             <= crate::runtime::account_worker::STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST
     );
+    let epoch_before = store.get_group(&chat).unwrap().epoch.0;
     let db = account_database(&phone.app);
     db.execute_batch(&format!(
         "CREATE TRIGGER hold_departure_confirmation BEFORE INSERT ON cgka_groups
-         WHEN NEW.id = x'{}' AND instr(CAST(NEW.record AS TEXT), 'self_removed_sibling_slots') > 0
+         WHEN NEW.id = x'{}'
+          AND NEW.epoch > {}
+          AND EXISTS(SELECT 1 FROM cgka_outbound_fanout WHERE group_id = NEW.id)
          BEGIN SELECT RAISE(FAIL, 'accepted departure confirmation held'); END;",
         hex::encode(chat.as_slice()),
+        epoch_before,
     ))
     .unwrap();
     let cursor = relay.published_events.lock().unwrap().len();

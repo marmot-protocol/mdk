@@ -9,6 +9,7 @@ use crate::base::connection::CachedSql;
 use crate::deserialize;
 use crate::protocol::openmls_storage::mls_group_key;
 use crate::protocol::storage::messages::put_message_on_connection;
+use crate::protocol::storage::record_codec::encode_group;
 use crate::{
     SqliteAccountStorage, SqliteResultExt, base::codec::SensitiveBytes,
     base::connection::retry_on_busy, created_at_to_i64, epoch_to_i64, serialize,
@@ -194,6 +195,7 @@ pub(super) fn restore_group_state(
 }
 
 fn group(conn: &rusqlite::Connection, group_id: &GroupId, group: &Group) -> StorageResult<()> {
+    let encoded = encode_group(group)?;
     conn.execute_cached(
         "INSERT INTO cgka_groups (id, epoch, record)
              VALUES (?1, ?2, ?3)
@@ -203,7 +205,7 @@ fn group(conn: &rusqlite::Connection, group_id: &GroupId, group: &Group) -> Stor
         params![
             group_id.as_slice(),
             epoch_to_i64(group.epoch)?,
-            serialize(group)?
+            encoded.as_slice()
         ],
     )
     .storage()?;

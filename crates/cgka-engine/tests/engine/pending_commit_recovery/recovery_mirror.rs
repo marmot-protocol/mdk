@@ -53,7 +53,7 @@ fn durable_state(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    let group: Group = serde_json::from_slice(&record).unwrap();
+    let group: Group = storage_sqlite::decode_group_record(&record).unwrap();
     assert_eq!(group.epoch, EpochId(epoch_column.try_into().unwrap()));
     assert_eq!(storage.get_group(group_id).unwrap(), group);
     let (state, payload): (i64, Vec<u8>) = observer

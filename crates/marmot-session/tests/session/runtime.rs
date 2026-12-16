@@ -6456,6 +6456,10 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
         )),
         "carol's exposed Welcome retained its delivered fanout state"
     );
+    assert!(
+        carol_fanout.exact_message.payload.is_empty() && carol_fanout.pow_message.is_none(),
+        "carol's settled Welcome fanout compacted its payload bytes"
+    );
     let bob_fanout = runtime
         .session()
         .transport_fanout(&bob_welcome_id)
@@ -6470,11 +6474,14 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
     );
 
     // Across a restart only bob's Welcome remains an outstanding delivery
-    // obligation; carol's already-delivered Welcome is not republished.
+    // obligation; carol's already-delivered Welcome is not republished, and
+    // passing it again through `publish_welcome_messages_with_audit_context`
+    // returns idempotently without re-sending or erroring on compacted payload.
     drop(runtime);
-    let restarted = AccountDeviceRuntime::new(
+    let restarted_adapter = RecordingAdapter::default();
+    let mut restarted = AccountDeviceRuntime::new(
         current_session(&alice_path, &key, b"alice-finish"),
-        RecordingAdapter::default(),
+        restarted_adapter.clone(),
         policy,
         RecordingKeyPackages::default(),
     );
@@ -6482,6 +6489,23 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
     assert_eq!(outstanding.len(), 1);
     assert_eq!(outstanding[0].0, prepared.group_id);
     assert_eq!(outstanding[0].1.id, bob_welcome_id);
+
+    let replayed = restarted
+        .publish_welcome_messages_with_audit_context(
+            vec![welcomes[1].clone()],
+            Some(prepared.group_id.clone()),
+            marmot_forensics::AuditEventContext::default(),
+        )
+        .await
+        .expect("re-publishing a compacted settled Welcome must succeed idempotently");
+    assert!(replayed.failures.is_empty());
+    assert!(restarted_adapter.publishes().is_empty());
+    let carol_after = restarted
+        .session()
+        .transport_fanout(&carol_welcome_id)
+        .unwrap()
+        .expect("carol fanout stays persisted");
+    assert!(carol_after.exact_message.payload.is_empty());
 }
 
 #[tokio::test]

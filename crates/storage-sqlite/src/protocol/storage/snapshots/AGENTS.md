@@ -25,5 +25,4 @@ Map for SQLite group snapshots.
   secret-derived, memory-only validation values: never log or persist them. Keep `mls_write_generation` semantics
   unchanged for loaded MLS objects. Fingerprint regression tests live in the parent `snapshots.rs` test module.
 - Snapshot release is idempotent only where the caller explicitly handles `SnapshotMissing`.
-- New rollback snapshots and group-state checkpoints use the `MDKS` v2 envelope; untagged legacy JSON remains
-  readable, while tagged unknown versions fail closed.
+- New rollback snapshots and group-state checkpoints use the `MDKS` v3 envelope (binary `MDKGR` v1 group record); `MDKS` v2 and untagged legacy JSON remain readable, while tagged unknown versions fail closed.

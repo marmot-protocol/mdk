@@ -21,6 +21,7 @@ pub(crate) mod messages;
 mod outbound;
 pub(crate) mod private_key_packages;
 pub(crate) mod ratchet_tree_custody;
+pub(crate) mod record_codec;
 pub(crate) mod reinit_lineage;
 mod roster_tag_keys;
 mod sibling_adds;

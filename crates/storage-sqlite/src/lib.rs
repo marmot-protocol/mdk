@@ -211,6 +211,12 @@ pub use base::connection::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use base::connection::{SnapshotFault, relax_storage_for_test_process};
+#[cfg(any(test, feature = "test-support"))]
+pub fn decode_group_record(
+    bytes: &[u8],
+) -> cgka_traits::storage::StorageResult<cgka_traits::group::Group> {
+    protocol::storage::record_codec::decode_group(bytes)
+}
 pub use cross::group_state::{StoredAccountGroupState, StoredReInitSuccessorWait};
 #[cfg(any(test, feature = "test-support"))]
 pub use cross::group_writes::expect_uncounted_writes_for_test;

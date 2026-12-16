@@ -357,6 +357,27 @@ impl SqliteAccountStorage {
 
 impl MessageStorage for SqliteAccountStorage {
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
+        let maybe_completed_welcome = record.state == MessageState::Processed
+            && matches!(
+                StoredMessagePayload::decode(&record.payload),
+                Ok(StoredMessagePayload::OutboundWelcome { .. })
+            );
+        if maybe_completed_welcome {
+            let write = || {
+                self.connection.with_transaction(|| {
+                    let conn = self.lock()?;
+                    put_message_on_connection(&conn, None, record)?;
+                    super::maintenance::compact_completed_welcome_fanout_on_connection(
+                        &conn, &record.id,
+                    )
+                })
+            };
+            return if self.connection.is_current_thread_transaction_owner() {
+                write()
+            } else {
+                retry_on_busy(write)
+            };
+        }
         let write = || {
             let conn = self.lock()?;
             put_message_on_connection(&conn, None, record)
@@ -1358,28 +1379,36 @@ fn update_message_state_on_connection(
     id: &MessageId,
     new_state: MessageState,
 ) -> StorageResult<()> {
-    let storage_format: i64 = conn
+    let (storage_format, openmls_content): (i64, i64) = conn
         .query_row_cached(
-            "SELECT storage_format FROM cgka_messages WHERE id = ?1",
+            "SELECT storage_format, openmls_content FROM cgka_messages WHERE id = ?1",
             params![id.as_slice()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .storage()?
         .ok_or(StorageError::NotFound)?;
-    let changed = if storage_format == NORMALIZED_MESSAGE_STORAGE_FORMAT {
-        conn.execute_cached(
-            "UPDATE cgka_messages
-             SET state = ?1,
-                 deferred_peel = CASE WHEN ?1 = ?2 THEN deferred_peel ELSE NULL END
-             WHERE id = ?3",
-            params![
-                message_state_to_i64(new_state),
-                message_state_to_i64(MessageState::PeelDeferred),
-                id.as_slice(),
-            ],
+    let (changed, maybe_welcome) = if storage_format == NORMALIZED_MESSAGE_STORAGE_FORMAT {
+        let changed = conn
+            .execute_cached(
+                "UPDATE cgka_messages
+                 SET state = ?1,
+                     deferred_peel = CASE WHEN ?1 = ?2 THEN deferred_peel ELSE NULL END
+                 WHERE id = ?3",
+                params![
+                    message_state_to_i64(new_state),
+                    message_state_to_i64(MessageState::PeelDeferred),
+                    id.as_slice(),
+                ],
+            )
+            .storage()?;
+        (
+            changed,
+            matches!(
+                openmls_content,
+                OPENMLS_CONTENT_NONE | OPENMLS_CONTENT_PENDING
+            ),
         )
-        .storage()?
     } else if storage_format == 1 {
         let columns = conn
             .query_row_cached(
@@ -1393,8 +1422,9 @@ fn update_message_state_on_connection(
         if new_state != MessageState::PeelDeferred {
             record.deferred_peel = None;
         }
+        let maybe_welcome = openmls_content_columns(&record.payload).0 == OPENMLS_CONTENT_NONE;
         put_message_on_connection(conn, None, &record)?;
-        1
+        (1, maybe_welcome)
     } else {
         return Err(StorageError::Serialization(format!(
             "unsupported message storage format {storage_format}"
@@ -1402,6 +1432,9 @@ fn update_message_state_on_connection(
     };
     if changed == 0 {
         return Err(StorageError::NotFound);
+    }
+    if new_state == MessageState::Processed && maybe_welcome {
+        super::maintenance::compact_completed_welcome_fanout_on_connection(conn, id)?;
     }
     Ok(())
 }

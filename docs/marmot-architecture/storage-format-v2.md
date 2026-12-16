@@ -292,23 +292,25 @@ The decoder falls back from a missing `MDKMP` magic to the previous tagged JSON
 envelope and then the oldest bare-`TransportMessage` JSON shape. A value that
 starts with `MDKMP` never falls back after a binary decoding failure.
 
-## Snapshot v2
+## Snapshot v2 and v3
 
 Retained-anchor snapshots no longer copy the message ledger or queued outbound
 work. Their 32-invitee capture cost measured roughly 1.23 ms. Full rollback
 snapshots still include the live message ledger and measured roughly 11.0 ms,
 so that path justified a binary format.
 
-Snapshot and group-state checkpoint v2 start with `MDKS` and network-order
-`uint16` version `2`. A full rollback snapshot then contains length-delimited
-group JSON, normalized message rows, queued outbound rows, a retired
-member-capability list (written empty since migration 0121, skipped on read),
-optional convergence-policy and validation bytes, and raw OpenMLS key/value
-rows. A state-scoped snapshot intentionally marks the message and queue fields
-absent, so restoring it leaves the live message ledger, pending application
-events, and outbound queue untouched. A branch-addressed checkpoint is also
-canonical-state-only and additionally omits convergence policy. Message ids,
-group ids, payloads, and OpenMLS fields remain raw bytes rather than JSON number
+Snapshot and group-state checkpoint envelopes start with `MDKS` and
+network-order `uint16` version `2` (legacy read) or `3` (current writer, gated
+by migration `0264`). A full rollback snapshot then contains length-delimited
+group bytes (`serde_json` in v2; `MDKGR` v1 binary in v3), normalized message
+rows, queued outbound rows, a retired member-capability list (written empty
+since migration 0121, skipped on read), optional convergence-policy and
+validation bytes, and raw OpenMLS key/value rows. A state-scoped snapshot
+intentionally marks the message and queue fields absent, so restoring it leaves
+the live message ledger, pending application events, and outbound queue
+untouched. A branch-addressed checkpoint is also canonical-state-only and
+additionally omits convergence policy. Message ids, group ids, payloads, group
+member credentials, and OpenMLS fields remain raw bytes rather than JSON number
 arrays. The exact encoded length is computed before allocating the zeroizing
 output buffer; the encoder cannot grow it. Temporary list bodies that can
 contain secret material also use zeroizing ownership.
@@ -326,11 +328,43 @@ legacy anchors readable without letting a rewind lose a pending application
 event or restore a row or queued intent removed after the anchor was captured.
 
 A blob without `MDKS` is decoded as the corresponding unversioned JSON v1
-snapshot or checkpoint. A blob with `MDKS` never falls back following a v2
-error. Full snapshots, state-scoped snapshots, and branch-addressed checkpoints
-use the envelope. Decoders preserve the scope distinction: checkpoints reject
-rollback-only message, queue, or convergence-policy fields rather than silently
-accepting a full snapshot as canonical-state-only.
+snapshot or checkpoint. A blob with `MDKS` never falls back following a v2 or
+v3 error. Full snapshots, state-scoped snapshots, and branch-addressed
+checkpoints use the envelope. Decoders preserve the scope distinction:
+checkpoints reject rollback-only message, queue, or convergence-policy fields
+rather than silently accepting a full snapshot as canonical-state-only.
+
+## Binary group, transport fanout, and PQ rewrap envelopes (migration 0264)
+
+Migration `0264_binary_group_fanout_records` gates the new binary envelopes and
+adds the indexed `cgka_outbound_fanout_pending_welcomes` child table (backfilled
+once from existing `cgka_outbound_fanout` rows). Existing JSON rows remain
+readable on upgrade with zero rewrite, while builds capped at schema 263 refuse
+databases opened by this writer through `reject_unknown_future_migrations`.
+
+- **`MDKGR` v1 (`b"MDKGR\0\x01"`, `cgka_groups.record` and `MDKS` v3 snapshots):**
+  Binary encoding of `Group` using the grammar above (QUIC varint lengths,
+  network-order integers, 1-byte option discriminants, raw length-delimited
+  member credentials and tombstones) in zeroizing `SensitiveBytes` buffers.
+  Legacy rows without `b"MDKGR"` decode as JSON; `b"MDKGR"` blobs fail closed
+  on unknown versions, bad discriminants, oversized counts/fields, or trailing
+  bytes.
+- **`MDKTF` v1 (`b"MDKTF\0\x01"`, `cgka_transport_fanout.record`):** Binary
+  encoding of `DurableTransportFanout` storing `exact_message.payload` and
+  `pow_message` as raw length-delimited bytes. Legacy rows without `b"MDKTF"`
+  decode as JSON; `b"MDKTF"` blobs fail closed. Once a Welcome fanout is
+  genuinely terminal (all targets `Accepted` or `PolicyProhibited`,
+  `accepted >= required_acks.max(1)`, `cgka_messages` row is format-2
+  `MessageState::Processed` `OutboundWelcome`, and no `cgka_outbound_fanout`
+  row still references it in `pending_post_confirmation_welcomes`), writers
+  atomically compact `exact_message.payload` to empty and `pow_message` to
+  `None` while preserving delivery metadata until retention expiry, and strip
+  dead `rewrap_material` from the settled `cgka_messages` row.
+- **`MDKPQRW` v1 (`b"MDKPQRW\0\x01"`, `PqWelcomeRewrapMaterial` inside
+  `StoredMessagePayload::{OutboundWelcome, StagedInviteWelcome}.rewrap_material`):**
+  Binary encoding storing `mls_welcome` and PQ wrap key material as raw bytes
+  instead of JSON decimal arrays, with transparent legacy JSON fallback and
+  fail-closed validation on `b"MDKPQRW"` headers.
 
 ## Decision evidence
 
@@ -396,7 +430,8 @@ tests cover:
 | current database to current runner capped at migration 46 | Typed refusal occurs before application-table access; migration rows remain unchanged |
 | process killed during migration 47 | Transaction rolls back the table replacement; reopen migrates once and preserves every row |
 | process killed during promotion | The complete batch rolls back; reopen and retry converge without duplicate or lost rows |
-| v1/v2 snapshot and checkpoint blobs | Legacy JSON restore tests and v2 golden-byte/round-trip tests preserve scope and semantics |
+| v1/v2/v3 snapshot and checkpoint blobs | Legacy JSON restore tests plus pinned v2 and v3 golden-byte/round-trip tests preserve scope and semantics |
+| schema 264 binary records to schema-263 runner | Typed `UnsupportedSchemaVersion` refusal occurs before application-table access; `MDKGR` rows and migration ledger remain unchanged |
 
 Run the complete compatibility suite with `cargo test -p storage-sqlite`.
 
