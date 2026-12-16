@@ -233,7 +233,7 @@ impl MarmotAppRuntime {
                     identity_started.elapsed(),
                     identity_result.is_ok(),
                 );
-                let (account, _) = identity_result?;
+                let account = identity_result?;
                 if self
                     .accounts
                     .app

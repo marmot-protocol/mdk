@@ -7348,6 +7348,131 @@ async fn chat_preview_retention_only_change_wakes_subscribers() {
     assert!(rx.try_recv().is_err());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rollback_keeps_account_and_artifacts_after_publication_intent() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let runtime = app.runtime();
+    let accounts = runtime.accounts();
+    let home = app.account_home();
+    let keys = nostr::prelude::Keys::generate();
+    let imported = home
+        .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
+        .unwrap();
+    let account = imported.account();
+    assert!(app.mark_key_package_cutover_replacement_pending(&account.label));
+
+    // The failing attempt observed local-only setup before another attempt
+    // recorded publication intent. Neither attempt needs to contact a relay.
+    assert_eq!(
+        home.account_setup_state(&account.label)
+            .unwrap()
+            .unwrap()
+            .phase,
+        AccountSetupPhase::LocalStateCreated
+    );
+    accounts
+        .mark_bootstrap_publication_started(&account.label)
+        .unwrap();
+    let failure =
+        accounts.rollback_import_after_setup_failure::<()>(account, AppError::MissingDefaultRelays);
+    runtime.shutdown().await;
+
+    assert!(matches!(failure, Err(AppError::MissingDefaultRelays)));
+    assert!(app.key_package_cutover_replacement_pending(&account.label));
+    let reopened = AccountHome::open(root.path());
+    assert_eq!(reopened.account(&account.label).unwrap(), *account);
+    assert_eq!(
+        reopened
+            .account_setup_state(&account.label)
+            .unwrap()
+            .unwrap()
+            .phase,
+        AccountSetupPhase::BootstrapPublicationStarted
+    );
+    assert_eq!(
+        reopened
+            .load_signing_keys(&account.label)
+            .unwrap()
+            .public_key(),
+        keys.public_key()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rollback_removes_unpublished_account_and_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let runtime = app.runtime();
+    let account = app.account_home().create_nostr_account_for_setup().unwrap();
+    assert!(app.mark_key_package_cutover_replacement_pending(&account.label));
+
+    let failure = runtime
+        .accounts()
+        .rollback_import_after_setup_failure::<()>(&account, AppError::MissingDefaultRelays);
+    runtime.shutdown().await;
+
+    assert!(matches!(failure, Err(AppError::MissingDefaultRelays)));
+    assert!(!app.key_package_cutover_replacement_pending(&account.label));
+    assert!(matches!(
+        AccountHome::open(root.path()).account(&account.label),
+        Err(AccountHomeError::UnknownAccount(label)) if label == account.label
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_rollback_waiting_for_readiness_does_not_block_external_storage_open() {
+    use std::sync::mpsc::channel;
+
+    let root = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(root.path(), vec![]);
+    let runtime = app.runtime();
+    let accounts = runtime.accounts();
+    let home = app.account_home();
+    let account = home.create_nostr_account_for_setup().unwrap();
+    let external = home
+        .add_external_signer_account(&nostr::prelude::Keys::generate().public_key().to_hex())
+        .unwrap();
+
+    let (opened_while_ready_held, rollback) = std::thread::scope(|scope| {
+        let ready = app.inner.account_state_ready.lock().unwrap();
+        let (requested, wait_requested) = channel();
+        let rollback = scope.spawn(|| {
+            crate::ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.set(Some(requested));
+            accounts
+                .rollback_import_after_setup_failure::<()>(&account, AppError::MissingDefaultRelays)
+        });
+        wait_requested.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Simulate ensure_account_state's lock order by holding readiness
+        // while storage opens for a different label. Release readiness even
+        // if the open times out so both threads can be joined.
+        let (opened, wait_opened) = channel();
+        let opening = &app;
+        let storage = scope.spawn(move || {
+            let _ = opened.send(opening.account_storage(&external.label));
+        });
+        let result = wait_opened.recv_timeout(Duration::from_secs(5));
+        drop(ready);
+        storage.join().unwrap();
+        (result, rollback.join().unwrap())
+    });
+    runtime.shutdown().await;
+
+    assert!(
+        opened_while_ready_held
+            .expect("external storage open waited on rollback while rollback waited on readiness")
+            .unwrap()
+            .was_created_empty()
+            .unwrap()
+    );
+    assert!(matches!(rollback, Err(AppError::MissingDefaultRelays)));
+    assert!(matches!(
+        home.account(&account.label),
+        Err(AccountHomeError::UnknownAccount(label)) if label == account.label
+    ));
+}
+
 #[test]
 fn generated_setup_profile_adopts_a_selected_profile_only_before_local_readiness() {
     let account_id_hex = "11".repeat(32);

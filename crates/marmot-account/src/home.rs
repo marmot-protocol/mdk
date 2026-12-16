@@ -299,7 +299,6 @@ pub enum ExternalSecretMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NostrAccountImport {
     account: AccountSummary,
-    reused_account_id_credential: bool,
 }
 
 /// Durable provenance and progress for an account setup that has not committed.
@@ -583,7 +582,7 @@ impl AccountHome {
         if self.account_record_path(&account.label).exists() {
             return Err(AccountHomeError::AccountExists(account.label));
         }
-        self.begin_account_setup_with(
+        self.begin_account_setup_locked(
             &account,
             false,
             AccountSetupKind::GeneratedIdentity,
@@ -802,10 +801,7 @@ impl AccountHome {
             if stored_keys.public_key() != keys.public_key() {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
-            return Ok(NostrAccountImport {
-                account,
-                reused_account_id_credential: setup.reused_account_id_credential,
-            });
+            return Ok(NostrAccountImport { account });
         }
         let account = AccountSummary {
             label: account_id_hex.clone(),
@@ -831,10 +827,7 @@ impl AccountHome {
                 Err(err) => return Err(err),
             }
             self.write_account_record(&account)?;
-            return Ok(NostrAccountImport {
-                account,
-                reused_account_id_credential: setup.reused_account_id_credential,
-            });
+            return Ok(NostrAccountImport { account });
         }
         if self.secret_store.has_secret_for_label(&account.label)? {
             return Err(AccountHomeError::AccountExists(account.label));
@@ -873,10 +866,7 @@ impl AccountHome {
             return Err(err);
         }
 
-        Ok(NostrAccountImport {
-            account,
-            reused_account_id_credential,
-        })
+        Ok(NostrAccountImport { account })
     }
 
     /// Create the durable setup journal for a newly-created account.
@@ -894,6 +884,17 @@ impl AccountHome {
     }
 
     pub fn begin_account_setup_with(
+        &self,
+        account: &AccountSummary,
+        reused_account_id_credential: bool,
+        kind: AccountSetupKind,
+        phase: AccountSetupPhase,
+    ) -> AccountHomeResult<AccountSetupState> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.begin_account_setup_locked(account, reused_account_id_credential, kind, phase)
+    }
+
+    fn begin_account_setup_locked(
         &self,
         account: &AccountSummary,
         reused_account_id_credential: bool,
@@ -933,8 +934,9 @@ impl AccountHome {
         account_ref: &str,
         phase: AccountSetupPhase,
     ) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
         let account = self.account(account_ref)?;
-        let Some(mut state) = self.account_setup_state(&account.label)? else {
+        let Some(mut state) = self.raw_account_setup_state(&account.label)? else {
             return Err(AccountHomeError::AccountSetupStateMissing);
         };
         if state.account_id_hex != account.account_id_hex {
@@ -954,6 +956,7 @@ impl AccountHome {
     }
 
     pub fn complete_account_setup(&self, account_ref: &str) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
         let account = self.account(account_ref)?;
         for path in [
             self.account_setup_state_path(&account.label),
@@ -976,6 +979,7 @@ impl AccountHome {
         account_ref: &str,
         bytes: &[u8],
     ) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
         let account = self.account(account_ref)?;
         if self.raw_account_setup_state(&account.label)?.is_none() {
             return Err(AccountHomeError::AccountSetupStateMissing);
@@ -1949,21 +1953,53 @@ impl AccountHome {
         self.remove_account_inner(account_ref, None, false)
     }
 
-    /// Roll back a runtime setup import using the provenance captured when the
-    /// account record was created.
+    /// Remove an unchanged, signed-in account whose setup is still in
+    /// `LocalStateCreated`. Keep any signing credential recovered from the
+    /// vault during setup.
     ///
-    /// If the import recovered an account-id-keyed credential, the filesystem
-    /// account state is removed while that pre-existing credential is retained.
-    /// Newly created credentials are removed with the account as usual.
+    /// `before_remove` runs only for an eligible account, under the same lock
+    /// as phase writes. Acquire any app locks that can lead back to an
+    /// account-home mutation before calling this method, not inside the hook.
+    pub fn rollback_account_setup<E>(
+        &self,
+        expected: &AccountSummary,
+        before_remove: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<AccountHomeError>,
+    {
+        if expected.signed_out {
+            return Ok(());
+        }
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let account = match self.account(&expected.label) {
+            Ok(account) if &account == expected => account,
+            Ok(_) | Err(AccountHomeError::UnknownAccount(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(setup) = self.raw_account_setup_state(&account.label)? else {
+            return Ok(());
+        };
+        if setup.account_id_hex != account.account_id_hex {
+            return Err(AccountHomeError::AccountIdMismatch.into());
+        }
+        if setup.phase != AccountSetupPhase::LocalStateCreated {
+            return Ok(());
+        }
+
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
+        before_remove()?;
+        self.remove_account_locked(account, setup.reused_account_id_credential)
+            .map_err(E::from)
+    }
+
+    /// Roll back an unpublished import, keeping any signing credential
+    /// recovered from the vault during import.
     pub fn rollback_nostr_account_import(
         &self,
         imported: &NostrAccountImport,
     ) -> AccountHomeResult<()> {
-        self.remove_account_inner(
-            &imported.account.label,
-            Some(&imported.account),
-            imported.reused_account_id_credential,
-        )
+        self.rollback_account_setup(imported.account(), || Ok(()))
     }
 
     fn remove_account_inner(
@@ -1986,6 +2022,14 @@ impl AccountHome {
         if expected.is_some_and(|expected| expected != &account) {
             return Err(AccountHomeError::AccountExists(account.label));
         }
+        self.remove_account_locked(account, preserve_account_id_credential)
+    }
+
+    fn remove_account_locked(
+        &self,
+        account: AccountSummary,
+        preserve_account_id_credential: bool,
+    ) -> AccountHomeResult<()> {
         if preserve_account_id_credential {
             if !self
                 .secret_store

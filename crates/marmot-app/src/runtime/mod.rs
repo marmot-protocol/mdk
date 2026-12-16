@@ -17,7 +17,7 @@ use cgka_traits::{GroupId, MemberId, SecretBytes, TransportAdapterError, Transpo
 use futures::stream::{FuturesUnordered, StreamExt};
 use marmot_account::{
     AccountHome, AccountHomeError, AccountSetupKind, AccountSetupPhase, AccountSummary,
-    Nip46Removal, NostrAccountImport,
+    Nip46Removal,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
@@ -9631,7 +9631,7 @@ impl AccountManager {
                     .as_ref()
                     .map(|value| value.as_str())
                     .or(request.identity.as_deref());
-                let (mut account, private_key_import) = if let Some(identity) = identity_key {
+                let mut account = if let Some(identity) = identity_key {
                     let account_id = if crate::is_nostr_secret(identity) {
                         AccountHome::account_id_for_secret(identity)?
                     } else {
@@ -9647,7 +9647,7 @@ impl AccountManager {
                         Err(error) => return Err(error.into()),
                     }
                     match self.signed_out_account_for_identity(identity)? {
-                        Some(account) => (account, None),
+                        Some(account) => account,
                         None => self.create_nostr_account_from_setup(&request, generated)?,
                     }
                 } else {
@@ -9684,17 +9684,7 @@ impl AccountManager {
                     {
                         Ok(result) => result,
                         Err(err) => {
-                            if self.setup_failure_can_roll_back(&account, reactivating_existing)? {
-                                return self.rollback_import_after_setup_failure(
-                                    &account,
-                                    private_key_import.as_ref(),
-                                    err,
-                                );
-                            }
-                            // Once the helper records publication intent, a relay may
-                            // hold one replaceable bootstrap record. Retain the
-                            // journaled identity and retry instead of deleting it.
-                            return Err(err);
+                            return self.rollback_import_after_setup_failure(&account, err);
                         }
                     }
                 } else {
@@ -9710,14 +9700,7 @@ impl AccountManager {
                     {
                         Ok(relay_lists) => relay_lists,
                         Err(err) => {
-                            if self.setup_failure_can_roll_back(&account, reactivating_existing)? {
-                                return self.rollback_import_after_setup_failure(
-                                    &account,
-                                    private_key_import.as_ref(),
-                                    err,
-                                );
-                            }
-                            return Err(err);
+                            return self.rollback_import_after_setup_failure(&account, err);
                         }
                     };
                     (relay_lists, None)
@@ -9747,14 +9730,7 @@ impl AccountManager {
                                 AccountSetupPhase::KeyPackagePublicationStarted,
                             )
                         {
-                            if self.setup_failure_can_roll_back(&account, reactivating_existing)? {
-                                return self.rollback_import_after_setup_failure(
-                                    &account,
-                                    private_key_import.as_ref(),
-                                    err.into(),
-                                );
-                            }
-                            return Err(err.into());
+                            return self.rollback_import_after_setup_failure(&account, err.into());
                         }
                         if account.signed_out {
                             account = self
@@ -10510,21 +10486,6 @@ impl AccountManager {
         }
     }
 
-    fn setup_failure_can_roll_back(
-        &self,
-        account: &AccountSummary,
-        reactivating_existing: bool,
-    ) -> Result<bool, AppError> {
-        if reactivating_existing {
-            return Ok(false);
-        }
-        Ok(self
-            .app
-            .account_home()
-            .account_setup_state(&account.label)?
-            .is_some_and(|state| state.phase == AccountSetupPhase::LocalStateCreated))
-    }
-
     async fn setup_relay_lists_for_account(
         &self,
         account: &AccountSummary,
@@ -10806,7 +10767,7 @@ impl AccountManager {
         &self,
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
-    ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
+    ) -> Result<AccountSummary, AppError> {
         let result = self.create_nostr_account_from_setup_inner(request, generated);
         self.app.inner.presentation_signals.catalog_changed();
         result
@@ -10816,11 +10777,11 @@ impl AccountManager {
         &self,
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
-    ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
+    ) -> Result<AccountSummary, AppError> {
         let account_home = self.app.account_home();
         if let Some(nsec) = request.import_nsec.as_deref() {
             let imported = account_home.import_nostr_account_idempotent(nsec)?;
-            return Ok((imported.account().clone(), Some(imported)));
+            return Ok(imported.account().clone());
         }
         match request.identity.as_deref() {
             Some(value) => {
@@ -10834,7 +10795,7 @@ impl AccountManager {
                     let _ = account_home.remove_account(&account.label);
                     return Err(error.into());
                 }
-                Ok((account, None))
+                Ok(account)
             }
             None => {
                 let account = match generated {
@@ -10851,7 +10812,7 @@ impl AccountManager {
                             AccountHomeError::UnknownAccount(account_id_hex.to_owned())
                         })?,
                 };
-                Ok((account, None))
+                Ok(account)
             }
         }
     }
@@ -10910,27 +10871,9 @@ impl AccountManager {
     fn rollback_import_after_setup_failure<T>(
         &self,
         account: &AccountSummary,
-        private_key_import: Option<&NostrAccountImport>,
         source: AppError,
     ) -> Result<T, AppError> {
-        let Some(imported) = private_key_import else {
-            return self.rollback_account_after_setup_failure(&account.label, source);
-        };
-
-        self.app.drop_account_caches(&account.label);
-        if let Err(rollback) = self
-            .app
-            .remove_account_key_package_artifacts(&account.label)
-        {
-            return Err(AppError::RelayDirectory(format!(
-                "failed to roll back account after setup failure: {source}; rollback error: {rollback}"
-            )));
-        }
-        match self
-            .app
-            .account_home()
-            .rollback_nostr_account_import(imported)
-        {
+        match self.app.rollback_unpublished_account_setup(account) {
             Ok(()) => Err(source),
             Err(rollback) => Err(AppError::RelayDirectory(format!(
                 "failed to roll back account after setup failure: {source}; rollback error: {rollback}"
