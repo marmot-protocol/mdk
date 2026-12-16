@@ -2164,11 +2164,16 @@ async fn run_app_runtime_account_worker(
             // `note_effects_for_read_state`, the rest a recheck.
             Ok(true) => {
                 client.mark_read_state_recheck();
+                // Native admission can open or settle a session obligation.
+                maintenance_due_dirty = true;
                 true
             }
             Ok(false) => false,
             Err(error) => {
                 client.open_read_state_unit();
+                // A failed turn may still have ingested an earlier frame in
+                // the batch and opened or settled a session obligation.
+                maintenance_due_dirty = true;
                 publish_app_runtime_account_error(
                     Emit::Quiescent(&client),
                     &events,

@@ -315,6 +315,8 @@ impl Drop for CancelTransferOnDrop {
 }
 
 pub(crate) struct EncryptedMediaUploadHttp {
+    app: MarmotApp,
+    account_label: String,
     request: crate::media::file_transfer::MediaUploadPayload,
     source_epoch: u64,
     source_epoch_identity: String,
@@ -376,6 +378,8 @@ impl EncryptedMediaUploadHttp {
             self.media.clone(),
             tasks.clone(),
         );
+        let app = self.app.clone();
+        let account_label = self.account_label.clone();
         let storage = self.storage.clone();
         let media = self.media.clone();
         let account_dir = self.account_dir.clone();
@@ -391,6 +395,8 @@ impl EncryptedMediaUploadHttp {
                         return Err(AppError::TransportClosed);
                     }
                     crate::media::outgoing::SendStaging::open_with_handles(
+                        app,
+                        account_label,
                         storage,
                         media,
                         account_dir,
@@ -7837,6 +7843,8 @@ impl AppClient {
             crate::runtime::attachment_controls::default_policy(&self.app.inner.config);
         Ok((
             EncryptedMediaUploadHttp {
+                app: self.app.clone(),
+                account_label: self.state.label.clone(),
                 request,
                 source_epoch,
                 source_epoch_identity: hex::encode(source_pin.identity),
