@@ -583,3 +583,45 @@ fn a_full_disk_refuses_staging_with_the_storage_full_error() {
         AppError::Storage(cgka_traits::StorageError::Capacity(_))
     ));
 }
+
+#[test]
+fn staging_a_host_image_file_strips_exif_and_matches_plaintext_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let jpeg =
+        crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:37.3346,-122.0090;HostFile\0");
+    let path = directory.path().join("photo.jpg");
+    std::fs::write(&path, &jpeg).unwrap();
+
+    let control = Arc::new(MediaFileTransferControl::default());
+    let mut source = HostSource::open(&path, Some(jpeg.len() as u64), control.clone()).unwrap();
+    let (plan, sanitized_len) = source.plan_sanitization().unwrap();
+    assert!(sanitized_len < jpeg.len() as u64);
+    let (file, staged_digest) =
+        stage_host_source_with_plan(&media, &catalog.stage_target(0), source, plan).unwrap();
+    assert_eq!(control.processed_bytes(), sanitized_len);
+
+    let mut staged = Vec::new();
+    media
+        .open_staged_reader(&file)
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut staged)
+        .unwrap();
+    assert_eq!(staged.len() as u64, sanitized_len);
+    for secret in [
+        b"GPS:37.3346" as &[u8],
+        b"HostFile",
+        b"SecretJpegComment",
+        b"TrailingMotionSecret",
+    ] {
+        assert!(!staged.windows(secret.len()).any(|w| w == secret));
+    }
+
+    // `HostSource::plaintext_digest` (used for client-token replay) matches the
+    // sanitized bytes staged into the media store.
+    let replay_source = HostSource::open(&path, Some(jpeg.len() as u64), Arc::default()).unwrap();
+    let (replay_len, replay_digest) = replay_source.plaintext_digest().unwrap();
+    assert_eq!(replay_len, sanitized_len);
+    assert_eq!(replay_digest, hex::encode(staged_digest));
+}

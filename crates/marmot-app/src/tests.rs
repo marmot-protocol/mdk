@@ -487,6 +487,209 @@ fn prepared_group_image_create_has_no_upload_phase_and_is_idempotent() {
 }
 
 #[test]
+fn pre_upgrade_staged_prepared_group_image_is_sanitized_and_reencrypted_on_resume_after_restart() {
+    use chacha20poly1305::aead::{Aead, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+    use sha2::{Digest, Sha256};
+
+    run_composed_app_runtime_test("prepared-group-image-pre-upgrade-exif", || async {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let open_app = || {
+            MarmotApp::with_relay_and_config(
+                dir.path(),
+                "wss://relay.example",
+                MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+            )
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
+        };
+
+        let raw_jpeg = crate::media::tests::test_jpeg_with_exif_secret(
+            6,
+            b"GPS:37.7749,-122.4194;StagedAvatar\0",
+        );
+        let old_key = [0x42_u8; 32];
+        let old_nonce = [0x24_u8; 12];
+        let old_upload_secret = [0x11_u8; 32];
+        let mut aad = b"marmot-group-image-v1\0".to_vec();
+        aad.extend_from_slice(b"image/jpeg");
+        let old_ciphertext = ChaCha20Poly1305::new_from_slice(&old_key)
+            .unwrap()
+            .encrypt(
+                Nonce::from_slice(&old_nonce),
+                Payload {
+                    msg: &raw_jpeg,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let old_hash_hex = hex::encode(Sha256::digest(&old_ciphertext));
+        let old_component = AppGroupImageComponent::new(AppGroupImageInput {
+            image_hash_hex: old_hash_hex.clone(),
+            image_key_hex: hex::encode(old_key),
+            image_nonce_hex: hex::encode(old_nonce),
+            image_upload_key_hex: hex::encode(old_upload_secret),
+            media_type: Some("image/jpeg".into()),
+        });
+        let old_component_data = hex::decode(&old_component.data_hex).unwrap();
+        let upload_id = "legacy-staged-exif-upload".to_owned();
+        let now = unix_now_seconds();
+
+        // Stage the unstripped pre-upgrade row, then drop and reopen the app.
+        {
+            let app = open_app();
+            let _client = app.client("alice").await.unwrap();
+            app.account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .stage_prepared_group_image_upload(
+                    &storage_sqlite::PreparedGroupImageUploadRecord {
+                        upload_id: upload_id.clone(),
+                        state: storage_sqlite::PreparedGroupImageUploadState::Staged,
+                        component_data: old_component_data.clone(),
+                        encrypted_blob: Some(old_ciphertext.clone()),
+                        upload_secret: Some(old_upload_secret.to_vec()),
+                        group_id_hex: None,
+                        member_outcomes_json: None,
+                        attempt_count: 0,
+                        last_error_kind: None,
+                        recorded_at: now,
+                        updated_at: now,
+                    },
+                )
+                .unwrap();
+        }
+
+        let reopened = open_app();
+        let client = reopened.client("alice").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let captured = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap();
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = buf[header_end..header_end + content_len].to_vec();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            body
+        });
+
+        let resumed = client
+            .prepare_initial_group_image_upload(&upload_id, Some(server_url.clone()), true)
+            .unwrap();
+        let crate::client::PreparedGroupImageUploadStart::Http(http) = resumed else {
+            panic!("expected pending staged record to produce HTTP upload");
+        };
+        http.run().await.unwrap();
+        let uploaded_blob = captured.await.unwrap();
+        assert_ne!(uploaded_blob, old_ciphertext);
+
+        // Persisted record must now match the freshly encrypted sanitized payload.
+        let stored = reopened
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .prepared_group_image_upload(&upload_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(stored.component_data, old_component_data);
+        assert_eq!(
+            stored.encrypted_blob.as_deref(),
+            Some(uploaded_blob.as_slice())
+        );
+        assert_ne!(
+            stored.upload_secret.as_deref(),
+            Some(old_upload_secret.as_slice())
+        );
+
+        let updated_input = AppGroupImageInput::from_component_bytes(&stored.component_data)
+            .expect("updated component bytes decode");
+        assert_ne!(updated_input.image_hash_hex, old_hash_hex);
+        assert_ne!(updated_input.image_key_hex, hex::encode(old_key));
+        assert_ne!(updated_input.image_nonce_hex, hex::encode(old_nonce));
+
+        let (decrypted, media_type) =
+            crate::media::decrypt_group_image_blob(&uploaded_blob, &updated_input)
+                .expect("sanitized staged ciphertext decrypts with updated component");
+        assert_eq!(media_type, "image/jpeg");
+        for secret in [
+            b"GPS:37.7749" as &[u8],
+            b"StagedAvatar",
+            b"SecretJpegComment",
+            b"TrailingMotionSecret",
+        ] {
+            assert!(
+                !decrypted.windows(secret.len()).any(|w| w == secret),
+                "resumed group image retained {:?}",
+                String::from_utf8_lossy(secret)
+            );
+        }
+        let canonical_orient6 =
+            b"\xFF\xE1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        assert!(
+            decrypted
+                .windows(canonical_orient6.len())
+                .any(|w| w == canonical_orient6)
+        );
+        let inspected = crate::image_inspect::inspect_image(&decrypted).unwrap();
+        assert_eq!(inspected.mime, "image/jpeg");
+        assert_eq!((inspected.width, inspected.height), (2, 1));
+
+        // Retrying after a failed network attempt reuses the already-sanitized
+        // payload without re-encrypting or changing the persisted row.
+        client
+            .finish_initial_group_image_upload(
+                &upload_id,
+                &Err(AppError::BlobStore("transient".into())),
+            )
+            .unwrap();
+        let retried = client
+            .prepare_initial_group_image_upload(&upload_id, Some(server_url), true)
+            .unwrap();
+        assert!(matches!(
+            retried,
+            crate::client::PreparedGroupImageUploadStart::Http(_)
+        ));
+        let stored_after_retry = reopened
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .prepared_group_image_upload(&upload_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_after_retry.component_data, stored.component_data);
+        assert_eq!(stored_after_retry.encrypted_blob, stored.encrypted_blob);
+        assert_eq!(stored_after_retry.upload_secret, stored.upload_secret);
+    });
+}
+
+#[test]
 fn uploaded_prepared_group_image_retry_recovers_from_engine_without_projection() {
     run_composed_app_runtime_test("prepared-group-image-engine-recovery", || async {
         let dir = tempfile::tempdir().unwrap();

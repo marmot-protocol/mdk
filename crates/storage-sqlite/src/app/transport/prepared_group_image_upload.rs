@@ -353,6 +353,46 @@ impl SqliteAppStorage {
         Ok(())
     }
 
+    /// Atomically replaces the pending component, ciphertext, and upload secret
+    /// for a `staged` or `failed` prepared group image upload (used when
+    /// sanitizing pre-upgrade staged records before resuming upload). Returns
+    /// `Ok(true)` if updated, or `Ok(false)` if absent or already uploaded/consumed.
+    pub fn replace_pending_prepared_group_image_payload(
+        &self,
+        upload_id: &str,
+        component_data: &[u8],
+        encrypted_blob: &[u8],
+        upload_secret: &[u8],
+        updated_at: u64,
+    ) -> StorageResult<bool> {
+        if upload_id.is_empty()
+            || component_data.is_empty()
+            || encrypted_blob.is_empty()
+            || upload_secret.len() != 32
+        {
+            return Err(StorageError::Serialization(
+                "prepared group image upload replacement payload is invalid".into(),
+            ));
+        }
+        let changed = self
+            .lock()?
+            .execute_cached(
+                "UPDATE app_prepared_group_image_upload
+                 SET component_data = ?2, encrypted_blob = ?3,
+                     upload_secret = ?4, updated_at = ?5
+                 WHERE upload_id = ?1 AND state IN ('staged', 'failed')",
+                params![
+                    upload_id,
+                    component_data,
+                    encrypted_blob,
+                    upload_secret,
+                    u64_to_i64(updated_at)?,
+                ],
+            )
+            .storage()?;
+        Ok(changed > 0)
+    }
+
     pub fn save_prepared_image_members(
         &self,
         upload_id: &str,
@@ -912,6 +952,110 @@ mod tests {
                 .into_iter()
                 .map(|(status, _)| status)
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn replace_pending_payload_updates_only_staged_or_failed_rows() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        app.stage_prepared_group_image_upload(&staged_record_with("staged-id".into(), 10))
+            .unwrap();
+        assert!(
+            app.replace_pending_prepared_group_image_payload(
+                "staged-id",
+                b"new-component",
+                b"new-blob",
+                &[9_u8; 32],
+                20,
+            )
+            .unwrap()
+        );
+        let updated = app
+            .prepared_group_image_upload("staged-id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.state, PreparedGroupImageUploadState::Staged);
+        assert_eq!(updated.component_data, b"new-component");
+        assert_eq!(
+            updated.encrypted_blob.as_deref(),
+            Some(b"new-blob".as_slice())
+        );
+        assert_eq!(
+            updated.upload_secret.as_deref(),
+            Some([9_u8; 32].as_slice())
+        );
+        assert_eq!(updated.updated_at, 20);
+
+        app.mark_prepared_group_image_upload_failed("staged-id", "network", 25)
+            .unwrap();
+        assert!(
+            app.replace_pending_prepared_group_image_payload(
+                "staged-id",
+                b"failed-component",
+                b"failed-blob",
+                &[8_u8; 32],
+                30,
+            )
+            .unwrap()
+        );
+        let updated_failed = app
+            .prepared_group_image_upload("staged-id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_failed.state, PreparedGroupImageUploadState::Failed);
+        assert_eq!(updated_failed.attempt_count, 1);
+        assert_eq!(updated_failed.component_data, b"failed-component");
+
+        // Uploaded, consumed, and missing rows must not be modified.
+        app.mark_prepared_group_image_upload_uploaded("staged-id", 35)
+            .unwrap();
+        assert!(
+            !app.replace_pending_prepared_group_image_payload(
+                "staged-id",
+                b"late-component",
+                b"late-blob",
+                &[7_u8; 32],
+                40,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            app.prepared_group_image_upload("staged-id")
+                .unwrap()
+                .unwrap()
+                .component_data,
+            b"failed-component"
+        );
+        assert!(
+            !app.replace_pending_prepared_group_image_payload(
+                "missing-id",
+                b"x",
+                b"y",
+                &[7_u8; 32],
+                40,
+            )
+            .unwrap()
+        );
+        assert!(
+            app.replace_pending_prepared_group_image_payload(
+                "staged-id",
+                b"",
+                b"y",
+                &[7_u8; 32],
+                40
+            )
+            .is_err()
+        );
+        assert!(
+            app.replace_pending_prepared_group_image_payload(
+                "staged-id",
+                b"x",
+                b"y",
+                &[7_u8; 16],
+                40
+            )
+            .is_err()
         );
     }
 }

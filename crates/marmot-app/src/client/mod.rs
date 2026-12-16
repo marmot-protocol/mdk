@@ -501,7 +501,7 @@ impl EncryptedMediaUploadHttp {
                 )
                 .await?
             }
-            crate::media::file_transfer::MediaUploadPayload::Bytes(request) => {
+            crate::media::file_transfer::MediaUploadPayload::Bytes(mut request) => {
                 crate::media::validate_media_upload_batch(&request.attachments)?;
                 let (stage, stage_cancel) = (staging.clone(), cancel.clone());
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -514,20 +514,31 @@ impl EncryptedMediaUploadHttp {
                                 result_tx.send((request, reserved, Err(AppError::TransportClosed)));
                             return;
                         }
-                        let staged = request.attachments.iter().try_for_each(|attachment| {
-                            let len = attachment.plaintext.len() as u64;
-                            stage
-                                .stage(reserved.tokens_mut(), len, |media, target| {
-                                    crate::media::outgoing::stage_body(
-                                        media,
-                                        target,
-                                        &mut std::io::Cursor::new(&attachment.plaintext),
-                                        len,
-                                        &|| stage_cancel.is_cancelled(),
-                                    )
-                                })
-                                .map(|_| ())
-                        });
+                        let staged = (|| -> Result<(), AppError> {
+                            for attachment in &mut request.attachments {
+                                if stage_cancel.is_cancelled() {
+                                    return Err(AppError::TransportClosed);
+                                }
+                                crate::media::sanitize_attachment_plaintext_in_place(
+                                    &mut attachment.plaintext,
+                                )?;
+                            }
+                            crate::media::validate_media_upload_batch(&request.attachments)?;
+                            request.attachments.iter().try_for_each(|attachment| {
+                                let len = attachment.plaintext.len() as u64;
+                                stage
+                                    .stage(reserved.tokens_mut(), len, |media, target| {
+                                        crate::media::outgoing::stage_body(
+                                            media,
+                                            target,
+                                            &mut std::io::Cursor::new(&attachment.plaintext),
+                                            len,
+                                            &|| stage_cancel.is_cancelled(),
+                                        )
+                                    })
+                                    .map(|_| ())
+                            })
+                        })();
                         if let Err((_, mut rejected, _)) =
                             result_tx.send((request, reserved, staged))
                         {
@@ -597,12 +608,12 @@ fn stage_file_sources(
     let mut sources = Vec::with_capacity(attachments.len());
     for (attachment, descriptor) in attachments.into_iter().zip(descriptors) {
         control.check()?;
-        let source = crate::media::outgoing::HostSource::open(
+        let mut source = crate::media::outgoing::HostSource::open(
             std::path::Path::new(&attachment.source_path),
             attachment.expected_size,
             control.clone(),
         )?;
-        let len = source.len();
+        let (plan, len) = source.plan_sanitization()?;
         total = total
             .checked_add(len + MEDIA_AEAD_TAG_BYTES)
             .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
@@ -610,7 +621,7 @@ fn stage_file_sources(
                 AppError::InvalidEncryptedMedia("file attachments exceed transfer bound".into())
             })?;
         let (file, digest) = staging.stage(tokens, len, |media, target| {
-            crate::media::outgoing::stage_host_source(media, target, source)
+            crate::media::outgoing::stage_host_source_with_plan(media, target, source, plan)
         })?;
         sources.push(descriptor.staged(file, len, digest));
     }
@@ -2740,10 +2751,8 @@ impl AppClient {
         server: Option<String>,
         allow_loopback_http: bool,
     ) -> Result<PreparedGroupImageUploadStart, AppError> {
-        let record = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let record = storage
             .prepared_group_image_upload(upload_id)?
             .ok_or_else(|| {
                 AppError::InvalidEncryptedMedia("prepared group image upload was not found".into())
@@ -2756,16 +2765,66 @@ impl AppClient {
                 prepared_group_image_status(&record.status()),
             ));
         }
-        let mut input = AppGroupImageInput::from_component_bytes(&record.component_data)
-            .ok_or_else(|| {
+        let input =
+            AppGroupImageInput::from_component_bytes(&record.component_data).ok_or_else(|| {
                 AppError::InvalidEncryptedMedia("prepared group image component is invalid".into())
             })?;
-        let encrypted_blob = record.encrypted_blob.ok_or_else(|| {
+        let mut encrypted_blob = record.encrypted_blob.ok_or_else(|| {
             AppError::InvalidEncryptedMedia("prepared group image ciphertext is missing".into())
         })?;
-        let upload_secret = Zeroizing::new(record.upload_secret.ok_or_else(|| {
+        let mut upload_secret = Zeroizing::new(record.upload_secret.ok_or_else(|| {
             AppError::InvalidEncryptedMedia("prepared group image upload key is missing".into())
         })?);
+        let mut image_hash_hex = input.image_hash_hex.clone();
+        // Pre-upgrade staged rows may hold ciphertext produced before outbound
+        // image metadata stripping existed. Decrypt and verify before uploading:
+        // already-clean rows take the zero-write fast path, while unstripped
+        // rows are re-encrypted with fresh key material and atomically replaced.
+        let (plaintext, media_type) =
+            crate::media::decrypt_group_image_blob(&encrypted_blob, &input)?;
+        match crate::media::image_sanitize::sanitize_image_bytes(&plaintext)
+            .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?
+        {
+            std::borrow::Cow::Borrowed(_) => {}
+            std::borrow::Cow::Owned(cleaned) => {
+                let prepared = prepare_group_image_upload(&cleaned, &media_type)?;
+                let new_hash_hex = prepared.input.image_hash_hex.clone();
+                let component = AppGroupImageComponent::new(prepared.input);
+                let component_data = hex::decode(&component.data_hex)?;
+                let replaced = storage.replace_pending_prepared_group_image_payload(
+                    upload_id,
+                    &component_data,
+                    &prepared.encrypted_blob,
+                    &prepared.upload_secret,
+                    unix_now_seconds(),
+                )?;
+                if !replaced {
+                    let current =
+                        storage
+                            .prepared_group_image_upload(upload_id)?
+                            .ok_or_else(|| {
+                                AppError::InvalidEncryptedMedia(
+                                    "prepared group image upload was not found".into(),
+                                )
+                            })?;
+                    if matches!(
+                        current.state,
+                        PreparedGroupImageUploadState::Uploaded
+                            | PreparedGroupImageUploadState::Consumed
+                    ) {
+                        return Ok(PreparedGroupImageUploadStart::Complete(
+                            prepared_group_image_status(&current.status()),
+                        ));
+                    }
+                    return Err(AppError::InvalidEncryptedMedia(
+                        "prepared group image upload changed during sanitization".into(),
+                    ));
+                }
+                image_hash_hex = new_hash_hex;
+                encrypted_blob = prepared.encrypted_blob;
+                upload_secret = prepared.upload_secret;
+            }
+        }
         let server = self
             .app
             .deployment()
@@ -2773,7 +2832,7 @@ impl AppClient {
         Ok(PreparedGroupImageUploadStart::Http(
             PreparedGroupImageUploadHttp {
                 encrypted_blob,
-                image_hash_hex: std::mem::take(&mut input.image_hash_hex),
+                image_hash_hex,
                 upload_secret,
                 server,
                 allow_loopback_http,

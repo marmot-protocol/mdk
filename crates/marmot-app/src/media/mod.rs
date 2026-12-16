@@ -31,6 +31,7 @@ pub(crate) use blossom::{BoundedDnsLookupPool, fetch_blossom_file_with_transport
 pub(crate) use crypto::{derive_media_file_key, media_aad};
 pub(crate) mod file_transfer;
 pub(crate) mod handoff;
+pub(crate) mod image_sanitize;
 pub(crate) mod legacy_migration;
 pub(crate) mod outgoing;
 pub(crate) mod storage_compaction;
@@ -65,8 +66,8 @@ pub(crate) use blossom::{
 };
 pub use group_image::{MAX_GROUP_IMAGE_BYTES, MAX_GROUP_IMAGE_DIMENSION, MAX_GROUP_IMAGE_PIXELS};
 pub(crate) use group_image::{
-    fetch_group_image_with_transport, prepare_group_image_upload, upload_group_image,
-    upload_prepared_group_image,
+    decrypt_group_image_blob, fetch_group_image_with_transport, prepare_group_image_upload,
+    upload_group_image, upload_prepared_group_image,
 };
 pub(crate) use host_safety::is_loopback_http_endpoint;
 
@@ -292,10 +293,18 @@ pub(crate) async fn upload_profile_image_with_policy(
             "profile image bytes do not match the declared media type".into(),
         ));
     }
-    let hash_hex = hex::encode(Sha256::digest(image));
+    let sanitized = image_sanitize::sanitize_image_bytes(image).map_err(|err| {
+        AppError::BlobStore(format!("profile image is invalid: {}", err.message()))
+    })?;
+    if sanitized.len() > MAX_PROFILE_IMAGE_BYTES {
+        return Err(AppError::BlobStore(
+            "profile image exceeds 10 MiB limit".into(),
+        ));
+    }
+    let hash_hex = hex::encode(Sha256::digest(sanitized.as_ref()));
     let url = upload_blossom_blob_with_content_type(
         server,
-        Bytes::copy_from_slice(image),
+        Bytes::copy_from_slice(sanitized.as_ref()),
         &hash_hex,
         signer,
         &BlossomHttpTransport::new(allow_loopback_http),
@@ -845,8 +854,22 @@ fn validate_media_upload_batch_lengths(
     Ok(())
 }
 
+pub(crate) fn sanitize_attachment_plaintext_in_place(
+    plaintext: &mut Vec<u8>,
+) -> Result<(), AppError> {
+    match image_sanitize::sanitize_attachment_bytes(plaintext)
+        .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?
+    {
+        std::borrow::Cow::Borrowed(_) => Ok(()),
+        std::borrow::Cow::Owned(cleaned) => {
+            *plaintext = cleaned;
+            Ok(())
+        }
+    }
+}
+
 async fn upload_encrypted_media_attachment(
-    request: MediaUploadAttachmentRequest,
+    mut request: MediaUploadAttachmentRequest,
     source_epoch: u64,
     media_secret: &[u8],
     upload_servers: &[String],
@@ -858,6 +881,8 @@ async fn upload_encrypted_media_attachment(
             "media plaintext cannot be empty".into(),
         ));
     }
+    validate_media_plaintext_len(request.plaintext.len() as u64)?;
+    sanitize_attachment_plaintext_in_place(&mut request.plaintext)?;
     validate_media_plaintext_len(request.plaintext.len() as u64)?;
     let file_name = match policy.version {
         EncryptedMediaVersion::V1 => request.file_name.trim().to_owned(),

@@ -7,7 +7,7 @@
 //! a second pass. The uploads are then bound to their published descriptors,
 //! and the account worker promotes each into the slots of its sent message
 //! once that message is confirmed. Store calls run on the blocking pool.
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use storage_sqlite::SqliteAppStorage;
@@ -194,8 +194,92 @@ impl HostSource {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Inspects the source file and plans lossless metadata stripping without
+    /// buffering the whole file in memory. Rewinds the file descriptor to
+    /// offset 0 so unchanged sources can still be read sequentially.
+    pub(crate) fn plan_sanitization(
+        &mut self,
+    ) -> Result<(super::image_sanitize::SanitizePlan, u64), AppError> {
+        self.control.check()?;
+        let watch = self.watch()?;
+        let cancelled = || self.control.is_cancelled();
+        let plan = {
+            let mut file_source = super::image_sanitize::FileSource::new(&mut self.file, self.len);
+            super::image_sanitize::plan_sanitization(&mut file_source, &cancelled)
+                .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?
+        };
+        if !watch.unchanged() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "media source changed during reading".into(),
+            ));
+        }
+        self.control.check()?;
+        if matches!(
+            plan,
+            super::image_sanitize::SanitizePlan::NotImage
+                | super::image_sanitize::SanitizePlan::Unchanged { .. }
+        ) {
+            self.file.seek(SeekFrom::Start(0)).map_err(source_error)?;
+            self.read = 0;
+        }
+        let output_len = plan.output_len(self.len);
+        Ok((plan, output_len))
+    }
+
+    /// Stages the host file according to `plan`, returning the store outcome so
+    /// callers with custom `StageTarget` checks (such as drafts) can handle
+    /// `Superseded` directly.
+    pub(crate) fn stage_into_with_plan<C: MediaCatalog>(
+        mut self,
+        media: &MediaStore<C>,
+        target: &dyn StageTarget,
+        plan: super::image_sanitize::SanitizePlan,
+    ) -> Result<StageOutcome, AppError> {
+        let control = self.control.clone();
+        let len = plan.output_len(self.len);
+        let cancelled = || control.is_cancelled();
+        let result = match plan {
+            super::image_sanitize::SanitizePlan::NotImage
+            | super::image_sanitize::SanitizePlan::Unchanged { .. } => media
+                .stage(
+                    target,
+                    Category::Retained,
+                    &mut self,
+                    len,
+                    crate::unix_now_seconds(),
+                    &cancelled,
+                )
+                .map_err(staging_error),
+            plan @ super::image_sanitize::SanitizePlan::Rewritten { .. } => {
+                let mut file_source =
+                    super::image_sanitize::FileSource::new(&mut self.file, self.len);
+                let mut reader = super::image_sanitize::PlanReader::new(
+                    &mut file_source,
+                    plan,
+                    &cancelled,
+                    |bytes| control.advance(bytes),
+                );
+                media
+                    .stage(
+                        target,
+                        Category::Retained,
+                        &mut reader,
+                        len,
+                        crate::unix_now_seconds(),
+                        &cancelled,
+                    )
+                    .map_err(staging_error)
+            }
+        };
+        if result.is_err() {
+            control.check()?;
+        }
+        result
     }
 
     /// After staging: the source must not have changed while it was read.
@@ -206,7 +290,9 @@ impl HostSource {
             })
     }
 
-    pub(crate) fn plaintext_digest(mut self) -> Result<String, AppError> {
+    /// Returns `(raw_len, raw_plaintext_sha256_hex)` without sanitizing, used to
+    /// replay pre-upgrade (`v1`) media upload receipts.
+    pub(crate) fn raw_plaintext_digest(mut self) -> Result<(u64, String), AppError> {
         let mut hash = Sha256::new();
         let mut buffer = Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES]);
         while self.read < self.len {
@@ -221,7 +307,34 @@ impl HostSource {
             ));
         }
         self.control.check()?;
-        Ok(hex::encode(hash.finalize()))
+        Ok((self.len, hex::encode(hash.finalize())))
+    }
+
+    /// Returns `(sanitized_len, sanitized_plaintext_sha256_hex)` so replay
+    /// fingerprints match the sanitized attachment uploaded on the first attempt.
+    pub(crate) fn plaintext_digest(mut self) -> Result<(u64, String), AppError> {
+        let (plan, sanitized_len) = self.plan_sanitization()?;
+        match plan {
+            super::image_sanitize::SanitizePlan::NotImage
+            | super::image_sanitize::SanitizePlan::Unchanged { .. } => self.raw_plaintext_digest(),
+            plan @ super::image_sanitize::SanitizePlan::Rewritten { .. } => {
+                let watch = self.watch()?;
+                let control = self.control.clone();
+                let cancelled = || control.is_cancelled();
+                let mut file_source =
+                    super::image_sanitize::FileSource::new(&mut self.file, self.len);
+                let hash =
+                    super::image_sanitize::sanitized_sha256(&mut file_source, plan, &cancelled)
+                        .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?;
+                if !watch.unchanged() {
+                    return Err(AppError::InvalidEncryptedMedia(
+                        "media source changed during reading".into(),
+                    ));
+                }
+                self.control.check()?;
+                Ok((sanitized_len, hex::encode(hash)))
+            }
+        }
     }
 
     /// A second handle on the source, for checking it is unchanged while the
@@ -288,15 +401,35 @@ pub(crate) fn stage_body<C: MediaCatalog>(
 
 /// Stages a host file as `target`'s file, refusing it if the file changed
 /// while it was read. Blocking.
+#[cfg(test)]
 pub(crate) fn stage_host_source<C: MediaCatalog>(
     media: &MediaStore<C>,
     target: &dyn StageTarget,
     mut source: HostSource,
 ) -> Result<(FileId, [u8; 32]), AppError> {
+    let (plan, _) = source.plan_sanitization()?;
+    stage_host_source_with_plan(media, target, source, plan)
+}
+
+/// Stages a host file using a previously computed [`SanitizePlan`], refusing it
+/// if the host file changed during planning or copying. Blocking.
+pub(crate) fn stage_host_source_with_plan<C: MediaCatalog>(
+    media: &MediaStore<C>,
+    target: &dyn StageTarget,
+    source: HostSource,
+    plan: super::image_sanitize::SanitizePlan,
+) -> Result<(FileId, [u8; 32]), AppError> {
     let control = source.control.clone();
-    let len = source.len;
-    let (file, digest) = stage_body(media, target, &mut source, len, &|| control.is_cancelled())?;
-    if !source.unchanged() {
+    let watch = source.watch()?;
+    let (file, digest) = match source.stage_into_with_plan(media, target, plan)? {
+        StageOutcome::Staged { id, digest } => (id, digest),
+        StageOutcome::Superseded => {
+            return Err(AppError::InvalidEncryptedMedia(
+                "outgoing attachment reservation unavailable".into(),
+            ));
+        }
+    };
+    if !watch.unchanged() {
         let _ = media.release_staged(target, file);
         return Err(AppError::InvalidEncryptedMedia(
             "media source changed during reading".into(),
@@ -999,6 +1132,31 @@ fn admit_send_body_at(
     }
 }
 
+/// Computes the raw SHA-256 of `len` bytes from `reader` using `read_at`
+/// without mutating its cursor. Returns `Ok(None)` on premature EOF.
+pub(crate) fn media_reader_raw_sha256<C: MediaCatalog>(
+    reader: &mut media_store::MediaReader<C>,
+    len: u64,
+    check: impl Fn() -> Result<(), AppError>,
+) -> Result<Option<[u8; 32]>, AppError> {
+    let mut hash = Sha256::new();
+    let mut buf = Zeroizing::new(vec![0_u8; FILE_TRANSFER_BUFFER_BYTES]);
+    let mut offset = 0_u64;
+    while offset < len {
+        check()?;
+        let take = (len - offset).min(buf.len() as u64) as usize;
+        let read = reader
+            .read_at(offset, &mut buf[..take])
+            .map_err(staging_error)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        hash.update(&buf[..read]);
+        offset += read as u64;
+    }
+    Ok(Some(hash.finalize().into()))
+}
+
 /// Stages each draft attachment `request` names as an upload, read from the
 /// copy the draft holds (inline bytes or its staged file), within the
 /// aggregate wire bound. The draft keeps its own copy until it is sent or
@@ -1029,53 +1187,114 @@ pub(crate) fn stage_draft_sources(
             version,
         )?;
         let len = attachment.plaintext_size;
-        total = total
-            .checked_add(len.saturating_add(MEDIA_AEAD_TAG_BYTES))
-            .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
-            .ok_or_else(|| {
-                AppError::InvalidEncryptedMedia("file attachments exceed transfer bound".into())
-            })?;
-        let (file, digest) = match source.body {
-            storage_sqlite::MessageDraftUploadBody::Inline(bytes) => {
-                staging.stage(tokens, len, |media, target| {
+        let (file, staged_len, digest) = match source.body {
+            storage_sqlite::MessageDraftUploadBody::Inline(mut bytes) => {
+                super::sanitize_attachment_plaintext_in_place(&mut bytes)?;
+                let sanitized_len = bytes.len() as u64;
+                total = total
+                    .checked_add(sanitized_len.saturating_add(MEDIA_AEAD_TAG_BYTES))
+                    .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
+                    .ok_or_else(|| {
+                        AppError::InvalidEncryptedMedia(
+                            "file attachments exceed transfer bound".into(),
+                        )
+                    })?;
+                let (file, digest) = staging.stage(tokens, sanitized_len, |media, target| {
                     stage_body(
                         media,
                         target,
                         &mut std::io::Cursor::new(Zeroizing::new(bytes)),
-                        len,
+                        sanitized_len,
                         &cancelled,
                     )
-                })?
+                })?;
+                (file, sanitized_len, digest)
             }
             storage_sqlite::MessageDraftUploadBody::File { id, digest } => {
-                staging.stage(tokens, len, |media, target| {
-                    let reader = media
-                        .open_staged_reader(&id)
-                        .map_err(staging_error)?
-                        .ok_or_else(|| {
-                            AppError::InvalidMessageDraft(
-                                "draft attachment is no longer available".into(),
-                            )
+                let mut reader = staging
+                    .media
+                    .open_staged_reader(&id)
+                    .map_err(staging_error)?
+                    .ok_or_else(|| {
+                        AppError::InvalidMessageDraft(
+                            "draft attachment is no longer available".into(),
+                        )
+                    })?;
+                if reader.plaintext_bytes() != len {
+                    return Err(AppError::InvalidMessageDraft(
+                        "draft attachment no longer matches its digest".into(),
+                    ));
+                }
+                let plan = {
+                    let mut src = super::image_sanitize::MediaReaderSource::new(&mut reader);
+                    super::image_sanitize::plan_sanitization(&mut src, &cancelled)
+                        .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?
+                };
+                let sanitized_len = plan.output_len(len);
+                total = total
+                    .checked_add(sanitized_len.saturating_add(MEDIA_AEAD_TAG_BYTES))
+                    .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
+                    .ok_or_else(|| {
+                        AppError::InvalidEncryptedMedia(
+                            "file attachments exceed transfer bound".into(),
+                        )
+                    })?;
+                match plan {
+                    super::image_sanitize::SanitizePlan::NotImage
+                    | super::image_sanitize::SanitizePlan::Unchanged { .. } => {
+                        let (file, staged) = staging.stage(tokens, len, |media, target| {
+                            let mut body = ProgressReader {
+                                inner: reader,
+                                read: 0,
+                                control,
+                            };
+                            let (file, staged) =
+                                stage_body(media, target, &mut body, len, &cancelled)?;
+                            // The store authenticates every segment; a different
+                            // digest means the draft's file is not what was staged.
+                            if staged != digest {
+                                let _ = media.release_staged(target, file);
+                                return Err(AppError::InvalidMessageDraft(
+                                    "draft attachment no longer matches its digest".into(),
+                                ));
+                            }
+                            Ok((file, staged))
                         })?;
-                    let mut body = ProgressReader {
-                        inner: reader,
-                        read: 0,
-                        control,
-                    };
-                    let (file, staged) = stage_body(media, target, &mut body, len, &cancelled)?;
-                    // The store authenticates every segment; a different
-                    // digest means the draft's file is not what was staged.
-                    if staged != digest {
-                        let _ = media.release_staged(target, file);
-                        return Err(AppError::InvalidMessageDraft(
-                            "draft attachment no longer matches its digest".into(),
-                        ));
+                        (file, sanitized_len, staged)
                     }
-                    Ok((file, staged))
-                })?
+                    plan @ super::image_sanitize::SanitizePlan::Rewritten { .. } => {
+                        // Pre-upgrade draft holding an unstripped raster image:
+                        // verify the draft file's integrity before staging clean bytes.
+                        if media_reader_raw_sha256(&mut reader, len, || control.check())?
+                            != Some(digest)
+                        {
+                            return Err(AppError::InvalidMessageDraft(
+                                "draft attachment no longer matches its digest".into(),
+                            ));
+                        }
+                        let (file, staged) =
+                            staging.stage(tokens, sanitized_len, |media, target| {
+                                let mut src =
+                                    super::image_sanitize::MediaReaderSource::new(&mut reader);
+                                let mut body = super::image_sanitize::PlanReader::new(
+                                    &mut src,
+                                    plan,
+                                    &cancelled,
+                                    |bytes| control.advance(bytes),
+                                );
+                                let res =
+                                    stage_body(media, target, &mut body, sanitized_len, &cancelled);
+                                if res.is_err() {
+                                    control.check()?;
+                                }
+                                res
+                            })?;
+                        (file, sanitized_len, staged)
+                    }
+                }
             }
         };
-        staged.push(descriptor.staged(file, len, digest));
+        staged.push(descriptor.staged(file, staged_len, digest));
     }
     control.check()?;
     Ok(staged)

@@ -182,6 +182,13 @@ pub(crate) fn prepare_group_image_upload(
     media_type: &str,
 ) -> Result<PreparedGroupImageUpload, AppError> {
     let media_type = validate_group_image_input(plaintext, media_type)?;
+    let sanitized = super::image_sanitize::sanitize_image_bytes(plaintext)
+        .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?;
+    if sanitized.len() > MAX_GROUP_IMAGE_BYTES {
+        return Err(AppError::InvalidEncryptedMedia(format!(
+            "group image exceeds {MAX_GROUP_IMAGE_BYTES}-byte size limit"
+        )));
+    }
     let mut content_key = Zeroizing::new([0_u8; 32]);
     OsRng.fill_bytes(content_key.as_mut());
     let mut nonce = [0_u8; 12];
@@ -193,7 +200,7 @@ pub(crate) fn prepare_group_image_upload(
         .encrypt(
             Nonce::from_slice(&nonce),
             Payload {
-                msg: plaintext,
+                msg: sanitized.as_ref(),
                 aad: &aad,
             },
         )
@@ -244,16 +251,13 @@ pub(crate) async fn upload_prepared_group_image(
     Ok(())
 }
 
-/// Fetch a group avatar's ciphertext from Blossom (addressed by `image_hash_hex`)
-/// and decrypt it with the in-band content key + nonce.
-pub(crate) async fn fetch_group_image_with_transport(
+fn decrypt_group_image_ciphertext(
+    encrypted: &[u8],
     image_hash_hex: &str,
     image_key_hex: &str,
     image_nonce_hex: &str,
     media_type: &str,
-    server: &str,
-    transport: &BlossomHttpTransport,
-) -> Result<Vec<u8>, AppError> {
+) -> Result<(Zeroizing<Vec<u8>>, String), AppError> {
     let media_type = canonical_group_image_media_type(media_type)?;
     let content_key: Zeroizing<[u8; 32]> = Zeroizing::new(
         Zeroizing::new(hex::decode(image_key_hex)?)
@@ -266,6 +270,56 @@ pub(crate) async fn fetch_group_image_with_transport(
     let nonce: [u8; 12] = hex::decode(image_nonce_hex)?.try_into().map_err(|_| {
         AppError::InvalidEncryptedMedia("group image nonce must be 12 bytes".into())
     })?;
+    let actual_hash = hex::encode(Sha256::digest(encrypted));
+    if actual_hash != image_hash_hex.to_ascii_lowercase() {
+        return Err(AppError::InvalidEncryptedMedia(
+            "group image blob hash does not match component".into(),
+        ));
+    }
+    let aad = group_image_aad(&media_type);
+    let cipher = ChaCha20Poly1305::new_from_slice(content_key.as_ref())
+        .map_err(|_| AppError::InvalidEncryptedMedia("invalid group image key length".into()))?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: encrypted,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| AppError::InvalidEncryptedMedia("group image decryption failed".into()))?;
+    Ok((Zeroizing::new(plaintext), media_type))
+}
+
+/// Decrypt a locally staged group image ciphertext using its stored component
+/// metadata, returning `(plaintext, canonical_media_type)`.
+pub(crate) fn decrypt_group_image_blob(
+    encrypted: &[u8],
+    input: &AppGroupImageInput,
+) -> Result<(Zeroizing<Vec<u8>>, String), AppError> {
+    let media_type = input.media_type.as_deref().ok_or_else(|| {
+        AppError::InvalidEncryptedMedia("prepared group image media type is missing".into())
+    })?;
+    decrypt_group_image_ciphertext(
+        encrypted,
+        &input.image_hash_hex,
+        &input.image_key_hex,
+        &input.image_nonce_hex,
+        media_type,
+    )
+}
+
+/// Fetch a group avatar's ciphertext from Blossom (addressed by `image_hash_hex`)
+/// and decrypt it with the in-band content key + nonce.
+pub(crate) async fn fetch_group_image_with_transport(
+    image_hash_hex: &str,
+    image_key_hex: &str,
+    image_nonce_hex: &str,
+    media_type: &str,
+    server: &str,
+    transport: &BlossomHttpTransport,
+) -> Result<Vec<u8>, AppError> {
+    let media_type = canonical_group_image_media_type(media_type)?;
     let url = blossom_blob_url(server, &image_hash_hex.to_ascii_lowercase());
     // Group images are content-addressed over the deployment's group-image server
     // and are not part of the loopback-blob-endpoint dev/test path, so loopback
@@ -278,24 +332,14 @@ pub(crate) async fn fetch_group_image_with_transport(
         MAX_GROUP_IMAGE_BYTES as u64 + 16,
     )
     .await?;
-    let actual_hash = hex::encode(Sha256::digest(&encrypted));
-    if actual_hash != image_hash_hex.to_ascii_lowercase() {
-        return Err(AppError::InvalidEncryptedMedia(
-            "group image blob hash does not match component".into(),
-        ));
-    }
-    let aad = group_image_aad(&media_type);
-    let cipher = ChaCha20Poly1305::new_from_slice(content_key.as_ref())
-        .map_err(|_| AppError::InvalidEncryptedMedia("invalid group image key length".into()))?;
-    cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &encrypted,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| AppError::InvalidEncryptedMedia("group image decryption failed".into()))
+    let (mut plaintext, _) = decrypt_group_image_ciphertext(
+        &encrypted,
+        image_hash_hex,
+        image_key_hex,
+        image_nonce_hex,
+        &media_type,
+    )?;
+    Ok(std::mem::take(&mut *plaintext))
 }
 
 #[cfg(test)]
@@ -504,5 +548,74 @@ mod tests {
         assert!(upload.await.unwrap_err().is_cancelled());
         release.notify_one();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn group_image_upload_strips_exif_xmp_and_comment_metadata_before_encryption() {
+        use chacha20poly1305::aead::{Aead, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+        // Start from a valid 2x1 JPEG and inject EXIF (with GPS/camera strings + Orientation=1),
+        // XMP, a COM comment, and trailing bytes after EOI.
+        let base = include_bytes!("../../tests/fixtures/images/2x1.jpg");
+        assert_eq!(&base[..2], &[0xFF, 0xD8]);
+
+        let mut jpeg = vec![0xFF, 0xD8];
+        // Minimal EXIF APP1 with Orientation=1 + sensitive ASCII payload (GPS/device).
+        let mut exif =
+            b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0".to_vec();
+        exif.extend_from_slice(b"GPS:37.7749,-122.4194;Model:SecretPhone15");
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&exif);
+
+        // XMP APP1
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>SecretXmpAuthor</x:xmpmeta>";
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(xmp);
+
+        // COM marker
+        let com = b"SecretJpegComment";
+        jpeg.extend_from_slice(&[0xFF, 0xFE]);
+        jpeg.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(com);
+
+        jpeg.extend_from_slice(&base[2..]);
+        jpeg.extend_from_slice(b"TrailingMotionPhotoSecret");
+
+        let prepared = prepare_group_image_upload(&jpeg, "image/jpeg").unwrap();
+        let key = hex::decode(&prepared.input.image_key_hex).unwrap();
+        let nonce = hex::decode(&prepared.input.image_nonce_hex).unwrap();
+        let aad = super::group_image_aad("image/jpeg");
+        let decrypted = ChaCha20Poly1305::new_from_slice(&key)
+            .unwrap()
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &prepared.encrypted_blob,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+
+        for secret in [
+            b"GPS:37.7749" as &[u8],
+            b"SecretPhone15",
+            b"SecretXmpAuthor",
+            b"SecretJpegComment",
+            b"TrailingMotionPhotoSecret",
+            b"Exif\0\0",
+        ] {
+            assert!(
+                !decrypted.windows(secret.len()).any(|w| w == secret),
+                "decrypted group image must not retain metadata {:?}",
+                String::from_utf8_lossy(secret)
+            );
+        }
+        let inspected = crate::image_inspect::inspect_image(&decrypted)
+            .expect("sanitized group JPEG must remain valid");
+        assert_eq!(inspected.mime, "image/jpeg");
+        assert_eq!((inspected.width, inspected.height), (2, 1));
     }
 }

@@ -2710,3 +2710,356 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
         runtime.shutdown_and_close().await.unwrap();
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("exif token retry", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let (url, puts, server) = upload_endpoint().await;
+    let jpeg =
+        crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:40.7128,-74.0060;RetryCam\0");
+    let expected_clean = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
+        .unwrap()
+        .into_owned();
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("photo.jpg");
+    std::fs::write(&file_path, &jpeg).unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let first = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: jpeg.clone(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            "exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        first.0.attachments[0].reference.plaintext_sha256,
+        hex::encode(Sha256::digest(&expected_clean))
+    );
+
+    // Retry via file-backed API with the original unstripped JPEG matches the
+    // saved receipt without issuing another PUT.
+    let replay = runtime
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: file_path.to_string_lossy().into_owned(),
+                    expected_size: Some(jpeg.len() as u64),
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+            "exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Retry via bytes API with a different image still conflicts on the token.
+    let other_img = include_bytes!("../../tests/fixtures/images/progressive.jpg").to_vec();
+    let conflict = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: other_img,
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url),
+                message_tags: Vec::new(),
+            },
+            "exif-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("already bound"));
+
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_bytes_and_files() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let open_app = || {
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+        )
+        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
+    };
+
+    let app = open_app();
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("legacy v1 exif receipt", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    drop(client);
+
+    let (url, puts, server) = upload_endpoint().await;
+    let jpeg = crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:51.5074,-0.1278;Legacy\0");
+    let malformed = b"\xFF\xD8\xFF\xE1\x00\x10truncated".to_vec();
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("legacy.jpg");
+    std::fs::write(&file_path, &jpeg).unwrap();
+
+    // Persist legacy v1 receipts (omitted `version`, `mdk-local-media-upload-v1`
+    // domain, raw unstripped plaintext SHA-256) directly into SQLite.
+    let make_legacy_receipt = |raw_bytes: &[u8], file_name: &str, dim: Option<&str>| {
+        let raw_hash_hex = hex::encode(Sha256::digest(raw_bytes));
+        let input = serde_json::to_vec(&(
+            "hi",
+            Option::<&str>::None,
+            Vec::<Vec<String>>::new(),
+            &Some(url.clone()),
+            vec![(file_name, "image/jpeg", dim, Option::<&str>::None)],
+        ))
+        .unwrap();
+        let mut fp = Sha256::new();
+        fp.update(b"mdk-local-media-upload-v1");
+        fp.update(input);
+        fp.update(&raw_hash_hex);
+        let fp_bytes: [u8; 32] = fp.finalize().into();
+
+        let (mut reference, _) = crate::media::tests::attachment_worker_fixture(raw_bytes);
+        reference.file_name = file_name.into();
+        reference.media_type = "image/jpeg".into();
+        reference.plaintext_sha256 = raw_hash_hex;
+        reference.dim = dim.map(str::to_owned);
+        let attachment_result = crate::media::MediaUploadAttachmentResult {
+            reference,
+            encrypted_size_bytes: raw_bytes.len() as u64 + 16,
+        };
+        let receipt_json = serde_json::json!({
+            "fingerprint": fp_bytes.to_vec(),
+            "attachments": [attachment_result.clone()],
+        })
+        .to_string();
+        (attachment_result, receipt_json)
+    };
+
+    let (expected_exif_attachment, exif_receipt_json) =
+        make_legacy_receipt(&jpeg, "legacy.jpg", Some("4x3"));
+    let (expected_malformed_attachment, malformed_receipt_json) =
+        make_legacy_receipt(&malformed, "broken.jpg", None);
+    let exif_message_id = "aa".repeat(32);
+    let malformed_message_id = "bb".repeat(32);
+    {
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        for (token, msg_id, receipt_json) in [
+            ("legacy-exif-token", &exif_message_id, exif_receipt_json),
+            (
+                "legacy-malformed-token",
+                &malformed_message_id,
+                malformed_receipt_json,
+            ),
+        ] {
+            app_storage
+                .insert_local_submission(&storage_sqlite::LocalSubmission {
+                    group_id_hex: group_hex.clone(),
+                    client_token: token.into(),
+                    message_id_hex: msg_id.clone(),
+                    request_hash: vec![1; 32],
+                    payload_hash: vec![2; 32],
+                    payload: Some(vec![3]),
+                    request_json: Some("{}".into()),
+                    state: 0,
+                    outcome_json: None,
+                    media_upload_receipt_json: Some(receipt_json),
+                })
+                .unwrap();
+        }
+    }
+    // Reopen runtime across restart before retrying.
+    drop(app);
+    let reopened = crate::MarmotAppRuntime::new(open_app());
+
+    // 1. Byte-API retry with the original unstripped EXIF JPEG matches the v1 receipt.
+    let bytes_replay = reopened
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "legacy.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: jpeg.clone(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            "legacy-exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bytes_replay.0.attachments,
+        vec![expected_exif_attachment.clone()]
+    );
+    assert_eq!(
+        bytes_replay.1,
+        Some(crate::LocalSendAcceptance {
+            client_token: "legacy-exif-token".into(),
+            message_id_hex: exif_message_id.clone(),
+        })
+    );
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. File-API retry with the original unstripped EXIF JPEG also matches the v1 receipt.
+    let file_replay = reopened
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: file_path.to_string_lossy().into_owned(),
+                    expected_size: Some(jpeg.len() as u64),
+                    file_name: "legacy.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+            "legacy-exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file_replay, bytes_replay);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 3. A legacy v1 receipt covering a malformed JPEG replays without failing sanitization.
+    let malformed_replay = reopened
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "broken.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: malformed,
+                    dim: None,
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            "legacy-malformed-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        malformed_replay.0.attachments,
+        vec![expected_malformed_attachment]
+    );
+    assert_eq!(
+        malformed_replay.1,
+        Some(crate::LocalSendAcceptance {
+            client_token: "legacy-malformed-token".into(),
+            message_id_hex: malformed_message_id,
+        })
+    );
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 4. Retrying the legacy token with different bytes still reports a token conflict.
+    let cleaned = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
+        .unwrap()
+        .into_owned();
+    let conflict = reopened
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "legacy.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: cleaned,
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url),
+                message_tags: Vec::new(),
+            },
+            "legacy-exif-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("already bound"));
+
+    server.abort();
+    reopened.shutdown_and_close().await.unwrap();
+}

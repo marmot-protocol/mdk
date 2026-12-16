@@ -28,8 +28,19 @@ impl MediaSubmissionGates {
 
 #[derive(Serialize, Deserialize)]
 struct MediaUploadReceipt {
+    #[serde(default = "MediaUploadReceipt::legacy_version")]
+    version: u8,
     fingerprint: [u8; 32],
     attachments: Vec<crate::media::MediaUploadAttachmentResult>,
+}
+
+impl MediaUploadReceipt {
+    const LEGACY_VERSION: u8 = 1;
+    const CURRENT_VERSION: u8 = 2;
+
+    const fn legacy_version() -> u8 {
+        Self::LEGACY_VERSION
+    }
 }
 
 enum MediaSendSources {
@@ -48,7 +59,18 @@ impl MediaSendSources {
         }
     }
 
-    fn fingerprint(&self, submission: &LocalMessageRequest) -> Result<Sha256, AppError> {
+    fn validate(&self) -> Result<(), AppError> {
+        match self {
+            Self::Bytes(request) => crate::media::validate_media_upload_batch(&request.attachments),
+            Self::Files(request, _) => request.validate(),
+        }
+    }
+
+    fn fingerprint(
+        &self,
+        submission: &LocalMessageRequest,
+        version: u8,
+    ) -> Result<Sha256, AppError> {
         macro_rules! descriptor {
             ($attachment:ident) => {
                 (
@@ -59,25 +81,28 @@ impl MediaSendSources {
                 )
             };
         }
+        let domain = match version {
+            MediaUploadReceipt::LEGACY_VERSION => b"mdk-local-media-upload-v1".as_slice(),
+            MediaUploadReceipt::CURRENT_VERSION => b"mdk-local-media-upload-v2".as_slice(),
+            _ => {
+                return Err(AppError::InvalidAppMessagePayload(
+                    "invalid media upload receipt".into(),
+                ));
+            }
+        };
         let (server, descriptors) = match self {
-            Self::Bytes(request) => {
-                crate::media::validate_media_upload_batch(&request.attachments)?;
-                (
-                    &request.blossom_server,
-                    request
-                        .attachments
-                        .iter()
-                        .map(|a| descriptor!(a))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            Self::Files(request, _) => {
-                request.validate()?;
-                (
-                    &request.blossom_server,
-                    request.attachments.iter().map(|a| descriptor!(a)).collect(),
-                )
-            }
+            Self::Bytes(request) => (
+                &request.blossom_server,
+                request
+                    .attachments
+                    .iter()
+                    .map(|a| descriptor!(a))
+                    .collect::<Vec<_>>(),
+            ),
+            Self::Files(request, _) => (
+                &request.blossom_server,
+                request.attachments.iter().map(|a| descriptor!(a)).collect(),
+            ),
         };
         let input = serde_json::to_vec(&(
             submission.content.as_str(),
@@ -88,16 +113,38 @@ impl MediaSendSources {
         ))
         .map_err(|_| AppError::InvalidAppMessagePayload("invalid media submission".into()))?;
         let mut fingerprint = Sha256::new();
-        fingerprint.update(b"mdk-local-media-upload-v1");
+        fingerprint.update(domain);
         fingerprint.update(input);
         Ok(fingerprint)
     }
 
-    fn replay_fingerprint(self, mut fingerprint: Sha256) -> Result<[u8; 32], AppError> {
+    fn replay_fingerprint(
+        self,
+        mut fingerprint: Sha256,
+        version: u8,
+    ) -> Result<[u8; 32], AppError> {
+        let sanitize = match version {
+            MediaUploadReceipt::LEGACY_VERSION => false,
+            MediaUploadReceipt::CURRENT_VERSION => true,
+            _ => {
+                return Err(AppError::InvalidAppMessagePayload(
+                    "invalid media upload receipt".into(),
+                ));
+            }
+        };
         match self {
             Self::Bytes(request) => {
                 for attachment in request.attachments {
-                    fingerprint.update(hex::encode(Sha256::digest(&attachment.plaintext)));
+                    let digest = if sanitize {
+                        let sanitized = crate::media::image_sanitize::sanitize_attachment_bytes(
+                            &attachment.plaintext,
+                        )
+                        .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?;
+                        Sha256::digest(sanitized.as_ref())
+                    } else {
+                        Sha256::digest(&attachment.plaintext)
+                    };
+                    fingerprint.update(hex::encode(digest));
                 }
             }
             Self::Files(request, control) => {
@@ -108,13 +155,18 @@ impl MediaSendSources {
                         attachment.expected_size,
                         control.clone(),
                     )?;
-                    total += source.len() + MEDIA_AEAD_TAG_BYTES;
+                    let (len, digest) = if sanitize {
+                        source.plaintext_digest()?
+                    } else {
+                        source.raw_plaintext_digest()?
+                    };
+                    total += len + MEDIA_AEAD_TAG_BYTES;
                     if total > MAX_FILE_MEDIA_CIPHERTEXT_BYTES {
                         return Err(AppError::InvalidEncryptedMedia(
                             "file attachments exceed transfer bound".into(),
                         ));
                     }
-                    fingerprint.update(source.plaintext_digest()?);
+                    fingerprint.update(digest);
                 }
             }
         }
@@ -359,7 +411,7 @@ impl MarmotAppRuntime {
             let existing = runtime
                 .media_submission(&owner, &group_hex, &client_token)
                 .await?;
-            let fingerprint = sources.fingerprint(&submission)?;
+            sources.validate()?;
             if let Some(existing) = existing {
                 reject_media_replay_if_failed(&existing)?;
                 let receipt = existing
@@ -369,6 +421,8 @@ impl MarmotAppRuntime {
                 let receipt: MediaUploadReceipt = serde_json::from_str(receipt).map_err(|_| {
                     AppError::InvalidAppMessagePayload("invalid media upload receipt".into())
                 })?;
+                let receipt_version = receipt.version;
+                let fingerprint = sources.fingerprint(&submission, receipt_version)?;
                 let shared = &runtime.accounts.shared;
                 let permit = tokio::select! {
                     biased;
@@ -380,7 +434,7 @@ impl MarmotAppRuntime {
                 };
                 let fingerprint = blocking_app_task(move || {
                     let _permit = permit;
-                    sources.replay_fingerprint(fingerprint)
+                    sources.replay_fingerprint(fingerprint, receipt_version)
                 })
                 .await?;
                 if fingerprint != receipt.fingerprint {
@@ -407,11 +461,12 @@ impl MarmotAppRuntime {
                 ));
             }
 
+            let mut fingerprint =
+                sources.fingerprint(&submission, MediaUploadReceipt::CURRENT_VERSION)?;
             let upload = runtime
                 .accounts
                 .upload_media_payload(owner.clone(), &group, sources.into_payload())
                 .await?;
-            let mut fingerprint = fingerprint;
             for attachment in &upload.attachments {
                 fingerprint.update(&attachment.reference.plaintext_sha256);
             }
@@ -488,6 +543,7 @@ impl MarmotAppRuntime {
             .map(|attachment| attachment.reference.clone())
             .collect();
         let receipt = MediaUploadReceipt {
+            version: MediaUploadReceipt::CURRENT_VERSION,
             fingerprint,
             attachments: upload.attachments.clone(),
         };
