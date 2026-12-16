@@ -43,6 +43,34 @@ fn random_id() -> String {
     hex::encode(bytes)
 }
 
+const KEY_ID_PREFIX: &str = "network-policy-key-";
+
+fn new_key_id() -> String {
+    format!("{KEY_ID_PREFIX}{}", random_id())
+}
+
+/// Whether `key_id` has the form [`new_key_id`] generates. The stored
+/// reference is data: a row naming anything else, such as an account's
+/// signing-key entry, must never reach the keyring.
+fn is_generated_key_id(key_id: &str) -> bool {
+    key_id.strip_prefix(KEY_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn checked_key_ref(key_ref: NetworkPolicyKeyRef) -> Result<NetworkPolicyKeyRef, AppError> {
+    if is_generated_key_id(&key_ref.key_id) {
+        Ok(key_ref)
+    } else {
+        Err(unavailable(
+            "the stored network policy key reference is not one MDK generated",
+        ))
+    }
+}
+
 /// Read the saved policy without installing it. `None` means no override; the
 /// legacy environment fallback still applies. A sealed credential is opened
 /// with the root's network policy key, read from the keyring service recorded
@@ -309,6 +337,7 @@ fn sealing_key(
     keychain_service: &str,
 ) -> Result<SealingKey, AppError> {
     if let Some(key_ref) = storage.network_policy_key().map_err(unavailable)? {
+        let key_ref = checked_key_ref(key_ref)?;
         let key = read_key(&key_ref)?.ok_or_else(missing_key)?;
         return Ok(SealingKey {
             key_ref,
@@ -317,7 +346,7 @@ fn sealing_key(
         });
     }
     let key_ref = NetworkPolicyKeyRef {
-        key_id: format!("network-policy-key-{}", random_id()),
+        key_id: new_key_id(),
         service: keychain_service.trim().to_owned(),
     };
     let mut key = Zeroizing::new([0_u8; 32]);
@@ -339,6 +368,11 @@ fn missing_key() -> AppError {
 }
 
 fn read_key(key_ref: &NetworkPolicyKeyRef) -> Result<Option<NetworkPolicyKey>, AppError> {
+    if !is_generated_key_id(&key_ref.key_id) {
+        return Err(unavailable(
+            "the stored network policy key reference is not one MDK generated",
+        ));
+    }
     NetworkPolicyKeyStore::new(&key_ref.service)
         .and_then(|keys| keys.read(&key_ref.key_id))
         .map_err(unavailable)
@@ -483,6 +517,14 @@ pub enum NetworkPolicyKeyForget {
     /// would leave the reset marker refusing the root on every retry while
     /// the keyring keeps failing. The keyring entry may remain.
     RemovalFailed(String),
+    /// The stored key reference is not one MDK generated, so the keyring was
+    /// not touched. Deleting the entry it names could destroy an unrelated
+    /// secret, such as an account's signing key. The files were wiped.
+    InvalidKeyReference,
+    /// A reset interrupted before this one had already wiped the shared
+    /// store, so the key, if one was recorded, cannot be named. Earlier
+    /// attempts recorded no confirmed deletion; a keyring entry may remain.
+    RemovalUncertain,
 }
 
 /// Present while [`reset_local_root`] wipes a root. Opening the root refuses
@@ -490,6 +532,10 @@ pub enum NetworkPolicyKeyForget {
 /// leave accounts behind that a later launch opens with the environment's
 /// default policy instead of the one the reset was removing.
 const RESET_MARKER_FILE: &str = ".marmot-reset-in-progress";
+
+/// Written into the reset marker once the key reference has been handled, so
+/// a resumed reset can tell a confirmed deletion from one that may remain.
+const RESET_MARKER_KEY_DONE: &[u8] = b"key-handled\n";
 
 /// Wipe the root's data and forget its network policy key. The directory and
 /// runtime lock file remain in place: replacing the lock inode would let an
@@ -507,6 +553,12 @@ const RESET_MARKER_FILE: &str = ".marmot-reset-in-progress";
 /// marker outlives the files it guards. Where directory sync is unavailable
 /// (outside Unix) the marker still guards against an interrupted process, but
 /// not against a system crash reordering those removals.
+///
+/// The marker is only ever created new, never opened for writing, so a
+/// pre-existing marker hard-linked to a file elsewhere is never truncated. A
+/// reset resumed after its shared store was already wiped reports
+/// [`NetworkPolicyKeyForget::RemovalUncertain`] unless an earlier attempt
+/// confirmed the key's deletion.
 pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget, AppError> {
     let root = std::path::absolute(root.as_ref())?;
     #[cfg(not(unix))]
@@ -514,7 +566,17 @@ pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(NetworkPolicyKeyForget::NoKey);
         }
-        result => result?,
+        Err(error) => return Err(error.into()),
+        // A directory symlink or junction names another directory, whose
+        // contents the wipe would delete after canonicalizing.
+        Ok(metadata) if is_reparse_point(&metadata) || !metadata.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a Marmot data directory must be a plain directory, not a link",
+            )
+            .into());
+        }
+        Ok(_) => {}
     };
     // Keep Unix's no-follow directory checks before canonicalizing. In
     // particular, neither a caller-owned symlink nor `..` can name a wipe.
@@ -532,9 +594,38 @@ pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget
     }
     let _lease = crate::MarmotRootRuntimeLease::try_acquire(&root)?;
     let marker = root.join(RESET_MARKER_FILE);
-    fs_private::write_private(&marker, b"")?;
+    // Keep the descriptor this reset created: recording the key handled
+    // writes through it, never by reopening the path, which another process
+    // could have replaced with a link to a file elsewhere.
+    let created = match fs_private::create_new_private(&marker) {
+        Ok(file) => {
+            file.sync_all()?;
+            Some(file)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+        Err(error) => return Err(error.into()),
+    };
     sync_directory(&root)?;
-    let outcome = forget_network_policy_key(&root)?;
+    // A resumed reset whose shared store is already gone cannot name the key.
+    // Unless the attempt that created the marker confirmed the key handled,
+    // a keyring entry may remain.
+    let store_wiped = created.is_none() && !root.join(SHARED_DB_FILE).try_exists()?;
+    let outcome = match forget_network_policy_key(&root)? {
+        NetworkPolicyKeyForget::NoKey if store_wiped && !marker_records_key_done(&marker) => {
+            NetworkPolicyKeyForget::RemovalUncertain
+        }
+        outcome => outcome,
+    };
+    if let Some(mut file) = created
+        && matches!(
+            outcome,
+            NetworkPolicyKeyForget::NoKey | NetworkPolicyKeyForget::Removed
+        )
+    {
+        use std::io::Write;
+        file.write_all(RESET_MARKER_KEY_DONE)?;
+        file.sync_all()?;
+    }
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -550,9 +641,52 @@ pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget
         }
     }
     sync_directory(&root)?;
-    std::fs::remove_file(&marker)?;
+    remove_marker(&marker)?;
     sync_directory(&root)?;
     Ok(outcome)
+}
+
+/// Whether the marker records that an earlier attempt confirmed the key's
+/// deletion. Read without following a final link. A marker that cannot be
+/// opened or read as a regular file, such as a link, FIFO, directory or
+/// unreadable file, records nothing: the reset reports the removal as
+/// uncertain and still finishes, rather than stopping on every retry.
+fn marker_records_key_done(marker: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) =
+        fs_private::open_existing_regular_nofollow(marker, std::fs::OpenOptions::new().read(true))
+    else {
+        return false;
+    };
+    let mut contents = Vec::new();
+    file.by_ref()
+        .take(RESET_MARKER_KEY_DONE.len() as u64 + 1)
+        .read_to_end(&mut contents)
+        .is_ok_and(|_| contents == RESET_MARKER_KEY_DONE)
+}
+
+/// Remove the marker without following it. A directory left at the marker's
+/// name is removed with its contents, which stay inside the leased root.
+fn remove_marker(marker: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(marker)?.is_dir() {
+        std::fs::remove_dir_all(marker)
+    } else {
+        std::fs::remove_file(marker)
+    }
+}
+
+#[cfg(not(unix))]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 /// Make a directory's entries durable, so a marker written in it survives a
@@ -612,6 +746,9 @@ fn forget_network_policy_key(root: &Path) -> Result<NetworkPolicyKeyForget, AppE
         Ok(None) => return Ok(NetworkPolicyKeyForget::NoKey),
         Err(error) => return Ok(NetworkPolicyKeyForget::StoreUnreadable(error.to_string())),
     };
+    if !is_generated_key_id(&key_ref.key_id) {
+        return Ok(NetworkPolicyKeyForget::InvalidKeyReference);
+    }
     if let Err(error) =
         NetworkPolicyKeyStore::new(&key_ref.service).and_then(|keys| keys.delete(&key_ref.key_id))
     {

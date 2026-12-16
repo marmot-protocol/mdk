@@ -159,9 +159,16 @@ pub(crate) fn prepare_socket_dir(
     Ok(prepared)
 }
 
+/// Whether `parent` is under the home's `dev` directory, which the daemon
+/// owns and tightens. Both sides are compared in absolute form, so a relative
+/// `--socket` or `WN_SOCKET` naming that directory under an absolute resolved
+/// home is still recognized. The comparison is lexical: an unresolvable path
+/// is treated as external, which only preserves its permissions.
 pub(crate) fn is_daemon_owned_socket_dir(parent: &Path, home: &Path) -> bool {
-    let dev_dir = home.join("dev");
-    parent == dev_dir || parent.starts_with(dev_dir)
+    let (Ok(parent), Ok(home)) = (std::path::absolute(parent), std::path::absolute(home)) else {
+        return false;
+    };
+    parent.starts_with(home.join("dev"))
 }
 
 pub(crate) fn authorize_daemon_peer(stream: &UnixStream) -> std::io::Result<()> {

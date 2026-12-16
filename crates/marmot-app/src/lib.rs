@@ -2217,8 +2217,8 @@ impl MarmotApp {
             config.dev_settlement_quiescence_ms = Some(0);
         }
         let root = root.as_ref();
-        Self::with_relays_and_account_home_and_config(
-            root,
+        Self::with_resolved_root(
+            root.to_path_buf(),
             relay_urls,
             AccountHome::open(root),
             config,

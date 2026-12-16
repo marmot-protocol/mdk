@@ -1106,6 +1106,14 @@ fn reset_command(home: &Path, confirm: bool) -> Result<CommandOutput, WnError> {
         marmot_app::NetworkPolicyKeyForget::RemovalFailed(details) => Some(format!(
             "the platform keyring refused to delete the network policy key ({details}); it may remain"
         )),
+        marmot_app::NetworkPolicyKeyForget::InvalidKeyReference => Some(
+            "the stored network policy key reference was malformed, so the platform keyring was left untouched; a network policy key may remain"
+                .to_owned(),
+        ),
+        marmot_app::NetworkPolicyKeyForget::RemovalUncertain => Some(
+            "an earlier interrupted reset had already removed the network policy store, so whether its key was deleted is unknown; a network policy key may remain"
+                .to_owned(),
+        ),
     };
     let mut plain = format!("deleted local data in {}", home.display());
     if let Some(warning) = &warning {

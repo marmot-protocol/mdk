@@ -96,6 +96,8 @@ media-store = { workspace = true, features = ["catalog-conformance", "test-suppo
 nostr-directory = { workspace = true, features = ["test-support"] }
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
+# The network policy tests seed raw keyring entries in the mock store.
+keyring-core.workspace = true
 marmot-forensics.workspace = true
 # Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
 # and `app-performance-telemetry`; this enables the matching observability side.

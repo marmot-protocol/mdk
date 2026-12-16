@@ -3148,6 +3148,7 @@ dependencies = [
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
  "jsonschema",
+ "keyring-core",
  "marmot-account",
  "marmot-forensics",
  "marmot-markdown",
