@@ -20,6 +20,7 @@ import unittest
 import unittest.mock
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1563,7 +1564,11 @@ signal.pause()
     def test_sdk_cleanup_budgets(self):
         archive_minimum = 32 * 1024**3
         precheck_minimum = 64 * 1024**3
+        build_minimum = 32 * 1024**3
         for command, available, removed in (
+            ("prepare-build", 93_131_423_744, False),
+            ("prepare-build", build_minimum, False),
+            ("prepare-build", build_minimum - 1, True),
             ("prepare-archive", archive_minimum, False),
             ("prepare-archive", archive_minimum - 1, True),
             ("prepare-precheck", precheck_minimum, False),
@@ -1578,8 +1583,9 @@ signal.pause()
                 sudo.write_text('#!/bin/sh\nexec "$@"\n')
                 sudo.chmod(0o700)
                 total = 2 * precheck_minimum
-                usage = type("Usage", (), {"total": total, "used": total - available,
-                                            "free": available})()
+                def usage(_):
+                    free = available if sdk.exists() else available + 1
+                    return SimpleNamespace(total=total, used=total - free, free=free)
 
                 with unittest.mock.patch.dict(os.environ, {
                     "RUNNER_TEMP": tmp, "GITHUB_ACTIONS": "true",
@@ -1589,9 +1595,30 @@ signal.pause()
                      unittest.mock.patch.object(sys, "argv", ["ci_runner.py", command]), \
                      unittest.mock.patch.object(os, "umask", return_value=0o22), \
                      unittest.mock.patch.object(ci_runner, "UNUSED_SDKS", (str(sdk),)), \
-                     unittest.mock.patch.object(ci_runner.shutil, "disk_usage", return_value=usage):
+                     unittest.mock.patch.object(ci_runner.shutil, "disk_usage", side_effect=usage):
                     self.assertEqual(ci_runner.main(), 0)
                 self.assertEqual(sdk.exists(), not removed)
+                report = Path(tmp) / "mdk-ci-reports" / "disk.jsonl"
+                stages = [json.loads(row)["stage"] for row in report.read_text().splitlines()]
+                self.assertEqual(stages, ["before-sdk-cleanup",
+                                          "after-sdk-cleanup" if removed else "sdk-cleanup-not-needed"])
+
+    def test_build_requires_successful_cleanup_and_enough_remaining_space(self):
+        usage = SimpleNamespace(total=64 * 1024**3, used=48 * 1024**3, free=16 * 1024**3)
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {
+            "RUNNER_TEMP": tmp, "GITHUB_ACTIONS": "true", "MDK_RUNNER_ENVIRONMENT": "github-hosted",
+        }), unittest.mock.patch.object(sys, "platform", "linux"), \
+             unittest.mock.patch.object(sys, "argv", ["ci_runner.py", "prepare-build"]), \
+             unittest.mock.patch.object(os, "umask", return_value=0o22), \
+             unittest.mock.patch.object(shutil, "disk_usage", return_value=usage), \
+             unittest.mock.patch.object(subprocess, "run") as cleanup:
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(ci_runner.main(), 1)
+                self.assertIn("insufficient runner disk", errors.getvalue())
+            cleanup.side_effect = subprocess.CalledProcessError(1, "sudo")
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(ci_runner.main(), 1)
+                self.assertIn("sudo", errors.getvalue())
 
 
 class RunnerInfrastructurePolicyTests(unittest.TestCase):

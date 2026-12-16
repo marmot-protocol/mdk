@@ -23,6 +23,9 @@ RESERVE_BYTES = 2 * 1024**3
 # The measured workspace archive needs 16 GiB compressed plus expanded; leave
 # another 16 GiB for the toolchain and test writes before skipping SDK cleanup.
 ARCHIVE_FREE_BYTES = 32 * 1024**3
+# The largest cold build used 9.1 GiB. Restoring its full target directory
+# alongside the compressed cache took 11.8 GiB. Allow both plus tool setup.
+BUILD_BYTES = 30 * 1024**3
 # Recent prechecks used up to 28 GiB for setup, cache restore, and tests.
 # Keep extra headroom for temporary files and a cold cache build.
 PRECHECK_FREE_BYTES = 64 * 1024**3
@@ -60,7 +63,7 @@ def require_space(expanded_bytes: int) -> None:
                          f"{RESERVE_BYTES} reserve, have {available}")
 
 
-def prepare(minimum_free_bytes: int | None = None) -> None:
+def prepare(minimum_free_bytes: int | None = None, *, required_bytes: int = 0) -> None:
     if (sys.platform != "linux" or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("MDK_RUNNER_ENVIRONMENT") != "github-hosted"):
         raise ValueError("SDK cleanup is only for GitHub-hosted Linux CI runners")
@@ -70,7 +73,7 @@ def prepare(minimum_free_bytes: int | None = None) -> None:
         return
     subprocess.run(["sudo", "rm", "-rf", "--", *UNUSED_SDKS], check=True)
     snapshot("after-sdk-cleanup")
-    require_space(0)
+    require_space(required_bytes)
 
 
 def digest(path: Path) -> str:
@@ -230,6 +233,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("prepare")
+    commands.add_parser("prepare-build")
     commands.add_parser("prepare-archive")
     commands.add_parser("prepare-precheck")
     for action in ("manifest", "extract"):
@@ -241,6 +245,8 @@ def main() -> int:
     try:
         if args.action == "prepare":
             prepare()
+        elif args.action == "prepare-build":
+            prepare(BUILD_BYTES + RESERVE_BYTES, required_bytes=BUILD_BYTES)
         elif args.action == "prepare-archive":
             prepare(ARCHIVE_FREE_BYTES)
         elif args.action == "prepare-precheck":

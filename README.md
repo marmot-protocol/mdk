@@ -216,9 +216,12 @@ cross-platform matrix and conditional `bindings-profile.yml` under a serialized
 `ci.yml` only to refresh Rust dependency caches when `Cargo.lock`, a
 `Cargo.toml`, the toolchain pin, Cargo config or `ci.yml` changes.
 
-Workspace test shards keep the runner's unused SDKs when at least 32 GiB is
-free; below that budget they reclaim SDK space before downloading the test
-archive. Builders still reclaim it unconditionally. Archive consumers verify
+Linux builds that run `prepare-build` and workspace test shards keep unused
+SDKs when the runner has at least 32 GiB free. Below that threshold they
+remove unused SDKs. The builds stop if less than 32 GiB remains after cleanup.
+Workspace prechecks skip cleanup at 64 GiB.
+
+Archive consumers verify
 the checksum and require the manifest's expanded size plus a 2 GiB disk reserve
 before extraction, regardless of whether cleanup ran.
 
