@@ -89,10 +89,10 @@ impl Default for RatchetTreeFetchBudgets {
             max_download_bytes_window: 128 * 1024 * 1024,
             max_sender_download_bytes_window: 32 * 1024 * 1024,
             download_window_secs: 3600,
-            max_attempts_per_delivery: 24,
+            max_attempts_per_delivery: 48,
             max_hold_from_receipt_secs: 30 * 86_400,
             initial_retry_backoff_secs: 30,
-            max_retry_backoff_secs: 3600,
+            max_retry_backoff_secs: 86_400,
             max_held_identity_free_per_key_package: DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE,
             max_held_identity_free_per_account: DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT,
             max_identity_free_download_bytes_window: 32 * 1024 * 1024,
@@ -1493,6 +1493,13 @@ impl AppClient {
     pub(crate) fn prepare_ratchet_tree_fetch(
         &mut self,
     ) -> Result<Option<RatchetTreeFetch>, AppError> {
+        self.prepare_ratchet_tree_fetch_at(unix_now_seconds())
+    }
+
+    fn prepare_ratchet_tree_fetch_at(
+        &mut self,
+        now: u64,
+    ) -> Result<Option<RatchetTreeFetch>, AppError> {
         if self.signing_out()
             || matches!(
                 self.maintenance_passes(),
@@ -1511,7 +1518,6 @@ impl AppClient {
 
         let account = self.app.account_storage(&self.state.label)?;
         let storage = account.app_storage();
-        let now = unix_now_seconds();
         let skew = self.ratchet_tree_receive.budgets.clock_skew_secs;
         let max_hold = self.ratchet_tree_receive.budgets.max_hold_from_receipt_secs;
         let max_attempts = self.ratchet_tree_receive.budgets.max_attempts_per_delivery;
@@ -1714,10 +1720,18 @@ impl AppClient {
         &mut self,
         outcome: RatchetTreeFetchOutcome,
     ) -> bool {
+        self.finish_ratchet_tree_fetch_at(outcome, unix_now_seconds())
+            .await
+    }
+
+    async fn finish_ratchet_tree_fetch_at(
+        &mut self,
+        outcome: RatchetTreeFetchOutcome,
+        now: u64,
+    ) -> bool {
         self.ratchet_tree_receive
             .in_flight
             .remove(&outcome.delivery_id_hex);
-        let now = unix_now_seconds();
         let downloaded_bytes = match &outcome.fetched {
             RatchetTreeFetchResult::Blob(
                 RatchetTreeBlobFetchResult::Fetched {
@@ -3293,10 +3307,18 @@ impl AppClient {
 
     #[cfg(test)]
     pub(crate) async fn drive_ratchet_tree_fetches_for_test(&mut self) -> Result<usize, AppError> {
+        self.drive_ratchet_tree_fetches_at(unix_now_seconds()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drive_ratchet_tree_fetches_at(
+        &mut self,
+        now: u64,
+    ) -> Result<usize, AppError> {
         let mut handled = 0usize;
-        while let Some(fetch) = self.prepare_ratchet_tree_fetch()? {
+        while let Some(fetch) = self.prepare_ratchet_tree_fetch_at(now)? {
             let outcome = fetch.run().await;
-            let _ = self.finish_ratchet_tree_fetch(outcome).await;
+            let _ = self.finish_ratchet_tree_fetch_at(outcome, now).await;
             handled += 1;
         }
         Ok(handled)

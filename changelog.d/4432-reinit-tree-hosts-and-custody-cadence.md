@@ -14,8 +14,9 @@
   Unknown third-party locators are held for explicit user consent without issuing a zero-click `GET` before
   `GroupInfo.signer` is verified (#4432).
 - Replaced fixed 6-hour (`21,600` s) sender-side Blossom `HEAD` custody polling over the 30-day retention window with
-  low-frequency checks (7-day default minimum interval with device-local jitter across 7–14 days, anchored at upload
-  time) that run only while at least one invitee still lacks MLS completion evidence, and capped failed-check quick
-  retries per scheduled slot (re-probing only failed locators before waiting for the next 7–14 day jittered slot),
-  eliminating both periodic healthy and hourly failure uploader beacons while preserving availability repair and
-  end-of-window deletion (#4432).
+  low-frequency checks (a one-time early jittered check in 2–8 hours while an invitee remains unjoined, followed by
+  7–14 day device-local jittered steady-state checks) that run only while at least one invitee still lacks MLS
+  completion evidence, capped failed-check quick retries per scheduled slot (re-probing only failed locators within
+  the full-check TTL before waiting for the next 7–14 day jittered slot), and extended receiver fetch retry backoff to
+  daily long-tail attempts across the 30-day hold window so recipients recover from both early and mid-window blob
+  loss without another Welcome (#4432).
