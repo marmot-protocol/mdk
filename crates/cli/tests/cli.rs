@@ -6697,9 +6697,13 @@ fn daemon_start_error(start: &Output) -> (String, String) {
 
 #[test]
 fn daemon_start_reports_the_daemon_it_spawned_once_it_answers() {
+    use std::os::unix::fs::MetadataExt;
+
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let _daemon = DaemonGuard::detached(&socket);
+    fs_private::create_dir_all_private(socket.parent().unwrap()).expect("socket directory");
+    drop(fs_private::bind_unix_listener_private(&socket, 0o600).expect("leave a stale socket"));
 
     let start = daemon_start_command(home.path(), &socket)
         .output()
@@ -6716,6 +6720,50 @@ fn daemon_start_reports_the_daemon_it_spawned_once_it_answers() {
         .as_i64()
         .and_then(|pid| libc::pid_t::try_from(pid).ok())
         .expect("started daemon pid");
+    let original = socket.symlink_metadata().expect("live socket metadata");
+    let lock_mode = socket
+        .with_extension("sock.lock")
+        .metadata()
+        .expect("daemon socket lease metadata")
+        .permissions()
+        .mode();
+    assert_eq!(lock_mode & 0o777, 0o600);
+
+    let other_home = tempfile::tempdir().expect("other home");
+    let competing_wnd = cli_binary(env!("CARGO_BIN_EXE_wnd"))
+        .arg("--home")
+        .arg(other_home.path())
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--discovery-relays")
+        .arg(test_relay_url())
+        .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+        .output()
+        .expect("competing wnd should run");
+    assert_eq!(competing_wnd.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&competing_wnd.stderr).contains("daemon already running"),
+        "{}",
+        command_output_summary(&competing_wnd)
+    );
+
+    let competing_wn = daemon_start_command(other_home.path(), &socket)
+        .output()
+        .expect("competing wn daemon start should run");
+    assert!(
+        competing_wn.status.success(),
+        "{}",
+        command_output_summary(&competing_wn)
+    );
+    let value: Value = serde_json::from_slice(&competing_wn.stdout).expect("start JSON");
+    assert_eq!(value["result"]["pid"], pid, "{value}");
+    assert_eq!(
+        socket
+            .symlink_metadata()
+            .expect("live socket retained")
+            .ino(),
+        original.ino()
+    );
     assert_eq!(wnd_pids_for_socket(&socket), vec![pid]);
 }
 
