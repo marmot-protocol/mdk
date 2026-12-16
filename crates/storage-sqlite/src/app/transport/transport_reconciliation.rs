@@ -5,9 +5,9 @@ use crate::SqliteAccountStorage;
 use crate::base::connection::CachedSql;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{SqliteAppStorage, SqliteResultExt, base::connection::retry_on_busy};
+use crate::{SqliteAppStorage, SqliteResultExt};
 use cgka_traits::storage::{StorageError, StorageResult};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 const INBOX_ROUTE_KIND: i64 = 0;
 const GROUP_ROUTE_KIND: i64 = 1;
@@ -84,7 +84,7 @@ fn read_inventory_since_tx(
 }
 
 fn route_state_floor_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     route_kind: i64,
     route_id: &[u8],
     configured_floor: i64,
@@ -112,7 +112,7 @@ fn route_state_floor_tx(
 /// Whether the account holds `item` (seen, no release journaled) on a route
 /// the engine has not deleted. The inbox is never deleted.
 fn held_on_live_route(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     route: &TransportReconciliationRoute,
     item: &TransportReconciliationItem,
 ) -> StorageResult<bool> {
@@ -131,7 +131,7 @@ fn held_on_live_route(
     }
 }
 
-fn compact_route_tx(tx: &Transaction<'_>, route_kind: i64, route_id: &[u8]) -> StorageResult<()> {
+fn compact_route_tx(tx: &Connection, route_kind: i64, route_id: &[u8]) -> StorageResult<()> {
     let overflow_cutoff = tx
         .query_row_cached(
             "SELECT created_at
@@ -229,16 +229,12 @@ impl SqliteAppStorage {
                 "transport reconciliation retention floor exceeds SQLite range".to_owned(),
             )
         })?;
-        retry_on_busy(|| {
-            let mut conn = self.connection.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+        self.with_write_tx(|tx| {
             let mut active_route: Option<&TransportReconciliationRoute> = None;
             let mut inventory_since = 0;
             let mut inserted = false;
             for (route, item) in items.clone() {
-                if held_only && !held_on_live_route(&tx, route, item)? {
+                if held_only && !held_on_live_route(tx, route, item)? {
                     continue;
                 }
                 let created_at = i64::try_from(item.created_at).map_err(|_| {
@@ -252,10 +248,10 @@ impl SqliteAppStorage {
                         && inserted
                     {
                         let (kind, id) = previous.storage_key();
-                        compact_route_tx(&tx, kind, id)?;
+                        compact_route_tx(tx, kind, id)?;
                     }
                     inventory_since =
-                        route_state_floor_tx(&tx, route_kind, route_id, configured_floor)?;
+                        route_state_floor_tx(tx, route_kind, route_id, configured_floor)?;
                     active_route = Some(route);
                     inserted = false;
                 }
@@ -275,9 +271,8 @@ impl SqliteAppStorage {
                 && inserted
             {
                 let (kind, id) = route.storage_key();
-                compact_route_tx(&tx, kind, id)?;
+                compact_route_tx(tx, kind, id)?;
             }
-            tx.commit().storage()?;
             Ok(())
         })
     }
@@ -328,14 +323,9 @@ impl SqliteAppStorage {
             )
         })?;
         let (route_kind, route_id) = route.storage_key();
-        retry_on_busy(|| {
-            let mut conn = self.connection.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
-            let inventory_since =
-                route_state_floor_tx(&tx, route_kind, route_id, configured_floor)?;
-            compact_route_tx(&tx, route_kind, route_id)?;
+        self.with_write_tx(|tx| {
+            let inventory_since = route_state_floor_tx(tx, route_kind, route_id, configured_floor)?;
+            compact_route_tx(tx, route_kind, route_id)?;
             let inventory_since = tx
                 .query_row_cached(
                     "SELECT inventory_since
@@ -380,7 +370,6 @@ impl SqliteAppStorage {
                 })
                 .collect::<StorageResult<Vec<_>>>()?;
             drop(statement);
-            tx.commit().storage()?;
             Ok(TransportReconciliationInventory {
                 since: u64::try_from(inventory_since).map_err(|_| {
                     StorageError::Serialization(

@@ -4,7 +4,7 @@ use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::{SqliteAppStorage, SqliteResultExt, bool_i64, i64_to_u64, u64_to_i64};
 use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::{EventSizeClass, OversizedArtifact};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// Bounded cap on retained terminal invite plans per account database. Active
@@ -367,35 +367,32 @@ impl SqliteAppStorage {
     /// atomically before staging batch 1. Prunes oldest terminal plans past the
     /// bounded retention cap while leaving all `Active` plans untouched.
     pub fn create_invite_plan(&self, plan: &StoredInvitePlan) -> StorageResult<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        insert_or_replace_plan_tx(&tx, plan, true)?;
-        prune_terminal_invite_plans_tx(&tx)?;
-        tx.commit().storage()?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            insert_or_replace_plan_tx(tx, plan, true)?;
+            prune_terminal_invite_plans_tx(tx)
+        })
     }
 
     /// Update an existing durable invite plan and its member rows atomically.
     /// Returns [`StorageError::NotFound`] if the plan was deleted concurrently.
     pub fn save_invite_plan(&self, plan: &StoredInvitePlan) -> StorageResult<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let exists: bool = tx
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM app_invite_plans WHERE plan_id = ?1)",
-                params![&plan.plan_id],
-                |row| row.get(0),
-            )
-            .storage()?;
-        if !exists {
-            return Err(StorageError::NotFound);
-        }
-        insert_or_replace_plan_tx(&tx, plan, false)?;
-        if plan.status != StoredInvitePlanStatus::Active {
-            prune_terminal_invite_plans_tx(&tx)?;
-        }
-        tx.commit().storage()?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            let exists: bool = tx
+                .query_row_cached(
+                    "SELECT EXISTS(SELECT 1 FROM app_invite_plans WHERE plan_id = ?1)",
+                    params![&plan.plan_id],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if !exists {
+                return Err(StorageError::NotFound);
+            }
+            insert_or_replace_plan_tx(tx, plan, false)?;
+            if plan.status != StoredInvitePlanStatus::Active {
+                prune_terminal_invite_plans_tx(tx)?;
+            }
+            Ok(())
+        })
     }
 
     /// Read one invite plan with its ordered member rows.
@@ -547,20 +544,19 @@ impl SqliteAppStorage {
 
     /// Delete one invite plan and its member rows atomically.
     pub fn delete_invite_plan(&self, plan_id: &str) -> StorageResult<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        tx.execute_cached(
-            "DELETE FROM app_invite_plan_members WHERE plan_id = ?1",
-            params![plan_id],
-        )
-        .storage()?;
-        tx.execute_cached(
-            "DELETE FROM app_invite_plans WHERE plan_id = ?1",
-            params![plan_id],
-        )
-        .storage()?;
-        tx.commit().storage()?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            tx.execute_cached(
+                "DELETE FROM app_invite_plan_members WHERE plan_id = ?1",
+                params![plan_id],
+            )
+            .storage()?;
+            tx.execute_cached(
+                "DELETE FROM app_invite_plans WHERE plan_id = ?1",
+                params![plan_id],
+            )
+            .storage()?;
+            Ok(())
+        })
     }
 }
 
@@ -579,7 +575,7 @@ fn deserialize_json<T: serde::de::DeserializeOwned>(raw: &str) -> StorageResult<
 }
 
 fn insert_or_replace_plan_tx(
-    tx: &Transaction<'_>,
+    tx: &rusqlite::Connection,
     plan: &StoredInvitePlan,
     insert_only: bool,
 ) -> StorageResult<()> {
@@ -747,7 +743,7 @@ fn insert_or_replace_plan_tx(
     Ok(())
 }
 
-fn prune_terminal_invite_plans_tx(tx: &Transaction<'_>) -> StorageResult<()> {
+fn prune_terminal_invite_plans_tx(tx: &rusqlite::Connection) -> StorageResult<()> {
     tx.execute_cached(
         "DELETE FROM app_invite_plans
          WHERE plan_id IN (

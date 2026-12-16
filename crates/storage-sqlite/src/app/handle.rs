@@ -58,4 +58,53 @@ impl SqliteAppStorage {
     {
         self.connection.with_transaction(f)
     }
+
+    /// Run `f` with a write-locked SQLite connection inside a transaction that
+    /// nests cleanly inside an enclosing [`Self::with_transaction`].
+    ///
+    /// At top level, runs directly under `with_transaction`'s `BEGIN IMMEDIATE`
+    /// with zero `SAVEPOINT` overhead; when nested on the same thread, wraps
+    /// `f` in a SQLite savepoint so an inner error rolls back only the nested
+    /// step even if the outer caller catches the error and continues.
+    pub(crate) fn with_write_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        use crate::SqliteResultExt as _;
+        let nested = self.connection.in_transaction_on_current_thread();
+        self.connection.with_transaction(|| {
+            let mut conn = self.connection.lock()?;
+            if nested {
+                let sp = conn.savepoint().storage()?;
+                let out = f(&sp)?;
+                sp.commit().storage()?;
+                Ok(out)
+            } else {
+                f(&conn)
+            }
+        })
+    }
+
+    /// Run a multi-statement read under a consistent snapshot. If the current
+    /// thread already holds an enclosing transaction on this connection, reuse
+    /// that transaction's snapshot directly; otherwise open a deferred read
+    /// transaction so readers do not acquire a write reservation.
+    pub(crate) fn with_read_tx<T, E>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<cgka_traits::storage::StorageError>,
+    {
+        use crate::SqliteResultExt as _;
+        let conn = self.lock()?;
+        if self.connection.in_transaction_on_current_thread() {
+            f(&conn)
+        } else {
+            let tx = conn.unchecked_transaction().storage()?;
+            let out = f(&tx)?;
+            tx.commit().storage()?;
+            Ok(out)
+        }
+    }
 }

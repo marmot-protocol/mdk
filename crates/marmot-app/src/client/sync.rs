@@ -372,6 +372,10 @@ impl InventoryBatch {
         self.len = 0;
     }
 
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     fn flush(&mut self, client: &AppClient) {
         client.record_reconciliation_items(
             self.items[..self.len]
@@ -589,6 +593,62 @@ struct EffectProjectionProgress {
     /// and any other retained batches for the group have finished projecting
     /// (including `AppMessageInvalidated` withdrawals; SC-083).
     scrub_groups: Vec<GroupId>,
+}
+
+/// Captures in-memory projection queues mutated inside a batched
+/// `app_storage` transaction so a SQLite rollback restores exact retry state.
+struct ProjectionTxSnapshot {
+    pending_applied_effects: std::collections::VecDeque<PendingAppliedEffects>,
+    pending_application_event_acks: HashSet<cgka_traits::MessageId>,
+    pending_group_projection_updates: HashSet<String>,
+    pending_local_group_deletion_frontier_clears: HashMap<String, u64>,
+    pending_settled_scrub_groups: Vec<GroupId>,
+    pending_projection_updates: Vec<crate::AppProjectionUpdate>,
+    pending_applied_sync_summary: SyncSummary,
+    pending_runtime_group_subscription_refresh: bool,
+    saved_transport_timestamp: Option<u64>,
+    pending_seen_event_count: usize,
+    pending_member_add_push_shares: HashSet<GroupId>,
+    pending_own_add_push_snapshots: HashMap<GroupId, u64>,
+}
+
+impl ProjectionTxSnapshot {
+    fn capture(client: &AppClient) -> Self {
+        Self {
+            pending_applied_effects: client.pending_applied_effects.clone(),
+            pending_application_event_acks: client.pending_application_event_acks.clone(),
+            pending_group_projection_updates: client.pending_group_projection_updates.clone(),
+            pending_local_group_deletion_frontier_clears: client
+                .pending_local_group_deletion_frontier_clears
+                .clone(),
+            pending_settled_scrub_groups: client.pending_settled_scrub_groups.clone(),
+            pending_projection_updates: client.pending_projection_updates.clone(),
+            pending_applied_sync_summary: client.pending_applied_sync_summary.clone(),
+            pending_runtime_group_subscription_refresh: client
+                .pending_runtime_group_subscription_refresh,
+            saved_transport_timestamp: client.saved_transport_timestamp,
+            pending_seen_event_count: client.pending_seen_event_count,
+            pending_member_add_push_shares: client.pending_member_add_push_shares.clone(),
+            pending_own_add_push_snapshots: client.pending_own_add_push_snapshots.clone(),
+        }
+    }
+
+    fn restore(self, client: &mut AppClient) {
+        client.pending_applied_effects = self.pending_applied_effects;
+        client.pending_application_event_acks = self.pending_application_event_acks;
+        client.pending_group_projection_updates = self.pending_group_projection_updates;
+        client.pending_local_group_deletion_frontier_clears =
+            self.pending_local_group_deletion_frontier_clears;
+        client.pending_settled_scrub_groups = self.pending_settled_scrub_groups;
+        client.pending_projection_updates = self.pending_projection_updates;
+        client.pending_applied_sync_summary = self.pending_applied_sync_summary;
+        client.pending_runtime_group_subscription_refresh =
+            self.pending_runtime_group_subscription_refresh;
+        client.saved_transport_timestamp = self.saved_transport_timestamp;
+        client.pending_seen_event_count = self.pending_seen_event_count;
+        client.pending_member_add_push_shares = self.pending_member_add_push_shares;
+        client.pending_own_add_push_snapshots = self.pending_own_add_push_snapshots;
+    }
 }
 
 /// Whether `event` is an application message for a group the mirror holds.
@@ -1080,6 +1140,37 @@ impl AppClient {
         publish_result
     }
 
+    pub(crate) async fn observe_recovery_evidence_then_fail_if_publish_failed_and_finish_sync(
+        &mut self,
+        effects: &marmot_session::AccountDeviceEffects,
+        finish: impl FnOnce(&mut Self) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let publish_result = fail_if_publish_failed(effects);
+        if publish_result.is_err() {
+            self.observe_failed_publish_effects_best_effort(effects)
+                .await;
+            return publish_result;
+        }
+        let mut finish = Some(finish);
+        if let Err(error) = self
+            .observe_native_membership_effects_with_finalizer(effects, &mut finish)
+            .await
+        {
+            self.pending_runtime_group_subscription_refresh = true;
+            tracing::warn!(
+                target: "marmot_app::client",
+                method = "observe_native_membership_effects",
+                error_kind = error.privacy_safe_kind(),
+                "native membership projection deferred"
+            );
+        }
+        if let Some(finish) = finish {
+            finish(self)?;
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
+        Ok(())
+    }
+
     /// Observe native device facts at command/maintenance boundaries that
     /// otherwise synthesize only their own timeline rows. Preserve event order
     /// and reuse route refresh and subscriber buffering from the full observer.
@@ -1087,8 +1178,29 @@ impl AppClient {
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
     ) -> Result<(), AppError> {
+        type SyncFinalizer = fn(&mut AppClient) -> Result<(), AppError>;
+        let mut none: Option<SyncFinalizer> = None;
+        self.observe_native_membership_effects_with_finalizer(effects, &mut none)
+            .await
+    }
+
+    async fn observe_native_membership_effects_with_finalizer<F>(
+        &mut self,
+        effects: &marmot_session::AccountDeviceEffects,
+        finish: &mut Option<F>,
+    ) -> Result<(), AppError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), AppError>,
+    {
         let queued = self.pending_applied_effects.len();
-        self.retain_effect_projection(effects, "", unix_now_seconds(), false);
+        let batch_pq_scan = self.pending_applied_effects_are_app_storage_only()
+            && effects.published_app_messages.is_empty()
+            && effects.failed_app_messages.is_empty();
+        if batch_pq_scan {
+            self.retain_effect_projection_without_pq_scan(effects, "", unix_now_seconds(), false);
+        } else {
+            self.retain_effect_projection(effects, "", unix_now_seconds(), false);
+        }
         if self.pending_applied_effects.len() > queued {
             let batch = self.pending_applied_effects.back_mut().expect("new batch");
             batch.native_only = true;
@@ -1123,6 +1235,68 @@ impl AppClient {
                 }
             }
         }
+        // Queue the activity suffix behind native cleanup, before either phase
+        // can suspend. Cancellation must not leave it owned by the command.
+        self.queue_own_group_system_projection_updates(effects);
+        if self.pending_applied_effects_are_app_storage_only() {
+            let snapshot = ProjectionTxSnapshot::capture(self);
+            let mut released_deliveries = Vec::new();
+            let mut deferred_prunes = Vec::new();
+            let mut deferred_finish = finish.take();
+            let tx_result = self.with_app_storage_tx(|this| {
+                if batch_pq_scan {
+                    this.note_peer_pq_keys(effects);
+                }
+                let successors_added = this.project_created_reinit_successors(&effects.events)?;
+                if successors_added {
+                    this.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                }
+                // Member adds reach this boundary only as activity, never through the
+                // shared projection seam, so queue their push-token shares here.
+                this.queue_push_registration_shares_for_member_adds(&effects.events);
+                let routes_dirty = this.retry_applied_effect_projections_buffered_sync(
+                    &mut released_deliveries,
+                    &mut deferred_prunes,
+                )?;
+                let routes_changed = this.refresh_group_routes()?.routing_changed;
+                let needs_sync = routes_dirty || routes_changed || successors_added;
+                if !needs_sync {
+                    if let Some(finish_fn) = deferred_finish.take() {
+                        finish_fn(this)?;
+                    }
+                    this.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                }
+                Ok(needs_sync)
+            });
+            match tx_result {
+                Ok(needs_sync) => {
+                    for id in released_deliveries {
+                        self.adapter.release_account_delivery(&id);
+                    }
+                    for group_id in deferred_prunes {
+                        let _ = self.prune_plaintext_retention_for_group(&group_id);
+                    }
+                    self.drain_ready_settled_scrub_groups();
+                    *finish = deferred_finish;
+                    if needs_sync {
+                        self.sync_runtime_groups().await?;
+                        if finish.is_none() {
+                            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    snapshot.restore(self);
+                    if batch_pq_scan {
+                        self.note_peer_pq_keys(effects);
+                    }
+                    self.note_retained_projection_failure(&error);
+                    *finish = deferred_finish;
+                    return Err(error);
+                }
+            }
+        }
         let successors_added = self.project_created_reinit_successors(&effects.events)?;
         if successors_added {
             // Projecting a successor retired its predecessor's chat row: write
@@ -1130,9 +1304,6 @@ impl AppClient {
             // the chat never drops off the list while its route is subscribed.
             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
         }
-        // Queue the activity suffix behind native cleanup, before either phase
-        // can suspend. Cancellation must not leave it owned by the command.
-        self.queue_own_group_system_projection_updates(effects);
         // Member adds reach this boundary only as activity, never through the
         // shared projection seam, so queue their push-token shares here.
         self.queue_push_registration_shares_for_member_adds(&effects.events);
@@ -1141,7 +1312,10 @@ impl AppClient {
         if routes_dirty || routes_changed || successors_added {
             self.sync_runtime_groups().await?;
         }
-        self.save_state_with_pending_local_group_deletion_frontier_clears()
+        if finish.is_none() {
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
+        Ok(())
     }
 
     /// Project each `ReInit` successor this device created in Phase 2. Its
@@ -2548,6 +2722,22 @@ impl AppClient {
         received_at: u64,
         drained: bool,
     ) {
+        self.retain_effect_projection_without_pq_scan(
+            effects,
+            source_message_id_hex,
+            received_at,
+            drained,
+        );
+        self.note_peer_pq_keys(effects);
+    }
+
+    fn retain_effect_projection_without_pq_scan(
+        &mut self,
+        effects: &marmot_session::AccountDeviceEffects,
+        source_message_id_hex: &str,
+        received_at: u64,
+        drained: bool,
+    ) {
         self.note_effects_for_read_state(effects);
         self.observe_recovery_evidence(effects);
         self.remember_pending_convergence_groups(effects);
@@ -2556,7 +2746,6 @@ impl AppClient {
         self.note_device_group_removal(effects);
         self.note_superseded_intent_reports(effects);
         self.settle_accepted_push_announces(effects);
-        self.note_peer_pq_keys(effects);
         self.enqueue_effect_projection(effects, source_message_id_hex, received_at, drained);
     }
 
@@ -2675,141 +2864,247 @@ impl AppClient {
         Ok(())
     }
 
+    /// Returns whether every currently retained projection batch can execute
+    /// purely against `app_storage` without `.await` points or `engine_storage`
+    /// writes, making it safe to coalesce inside a single `app_storage` SQLite
+    /// write transaction without deadlocking across connections.
+    pub(super) fn pending_applied_effects_are_app_storage_only(&self) -> bool {
+        let device_group = self.runtime.device_tag_group();
+        self.pending_applied_effects.iter().all(|pending| {
+            !pending.drained
+                && pending.effects.published_app_messages.is_empty()
+                && pending.effects.failed_app_messages.is_empty()
+                && !pending.effects.events.iter().any(|event| {
+                    if let Some(dg) = device_group
+                        && crate::groups::event_group_id(event) == Some(dg)
+                    {
+                        return true;
+                    }
+                    // `adopt_account_pq_seed` writes the updated PQ proof
+                    // signer to `engine_storage` via `self.runtime`.
+                    matches!(
+                        event,
+                        cgka_traits::engine::GroupEvent::MessageReceived { payload, .. }
+                            if cgka_traits::app_event::MarmotAppEvent::decode(payload)
+                                .is_ok_and(|decoded| {
+                                    decoded.kind == crate::client::account_pq_seed::KIND_ACCOUNT_PQ_SEED
+                                })
+                    )
+                })
+        })
+    }
+
+    fn project_next_retained_batch_sync(
+        &mut self,
+        summary: &mut SyncSummary,
+        release_deliveries_immediately: bool,
+        released_deliveries: &mut Vec<cgka_traits::MessageId>,
+        mut deferred_retention_prunes: Option<&mut Vec<GroupId>>,
+    ) -> Result<Option<(bool, bool)>, AppError> {
+        let Some(mut pending) = self.pending_applied_effects.front().cloned() else {
+            return Ok(None);
+        };
+        let mut bookkeeping = self.project_retained_bookkeeping(&mut pending);
+        let mut successor_added = false;
+        if bookkeeping.is_ok() && pending.native_only {
+            bookkeeping = self
+                .project_retained_reinit_successors(&pending.effects.events)
+                .map(|added| {
+                    successor_added = added;
+                    pending.progress.routes_dirty |= added;
+                });
+        }
+        summary
+            .projection_updates
+            .append(&mut pending.leading_updates);
+        let projected_effects = if pending.native_only {
+            let mut native = (*pending.effects).clone();
+            native.events.retain(|event| {
+                matches!(
+                    event,
+                    cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated { .. }
+                        | cgka_traits::engine::GroupEvent::LocalGroupCopyRestored { .. }
+                        | cgka_traits::engine::GroupEvent::GroupMemberLeavesRemoved { .. }
+                )
+            });
+            std::sync::Arc::new(native)
+        } else {
+            std::sync::Arc::clone(&pending.effects)
+        };
+        let has_outbox_events = projected_effects.events.iter().any(|event| {
+            matches!(
+                event,
+                cgka_traits::engine::GroupEvent::MessageReceived { .. }
+                    | cgka_traits::engine::GroupEvent::GroupJoined { .. }
+            )
+        });
+        let mut batch_summary = std::mem::take(&mut pending.uncommitted_summary);
+        let result = bookkeeping.and_then(|()| {
+            if pending.activity_only {
+                self.try_project_group_system_rows(
+                    &projected_effects.events,
+                    pending.received_at,
+                    &mut batch_summary.projection_updates,
+                    &mut pending.progress.system_row_cursor,
+                )
+                .map(|()| false)
+            } else if pending.drained {
+                self.project_drained_effects(
+                    &projected_effects,
+                    pending.received_at,
+                    &mut batch_summary,
+                    &mut pending.progress,
+                )
+                .map(|()| false)
+            } else {
+                self.observe_account_device_effects_inner(
+                    &projected_effects,
+                    &mut batch_summary,
+                    &pending.source_message_id_hex,
+                    pending.received_at,
+                    &mut pending.progress,
+                    deferred_retention_prunes.as_deref_mut(),
+                )
+            }
+        });
+        if result.is_err() && has_outbox_events {
+            // The live ingest failure keeps these engine outbox rows for
+            // restart replay. Retain their summary and re-stage their acks
+            // on retry without repeating completed native cleanup.
+            for (event, progress) in pending
+                .effects
+                .events
+                .iter()
+                .zip(&mut pending.progress.events)
+            {
+                let id = match event {
+                    cgka_traits::engine::GroupEvent::MessageReceived { message_id, .. } => {
+                        message_id
+                    }
+                    cgka_traits::engine::GroupEvent::GroupJoined { via_welcome, .. } => via_welcome,
+                    _ => continue,
+                };
+                self.pending_application_event_acks.remove(id);
+                progress.completed = false;
+            }
+        }
+        if has_outbox_events {
+            pending.uncommitted_summary = batch_summary;
+        } else {
+            summary.merge(batch_summary);
+        }
+        self.pending_runtime_group_subscription_refresh |= pending.progress.routes_dirty;
+        let deferred = result
+            .as_ref()
+            .is_err_and(|error| self.defer_quarantined_group_projection(error, &mut pending));
+        // No await precedes this checkpoint. Cancellation retains native
+        // progress and any summary whose outbox acknowledgement is owed.
+        *self
+            .pending_applied_effects
+            .front_mut()
+            .expect("queued batch") = pending.clone();
+        if deferred {
+            return Ok(Some((false, false)));
+        }
+        let batch_routes_dirty = match result {
+            Ok(routes_dirty) => routes_dirty || successor_added,
+            Err(error) => {
+                self.note_retained_projection_failure(&error);
+                return Err(error);
+            }
+        };
+        for event in &projected_effects.events {
+            use cgka_traits::engine::GroupEvent;
+            if matches!(
+                event,
+                GroupEvent::GroupJoined { .. }
+                    | GroupEvent::LocalGroupCopyTerminated { .. }
+                    | GroupEvent::LocalGroupCopyRestored { .. }
+                    | GroupEvent::GroupHydrationRecovered { .. }
+                    | GroupEvent::GroupUnrecoverable { .. }
+            ) {
+                self.backup_restore.availability_changed = true;
+            }
+        }
+        // Only post-engine-success batches own this pin. Projection has
+        // settled; release before any checkpoint can seal a newer cursor.
+        if let Some(id) = &pending.source_delivery_id {
+            if release_deliveries_immediately {
+                self.adapter.release_account_delivery(id);
+            } else {
+                released_deliveries.push(id.clone());
+            }
+        }
+        if pending.drained {
+            return Ok(Some((batch_routes_dirty, true)));
+        }
+        summary.merge(pending.uncommitted_summary);
+        self.pending_applied_effects.pop_front();
+        self.retained_projection_failures = 0;
+        for group_id in pending.progress.scrub_groups {
+            owe_settled_scrub(&mut self.pending_settled_scrub_groups, &group_id);
+        }
+        if deferred_retention_prunes.is_none() {
+            self.drain_ready_settled_scrub_groups();
+        }
+        Ok(Some((batch_routes_dirty, false)))
+    }
+
+    fn retry_applied_effect_projections_sync_all(
+        &mut self,
+        summary: &mut SyncSummary,
+        released_deliveries: &mut Vec<cgka_traits::MessageId>,
+        deferred_retention_prunes: &mut Vec<GroupId>,
+    ) -> Result<bool, AppError> {
+        let mut routes_dirty = false;
+        while let Some((batch_routes_dirty, needs_drained_checkpoint)) = self
+            .project_next_retained_batch_sync(
+                summary,
+                false,
+                released_deliveries,
+                Some(deferred_retention_prunes),
+            )?
+        {
+            debug_assert!(
+                !needs_drained_checkpoint,
+                "sync projection requires non-drained batches"
+            );
+            routes_dirty |= batch_routes_dirty;
+        }
+        Ok(routes_dirty)
+    }
+
+    fn retry_applied_effect_projections_buffered_sync(
+        &mut self,
+        released_deliveries: &mut Vec<cgka_traits::MessageId>,
+        deferred_retention_prunes: &mut Vec<GroupId>,
+    ) -> Result<bool, AppError> {
+        let mut summary = self.take_pending_applied_sync_summary();
+        let result = self.retry_applied_effect_projections_sync_all(
+            &mut summary,
+            released_deliveries,
+            deferred_retention_prunes,
+        );
+        self.pending_applied_sync_summary.merge(summary);
+        result
+    }
+
     async fn retry_applied_effect_projections(
         &mut self,
         summary: &mut SyncSummary,
     ) -> Result<bool, AppError> {
         let mut routes_dirty = false;
-        while let Some(mut pending) = self.pending_applied_effects.front().cloned() {
-            let mut bookkeeping = self.project_retained_bookkeeping(&mut pending);
-            let mut successor_added = false;
-            if bookkeeping.is_ok() && pending.native_only {
-                bookkeeping = self
-                    .project_retained_reinit_successors(&pending.effects.events)
-                    .map(|added| {
-                        successor_added = added;
-                        pending.progress.routes_dirty |= added;
-                    });
-            }
-            summary
-                .projection_updates
-                .append(&mut pending.leading_updates);
-            let projected_effects = if pending.native_only {
-                let mut native = (*pending.effects).clone();
-                native.events.retain(|event| {
-                    matches!(
-                        event,
-                        cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated { .. }
-                            | cgka_traits::engine::GroupEvent::LocalGroupCopyRestored { .. }
-                            | cgka_traits::engine::GroupEvent::GroupMemberLeavesRemoved { .. }
-                    )
-                });
-                std::sync::Arc::new(native)
-            } else {
-                std::sync::Arc::clone(&pending.effects)
-            };
-            let has_outbox_events = projected_effects.events.iter().any(|event| {
-                matches!(
-                    event,
-                    cgka_traits::engine::GroupEvent::MessageReceived { .. }
-                        | cgka_traits::engine::GroupEvent::GroupJoined { .. }
-                )
-            });
-            let mut batch_summary = std::mem::take(&mut pending.uncommitted_summary);
-            let result = bookkeeping.and_then(|()| {
-                if pending.activity_only {
-                    self.try_project_group_system_rows(
-                        &projected_effects.events,
-                        pending.received_at,
-                        &mut batch_summary.projection_updates,
-                        &mut pending.progress.system_row_cursor,
-                    )
-                    .map(|()| false)
-                } else if pending.drained {
-                    self.project_drained_effects(
-                        &projected_effects,
-                        pending.received_at,
-                        &mut batch_summary,
-                        &mut pending.progress,
-                    )
-                    .map(|()| false)
-                } else {
-                    self.observe_account_device_effects_inner(
-                        &projected_effects,
-                        &mut batch_summary,
-                        &pending.source_message_id_hex,
-                        pending.received_at,
-                        &mut pending.progress,
-                    )
-                }
-            });
-            if result.is_err() && has_outbox_events {
-                // The live ingest failure keeps these engine outbox rows for
-                // restart replay. Retain their summary and re-stage their acks
-                // on retry without repeating completed native cleanup.
-                for (event, progress) in pending
-                    .effects
-                    .events
-                    .iter()
-                    .zip(&mut pending.progress.events)
-                {
-                    let id = match event {
-                        cgka_traits::engine::GroupEvent::MessageReceived { message_id, .. } => {
-                            message_id
-                        }
-                        cgka_traits::engine::GroupEvent::GroupJoined { via_welcome, .. } => {
-                            via_welcome
-                        }
-                        _ => continue,
-                    };
-                    self.pending_application_event_acks.remove(id);
-                    progress.completed = false;
-                }
-            }
-            if has_outbox_events {
-                pending.uncommitted_summary = batch_summary;
-            } else {
-                summary.merge(batch_summary);
-            }
-            self.pending_runtime_group_subscription_refresh |= pending.progress.routes_dirty;
-            let deferred = result
-                .as_ref()
-                .is_err_and(|error| self.defer_quarantined_group_projection(error, &mut pending));
-            // No await precedes this checkpoint. Cancellation retains native
-            // progress and any summary whose outbox acknowledgement is owed.
-            *self
-                .pending_applied_effects
-                .front_mut()
-                .expect("queued batch") = pending.clone();
-            if deferred {
-                continue;
-            }
-            routes_dirty |= match result {
-                Ok(routes_dirty) => routes_dirty || successor_added,
-                Err(error) => {
-                    self.note_retained_projection_failure(&error);
-                    return Err(error);
-                }
-            };
-            for event in &projected_effects.events {
-                use cgka_traits::engine::GroupEvent;
-                if matches!(
-                    event,
-                    GroupEvent::GroupJoined { .. }
-                        | GroupEvent::LocalGroupCopyTerminated { .. }
-                        | GroupEvent::LocalGroupCopyRestored { .. }
-                        | GroupEvent::GroupHydrationRecovered { .. }
-                        | GroupEvent::GroupUnrecoverable { .. }
-                ) {
-                    self.backup_restore.availability_changed = true;
-                }
-            }
-            // Only post-engine-success batches own this pin. Projection has
-            // settled; release before any checkpoint can seal a newer cursor.
-            if let Some(id) = &pending.source_delivery_id {
-                self.adapter.release_account_delivery(id);
-            }
-            if pending.drained {
+        let mut unused_released = Vec::new();
+        while let Some((batch_routes_dirty, needs_drained_checkpoint)) =
+            self.project_next_retained_batch_sync(summary, true, &mut unused_released, None)?
+        {
+            routes_dirty |= batch_routes_dirty;
+            if needs_drained_checkpoint {
+                let pending = self
+                    .pending_applied_effects
+                    .front()
+                    .expect("drained batch still queued")
+                    .clone();
                 self.pending_applied_sync_summary
                     .merge(std::mem::take(summary));
                 let checkpoint = self
@@ -2823,14 +3118,14 @@ impl AppClient {
                     return Err(error);
                 }
                 self.drain_epoch_stall_escalations(summary);
+                summary.merge(pending.uncommitted_summary);
+                self.pending_applied_effects.pop_front();
+                self.retained_projection_failures = 0;
+                for group_id in pending.progress.scrub_groups {
+                    owe_settled_scrub(&mut self.pending_settled_scrub_groups, &group_id);
+                }
+                self.drain_ready_settled_scrub_groups();
             }
-            summary.merge(pending.uncommitted_summary);
-            self.pending_applied_effects.pop_front();
-            self.retained_projection_failures = 0;
-            for group_id in pending.progress.scrub_groups {
-                owe_settled_scrub(&mut self.pending_settled_scrub_groups, &group_id);
-            }
-            self.drain_ready_settled_scrub_groups();
         }
         Ok(routes_dirty)
     }
@@ -4655,17 +4950,23 @@ impl AppClient {
             client.nudge_sign_in_if_not_addressed();
         }
         let queued = client.pending_applied_effects.len();
-        client.retain_effect_projection(
-            &effects.effects,
-            &source_message_id_hex,
-            source_received_at,
-            false,
-        );
-        if let Some(before) = rejoin_offers_before {
-            // Account-wide eviction may remove an offer for a different group.
-            // Invalidate every changed group's host projection, not just the
-            // incoming Welcome's group. This scan reads bounded metadata only.
-            client.reconcile_rejoin_offer_changes(before)?;
+        let batch_pq_scan = client.pending_applied_effects_are_app_storage_only()
+            && effects.effects.published_app_messages.is_empty()
+            && effects.effects.failed_app_messages.is_empty();
+        if batch_pq_scan {
+            client.retain_effect_projection_without_pq_scan(
+                &effects.effects,
+                &source_message_id_hex,
+                source_received_at,
+                false,
+            );
+        } else {
+            client.retain_effect_projection(
+                &effects.effects,
+                &source_message_id_hex,
+                source_received_at,
+                false,
+            );
         }
         let source_released = client
             .transport_receipts()?
@@ -4713,12 +5014,6 @@ impl AppClient {
                 .back_mut()
                 .expect("accepted delivery batch")
                 .source_delivery_id = Some(source_message_id.clone());
-        }
-        if !must_stay_fetchable
-            && !defer_inventory
-            && let Some((route, item)) = &reconciliation_record
-        {
-            client.record_reconciliation_items(std::iter::once((route, item)));
         }
         let refused_group = match &effects.outcome {
             IngestOutcome::ResourceRefused { group_id, .. } => Some(group_id.clone()),
@@ -4781,13 +5076,70 @@ impl AppClient {
             .filter(|event_id| !client.pending_application_event_acks.contains(event_id))
             .collect::<Vec<_>>();
         client.prepend_pending_applied_summary(summary);
-        let routes_dirty = match client.retry_applied_effect_projections(summary).await {
-            Ok(routes_dirty) => routes_dirty,
-            Err(error) => {
-                for event_id in new_application_event_ack_candidates {
-                    client.pending_application_event_acks.remove(&event_id);
+        let write_inventory_now = !must_stay_fetchable && !defer_inventory;
+        let routes_dirty = if client.pending_applied_effects_are_app_storage_only() {
+            let snapshot = ProjectionTxSnapshot::capture(client);
+            let summary_before = summary.clone();
+            let mut released_deliveries = Vec::new();
+            let mut deferred_prunes = Vec::new();
+            let tx_result = client.with_app_storage_tx(|this| {
+                if batch_pq_scan {
+                    this.note_peer_pq_keys(&effects.effects);
                 }
-                return Err(error);
+                if let Some(before) = rejoin_offers_before {
+                    // Account-wide eviction may remove an offer for a different group.
+                    // Invalidate every changed group's host projection, not just the
+                    // incoming Welcome's group. This scan reads bounded metadata only.
+                    this.reconcile_rejoin_offer_changes(before)?;
+                }
+                if write_inventory_now && let Some((route, item)) = &reconciliation_record {
+                    this.record_reconciliation_items(std::iter::once((route, item)));
+                }
+                this.retry_applied_effect_projections_sync_all(
+                    summary,
+                    &mut released_deliveries,
+                    &mut deferred_prunes,
+                )
+            });
+            match tx_result {
+                Ok(routes_dirty) => {
+                    for id in released_deliveries {
+                        client.adapter.release_account_delivery(&id);
+                    }
+                    for group_id in deferred_prunes {
+                        client.prune_plaintext_retention_for_group(&group_id)?;
+                    }
+                    client.drain_ready_settled_scrub_groups();
+                    routes_dirty
+                }
+                Err(error) => {
+                    snapshot.restore(client);
+                    if batch_pq_scan {
+                        client.note_peer_pq_keys(&effects.effects);
+                    }
+                    *summary = summary_before;
+                    for event_id in new_application_event_ack_candidates {
+                        client.pending_application_event_acks.remove(&event_id);
+                    }
+                    client.note_retained_projection_failure(&error);
+                    return Err(error);
+                }
+            }
+        } else {
+            if let Some(before) = rejoin_offers_before {
+                client.reconcile_rejoin_offer_changes(before)?;
+            }
+            if write_inventory_now && let Some((route, item)) = &reconciliation_record {
+                client.record_reconciliation_items(std::iter::once((route, item)));
+            }
+            match client.retry_applied_effect_projections(summary).await {
+                Ok(routes_dirty) => routes_dirty,
+                Err(error) => {
+                    for event_id in new_application_event_ack_candidates {
+                        client.pending_application_event_acks.remove(&event_id);
+                    }
+                    return Err(error);
+                }
             }
         };
         // Publishing here is incidental work triggered by the inbound
@@ -5258,8 +5610,17 @@ impl AppClient {
                 .entry((published.group_id.clone(), published.app_event_id.clone()))
                 .or_insert(PendingMessageNotification::Waiting);
         }
-        self.retain_effect_projection(effects, "", unix_now_seconds(), false);
-        if let Err(error) = fail_if_publish_failed(effects) {
+        let publish_failed = fail_if_publish_failed(effects);
+        let batch_pq_scan = publish_failed.is_ok()
+            && self.pending_applied_effects_are_app_storage_only()
+            && effects.published_app_messages.is_empty()
+            && effects.failed_app_messages.is_empty();
+        if batch_pq_scan {
+            self.retain_effect_projection_without_pq_scan(effects, "", unix_now_seconds(), false);
+        } else {
+            self.retain_effect_projection(effects, "", unix_now_seconds(), false);
+        }
+        if let Err(error) = publish_failed {
             // The primary publish error must not skip committed route/state
             // checkpoints or consume their one-shot scheduling edge.
             if self
@@ -5272,23 +5633,84 @@ impl AppClient {
             }
             return Err(error);
         }
-        self.refresh_group(group_id);
-
-        // Completed deltas stay in the client through route, notification and
-        // invitation awaits; only the returning caller transfers their owner.
-        let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
-        let routes_changed = match self.refresh_group_routes() {
-            Ok(refresh) => refresh.routing_changed,
-            Err(error) => {
-                self.pending_runtime_group_subscription_refresh = true;
-                return Err(error);
+        if self.pending_applied_effects_are_app_storage_only() {
+            let snapshot = ProjectionTxSnapshot::capture(self);
+            let mut released_deliveries = Vec::new();
+            let mut deferred_prunes = Vec::new();
+            let mut route_refresh_failed = false;
+            let tx_result = self.with_app_storage_tx(|this| {
+                if batch_pq_scan {
+                    this.note_peer_pq_keys(effects);
+                }
+                this.refresh_group(group_id);
+                // Completed deltas stay in the client through route, notification and
+                // invitation awaits; only the returning caller transfers their owner.
+                let routes_dirty = this.retry_applied_effect_projections_buffered_sync(
+                    &mut released_deliveries,
+                    &mut deferred_prunes,
+                )?;
+                let routes_changed = match this.refresh_group_routes() {
+                    Ok(refresh) => refresh.routing_changed,
+                    Err(error) => {
+                        route_refresh_failed = true;
+                        return Err(error);
+                    }
+                };
+                let needs_sync = routes_dirty || routes_changed;
+                if !needs_sync {
+                    this.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                }
+                Ok(needs_sync)
+            });
+            match tx_result {
+                Ok(needs_sync) => {
+                    for id in released_deliveries {
+                        self.adapter.release_account_delivery(&id);
+                    }
+                    for pruned_group in deferred_prunes {
+                        self.prune_plaintext_retention_for_group(&pruned_group)?;
+                    }
+                    self.drain_ready_settled_scrub_groups();
+                    if needs_sync {
+                        self.sync_runtime_groups().await?;
+                        self.prune_plaintext_retention_for_group(group_id)?;
+                        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    } else {
+                        self.prune_plaintext_retention_for_group(group_id)?;
+                    }
+                }
+                Err(error) => {
+                    snapshot.restore(self);
+                    if batch_pq_scan {
+                        self.note_peer_pq_keys(effects);
+                    }
+                    if route_refresh_failed {
+                        self.pending_runtime_group_subscription_refresh = true;
+                    } else {
+                        self.note_retained_projection_failure(&error);
+                    }
+                    return Err(error);
+                }
             }
-        };
-        if routes_dirty || routes_changed {
-            self.sync_runtime_groups().await?;
+        } else {
+            self.refresh_group(group_id);
+
+            // Completed deltas stay in the client through route, notification and
+            // invitation awaits; only the returning caller transfers their owner.
+            let routes_dirty = self.retry_applied_effect_projections_buffered().await?;
+            let routes_changed = match self.refresh_group_routes() {
+                Ok(refresh) => refresh.routing_changed,
+                Err(error) => {
+                    self.pending_runtime_group_subscription_refresh = true;
+                    return Err(error);
+                }
+            };
+            if routes_dirty || routes_changed {
+                self.sync_runtime_groups().await?;
+            }
+            self.prune_plaintext_retention_for_group(group_id)?;
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
         }
-        self.prune_plaintext_retention_for_group(group_id)?;
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
         self.publish_checkpointed_resumed_message_notifications()
             .await?;
         if self.has_in_place_recovery_runner() {
@@ -5898,7 +6320,12 @@ impl AppClient {
         }
         #[cfg(test)]
         if let Some(hook) = self.test_after_checkpoint_save.take() {
-            hook();
+            if let Ok(account_storage) = storage.as_ref() {
+                use cgka_traits::storage::StorageProvider as _;
+                account_storage.after_commit(Box::new(hook));
+            } else {
+                hook();
+            }
         }
         if result.is_ok() {
             // A delta save marks the whole chat list stale, so it covers
@@ -6470,6 +6897,7 @@ impl AppClient {
         source_message_id_hex: &str,
         source_received_at: u64,
         progress: &mut EffectProjectionProgress,
+        deferred_retention_prunes: Option<&mut Vec<GroupId>>,
     ) -> Result<bool, AppError> {
         let display_names = self.display_names_for_events(&effects.events);
         if progress.frontiers.is_none() {
@@ -6690,10 +7118,19 @@ impl AppClient {
         }
         // Each group the batch recorded messages for prunes its expired
         // plaintext once, after the last of them (mdk#3805). A failed prune
-        // keeps the rest owed to the batch's retry.
-        while let Some(group_id) = progress.retention_prunes.last().cloned() {
-            self.prune_plaintext_retention_for_group(&group_id)?;
-            progress.retention_prunes.pop();
+        // keeps the rest owed to the batch's retry. When running inside a
+        // batched `app_storage` transaction, defer secure-delete pruning until
+        // right after commit so `PRAGMA secure_delete = ON` + WAL truncation
+        // run outside any enclosing transaction.
+        if let Some(deferred) = deferred_retention_prunes {
+            while let Some(group_id) = progress.retention_prunes.pop() {
+                owe_retention_prune(deferred, &group_id);
+            }
+        } else {
+            while let Some(group_id) = progress.retention_prunes.last().cloned() {
+                self.prune_plaintext_retention_for_group(&group_id)?;
+                progress.retention_prunes.pop();
+            }
         }
         if !progress.terminal_frontiers_cleared {
             self.clear_terminal_local_group_deletion_frontiers(effects)?;

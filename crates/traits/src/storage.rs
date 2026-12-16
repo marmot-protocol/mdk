@@ -1973,6 +1973,23 @@ pub struct GroupWriteGeneration {
     pub committed: u64,
 }
 
+/// Canonical group state loaded read-only from a persisted snapshot into an
+/// isolated in-memory OpenMLS store for speculative copy-on-write probes.
+pub struct GroupStateImage<M> {
+    pub group: Group,
+    pub convergence_policy: Option<Vec<u8>>,
+    pub validated_tree_marker: Option<Vec<u8>>,
+    pub openmls: M,
+}
+
+/// Branch-addressed canonical group-state checkpoint loaded read-only into an
+/// isolated in-memory OpenMLS store for speculative copy-on-write probes.
+pub struct GroupCheckpointImage<M> {
+    pub group: Group,
+    pub validated_tree_marker: Option<Vec<u8>>,
+    pub openmls: M,
+}
+
 /// The single storage type parameter carried by the engine.
 ///
 /// Marmot storage concerns live on this trait. OpenMLS storage is exposed
@@ -2237,6 +2254,53 @@ pub trait StorageProvider:
     /// runs the work outside one, on its own snapshot alone.
     fn has_atomic_group_savepoints(&self) -> bool {
         false
+    }
+
+    /// Whether speculative read-only probes may run over an in-memory
+    /// copy-on-write overlay instead of mutating this store inside a
+    /// rolled-back savepoint or guard snapshot.
+    ///
+    /// A backend that returns `true` MUST also implement
+    /// [`Self::load_group_state_snapshot_readonly`] and
+    /// [`Self::load_group_state_checkpoint_readonly`] returning `Ok(Some(_))`
+    /// for existing snapshots and checkpoints without mutating `self`.
+    fn supports_readonly_overlay(&self) -> bool {
+        false
+    }
+
+    /// Whether `self` is already an in-memory copy-on-write overlay, so nested
+    /// speculative probes use `self`'s in-memory savepoints instead of wrapping
+    /// another overlay type recursively.
+    fn is_memory_overlay(&self) -> bool {
+        false
+    }
+
+    /// Read canonical group state from the named snapshot `name` into an
+    /// isolated in-memory [`Self::Mls`] store without mutating `self`.
+    ///
+    /// Returns `Ok(None)` when the backend does not support read-only snapshot
+    /// loading, or `Err(StorageError::SnapshotMissing(_))` when `name` does not
+    /// exist.
+    fn load_group_state_snapshot_readonly(
+        &self,
+        _group_id: &GroupId,
+        _name: &str,
+    ) -> StorageResult<Option<GroupStateImage<Self::Mls>>> {
+        Ok(None)
+    }
+
+    /// Read a branch-addressed group-state checkpoint into an isolated
+    /// in-memory [`Self::Mls`] store without mutating `self`.
+    ///
+    /// Returns `Ok(None)` when the backend does not support read-only
+    /// checkpoint loading, or `Err(StorageError::SnapshotMissing(_))` when
+    /// `checkpoint_id` does not exist.
+    fn load_group_state_checkpoint_readonly(
+        &self,
+        _group_id: &GroupId,
+        _checkpoint_id: &str,
+    ) -> StorageResult<Option<GroupCheckpointImage<Self::Mls>>> {
+        Ok(None)
     }
 
     /// Roll `group_id`'s canonical state back to the snapshot `name` and leave

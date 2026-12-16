@@ -827,6 +827,7 @@ dependencies = [
  "p256",
  "p384",
  "rand 0.8.6",
+ "rmp-serde",
  "rusqlite",
  "serde",
  "serde_json",

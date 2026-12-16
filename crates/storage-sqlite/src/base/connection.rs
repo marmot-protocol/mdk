@@ -764,6 +764,22 @@ impl SharedConnection {
         Self::new_with_read_only(connection, None)
     }
 
+    /// Open a throwaway unencrypted in-memory SQLite connection for read-only
+    /// snapshot materialization inside speculative probes. Never touches disk
+    /// or process-global SQLCipher settings.
+    pub(crate) fn open_ephemeral_in_memory() -> StorageResult<Self> {
+        let connection = rusqlite::Connection::open_in_memory().storage()?;
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = MEMORY;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA secure_delete = ON;",
+            )
+            .storage()?;
+        Ok(Self::new(connection))
+    }
+
     fn new_with_read_only(
         connection: rusqlite::Connection,
         read_only: Option<rusqlite::Connection>,
@@ -1231,6 +1247,15 @@ impl SharedConnection {
     /// Run a wakeup after the owning transaction commits, or immediately when
     /// called outside a transaction. Callers register only after their local
     /// savepoint succeeds. Rollback, panic, and failed commits discard wakeups.
+    pub(crate) fn in_transaction_on_current_thread(&self) -> bool {
+        let owner = self
+            .inner
+            .transaction_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        owner.as_ref() == Some(&std::thread::current().id())
+    }
+
     pub(crate) fn after_commit(&self, callback: impl FnOnce() + Send + 'static) {
         let owner = self
             .inner

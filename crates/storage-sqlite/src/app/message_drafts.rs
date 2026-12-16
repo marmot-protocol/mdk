@@ -174,39 +174,38 @@ impl fmt::Debug for StoredMessageDraftSummary {
 impl SqliteAppStorage {
     /// List draft preview metadata newest-first without loading attachment BLOBs.
     pub fn message_drafts(&self) -> StorageResult<Vec<StoredMessageDraftSummary>> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut drafts = {
-            let mut statement = tx
-                .prepare_cached(
-                    "SELECT group_id_hex, content, reply_to_message_id_hex,
-                            created_at_ms, updated_at_ms
-                     FROM message_drafts
-                     ORDER BY updated_at_ms DESC",
-                )
-                .storage()?;
-            statement
-                .query_map([], |row| {
-                    Ok(StoredMessageDraftSummary {
-                        group_id_hex: row.get(0)?,
-                        content: row.get(1)?,
-                        reply_to_message_id_hex: row.get(2)?,
-                        media_attachments: Vec::new(),
-                        created_at_ms: row.get(3)?,
-                        updated_at_ms: row.get(4)?,
+        self.with_read_tx(|tx| {
+            let mut drafts = {
+                let mut statement = tx
+                    .prepare_cached(
+                        "SELECT group_id_hex, content, reply_to_message_id_hex,
+                                created_at_ms, updated_at_ms
+                         FROM message_drafts
+                         ORDER BY updated_at_ms DESC",
+                    )
+                    .storage()?;
+                statement
+                    .query_map([], |row| {
+                        Ok(StoredMessageDraftSummary {
+                            group_id_hex: row.get(0)?,
+                            content: row.get(1)?,
+                            reply_to_message_id_hex: row.get(2)?,
+                            media_attachments: Vec::new(),
+                            created_at_ms: row.get(3)?,
+                            updated_at_ms: row.get(4)?,
+                        })
                     })
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?
-        };
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?
+            };
 
-        for draft in &mut drafts {
-            draft.media_attachments =
-                load_message_draft_attachment_summaries(&tx, &draft.group_id_hex)?;
-        }
-        tx.commit().storage()?;
-        Ok(drafts)
+            for draft in &mut drafts {
+                draft.media_attachments =
+                    load_message_draft_attachment_summaries(tx, &draft.group_id_hex)?;
+            }
+            Ok(drafts)
+        })
     }
 
     /// Load one fully hydrated draft for a chat, by any id of its `ReInit`
@@ -216,26 +215,24 @@ impl SqliteAppStorage {
         &self,
         group_id_hex: &str,
     ) -> Result<Option<StoredMessageDraft>, MessageDraftRevisionError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let group_id_hex =
-            crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&tx, group_id_hex)?;
-        let file_backed: bool = tx
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM message_draft_attachments
-                 WHERE group_id_hex = ?1 AND file_id IS NOT NULL)",
-                params![&group_id_hex],
-                |row| row.get(0),
-            )
-            .storage()?;
-        if file_backed {
-            return Err(MessageDraftRevisionError::Invalid(
-                "the draft holds a file-backed attachment",
-            ));
-        }
-        let draft = load_message_draft(&tx, &group_id_hex)?;
-        tx.commit().storage()?;
-        Ok(draft)
+        self.with_read_tx(|tx| {
+            let group_id_hex =
+                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(tx, group_id_hex)?;
+            let file_backed: bool = tx
+                .query_row_cached(
+                    "SELECT EXISTS(SELECT 1 FROM message_draft_attachments
+                     WHERE group_id_hex = ?1 AND file_id IS NOT NULL)",
+                    params![&group_id_hex],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if file_backed {
+                return Err(MessageDraftRevisionError::Invalid(
+                    "the draft holds a file-backed attachment",
+                ));
+            }
+            Ok(load_message_draft(tx, &group_id_hex)?)
+        })
     }
 
     /// Transactionally validate the group and upsert a draft plus its ordered

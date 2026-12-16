@@ -7038,8 +7038,8 @@ impl AppClient {
                 )
             });
             if should_project_locally {
-                let projection = (|| {
-                    let update = self.record_local_app_event_projection(
+                let projection = self.with_app_storage_tx(|this| {
+                    let update = this.record_local_app_event_projection(
                         group_id,
                         &sender,
                         &event,
@@ -7047,26 +7047,51 @@ impl AppClient {
                         source_state,
                         published.is_some(),
                     )?;
-                    on_local_projection(update);
-                    if published.is_some()
-                        && matches!(
-                            event.kind,
-                            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE
-                                | cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REMOVE
-                        )
-                    {
-                        self.scrub_deleted_app_events_by_control(group_id, &event.id)?;
+                    // Coalesce any pending account-state checkpoint and
+                    // push-announce bookkeeping with the local send projection
+                    // before retiring the engine fanout below.
+                    this.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    this.note_push_announce_after_send(group_id);
+                    Ok(update)
+                });
+                match projection {
+                    Ok(update) => {
+                        on_local_projection(update);
+                        // Secure deletion toggles `PRAGMA secure_delete = ON`
+                        // and checkpoints the WAL, so it must run outside any
+                        // enclosing SQLite transaction.
+                        let cleanup = (|| {
+                            if published.is_some()
+                                && matches!(
+                                    event.kind,
+                                    cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE
+                                        | cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REMOVE
+                                )
+                            {
+                                self.scrub_deleted_app_events_by_control(group_id, &event.id)?;
+                            }
+                            self.prune_plaintext_retention_for_group(group_id)
+                        })();
+                        if let Err(error) = cleanup {
+                            self.pending_convergence_groups.insert(group_id.clone());
+                            tracing::warn!(
+                                target: "marmot_app::messages",
+                                method = "send_app_event_with_local_projection",
+                                error_kind = error.privacy_safe_kind(),
+                                "accepted application-message projection deferred",
+                            );
+                        }
                     }
-                    self.prune_plaintext_retention_for_group(group_id)
-                })();
-                if let Err(error) = projection {
-                    self.pending_convergence_groups.insert(group_id.clone());
-                    tracing::warn!(
-                        target: "marmot_app::messages",
-                        method = "send_app_event_with_local_projection",
-                        error_kind = error.privacy_safe_kind(),
-                        "accepted application-message projection deferred",
-                    );
+                    Err(error) => {
+                        self.pending_convergence_groups.insert(group_id.clone());
+                        tracing::warn!(
+                            target: "marmot_app::messages",
+                            method = "send_app_event_with_local_projection",
+                            error_kind = error.privacy_safe_kind(),
+                            "accepted application-message projection deferred",
+                        );
+                        self.note_push_announce_after_send(group_id);
+                    }
                 }
             }
             // Finalization skips an already-completed local projection, repairs
@@ -7086,9 +7111,6 @@ impl AppClient {
                 )
                 .await;
                 self.remember_message_notification_sent(group_id, &app_event_id);
-            }
-            if should_project_locally {
-                self.note_push_announce_after_send(group_id);
             }
             #[cfg(test)]
             if !should_project_locally {
@@ -8617,21 +8639,25 @@ impl AppClient {
                             audit_context.clone(),
                         )
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
-                    let group_metadata = self.runtime.group_record(group_id).ok();
-                    let projection =
-                        self.event_group_projection(group_id, group_metadata.as_ref())?;
-                    add_group(
-                        &mut self.state,
-                        group_id,
-                        &projection,
-                        GroupConfirmationProjection::Preserve,
-                    );
-                    self.mark_group_projection_dirty(group_id);
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.observe_recovery_evidence_then_fail_if_publish_failed_and_finish_sync(
+                        &effects,
+                        |this| {
+                            this.record_human_action_succeeded(group_id, &audit_context, &effects);
+                            this.remember_published_reports(&effects);
+                            let group_metadata = this.runtime.group_record(group_id).ok();
+                            let projection =
+                                this.event_group_projection(group_id, group_metadata.as_ref())?;
+                            add_group(
+                                &mut this.state,
+                                group_id,
+                                &projection,
+                                GroupConfirmationProjection::Preserve,
+                            );
+                            this.mark_group_projection_dirty(group_id);
+                            Ok(())
+                        },
+                    )
+                    .await?;
                     Ok(send_summary_from_effects(&effects))
                 }),
                 marmot_observability::success_or_failure,

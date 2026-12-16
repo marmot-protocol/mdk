@@ -67,22 +67,40 @@ impl AppClient {
     /// verdict the send flow has no evidence to overturn. The one later
     /// revival is publish finalization's, on a relay acceptance of the row's
     /// own fanout (`revive_published_local_send`).
+    pub(crate) fn with_app_storage_tx<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        storage.with_transaction(|| f(self))
+    }
+
+    pub(crate) fn with_app_storage_tx_ref<T>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        storage.with_transaction(|| f(self))
+    }
+
     pub(crate) fn record_send_intent_projection(
         &self,
         group_id: &GroupId,
         sender: &str,
         event: &MarmotInnerEvent,
     ) -> Result<crate::AppProjectionUpdate, AppError> {
-        let recorded =
-            self.record_local_app_event_projection(group_id, sender, event, None, None, false)?;
-        Ok(self
-            .app
-            .clear_timeline_local_publish_failure(
-                &self.state.label,
-                &hex::encode(group_id.as_slice()),
-                &event.id,
-            )?
-            .unwrap_or(recorded))
+        self.with_app_storage_tx_ref(|this| {
+            let recorded =
+                this.record_local_app_event_projection(group_id, sender, event, None, None, false)?;
+            Ok(this
+                .app
+                .clear_timeline_local_publish_failure(
+                    &this.state.label,
+                    &hex::encode(group_id.as_slice()),
+                    &event.id,
+                )?
+                .unwrap_or(recorded))
+        })
     }
 
     /// `advance_read_marker`: pre-publish projections must pass `false` so a
@@ -128,35 +146,44 @@ impl AppClient {
             origin_commit_id: None,
             moderation_grant,
         };
-        // Publication carries the engine-stamped source authority.
-        let update = if advance_read_marker {
-            self.app
-                .record_account_app_event_refreshing_moderation_grant(
-                    &self.state.label,
-                    &message_projection,
-                )?
-        } else {
-            self.app
-                .record_account_app_event(&self.state.label, &message_projection)?
-        };
-        if advance_read_marker
+        let should_mark_read = advance_read_marker
             && (event.kind == MARMOT_APP_EVENT_KIND_POLL
-                || cgka_traits::is_chat_message(event.kind, &event.tags))
-        {
-            let read_marker =
-                self.app
-                    .mark_timeline_message_read(&self.state.label, &group_id_hex, &event.id);
-            if let Err(err) = read_marker {
-                let error_code = read_marker_error_code(&err);
-                tracing::warn!(
-                    target: "marmot_app::messages",
-                    method = "record_local_app_event_projection",
-                    error_code = %error_code,
-                    "local read marker update skipped after local send projection",
+                || cgka_traits::is_chat_message(event.kind, &event.tags));
+        let persist = |this: &Self| -> Result<crate::AppProjectionUpdate, AppError> {
+            // Publication carries the engine-stamped source authority.
+            let update = if advance_read_marker {
+                this.app
+                    .record_account_app_event_refreshing_moderation_grant(
+                        &this.state.label,
+                        &message_projection,
+                    )?
+            } else {
+                this.app
+                    .record_account_app_event(&this.state.label, &message_projection)?
+            };
+            if should_mark_read {
+                let read_marker = this.app.mark_timeline_message_read(
+                    &this.state.label,
+                    &group_id_hex,
+                    &event.id,
                 );
+                if let Err(err) = read_marker {
+                    let error_code = read_marker_error_code(&err);
+                    tracing::warn!(
+                        target: "marmot_app::messages",
+                        method = "record_local_app_event_projection",
+                        error_code = %error_code,
+                        "local read marker update skipped after local send projection",
+                    );
+                }
             }
+            Ok(update)
+        };
+        if should_mark_read {
+            self.with_app_storage_tx_ref(persist)
+        } else {
+            persist(self)
         }
-        Ok(update)
     }
 
     /// Send-time preflight only. The engine stamps final authorization at

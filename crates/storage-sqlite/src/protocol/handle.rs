@@ -247,6 +247,14 @@ impl SqliteAccountStorage {
         self.connection.trace_v2_for_test(mask, callback)
     }
 
+    /// Cumulative row modifications made through this connection, including
+    /// statements later rolled back by a `SAVEPOINT` or `ROLLBACK`. Used by
+    /// regression tests to prove speculative probes execute zero SQLite DML.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn total_changes_for_test(&self) -> StorageResult<u64> {
+        Ok(self.lock()?.total_changes())
+    }
+
     pub(crate) fn lock(&self) -> StorageResult<ConnectionGuard<'_>> {
         self.connection.lock()
     }

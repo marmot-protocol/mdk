@@ -3441,11 +3441,9 @@ impl SqliteAppStorage {
     /// before calling.
     pub fn apply_group_push_token(&self, token: &AccountGroupPushToken) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(&token.group_id_hex);
-        retry_on_busy(|| {
+        self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+            let tx = conn.savepoint().storage()?;
             let incoming = (token.owner_ts, token.record_digest.as_str());
             let key = PushTokenKey {
                 group_id_hex: group_id_hex.as_ref(),
@@ -3510,11 +3508,9 @@ impl SqliteAppStorage {
         tombstone: &AccountGroupPushTokenTombstone,
     ) -> StorageResult<bool> {
         let group_id_hex = canonical_group_id_hex(&tombstone.group_id_hex);
-        retry_on_busy(|| {
+        self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+            let tx = conn.savepoint().storage()?;
             let incoming = (tombstone.owner_ts, tombstone.record_digest.as_str());
             let key = PushTokenKey {
                 group_id_hex: group_id_hex.as_ref(),
@@ -4030,11 +4026,9 @@ impl SqliteAppStorage {
         let group_id_hex = canonical_group_id_hex(&token.group_id_hex);
         let owner_ts_i64 = u64_to_i64(token.owner_ts)?;
         let inactive_since_epoch_i64 = optional_u64_to_i64(token.inactive_since_epoch)?;
-        retry_on_busy(|| {
+        self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+            let tx = conn.savepoint().storage()?;
             let key = PushTokenV2Key {
                 group_id_hex: group_id_hex.as_ref(),
                 member_id_hex: &token.member_id_hex,
@@ -4107,11 +4101,9 @@ impl SqliteAppStorage {
         let group_id_hex = canonical_group_id_hex(&tombstone.group_id_hex);
         let owner_ts_i64 = u64_to_i64(tombstone.owner_ts)?;
         let inactive_since_epoch_i64 = optional_u64_to_i64(tombstone.inactive_since_epoch)?;
-        retry_on_busy(|| {
+        self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+            let tx = conn.savepoint().storage()?;
             let key = PushTokenV2Key {
                 group_id_hex: group_id_hex.as_ref(),
                 member_id_hex: &tombstone.member_id_hex,
@@ -4309,11 +4301,9 @@ impl SqliteAppStorage {
         let bindings_json = serde_json::to_string(&binding_keys)
             .map_err(|error| StorageError::Serialization(error.to_string()))?;
 
-        retry_on_busy(|| {
+        self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+            let tx = conn.savepoint().storage()?;
             let mut outcome = PushV2ReconcileOutcome::default();
             for table in ["group_push_tokens_v2", "group_push_token_tombstones_v2"] {
                 let reactivated = tx
@@ -5169,7 +5159,7 @@ fn push_stamp_strictly_newer(incoming: (i64, &str), stored: Option<(i64, &str)>)
 }
 
 fn read_push_token_stamp(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     key: PushTokenKey<'_>,
 ) -> StorageResult<Option<(i64, String)>> {
     tx.query_row_cached(
@@ -5190,7 +5180,7 @@ fn read_push_token_stamp(
 }
 
 fn read_push_tombstone_stamp(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     key: PushTokenKey<'_>,
 ) -> StorageResult<Option<(i64, String)>> {
     tx.query_row_cached(
@@ -5210,7 +5200,7 @@ fn read_push_tombstone_stamp(
     .storage()
 }
 
-fn delete_push_token(tx: &rusqlite::Transaction<'_>, key: PushTokenKey<'_>) -> StorageResult<()> {
+fn delete_push_token(tx: &rusqlite::Connection, key: PushTokenKey<'_>) -> StorageResult<()> {
     tx.execute_cached(
         "DELETE FROM group_push_tokens
          WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
@@ -5227,10 +5217,7 @@ fn delete_push_token(tx: &rusqlite::Transaction<'_>, key: PushTokenKey<'_>) -> S
     Ok(())
 }
 
-fn delete_push_tombstone(
-    tx: &rusqlite::Transaction<'_>,
-    key: PushTokenKey<'_>,
-) -> StorageResult<()> {
+fn delete_push_tombstone(tx: &rusqlite::Connection, key: PushTokenKey<'_>) -> StorageResult<()> {
     tx.execute_cached(
         "DELETE FROM group_push_token_tombstones
          WHERE group_id_hex = ?1 AND member_id_hex = ?2 AND leaf_index = ?3
@@ -5267,7 +5254,7 @@ fn push_v2_table(is_tombstone: bool) -> &'static str {
 }
 
 fn read_push_v2_stamp(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     is_tombstone: bool,
     key: PushTokenV2Key<'_>,
 ) -> StorageResult<Option<(i64, String)>> {
@@ -5295,7 +5282,7 @@ fn read_push_v2_stamp(
 }
 
 fn delete_push_v2_row(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     is_tombstone: bool,
     key: PushTokenV2Key<'_>,
 ) -> StorageResult<()> {

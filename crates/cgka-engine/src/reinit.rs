@@ -2692,9 +2692,9 @@ impl<S: StorageProvider> Engine<S> {
     /// leaf's selected offer, the successor's group id and the `ReInit`
     /// proposal. `fill_random` draws the successor's group id and Nostr
     /// route.
-    fn plan_reinit_commit(
+    fn plan_reinit_commit<P: StorageProvider>(
         &self,
-        storage: &S,
+        storage: &P,
         group: &Group,
         target_ciphersuite: Ciphersuite,
         new_group_id: Option<GroupId>,
@@ -2909,9 +2909,9 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Stage `G_old`'s sole-proposal `ReInit` Commit carrying `proposal`.
-    fn stage_reinit_commit(
+    fn stage_reinit_commit<P: StorageProvider>(
         &self,
-        provider: &EngineOpenMlsProvider<'_, S>,
+        provider: &EngineOpenMlsProvider<'_, P>,
         mls_group: &mut MlsGroup,
         proposal: &ReInitProposal,
     ) -> Result<openmls::group::CommitMessageBundle, EngineError> {
@@ -3216,6 +3216,18 @@ impl<S: StorageProvider> Engine<S> {
             ReInitPhase2Start::Created(_) => return Ok(None),
             ReInitPhase2Start::Plan(plan) => plan,
         };
+        if self.storage.supports_readonly_overlay() {
+            return crate::overlay_storage::OverlayStorage::run_read_only(
+                self.storage.as_ref(),
+                |overlay| {
+                    let provider = EngineOpenMlsProvider::<
+                        crate::overlay_storage::OverlayStorage<'_, S>,
+                    >::new(&self.crypto, overlay.mls_storage());
+                    self.measure_reinit_phase2_group(&provider, &plan)
+                },
+            )
+            .map(Some);
+        }
         measure_rolled_back(self.storage.as_ref(), &plan.new_group_id, |storage| {
             let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
             self.measure_reinit_phase2_group(&provider, &plan)
@@ -3226,9 +3238,10 @@ impl<S: StorageProvider> Engine<S> {
     /// Phase 2's Welcomes for a `ReInit` of `group_id` to
     /// `target_ciphersuite` that is not committed yet (mdk#4199), so an
     /// automatic upgrade commits Phase 1 only when Phase 2 can reach every
-    /// member. Inside a savepoint it rolls back (no durable SQLite or OpenMLS
-    /// write, even within a caller's transaction) it stages and merges the
-    /// Phase 1 Commit
+    /// member. Inside a read-only copy-on-write overlay (or rolled-back
+    /// savepoint on backends without read-only overlays, with no durable SQLite
+    /// or OpenMLS write, even within a caller's transaction) it stages and
+    /// merges the Phase 1 Commit
     /// [`Self::prepare_reinit_commit_with_account_proof_transition`] would
     /// stage with `account_proof_transition`, then
     /// builds `G_new` from every other leaf's selected offer as Phase 2
@@ -3245,68 +3258,100 @@ impl<S: StorageProvider> Engine<S> {
         by_reference: bool,
     ) -> Result<ReInitPhase2DeliveryMeasurement, EngineError> {
         let group = self.ensure_reinit_stageable(group_id)?;
+        if self.storage.supports_readonly_overlay() {
+            return crate::overlay_storage::OverlayStorage::run_read_only(
+                self.storage.as_ref(),
+                |overlay| {
+                    self.measure_reinit_phase2_before_commit_on(
+                        overlay,
+                        group_id,
+                        &group,
+                        target_ciphersuite,
+                        account_proof_transition,
+                        by_reference,
+                    )
+                },
+            );
+        }
         measure_rolled_back(self.storage.as_ref(), group_id, |storage| {
-            let ReInitCommitPlan {
-                mut mls_group,
-                staged_offers,
-                reinit_proposal,
-                new_group_id,
-                ..
-            } = self.plan_reinit_commit(
+            self.measure_reinit_phase2_before_commit_on(
                 storage,
+                group_id,
                 &group,
                 target_ciphersuite,
-                None,
                 account_proof_transition,
-                &|bytes| bytes.fill(0),
-            )?;
-            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            let old_group_epoch = EpochId(mls_group.epoch().as_u64().saturating_add(1));
-            self.stage_reinit_commit(&provider, &mut mls_group, &reinit_proposal)?;
-            mls_group
-                .merge_pending_commit(&provider)
-                .map_err(|e| EngineError::Backend(format!("merge dry ReInit commit: {e:?}")))?;
-            let reinit_info = mls_group.reinit_info(reinit_proposal).ok_or_else(|| {
-                EngineError::Backend("dry ReInit commit left no ReInitInfo".into())
-            })?;
-            let now_secs = self.wall_clock.now().0;
-            let (parsed_kps, pq_wraps) =
-                self.parse_reinit_phase2_offers(&staged_offers, now_secs)?;
-            let (creator_leaf_exts, leaf_caps) =
-                self.reinit_phase2_creator_leaf(target_ciphersuite)?;
-            let plan = ReInitPhase2Plan {
-                old_group_id: group_id.clone(),
-                old_group_epoch,
-                staged_offers,
-                new_ciphersuite: target_ciphersuite,
-                parsed_kps,
-                pq_wraps,
-                reinit_info,
-                new_group_id,
-                creator_leaf_exts,
-                leaf_caps,
-                enrolled_at: Timestamp(now_secs),
-            };
-            let all_support = plan
-                .parsed_kps
-                .iter()
-                .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
-            // Under the same placeholder id as the inline `G_new` below, so
-            // in a nested savepoint that undoes it before that one is built.
-            let by_reference = (all_support && by_reference)
-                .then(|| {
-                    measure_rolled_back(storage, &plan.new_group_id, |storage| {
-                        let provider =
-                            EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-                        self.reinit_phase2_referenced_welcomes(&provider, &plan)
-                    })
-                })
-                .transpose()?;
-            let inline = self.measure_reinit_phase2_group(&provider, &plan)?;
-            Ok(ReInitPhase2DeliveryMeasurement {
-                inline,
                 by_reference,
+            )
+        })
+    }
+
+    fn measure_reinit_phase2_before_commit_on<P: StorageProvider>(
+        &self,
+        storage: &P,
+        group_id: &GroupId,
+        group: &Group,
+        target_ciphersuite: Ciphersuite,
+        account_proof_transition: ReInitAccountProofTransition,
+        by_reference: bool,
+    ) -> Result<ReInitPhase2DeliveryMeasurement, EngineError> {
+        let ReInitCommitPlan {
+            mut mls_group,
+            staged_offers,
+            reinit_proposal,
+            new_group_id,
+            ..
+        } = self.plan_reinit_commit(
+            storage,
+            group,
+            target_ciphersuite,
+            None,
+            account_proof_transition,
+            &|bytes| bytes.fill(0),
+        )?;
+        let provider = EngineOpenMlsProvider::<P>::new(&self.crypto, storage.mls_storage());
+        let old_group_epoch = EpochId(mls_group.epoch().as_u64().saturating_add(1));
+        self.stage_reinit_commit(&provider, &mut mls_group, &reinit_proposal)?;
+        mls_group
+            .merge_pending_commit(&provider)
+            .map_err(|e| EngineError::Backend(format!("merge dry ReInit commit: {e:?}")))?;
+        let reinit_info = mls_group
+            .reinit_info(reinit_proposal)
+            .ok_or_else(|| EngineError::Backend("dry ReInit commit left no ReInitInfo".into()))?;
+        let now_secs = self.wall_clock.now().0;
+        let (parsed_kps, pq_wraps) = self.parse_reinit_phase2_offers(&staged_offers, now_secs)?;
+        let (creator_leaf_exts, leaf_caps) = self.reinit_phase2_creator_leaf(target_ciphersuite)?;
+        let plan = ReInitPhase2Plan {
+            old_group_id: group_id.clone(),
+            old_group_epoch,
+            staged_offers,
+            new_ciphersuite: target_ciphersuite,
+            parsed_kps,
+            pq_wraps,
+            reinit_info,
+            new_group_id,
+            creator_leaf_exts,
+            leaf_caps,
+            enrolled_at: Timestamp(now_secs),
+        };
+        let all_support = plan
+            .parsed_kps
+            .iter()
+            .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
+        // Under the same placeholder id as the inline `G_new` below, so
+        // in a nested savepoint that undoes it before that one is built.
+        let by_reference = (all_support && by_reference)
+            .then(|| {
+                measure_rolled_back(storage, &plan.new_group_id, |storage| {
+                    let provider =
+                        EngineOpenMlsProvider::<P>::new(&self.crypto, storage.mls_storage());
+                    self.reinit_phase2_referenced_welcomes(&provider, &plan)
+                })
             })
+            .transpose()?;
+        let inline = self.measure_reinit_phase2_group(&provider, &plan)?;
+        Ok(ReInitPhase2DeliveryMeasurement {
+            inline,
+            by_reference,
         })
     }
 
@@ -3316,9 +3361,9 @@ impl<S: StorageProvider> Engine<S> {
     /// endpoints a tree is uploaded to, and the widest size and expiry. So
     /// they are no smaller than Phase 2's, whichever endpoints (a group's
     /// policy or the deployment's) it uploads to.
-    fn reinit_phase2_referenced_welcomes(
+    fn reinit_phase2_referenced_welcomes<P: StorageProvider>(
         &self,
-        provider: &EngineOpenMlsProvider<'_, S>,
+        provider: &EngineOpenMlsProvider<'_, P>,
         plan: &ReInitPhase2Plan,
     ) -> Result<Vec<OutboundWelcome>, EngineError> {
         use cgka_traits::ratchet_tree_reference::{
@@ -3357,9 +3402,9 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Build `plan`'s `G_new` with the ratchet tree inline and measure its
     /// Welcomes, writing through `provider`.
-    fn measure_reinit_phase2_group(
+    fn measure_reinit_phase2_group<P: StorageProvider>(
         &self,
-        provider: &EngineOpenMlsProvider<'_, S>,
+        provider: &EngineOpenMlsProvider<'_, P>,
         plan: &ReInitPhase2Plan,
     ) -> Result<ReInitPhase2InlineMeasurement, EngineError> {
         let (new_mls_group, welcome) = self.build_reinit_phase2_group(provider, plan, true)?;
@@ -3870,9 +3915,9 @@ impl<S: StorageProvider> Engine<S> {
     /// Build `G_new` and its Epoch-1 Commit (not yet merged) from `plan`, with
     /// or without the inline ratchet tree extension, returning the Commit's
     /// Welcome for the non-creator leaves.
-    fn build_reinit_phase2_group(
+    fn build_reinit_phase2_group<P: StorageProvider>(
         &self,
-        provider: &EngineOpenMlsProvider<'_, S>,
+        provider: &EngineOpenMlsProvider<'_, P>,
         plan: &ReInitPhase2Plan,
         inline_ratchet_tree: bool,
     ) -> Result<(MlsGroup, Option<openmls::prelude::MlsMessageOut>), EngineError> {

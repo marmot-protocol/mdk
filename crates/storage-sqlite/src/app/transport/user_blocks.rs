@@ -1,12 +1,9 @@
 //! Account-private NIP-51 state. Never stored in the shared directory database.
 #[cfg(test)]
 use crate::SqliteAccountStorage;
-use crate::{
-    SqliteAppStorage, SqliteResultExt,
-    base::connection::{canonical_group_id_hex, retry_on_busy},
-};
+use crate::{SqliteAppStorage, SqliteResultExt, base::connection::canonical_group_id_hex};
 use cgka_traits::storage::StorageResult;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,11 +169,9 @@ impl SqliteAppStorage {
         local_account_id: &str,
         mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
     ) -> StorageResult<bool> {
-        retry_on_busy(|| {
+        self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+            let tx = conn.savepoint().storage()?;
             let (id, at): (String, i64) = tx
                 .query_row(
                     "SELECT event_id,event_created_at FROM user_block_list",

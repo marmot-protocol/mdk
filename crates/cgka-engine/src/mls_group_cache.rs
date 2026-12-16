@@ -150,9 +150,11 @@ impl<S: StorageProvider> Engine<S> {
     /// gates refuse those groups where they must (mdk#3280). `clippy.toml`
     /// bans `MlsGroup::load` in this crate, and each raw load allows the lint
     /// with the reason it may skip this check.
-    pub(crate) fn load_mls_group_in(
+    pub(crate) fn load_mls_group_in<
+        M: openmls_traits::storage::StorageProvider<{ openmls_traits::storage::CURRENT_VERSION }>,
+    >(
         &self,
-        mls: &S::Mls,
+        mls: &M,
         group_id: &GroupId,
     ) -> Result<Option<MlsGroup>, EngineError> {
         self.refuse_failed_rewind_restore(group_id)?;

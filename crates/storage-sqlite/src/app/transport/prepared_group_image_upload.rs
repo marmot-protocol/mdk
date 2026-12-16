@@ -145,68 +145,67 @@ impl SqliteAppStorage {
                 "new prepared group image upload must be an unbound staged record".into(),
             ));
         }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let active_cutoff = record
-            .updated_at
-            .saturating_sub(ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS);
-        let consumed_cutoff = record
-            .updated_at
-            .saturating_sub(CONSUMED_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS);
-        tx.execute_cached(
-            "DELETE FROM app_prepared_group_image_upload
-             WHERE (state != 'consumed' AND updated_at < ?1)
-                OR (state = 'consumed' AND updated_at < ?2)",
-            params![u64_to_i64(active_cutoff)?, u64_to_i64(consumed_cutoff)?],
-        )
-        .storage()?;
-        tx.execute_cached(
-            "DELETE FROM app_prepared_group_image_upload
-             WHERE upload_id IN (
-                 SELECT upload_id FROM app_prepared_group_image_upload
-                 WHERE state = 'consumed'
-                 ORDER BY updated_at DESC, upload_id DESC
-                 LIMIT -1 OFFSET ?1
-             )",
-            params![
-                i64::try_from(MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS).map_err(|_| {
-                    StorageError::Serialization("prepared image bound is invalid".into())
-                })?
-            ],
-        )
-        .storage()?;
-        let active_count: i64 = tx
-            .query_row_cached(
-                "SELECT COUNT(*) FROM app_prepared_group_image_upload WHERE state != 'consumed'",
-                [],
-                |row| row.get(0),
+        self.with_write_tx(|tx| {
+            let active_cutoff = record
+                .updated_at
+                .saturating_sub(ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS);
+            let consumed_cutoff = record
+                .updated_at
+                .saturating_sub(CONSUMED_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS);
+            tx.execute_cached(
+                "DELETE FROM app_prepared_group_image_upload
+                 WHERE (state != 'consumed' AND updated_at < ?1)
+                    OR (state = 'consumed' AND updated_at < ?2)",
+                params![u64_to_i64(active_cutoff)?, u64_to_i64(consumed_cutoff)?],
             )
             .storage()?;
-        if usize::try_from(active_count).unwrap_or(usize::MAX)
-            >= MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS
-        {
-            return Err(StorageError::Backend(format!(
-                "prepared group image upload capacity reached ({MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS})"
-            )));
-        }
-        tx.execute_cached(
-            "INSERT INTO app_prepared_group_image_upload (
-                    upload_id, state, component_data, encrypted_blob, upload_secret,
-                    group_id_hex, attempt_count, last_error_kind, recorded_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, NULL, ?6, ?7)",
-            params![
-                record.upload_id,
-                record.state.as_str(),
-                record.component_data,
-                record.encrypted_blob,
-                record.upload_secret,
-                u64_to_i64(record.recorded_at)?,
-                u64_to_i64(record.updated_at)?,
-            ],
-        )
-        .storage()?;
-        tx.commit().storage()?;
-        Ok(())
+            tx.execute_cached(
+                "DELETE FROM app_prepared_group_image_upload
+                 WHERE upload_id IN (
+                     SELECT upload_id FROM app_prepared_group_image_upload
+                     WHERE state = 'consumed'
+                     ORDER BY updated_at DESC, upload_id DESC
+                     LIMIT -1 OFFSET ?1
+                 )",
+                params![
+                    i64::try_from(MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS).map_err(|_| {
+                        StorageError::Serialization("prepared image bound is invalid".into())
+                    })?
+                ],
+            )
+            .storage()?;
+            let active_count: i64 = tx
+                .query_row_cached(
+                    "SELECT COUNT(*) FROM app_prepared_group_image_upload WHERE state != 'consumed'",
+                    [],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if usize::try_from(active_count).unwrap_or(usize::MAX)
+                >= MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS
+            {
+                return Err(StorageError::Backend(format!(
+                    "prepared group image upload capacity reached ({MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS})"
+                )));
+            }
+            tx.execute_cached(
+                "INSERT INTO app_prepared_group_image_upload (
+                        upload_id, state, component_data, encrypted_blob, upload_secret,
+                        group_id_hex, attempt_count, last_error_kind, recorded_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, NULL, ?6, ?7)",
+                params![
+                    record.upload_id,
+                    record.state.as_str(),
+                    record.component_data,
+                    record.encrypted_blob,
+                    record.upload_secret,
+                    u64_to_i64(record.recorded_at)?,
+                    u64_to_i64(record.updated_at)?,
+                ],
+            )
+            .storage()?;
+            Ok(())
+        })
     }
 
     pub fn prepared_group_image_upload(
@@ -422,56 +421,55 @@ impl SqliteAppStorage {
     ) -> StorageResult<()> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let group_id_hex = group_id_hex.as_ref();
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let changed = tx
-            .execute_cached(
-                "UPDATE app_prepared_group_image_upload
-                 SET state = 'consumed', group_id_hex = ?2,
-                     component_data = X'', encrypted_blob = NULL,
-                     upload_secret = NULL, updated_at = ?3
-                 WHERE upload_id = ?1 AND state = 'uploaded'",
-                params![upload_id, group_id_hex, u64_to_i64(updated_at)?],
+        self.with_write_tx(|tx| {
+            let changed = tx
+                .execute_cached(
+                    "UPDATE app_prepared_group_image_upload
+                     SET state = 'consumed', group_id_hex = ?2,
+                         component_data = X'', encrypted_blob = NULL,
+                         upload_secret = NULL, updated_at = ?3
+                     WHERE upload_id = ?1 AND state = 'uploaded'",
+                    params![upload_id, group_id_hex, u64_to_i64(updated_at)?],
+                )
+                .storage()?;
+            if changed == 0 {
+                let raw = tx
+                    .query_row_cached(
+                        "SELECT upload_id, state, component_data, encrypted_blob, upload_secret,
+                                group_id_hex, attempt_count, last_error_kind, recorded_at, updated_at, member_outcomes_json
+                         FROM app_prepared_group_image_upload WHERE upload_id = ?1",
+                        params![upload_id],
+                        prepared_group_image_upload_from_row,
+                    )
+                    .optional()
+                    .storage()?
+                    .ok_or(StorageError::NotFound)?;
+                let record = try_from_raw_record(raw)?;
+                if record.state != PreparedGroupImageUploadState::Consumed
+                    || record.group_id_hex.as_deref() != Some(group_id_hex)
+                {
+                    return Err(StorageError::Backend(
+                        "prepared group image upload is not ready for consumption".into(),
+                    ));
+                }
+            }
+            tx.execute_cached(
+                "DELETE FROM app_prepared_group_image_upload
+                 WHERE upload_id IN (
+                     SELECT upload_id FROM app_prepared_group_image_upload
+                     WHERE state = 'consumed'
+                     ORDER BY updated_at DESC, upload_id DESC
+                     LIMIT -1 OFFSET ?1
+                 )",
+                params![
+                    i64::try_from(MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS).map_err(|_| {
+                        StorageError::Serialization("prepared image bound is invalid".into())
+                    })?
+                ],
             )
             .storage()?;
-        if changed == 0 {
-            let raw = tx
-                .query_row_cached(
-                    "SELECT upload_id, state, component_data, encrypted_blob, upload_secret,
-                            group_id_hex, attempt_count, last_error_kind, recorded_at, updated_at, member_outcomes_json
-                     FROM app_prepared_group_image_upload WHERE upload_id = ?1",
-                    params![upload_id],
-                    prepared_group_image_upload_from_row,
-                )
-                .optional()
-                .storage()?
-                .ok_or(StorageError::NotFound)?;
-            let record = try_from_raw_record(raw)?;
-            if record.state != PreparedGroupImageUploadState::Consumed
-                || record.group_id_hex.as_deref() != Some(group_id_hex)
-            {
-                return Err(StorageError::Backend(
-                    "prepared group image upload is not ready for consumption".into(),
-                ));
-            }
-        }
-        tx.execute_cached(
-            "DELETE FROM app_prepared_group_image_upload
-             WHERE upload_id IN (
-                 SELECT upload_id FROM app_prepared_group_image_upload
-                 WHERE state = 'consumed'
-                 ORDER BY updated_at DESC, upload_id DESC
-                 LIMIT -1 OFFSET ?1
-             )",
-            params![
-                i64::try_from(MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS).map_err(|_| {
-                    StorageError::Serialization("prepared image bound is invalid".into())
-                })?
-            ],
-        )
-        .storage()?;
-        tx.commit().storage()?;
-        Ok(())
+            Ok(())
+        })
     }
 }
 

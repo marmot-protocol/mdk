@@ -731,10 +731,12 @@ impl<S: StorageProvider> Engine<S> {
         clippy::too_many_arguments,
         reason = "mirrors stage_commit_with_app_data_updates plus explicit ratchet-tree embedding toggle"
     )]
-    pub(crate) fn stage_commit_with_app_data_updates_with_ratchet_tree(
+    pub(crate) fn stage_commit_with_app_data_updates_with_ratchet_tree<
+        P: cgka_traits::StorageProvider,
+    >(
         &self,
         mls_group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, S>,
+        provider: &EngineOpenMlsProvider<'_, P>,
         removals: Vec<LeafNodeIndex>,
         adds: Vec<MlsKeyPackage>,
         proposals: Vec<Proposal>,
@@ -809,10 +811,10 @@ impl<S: StorageProvider> Engine<S> {
         clippy::too_many_arguments,
         reason = "each input is a distinct commit-builder option its callers vary independently"
     )]
-    fn stage_app_data_commit(
+    fn stage_app_data_commit<P: cgka_traits::StorageProvider>(
         &self,
         mls_group: &mut MlsGroup,
-        provider: &EngineOpenMlsProvider<'_, S>,
+        provider: &EngineOpenMlsProvider<'_, P>,
         removals: Vec<LeafNodeIndex>,
         adds: Vec<MlsKeyPackage>,
         proposals: Vec<Proposal>,
@@ -848,7 +850,7 @@ impl<S: StorageProvider> Engine<S> {
             .add_proposals(proposals)
             .leaf_node_parameters(leaf_node_parameters)
             .load_psks(
-                <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(
+                <EngineOpenMlsProvider<'_, P> as openmls_traits::OpenMlsProvider>::storage(
                     provider,
                 ),
             )
@@ -864,7 +866,7 @@ impl<S: StorageProvider> Engine<S> {
         let commit_bundle = self.storage.with_transaction(|_| {
             builder
                 .build(
-                    <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
+                    <EngineOpenMlsProvider<'_, P> as openmls_traits::OpenMlsProvider>::crypto(
                         provider,
                     ),
                     &signer,
