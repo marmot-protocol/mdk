@@ -3285,6 +3285,47 @@ impl<S: StorageProvider> Engine<S> {
             guard.commit()?;
             return Ok(context?.map(own_context));
         }
+        if self.storage.supports_readonly_overlay() {
+            // Hold the exclusive transaction boundary required by
+            // `past_peel_context_generation` so foreign writers cannot replace
+            // the snapshot between reading its fingerprint/bytes and stamping
+            // the cache, while reading into an isolated ephemeral in-memory
+            // OpenMLS store so zero SQLite rows, WAL frames, or fsyncs occur.
+            let (context, mut update) = self.storage.with_transaction(|storage| {
+                let update = cache
+                    .map(|cache| cache.begin_update(storage.past_peel_context_generation()))
+                    .transpose()?;
+                let fingerprint = if update.is_some() {
+                    storage.group_snapshot_fingerprint(group_id, snapshot_name)?
+                } else {
+                    None
+                };
+                let image = storage
+                    .load_group_state_snapshot_readonly(group_id, snapshot_name)?
+                    .ok_or_else(|| {
+                        EngineError::Backend(
+                            "backing store missing read-only snapshot loader".into(),
+                        )
+                    })?;
+                crate::test_crash_hooks::pause_if_requested("past-peel-after-rewind");
+                let context = self
+                    .context_from_mls_storage(&image.openmls, group_id)?
+                    .map(own_context);
+                if let Some(update) = &update {
+                    update.cache.insert(
+                        snapshot_name,
+                        fingerprint,
+                        context.clone(),
+                        storage.past_peel_context_generation(),
+                    )?;
+                }
+                Ok::<_, EngineError>((context, update))
+            })?;
+            if let Some(update) = &mut update {
+                update.committed = true;
+            }
+            return Ok(context);
+        }
         let (context, mut update) = self.storage.with_transaction(|storage| {
             // Recheck under the writer lock: a foreign replacement before this
             // transaction invalidates existing entries, even if our own restore
@@ -3456,6 +3497,32 @@ impl<S: StorageProvider> Engine<S> {
     /// not surfaced as an ingest failure.
     /// The exporter context and retention policy of `group_id`'s live
     /// OpenMLS state, which a past-peel window has rewound onto an anchor.
+    fn context_from_mls_storage(
+        &self,
+        mls: &S::Mls,
+        group_id: &GroupId,
+    ) -> Result<
+        Option<(
+            cgka_traits::group_context::GroupContextSnapshot,
+            Option<u64>,
+        )>,
+        EngineError,
+    > {
+        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, mls);
+        let mls_group = self
+            .load_mls_group_in(mls, group_id)?
+            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+        if !mls_group.is_active() {
+            return Ok(None);
+        }
+        let message_retention_seconds =
+            crate::app_components::message_retention_seconds_of_group(&mls_group)?;
+        Ok(Some((
+            group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?,
+            message_retention_seconds,
+        )))
+    }
+
     fn context_from_rewound_group(
         &self,
         group_id: &GroupId,
@@ -3466,17 +3533,7 @@ impl<S: StorageProvider> Engine<S> {
         )>,
         EngineError,
     > {
-        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let mls_group = self.load_mls_group(group_id)?;
-        if !mls_group.is_active() {
-            return Ok(None);
-        }
-        let message_retention_seconds =
-            crate::app_components::message_retention_seconds_of_group(&mls_group)?;
-        Ok(Some((
-            group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?,
-            message_retention_seconds,
-        )))
+        self.context_from_mls_storage(self.storage.mls_storage(), group_id)
     }
 }
 

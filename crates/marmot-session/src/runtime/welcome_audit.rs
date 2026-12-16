@@ -132,6 +132,25 @@ where
         audited: Option<&HashSet<cgka_traits::MessageId>>,
     ) {
         self.watch_welcomes(welcomes.clone().map(|welcome| welcome.id.clone()));
+        self.record_v5_retained_welcomes(welcomes, audited);
+    }
+
+    /// Same as [`Self::note_retained_welcomes`], when delivery records were
+    /// already persisted inside the enclosing `bind_sealed_welcomes` transaction.
+    pub(super) fn note_retained_welcomes_already_recorded<'a>(
+        &mut self,
+        welcomes: impl Iterator<Item = &'a TransportMessage> + Clone,
+        audited: Option<&HashSet<cgka_traits::MessageId>>,
+    ) {
+        self.watch_welcomes_already_recorded(welcomes.clone().map(|welcome| welcome.id.clone()));
+        self.record_v5_retained_welcomes(welcomes, audited);
+    }
+
+    fn record_v5_retained_welcomes<'a>(
+        &mut self,
+        welcomes: impl Iterator<Item = &'a TransportMessage>,
+        audited: Option<&HashSet<cgka_traits::MessageId>>,
+    ) {
         if !self.audit.records_v5() {
             return;
         }

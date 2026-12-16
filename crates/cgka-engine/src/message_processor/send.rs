@@ -166,18 +166,25 @@ impl<S: StorageProvider> Engine<S> {
         let recording = self.own_commit_recording(&intent)?;
         let retained_intent = recording.as_ref().map(|_| intent.clone());
         let source_epoch = group.as_ref().map(|group| group.epoch).unwrap_or_default();
-        let result = match intent {
+        // Batch staging + own-commit intent retention into a single storage
+        // transaction so normal commits pay one commit/fsync instead of two.
+        // `RecoverMembers` keeps its separate boundaries to preserve its
+        // crash-hook checkpoints (`recovery_after_preparing` /
+        // `recovery_after_staging`).
+        let batch_with_intent =
+            recording.is_some() && !matches!(&intent, SendIntent::RecoverMembers { .. });
+        let run_stage = |engine: &mut Self, intent: SendIntent| match intent {
             SendIntent::AppMessage {
                 group_id,
                 payload,
                 expected_epoch,
                 only_to_members,
-            } => self.do_send_app_message(group_id, payload, expected_epoch, only_to_members),
+            } => engine.do_send_app_message(group_id, payload, expected_epoch, only_to_members),
             SendIntent::Invite {
                 group_id,
                 key_packages,
                 initial_admins,
-            } => self.do_send_member_adds(
+            } => engine.do_send_member_adds(
                 group_id,
                 key_packages,
                 initial_admins,
@@ -190,7 +197,7 @@ impl<S: StorageProvider> Engine<S> {
                         "recovery requires 1 to {MAX_RECOVERY_MEMBERS} member grants"
                     )));
                 }
-                self.do_send_member_adds(
+                engine.do_send_member_adds(
                     group_id,
                     Vec::new(),
                     Vec::new(),
@@ -199,13 +206,13 @@ impl<S: StorageProvider> Engine<S> {
                 )
             }
             SendIntent::RemoveMembers { group_id, members } => {
-                self.do_send_remove_members(group_id, members)
+                engine.do_send_remove_members(group_id, members)
             }
             SendIntent::AddOwnAccountDevices {
                 group_id,
                 siblings,
                 forwarded,
-            } => self.add_own_devices_with_ratchet_tree_mode(
+            } => engine.add_own_devices_with_ratchet_tree_mode(
                 group_id,
                 siblings,
                 forwarded,
@@ -214,17 +221,21 @@ impl<S: StorageProvider> Engine<S> {
             SendIntent::RemoveOwnAccountDevices {
                 group_id,
                 leaf_signature_keys,
-            } => self.do_send_remove_own_account_devices(group_id, leaf_signature_keys),
-            SendIntent::Leave { group_id } => self.do_send_leave(group_id),
+            } => engine.do_send_remove_own_account_devices(group_id, leaf_signature_keys),
+            SendIntent::Leave { group_id } => engine.do_send_leave(group_id),
             // The drain reaching an admin's leave that `do_send` queued behind
             // earlier intents. Kept whole so no path can send it as a plain
             // Leave from an admin.
-            SendIntent::StepDownAndLeave { group_id } => self.prepare_queued_admin_leave(group_id),
-            SendIntent::SelfUpdate { group_id } => self.do_send_self_update(group_id),
+            SendIntent::StepDownAndLeave { group_id } => {
+                engine.prepare_queued_admin_leave(group_id)
+            }
+            SendIntent::SelfUpdate { group_id } => engine.do_send_self_update(group_id),
             SendIntent::UpdateAppComponents { group_id, updates } => match pending_proposals {
-                PendingProposals::Consume => self.do_send_update_app_components(group_id, updates),
+                PendingProposals::Consume => {
+                    engine.do_send_update_app_components(group_id, updates)
+                }
                 PendingProposals::Keep => {
-                    self.do_send_isolated_app_component_updates(group_id, updates)
+                    engine.do_send_isolated_app_component_updates(group_id, updates)
                 }
             },
             SendIntent::ReplaceDeviceEntry {
@@ -232,47 +243,94 @@ impl<S: StorageProvider> Engine<S> {
                 slot,
                 expected,
                 entry,
-            } => self.do_send_replace_device_entry(group_id, slot, *expected, *entry),
+            } => engine.do_send_replace_device_entry(group_id, slot, *expected, *entry),
             SendIntent::ReplaceAccountEntry {
                 group_id,
                 expected,
                 entry,
-            } => self.do_send_replace_account_entry(group_id, *expected, *entry),
+            } => engine.do_send_replace_account_entry(group_id, *expected, *entry),
             SendIntent::UpdateGroupData {
                 group_id,
                 name,
                 description,
-            } => self.do_send_update_group_data(group_id, name, description),
-            SendIntent::EnableDisbanding { group_id } => self.do_enable_group_disbanding(group_id),
+            } => engine.do_send_update_group_data(group_id, name, description),
+            SendIntent::EnableDisbanding { group_id } => {
+                engine.do_enable_group_disbanding(group_id)
+            }
             SendIntent::EnableAccountDevices { group_id } => {
-                self.do_enable_account_devices(group_id)
+                engine.do_enable_account_devices(group_id)
             }
             SendIntent::LinkDevice {
                 group_id,
                 key_package,
                 roster_update,
                 deliver_until,
-            } => self.do_send_link_device(group_id, key_package, roster_update, deliver_until),
+            } => engine.do_send_link_device(group_id, key_package, roster_update, deliver_until),
             SendIntent::UnlinkDevice {
                 group_id,
                 leaf_signature_key,
                 roster_update,
-            } => self.do_send_unlink_device(group_id, leaf_signature_key, roster_update),
+            } => engine.do_send_unlink_device(group_id, leaf_signature_key, roster_update),
             SendIntent::RecordRemovedSlot {
                 group_id,
                 roster_update,
-            } => self.do_send_record_removed_slot(group_id, roster_update),
+            } => engine.do_send_record_removed_slot(group_id, roster_update),
             SendIntent::ImportDeviceGroupRejections {
                 group_id,
                 roster_update,
-            } => self.do_send_import_device_group_rejections(group_id, roster_update),
+            } => engine.do_send_import_device_group_rejections(group_id, roster_update),
             SendIntent::MarkDeviceGroupMoved {
                 group_id,
                 slot,
                 expected,
-            } => self.do_send_mark_device_group_moved(group_id, slot, *expected),
-            SendIntent::Disband { group_id } => self.do_request_disband(group_id),
+            } => engine.do_send_mark_device_group_moved(group_id, slot, *expected),
+            SendIntent::Disband { group_id } => engine.do_request_disband(group_id),
         };
+        if batch_with_intent {
+            let mut staged_pending: Option<cgka_traits::engine_state::PendingStateRef> = None;
+            let mut intent_failed = false;
+            let tx_storage = std::sync::Arc::clone(&self.storage);
+            let tx_result: Result<SendResult, EngineError> = tx_storage.with_transaction(|_| {
+                let staged = run_stage(self, intent)?;
+                if let SendResult::GroupEvolution { pending, .. } = &staged {
+                    staged_pending = Some(*pending);
+                }
+                if let (
+                    Some((_, baseline)),
+                    Some(retained_intent),
+                    SendResult::GroupEvolution { msg, .. },
+                ) = (recording, retained_intent, &staged)
+                    && let Err(error) = self.record_own_commit_intent(
+                        msg.id.clone(),
+                        group_id.clone(),
+                        source_epoch,
+                        retained_intent,
+                        baseline,
+                        reissue_attempts,
+                    )
+                {
+                    intent_failed = true;
+                    return Err(error);
+                }
+                Ok(staged)
+            });
+            if tx_result.is_err()
+                && let Some(pending) = staged_pending
+            {
+                // Transactional backends (SQLite) already rolled back the
+                // staging writes; drop any cached staged `MlsGroup` and run
+                // `do_publish_failed` so both in-memory `epoch_manager` state
+                // and non-transactional backends release the slot.
+                self.mls_group_cache.forget_group(&group_id);
+                if intent_failed {
+                    self.do_publish_failed(pending)?;
+                } else {
+                    let _ = self.do_publish_failed(pending);
+                }
+            }
+            return tx_result;
+        }
+        let result = run_stage(self, intent);
         if let (
             Some((_, baseline)),
             Some(retained_intent),
@@ -938,15 +996,31 @@ impl<S: StorageProvider> Engine<S> {
             .collect()
     }
 
-    /// Measure an inline invite's `OutboundWelcome`s inside a rolled-back
-    /// transaction (zero durable SQLite, OpenMLS, cache, or `epoch_manager`
-    /// mutations), returning `(welcomes, all_invitees_support_0xf2e1)`.
+    /// Measure an inline invite's `OutboundWelcome`s inside a read-only
+    /// copy-on-write overlay (or rolled-back transaction on backends without
+    /// read-only overlays), with zero durable SQLite, OpenMLS, cache, or
+    /// `epoch_manager` mutations, returning `(welcomes, all_invitees_support_0xf2e1)`.
     pub fn measure_inline_invite_welcomes(
         &self,
         group_id: &GroupId,
         key_packages: Vec<cgka_traits::engine::KeyPackage>,
         initial_admins: Vec<MemberId>,
     ) -> Result<(Vec<OutboundWelcome>, bool), EngineError> {
+        let existing = self.live_group_record(group_id)?;
+        if self.storage.supports_readonly_overlay() {
+            return crate::overlay_storage::OverlayStorage::run_read_only(
+                self.storage.as_ref(),
+                |overlay| {
+                    self.measure_inline_invite_welcomes_on(
+                        overlay,
+                        &existing,
+                        group_id,
+                        key_packages,
+                        initial_admins,
+                    )
+                },
+            );
+        }
         enum DryExit {
             Measured(Vec<OutboundWelcome>, bool),
             Storage(StorageError),
@@ -957,202 +1031,19 @@ impl<S: StorageProvider> Engine<S> {
                 Self::Storage(error)
             }
         }
-        let existing = self.live_group_record(group_id)?;
         let res = self
             .storage
             .with_transaction(|storage| -> Result<(), DryExit> {
-                let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-                let mut mls_group = self
-                    .load_mls_group_in(storage.mls_storage(), group_id)
-                    .map_err(DryExit::Engine)?
-                    .ok_or_else(|| DryExit::Engine(EngineError::UnknownGroup(group_id.clone())))?;
-                crate::app_components::require_admin(&mls_group, group_id, self.identity.self_id())
-                    .map_err(DryExit::Engine)?;
-                let mut required = existing.required_capabilities.clone();
-                crate::capability_manager::merge_capabilities(
-                    &mut required,
-                    &crate::capability_manager::required_role_capabilities_from_group(&mls_group),
-                );
-                let current_members = crate::group_lifecycle::marmot_members(&mls_group);
-                let mut signature_keys = current_members
-                    .iter()
-                    .map(|member| member.credential.clone())
-                    .collect::<HashSet<_>>();
-                let mut source_kps = Vec::with_capacity(key_packages.len());
-                let mut parsed_kps = Vec::with_capacity(key_packages.len());
-                for kp in key_packages {
-                    let parsed = self.parse_key_package(&kp).map_err(DryExit::Engine)?;
-                    if parsed.ciphersuite() != mls_group.ciphersuite() {
-                        return Err(DryExit::Engine(EngineError::UnsupportedCiphersuite {
-                            got: u16::from(parsed.ciphersuite()),
-                            required: u16::from(mls_group.ciphersuite()),
-                        }));
-                    }
-                    if !signature_keys
-                        .insert(parsed.leaf_node().signature_key().as_slice().to_vec())
-                    {
-                        continue;
-                    }
-                    if kp.protocol_profile != existing.protocol_profile {
-                        return Err(DryExit::Engine(EngineError::InvalidAccountIdentityProof(
-                            format!(
-                                "cannot invite a {:?} KeyPackage into a {:?} group",
-                                kp.protocol_profile, existing.protocol_profile
-                            ),
-                        )));
-                    }
-                    let had = crate::capabilities::capabilities_of_key_package(&parsed);
-                    if !required.missing_from(&had).is_empty() {
-                        return Err(DryExit::Engine(EngineError::MissingRequiredCapabilities {
-                            required: Box::new(required),
-                            had: Box::new(had),
-                        }));
-                    }
-                    crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
-                        &mls_group,
-                        parsed.leaf_node(),
-                        parsed.ciphersuite(),
-                        crate::account_identity_proof::ProofScope::Local,
-                        "invite KeyPackage",
-                    )
-                    .map_err(DryExit::Engine)?;
-                    source_kps.push(kp);
-                    parsed_kps.push(parsed);
+                match self.measure_inline_invite_welcomes_on(
+                    storage,
+                    &existing,
+                    group_id,
+                    key_packages,
+                    initial_admins,
+                ) {
+                    Ok((welcomes, all_support)) => Err(DryExit::Measured(welcomes, all_support)),
+                    Err(err) => Err(DryExit::Engine(err)),
                 }
-                if parsed_kps.is_empty() {
-                    return Err(DryExit::Engine(EngineError::Other(
-                        "the invite adds no device: each one is already in the group".into(),
-                    )));
-                }
-                let all_support = parsed_kps.iter().all(
-                    crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference,
-                );
-                let mut resulting_admins = Vec::new();
-                let mut granted_admin_ids = Vec::new();
-                if !initial_admins.is_empty() {
-                    let mut invitee_ids = Vec::with_capacity(parsed_kps.len());
-                    for kp in &parsed_kps {
-                        let id = crate::identity::validated_member_id_of_leaf(kp.leaf_node())
-                            .map_err(DryExit::Engine)?;
-                        if !current_members.iter().any(|member| member.id == id) {
-                            invitee_ids.push(id);
-                        }
-                    }
-                    resulting_admins = crate::app_components::admins_of_group(&mls_group)
-                        .map_err(DryExit::Engine)?;
-                    let mut seen_grants = HashSet::new();
-                    for admin in &initial_admins {
-                        crate::identity::validate_credential_identity(admin.as_slice())
-                            .map_err(DryExit::Engine)?;
-                        let pk = crate::app_components::admin_pubkey_from_member_id(admin)
-                            .map_err(DryExit::Engine)?;
-                        if !invitee_ids.iter().any(|id| id == admin) {
-                            return Err(DryExit::Engine(EngineError::Other(
-                                "initial admin must be among the invited members".into(),
-                            )));
-                        }
-                        if !seen_grants.insert(pk) || resulting_admins.contains(&pk) {
-                            continue;
-                        }
-                        resulting_admins.push(pk);
-                        granted_admin_ids.push(admin.clone());
-                    }
-                }
-                let pre_commit_ctx =
-                    crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)
-                        .map_err(DryExit::Engine)?;
-                let (commit_out, welcome_out) = if granted_admin_ids.is_empty() {
-                    let leaf_node_parameters = self
-                        .own_commit_leaf_parameters(&mls_group, &[])
-                        .map_err(DryExit::Engine)?;
-                    let signer = self
-                        .signer_for_ciphersuite(mls_group.ciphersuite())
-                        .map_err(DryExit::Engine)?;
-                    let force_update_path = add_forces_update_path(&mls_group);
-                    let bundle = mls_group
-                        .commit_builder()
-                        .propose_adds(parsed_kps.iter().cloned())
-                        .force_self_update(force_update_path)
-                        .leaf_node_parameters(leaf_node_parameters)
-                        .load_psks(provider.storage())
-                        .map_err(|e| {
-                            DryExit::Engine(EngineError::Backend(format!(
-                                "measure load_psks: {e:?}"
-                            )))
-                        })?
-                        .use_ratchet_tree_extension(true)
-                        .build(provider.crypto(), &signer, |_| true)
-                        .map_err(|e| {
-                            DryExit::Engine(EngineError::Backend(format!("measure build: {e:?}")))
-                        })?
-                        .stage_commit(&provider)
-                        .map_err(|e| {
-                            DryExit::Engine(EngineError::Backend(format!("measure stage: {e:?}")))
-                        })?;
-                    let welcome_out = bundle.to_welcome_msg().ok_or_else(|| {
-                        DryExit::Engine(EngineError::Backend(
-                            "measure invite produced no Welcome".into(),
-                        ))
-                    })?;
-                    (bundle.into_commit(), welcome_out)
-                } else {
-                    let admin_updates = vec![Proposal::AppDataUpdate(Box::new(
-                        AppDataUpdateProposal::update(
-                            GROUP_ADMIN_POLICY_COMPONENT_ID,
-                            crate::app_components::encode_admin_policy(&resulting_admins)
-                                .map_err(DryExit::Engine)?,
-                        ),
-                    ))];
-                    let (commit_out, welcome_opt) = self
-                        .stage_commit_with_app_data_updates_with_ratchet_tree(
-                            &mut mls_group,
-                            &provider,
-                            Vec::new(),
-                            parsed_kps.clone(),
-                            admin_updates,
-                            "measure_invite",
-                            true,
-                        )
-                        .map_err(DryExit::Engine)?;
-                    (
-                        commit_out,
-                        welcome_opt.ok_or_else(|| {
-                            DryExit::Engine(EngineError::Backend(
-                                "measure invite-with-admin produced no Welcome".into(),
-                            ))
-                        })?,
-                    )
-                };
-                let commit_bytes = commit_out
-                    .tls_serialize_detached()
-                    .map_err(|e| DryExit::Engine(EngineError::Serialize(format!("{e:?}"))))?;
-                let split_welcome =
-                    crate::welcome_split::SplitWelcome::from_mls_message(&welcome_out)
-                        .map_err(DryExit::Engine)?;
-                let commit_msg = self
-                    .peeler
-                    .wrap_group_message(
-                        &EncryptedPayload {
-                            ciphertext: commit_bytes,
-                            aad: vec![],
-                        },
-                        &pre_commit_ctx,
-                    )
-                    .map_err(|e| DryExit::Engine(EngineError::Peeler(e)))?;
-                let commit_msg = route_wrapped_group_message(commit_msg, &pre_commit_ctx);
-                let wrapped = self
-                    .wrap_staged_welcomes(
-                        &commit_msg.id,
-                        &mls_group,
-                        &split_welcome,
-                        &source_kps,
-                        &[],
-                        &parsed_kps,
-                    )
-                    .map_err(DryExit::Engine)?;
-                let _ = mls_group.clear_pending_commit(provider.storage());
-                let welcomes = wrapped.into_iter().map(|w| w.welcome).collect();
-                Err(DryExit::Measured(welcomes, all_support))
             });
         match res {
             Err(DryExit::Measured(welcomes, all_support)) => Ok((welcomes, all_support)),
@@ -1162,6 +1053,174 @@ impl<S: StorageProvider> Engine<S> {
                 "dry invite measurement exited without result".into(),
             )),
         }
+    }
+
+    fn measure_inline_invite_welcomes_on<P: StorageProvider>(
+        &self,
+        storage: &P,
+        existing: &cgka_traits::group::Group,
+        group_id: &GroupId,
+        key_packages: Vec<cgka_traits::engine::KeyPackage>,
+        initial_admins: Vec<MemberId>,
+    ) -> Result<(Vec<OutboundWelcome>, bool), EngineError> {
+        let provider = EngineOpenMlsProvider::<P>::new(&self.crypto, storage.mls_storage());
+        let mut mls_group = self
+            .load_mls_group_in(storage.mls_storage(), group_id)?
+            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+        crate::app_components::require_admin(&mls_group, group_id, self.identity.self_id())?;
+        let mut required = existing.required_capabilities.clone();
+        crate::capability_manager::merge_capabilities(
+            &mut required,
+            &crate::capability_manager::required_role_capabilities_from_group(&mls_group),
+        );
+        let current_members = crate::group_lifecycle::marmot_members(&mls_group);
+        let mut signature_keys = current_members
+            .iter()
+            .map(|member| member.credential.clone())
+            .collect::<HashSet<_>>();
+        let mut source_kps = Vec::with_capacity(key_packages.len());
+        let mut parsed_kps = Vec::with_capacity(key_packages.len());
+        for kp in key_packages {
+            let parsed = self.parse_key_package(&kp)?;
+            if parsed.ciphersuite() != mls_group.ciphersuite() {
+                return Err(EngineError::UnsupportedCiphersuite {
+                    got: u16::from(parsed.ciphersuite()),
+                    required: u16::from(mls_group.ciphersuite()),
+                });
+            }
+            if !signature_keys.insert(parsed.leaf_node().signature_key().as_slice().to_vec()) {
+                continue;
+            }
+            if kp.protocol_profile != existing.protocol_profile {
+                return Err(EngineError::InvalidAccountIdentityProof(format!(
+                    "cannot invite a {:?} KeyPackage into a {:?} group",
+                    kp.protocol_profile, existing.protocol_profile
+                )));
+            }
+            let had = crate::capabilities::capabilities_of_key_package(&parsed);
+            if !required.missing_from(&had).is_empty() {
+                return Err(EngineError::MissingRequiredCapabilities {
+                    required: Box::new(required),
+                    had: Box::new(had),
+                });
+            }
+            crate::account_identity_proof::validate_leaf_satisfies_group_state_account_proofs(
+                &mls_group,
+                parsed.leaf_node(),
+                parsed.ciphersuite(),
+                crate::account_identity_proof::ProofScope::Local,
+                "invite KeyPackage",
+            )?;
+            source_kps.push(kp);
+            parsed_kps.push(parsed);
+        }
+        if parsed_kps.is_empty() {
+            return Err(EngineError::Other(
+                "the invite adds no device: each one is already in the group".into(),
+            ));
+        }
+        let all_support = parsed_kps
+            .iter()
+            .all(crate::ratchet_tree_custody::mls_key_package_supports_ratchet_tree_reference);
+        let mut resulting_admins = Vec::new();
+        let mut granted_admin_ids = Vec::new();
+        if !initial_admins.is_empty() {
+            let mut invitee_ids = Vec::with_capacity(parsed_kps.len());
+            for kp in &parsed_kps {
+                let id = crate::identity::validated_member_id_of_leaf(kp.leaf_node())?;
+                if !current_members.iter().any(|member| member.id == id) {
+                    invitee_ids.push(id);
+                }
+            }
+            resulting_admins = crate::app_components::admins_of_group(&mls_group)?;
+            let mut seen_grants = HashSet::new();
+            for admin in &initial_admins {
+                crate::identity::validate_credential_identity(admin.as_slice())?;
+                let pk = crate::app_components::admin_pubkey_from_member_id(admin)?;
+                if !invitee_ids.iter().any(|id| id == admin) {
+                    return Err(EngineError::Other(
+                        "initial admin must be among the invited members".into(),
+                    ));
+                }
+                if !seen_grants.insert(pk) || resulting_admins.contains(&pk) {
+                    continue;
+                }
+                resulting_admins.push(pk);
+                granted_admin_ids.push(admin.clone());
+            }
+        }
+        let pre_commit_ctx =
+            crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
+        let (commit_out, welcome_out) = if granted_admin_ids.is_empty() {
+            let leaf_node_parameters = self.own_commit_leaf_parameters(&mls_group, &[])?;
+            let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+            let force_update_path = add_forces_update_path(&mls_group);
+            let bundle = mls_group
+                .commit_builder()
+                .propose_adds(parsed_kps.iter().cloned())
+                .force_self_update(force_update_path)
+                .leaf_node_parameters(leaf_node_parameters)
+                .load_psks(provider.storage())
+                .map_err(|e| EngineError::Backend(format!("measure load_psks: {e:?}")))?
+                .use_ratchet_tree_extension(true)
+                .build(provider.crypto(), &signer, |_| true)
+                .map_err(|e| EngineError::Backend(format!("measure build: {e:?}")))?
+                .stage_commit(&provider)
+                .map_err(|e| EngineError::Backend(format!("measure stage: {e:?}")))?;
+            let welcome_out = bundle
+                .to_welcome_msg()
+                .ok_or_else(|| EngineError::Backend("measure invite produced no Welcome".into()))?;
+            (bundle.into_commit(), welcome_out)
+        } else {
+            let admin_updates = vec![Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::update(
+                    GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    crate::app_components::encode_admin_policy(&resulting_admins)?,
+                ),
+            ))];
+            let (commit_out, welcome_opt) = self
+                .stage_commit_with_app_data_updates_with_ratchet_tree(
+                    &mut mls_group,
+                    &provider,
+                    Vec::new(),
+                    parsed_kps.clone(),
+                    admin_updates,
+                    "measure_invite",
+                    true,
+                )?;
+            (
+                commit_out,
+                welcome_opt.ok_or_else(|| {
+                    EngineError::Backend("measure invite-with-admin produced no Welcome".into())
+                })?,
+            )
+        };
+        let commit_bytes = commit_out
+            .tls_serialize_detached()
+            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+        let split_welcome = crate::welcome_split::SplitWelcome::from_mls_message(&welcome_out)?;
+        let commit_msg = self
+            .peeler
+            .wrap_group_message(
+                &EncryptedPayload {
+                    ciphertext: commit_bytes,
+                    aad: vec![],
+                },
+                &pre_commit_ctx,
+            )
+            .map_err(EngineError::Peeler)?;
+        let commit_msg = route_wrapped_group_message(commit_msg, &pre_commit_ctx);
+        let wrapped = self.wrap_staged_welcomes(
+            &commit_msg.id,
+            &mls_group,
+            &split_welcome,
+            &source_kps,
+            &[],
+            &parsed_kps,
+        )?;
+        let _ = mls_group.clear_pending_commit(provider.storage());
+        let welcomes = wrapped.into_iter().map(|w| w.welcome).collect();
+        Ok((welcomes, all_support))
     }
 
     fn do_send_remove_members(

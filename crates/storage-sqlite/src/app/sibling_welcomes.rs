@@ -89,16 +89,18 @@ impl SqliteAppStorage {
     /// oldest held one when [`MAX_STASHED_SIBLING_WELCOMES`] are kept. `false`
     /// when it is already kept, or the stash is full and holds none.
     pub fn stash_sibling_welcome(&self, welcome: &StashedSiblingWelcome) -> StorageResult<bool> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let outcome = stash_sibling_welcome_on_conn(&tx, welcome)?;
-        match outcome {
-            StashSiblingOutcome::Inserted => {
-                tx.commit().storage()?;
-                Ok(true)
+        self.connection.with_transaction(|| {
+            let mut conn = self.lock()?;
+            let tx = conn.savepoint().storage()?;
+            let outcome = stash_sibling_welcome_on_conn(&tx, welcome)?;
+            match outcome {
+                StashSiblingOutcome::Inserted => {
+                    tx.commit().storage()?;
+                    Ok(true)
+                }
+                StashSiblingOutcome::AlreadyPresent | StashSiblingOutcome::FullUnheld => Ok(false),
             }
-            StashSiblingOutcome::AlreadyPresent | StashSiblingOutcome::FullUnheld => Ok(false),
-        }
+        })
     }
 
     /// Every stashed sibling Welcome, oldest first.

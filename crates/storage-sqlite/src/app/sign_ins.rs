@@ -139,99 +139,100 @@ impl SqliteAppStorage {
     /// longer signed in. Returns whether anything a host shows changed.
     pub fn record_sign_in_check(&self, check: &SignInCheck<'_>) -> StorageResult<bool> {
         let now = u64_to_i64(check.now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let baseline_taken: bool = tx
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM account_sign_in_baseline)",
-                [],
-                |row| row.get(0),
-            )
-            .storage()?;
-        if !baseline_taken {
-            tx.execute_cached(
-                "INSERT INTO account_sign_in_baseline (id, taken_at) VALUES (1, ?1)",
-                params![now],
-            )
-            .storage()?;
-            for slot in check.returned_slots {
-                tx.execute_cached(
-                    "INSERT OR IGNORE INTO account_sign_in_baseline_slots (slot_id_hex)
-                     VALUES (?1)",
-                    params![slot],
-                )
-                .storage()?;
-            }
-        }
-        let mut changed = false;
-        for observed in check.unrecognized {
-            let published_at = u64_to_i64(observed.published_at)?;
-            let removed_device: bool = tx
+        self.with_write_tx(|tx| {
+            let baseline_taken: bool = tx
                 .query_row_cached(
-                    "SELECT EXISTS(SELECT 1 FROM account_sign_in_removals
-                         WHERE slot_id_hex = ?1 AND removed_at >= ?2)",
-                    params![observed.slot_id_hex, published_at],
+                    "SELECT EXISTS(SELECT 1 FROM account_sign_in_baseline)",
+                    [],
                     |row| row.get(0),
                 )
                 .storage()?;
-            if removed_device {
-                continue;
-            }
-            changed |= tx
-                .execute_cached(
-                    UPSERT_SIGN_IN,
-                    params![
-                        observed.slot_id_hex,
-                        !baseline_taken,
-                        observed.client,
-                        published_at,
-                        now,
-                        observed.key_package_event_id_hex,
-                        observed.key_package_ref_hex,
-                        i64::from(observed.ciphersuite),
-                        observed
-                            .pq_key_hash
-                            .as_ref()
-                            .map_or(&[][..], |hash| &hash[..]),
-                    ],
+            if !baseline_taken {
+                tx.execute_cached(
+                    "INSERT INTO account_sign_in_baseline (id, taken_at) VALUES (1, ?1)",
+                    params![now],
                 )
-                .storage()?
-                != 0;
-        }
-        if check.complete {
-            for slot in check.present_slots {
+                .storage()?;
+                for slot in check.returned_slots {
+                    tx.execute_cached(
+                        "INSERT OR IGNORE INTO account_sign_in_baseline_slots (slot_id_hex)
+                         VALUES (?1)",
+                        params![slot],
+                    )
+                    .storage()?;
+                }
+            }
+            let mut changed = false;
+            for observed in check.unrecognized {
+                let published_at = u64_to_i64(observed.published_at)?;
+                let removed_device: bool = tx
+                    .query_row_cached(
+                        "SELECT EXISTS(SELECT 1 FROM account_sign_in_removals
+                             WHERE slot_id_hex = ?1 AND removed_at >= ?2)",
+                        params![observed.slot_id_hex, published_at],
+                        |row| row.get(0),
+                    )
+                    .storage()?;
+                if removed_device {
+                    continue;
+                }
                 changed |= tx
                     .execute_cached(
-                        "UPDATE account_sign_ins SET signed_in = 1
-                         WHERE slot_id_hex = ?1 AND signed_in = 0",
-                        params![slot],
+                        UPSERT_SIGN_IN,
+                        params![
+                            observed.slot_id_hex,
+                            !baseline_taken,
+                            observed.client,
+                            published_at,
+                            now,
+                            observed.key_package_event_id_hex,
+                            observed.key_package_ref_hex,
+                            i64::from(observed.ciphersuite),
+                            observed
+                                .pq_key_hash
+                                .as_ref()
+                                .map_or(&[][..], |hash| &hash[..]),
+                        ],
                     )
                     .storage()?
                     != 0;
             }
-            let signed_in: Vec<String> = {
-                let mut stmt = tx
-                    .prepare_cached("SELECT slot_id_hex FROM account_sign_ins WHERE signed_in = 1")
+            if check.complete {
+                for slot in check.present_slots {
+                    changed |= tx
+                        .execute_cached(
+                            "UPDATE account_sign_ins SET signed_in = 1
+                             WHERE slot_id_hex = ?1 AND signed_in = 0",
+                            params![slot],
+                        )
+                        .storage()?
+                        != 0;
+                }
+                let signed_in: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "SELECT slot_id_hex FROM account_sign_ins WHERE signed_in = 1",
+                        )
+                        .storage()?;
+                    stmt.query_map([], |row| row.get(0))
+                        .storage()?
+                        .collect::<Result<_, _>>()
+                        .storage()?
+                };
+                for slot in signed_in
+                    .iter()
+                    .filter(|slot| !check.present_slots.contains(*slot))
+                {
+                    tx.execute_cached(
+                        "UPDATE account_sign_ins SET signed_in = 0 WHERE slot_id_hex = ?1",
+                        params![slot],
+                    )
                     .storage()?;
-                stmt.query_map([], |row| row.get(0))
-                    .storage()?
-                    .collect::<Result<_, _>>()
-                    .storage()?
-            };
-            for slot in signed_in
-                .iter()
-                .filter(|slot| !check.present_slots.contains(*slot))
-            {
-                tx.execute_cached(
-                    "UPDATE account_sign_ins SET signed_in = 0 WHERE slot_id_hex = ?1",
-                    params![slot],
-                )
-                .storage()?;
-                changed = true;
+                    changed = true;
+                }
             }
-        }
-        tx.commit().storage()?;
-        Ok(changed)
+            Ok(changed)
+        })
     }
 
     /// Remove previously-unpaired secondary sign-in rows once a check pairs them
@@ -245,31 +246,30 @@ impl SqliteAppStorage {
         if slots.is_empty() {
             return Ok(false);
         }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut changed = false;
-        for (slot_id_hex, ciphersuite) in slots {
-            if *ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
-                continue;
+        self.with_write_tx(|tx| {
+            let mut changed = false;
+            for (slot_id_hex, ciphersuite) in slots {
+                if *ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+                    continue;
+                }
+                changed |= tx
+                    .execute_cached(
+                        "DELETE FROM account_sign_ins
+                         WHERE slot_id_hex = ?1
+                           AND ciphersuite = ?2
+                           AND ciphersuite != ?3
+                           AND answer != 'rejected'",
+                        params![
+                            slot_id_hex,
+                            i64::from(*ciphersuite),
+                            i64::from(cgka_traits::DEFAULT_CIPHERSUITE_ID),
+                        ],
+                    )
+                    .storage()?
+                    != 0;
             }
-            changed |= tx
-                .execute_cached(
-                    "DELETE FROM account_sign_ins
-                     WHERE slot_id_hex = ?1
-                       AND ciphersuite = ?2
-                       AND ciphersuite != ?3
-                       AND answer != 'rejected'",
-                    params![
-                        slot_id_hex,
-                        i64::from(*ciphersuite),
-                        i64::from(cgka_traits::DEFAULT_CIPHERSUITE_ID),
-                    ],
-                )
-                .storage()?
-                != 0;
-        }
-        tx.commit().storage()?;
-        Ok(changed)
+            Ok(changed)
+        })
     }
 
     /// Record each of `removed`, a slot the trusted roster records as
@@ -284,32 +284,31 @@ impl SqliteAppStorage {
         if removed.is_empty() {
             return Ok(false);
         }
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut changed = false;
-        for (slot_id_hex, removed_at) in removed {
-            // A time past `i64::MAX` saturates: another device wrote it.
-            let removed_at = i64::try_from(*removed_at).unwrap_or(i64::MAX);
-            tx.execute_cached(
-                "INSERT INTO account_sign_in_removals (slot_id_hex, removed_at) VALUES (?1, ?2)
-                 ON CONFLICT(slot_id_hex) DO UPDATE SET removed_at = excluded.removed_at
-                 WHERE excluded.removed_at > removed_at",
-                params![slot_id_hex, removed_at],
-            )
-            .storage()?;
-            changed |= tx
-                .execute_cached(
-                    "DELETE FROM account_sign_ins
-                     WHERE slot_id_hex = ?1 AND answer != 'rejected'
-                         AND last_published_at <= (SELECT removed_at FROM account_sign_in_removals
-                                                   WHERE slot_id_hex = ?1)",
-                    params![slot_id_hex],
+        self.with_write_tx(|tx| {
+            let mut changed = false;
+            for (slot_id_hex, removed_at) in removed {
+                // A time past `i64::MAX` saturates: another device wrote it.
+                let removed_at = i64::try_from(*removed_at).unwrap_or(i64::MAX);
+                tx.execute_cached(
+                    "INSERT INTO account_sign_in_removals (slot_id_hex, removed_at) VALUES (?1, ?2)
+                     ON CONFLICT(slot_id_hex) DO UPDATE SET removed_at = excluded.removed_at
+                     WHERE excluded.removed_at > removed_at",
+                    params![slot_id_hex, removed_at],
                 )
-                .storage()?
-                != 0;
-        }
-        tx.commit().storage()?;
-        Ok(changed)
+                .storage()?;
+                changed |= tx
+                    .execute_cached(
+                        "DELETE FROM account_sign_ins
+                         WHERE slot_id_hex = ?1 AND answer != 'rejected'
+                             AND last_published_at <= (SELECT removed_at FROM account_sign_in_removals
+                                                       WHERE slot_id_hex = ?1)",
+                        params![slot_id_hex],
+                    )
+                    .storage()?
+                    != 0;
+            }
+            Ok(changed)
+        })
     }
 
     /// Every sign-in row, the earliest to appear first.
@@ -423,27 +422,26 @@ impl SqliteAppStorage {
     /// moved.
     pub fn start_fresh(&self, now: u64) -> StorageResult<Option<bool>> {
         let now = u64_to_i64(now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let baseline = tx
-            .execute_cached(
-                "UPDATE account_sign_in_baseline
-                 SET started_fresh_at = COALESCE(started_fresh_at, ?1) WHERE id = 1",
-                params![now],
-            )
-            .storage()?;
-        if baseline == 0 {
-            return Ok(None);
-        }
-        let changed = tx
-            .execute_cached(
-                "UPDATE account_sign_ins SET answer = 'not_now', answered_at = ?1
-                 WHERE before_this_device = 1 AND answer = 'none'",
-                params![now],
-            )
-            .storage()?;
-        tx.commit().storage()?;
-        Ok(Some(changed != 0))
+        self.with_write_tx(|tx| {
+            let baseline = tx
+                .execute_cached(
+                    "UPDATE account_sign_in_baseline
+                     SET started_fresh_at = COALESCE(started_fresh_at, ?1) WHERE id = 1",
+                    params![now],
+                )
+                .storage()?;
+            if baseline == 0 {
+                return Ok(None);
+            }
+            let changed = tx
+                .execute_cached(
+                    "UPDATE account_sign_ins SET answer = 'not_now', answered_at = ?1
+                     WHERE before_this_device = 1 AND answer = 'none'",
+                    params![now],
+                )
+                .storage()?;
+            Ok(Some(changed != 0))
+        })
     }
 
     /// Whether this device started fresh ([`Self::start_fresh`]).

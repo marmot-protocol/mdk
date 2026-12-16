@@ -33,7 +33,118 @@ pub(crate) struct VerifiedReInitOrigin {
     pub(crate) joined_via_welcome: bool,
 }
 
+/// Captures in-memory `AppClient` projection state mutated inside an outermost
+/// `with_app_storage_tx` closure so any error — including a failed outer SQLite
+/// `COMMIT` after `save_state` cleared dirty sets — restores exact retry state.
+struct AppStorageTxSnapshot {
+    state_groups: crate::group_mirror::GroupMirror,
+    stale_projection_groups: HashSet<GroupId>,
+    pending_applied_effects: std::collections::VecDeque<super::sync::PendingAppliedEffects>,
+    pending_application_event_acks: HashSet<cgka_traits::MessageId>,
+    pending_group_projection_updates: HashSet<String>,
+    pending_local_group_deletion_frontier_clears: std::collections::HashMap<String, u64>,
+    pending_settled_scrub_groups: Vec<GroupId>,
+    pending_retention_prune_groups: Vec<GroupId>,
+    pending_reinit_stitch_after_commit: bool,
+    retained_projection_failures: u32,
+    pending_projection_updates: Vec<crate::AppProjectionUpdate>,
+    pending_applied_sync_summary: crate::SyncSummary,
+    pending_runtime_group_subscription_refresh: bool,
+    saved_transport_timestamp: Option<u64>,
+    pending_seen_event_count: usize,
+    observed_commit_version: Option<i64>,
+    pending_member_add_push_shares: HashSet<GroupId>,
+    pending_own_add_push_snapshots: std::collections::HashMap<GroupId, u64>,
+}
+
+impl AppStorageTxSnapshot {
+    fn capture(client: &AppClient) -> Self {
+        Self {
+            state_groups: client.state.groups.clone(),
+            stale_projection_groups: client.stale_projection_groups.clone(),
+            pending_applied_effects: client.pending_applied_effects.clone(),
+            pending_application_event_acks: client.pending_application_event_acks.clone(),
+            pending_group_projection_updates: client.pending_group_projection_updates.clone(),
+            pending_local_group_deletion_frontier_clears: client
+                .pending_local_group_deletion_frontier_clears
+                .clone(),
+            pending_settled_scrub_groups: client.pending_settled_scrub_groups.clone(),
+            pending_retention_prune_groups: client.pending_retention_prune_groups.clone(),
+            pending_reinit_stitch_after_commit: client.pending_reinit_stitch_after_commit,
+            retained_projection_failures: client.retained_projection_failures,
+            pending_projection_updates: client.pending_projection_updates.clone(),
+            pending_applied_sync_summary: client.pending_applied_sync_summary.clone(),
+            pending_runtime_group_subscription_refresh: client
+                .pending_runtime_group_subscription_refresh,
+            saved_transport_timestamp: client.saved_transport_timestamp,
+            pending_seen_event_count: client.pending_seen_event_count,
+            observed_commit_version: client.observed_commit_version,
+            pending_member_add_push_shares: client.pending_member_add_push_shares.clone(),
+            pending_own_add_push_snapshots: client.pending_own_add_push_snapshots.clone(),
+        }
+    }
+
+    fn restore(self, client: &mut AppClient) {
+        client.state.groups = self.state_groups;
+        client.stale_projection_groups = self.stale_projection_groups;
+        client.pending_applied_effects = self.pending_applied_effects;
+        client.pending_application_event_acks = self.pending_application_event_acks;
+        client.pending_group_projection_updates = self.pending_group_projection_updates;
+        client.pending_local_group_deletion_frontier_clears =
+            self.pending_local_group_deletion_frontier_clears;
+        client.pending_settled_scrub_groups = self.pending_settled_scrub_groups;
+        client.pending_retention_prune_groups = self.pending_retention_prune_groups;
+        client.pending_reinit_stitch_after_commit = self.pending_reinit_stitch_after_commit;
+        client.retained_projection_failures = self.retained_projection_failures;
+        client.pending_projection_updates = self.pending_projection_updates;
+        client.pending_applied_sync_summary = self.pending_applied_sync_summary;
+        client.pending_runtime_group_subscription_refresh =
+            self.pending_runtime_group_subscription_refresh;
+        client.saved_transport_timestamp = self.saved_transport_timestamp;
+        client.pending_seen_event_count = self.pending_seen_event_count;
+        client.observed_commit_version = self.observed_commit_version;
+        client.pending_member_add_push_shares = self.pending_member_add_push_shares;
+        client.pending_own_add_push_snapshots = self.pending_own_add_push_snapshots;
+    }
+}
+
 impl AppClient {
+    /// Run `f` inside one `app_storage` SQLite write transaction. At the
+    /// outermost boundary, snapshots in-memory projection mirror and dirty
+    /// queues and restores them if `f` or SQLite `COMMIT` fails.
+    pub(crate) fn with_app_storage_tx<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let outermost = !storage.is_current_thread_transaction_owner();
+        let snapshot = outermost.then(|| AppStorageTxSnapshot::capture(self));
+        let result = storage.with_transaction(|| f(self));
+        match result {
+            Ok(value) => {
+                if outermost && std::mem::take(&mut self.pending_reinit_stitch_after_commit) {
+                    let stitched = self.stitch_reinit_continuity_after_commit();
+                    self.pending_projection_updates.extend(stitched);
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(snapshot) = snapshot {
+                    snapshot.restore(self);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn with_app_storage_tx_ref<T>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        storage.with_transaction(|| f(self))
+    }
+
     /// Project a fresh send intent optimistically, before the publish is tried.
     ///
     /// Inner app-event ids are NIP-01 hashes over
@@ -73,16 +184,18 @@ impl AppClient {
         sender: &str,
         event: &MarmotInnerEvent,
     ) -> Result<crate::AppProjectionUpdate, AppError> {
-        let recorded =
-            self.record_local_app_event_projection(group_id, sender, event, None, None, false)?;
-        Ok(self
-            .app
-            .clear_timeline_local_publish_failure(
-                &self.state.label,
-                &hex::encode(group_id.as_slice()),
-                &event.id,
-            )?
-            .unwrap_or(recorded))
+        self.with_app_storage_tx_ref(|this| {
+            let recorded =
+                this.record_local_app_event_projection(group_id, sender, event, None, None, false)?;
+            Ok(this
+                .app
+                .clear_timeline_local_publish_failure(
+                    &this.state.label,
+                    &hex::encode(group_id.as_slice()),
+                    &event.id,
+                )?
+                .unwrap_or(recorded))
+        })
     }
 
     /// `advance_read_marker`: pre-publish projections must pass `false` so a
@@ -128,35 +241,44 @@ impl AppClient {
             origin_commit_id: None,
             moderation_grant,
         };
-        // Publication carries the engine-stamped source authority.
-        let update = if advance_read_marker {
-            self.app
-                .record_account_app_event_refreshing_moderation_grant(
-                    &self.state.label,
-                    &message_projection,
-                )?
-        } else {
-            self.app
-                .record_account_app_event(&self.state.label, &message_projection)?
-        };
-        if advance_read_marker
+        let should_mark_read = advance_read_marker
             && (event.kind == MARMOT_APP_EVENT_KIND_POLL
-                || cgka_traits::is_chat_message(event.kind, &event.tags))
-        {
-            let read_marker =
-                self.app
-                    .mark_timeline_message_read(&self.state.label, &group_id_hex, &event.id);
-            if let Err(err) = read_marker {
-                let error_code = read_marker_error_code(&err);
-                tracing::warn!(
-                    target: "marmot_app::messages",
-                    method = "record_local_app_event_projection",
-                    error_code = %error_code,
-                    "local read marker update skipped after local send projection",
+                || cgka_traits::is_chat_message(event.kind, &event.tags));
+        let persist = |this: &Self| -> Result<crate::AppProjectionUpdate, AppError> {
+            // Publication carries the engine-stamped source authority.
+            let update = if advance_read_marker {
+                this.app
+                    .record_account_app_event_refreshing_moderation_grant(
+                        &this.state.label,
+                        &message_projection,
+                    )?
+            } else {
+                this.app
+                    .record_account_app_event(&this.state.label, &message_projection)?
+            };
+            if should_mark_read {
+                let read_marker = this.app.mark_timeline_message_read(
+                    &this.state.label,
+                    &group_id_hex,
+                    &event.id,
                 );
+                if let Err(err) = read_marker {
+                    let error_code = read_marker_error_code(&err);
+                    tracing::warn!(
+                        target: "marmot_app::messages",
+                        method = "record_local_app_event_projection",
+                        error_code = %error_code,
+                        "local read marker update skipped after local send projection",
+                    );
+                }
             }
+            Ok(update)
+        };
+        if should_mark_read {
+            self.with_app_storage_tx_ref(persist)
+        } else {
+            persist(self)
         }
-        Ok(update)
     }
 
     /// Send-time preflight only. The engine stamps final authorization at

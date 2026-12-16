@@ -3474,6 +3474,24 @@ impl AccountDeviceSession {
         Ok(effects)
     }
 
+    pub(super) async fn confirm_published_fanout_and_retire(
+        &mut self,
+        pending: PendingStateRef,
+        fanout: &mut OutboundFanout,
+    ) -> SessionResult<SessionEffects> {
+        let _selection = self.pause_welcome_publishes().await;
+        let event = self
+            .engine
+            .confirm_published_fanout_and_retire(pending, fanout);
+        self.refresh_welcome_holds();
+        let event = event?;
+        let mut effects = self.collect_effects(vec![]);
+        if !effects.events.contains(&event) {
+            effects.events.insert(0, event);
+        }
+        Ok(effects)
+    }
+
     pub async fn publish_failed(
         &mut self,
         pending: PendingStateRef,

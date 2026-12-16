@@ -176,6 +176,18 @@ where
     /// Welcome that existed before this device kept records (an upgrade) gets
     /// none, is never listed, and is delivered as before.
     pub(super) fn record_new_welcomes(&self, welcome_ids: &[cgka_traits::MessageId]) {
+        for record in self.insert_new_welcome_delivery_records(welcome_ids) {
+            self.queue_welcome_delivery_change(&record);
+        }
+    }
+
+    /// Best-effort insert of missing Welcome delivery records without emitting
+    /// in-memory notifications yet, so callers batching this inside a larger
+    /// storage transaction can queue notifications only after commit.
+    pub(super) fn insert_new_welcome_delivery_records(
+        &self,
+        welcome_ids: &[cgka_traits::MessageId],
+    ) -> Vec<WelcomeDeliveryRecord> {
         let mut new: Vec<(GroupId, Vec<WelcomeDeliveryRecord>)> = Vec::new();
         for welcome_id in welcome_ids {
             match self.new_welcome_delivery_record(welcome_id) {
@@ -191,21 +203,21 @@ where
                 // does. It is then delivered as usual but never listed.
                 Err(error) => {
                     log_unrecorded_welcome_delivery(&error);
-                    return;
+                    return Vec::new();
                 }
             }
         }
+        let mut inserted = Vec::new();
         for (group_id, records) in new {
             match self
                 .session
                 .insert_missing_welcome_delivery_records(&group_id, &records)
             {
-                Ok(()) => records
-                    .iter()
-                    .for_each(|record| self.queue_welcome_delivery_change(record)),
+                Ok(()) => inserted.extend(records),
                 Err(error) => log_unrecorded_welcome_delivery(&error.into()),
             }
         }
+        inserted
     }
 
     /// Count a publish of the Welcome `welcome_id` that found no route to the

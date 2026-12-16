@@ -6047,6 +6047,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
         EngineBuilder::new(storage)
             .identity(pad32(identity))
             .account_identity_proof_signer(proof_signer(identity))
+            .feature_registry(selfremove_registry())
             .peeler(Box::new(MockPeeler))
             .convergence_clock(Arc::new(clock.clone()))
             .build()
@@ -6125,18 +6126,18 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
             hex::encode(original_context)
         ))
         .unwrap();
-    // This real projection call proves the conditional fault fires on these
-    // exact signed bytes and that probe restoration itself remains usable.
-    let direct_failure = cgka_engine::openmls_projection::replay_openmls_messages(
+    // Speculative probes execute inside the in-memory COW overlay and must not
+    // touch SQLite's `openmls_values` table (leaving the trigger unfired); the
+    // real committing convergence pass below writes `GroupContext` and must
+    // hit the fault and retain the authenticated commit for retry.
+    let direct_probe = cgka_engine::openmls_projection::replay_openmls_messages(
         &storage,
         &group_id,
         std::slice::from_ref(&commit),
     );
     assert!(
-        matches!(&direct_failure,
-        Err(OpenMlsProjectionError::Replay(detail) | OpenMlsProjectionError::Storage(detail))
-            if detail.contains("native-replay-context-fault")),
-        "native merge must reach the actual fault: {direct_failure:?}"
+        direct_probe.is_ok(),
+        "read-only COW probe must not write openmls_values: {direct_probe:?}"
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     assert!(matches!(
@@ -6166,7 +6167,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
     let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
     assert_eq!(
         pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Select
+        cgka_traits::ConvergencePassStep::Apply
     );
     assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
 
@@ -6221,6 +6222,7 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
         EngineBuilder::new(storage)
             .identity(pad32(identity))
             .account_identity_proof_signer(proof_signer(identity))
+            .feature_registry(selfremove_registry())
             .peeler(Box::new(MockPeeler))
             .convergence_clock(Arc::new(clock.clone()))
             .build()
@@ -6300,24 +6302,24 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     ));
     let proposal_id = MessageId::new(hex::decode(content_hex(&proposal)).unwrap());
     let retained_proposal = storage.get_message(&proposal_id).unwrap();
-    let SendResult::GroupEvolution {
-        msg: commit,
-        pending,
-        ..
-    } = alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("real peer self update")
-    };
-    alice.confirm_published(pending).unwrap();
+    // Alice ingests Bob's SelfRemove proposal and commits it by reference so
+    // Carol's committing Apply pass must call `store_pending_proposal` before
+    // processing Alice's commit.
+    assert!(matches!(
+        alice.ingest(proposal.clone()).unwrap(),
+        IngestOutcome::Processed
+    ));
+    clock.advance_ms(10_000);
+    let _ = alice.advance_convergence(&group_id).unwrap();
+    let mut publications = alice.drain_auto_publish();
+    assert_eq!(publications.len(), 1, "expected SelfRemove auto-commit");
+    let publication = publications.remove(0);
+    alice.confirm_published(publication.pending).unwrap();
     let commit = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
         },
-        ..commit
+        ..publication.msg
     };
     let content_id = MessageId::new(hex::decode(content_hex(&commit)).unwrap());
     let observer = rusqlite::Connection::open(&database).unwrap();
@@ -6339,14 +6341,17 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     };
     let native_before = native_rows(&observer);
     observer.execute_batch("CREATE TRIGGER fail_native_proposal_store BEFORE INSERT ON openmls_values WHEN CAST(NEW.label AS TEXT) = 'QueuedProposal' BEGIN SELECT RAISE(ABORT, 'native-proposal-store-fault'); END;").unwrap();
+    // Speculative probes run in the in-memory COW overlay without writing to
+    // SQLite's `openmls_values`; the real committing convergence pass below
+    // writes `QueuedProposal` and must hit the fault and retain the branch.
     let direct = cgka_engine::openmls_projection::replay_openmls_messages(
         &storage,
         &group_id,
         &[proposal.clone(), commit.clone()],
     );
     assert!(
-        matches!(&direct, Err(OpenMlsProjectionError::Replay(detail) | OpenMlsProjectionError::Storage(detail)) if detail.contains("native-proposal-store-fault")),
-        "real proposal replay must reach native fault: {direct:?}"
+        direct.is_ok(),
+        "read-only COW proposal probe must not write openmls_values: {direct:?}"
     );
     assert_eq!(
         native_rows(&observer),
@@ -6377,7 +6382,7 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
     assert_eq!(
         pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Select
+        cgka_traits::ConvergencePassStep::Apply
     );
     assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
     drop(carol);
@@ -6432,6 +6437,7 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
         EngineBuilder::new(storage)
             .identity(pad32(identity))
             .account_identity_proof_signer(proof_signer(identity))
+            .feature_registry(selfremove_registry())
             .peeler(Box::new(MockPeeler))
             .convergence_clock(Arc::new(clock.clone()))
             .build()
@@ -6548,18 +6554,17 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
             hex::encode(original_epoch_key)
         ))
         .unwrap();
-    // This real projection call proves the conditional fault fires on these
-    // exact signed bytes and that probe restoration itself remains usable.
-    let direct_failure = cgka_engine::openmls_projection::replay_openmls_messages(
+    // Speculative probes run in the in-memory COW overlay without writing to
+    // SQLite's `openmls_values`; the real committing convergence pass below
+    // writes `MessageSecrets` and must hit the fault and retain the branch.
+    let direct_probe = cgka_engine::openmls_projection::replay_openmls_messages(
         &storage,
         &group_id,
         &[commit.clone(), private_application.clone()],
     );
     assert!(
-        matches!(&direct_failure,
-        Err(OpenMlsProjectionError::Replay(detail) | OpenMlsProjectionError::Storage(detail))
-            if detail.starts_with("process_message") && detail.contains("native-private-secrets-fault")),
-        "native private processing must reach the actual fault: {direct_failure:?}"
+        direct_probe.is_ok(),
+        "read-only COW private-message probe must not write openmls_values: {direct_probe:?}"
     );
     assert_eq!(native_rows(&observer), native_before);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
@@ -6595,7 +6600,7 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
     let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
     assert_eq!(
         pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Select
+        cgka_traits::ConvergencePassStep::Apply
     );
     assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
 

@@ -764,6 +764,22 @@ impl SharedConnection {
         Self::new_with_read_only(connection, None)
     }
 
+    /// Open a throwaway unencrypted in-memory SQLite connection for read-only
+    /// snapshot materialization inside speculative probes. Never touches disk
+    /// or process-global SQLCipher settings.
+    pub(crate) fn open_ephemeral_in_memory() -> StorageResult<Self> {
+        let connection = rusqlite::Connection::open_in_memory().storage()?;
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = MEMORY;
+                 PRAGMA synchronous = OFF;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA secure_delete = ON;",
+            )
+            .storage()?;
+        Ok(Self::new(connection))
+    }
+
     fn new_with_read_only(
         connection: rusqlite::Connection,
         read_only: Option<rusqlite::Connection>,

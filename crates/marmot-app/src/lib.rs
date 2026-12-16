@@ -2905,6 +2905,8 @@ impl MarmotApp {
             pending_applied_sync_summary: SyncSummary::default(),
             pending_applied_effects: Default::default(),
             pending_settled_scrub_groups: Vec::new(),
+            pending_retention_prune_groups: Vec::new(),
+            pending_reinit_stitch_after_commit: false,
             retained_projection_failures: 0,
             pending_resumed_message_notifications: Default::default(),
             pending_push_leaf_reconciliations: Default::default(),

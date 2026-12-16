@@ -137,208 +137,208 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         let group = canonical_group_id_hex(group_id_hex);
         let now = u64_to_i64(now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut baselines = HashMap::new();
-        {
-            let mut stmt = tx
+        self.with_write_tx(|tx| {
+            let mut baselines = HashMap::new();
+            {
+                let mut stmt = tx
                 .prepare_cached(
                     "SELECT leaf_index, account_id_hex, pq_key_hash, downgraded, incarnation_epoch,
                             held, signature_key_hash
                      FROM group_leaf_pq_keys WHERE group_id_hex = ?1",
                 )
                 .storage()?;
-            let rows = stmt
-                .query_map(params![group.as_ref()], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<Vec<u8>>>(2)?,
-                        row.get::<_, bool>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, bool>(5)?,
-                        row.get::<_, Option<Vec<u8>>>(6)?,
-                    ))
-                })
-                .storage()?;
-            for row in rows {
-                let (leaf_index, account, hash, downgraded, incarnation, held, signature_key) =
-                    row.storage()?;
-                baselines.insert(
-                    leaf_index,
-                    Baseline {
-                        account,
-                        incarnation,
-                        key: hash,
-                        downgraded,
-                        held,
-                        signature_key,
-                    },
-                );
+                let rows = stmt
+                    .query_map(params![group.as_ref()], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<Vec<u8>>>(2)?,
+                            row.get::<_, bool>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                            row.get::<_, bool>(5)?,
+                            row.get::<_, Option<Vec<u8>>>(6)?,
+                        ))
+                    })
+                    .storage()?;
+                for row in rows {
+                    let (leaf_index, account, hash, downgraded, incarnation, held, signature_key) =
+                        row.storage()?;
+                    baselines.insert(
+                        leaf_index,
+                        Baseline {
+                            account,
+                            incarnation,
+                            key: hash,
+                            downgraded,
+                            held,
+                            signature_key,
+                        },
+                    );
+                }
             }
-        }
-        let scanned: bool = tx
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM group_pq_key_scans WHERE group_id_hex = ?1)",
+            let scanned: bool = tx
+                .query_row_cached(
+                    "SELECT EXISTS(SELECT 1 FROM group_pq_key_scans WHERE group_id_hex = ?1)",
+                    params![group.as_ref()],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            let first_scan = scan == GroupPqKeyScan::Commit && !scanned;
+            tx.execute_cached(
+                "INSERT OR IGNORE INTO group_pq_key_scans (group_id_hex) VALUES (?1)",
                 params![group.as_ref()],
-                |row| row.get(0),
             )
             .storage()?;
-        let first_scan = scan == GroupPqKeyScan::Commit && !scanned;
-        tx.execute_cached(
-            "INSERT OR IGNORE INTO group_pq_key_scans (group_id_hex) VALUES (?1)",
-            params![group.as_ref()],
-        )
-        .storage()?;
-        let source = match scan {
-            GroupPqKeyScan::Join => PeerPqKeyAlertSource::Welcome,
-            GroupPqKeyScan::Commit => PeerPqKeyAlertSource::Commit,
-        };
-        // A baseline the scan does not replace below is not held now.
-        tx.execute_cached(
-            "UPDATE group_leaf_pq_keys SET held = 0 WHERE group_id_hex = ?1",
-            params![group.as_ref()],
-        )
-        .storage()?;
-        // Pin first, so no leaf order lets a leaf skip the check.
-        let pins = pin_first_contact(
-            &tx,
-            leaves
-                .iter()
-                .map(|leaf| (leaf.account_id_hex.to_ascii_lowercase(), leaf.pq_key_hash)),
-            now,
-        )?;
-        let mut conflicts = BTreeMap::new();
-        let mut superseded = Vec::new();
-        for leaf in leaves {
-            let account = leaf.account_id_hex.to_ascii_lowercase();
-            let index = i64::from(leaf.leaf_index);
-            let incarnation = u64_to_i64(leaf.incarnation_epoch)?;
-            let pin = &pins[&account];
-            let baseline = baselines.get(&index);
-            // The baseline, updated since. While the group holds it, a row
-            // scanned before incarnations were recorded counts as the same.
-            // One not held (the slot emptied, or filled by a leaf that raised
-            // an alert) must also show the same signature key: a competing
-            // branch can fill the slot again at the same epoch.
-            let continues = baseline.is_some_and(|was| {
-                was.account == account
-                    && if was.held {
-                        was.incarnation.is_none_or(|was| was == incarnation)
-                    } else {
-                        was.incarnation == Some(incarnation)
-                            && was.signature_key.as_deref() == Some(&leaf.signature_key_hash[..])
-                    }
-            });
-            let downgraded = match leaf.pq_key_hash {
-                None if !first_scan && !pin.is_empty() => match (scan, baseline) {
-                    (GroupPqKeyScan::Commit, Some(was)) if continues => {
-                        was.key.is_some() || was.downgraded
-                    }
-                    _ => true,
-                },
-                _ => false,
+            let source = match scan {
+                GroupPqKeyScan::Join => PeerPqKeyAlertSource::Welcome,
+                GroupPqKeyScan::Commit => PeerPqKeyAlertSource::Commit,
             };
-            let mismatch = leaf
-                .pq_key_hash
-                .is_some_and(|seen| !pin.is_empty() && !pin.contains(&seen));
-            // The leaf moved off a pinned key to another: its device took
-            // the account's key.
-            if continues
-                && let (Some(was), Some(seen)) = (
-                    baseline.and_then(|was| was.key.as_deref()),
-                    leaf.pq_key_hash,
-                )
-                && was != seen
-                && pin.contains(&seen)
-                && pin.iter().any(|key| key.as_slice() == was)
-            {
-                superseded.push((account.clone(), was.to_vec(), seen.to_vec()));
-            }
-            if mismatch || downgraded {
-                let observed = leaf
-                    .pq_key_hash
-                    .map(|hash| hash.to_vec())
-                    .unwrap_or_default();
-                conflicts
-                    .entry((account.clone(), observed))
-                    .or_insert(index);
-            }
-            // A new leaf without `0x8011` keeps the baseline it replaced.
-            if downgraded && baseline.is_some() && !continues {
-                continue;
-            }
+            // A baseline the scan does not replace below is not held now.
             tx.execute_cached(
-                "INSERT OR REPLACE INTO group_leaf_pq_keys
+                "UPDATE group_leaf_pq_keys SET held = 0 WHERE group_id_hex = ?1",
+                params![group.as_ref()],
+            )
+            .storage()?;
+            // Pin first, so no leaf order lets a leaf skip the check.
+            let pins = pin_first_contact(
+                tx,
+                leaves
+                    .iter()
+                    .map(|leaf| (leaf.account_id_hex.to_ascii_lowercase(), leaf.pq_key_hash)),
+                now,
+            )?;
+            let mut conflicts = BTreeMap::new();
+            let mut superseded = Vec::new();
+            for leaf in leaves {
+                let account = leaf.account_id_hex.to_ascii_lowercase();
+                let index = i64::from(leaf.leaf_index);
+                let incarnation = u64_to_i64(leaf.incarnation_epoch)?;
+                let pin = &pins[&account];
+                let baseline = baselines.get(&index);
+                // The baseline, updated since. While the group holds it, a row
+                // scanned before incarnations were recorded counts as the same.
+                // One not held (the slot emptied, or filled by a leaf that raised
+                // an alert) must also show the same signature key: a competing
+                // branch can fill the slot again at the same epoch.
+                let continues = baseline.is_some_and(|was| {
+                    was.account == account
+                        && if was.held {
+                            was.incarnation.is_none_or(|was| was == incarnation)
+                        } else {
+                            was.incarnation == Some(incarnation)
+                                && was.signature_key.as_deref()
+                                    == Some(&leaf.signature_key_hash[..])
+                        }
+                });
+                let downgraded = match leaf.pq_key_hash {
+                    None if !first_scan && !pin.is_empty() => match (scan, baseline) {
+                        (GroupPqKeyScan::Commit, Some(was)) if continues => {
+                            was.key.is_some() || was.downgraded
+                        }
+                        _ => true,
+                    },
+                    _ => false,
+                };
+                let mismatch = leaf
+                    .pq_key_hash
+                    .is_some_and(|seen| !pin.is_empty() && !pin.contains(&seen));
+                // The leaf moved off a pinned key to another: its device took
+                // the account's key.
+                if continues
+                    && let (Some(was), Some(seen)) = (
+                        baseline.and_then(|was| was.key.as_deref()),
+                        leaf.pq_key_hash,
+                    )
+                    && was != seen
+                    && pin.contains(&seen)
+                    && pin.iter().any(|key| key.as_slice() == was)
+                {
+                    superseded.push((account.clone(), was.to_vec(), seen.to_vec()));
+                }
+                if mismatch || downgraded {
+                    let observed = leaf
+                        .pq_key_hash
+                        .map(|hash| hash.to_vec())
+                        .unwrap_or_default();
+                    conflicts
+                        .entry((account.clone(), observed))
+                        .or_insert(index);
+                }
+                // A new leaf without `0x8011` keeps the baseline it replaced.
+                if downgraded && baseline.is_some() && !continues {
+                    continue;
+                }
+                tx.execute_cached(
+                    "INSERT OR REPLACE INTO group_leaf_pq_keys
                      (group_id_hex, leaf_index, account_id_hex, pq_key_hash, downgraded,
                       incarnation_epoch, held, signature_key_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
-                params![
-                    group.as_ref(),
-                    index,
-                    account,
-                    leaf.pq_key_hash.map(|hash| hash.to_vec()),
-                    downgraded,
-                    incarnation,
-                    leaf.signature_key_hash.to_vec()
-                ],
-            )
-            .storage()?;
-        }
-        // The key a leaf moved to is current again, so a leaf moving back
-        // never leaves both keys superseded.
-        for (account, was, seen) in &superseded {
-            tx.execute_cached(
-                "UPDATE peer_pq_key_pins SET superseded = (pq_key_hash = ?2)
+                    params![
+                        group.as_ref(),
+                        index,
+                        account,
+                        leaf.pq_key_hash.map(|hash| hash.to_vec()),
+                        downgraded,
+                        incarnation,
+                        leaf.signature_key_hash.to_vec()
+                    ],
+                )
+                .storage()?;
+            }
+            // The key a leaf moved to is current again, so a leaf moving back
+            // never leaves both keys superseded.
+            for (account, was, seen) in &superseded {
+                tx.execute_cached(
+                    "UPDATE peer_pq_key_pins SET superseded = (pq_key_hash = ?2)
                  WHERE account_id_hex = ?1 AND pq_key_hash IN (?2, ?3)",
-                params![account, was, seen],
-            )
-            .storage()?;
-        }
-        // Accounts whose leaf left the group count too: that leaf may have
-        // been the last to carry a superseded key.
-        let retiring: BTreeSet<&String> = pins
-            .keys()
-            .chain(baselines.values().map(|baseline| &baseline.account))
-            .collect();
-        retire_superseded_pins(&tx, retiring)?;
-        let mut changed = false;
-        let existing = group_alerts(&tx, group.as_ref())?;
-        for ((account, observed), dismissed) in &existing {
-            if !conflicts.contains_key(&(account.clone(), observed.clone())) {
-                tx.execute_cached(
-                    "DELETE FROM peer_pq_key_alerts
-                     WHERE account_id_hex = ?1 AND observed_pq_key_hash = ?2 AND group_id_hex = ?3",
-                    params![account, observed, group.as_ref()],
+                    params![account, was, seen],
                 )
                 .storage()?;
-                changed |= !dismissed;
             }
-        }
-        for ((account, observed), leaf_index) in conflicts {
-            if existing.contains_key(&(account.clone(), observed.clone())) {
-                tx.execute_cached(
-                    "UPDATE peer_pq_key_alerts SET leaf_index = ?4
+            // Accounts whose leaf left the group count too: that leaf may have
+            // been the last to carry a superseded key.
+            let retiring: BTreeSet<&String> = pins
+                .keys()
+                .chain(baselines.values().map(|baseline| &baseline.account))
+                .collect();
+            retire_superseded_pins(tx, retiring)?;
+            let mut changed = false;
+            let existing = group_alerts(tx, group.as_ref())?;
+            for ((account, observed), dismissed) in &existing {
+                if !conflicts.contains_key(&(account.clone(), observed.clone())) {
+                    tx.execute_cached(
+                        "DELETE FROM peer_pq_key_alerts
                      WHERE account_id_hex = ?1 AND observed_pq_key_hash = ?2 AND group_id_hex = ?3",
-                    params![account, observed, group.as_ref(), leaf_index],
-                )
-                .storage()?;
-            } else {
-                insert_alert(
-                    &tx,
-                    &account,
-                    &observed,
-                    group.as_ref(),
-                    Some(leaf_index),
-                    source,
-                    now,
-                )?;
-                changed = true;
+                        params![account, observed, group.as_ref()],
+                    )
+                    .storage()?;
+                    changed |= !dismissed;
+                }
             }
-        }
-        changed |= prune(&tx)?;
-        tx.commit().storage()?;
-        Ok(changed)
+            for ((account, observed), leaf_index) in conflicts {
+                if existing.contains_key(&(account.clone(), observed.clone())) {
+                    tx.execute_cached(
+                        "UPDATE peer_pq_key_alerts SET leaf_index = ?4
+                     WHERE account_id_hex = ?1 AND observed_pq_key_hash = ?2 AND group_id_hex = ?3",
+                        params![account, observed, group.as_ref(), leaf_index],
+                    )
+                    .storage()?;
+                } else {
+                    insert_alert(
+                        tx,
+                        &account,
+                        &observed,
+                        group.as_ref(),
+                        Some(leaf_index),
+                        source,
+                        now,
+                    )?;
+                    changed = true;
+                }
+            }
+            changed |= prune(tx)?;
+            Ok(changed)
+        })
     }
 
     /// Check KeyPackages selected at `now`, each by its account and key:
@@ -354,70 +354,69 @@ impl SqliteAppStorage {
         now: u64,
     ) -> StorageResult<(Vec<bool>, bool)> {
         let now = u64_to_i64(now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        // Pin first, so no order lets a package skip the check.
-        let pins = pin_first_contact(
-            &tx,
-            packages
-                .iter()
-                .map(|(account, hash)| (account.to_ascii_lowercase(), *hash)),
-            now,
-        )?;
-        let mut accepted = Vec::with_capacity(packages.len());
-        let mut refused_accounts = BTreeSet::new();
-        let mut changed = false;
-        for (account, hash) in packages {
-            let account = account.to_ascii_lowercase();
-            let ok = admits(&pins[&account], *hash);
-            if !ok {
-                refused_accounts.insert(account.clone());
-                let observed = hash.map(|hash| hash.to_vec()).unwrap_or_default();
-                let exists: bool = tx
-                    .query_row_cached(
-                        "SELECT EXISTS(SELECT 1 FROM peer_pq_key_alerts
+        self.with_write_tx(|tx| {
+            // Pin first, so no order lets a package skip the check.
+            let pins = pin_first_contact(
+                tx,
+                packages
+                    .iter()
+                    .map(|(account, hash)| (account.to_ascii_lowercase(), *hash)),
+                now,
+            )?;
+            let mut accepted = Vec::with_capacity(packages.len());
+            let mut refused_accounts = BTreeSet::new();
+            let mut changed = false;
+            for (account, hash) in packages {
+                let account = account.to_ascii_lowercase();
+                let ok = admits(&pins[&account], *hash);
+                if !ok {
+                    refused_accounts.insert(account.clone());
+                    let observed = hash.map(|hash| hash.to_vec()).unwrap_or_default();
+                    let exists: bool = tx
+                        .query_row_cached(
+                            "SELECT EXISTS(SELECT 1 FROM peer_pq_key_alerts
                          WHERE account_id_hex = ?1 AND observed_pq_key_hash = ?2
                            AND group_id_hex = '')",
-                        params![account, observed],
-                        |row| row.get(0),
+                            params![account, observed],
+                            |row| row.get(0),
+                        )
+                        .storage()?;
+                    if !exists {
+                        insert_alert(
+                            tx,
+                            &account,
+                            &observed,
+                            "",
+                            None,
+                            PeerPqKeyAlertSource::KeyPackage,
+                            now,
+                        )?;
+                        changed = true;
+                    }
+                }
+                accepted.push(ok);
+            }
+            for account in pins
+                .keys()
+                .filter(|account| !refused_accounts.contains(*account))
+            {
+                let shown = tx
+                    .execute_cached(
+                        "DELETE FROM peer_pq_key_alerts
+                     WHERE account_id_hex = ?1 AND group_id_hex = '' AND dismissed_at IS NULL",
+                        params![account],
                     )
                     .storage()?;
-                if !exists {
-                    insert_alert(
-                        &tx,
-                        &account,
-                        &observed,
-                        "",
-                        None,
-                        PeerPqKeyAlertSource::KeyPackage,
-                        now,
-                    )?;
-                    changed = true;
-                }
-            }
-            accepted.push(ok);
-        }
-        for account in pins
-            .keys()
-            .filter(|account| !refused_accounts.contains(*account))
-        {
-            let shown = tx
-                .execute_cached(
-                    "DELETE FROM peer_pq_key_alerts
-                     WHERE account_id_hex = ?1 AND group_id_hex = '' AND dismissed_at IS NULL",
-                    params![account],
-                )
-                .storage()?;
-            tx.execute_cached(
+                tx.execute_cached(
                 "DELETE FROM peer_pq_key_alerts WHERE account_id_hex = ?1 AND group_id_hex = ''",
                 params![account],
             )
             .storage()?;
-            changed |= shown != 0;
-        }
-        changed |= prune(&tx)?;
-        tx.commit().storage()?;
-        Ok((accepted, changed))
+                changed |= shown != 0;
+            }
+            changed |= prune(tx)?;
+            Ok((accepted, changed))
+        })
     }
 
     /// The leaves among `leaves` whose account is pinned and that carry a
@@ -452,8 +451,7 @@ impl SqliteAppStorage {
     /// Returns whether the alerts the user sees changed.
     pub fn forget_group_pq_keys(&self, group_id_hex: &str) -> StorageResult<bool> {
         let group = canonical_group_id_hex(group_id_hex);
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
+        self.with_write_tx(|tx| {
         let accounts: Vec<String> = {
             let mut stmt = tx
                 .prepare_cached(
@@ -482,9 +480,9 @@ impl SqliteAppStorage {
             )
             .storage()?;
         }
-        retire_superseded_pins(&tx, accounts.iter())?;
-        tx.commit().storage()?;
+        retire_superseded_pins(tx, accounts.iter())?;
         Ok(shown != 0)
+        })
     }
 
     /// The alerts the user has not dismissed, the earliest first.
@@ -557,39 +555,38 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         let account = account_id_hex.to_ascii_lowercase();
         let now = u64_to_i64(now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut changed = match observed {
-            Some(key) => tx
-                .execute_cached(
-                    "INSERT INTO peer_pq_key_pins (account_id_hex, pq_key_hash, pinned_at)
+        self.with_write_tx(|tx| {
+            let mut changed = match observed {
+                Some(key) => tx
+                    .execute_cached(
+                        "INSERT INTO peer_pq_key_pins (account_id_hex, pq_key_hash, pinned_at)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(account_id_hex, pq_key_hash) DO UPDATE
                      SET superseded = 0, pinned_at = excluded.pinned_at
                      WHERE superseded",
-                    params![account, key.to_vec(), now],
-                )
-                .storage()?,
-            None => tx
+                        params![account, key.to_vec(), now],
+                    )
+                    .storage()?,
+                None => tx
+                    .execute_cached(
+                        "DELETE FROM peer_pq_key_pins WHERE account_id_hex = ?1",
+                        params![account],
+                    )
+                    .storage()?,
+            } != 0;
+            changed |= tx
                 .execute_cached(
-                    "DELETE FROM peer_pq_key_pins WHERE account_id_hex = ?1",
-                    params![account],
-                )
-                .storage()?,
-        } != 0;
-        changed |= tx
-            .execute_cached(
-                "DELETE FROM peer_pq_key_alerts
+                    "DELETE FROM peer_pq_key_alerts
                  WHERE account_id_hex = ?1 AND observed_pq_key_hash = ?2",
-                params![
-                    account,
-                    observed.map(|key| key.to_vec()).unwrap_or_default()
-                ],
-            )
-            .storage()?
-            != 0;
-        tx.commit().storage()?;
-        Ok(changed)
+                    params![
+                        account,
+                        observed.map(|key| key.to_vec()).unwrap_or_default()
+                    ],
+                )
+                .storage()?
+                != 0;
+            Ok(changed)
+        })
     }
 
     /// Hide the alerts for `observed` on `account_id_hex` at `now`, keeping

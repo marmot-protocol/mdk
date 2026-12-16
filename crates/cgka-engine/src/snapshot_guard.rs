@@ -320,6 +320,102 @@ pub(crate) struct SnapshotRollbackGuard<'a, S: StorageProvider> {
     changed: bool,
 }
 
+/// Refuse a rewind onto a retained anchor when an earlier committing restore
+/// failed or any guard snapshot of `group_id` survives.
+pub(crate) fn check_rewind_allowed<S: StorageProvider>(
+    storage: &S,
+    rewinds: &Rewinds,
+    group_id: &GroupId,
+) -> StorageResult<()> {
+    if rewinds.failed(group_id) {
+        return Err(StorageError::Backend(
+            "rewind refused: an earlier restore of this group failed".into(),
+        ));
+    }
+    if storage
+        .list_group_snapshots(group_id)?
+        .iter()
+        .any(|name| RewindSite::classify(name).is_some())
+    {
+        return Err(StorageError::Backend(
+            "rewind refused: a guard snapshot of this group survives".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Run a speculative read-only probe over an in-memory COW [`OverlayStorage`]
+/// when the backing store supports it (and is not already an overlay), falling
+/// back to [`SnapshotRollbackGuard::contained`] otherwise.
+///
+/// Using an in-memory overlay keeps all OpenMLS mutations, snapshot rewinds,
+/// and nested savepoint rollbacks strictly in RAM inside
+/// [`StorageProvider::with_read_snapshot`] (`BEGIN DEFERRED` +
+/// `PRAGMA query_only = ON` on SQLite), avoiding SQLite write locks,
+/// `secure_delete` zeroing, SQLCipher page encryption, and WAL growth.
+macro_rules! contained_speculative {
+    ($storage:expr, $rewinds:expr, $group_id:expr, $site:expr, $suffix:expr, |$s:ident| $body:expr) => {{
+        let __storage = $storage;
+        if __storage.supports_readonly_overlay() && !__storage.is_memory_overlay() {
+            $crate::overlay_storage::OverlayStorage::run_read_only(__storage, |$s| $body)
+        } else {
+            $crate::snapshot_guard::SnapshotRollbackGuard::contained(
+                __storage,
+                $rewinds,
+                $group_id,
+                $site,
+                $suffix,
+                |$s| $body,
+            )
+        }
+    }};
+}
+pub(crate) use contained_speculative;
+
+/// Invokes a speculative probe body closure without tripping
+/// `clippy::redundant_closure_call` inside macro expansions while still
+/// isolating early `return` statements inside the body.
+#[inline]
+pub(crate) fn run_speculative_body<T>(body: impl FnOnce() -> T) -> T {
+    body()
+}
+
+/// Rewind `group_id` onto the retained snapshot `anchor` and run a speculative
+/// read-only probe over an in-memory COW [`OverlayStorage`] when supported,
+/// falling back to [`SnapshotRollbackGuard::with_rewound_anchor`] otherwise.
+macro_rules! with_rewound_anchor_speculative {
+    ($storage:expr, $rewinds:expr, $group_id:expr, $site:expr, $suffix:expr, $anchor:expr, |$s:ident| $body:expr) => {{
+        let __storage = $storage;
+        let __rewinds = $rewinds;
+        let __group_id = $group_id;
+        let __anchor = $anchor;
+        if __storage.supports_readonly_overlay() && !__storage.is_memory_overlay() {
+            match $crate::snapshot_guard::check_rewind_allowed(__storage, __rewinds, __group_id) {
+                Ok(()) => {
+                    $crate::overlay_storage::OverlayStorage::run_read_only(__storage, |$s| match $s
+                        .rollback_group_state_keeping_live_records(__group_id, __anchor)
+                    {
+                        Ok(()) => $crate::snapshot_guard::run_speculative_body(|| $body).map(Ok),
+                        Err(error) => Ok(Err(error)),
+                    })
+                }
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            $crate::snapshot_guard::SnapshotRollbackGuard::with_rewound_anchor(
+                __storage,
+                __rewinds,
+                __group_id,
+                $site,
+                $suffix,
+                __anchor,
+                |$s| $body,
+            )
+        }
+    }};
+}
+pub(crate) use with_rewound_anchor_speculative;
+
 impl<'a, S: StorageProvider> SnapshotRollbackGuard<'a, S> {
     /// Run a contained window: `window` reads past state by mutating the live
     /// canonical state of `group_id`, and nothing it writes may commit before
@@ -430,22 +526,7 @@ impl<'a, S: StorageProvider> SnapshotRollbackGuard<'a, S> {
         E: From<StorageError>,
     {
         if storage.has_atomic_group_savepoints() {
-            if rewinds.failed(group_id) {
-                return Err(StorageError::Backend(
-                    "rewind refused: an earlier restore of this group failed".into(),
-                )
-                .into());
-            }
-            if storage
-                .list_group_snapshots(group_id)?
-                .iter()
-                .any(|name| RewindSite::classify(name).is_some())
-            {
-                return Err(StorageError::Backend(
-                    "rewind refused: a guard snapshot of this group survives".into(),
-                )
-                .into());
-            }
+            check_rewind_allowed(storage, rewinds, group_id)?;
             return Self::contained(
                 storage,
                 rewinds,

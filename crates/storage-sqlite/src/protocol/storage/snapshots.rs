@@ -54,6 +54,28 @@ pub(super) fn rollback_group_state(
     restore::rollback_group_state(store, group_id, name)
 }
 
+pub(crate) fn load_group_state_readonly(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+    name: &str,
+) -> StorageResult<
+    cgka_traits::storage::GroupStateImage<crate::protocol::openmls_storage::SqliteOpenMlsStorage>,
+> {
+    restore::load_group_state_readonly(store, group_id, name)
+}
+
+pub(crate) fn load_group_state_checkpoint_readonly(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+    checkpoint_id: &str,
+) -> StorageResult<
+    cgka_traits::storage::GroupCheckpointImage<
+        crate::protocol::openmls_storage::SqliteOpenMlsStorage,
+    >,
+> {
+    checkpoints::load_group_state_checkpoint_readonly(store, group_id, checkpoint_id)
+}
+
 pub(super) fn release(
     store: &SqliteAccountStorage,
     group_id: &GroupId,

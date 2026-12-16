@@ -103,6 +103,41 @@ pub(super) fn restore_group_state_checkpoint(
     })
 }
 
+/// Load a branch-addressed group-state checkpoint into an isolated, ephemeral
+/// in-memory `SqliteOpenMlsStorage` without mutating `store` or taking a
+/// SQLite write lock.
+pub(super) fn load_group_state_checkpoint_readonly(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+    checkpoint_id: &str,
+) -> StorageResult<
+    cgka_traits::storage::GroupCheckpointImage<
+        crate::protocol::openmls_storage::SqliteOpenMlsStorage,
+    >,
+> {
+    let blob = {
+        let conn = store.lock()?;
+        SensitiveBytes::new(
+            conn.query_row_cached(
+                "SELECT checkpoint FROM cgka_group_state_checkpoints
+                 WHERE group_id = ?1 AND checkpoint_id = ?2",
+                params![group_id.as_slice(), checkpoint_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .storage()?
+            .ok_or_else(|| StorageError::SnapshotMissing(checkpoint_id.to_owned()))?,
+        )
+    };
+    let checkpoint = snapshot_format::decode_checkpoint(blob.as_slice())?;
+    let openmls = restore::build_ephemeral_openmls_storage(&checkpoint.openmls_values)?;
+    Ok(cgka_traits::storage::GroupCheckpointImage {
+        group: checkpoint.group,
+        validated_tree_marker: checkpoint.validated_tree_marker,
+        openmls,
+    })
+}
+
 fn restore_on_connection(
     conn: &rusqlite::Connection,
     group_id: &GroupId,
