@@ -160,14 +160,22 @@ Both recipes need Java. They download the pinned upstream `tla2tools.jar` v1.7.4
 SHA-256 unless `TLA2TOOLS_JAR` points to an existing jar. The jar is never committed.
 
 ```sh
-# Fair model: must pass.
+# Run two independent models at a time (up to two 2 GiB JVM heaps).
 just tla-liveness
+
+# Run the same checks serially on a memory-constrained host.
+TLA_JOBS=1 just tla-liveness
 
 # Unfair model: must fail with a temporal-property violation.
 just tla-liveness-counterexample
 ```
 
-Both run in `just convergence-verification-ci`.
+Each verifier runs its cases in order, with TLC state under `<model>/<timestamp>/<case>/states`
+in `CARGO_TARGET_DIR` (default `target`). Each JVM extracts standard modules such as `Naturals.tla`
+into its case directory so concurrent runs cannot overwrite each other’s files.
+The recipe fails if a verifier fails or its
+`RESULTS.json` is missing or disagrees with the case records it printed.
+Both recipes run in `just convergence-verification-ci`.
 
 ## Device-linking lifecycle
 
