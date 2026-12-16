@@ -726,8 +726,9 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     .unwrap();
     // Explicit Welcome exclusion invariant: a classical-only engine mints exclusively
     // 0x0001 KeyPackages, so a PQ sender cannot wrap a Welcome for its KeyPackage
-    // (ciphersuite mismatch), and any unsolicited PQ Welcome has no matching local
-    // bundle in engine storage (`MissingWelcomeKeyPackage`).
+    // (ciphersuite mismatch). An unsolicited PQ Welcome is rejected the same way:
+    // the join path checks the Welcome suite before looking for a local bundle, so
+    // it fails with `UnsupportedCiphersuite` below.
     let cross_suite_add = pq_group.add_members(&pq_alice, &pq_alice_signer, &[kp_validated]);
     assert!(
         cross_suite_add.is_err(),
