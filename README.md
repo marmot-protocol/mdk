@@ -306,6 +306,8 @@ MDK versions the whole workspace as one compatibility cohort and publishes separ
 commit: the source snapshot (`v<version>`), MarmotKit bindings
 (`marmotkit-v<version>`), and the C bindings (`marmotc-v<version>`). The [release guide](release.md) is the checklist;
 per-release notes live in [`docs/release/`](docs/release/).
+Run `just rust-lines <commit>` to count Rust lines by crate, or pass a previous release tag as a second argument
+to include the change since that release.
 
 The root and crate `CHANGELOG.md` files list changes by release. Changes not yet released sit beside each one in
 `changelog.d/`, one Markdown file per change, so pull requests never edit the same changelog lines. The release PR folds

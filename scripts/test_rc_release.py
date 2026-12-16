@@ -25,6 +25,7 @@ import check_binding_docs  # noqa: E402
 import classify_release_impact as classifier  # noqa: E402
 import promote_release  # noqa: E402
 import rc_release  # noqa: E402
+import rust_line_counts  # noqa: E402
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -355,6 +356,40 @@ class RcReleaseRulesTests(unittest.TestCase):
         self.assertEqual(expired, ["marmotc-v0.19.0-nightly.20261015", "marmotkit-v0.20.0-rc.1"])
 
 
+class RustLineCountsTests(unittest.TestCase):
+    def test_counts_committed_crates_and_compares_added_and_removed_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_synthetic_repo(repo)
+            legacy = repo / "integrations/example/marmot"
+            legacy.mkdir(parents=True)
+            (legacy / "Cargo.toml").write_text('[package]\nname = "legacy"\n', encoding="utf-8")
+            (legacy / "lib.rs").write_bytes(b"// one terminated line\n// no final newline")
+            (legacy / "parser_tests.rs").write_bytes(b"// one test\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Count the legacy integration")
+            baseline = _git(repo, "rev-parse", "HEAD")
+
+            _git(repo, "rm", "-r", "integrations")
+            added = repo / "crates/marmot-uniffi/tests"
+            added.mkdir()
+            (added / "Cargo.toml").write_text('[package]\nname = "uniffi-tests"\n', encoding="utf-8")
+            (added / "main.rs").write_bytes(b"// test line one\n// test line two\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Replace the integration with a test crate")
+            (added / "main.rs").write_bytes(b"// uncommitted edit\n")
+            (added / "ignored.rs").write_bytes(b"// untracked file\n")
+
+            summary = rust_line_counts.render_report(repo, "HEAD", baseline)
+            self.assertIn("| `integrations/example/marmot` | 0 | -1 | 0 | -1 |", summary)
+            self.assertIn("| `crates/marmot-uniffi/tests` | 2 | +2 | 0 | +0 |", summary)
+            self.assertIn("| `crates/marmot-uniffi` | 0 | +0 | 12 | +0 |", summary)
+            self.assertNotIn("storage-sqlite", summary)
+            current = rust_line_counts.render_report(repo, "HEAD")
+            self.assertIn("| `crates/marmot-uniffi/tests` | 2 | 0 |", current)
+            self.assertNotIn("integrations/example", current)
+
+
 class PromoteReleaseTests(unittest.TestCase):
     def test_next_dev_version_advances_only_when_minor_ships(self):
         self.assertEqual(promote_release.next_dev_version_after("0.20.0", "0.20.0-dev"), "0.21.0-dev")
@@ -366,6 +401,9 @@ class PromoteReleaseTests(unittest.TestCase):
             _init_synthetic_repo(repo)
             (repo / "changelog.d").mkdir()
             (repo / "changelog.d/fix-thing.md").write_text("### Fixed\n\n- Fixed retry race.\n", encoding="utf-8")
+            (repo / "crates/marmot-uniffi/src/test.rs").write_text(
+                "// retry case\n", encoding="utf-8"
+            )
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "Fix retry race\n\nRelease-Impact: patch\n")
             base_sha = _git(repo, "rev-parse", "HEAD")
@@ -380,6 +418,10 @@ class PromoteReleaseTests(unittest.TestCase):
             self.assertFalse((repo / "changelog.d/fix-thing.md").exists())
             self.assertIn("## [0.19.1] - 2026-11-26", (repo / "CHANGELOG.md").read_text(encoding="utf-8"))
             self.assertIn("0.19.1", (repo / "crates/cgka-conformance-simulator/vectors/sample.v1.json").read_text())
+            release_notes = (repo / "docs/release/0.19.1.md").read_text(encoding="utf-8")
+            self.assertIn("## Rust line counts", release_notes)
+            self.assertIn("| `crates/marmot-uniffi` | 1 | +1 | 12 | +0 |", release_notes)
+            self.assertIn(f"Source: `{base_sha}`.", release_notes)
 
             # Mutating any Rust source file must fail closed.
             (repo / "crates/marmot-uniffi/src/lib.rs").write_text("// tampered\n", encoding="utf-8")

@@ -256,6 +256,11 @@ Before the release commit:
 5. Link notes → guide → notes; update the index and relevant binding README/AGENTS when
    the integration contract or preferred API changes. Link the previous guide for skipped
    upgrades. Keep known limitations and unresolved release blockers explicit.
+   Stable RC promotion appends a Rust line-count table to the notes automatically.
+   For a manual release, append the output of `just rust-lines <source-commit> <previous-release-tag>`.
+   The command counts committed `.rs` lines per package under `crates/` and historical `integrations/`.
+   It separates test files and other files by path; inline tests in other files are not counted as test-file lines.
+   The table is informational and does not impose a line budget.
 6. Run `just binding-docs-gate`, verify local Markdown links and source signatures,
    review examples against generated sources, then run the normal release preflight.
    The gate checks that each export has a guide entry and generates signatures and source links.

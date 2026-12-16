@@ -32,6 +32,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import changelog  # noqa: E402
 import classify_release_impact as impact_classifier  # noqa: E402
 import rc_release  # noqa: E402
+import rust_line_counts  # noqa: E402
 
 STABLE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 VECTOR_PATH_RE = re.compile(r"^crates/cgka-conformance-simulator/vectors/.*\.json$")
@@ -166,6 +167,7 @@ def stamp_release_docs(
     baseline_version: str,
     report: dict[str, Any],
     delta: dict[str, Any],
+    rust_lines_report: str,
 ) -> None:
     """Write `docs/release/<v>.md`, `docs/integration/<v>.md`, and index links."""
     release_doc = root / "docs/release" / f"{stable_version}.md"
@@ -179,7 +181,7 @@ def stamp_release_docs(
             delta,
             version=stable_version,
             integration_guide_link=f"../integration/{stable_version}.md",
-        ),
+        ) + "\n" + rust_lines_report + "\n",
         encoding="utf-8",
     )
     prev_guide_link = f"{baseline_version}.md" if (root / "docs/integration" / f"{baseline_version}.md").is_file() else None
@@ -318,6 +320,9 @@ def command_stamp(args: argparse.Namespace) -> int:
         baseline_ref=args.baseline_ref or None,
         target_ref="HEAD",
     )
+    rust_lines_report = rust_line_counts.render_report(
+        root, report["target_sha"], report["baseline_sha"]
+    )
 
     # Fold changelog.d/ fragments before mutating Cargo.toml (changelog.release reads HEAD).
     cl_errors = changelog.release(root, version, day)
@@ -331,6 +336,7 @@ def command_stamp(args: argparse.Namespace) -> int:
         baseline_version=report["baseline_version"],
         report=report,
         delta=delta,
+        rust_lines_report=rust_lines_report,
     )
 
     diff_errors = verify_metadata_only_diff(root, "HEAD")
