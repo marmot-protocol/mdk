@@ -567,25 +567,36 @@ impl ProductAnalytics {
         s.session = None;
         s.seen.clear();
         s.last_clock = None;
-        // Lifecycle state is not an observation. Preserve it across consent changes.
-        s.diagnostic_id.clear();
+    }
+    fn require_acceptance(s: &mut State) {
+        if s.settings.decision == UsageDiagnosticsDecision::Granted {
+            s.settings.decision = UsageDiagnosticsDecision::AcceptanceRequired;
+            s.diagnostic_id.clear();
+        }
+    }
+    fn granted(s: &State) -> bool {
+        !s.silent
+            && !s.persistence_failed
+            && s.settings.decision == UsageDiagnosticsDecision::Granted
     }
     pub(crate) fn permit(&self) -> Option<DiagnosticsPermit> {
         let s = self.lock();
-        if s.silent
-            || s.persistence_failed
-            || s.settings.decision != UsageDiagnosticsDecision::Granted
-        {
-            return None;
-        }
-        Some(DiagnosticsPermit {
+        Self::granted(&s).then(|| self.make_permit(&s))
+    }
+    /// A permit for a caller that marks an observation reported only while collection is enabled.
+    pub(crate) fn collection_permit(&self) -> Option<DiagnosticsPermit> {
+        let s = self.lock();
+        Self::enabled(&s).then(|| self.make_permit(&s))
+    }
+    fn make_permit(&self, s: &State) -> DiagnosticsPermit {
+        DiagnosticsPermit {
             controller: self.inner.clone(),
             generation: self.generation.load(Ordering::Acquire),
             current: self.generation.clone(),
             cancel: s.cancel.clone(),
             diagnostic_id: s.diagnostic_id.clone(),
             telemetry_rejected: self.telemetry_rejected.clone(),
-        })
+        }
     }
     pub(crate) fn silence(&self, silent: bool) {
         let mut s = self.lock();
@@ -598,6 +609,7 @@ impl ProductAnalytics {
         let mut s = self.lock();
         self.invalidate(&mut s);
         s.settings.decision = UsageDiagnosticsDecision::Declined;
+        s.diagnostic_id.clear();
     }
     pub(crate) fn set_receipt(&self, receipt: UsageDiagnosticsSettings, diagnostic_id: String) {
         let mut s = self.lock();
@@ -631,22 +643,20 @@ impl ProductAnalytics {
     pub(crate) fn configure(
         &self,
         config: ProductAnalyticsRuntimeConfig,
-        scope: String,
+        product_origin: String,
     ) -> Result<(), ProductAnalyticsError> {
         config.validate()?;
         let registry_revision = config.registry_revision();
         let _consent = self.consent_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = self.lock();
+        let scope = Self::scope(&config, &product_origin, &s.telemetry_origin);
         self.invalidate(&mut s);
-        if s.registry_revision != registry_revision
-            && s.settings.decision == UsageDiagnosticsDecision::Granted
-        {
-            // The app reloads its durable receipt after configure returns.
-            s.settings.decision = UsageDiagnosticsDecision::AcceptanceRequired;
+        if s.registry_revision != registry_revision || s.scope != scope {
+            Self::require_acceptance(&mut s);
         }
         s.config = config;
         s.registry_revision = registry_revision;
-        s.scope = Self::scope(&s.config, &scope, &s.telemetry_origin);
+        s.scope = scope;
         s.status = UsageDiagnosticsStatus::default();
         Ok(())
     }
@@ -661,14 +671,14 @@ impl ProductAnalytics {
         ))
     }
     pub(crate) fn telemetry_origin(&self, endpoint: Option<&str>) {
-        let mut s = self.lock();
         let origin = endpoint
             .and_then(|v| url::Url::parse(v).ok())
             .map(|v| v.origin().ascii_serialization())
             .unwrap_or_default();
-        if s.telemetry_origin != origin {
-            self.invalidate(&mut s);
-            s.telemetry_origin = origin;
+        let _consent = self.consent_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.lock();
+        if s.telemetry_origin == origin {
+            return;
         }
         let product = s
             .config
@@ -677,7 +687,10 @@ impl ProductAnalytics {
             .and_then(|v| url::Url::parse(v).ok())
             .map(|v| v.origin().ascii_serialization())
             .unwrap_or_default();
-        s.scope = Self::scope(&s.config, &product, &s.telemetry_origin);
+        self.invalidate(&mut s);
+        Self::require_acceptance(&mut s);
+        s.scope = Self::scope(&s.config, &product, &origin);
+        s.telemetry_origin = origin;
     }
     pub fn settings(&self) -> UsageDiagnosticsSettings {
         self.lock().settings.clone()
@@ -707,9 +720,7 @@ impl ProductAnalytics {
     }
     fn enabled(s: &State) -> bool {
         cfg!(feature = "product-analytics-export")
-            && !s.persistence_failed
-            && !s.silent
-            && s.settings.decision == UsageDiagnosticsDecision::Granted
+            && Self::granted(s)
             && s.config.ready()
             && s.status.product_analytics != DiagnosticsExporterStatus::ConfigurationRejected
     }
