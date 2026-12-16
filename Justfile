@@ -199,6 +199,10 @@ release-all-draft version:
 release-all-dry-run version:
     ./scripts/cut-full-release.sh --dry-run {{version}}
 
+# Report Rust lines by crate from a commit, with deltas when a baseline is given.
+rust-lines commit baseline="":
+    python3 scripts/rust_line_counts.py {{quote(commit)}} {{ if baseline == "" { "" } else { quote(baseline) } }}
+
 # One-click promotion of a verified SemVer RC (e.g. 0.20.0-rc.1) to a formal Stable cohort.
 promote-rc rc_version override_version="" dry_run="false":
     #!/usr/bin/env bash
