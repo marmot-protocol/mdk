@@ -154,7 +154,7 @@ LANES: tuple[LaneSpec, ...] = (
                 success_output="final",
             ),
             StepSpec(
-                name="create-dm-scaling",
+                name="create-direct-message-scaling",
                 package="marmot-app-tests",
                 target_args=("--test", "app"),
                 filter_expr="test(/^create_dm_scaling::/)",
