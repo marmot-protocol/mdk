@@ -73,12 +73,13 @@ pub const RATCHET_TREE_CUSTODY_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 /// Maximum Blossom endpoints targeted per external ratchet-tree blob upload.
 pub const RATCHET_TREE_MAX_UPLOAD_ENDPOINTS: usize = 2;
 
-/// Default minimum interval between jittered `HEAD` availability checks during
-/// custody while at least one invitee lacks completion evidence (7 days;
-/// scheduled checks are jittered in `[interval, 2 * interval]`, i.e., 7–14
-/// days, yielding at most 3–4 scheduled checks over the 30-day custody window,
-/// each with a small bounded quick-retry burst on failure before waiting for
-/// the next 7–14 day jittered slot).
+/// Default minimum steady-state interval between jittered `HEAD` availability
+/// checks during custody while at least one invitee lacks completion evidence
+/// (7 days; after a one-time early jittered check in `[2h, 8h]` while unjoined,
+/// subsequent scheduled checks are jittered in `[interval, 2 * interval]`,
+/// i.e., 7–14 days, yielding at most 5 scheduled checks over the 30-day
+/// custody window, each with a small bounded quick-retry burst on failure
+/// before waiting for the next 7–14 day jittered slot).
 pub const RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// One ordered storage locator for an external ratchet-tree blob.

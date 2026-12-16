@@ -32,11 +32,18 @@ use crate::{AppError, unix_now_seconds};
 
 const TRACE_TARGET: &str = "marmot_app::client::ratchet_tree_custody";
 
-/// Maximum Blossom upload endpoints tried/recorded per outbound ratchet-tree blob (`R5`).
+/// Maximum Blossom upload endpoints per upload tier / recorded per outbound ratchet-tree blob (`R5`).
 pub(crate) const MAX_RATCHET_TREE_UPLOAD_ENDPOINTS: usize = 2;
 
 const CUSTODY_RETRY_BASE_SECS: u64 = 15;
 const CUSTODY_RETRY_MAX_SECS: u64 = 3600;
+/// Minimum delay before the one-time early jittered availability check after
+/// upload while an invitee still lacks completion evidence (2 hours).
+const CUSTODY_EARLY_REPAIR_CHECK_MIN_SECS: u64 = 2 * 60 * 60;
+/// Maximum delay before the one-time early jittered availability check after
+/// upload (8 hours), ensuring early blob loss is repaired inside an online
+/// recipient's initial retry window before switching to the 7–14 day cadence.
+const CUSTODY_EARLY_REPAIR_CHECK_MAX_SECS: u64 = 8 * 60 * 60;
 /// Total `VerifyAndRepair` attempts per scheduled check slot (1 initial check
 /// plus 2 quick retries at `+15s` and `+30s`) before waiting for the next
 /// jittered `[interval, 2 * interval]` slot (`marmot-protocol/mdk#4432`).
@@ -55,12 +62,13 @@ fn custody_retry_backoff_secs(attempt: u32) -> u64 {
 }
 
 /// Deterministic jittered next check timestamp in
-/// `[anchor + interval_secs, anchor + 2 * interval_secs]` keyed by the account
+/// `[anchor + min_delay_secs, anchor + max_delay_secs]` keyed by the account
 /// database's device-local `store_epoch`, `blob_sha256`, and `anchor`.
-fn jittered_repair_check_due_at(
+fn jittered_repair_check_window(
     blob_sha256: &[u8; 32],
     anchor: u64,
-    interval_secs: u64,
+    min_delay_secs: u64,
+    max_delay_secs: u64,
     jitter_seed: &[u8],
 ) -> u64 {
     let mut hasher = Sha256::new();
@@ -70,25 +78,50 @@ fn jittered_repair_check_due_at(
     hasher.update(anchor.to_be_bytes());
     let digest = hasher.finalize();
     let raw = u64::from_be_bytes(digest[..8].try_into().expect("sha256 has >= 8 bytes"));
-    let span = u128::from(interval_secs).saturating_add(1);
+    let range = max_delay_secs.saturating_sub(min_delay_secs);
+    let span = u128::from(range).saturating_add(1);
     let jitter = ((u128::from(raw) * span) >> 64) as u64;
-    anchor.saturating_add(interval_secs).saturating_add(jitter)
+    anchor.saturating_add(min_delay_secs).saturating_add(jitter)
+}
+
+/// Deterministic jittered next check timestamp in
+/// `[anchor + interval_secs, anchor + 2 * interval_secs]` keyed by the account
+/// database's device-local `store_epoch`, `blob_sha256`, and `anchor`.
+fn jittered_repair_check_due_at(
+    blob_sha256: &[u8; 32],
+    anchor: u64,
+    interval_secs: u64,
+    jitter_seed: &[u8],
+) -> u64 {
+    jittered_repair_check_window(
+        blob_sha256,
+        anchor,
+        interval_secs,
+        interval_secs.saturating_mul(2),
+        jitter_seed,
+    )
 }
 
 /// Earliest unix second at which a `Released` blob with an active unjoined
 /// invitee is due for a `HEAD` availability check (`marmot-protocol/mdk#4432`).
 ///
-/// For `interval_secs > 0`, anchors at `last_verified_at` (or `uploaded_at` /
-/// `created_at` before the first check, since upload already verified the blob)
-/// and adds a uniform offset in `[0, interval_secs]` keyed by the account
-/// database's device-local `store_epoch`, so scheduled checks stay in
-/// `[interval_secs, 2 * interval_secs]` (7–14 days by default, at most 3–4
-/// scheduled checks over the 30-day custody window), desynchronized across
-/// blobs and consecutive checks, unpredictable to Blossom servers, and stable
-/// across restarts. Failed checks allow a bounded per-slot burst of
-/// [`CUSTODY_REPAIR_ATTEMPTS_PER_SLOT`] total tries (initial + 2 quick retries
-/// on failed locators) before falling back to the same jittered
-/// `[interval_secs, 2 * interval_secs]` cadence persisted via `next_retry_at`.
+/// For `interval_secs > 0`:
+/// - Before the first verification (`last_verified_at.is_none()`), when
+///   `interval_secs >= CUSTODY_EARLY_REPAIR_CHECK_MAX_SECS`, schedules one
+///   early jittered check in `[uploaded_at + 2h, uploaded_at + 8h]` so early
+///   Blossom loss is repaired while an online recipient is still in its fast
+///   retry phase (zero probes ever fire if all invitees join before then).
+/// - After the first verification (or when `interval_secs` is already shorter
+///   than the early window), schedules checks in `[anchor + interval_secs,
+///   anchor + 2 * interval_secs]` (7–14 days by default, yielding at most 5
+///   total scheduled checks over the 30-day custody window), desynchronized
+///   across blobs and consecutive checks, unpredictable to Blossom servers,
+///   and stable across restarts.
+/// - Failed checks allow a bounded per-slot burst of
+///   [`CUSTODY_REPAIR_ATTEMPTS_PER_SLOT`] total tries (initial + 2 quick
+///   retries on failed locators) before falling back to the full
+///   `[interval_secs, 2 * interval_secs]` jittered cadence persisted via
+///   `next_retry_at`.
 ///
 /// For `interval_secs == 0` (test override for immediate repair verification),
 /// runs once immediately while `last_verified_at` is `None`, then waits 1s so
@@ -103,11 +136,26 @@ fn repair_check_due_at(
             .last_verified_at
             .map_or(0, |verified_at| verified_at.saturating_add(1));
     }
-    let anchor = blob
-        .last_verified_at
-        .or(blob.uploaded_at)
-        .unwrap_or(blob.created_at);
-    jittered_repair_check_due_at(&blob.blob_sha256, anchor, interval_secs, jitter_seed)
+    if let Some(verified_at) = blob.last_verified_at {
+        return jittered_repair_check_due_at(
+            &blob.blob_sha256,
+            verified_at,
+            interval_secs,
+            jitter_seed,
+        );
+    }
+    let anchor = blob.uploaded_at.unwrap_or(blob.created_at);
+    if interval_secs >= CUSTODY_EARLY_REPAIR_CHECK_MAX_SECS {
+        jittered_repair_check_window(
+            &blob.blob_sha256,
+            anchor,
+            CUSTODY_EARLY_REPAIR_CHECK_MIN_SECS,
+            CUSTODY_EARLY_REPAIR_CHECK_MAX_SECS,
+            jitter_seed,
+        )
+    } else {
+        jittered_repair_check_due_at(&blob.blob_sha256, anchor, interval_secs, jitter_seed)
+    }
 }
 
 /// Next repair-check timestamp for a `Released` blob strictly before its
@@ -144,8 +192,7 @@ fn push_unique_allowed_endpoint(
     {
         return;
     }
-    let key = trimmed.to_ascii_lowercase();
-    if seen.insert(key) {
+    if seen.insert(trimmed.to_owned()) {
         out.push(trimmed.to_owned());
     }
 }
@@ -839,8 +886,12 @@ impl AppClient {
                         }
                     };
                     if is_quick_retry && !failed_locators.is_empty() {
+                        let full_check_at = self
+                            .ratchet_tree_repair_failed_locators
+                            .get(&outcome.blob_sha256)
+                            .map_or(now, |(recorded_at, _)| *recorded_at);
                         self.ratchet_tree_repair_failed_locators
-                            .insert(outcome.blob_sha256, (now, failed_locators));
+                            .insert(outcome.blob_sha256, (full_check_at, failed_locators));
                     } else {
                         self.ratchet_tree_repair_failed_locators
                             .remove(&outcome.blob_sha256);
@@ -983,12 +1034,17 @@ mod tests {
                 None,
             );
             let due = repair_check_due_at(&meta, base, &seed_a);
-            assert!(due >= t0 + base && due <= t0 + base * 2);
+            assert!(
+                due >= t0 + CUSTODY_EARLY_REPAIR_CHECK_MIN_SECS
+                    && due <= t0 + CUSTODY_EARLY_REPAIR_CHECK_MAX_SECS,
+                "first check must fall in early [2h, 8h] window (got +{}s)",
+                due.saturating_sub(t0)
+            );
             distinct_offsets.insert(due - t0);
         }
         assert!(
             distinct_offsets.len() > 8,
-            "blobs uploaded together must spread across jitter window"
+            "blobs uploaded together must spread across early jitter window"
         );
 
         let meta = sample_meta(
@@ -1014,11 +1070,24 @@ mod tests {
         );
         let due_second = repair_check_due_at(&after_first, base, &seed_a);
         assert!(due_second >= due_a + base && due_second <= due_a + base * 2);
-        assert_ne!(
-            due_a - t0,
-            due_second - due_a,
-            "consecutive probes must re-jitter rather than repeating a fixed period"
+        let after_second = sample_meta(
+            0x5a,
+            Some(t0),
+            Some(due_second),
+            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
+            None,
         );
+        let due_third = repair_check_due_at(&after_second, base, &seed_a);
+        assert!(due_third >= due_second + base && due_third <= due_second + base * 2);
+        assert_ne!(
+            due_second - due_a,
+            due_third - due_second,
+            "consecutive steady-state probes must re-jitter rather than repeating a fixed period"
+        );
+
+        // Short custom intervals (< 8h) keep [interval, 2 * interval] without delaying to the early window.
+        let short_due = repair_check_due_at(&meta, 600, &seed_a);
+        assert!(short_due >= t0 + 600 && short_due <= t0 + 1_200);
 
         // Retry backoff cannot fire earlier than `check_due`, and checks at/past `available_until` return `None`.
         let with_retry = sample_meta(
@@ -1044,5 +1113,23 @@ mod tests {
         // Zero interval override runs immediately before verification, then waits 1s.
         assert_eq!(repair_check_due_at(&meta, 0, &seed_a), 0);
         assert_eq!(repair_check_due_at(&after_first, 0, &seed_a), due_a + 1);
+    }
+
+    #[test]
+    fn push_unique_allowed_endpoint_preserves_case_distinct_paths() {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        push_unique_allowed_endpoint(&mut out, &mut seen, "https://media.example/Trees", false);
+        push_unique_allowed_endpoint(&mut out, &mut seen, "https://media.example/Trees/", false);
+        push_unique_allowed_endpoint(&mut out, &mut seen, "https://MEDIA.example/trees", false);
+        push_unique_allowed_endpoint(&mut out, &mut seen, "https://media.example/trees", false);
+        assert_eq!(
+            out,
+            vec![
+                "https://media.example/Trees".to_owned(),
+                "https://media.example/trees".to_owned(),
+            ],
+            "canonical endpoints differing only in path case are distinct stores"
+        );
     }
 }

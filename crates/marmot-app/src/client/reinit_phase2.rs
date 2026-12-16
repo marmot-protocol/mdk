@@ -13,6 +13,21 @@ use super::ratchet_tree_custody::deployment_ratchet_tree_upload_endpoints;
 use super::{AppClient, boxed};
 use crate::AppError;
 
+fn split_reinit_upload_endpoints(
+    predecessor_endpoints: Vec<String>,
+    deployment_endpoints: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    if predecessor_endpoints.is_empty() {
+        return (deployment_endpoints, Vec::new());
+    }
+    let tried: HashSet<&str> = predecessor_endpoints.iter().map(String::as_str).collect();
+    let fallback: Vec<String> = deployment_endpoints
+        .into_iter()
+        .filter(|ep| !tried.contains(ep.as_str()))
+        .collect();
+    (predecessor_endpoints, fallback)
+}
+
 impl AppClient {
     /// Complete every Phase 2 this device owes, adding each one's effects to
     /// `effects`. A failed one stays owed and is retried on the next pass.
@@ -42,19 +57,8 @@ impl AppClient {
         let predecessor_endpoints =
             self.reinit_predecessor_ratchet_tree_upload_endpoints(old_group_id);
         let deployment_endpoints = deployment_ratchet_tree_upload_endpoints(&self.app);
-        let (primary_endpoints, fallback_endpoints) = if predecessor_endpoints.is_empty() {
-            (deployment_endpoints, Vec::new())
-        } else {
-            let tried: HashSet<String> = predecessor_endpoints
-                .iter()
-                .map(|ep| ep.to_ascii_lowercase())
-                .collect();
-            let fallback: Vec<String> = deployment_endpoints
-                .into_iter()
-                .filter(|ep| !tried.contains(&ep.to_ascii_lowercase()))
-                .collect();
-            (predecessor_endpoints, fallback)
-        };
+        let (primary_endpoints, fallback_endpoints) =
+            split_reinit_upload_endpoints(predecessor_endpoints, deployment_endpoints);
         let measured = if primary_endpoints.is_empty() {
             None
         } else {
@@ -137,5 +141,26 @@ impl AppClient {
         };
         self.note_ratchet_tree_custody_changed();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_reinit_upload_endpoints;
+
+    #[test]
+    fn reinit_upload_fallback_preserves_case_distinct_canonical_paths() {
+        let predecessor = vec!["https://media.example/Trees".to_owned()];
+        let deployment = vec![
+            "https://media.example/Trees".to_owned(),
+            "https://media.example/trees".to_owned(),
+        ];
+        let (primary, fallback) = split_reinit_upload_endpoints(predecessor, deployment);
+        assert_eq!(primary, vec!["https://media.example/Trees"]);
+        assert_eq!(
+            fallback,
+            vec!["https://media.example/trees"],
+            "distinct case-sensitive URL paths on the same host must remain available as fallback"
+        );
     }
 }
