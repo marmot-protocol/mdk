@@ -76,15 +76,21 @@ use crate::{
 const TRACE_TARGET: &str = "marmot_app::client::linked_device_chats";
 
 /// The most chats one maintenance pass adds a new device to. Each Add is a
-/// chat Commit, a 461 and the chat's history in the device group, and the
-/// pass runs on the account's worker, so a large account's link spreads over
-/// several passes instead of holding the worker. Measured on a 50-chat link
-/// in a debug test build, with chats of one member and no history: a pass of
-/// 10 Adds took about 0.65 s against 0.1 s for a pass with none, about 55 ms
-/// an Add, and one pass of all 50 took 3.3 s. The worker runs a pass every
-/// 15 s, so that link took five passes, about a minute. Larger chats and
-/// their history make each Add slower.
-pub(crate) const LINK_CHAT_ADDS_PER_PASS: usize = 10;
+/// chat Commit, a 461 and the chat's history in the device group; capping to
+/// one per pass with a randomized cooldown between passes spreads onboarding
+/// across time so relays do not see a synchronized burst of Adds across every
+/// chat an account holds.
+pub(crate) const LINK_CHAT_ADDS_PER_PASS: usize = 1;
+
+/// Randomized cooldown between linked-device chat Adds while more chats remain
+/// owed, avoiding back-to-back onboarding Commit bursts.
+pub(crate) const LINK_CHAT_ADD_PACE_MIN_SECS: u64 = 2;
+pub(crate) const LINK_CHAT_ADD_PACE_MAX_SECS: u64 = 10;
+
+/// Per-`(chat, device)` retry backoff after a failed onboarding Add so a single
+/// persistently failing chat cannot monopolize `LINK_CHAT_ADDS_PER_PASS = 1`
+/// and hold back later chats or sibling gap filling.
+pub(crate) const LINK_CHAT_ADD_FAILURE_BACKOFF_SECS: u64 = 60;
 
 /// How long after a link is made the approving device keeps adding the new
 /// device to its chats: as long as it owes the device a chat's history
@@ -121,7 +127,10 @@ impl AppClient {
         if !self.app.device_groups_enabled() || self.runtime.maintenance_is_paused() {
             return 0;
         }
-        if let Err(error) = self.prune_link_chat_progress(unix_now_seconds()) {
+        let now = unix_now_seconds();
+        self.link_chat_add_failed_until
+            .retain(|_, until| *until > now);
+        if let Err(error) = self.prune_link_chat_progress(now) {
             self.device_group_work_changed = true;
             tracing::warn!(
                 target: TRACE_TARGET,
@@ -130,9 +139,16 @@ impl AppClient {
                 "could not prune expired link progress"
             );
         }
+        if self.link_chat_add_due_at.is_some_and(|at| now < at) {
+            self.send_recorded_acceptances().await;
+            // Hold the pass budget so sibling gap filling respects the cooldown.
+            return LINK_CHAT_ADDS_PER_PASS;
+        }
+        self.link_chat_add_due_at = None;
         let mut budget = LINK_CHAT_ADDS_PER_PASS;
+        let mut more_owed = false;
         if let Err(error) = self
-            .try_add_linked_devices_to_chats(held, &mut budget, selection)
+            .try_add_linked_devices_to_chats(held, &mut budget, &mut more_owed, selection)
             .await
         {
             self.device_group_work_changed = true;
@@ -143,8 +159,24 @@ impl AppClient {
                 "could not add linked devices to chats"
             );
         }
+        let used = LINK_CHAT_ADDS_PER_PASS - budget;
+        if used > 0
+            && more_owed
+            && !self
+                .runtime
+                .maintenance_timing()
+                .contention_jitter_max
+                .is_zero()
+        {
+            let delay = cgka_traits::EntropySource::sample_inclusive(
+                &cgka_traits::OsEntropy,
+                LINK_CHAT_ADD_PACE_MIN_SECS,
+                LINK_CHAT_ADD_PACE_MAX_SECS,
+            );
+            self.link_chat_add_due_at = Some(unix_now_seconds().saturating_add(delay));
+        }
         self.send_recorded_acceptances().await;
-        LINK_CHAT_ADDS_PER_PASS - budget
+        used
     }
 
     /// Each device and each chat is handled on its own: one that fails never
@@ -153,6 +185,7 @@ impl AppClient {
         &mut self,
         held: &[GroupId],
         budget: &mut usize,
+        more_owed: &mut bool,
         selection: &mut PrivateKeyPackageSelection,
     ) -> Result<(), AppError> {
         let Some(exchange) = self.device_group_exchange()? else {
@@ -234,7 +267,11 @@ impl AppClient {
                             }
                         }
                     }
-                    Ok(LinkMembership::Present) => expected.push(chat),
+                    Ok(LinkMembership::Present) => {
+                        self.link_chat_add_failed_until
+                            .remove(&(chat.clone(), device.slot));
+                        expected.push(chat);
+                    }
                     Ok(LinkMembership::Ineligible) => {}
                     Err(error) => {
                         complete = false;
@@ -243,6 +280,16 @@ impl AppClient {
                 }
             }
             let mut remaining = owed.len();
+            let now = unix_now_seconds();
+            let mut actionable_remaining = owed
+                .iter()
+                .filter(|chat| {
+                    !self
+                        .link_chat_add_failed_until
+                        .get(&((*chat).clone(), device.slot))
+                        .is_some_and(|&until| now < until)
+                })
+                .count();
             for (ciphersuite, count) in stock_wanted {
                 if let Err(error) =
                     self.want_private_key_packages_for_ciphersuite(&device.slot, ciphersuite, count)
@@ -253,6 +300,13 @@ impl AppClient {
             for chat in owed {
                 if *budget == 0 {
                     break;
+                }
+                if self
+                    .link_chat_add_failed_until
+                    .get(&(chat.clone(), device.slot))
+                    .is_some_and(|&until| now < until)
+                {
+                    continue;
                 }
                 // A sibling took this chat over by gap filling while this
                 // device was away: leave it the Add (mdk#3537).
@@ -315,18 +369,33 @@ impl AppClient {
                     .add_sibling_to_chat(&chat, &device.slot, candidate)
                     .await;
                 if let Err(error) = result {
+                    let retry_at =
+                        unix_now_seconds().saturating_add(LINK_CHAT_ADD_FAILURE_BACKOFF_SECS);
+                    self.link_chat_add_failed_until
+                        .insert((chat.clone(), device.slot), retry_at);
+                    actionable_remaining = actionable_remaining.saturating_sub(1);
                     first_error.get_or_insert(error);
-                } else if complete {
-                    // Spending stock or queuing the Add is not confirmation.
-                    match self.link_chat_membership(&exchange.roster, &device, &chat) {
-                        Ok(LinkMembership::Present) => remaining -= 1,
-                        Ok(_) => {}
-                        Err(error) => {
-                            complete = false;
-                            first_error.get_or_insert(error);
+                } else {
+                    self.link_chat_add_failed_until
+                        .remove(&(chat.clone(), device.slot));
+                    if complete {
+                        // Spending stock or queuing the Add is not confirmation.
+                        match self.link_chat_membership(&exchange.roster, &device, &chat) {
+                            Ok(LinkMembership::Present) => {
+                                remaining -= 1;
+                                actionable_remaining = actionable_remaining.saturating_sub(1);
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                complete = false;
+                                first_error.get_or_insert(error);
+                            }
                         }
                     }
                 }
+            }
+            if actionable_remaining > 0 {
+                *more_owed = true;
             }
             // A closed chat that already holds this device stayed behind for
             // no one; one at the account's leaf limit is expected instead.

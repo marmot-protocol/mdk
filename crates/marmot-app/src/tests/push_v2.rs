@@ -2380,6 +2380,7 @@ async fn push_v2_snapshot_announce_and_repair_round_trip() {
 
     // Inviting Carol owes Alice a snapshot; sending it emits active v2 448 + 449 and omits inactive rows.
     alice.can_fetch().await;
+    alice.client.push_announce_timing.snapshot_jitter_max = std::time::Duration::ZERO;
     let gossip_before = alice.client.test_sent_push_gossip.len();
     alice
         .client

@@ -3013,7 +3013,7 @@ fn rebuilt_winner_applies_own_selfremove_commit_without_replaying_consumed_propo
         group_id: &GroupId,
         clock: &cgka_engine::ManualConvergenceClock,
     ) {
-        clock.advance_ms(75);
+        clock.advance_ms(2_000);
         let results = engine.advance_convergence(group_id).unwrap();
         assert!(
             results.is_empty(),

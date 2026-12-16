@@ -3142,8 +3142,8 @@ async fn recovery_in_pq_group() {
         .unwrap();
     assert_eq!(peers.bob_adapter.publishes().len(), sent, "no grant yet");
     peers.recipient.set_key_package_announcement_group(None);
-    // Past the turn's retry backoff, inside the Challenge's lifetime.
-    peers.wall.set(peers.wall.now().0 + 120);
+    // Past the turn's jittered retry backoff, inside the Challenge's lifetime.
+    peers.wall.set(peers.wall.now().0 + 150);
     peers.recipient.prepare_group_recovery().unwrap();
     peers
         .recipient

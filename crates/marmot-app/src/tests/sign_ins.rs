@@ -32,6 +32,7 @@ fn sign_in_app_at(
         MarmotAppConfig::white_noise()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
+            .with_dev_maintenance_timing(marmot_session::MaintenanceTiming::immediate())
             .with_device_groups(device_groups),
     )
     .with_test_relay_client(relay)
@@ -1213,7 +1214,7 @@ async fn a_live_key_package_brings_the_check_forward() {
     );
     // Due a minute after the last check: pretend that minute passed.
     phone.sign_in_schedule.last = Some(
-        std::time::Instant::now()
+        tokio::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(61))
             .unwrap(),
     );
@@ -1422,6 +1423,74 @@ async fn a_welcome_naming_another_key_package_brings_the_check_forward() {
     );
     assert!(checks_a_minute_on(&mut phone).await);
     assert!(!checks_a_minute_on(&mut phone).await, "one check per burst");
+}
+
+/// Startup own-slot / sign-in monitoring waits for a randomized [5 s, 45 s]
+/// jitter window after opening an account instead of firing at exact 0 ms,
+/// ignores nudges before the first check, and adds jitter to the 6-hour
+/// periodic cadence afterwards.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn startup_own_slot_check_waits_for_randomized_jitter_before_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice_id = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap()
+        .account_id_hex;
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    // Default maintenance timing (no immediate override) exercises real startup
+    // and periodic jitter windows.
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
+    let mut phone = app.client("alice").await.unwrap();
+    published_primary_key_package(&mut phone, &relay).await;
+    let now_unix = crate::unix_now_seconds();
+    let due = phone.device_group_due(&[]).unwrap();
+    let due_at = due.at.expect("startup sign-in check must be scheduled");
+    let wait = due_at.saturating_sub(now_unix);
+    assert!(
+        (5..=47).contains(&wait),
+        "expected startup sign-in jitter in 5..=45 s (+ceil/second tick), got {wait} s"
+    );
+
+    // A nudge before the first check must not pull it forward to 0 ms.
+    nostr_directory::DirectoryResources::account_key_package_published(&app, &alice_id);
+    phone.drive_sign_ins().await;
+    assert_eq!(
+        phone.sign_in_schedule.last, None,
+        "startup sign-in check must not run at 0 ms even after an early nudge"
+    );
+
+    // Still inside the 5 s floor.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    phone.drive_sign_ins().await;
+    assert_eq!(phone.sign_in_schedule.last, None);
+
+    // Advancing past the 45 s ceiling runs the first check and schedules the
+    // periodic interval at 6 h + [0, 30 m].
+    tokio::time::advance(Duration::from_secs(42)).await;
+    phone.drive_sign_ins().await;
+    assert!(
+        phone.sign_in_schedule.last.is_some(),
+        "startup sign-in check must run once its jitter window passes"
+    );
+    let next_due = phone
+        .device_group_due(&[])
+        .unwrap()
+        .at
+        .expect("periodic sign-in check must be scheduled");
+    let next_wait = next_due.saturating_sub(crate::unix_now_seconds());
+    assert!(
+        (6 * 3600..=6 * 3600 + 30 * 60 + 2).contains(&next_wait),
+        "expected periodic sign-in interval in 6 h..=6 h 30 m, got {next_wait} s"
+    );
 }
 
 /// Sign a publication into `slot` with the account's key at `created_at`,

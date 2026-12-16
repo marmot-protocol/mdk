@@ -433,7 +433,7 @@ fn reopen_preserves_deferred_selfremove_auto_commit() {
         let outcome = alice.ingest(routed).unwrap();
         assert!(matches!(outcome, IngestOutcome::Processed));
         assert!(alice.drain_auto_publish().is_empty());
-        clock.advance_ms(75);
+        clock.advance_ms(2_000);
         // Explicit clock time, through the same drain: the host entry point's
         // wall-clock slice can expire on a loaded runner before this work lands.
         let advanced = alice

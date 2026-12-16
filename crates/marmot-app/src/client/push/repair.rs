@@ -451,15 +451,37 @@ impl AppClient {
         self.push_repairs.forget_leaves(group_id, leaves);
     }
 
+    /// Earliest strictly future reply deadline across decided repair asks whose
+    /// group can take push gossip now, in Unix ms. Overdue replies and held
+    /// (`NotYet`) groups return `None` so `Job::Push` never busy-loops on a
+    /// zero-duration wait.
+    pub(super) fn next_future_push_repair_due_at_ms(&self, now_ms: i64) -> Option<i64> {
+        self.push_repairs
+            .asks
+            .iter()
+            .filter_map(|((group_id, _, _), ask)| {
+                let due_at = ask.reply.as_ref()?.due_at_ms;
+                if due_at <= now_ms {
+                    return None;
+                }
+                let group_id_hex = hex::encode(group_id.as_slice());
+                matches!(
+                    self.push_gossip_gate(&group_id_hex, None),
+                    PushGossipGate::Due
+                )
+                .then_some(due_at)
+            })
+            .min()
+    }
+
     /// Whether repair work is due in a group whose state does not hold it
     /// back: an ask to decide once this device has processed what it was
     /// catching up on, or a reply whose slots have passed.
     pub(crate) fn has_due_push_repair(&self) -> bool {
-        let settled = self.push_fetch_clock.settled(
-            self.push_announce_timing.catch_up_settle,
-            self.push_now_ms(),
-        );
-        let now_ms = notifications::unix_now_ms();
+        let now_ms = self.push_now_ms();
+        let settled = self
+            .push_fetch_clock
+            .settled(self.push_announce_timing.catch_up_settle, now_ms);
         self.push_repairs
             .asks
             .iter()
@@ -487,13 +509,13 @@ impl AppClient {
         if self.push_repairs.asks.is_empty() {
             return false;
         }
-        if self.push_fetch_clock.settled(
-            self.push_announce_timing.catch_up_settle,
-            self.push_now_ms(),
-        ) {
-            self.decide_push_repairs();
+        let now_ms = self.push_now_ms();
+        if self
+            .push_fetch_clock
+            .settled(self.push_announce_timing.catch_up_settle, now_ms)
+        {
+            self.decide_push_repairs(now_ms);
         }
-        let now_ms = notifications::unix_now_ms();
         let due = self
             .push_repairs
             .asks
@@ -514,7 +536,7 @@ impl AppClient {
 
     /// Decide whether to reply to each undecided ask whose group can take
     /// gossip now; drop it when not.
-    fn decide_push_repairs(&mut self) {
+    fn decide_push_repairs(&mut self, now_ms: i64) {
         let undecided = self
             .push_repairs
             .asks
@@ -535,7 +557,7 @@ impl AppClient {
                 }
                 PushGossipGate::Due => {}
             }
-            match self.push_repair_decision(&peer) {
+            match self.push_repair_decision(&peer, now_ms) {
                 Ok(Some(reply)) => {
                     if let Some(ask) = self.push_repairs.asks.get_mut(&peer) {
                         ask.reply = Some(reply);
@@ -576,12 +598,12 @@ impl AppClient {
     fn push_repair_decision(
         &self,
         peer: &PushRepairPeer,
+        now_ms: i64,
     ) -> Result<Option<PushRepairReply>, AppError> {
         let (group_id, announcer_leaf, version) = peer;
         let Some(ask) = self.push_repairs.asks.get(peer) else {
             return Ok(None);
         };
-        let now_ms = notifications::unix_now_ms();
         if self.push_repairs.rate_limited(peer, now_ms) {
             return Ok(None);
         }
@@ -611,8 +633,33 @@ impl AppClient {
         let slot =
             i64::try_from(self.push_announce_timing.repair_slot.as_millis()).unwrap_or(i64::MAX);
         let rank = i64::try_from(ask.rank).unwrap_or(i64::MAX);
+        let jitter_ms = if self.push_announce_timing.repair_slot.is_zero()
+            || self.push_announce_timing.repair_jitter_max.is_zero()
+        {
+            0
+        } else {
+            let half_slot = self.push_announce_timing.repair_slot / 2;
+            let max_ms = u64::try_from(
+                self.push_announce_timing
+                    .repair_jitter_max
+                    .min(half_slot)
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            let min_ms = u64::try_from(self.push_announce_timing.repair_jitter_min.as_millis())
+                .unwrap_or(u64::MAX)
+                .min(max_ms);
+            let sampled = cgka_traits::EntropySource::sample_inclusive(
+                &cgka_traits::OsEntropy,
+                min_ms,
+                max_ms,
+            );
+            i64::try_from(sampled).unwrap_or(i64::MAX)
+        };
         Ok(Some(PushRepairReply {
-            due_at_ms: now_ms.saturating_add(slot.saturating_mul(rank)),
+            due_at_ms: now_ms
+                .saturating_add(slot.saturating_mul(rank))
+                .saturating_add(jitter_ms),
             lacking,
         }))
     }
@@ -633,7 +680,7 @@ impl AppClient {
             }
             PushGossipGate::Due => {}
         }
-        let now_ms = notifications::unix_now_ms();
+        let now_ms = self.push_now_ms();
         if self.push_repairs.rate_limited(peer, now_ms) {
             self.push_repairs.asks.remove(peer);
             return false;
@@ -700,7 +747,7 @@ impl AppClient {
         self.push_repairs.asks.remove(peer);
         self.push_repairs
             .replied_at_ms
-            .insert(peer.clone(), notifications::unix_now_ms());
+            .insert(peer.clone(), self.push_now_ms());
         tracing::debug!(
             target: "marmot_app::notifications",
             method = "send_push_repair",

@@ -132,6 +132,14 @@ const KEY_PACKAGE_MAX_FUTURE_SKEW_SECS: u64 = 5 * 60;
 /// devices that published together across a day.
 const KEY_PACKAGE_REFRESH_MIN_SECS: u64 = 6 * 24 * 60 * 60;
 const KEY_PACKAGE_REFRESH_MAX_SECS: u64 = 7 * 24 * 60 * 60;
+/// Delay range before automatically replacing a KeyPackage consumed by a
+/// Welcome, breaking immediate post-Welcome `kind:30443` relay timing
+/// correlation without delaying urgent expiry, capability, or compromise
+/// replacements. Kept inside the 35 s third-attempt window of
+/// `reserve_reinvite_lookup` (`[5 s, 30 s, 120 s, ...]`) so stranded-joiner
+/// automatic re-invitations do not slip into multi-minute backoff.
+pub(super) const KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MIN_SECS: u64 = 5;
+pub(super) const KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MAX_SECS: u64 = 25;
 /// `last_failure_code` of a pending replacement whose signed bytes the
 /// publisher refused as unusable.
 const KEY_PACKAGE_ARTIFACT_UNUSABLE: &str = "artifact_unusable";
@@ -978,6 +986,11 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// `SECONDARY_ADVERTISEMENT_DWELL_SECS` from then; see
     /// `runtime/slot_announcement.rs`. A restart waits again.
     secondary_advertised_since: std::sync::Mutex<HashMap<(GroupId, u16), Timestamp>>,
+    /// Per-(ciphersuite, consumed_key_package_ref) jittered replacement deadline
+    /// for a KeyPackage consumed by a Welcome, breaking immediate post-Welcome
+    /// `kind:30443` relay correlation. Ephemeral; resampled after a restart if
+    /// the consumed KeyPackage has not been replaced yet.
+    consumed_key_package_replacement_due: std::sync::Mutex<HashMap<(u16, Vec<u8>), Timestamp>>,
     /// Every publication of this device's own at or before this time is to
     /// be replaced, per ciphersuite: the slot served a newer one it did not
     /// make (mdk#2628 3.4). See `runtime/own_slot.rs`.
@@ -1152,6 +1165,7 @@ where
             key_package_slot_withdrawn: false,
             key_package_announcement_group: None,
             secondary_advertised_since: std::sync::Mutex::new(HashMap::new()),
+            consumed_key_package_replacement_due: std::sync::Mutex::new(HashMap::new()),
             slot_superseded_through: BTreeMap::new(),
             disabled_secondary_withdrawal_retry: BTreeMap::new(),
             device_self_report: DeviceSelfReport::default(),
@@ -3183,6 +3197,10 @@ where
         lifecycle.last_consumed_at = replacement.consumed_at;
         self.session
             .promote_key_package_lifecycle_for(ciphersuite, &retired, &lifecycle)?;
+        self.consumed_key_package_replacement_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(suite, _), _| *suite != ciphersuite);
         Ok(replacement.key_package)
     }
 
@@ -3271,6 +3289,43 @@ where
             .any(|suite| !metadata.advertised_ciphersuites.contains(&suite)))
     }
 
+    /// When a consumed current KeyPackage for `ciphersuite` becomes due for
+    /// automatic replacement after its post-Welcome jitter window, or `None`
+    /// when the current package has not been consumed.
+    pub(super) fn consumed_key_package_replacement_due_at(
+        &self,
+        ciphersuite: u16,
+        lifecycle: &KeyPackageLifecycleState,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let current_ref = lifecycle.current_key_package_ref.as_ref()?;
+        if lifecycle.last_consumed_key_package_ref.as_ref() != Some(current_ref) {
+            return None;
+        }
+        if self.maintenance_timing.contention_jitter_max.is_zero() {
+            return Some(now);
+        }
+        let key = (ciphersuite, current_ref.clone());
+        let mut due_map = self
+            .consumed_key_package_replacement_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&due_at) = due_map.get(&key) {
+            return Some(due_at);
+        }
+        due_map.retain(|(suite, _), _| *suite != ciphersuite);
+        let base = lifecycle
+            .last_consumed_at
+            .map_or(now, |consumed_at| consumed_at.min(now));
+        let delay = self.entropy.sample_inclusive(
+            KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MIN_SECS,
+            KEY_PACKAGE_CONSUMED_REPLACEMENT_JITTER_MAX_SECS,
+        );
+        let due_at = Timestamp(base.0.saturating_add(delay));
+        due_map.insert(key, due_at);
+        Some(due_at)
+    }
+
     fn lifecycle_needs_key_package_preparation_for(
         &self,
         ciphersuite: u16,
@@ -3285,7 +3340,8 @@ where
                         || pending.signed_event.is_none()
                 }
                 None => {
-                    lifecycle.last_consumed_key_package_ref == lifecycle.current_key_package_ref
+                    self.consumed_key_package_replacement_due_at(ciphersuite, lifecycle, now)
+                        .is_some_and(|due_at| due_at <= now)
                         || self.current_key_package_replacement_due_for(ciphersuite, lifecycle, now)
                 }
             },
@@ -3357,9 +3413,10 @@ where
         let Some(current) = lifecycle.current_key_package.as_ref() else {
             return true;
         };
-        lifecycle
-            .current_not_after
-            .is_some_and(|deadline| deadline <= now)
+        lifecycle.current_key_package_ref.is_none()
+            || lifecycle
+                .current_not_after
+                .is_some_and(|deadline| deadline <= now)
             || key_package_refresh_due(lifecycle, now)
             || self.current_publication_superseded_for(ciphersuite, lifecycle)
             || !lifecycle.upgrade_rotation_recorded

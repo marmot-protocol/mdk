@@ -1310,6 +1310,9 @@ pub struct AppClient {
     /// When this device next checks its account's KeyPackages for new
     /// sign-ins (mdk#2628 3.2).
     pub(crate) sign_in_schedule: sign_ins::SignInSchedule,
+    /// Sampled jitter `(group_id_hex, sent_at, jitter_secs)` added past the
+    /// 1-hour floor for the current device heartbeat cycle.
+    pub(crate) device_heartbeat_jitter: std::sync::Mutex<Option<(String, u64, u64)>>,
     /// The unrecognized sign-ins may have changed since hosts last heard: a
     /// check that found something new, an answer, a roster change, or an
     /// open. The same seams as `linked_devices_changed` drain it into one
@@ -1347,6 +1350,15 @@ pub struct AppClient {
     /// outbox when that drive can publish early.
     pub(crate) device_link_activity_changed: bool,
     pub(crate) link_chat_progress: Box<link_chat_progress::LinkChatProgressState>,
+    /// Earliest Unix second this device may attempt its next linked-device
+    /// chat Add while more chats remain owed, spreading onboarding Adds over
+    /// time instead of bursting them on one pass.
+    pub(crate) link_chat_add_due_at: Option<u64>,
+    /// Per-`(chat, target_slot)` retry floor (Unix seconds) after a failed
+    /// onboarding Add so one persistently failing chat never monopolizes the
+    /// one-Add-per-pass budget or starves later chats and gap filling.
+    pub(crate) link_chat_add_failed_until:
+        HashMap<(GroupId, cgka_traits::app_components::DeviceSlotId), u64>,
     /// Kind `478` repeats owed to devices this device linked, and a hold on
     /// its private KeyPackages while it waits for its linker's seed
     /// (mdk#4174).
@@ -1432,6 +1444,13 @@ pub struct AppClient {
     /// Announces and requests this device has yet to decide or answer with a
     /// repair reply, and when it last replied to each announcer's leaf.
     pub(super) push_repairs: Box<push::PushRepairs>,
+    /// Sampled random draw per `(group_id, joining_since_ms)` for push
+    /// join-window jitter, ensuring small and large groups alike spread
+    /// post-join kind:447 announces past the base window.
+    pub(super) push_join_window_jitter: std::sync::Mutex<HashMap<(GroupId, i64), u64>>,
+    /// Sampled jittered send deadline (Unix ms) per `(group_id_hex, after_epoch)`
+    /// for owed inviter push snapshots once their adding Commit merges.
+    pub(super) push_snapshot_due_at_ms: std::sync::Mutex<HashMap<(String, u64), i64>>,
     /// App-visible outputs ingested during a sync whose account-projection
     /// checkpoint failed. A retained client keeps the matching projected state
     /// and outbox acknowledgements, then returns this summary after its next
@@ -5238,8 +5257,18 @@ impl AppClient {
             self.accepted_push_announces.remove(hop);
             self.history_recovery.forget_settled_recovery_copy(hop);
             self.push_repairs.forget_group(hop);
+            self.link_chat_add_failed_until
+                .retain(|(group, _), _| group != hop);
+            self.push_join_window_jitter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(group, _), _| group != hop);
         }
         for group_hex in &chain_hex {
+            self.push_snapshot_due_at_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(group, _), _| group != group_hex);
             self.pending_group_projection_updates.remove(group_hex);
             self.pending_local_group_deletion_frontier_clears
                 .remove(group_hex);

@@ -242,8 +242,10 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     durably observed with its fanout before projection; an old accepted row with unknown timing stays unknown.
     The request and hand-off checks read device tags through `member_device_tag_claim_at`.
 - `time.rs` — injectable wall clock, monotonic clock, and entropy. Re-exports `SystemMonotonicClock` from the
-  engine and `SystemWallClock` and `OsEntropy` from `cgka_traits`. Persist wall-clock values and sampled jitter;
-  use monotonic time only for in-process windows and timeouts.
+  engine and `SystemWallClock` and `OsEntropy` from `cgka_traits`. Persist wall-clock values and long-lived sampled
+  jitter; short in-process decorrelation delays that safely resample on restart (such as 5–25 s post-Welcome
+  KeyPackage replacement and 5–60 s `ReInit` offer response jitter) stay in memory, and monotonic time is used only
+  for in-process windows and timeouts.
 
 Tests: `tests/session/runtime.rs` plus `tests/session/runtime/` (frozen fanout, KeyPackage generator upgrade, component migration,
 multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome delivery), and the session's

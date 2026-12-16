@@ -2771,6 +2771,11 @@ impl MarmotApp {
         let cursor_audit_placements = open.adapter.delivery_placement_counts();
         let audit = open.runtime.audit_recorder().clone();
         let audit_v5_enabled = marmot_forensics::ForensicRecorder::records_v5(&audit);
+        let sign_in_jitter = !open
+            .runtime
+            .maintenance_timing()
+            .contention_jitter_max
+            .is_zero();
         let mut client = AppClient {
             #[cfg(test)]
             test_after_checkpoint_save: None,
@@ -2871,7 +2876,8 @@ impl MarmotApp {
             backup_restore: Box::default(),
             key_package_refresh_overdue: None,
             key_package_refresh_overdue_changed: true,
-            sign_in_schedule: Default::default(),
+            sign_in_schedule: client::sign_ins::SignInSchedule::new_startup(sign_in_jitter),
+            device_heartbeat_jitter: std::sync::Mutex::new(None),
             unrecognized_sign_ins_changed: true,
             observed_account_slot_ciphersuites: Default::default(),
             compromise_warning_changed: true,
@@ -2882,6 +2888,8 @@ impl MarmotApp {
             device_link_changed: true,
             device_link_activity_changed: true,
             link_chat_progress: Box::default(),
+            link_chat_add_due_at: None,
+            link_chat_add_failed_until: HashMap::new(),
             account_pq_seed: Box::default(),
             chat_history_imports_changed: true,
             history_imports_inputs: None,
@@ -2907,6 +2915,8 @@ impl MarmotApp {
             push_fetch_clock: client::PushFetchClock::new(notifications::unix_now_ms()),
             accepted_push_announces: Default::default(),
             push_repairs: Box::default(),
+            push_join_window_jitter: std::sync::Mutex::new(HashMap::new()),
+            push_snapshot_due_at_ms: std::sync::Mutex::new(HashMap::new()),
             pending_failed_sync_summary: SyncSummary::default(),
             unannounced_summaries: Vec::new(),
             pending_native_sync_summary: SyncSummary::default(),

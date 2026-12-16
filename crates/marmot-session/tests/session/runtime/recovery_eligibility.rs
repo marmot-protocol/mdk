@@ -103,7 +103,7 @@ async fn recovery_halted_job_retires() {
         match phase {
             GroupRecoveryPhase::Challenge => {
                 issue_recovery_challenge(&mut peers).await;
-                peers.wall.set(peers.wall.now().0 + 5);
+                peers.wall.set(peers.wall.now().0 + 7);
                 assert_eq!(
                     peers.coordinator.prepare_group_recovery().unwrap(),
                     vec![peers.recipient.self_id()]
@@ -493,7 +493,7 @@ async fn recovery_same_device_refresh() {
         .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
         .await
         .unwrap();
-    peers.wall.set(peers.wall.now().0 + 5);
+    peers.wall.set(peers.wall.now().0 + 7);
     assert_eq!(
         peers.coordinator.prepare_group_recovery().unwrap(),
         vec![peers.recipient.self_id()]
@@ -588,4 +588,56 @@ async fn recovery_same_device_refresh() {
         &peers.group,
     )
     .await;
+}
+
+#[tokio::test]
+async fn recovery_retry_backoff_is_jittered_around_base_schedule() {
+    let sample_first_retry = |seed: u64| async move {
+        let mut peers = recovery_peers(0).await;
+        let path = peers._dir.path().join("alice.sqlite");
+        let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+        let peer_id = peers.recipient.self_id();
+        let wall = peers.wall.clone();
+        let adapter = peers.adapter.clone();
+        drop(peers.coordinator);
+        let endpoint = TransportEndpoint("wss://eligibility-inbox.example".into());
+        let alice_session = nostr_device_session(&path, &key, b"cancel-alice");
+        let self_id = alice_session.self_id();
+        peers.coordinator = AccountDeviceRuntime::new(
+            alice_session,
+            adapter,
+            StaticTransportRouting::new(vec![endpoint.clone()])
+                .key_package_endpoints(vec![endpoint.clone()])
+                .with_inbox_route(peer_id, vec![endpoint.clone()])
+                .with_inbox_route(self_id, vec![endpoint]),
+            RecordingKeyPackages::default(),
+        )
+        .with_maintenance_sources(
+            wall.clone(),
+            Arc::new(TestMonotonicClock::default()),
+            Arc::new(TestRandom::new(seed)),
+        );
+
+        let before = wall.now().0;
+        let _ = issue_recovery_challenge(&mut peers).await;
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let row = storage
+            .list_group_recoveries()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.role == storage_sqlite::GroupRecoveryRole::Coordinator)
+            .expect("coordinator recovery row");
+        row.retry_at.saturating_sub(before)
+    };
+
+    let low = sample_first_retry(0).await;
+    let high = sample_first_retry(4).await;
+    assert!(
+        (3..=7).contains(&low) && (3..=7).contains(&high),
+        "first recovery retry must be jittered within 3..=7 s around 5 s, got low={low}, high={high}"
+    );
+    assert_ne!(
+        low, high,
+        "distinct entropy draws must produce distinct recovery retry delays"
+    );
 }

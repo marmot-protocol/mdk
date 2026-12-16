@@ -519,7 +519,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   roster `linked_by`, skip the target in a chat holding a leaf of that approver (`approver_in_chat`, the tag-or-tag-key
   check), with no claim or stock spend, while that approver is Active or Inactive in the roster, the target's roster
   `linked_at` is less than `LINK_CHAT_ADD_SECS` old, and the approver's last activity, the newer of its counted
-  heartbeat (`sibling_last_active`) and that `linked_at`, is less than `APPROVER_ACTIVE_SECS` (two heartbeat intervals)
+  heartbeat (`sibling_last_active`) and that `linked_at`, is less than `APPROVER_ACTIVE_SECS` (two maximum jittered
+  heartbeat intervals, 150 minutes)
   old. Keep one deadline per held target (`approver_holds`) instead of scheduling its chats; when it passes, recompute
   the hold once: a newer heartbeat pushes it back, otherwise rescan every chat, as a roster change does. Devices from
   before this rule gap-fill at once. Stated limit: an approver that keeps sending heartbeats while its pass makes no

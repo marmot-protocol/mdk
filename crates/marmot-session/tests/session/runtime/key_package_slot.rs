@@ -200,6 +200,99 @@ async fn a_change_in_supported_components_republishes_the_slot() {
 }
 
 #[tokio::test]
+async fn a_consumed_key_package_waits_for_its_randomized_jitter_before_republishing() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("kp slot consumed jitter").unwrap();
+    let start = unix_now();
+
+    let run_with_seed = |name: &'static str, seed: u64| {
+        let alice_path = dir.path().join(format!("{name}.sqlite"));
+        let bob_path = dir.path().join(format!("bob-{name}.sqlite"));
+        let key = SqlCipherKey::new(key.as_secret_str()).unwrap();
+        async move {
+            let wall = Arc::new(TestWallClock::new(start));
+            let publisher = RecordingKeyPackages::default();
+            let mut alice = slot_runtime(
+                session(alice_path, &key, name.as_bytes()),
+                publisher.clone(),
+                &wall,
+                seed,
+                &[KEY_ENDPOINT],
+            );
+            let consumed = alice.publish_fresh_key_package().await.unwrap();
+            let mut bob = session(bob_path, &key, format!("bob-{name}").as_bytes());
+            let alice_id = alice.session().self_id();
+            let welcome =
+                welcome_for_key_package(&mut bob, &alice_id, consumed.clone(), "invite").await;
+            let joined = alice.session_mut().ingest(welcome).await.unwrap();
+            assert_eq!(joined.outcome, cgka_traits::IngestOutcome::Processed);
+
+            // At 0 s after consumption, default timing must defer replacement
+            // into [5, 25] s instead of echoing kind:30443 immediately.
+            assert!(
+                !alice.key_package_network_maintenance_due().unwrap(),
+                "consumed KeyPackage must not replace at 0 s under default timing"
+            );
+            let due = alice.maintenance_due(&[]).unwrap();
+            let due_at = due
+                .at
+                .expect("maintenance_due must expose the jittered replacement timestamp");
+            let delay = due_at.0.saturating_sub(start);
+            assert!(
+                (5..=25).contains(&delay),
+                "expected consumed KeyPackage jitter in 5..=25 s, got {delay} s"
+            );
+            alice.run_due_maintenance().await.unwrap();
+            assert_eq!(publisher.publications().len(), 1);
+
+            // One second before the sampled deadline, replacement still waits.
+            wall.set(due_at.0 - 1);
+            assert!(!alice.key_package_network_maintenance_due().unwrap());
+            alice.run_due_maintenance().await.unwrap();
+            assert_eq!(publisher.publications().len(), 1);
+
+            // At the sampled deadline, maintenance republishes the slot.
+            wall.set(due_at.0);
+            assert!(alice.key_package_network_maintenance_due().unwrap());
+            alice.run_due_maintenance().await.unwrap();
+            let lifecycle = slot_lifecycle(&alice);
+            assert_ne!(lifecycle.current_key_package, Some(consumed));
+            assert_eq!(publisher.publications().len(), 2);
+            delay
+        }
+    };
+
+    let delay_low = run_with_seed("alice-low", 0).await;
+    let delay_high = run_with_seed("alice-high", 73).await;
+    assert_ne!(
+        delay_low, delay_high,
+        "distinct entropy draws must spread post-Welcome KeyPackage replacements"
+    );
+
+    // Urgent replacement triggers (e.g. expiry) still fire immediately without
+    // waiting for post-Welcome jitter, and immediate timing zeroes the window.
+    let wall = Arc::new(TestWallClock::new(start));
+    let publisher = RecordingKeyPackages::default();
+    let mut immediate = slot_runtime(
+        session(dir.path().join("alice-imm.sqlite"), &key, b"alice-imm"),
+        publisher.clone(),
+        &wall,
+        73,
+        &[KEY_ENDPOINT],
+    )
+    .with_maintenance_timing(MaintenanceTiming::immediate());
+    let consumed = immediate.publish_fresh_key_package().await.unwrap();
+    let mut bob = session(dir.path().join("bob-imm.sqlite"), &key, b"bob-imm");
+    let welcome =
+        welcome_for_key_package(&mut bob, &immediate.session().self_id(), consumed, "imm").await;
+    immediate.session_mut().ingest(welcome).await.unwrap();
+    assert!(
+        immediate.key_package_network_maintenance_due().unwrap(),
+        "MaintenanceTiming::immediate() must keep consumed KeyPackage replacement immediate"
+    );
+}
+
+#[tokio::test]
 async fn a_welcome_that_consumes_the_current_key_package_republishes_the_slot() {
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("kp slot consumed welcome").unwrap();
@@ -221,6 +314,14 @@ async fn a_welcome_that_consumes_the_current_key_package_republishes_the_slot() 
     let joined = alice.session_mut().ingest(welcome).await.unwrap();
     assert_eq!(joined.outcome, cgka_traits::IngestOutcome::Processed);
 
+    // Consumed replacement waits for its randomized post-Welcome jitter window.
+    assert!(!alice.key_package_network_maintenance_due().unwrap());
+    let due_at = alice
+        .maintenance_due(&[])
+        .unwrap()
+        .at
+        .expect("consumed KeyPackage replacement must be scheduled");
+    wall.set(due_at.0);
     assert!(alice.key_package_network_maintenance_due().unwrap());
     alice.run_due_maintenance().await.unwrap();
     let lifecycle = slot_lifecycle(&alice);

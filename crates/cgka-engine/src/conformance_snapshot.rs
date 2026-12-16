@@ -1059,11 +1059,11 @@ mod tests {
             ("E6.candidate_replay_budget_floor".to_owned(), 32_u64),
             (
                 "E7.self_remove_auto_commit_jitter_min_ms".to_owned(),
-                10_u64,
+                250_u64,
             ),
             (
                 "E7.self_remove_auto_commit_jitter_max_ms".to_owned(),
-                50_u64,
+                2_000_u64,
             ),
             (
                 "E8.max_deferred_peel_residence_ms".to_owned(),

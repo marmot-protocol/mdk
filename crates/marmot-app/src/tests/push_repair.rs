@@ -332,6 +332,7 @@ async fn a_lower_rank_cancels_when_a_higher_ranks_reply_covers_it_body() {
         .collect::<Vec<_>>();
     for device in ranks.iter_mut() {
         device.client.push_announce_timing.repair_slot = Duration::from_secs(3_600);
+        device.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
         device.receive(&relay).await;
     }
     for device in ranks.iter_mut() {
@@ -392,6 +393,7 @@ async fn a_newer_entry_than_a_cover_is_still_sent_body() {
     );
     for device in ranks.iter_mut() {
         device.client.push_announce_timing.repair_slot = Duration::from_secs(3_600);
+        device.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
         device.receive(&relay).await;
     }
     for device in ranks.iter_mut() {
@@ -725,5 +727,173 @@ async fn a_repair_reply_settles_no_announce_owed_body() {
             .iter()
             .all(|(_, event)| event.kind != notifications::MARMOT_APP_EVENT_KIND_PUSH_TOKEN_UPDATE),
         "no announce went out"
+    );
+}
+
+/// Even the rank-0 repair responder waits for a randomized [2 s, 10 s] jitter
+/// window before replying, while still completing ahead of rank 1's 30 s slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rank_zero_repair_waits_for_randomized_jitter_before_replying() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let requested = send_447(&mut fx.dave, &group, request()).await;
+    let order = ranked(
+        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
+        &group,
+        &requested,
+        fx.dave.leaf(&group).1,
+    );
+    let mut ranks = by_rank(
+        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
+        &group,
+        &order,
+    );
+    let now_ms = notifications::unix_now_ms();
+    let marks = ranks
+        .iter()
+        .map(|device| gossip_sent(device))
+        .collect::<Vec<_>>();
+    for device in ranks.iter_mut() {
+        device.client.push_announce_timing.repair_slot = Duration::from_secs(30);
+        device.client.test_push_now_ms = Some(now_ms);
+        device.receive(&relay).await;
+    }
+
+    // Deciding at t = 0 ms must not send rank 0's reply immediately.
+    assert!(!repair(ranks[0]).await);
+    assert!(
+        replies(ranks[0], marks[0]).is_empty(),
+        "rank 0 must not reply at exact 0 ms"
+    );
+    // Still inside the 2 s floor: no reply yet.
+    ranks[0].client.test_push_now_ms = Some(now_ms + 1_999);
+    assert!(!ranks[0].client.has_due_push_repair());
+    assert!(!repair(ranks[0]).await);
+    assert!(replies(ranks[0], marks[0]).is_empty());
+
+    // Once the 10 s rank-0 jitter ceiling passes, rank 0 replies while rank 1 waits.
+    ranks[0].client.test_push_now_ms = Some(now_ms + 10_000);
+    assert!(ranks[0].client.has_due_push_repair());
+    assert!(!repair(ranks[0]).await);
+    assert!(
+        !replies(ranks[0], marks[0]).is_empty(),
+        "rank 0 must reply once its jitter ceiling passes"
+    );
+
+    // Rank 1 still waits for its 30 s slot.
+    ranks[1].client.test_push_now_ms = Some(now_ms + 10_000);
+    assert!(!repair(ranks[1]).await);
+    assert!(replies(ranks[1], marks[1]).is_empty());
+}
+
+/// `next_push_job_deadline` wakes early only for strictly future replies in
+/// actionable (`PushGossipGate::Due`) groups; overdue replies (pending retry or
+/// failed send) and held (`NotYet`, e.g. blocked DM peer) groups fall back to
+/// the caller's retry deadline instead of spinning `Job::Push` at `now`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_push_job_deadline_never_spins_on_overdue_or_held_repair_reply() {
+    let mut fx = four_members().await;
+    let relay = fx.relay.clone();
+    let group = fx.group.clone();
+    let requested = send_447(&mut fx.dave, &group, request()).await;
+    let order = ranked(
+        &[&fx.alice, &fx.bob, &fx.carol, &fx.dave],
+        &group,
+        &requested,
+        fx.dave.leaf(&group).1,
+    );
+    let mut ranks = by_rank(
+        vec![&mut fx.alice, &mut fx.bob, &mut fx.carol],
+        &group,
+        &order,
+    );
+    let now_ms = notifications::unix_now_ms();
+    ranks[0].client.push_announce_timing.repair_slot = Duration::from_secs(30);
+    ranks[0].client.test_push_now_ms = Some(now_ms);
+    ranks[0].receive(&relay).await;
+    // Decide the rank-0 reply (scheduled in now_ms + [2 s, 10 s]).
+    assert!(!repair(ranks[0]).await);
+
+    let tick_now = tokio::time::Instant::now();
+    let fallback = tick_now + Duration::from_secs(15);
+
+    // Strictly future actionable reply wakes early, strictly after `tick_now`.
+    let future_deadline = ranks[0]
+        .client
+        .next_push_job_deadline(tick_now, Some(fallback))
+        .expect("pending repair keeps Job::Push armed");
+    assert!(
+        future_deadline > tick_now && future_deadline < fallback,
+        "expected early jitter wake in (now, fallback), got +{:?}",
+        future_deadline.saturating_duration_since(tick_now)
+    );
+
+    // Once overdue (waiting on the push retry timer), `next_push_job_deadline`
+    // must return `fallback`, never `tick_now`.
+    ranks[0].client.test_push_now_ms = Some(now_ms + 10_000);
+    assert!(ranks[0].client.has_due_push_repair());
+    assert_eq!(
+        ranks[0]
+            .client
+            .next_push_job_deadline(tick_now, Some(fallback)),
+        Some(fallback),
+        "overdue repair reply waiting on retry timer must not arm Job::Push at now"
+    );
+
+    // After a failed send, the ask remains held in retry backoff and must still
+    // fall back instead of spinning.
+    relay.reject_next_publish();
+    assert!(
+        repair(ranks[0]).await,
+        "rejected relay publish must leave the repair reply owed"
+    );
+    assert_eq!(
+        ranks[0]
+            .client
+            .next_push_job_deadline(tick_now, Some(fallback)),
+        Some(fallback),
+        "failed overdue repair reply must not spin Job::Push at now"
+    );
+
+    // A held (`PushGossipGate::NotYet`) group, such as one with a disband in
+    // progress after deciding the reply, must fall back both before and after
+    // its reply deadline instead of spinning.
+    let mut held = Fixture::new().await;
+    let held_relay = held.relay.clone();
+    let held_group = held.group.clone();
+    send_447(&mut held.bob, &held_group, request()).await;
+    let held_now_ms = notifications::unix_now_ms();
+    held.alice.can_fetch().await;
+    held.alice.client.push_announce_timing.repair_slot = Duration::from_secs(30);
+    held.alice.client.test_push_now_ms = Some(held_now_ms);
+    held.alice.receive(&held_relay).await;
+    assert!(!repair(&mut held.alice).await);
+    held.alice.client.disband_group(&held_group).await.unwrap();
+    assert!(
+        held.alice
+            .client
+            .runtime
+            .disbanding_in_progress(&held_group)
+            .unwrap(),
+        "in-progress disband must put the group into PushGossipGate::NotYet"
+    );
+    assert!(held.alice.client.push_timing_owed());
+    assert!(!held.alice.client.has_due_push_repair());
+    assert_eq!(
+        held.alice
+            .client
+            .next_push_job_deadline(tick_now, Some(fallback)),
+        Some(fallback),
+        "future repair reply on a NotYet group must not advance Job::Push"
+    );
+    held.alice.client.test_push_now_ms = Some(held_now_ms + 10_000);
+    assert!(!held.alice.client.has_due_push_repair());
+    assert_eq!(
+        held.alice
+            .client
+            .next_push_job_deadline(tick_now, Some(fallback)),
+        Some(fallback),
+        "overdue repair reply on a NotYet group must not spin Job::Push at now"
     );
 }

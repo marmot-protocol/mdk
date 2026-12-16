@@ -749,7 +749,7 @@ fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
         panic!("expected a SelfRemove proposal")
     };
     laptop.engine.ingest(route_to_group(&msg, gid)).unwrap();
-    clock.advance_ms(75);
+    clock.advance_ms(2_000);
     // Explicit clock time, through the same drain: the host entry point's
     // wall-clock slice can expire on a loaded runner before this work lands.
     laptop

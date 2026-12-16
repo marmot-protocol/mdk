@@ -16,9 +16,8 @@
 //! ([`SignInReads::adopt`]). Before the worker returns it cancels the read
 //! and waits for its task ([`SignInReads::end`]).
 
-use std::time::Instant;
-
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use super::AccountWorkerCommand;
 use crate::client::sign_ins::{RunningSlotRead, SlotReadEnd, SlotReadResult, SlotReadStart};

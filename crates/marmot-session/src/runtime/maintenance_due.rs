@@ -23,7 +23,7 @@ pub struct MaintenanceDue {
 
 impl MaintenanceDue {
     /// Owed work with no stored time.
-    fn owed(&mut self) {
+    pub(super) fn owed(&mut self) {
         self.retry_while_owed = true;
     }
 
@@ -65,6 +65,9 @@ where
         self.watched_welcomes_due(now, &mut due);
         // An unfinished search for unrecorded Welcome expiries is owed too,
         // retried on each pass until it reads (`welcome_delivery`).
+        if !self.maintenance_paused {
+            self.reinit_offers_due(now, &mut due);
+        }
         if !self.pending_leaf_reconciliations.is_empty()
             || (!self.maintenance_paused && self.reinit_work_owed())
             || self.welcome_expiries_unfinished()
@@ -390,17 +393,26 @@ where
                     }
                 }
                 None if self.maintenance_paused => {}
-                None if lifecycle.last_consumed_key_package_ref
-                    == lifecycle.current_key_package_ref
-                    || self.current_key_package_replacement_due_for(
-                        ciphersuite,
-                        lifecycle,
-                        now,
-                    ) =>
+                None if self.current_key_package_replacement_due_for(
+                    ciphersuite,
+                    lifecycle,
+                    now,
+                ) =>
                 {
                     due.owed();
                 }
-                None => due.at_opt(super::key_package_refresh_next_due(lifecycle)),
+                None => {
+                    if let Some(consumed_due) =
+                        self.consumed_key_package_replacement_due_at(ciphersuite, lifecycle, now)
+                    {
+                        if consumed_due <= now {
+                            due.owed();
+                        } else {
+                            due.at(consumed_due);
+                        }
+                    }
+                    due.at_opt(super::key_package_refresh_next_due(lifecycle));
+                }
             }
         }
         Ok(())
