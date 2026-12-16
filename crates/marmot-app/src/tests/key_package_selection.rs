@@ -1224,6 +1224,30 @@ async fn direct_start_retries_after_incomplete_outbox_discovery() {
     app.close_storage().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_relay_lists_cannot_confirm_key_package_absence() {
+    use nostr_directory::error::DirectoryError;
+
+    for relay in ["wss://directory.example", "wss://shared.example"] {
+        let (_dir, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
+        let member = accounts[0].account_id_hex.as_str();
+        fetcher
+            .events
+            .lock()
+            .unwrap()
+            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+        *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
+        *fetcher.incomplete_endpoint.lock().unwrap() = Some(relay.into());
+
+        let result = app.directory().resolve_member_key_packages(&[member]).await;
+        assert!(
+            matches!(&result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == member),
+            "a list on {relay} could advertise another KeyPackage relay: {result:?}"
+        );
+        app.close_storage().unwrap();
+    }
+}
+
 /// An incompatibility needs complete discovery, complete KeyPackage reads and
 /// a completed read for a deletion of the refused slot. A recipient that
 /// deleted its only slot has no KeyPackage, whichever relay still serves it.

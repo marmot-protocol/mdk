@@ -811,16 +811,19 @@ struct MemberTarget {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RelayListCoverage {
     Unconfirmed,
-    UnqueriedOutbox,
+    Incomplete,
     Confirmed,
 }
 
-/// How a one-member relay-list read waits for its relays.
+/// How a relay-list read waits for its relays.
 #[derive(Clone, Copy)]
 enum RelayListRead {
     /// Stop a grace after one relay answered with records: the relays are
     /// expected to hold the same lists.
     Settling,
+    /// The discovery hop already served a usable inbox. Give additional
+    /// outboxes a grace period to return newer lists.
+    Brief,
     /// Wait for every relay. Discovery indexers do not copy each other, so
     /// one indexer's NIP-65 list says nothing about another's inbox list.
     Complete,
@@ -1753,6 +1756,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     .fetch_directory_events_settling(endpoints, queries)
                     .await
             }
+            RelayListRead::Brief => {
+                self.relay_plane
+                    .fetch_directory_events_briefly(endpoints, queries)
+                    .await
+            }
             RelayListRead::Complete => {
                 self.relay_plane
                     .fetch_directory_events_with_completion(endpoints, queries)
@@ -1769,13 +1777,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
     async fn resolve_relay_list_hop(
         &self,
         targets: &mut [MemberTarget],
-        groups: Vec<(Vec<TransportEndpoint>, Vec<usize>)>,
-        read: RelayListRead,
+        groups: Vec<(Vec<TransportEndpoint>, Vec<usize>, RelayListRead)>,
         cut_off: Option<tokio::time::Instant>,
     ) -> Result<HopProgress, DirectoryError> {
         let specs = groups
             .into_iter()
-            .flat_map(|(endpoints, indices)| {
+            .flat_map(|(endpoints, indices, read)| {
                 indices
                     .chunks(MEMBER_RESOLUTION_AUTHORS_PER_QUERY)
                     .map(|chunk| {
@@ -1783,7 +1790,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             .iter()
                             .map(|index| (*index, targets[*index].account_id_hex.clone()))
                             .collect::<Vec<_>>();
-                        (endpoints.clone(), members)
+                        (endpoints.clone(), members, read)
                     })
                     .collect::<Vec<_>>()
             })
@@ -1792,7 +1799,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         // One item per reply: a batch that answered, or one member's
         // single-author retry. A read that would start after the cut-off does
         // not start, and its members are left uncleared.
-        let work = specs.into_iter().map(move |(endpoints, members)| {
+        let work = specs.into_iter().map(move |(endpoints, members, read)| {
             let directory = directory.clone();
             Box::pin(
                 stream::once(started_before(cut_off, async move {
@@ -1807,14 +1814,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             )
                         })
                         .collect();
-                    // One member's read waits as `read` says. A batch waits
-                    // for every relay: an incomplete batch is read again
-                    // member by member.
-                    let read = if members.len() == 1 {
-                        read
-                    } else {
-                        RelayListRead::Complete
-                    };
+                    // An incomplete batch is read again member by member;
+                    // a truncated batch never establishes a member's coverage.
                     let outcome = directory
                         .fetch_relay_lists(read, endpoints.clone(), queries)
                         .await
@@ -1964,8 +1965,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let read = self
             .resolve_relay_list_hop(
                 targets,
-                vec![(indexers, members.clone())],
-                RelayListRead::Complete,
+                vec![(indexers, members.clone(), RelayListRead::Complete)],
                 cut_off,
             )
             .await;
@@ -1974,7 +1974,9 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         }
         for (index, (nip65, inbox)) in members.into_iter().zip(before) {
             let lists = &targets[index].relay_lists;
-            if lists.nip65 != nip65 || lists.inbox != inbox {
+            if targets[index].relay_list_coverage == RelayListCoverage::Confirmed
+                && (lists.nip65 != nip65 || lists.inbox != inbox)
+            {
                 targets[index].relay_list_coverage = RelayListCoverage::Unconfirmed;
             }
         }
@@ -1997,8 +1999,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let first_hop = self
             .resolve_relay_list_hop(
                 targets,
-                vec![(endpoints.clone(), needs_discovery.clone())],
-                RelayListRead::Settling,
+                vec![(
+                    endpoints.clone(),
+                    needs_discovery.clone(),
+                    RelayListRead::Settling,
+                )],
                 cut_offs.map(|cut_offs| cut_offs.first_hop),
             )
             .await?;
@@ -2081,20 +2086,37 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 !RelayUrl::parse(endpoint.as_str())
                     .is_ok_and(|relay| first_hop_relays.contains(&relay))
             });
-            if !endpoints.is_empty() {
-                outbox_groups.push((endpoints, indices));
+            if endpoints.is_empty() {
+                continue;
             }
+            // Cached inboxes are hints. Only shorten a hop when this lookup
+            // has already seen the usable inbox list for every member in it.
+            let read = if indices.iter().all(|index| {
+                let target = &targets[*index];
+                let inbox = &target.relay_lists.inbox;
+                completed_discovery.contains(index)
+                    && target.completed_relay_records.iter().any(|record| {
+                        record.event.kind == KIND_MARMOT_INBOX_RELAY_LIST
+                            && record.event.created_at == inbox.created_at
+                            && relay_list_state_from_event(&record.event).as_ref() == Some(inbox)
+                    })
+                    && self.has_safe_inbox(target, "member inbox outbox discovery")
+            }) {
+                RelayListRead::Brief
+            } else {
+                RelayListRead::Settling
+            };
+            outbox_groups.push((endpoints, indices, read));
         }
         let attempted_outbox = outbox_groups
             .iter()
-            .flat_map(|(_, indices)| indices)
+            .flat_map(|(_, indices, _)| indices)
             .copied()
             .collect::<HashSet<_>>();
         let outbox_hop = self
             .resolve_relay_list_hop(
                 targets,
                 outbox_groups,
-                RelayListRead::Settling,
                 cut_offs.map(|cut_offs| cut_offs.outbox_hop),
             )
             .await?;
@@ -2153,13 +2175,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         .zip(RelayUrl::parse(outbox.as_str()).ok())
                         .is_some_and(|(read, outbox)| read.contains(&outbox))
                 });
-            target.relay_list_coverage = if unqueried_outbox {
-                RelayListCoverage::UnqueriedOutbox
-            } else if served
-                && !tied
-                && completed_discovery.contains(&index)
-                && (!attempted_outbox.contains(&index) || completed_outbox.contains(&index))
+            target.relay_list_coverage = if unqueried_outbox
+                || incomplete_discovery.contains(&index)
+                || (attempted_outbox.contains(&index) && !completed_outbox.contains(&index))
             {
+                // An unread list could name a different KeyPackage relay. A
+                // completed search of the known routes cannot prove absence.
+                RelayListCoverage::Incomplete
+            } else if served && !tied {
                 RelayListCoverage::Confirmed
             } else {
                 RelayListCoverage::Unconfirmed
@@ -2470,7 +2493,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             outcomes[index] = Some(
                 if absent
                     && (tie_unread.contains(&index)
-                        || targets[index].relay_list_coverage == RelayListCoverage::UnqueriedOutbox)
+                        || targets[index].relay_list_coverage == RelayListCoverage::Incomplete)
                 {
                     Err(DirectoryError::DirectoryLookupIncomplete(
                         targets[index].account_id_hex.clone(),

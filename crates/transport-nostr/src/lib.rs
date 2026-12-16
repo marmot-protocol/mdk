@@ -92,7 +92,9 @@ pub use directory::{
     DirectorySubscriptionSyncSummary, DirectorySyncBatch, DirectorySyncPlan,
     NostrSdkDirectoryRelayFetcher, PublicEventFetch, VerifiedDirectoryRelayEventRecord,
 };
-use directory::{VERIFIED_SIGNATURE_CACHE_CAPACITY, VerifiedEventSignatureCache};
+use directory::{
+    DirectoryReadWait, VERIFIED_SIGNATURE_CACHE_CAPACITY, VerifiedEventSignatureCache,
+};
 pub use safety::{RelaySafetyPolicy, canonical_relay, recovery_required_endpoints, same_relay};
 pub use telemetry::rollup_from_snapshots;
 
@@ -2573,7 +2575,7 @@ impl MarmotRelayPlane {
         endpoints: Vec<TransportEndpoint>,
         queries: Vec<DirectoryEventQuery>,
     ) -> Result<DirectoryFetchOutcome, String> {
-        self.fetch_strict_directory_events(endpoints, queries, false)
+        self.fetch_strict_directory_events(endpoints, queries, DirectoryReadWait::Complete)
             .await
     }
 
@@ -2588,7 +2590,19 @@ impl MarmotRelayPlane {
         endpoints: Vec<TransportEndpoint>,
         queries: Vec<DirectoryEventQuery>,
     ) -> Result<DirectoryFetchOutcome, String> {
-        self.fetch_strict_directory_events(endpoints, queries, true)
+        self.fetch_strict_directory_events(endpoints, queries, DirectoryReadWait::AfterRecords)
+            .await
+    }
+
+    /// Give connection setup and reply collection one second in total. Use
+    /// only when the caller already has usable records from an earlier read.
+    #[doc(hidden)]
+    pub async fn fetch_directory_events_briefly(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+    ) -> Result<DirectoryFetchOutcome, String> {
+        self.fetch_strict_directory_events(endpoints, queries, DirectoryReadWait::Brief)
             .await
     }
 
@@ -2596,16 +2610,14 @@ impl MarmotRelayPlane {
         &self,
         endpoints: Vec<TransportEndpoint>,
         queries: Vec<DirectoryEventQuery>,
-        settle: bool,
+        wait: DirectoryReadWait,
     ) -> Result<DirectoryFetchOutcome, String> {
         let endpoints = self
             .inner
             .relay_safety
             .sanitize_endpoints(endpoints, "directory fetch")?;
         let mut request = DirectoryFetchRequest::new(endpoints, queries)?;
-        if settle {
-            request = request.settling();
-        }
+        request.wait = wait;
         self.inner
             .directory
             .fetch_events_with_completion(request)

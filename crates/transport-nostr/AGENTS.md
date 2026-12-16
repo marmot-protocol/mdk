@@ -90,7 +90,9 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   on `more` or `auth` is incomplete; a plain directory read cut by its byte budget or stopped at an unreadable frame fails, since
   it cannot say it is partial and a record past the cut would read as absent. A settling strict read
   (`DirectoryFetchRequest::settling`, member KeyPackage lookups only) aborts the relays still reading
-  `DIRECTORY_SETTLE_GRACE` after one finished with records; it is incomplete and coalesces apart from a full read.
+  `DIRECTORY_SETTLE_GRACE` after one finished with records. A brief strict read (`fetch_directory_events_briefly`)
+  applies that budget to connect and read together and keeps verified partial records. Both report unfinished relays
+  as incomplete and coalesce separately from each other and from a full read.
 - Recovery debt, retry selection and native input qualification belong to the app's recovery runner.
   Bridge the runner's fence plans and borrowed source guards; never fetch history of the plane's own or schedule quiet-period
   repair here. Import actual loss before cursor authorization and retain placement/spill locking through the owner's
