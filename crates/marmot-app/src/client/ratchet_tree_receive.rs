@@ -13,8 +13,11 @@
 //! outside the deployment's servers is persisted as awaiting explicit user
 //! consent without contacting those hosts (mdk#4312), while one with no usable
 //! locator at all is discarded without a validity claim. Re-add and rejoin
-//! Welcomes follow the same rule; only a `ReInit` successor of a group the
-//! user accepted may use any locator (see `tree_hosts`).
+//! Welcomes follow the same rule; a `ReInit` successor of a group the user
+//! accepted may fetch automatically only from the deployment's servers plus
+//! that predecessor group's already-authenticated `encrypted-media.v2`
+//! `default_blob_endpoints`, holding unknown third-party locators for explicit
+//! user consent (mdk#4432; see `tree_hosts`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -578,32 +581,44 @@ enum CachedBlobLookup {
 }
 
 /// Which hosts a delivery's tree may come from without the user asking.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum TreeHosts {
-    /// Any usable locator: the Welcome comes from the account's own devices,
-    /// or is a `ReInit` Welcome succeeding a group the user accepted.
+    /// Any usable locator: the Welcome comes from one of this account's own
+    /// trusted devices (`SiblingWelcomeV4` authenticated inside the device
+    /// group).
     Any,
-    /// Only the deployment's own Blossom servers: the Welcome is an invitation
-    /// whose sender chose its locators, so dialing them would tell a host of the
-    /// sender's choosing the recipient's address before the user accepts
-    /// (mdk#4224).
+    /// Only the deployment's own Blossom servers: the Welcome is an invitation,
+    /// rejoin, or `ReInit` whose predecessor is not accepted, so dialing an
+    /// arbitrary host would tell a host of the sender's choosing the recipient's
+    /// address before the user accepts (mdk#4224).
     Deployment,
+    /// The deployment's own Blossom servers plus an accepted `ReInit`
+    /// predecessor group's already-authenticated `encrypted-media.v2`
+    /// `default_blob_endpoints` (`marmot-protocol/mdk#4432`). Unknown
+    /// third-party hosts are never dialed before `GroupInfo.signer` is
+    /// verified.
+    DeploymentAndPredecessor(Vec<String>),
 }
 
-/// The hosts a Welcome's tree may come from automatically: any locator when
-/// it is a `ReInit` Welcome succeeding a group the user accepted, otherwise
-/// only the deployment's own servers.
+/// The hosts a Welcome's tree may come from automatically: deployment servers
+/// plus the predecessor's already-authenticated `encrypted-media.v2`
+/// `default_blob_endpoints` when it is a `ReInit` Welcome succeeding a group
+/// the user accepted, otherwise only the deployment's own servers.
 ///
-/// Only a `ReInit` predecessor counts. Its Welcome decrypts only with that
-/// group's resumption PSK, so its sender is a member of a group the user
-/// accepted. Any other Welcome's group id is the sender's unverified claim until
-/// the tree arrives, and anyone who knows a group's id could name it; so a
-/// rejoin or re-add Welcome is held to the deployment's servers like an
-/// invitation.
+/// Before `GroupInfo.signer` is verified (the signer's leaf lives inside the
+/// external tree), any non-admin co-member of an accepted `old_group` who knows
+/// `new_group_id` could forge a `ReInit` Welcome naming an arbitrary Blossom
+/// host (`marmot-protocol/mdk#4432`). Restricting automatic pre-verification
+/// fetches to deployment servers and the predecessor's already-authenticated
+/// media servers holds unknown third-party locators for explicit user consent.
+/// Any other Welcome's group id is the sender's unverified claim until the tree
+/// arrives, so a rejoin or re-add Welcome is held to the deployment's servers
+/// like an invitation.
 fn tree_hosts(
     app: &crate::MarmotApp,
     label: &str,
     reinit_predecessor: Option<&GroupId>,
+    reinit_predecessor_blob_endpoints: Vec<String>,
 ) -> Result<TreeHosts, AppError> {
     let Some(group) = reinit_predecessor else {
         return Ok(TreeHosts::Deployment);
@@ -612,7 +627,7 @@ fn tree_hosts(
         .exact_group(label, &hex::encode(group.as_slice()))?
         .is_some_and(|group| !group.pending_confirmation);
     Ok(if accepted {
-        TreeHosts::Any
+        TreeHosts::DeploymentAndPredecessor(reinit_predecessor_blob_endpoints)
     } else {
         TreeHosts::Deployment
     })
@@ -623,21 +638,25 @@ fn tree_hosts(
 fn ratchet_tree_fetch_urls(
     app: &crate::MarmotApp,
     reference: &RatchetTreeReference,
-    hosts: TreeHosts,
+    hosts: &TreeHosts,
 ) -> Vec<Url> {
     let mut urls = usable_ratchet_tree_blossom_urls(reference, app.allow_loopback_blob_endpoints());
-    if let TreeHosts::Deployment = hosts {
-        let hash_hex = hex::encode(reference.blob_sha256);
-        let deployment_urls: Vec<Url> = app
-            .deployment()
-            .new_group_media_endpoints
-            .iter()
-            .filter_map(|server| {
-                Url::parse(&format!("{}/{hash_hex}", server.trim_end_matches('/'))).ok()
-            })
-            .collect();
-        urls.retain(|url| deployment_urls.contains(url));
-    }
+    let extra_endpoints: &[String] = match hosts {
+        TreeHosts::Any => return urls,
+        TreeHosts::Deployment => &[],
+        TreeHosts::DeploymentAndPredecessor(endpoints) => endpoints.as_slice(),
+    };
+    let hash_hex = hex::encode(reference.blob_sha256);
+    let trusted_urls: Vec<Url> = app
+        .deployment()
+        .new_group_media_endpoints
+        .iter()
+        .chain(extra_endpoints.iter())
+        .filter_map(|server| {
+            Url::parse(&format!("{}/{hash_hex}", server.trim_end_matches('/'))).ok()
+        })
+        .collect();
+    urls.retain(|url| trusted_urls.contains(url));
     urls
 }
 
@@ -852,6 +871,7 @@ impl AppClient {
                 group_id,
                 tree_key,
                 reinit_predecessor,
+                reinit_predecessor_blob_endpoints,
                 unverified_group_name,
                 unverified_group_description,
                 ..
@@ -859,6 +879,7 @@ impl AppClient {
                 group_id,
                 tree_key,
                 reinit_predecessor,
+                reinit_predecessor_blob_endpoints,
                 unverified_group_name,
                 unverified_group_description,
             )),
@@ -909,7 +930,7 @@ impl AppClient {
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
         }
 
-        if let Some((_, tree_key, _, _, _)) = &ready {
+        if let Some((_, tree_key, _, _, _, _)) = &ready {
             match lookup_cached_decrypted_tree(&storage, &reference, tree_key, now)? {
                 CachedBlobLookup::Decrypted(tree_bytes) => {
                     let effects = self
@@ -954,36 +975,57 @@ impl AppClient {
             );
             return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
         }
-        // A deferred `ReInit` names its predecessor only once it inspects
-        // ready, so the fetch pass decides its hosts.
-        let hosts = match &ready {
-            Some((_, _, reinit_predecessor, _, _)) => {
-                tree_hosts(&self.app, &self.state.label, reinit_predecessor.as_ref())?
+        let awaiting_consent = match &ready {
+            Some((_, _, reinit_predecessor, reinit_predecessor_blob_endpoints, _, _)) => {
+                let hosts = tree_hosts(
+                    &self.app,
+                    &self.state.label,
+                    reinit_predecessor.as_ref(),
+                    reinit_predecessor_blob_endpoints.clone(),
+                )?;
+                let auto_urls = ratchet_tree_fetch_urls(&self.app, &reference, &hosts);
+                if auto_urls.is_empty() {
+                    let external_urls = usable_ratchet_tree_blossom_urls(
+                        &reference,
+                        self.app.allow_loopback_blob_endpoints(),
+                    );
+                    if external_urls.is_empty() {
+                        tracing::debug!(
+                            target: TRACE_TARGET,
+                            method = "handle_deferred_external_ratchet_tree_welcome",
+                            "discarded external ratchet-tree delivery with no usable locator"
+                        );
+                        return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
-            None => TreeHosts::Any,
-        };
-        let auto_urls = ratchet_tree_fetch_urls(&self.app, &reference, hosts);
-        let awaiting_consent = if auto_urls.is_empty() {
-            let external_urls = usable_ratchet_tree_blossom_urls(
-                &reference,
-                self.app.allow_loopback_blob_endpoints(),
-            );
-            if external_urls.is_empty() {
-                tracing::debug!(
-                    target: TRACE_TARGET,
-                    method = "handle_deferred_external_ratchet_tree_welcome",
-                    "discarded external ratchet-tree delivery with no usable locator"
-                );
-                return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
+            // A deferred `ReInit` names its predecessor only once Phase 1
+            // settles and it inspects ready; hold without dialing so
+            // `prepare_ratchet_tree_fetch` applies `tree_hosts` then.
+            None => {
+                if usable_ratchet_tree_blossom_urls(
+                    &reference,
+                    self.app.allow_loopback_blob_endpoints(),
+                )
+                .is_empty()
+                {
+                    tracing::debug!(
+                        target: TRACE_TARGET,
+                        method = "handle_deferred_external_ratchet_tree_welcome",
+                        "discarded external ratchet-tree delivery with no usable locator"
+                    );
+                    return Ok(DeferredRatchetTreeWelcomeResult::HeldOrDiscarded);
+                }
+                false
             }
-            true
-        } else {
-            false
         };
 
         let (unverified_group_id_hex, unverified_group_name, unverified_group_description) =
             match ready {
-                Some((group_id, _, _, name, description)) => {
+                Some((group_id, _, _, _, name, description)) => {
                     (Some(hex::encode(group_id.as_slice())), name, description)
                 }
                 None => (None, None, None),
@@ -1256,6 +1298,7 @@ impl AppClient {
                         group_id,
                         tree_key,
                         reinit_predecessor,
+                        reinit_predecessor_blob_endpoints,
                         unverified_group_name,
                         unverified_group_description,
                         ..
@@ -1267,6 +1310,7 @@ impl AppClient {
                             &self.app,
                             &self.state.label,
                             reinit_predecessor.as_ref(),
+                            reinit_predecessor_blob_endpoints,
                         )?,
                         unverified_group_name,
                         unverified_group_description,
@@ -1584,7 +1628,7 @@ impl AppClient {
                     progress_made = true;
                     continue;
                 }
-                let urls = ratchet_tree_fetch_urls(&self.app, &reference, hosts);
+                let urls = ratchet_tree_fetch_urls(&self.app, &reference, &hosts);
                 if urls.is_empty() {
                     if let HeldRatchetTreePayload::External {
                         transport_message,
@@ -2083,7 +2127,8 @@ impl AppClient {
                     }
 
                     if reference.blob_size > budgets.max_blob_size_bytes
-                        || ratchet_tree_fetch_urls(app, reference, TreeHosts::Deployment).is_empty()
+                        || ratchet_tree_fetch_urls(app, reference, &TreeHosts::Deployment)
+                            .is_empty()
                     {
                         return Ok(RejoinRatchetTreeResolution::Retire);
                     }

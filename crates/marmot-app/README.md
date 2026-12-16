@@ -632,8 +632,9 @@ the recipient's own deployment servers: an invite whose usable tree locators lie
 those hosts (and with the KeyPackage untouched) and surfaced via `pending_external_tree_invites`, where the host app can prompt for
 explicit consent before calling `accept_external_tree_invite` or `decline_external_tree_invite`. Re-add and rejoin Welcomes follow the
 same automatic rule, since the group a Welcome names is only its sender's claim until the tree arrives; a `ReInit` successor of a group
-the user accepted may use any locator, because only a member of that group can send it, and explicit `confirm_group_rejoin` stays
-unrestricted. Removing a server from this list moves invites into groups that still upload there onto the explicit consent path.
+the user accepted may auto-fetch only from the deployment's servers plus that predecessor group's already-authenticated
+`encrypted-media.v2` `default_blob_endpoints` (unknown third-party locators are held for explicit consent), while explicit
+`confirm_group_rejoin` stays unrestricted. Removing a server from this list moves invites into groups that still upload there onto the explicit consent path.
 
 The endpoint list is embedded in the signed `marmot.group.encrypted-media.v1` component. Changing application defaults
 does not rewrite existing group state. An active group admin can migrate an existing group with

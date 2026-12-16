@@ -16,9 +16,10 @@ use bytes::Bytes;
 use cgka_traits::GroupId;
 use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
 use cgka_traits::ratchet_tree_reference::{
-    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobState, RatchetTreeInviteCustodyState,
-    RatchetTreeLocator,
+    OutboundRatchetTreeBlob, OutboundRatchetTreeBlobMetadata, OutboundRatchetTreeBlobState,
+    RatchetTreeInviteCustodyState, RatchetTreeLocator,
 };
+use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 use url::Url;
 
@@ -36,6 +37,14 @@ pub(crate) const MAX_RATCHET_TREE_UPLOAD_ENDPOINTS: usize = 2;
 
 const CUSTODY_RETRY_BASE_SECS: u64 = 15;
 const CUSTODY_RETRY_MAX_SECS: u64 = 3600;
+/// Total `VerifyAndRepair` attempts per scheduled check slot (1 initial check
+/// plus 2 quick retries at `+15s` and `+30s`) before waiting for the next
+/// jittered `[interval, 2 * interval]` slot (`marmot-protocol/mdk#4432`).
+const CUSTODY_REPAIR_ATTEMPTS_PER_SLOT: u32 = 3;
+/// Maximum age of an in-memory failed-locator subset used during a quick-retry
+/// burst; if the process sleeps past this window, re-verify all locators so
+/// `last_verified_at` is never recorded for a server checked long ago.
+const CUSTODY_REPAIR_FAILED_LOCATORS_TTL_SECS: u64 = 15 * 60;
 const ORPHAN_FOUNDING_RECONCILE_AGE_SECS: u64 = 600;
 
 fn custody_retry_backoff_secs(attempt: u32) -> u64 {
@@ -43,6 +52,77 @@ fn custody_retry_backoff_secs(attempt: u32) -> u64 {
     CUSTODY_RETRY_BASE_SECS
         .saturating_mul(1_u64 << shift)
         .min(CUSTODY_RETRY_MAX_SECS)
+}
+
+/// Deterministic jittered next check timestamp in
+/// `[anchor + interval_secs, anchor + 2 * interval_secs]` keyed by the account
+/// database's device-local `store_epoch`, `blob_sha256`, and `anchor`.
+fn jittered_repair_check_due_at(
+    blob_sha256: &[u8; 32],
+    anchor: u64,
+    interval_secs: u64,
+    jitter_seed: &[u8],
+) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"marmot-ratchet-tree-custody-jitter-v1");
+    hasher.update(jitter_seed);
+    hasher.update(blob_sha256);
+    hasher.update(anchor.to_be_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_be_bytes(digest[..8].try_into().expect("sha256 has >= 8 bytes"));
+    let span = u128::from(interval_secs).saturating_add(1);
+    let jitter = ((u128::from(raw) * span) >> 64) as u64;
+    anchor.saturating_add(interval_secs).saturating_add(jitter)
+}
+
+/// Earliest unix second at which a `Released` blob with an active unjoined
+/// invitee is due for a `HEAD` availability check (`marmot-protocol/mdk#4432`).
+///
+/// For `interval_secs > 0`, anchors at `last_verified_at` (or `uploaded_at` /
+/// `created_at` before the first check, since upload already verified the blob)
+/// and adds a uniform offset in `[0, interval_secs]` keyed by the account
+/// database's device-local `store_epoch`, so scheduled checks stay in
+/// `[interval_secs, 2 * interval_secs]` (7–14 days by default, at most 3–4
+/// scheduled checks over the 30-day custody window), desynchronized across
+/// blobs and consecutive checks, unpredictable to Blossom servers, and stable
+/// across restarts. Failed checks allow a bounded per-slot burst of
+/// [`CUSTODY_REPAIR_ATTEMPTS_PER_SLOT`] total tries (initial + 2 quick retries
+/// on failed locators) before falling back to the same jittered
+/// `[interval_secs, 2 * interval_secs]` cadence persisted via `next_retry_at`.
+///
+/// For `interval_secs == 0` (test override for immediate repair verification),
+/// runs once immediately while `last_verified_at` is `None`, then waits 1s so
+/// a single pass does not spin in the same unix second.
+fn repair_check_due_at(
+    blob: &OutboundRatchetTreeBlobMetadata,
+    interval_secs: u64,
+    jitter_seed: &[u8],
+) -> u64 {
+    if interval_secs == 0 {
+        return blob
+            .last_verified_at
+            .map_or(0, |verified_at| verified_at.saturating_add(1));
+    }
+    let anchor = blob
+        .last_verified_at
+        .or(blob.uploaded_at)
+        .unwrap_or(blob.created_at);
+    jittered_repair_check_due_at(&blob.blob_sha256, anchor, interval_secs, jitter_seed)
+}
+
+/// Next repair-check timestamp for a `Released` blob strictly before its
+/// `available_until` deadline, incorporating any pending retry backoff.
+fn next_blob_repair_due_at(
+    blob: &OutboundRatchetTreeBlobMetadata,
+    interval_secs: u64,
+    jitter_seed: &[u8],
+) -> Option<u64> {
+    let until = blob.available_until?;
+    let check_due = repair_check_due_at(blob, interval_secs, jitter_seed);
+    let due = blob
+        .next_retry_at
+        .map_or(check_due, |retry| retry.max(check_due));
+    (due < until).then_some(due)
 }
 
 fn push_unique_allowed_endpoint(
@@ -146,6 +226,7 @@ enum CustodyWorkResult {
     },
     Verified {
         attempts: u32,
+        failed_locators: Vec<RatchetTreeLocator>,
         all_ok: bool,
         past_deadline: bool,
     },
@@ -200,18 +281,21 @@ impl RatchetTreeCustodyWork {
                 if unix_now_seconds() >= available_until {
                     CustodyWorkResult::Verified {
                         attempts,
+                        failed_locators: Vec::new(),
                         all_ok: false,
                         past_deadline: true,
                     }
                 } else if locators.is_empty() {
                     CustodyWorkResult::Verified {
                         attempts,
+                        failed_locators: Vec::new(),
                         all_ok: false,
                         past_deadline: false,
                     }
                 } else {
                     let mut all_ok = true;
                     let mut past_deadline = false;
+                    let mut failed_locators = Vec::new();
                     for locator in &locators {
                         if locator.kind != BLOSSOM_LOCATOR_KIND_V1 {
                             continue;
@@ -227,6 +311,7 @@ impl RatchetTreeCustodyWork {
                             RatchetTreeHeadStatus::Present => {}
                             RatchetTreeHeadStatus::TransientError => {
                                 all_ok = false;
+                                failed_locators.push(locator.clone());
                             }
                             RatchetTreeHeadStatus::Missing => {
                                 if unix_now_seconds() >= available_until {
@@ -238,6 +323,7 @@ impl RatchetTreeCustodyWork {
                                     locator_server_root(&locator.value, &blob_sha256)
                                 else {
                                     all_ok = false;
+                                    failed_locators.push(locator.clone());
                                     continue;
                                 };
                                 if let Err(err) = upload_ratchet_tree_blob(
@@ -256,12 +342,14 @@ impl RatchetTreeCustodyWork {
                                         "re-upload repair for missing live ratchet_tree blob failed"
                                     );
                                     all_ok = false;
+                                    failed_locators.push(locator.clone());
                                 }
                             }
                         }
                     }
                     CustodyWorkResult::Verified {
                         attempts,
+                        failed_locators,
                         all_ok,
                         past_deadline,
                     }
@@ -336,31 +424,68 @@ impl AppClient {
         }
     }
 
+    /// Resolve up to two usable Blossom upload endpoints from a terminal
+    /// `ReInit` predecessor's settled tombstone (`encrypted-media.v2`
+    /// `blossom-v1` `default_blob_endpoints`, `mdk#4432`). Returns empty if the
+    /// group is not reinitialized or carries no usable Blossom endpoint.
+    pub(crate) fn reinit_predecessor_ratchet_tree_upload_endpoints(
+        &self,
+        old_group_id: &GroupId,
+    ) -> Vec<String> {
+        self.runtime
+            .group_record(old_group_id)
+            .ok()
+            .and_then(|group| group.reinitialized)
+            .map(|tombstone| self.tombstone_ratchet_tree_upload_endpoints(&tombstone))
+            .unwrap_or_default()
+    }
+
+    fn tombstone_ratchet_tree_upload_endpoints(
+        &self,
+        tombstone: &cgka_traits::ReInitTombstone,
+    ) -> Vec<String> {
+        let allow_loopback = self.app.allow_loopback_blob_endpoints();
+        let mut endpoints = Vec::with_capacity(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS);
+        let mut seen = HashSet::new();
+        for base_url in
+            marmot_session::reinit_tombstone_encrypted_media_v2_blossom_endpoints(tombstone)
+        {
+            push_unique_allowed_endpoint(&mut endpoints, &mut seen, &base_url, allow_loopback);
+        }
+        endpoints
+    }
+
     /// Resolve up to two Blossom upload endpoints for an outbound ratchet-tree
     /// blob: group `default_blob_endpoints` (`blossom-v1`) if present and
-    /// usable, otherwise the inviter's `new_group_media_endpoints` (`R5`).
+    /// usable (reading from the settled `ReInitTombstone` for terminal
+    /// `ReInit` predecessors whose live MLS state was deleted), otherwise the
+    /// inviter's `new_group_media_endpoints` (`R5`, `mdk#4432`).
     pub(crate) fn ratchet_tree_upload_endpoints(&self, group_id: Option<&GroupId>) -> Vec<String> {
         let allow_loopback = self.app.allow_loopback_blob_endpoints();
         let mut endpoints = Vec::with_capacity(MAX_RATCHET_TREE_UPLOAD_ENDPOINTS);
         let mut seen = HashSet::new();
 
-        if let Some(group_id) = group_id
-            && let Ok(policy) = self.encrypted_media_policy_for_group(group_id)
-        {
-            let allows_blossom = policy.allowed_locator_kinds.is_empty()
-                || policy
-                    .allowed_locator_kinds
-                    .iter()
-                    .any(|kind| kind == BLOSSOM_LOCATOR_KIND_V1);
-            if allows_blossom {
-                for endpoint in policy.default_blob_endpoints {
-                    if endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1 {
-                        push_unique_allowed_endpoint(
-                            &mut endpoints,
-                            &mut seen,
-                            &endpoint.base_url,
-                            allow_loopback,
-                        );
+        if let Some(group_id) = group_id {
+            if let Ok(group) = self.runtime.group_record(group_id)
+                && let Some(tombstone) = group.reinitialized.as_ref()
+            {
+                endpoints = self.tombstone_ratchet_tree_upload_endpoints(tombstone);
+            } else if let Ok(policy) = self.encrypted_media_policy_for_group(group_id) {
+                let allows_blossom = policy.allowed_locator_kinds.is_empty()
+                    || policy
+                        .allowed_locator_kinds
+                        .iter()
+                        .any(|kind| kind == BLOSSOM_LOCATOR_KIND_V1);
+                if allows_blossom {
+                    for endpoint in policy.default_blob_endpoints {
+                        if endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1 {
+                            push_unique_allowed_endpoint(
+                                &mut endpoints,
+                                &mut seen,
+                                &endpoint.base_url,
+                                allow_loopback,
+                            );
+                        }
                     }
                 }
             }
@@ -378,6 +503,14 @@ impl AppClient {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    fn custody_jitter_seed(&self) -> Result<Vec<u8>, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?;
+        Ok(storage
+            .app_storage()
+            .chat_presentation_version()?
+            .store_epoch)
+    }
+
     /// Earliest unix second at which ratchet-tree custody reconciliation,
     /// `HEAD` verification/repair, or condemned deletion is due.
     pub(crate) fn ratchet_tree_custody_next_at(&self) -> Option<u64> {
@@ -391,6 +524,12 @@ impl AppClient {
         else {
             return Some(0);
         };
+        let Ok(active_custody) = self
+            .runtime
+            .list_ratchet_tree_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))
+        else {
+            return Some(0);
+        };
         let mut next: Option<u64> = None;
         let mut consider = |ts: u64| {
             next = Some(match next {
@@ -398,6 +537,14 @@ impl AppClient {
                 None => ts,
             });
         };
+        let mut active_blobs = HashSet::new();
+        for record in active_custody {
+            if record.released_at != 0 {
+                active_blobs.insert(record.blob_sha256);
+                consider(record.available_until);
+            }
+        }
+        let mut jitter_seed: Option<Vec<u8>> = None;
         for blob in blobs {
             if self
                 .ratchet_tree_custody_in_flight
@@ -419,31 +566,27 @@ impl AppClient {
                     if let Some(until) = blob.available_until {
                         consider(until);
                     }
-                    let check_due = match blob.last_verified_at {
-                        Some(verified_at) => {
-                            verified_at.saturating_add(policy.repair_check_interval_secs.max(1))
+                    if active_blobs.contains(&blob.blob_sha256) {
+                        let seed = if policy.repair_check_interval_secs == 0 {
+                            &[][..]
+                        } else {
+                            if jitter_seed.is_none() {
+                                let Ok(loaded) = self.custody_jitter_seed() else {
+                                    return Some(0);
+                                };
+                                jitter_seed = Some(loaded);
+                            }
+                            jitter_seed.as_deref().unwrap_or(&[])
+                        };
+                        if let Some(due) =
+                            next_blob_repair_due_at(&blob, policy.repair_check_interval_secs, seed)
+                        {
+                            consider(due);
                         }
-                        None => 0,
-                    };
-                    consider(
-                        blob.next_retry_at
-                            .map_or(check_due, |retry| retry.max(check_due)),
-                    );
+                    }
                 }
                 OutboundRatchetTreeBlobState::Condemned => {
                     consider(blob.next_retry_at.unwrap_or(0));
-                }
-            }
-        }
-        if let Ok(custody) = self.runtime.list_ratchet_tree_invite_custody(None, None) {
-            for record in custody {
-                if record.released_at != 0
-                    && matches!(
-                        record.state,
-                        cgka_traits::RatchetTreeInviteCustodyState::Active
-                    )
-                {
-                    consider(record.available_until);
                 }
             }
         }
@@ -455,10 +598,16 @@ impl AppClient {
     pub(crate) fn prepare_ratchet_tree_custody_work(
         &mut self,
     ) -> Result<Option<RatchetTreeCustodyWork>, AppError> {
+        self.prepare_ratchet_tree_custody_work_at(unix_now_seconds())
+    }
+
+    fn prepare_ratchet_tree_custody_work_at(
+        &mut self,
+        now: u64,
+    ) -> Result<Option<RatchetTreeCustodyWork>, AppError> {
         if self.signing_out() {
             return Ok(None);
         }
-        let now = unix_now_seconds();
         let _ = self.runtime.reconcile_ratchet_tree_custody(now)?;
 
         if let Some(meta) = self
@@ -476,6 +625,8 @@ impl AppClient {
             })
             && let Some(blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
         {
+            self.ratchet_tree_repair_failed_locators
+                .remove(&blob.blob_sha256);
             self.ratchet_tree_custody_in_flight.insert(blob.blob_sha256);
             return Ok(Some(RatchetTreeCustodyWork {
                 blob_sha256: blob.blob_sha256,
@@ -488,31 +639,89 @@ impl AppClient {
             }));
         }
 
+        let active_blobs: HashSet<[u8; 32]> = self
+            .runtime
+            .list_ratchet_tree_invite_custody(None, Some(RatchetTreeInviteCustodyState::Active))?
+            .into_iter()
+            .filter(|record| record.released_at != 0)
+            .map(|record| record.blob_sha256)
+            .collect();
+        self.ratchet_tree_repair_failed_locators
+            .retain(|sha, _| active_blobs.contains(sha));
+        if active_blobs.is_empty() {
+            return Ok(None);
+        }
+
         let interval = self
             .runtime
             .ratchet_tree_custody_policy()
-            .repair_check_interval_secs
-            .max(1);
-        if let Some(meta) = self
-            .runtime
-            .list_outbound_ratchet_tree_blob_metadata(
-                None,
-                Some(OutboundRatchetTreeBlobState::Released),
-            )?
-            .into_iter()
-            .find(|blob| {
-                !self
-                    .ratchet_tree_custody_in_flight
-                    .contains(&blob.blob_sha256)
-                    && blob.available_until.is_some_and(|until| now < until)
-                    && blob.next_retry_at.is_none_or(|at| at <= now)
-                    && blob
-                        .last_verified_at
-                        .is_none_or(|verified_at| now >= verified_at.saturating_add(interval))
-            })
+            .repair_check_interval_secs;
+        let mut jitter_seed: Option<Vec<u8>> = None;
+        let mut selected = None;
+        for blob in self.runtime.list_outbound_ratchet_tree_blob_metadata(
+            None,
+            Some(OutboundRatchetTreeBlobState::Released),
+        )? {
+            if self
+                .ratchet_tree_custody_in_flight
+                .contains(&blob.blob_sha256)
+                || !active_blobs.contains(&blob.blob_sha256)
+                || !blob.available_until.is_some_and(|until| now < until)
+            {
+                continue;
+            }
+            let seed = if interval == 0 {
+                &[][..]
+            } else {
+                if jitter_seed.is_none() {
+                    jitter_seed = Some(self.custody_jitter_seed()?);
+                }
+                jitter_seed.as_deref().unwrap_or(&[])
+            };
+            if next_blob_repair_due_at(&blob, interval, seed).is_some_and(|due| now >= due) {
+                selected = Some(blob);
+                break;
+            }
+        }
+        if let Some(meta) = selected
             && let Some(blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
         {
             let available_until = blob.available_until.unwrap_or(0);
+            let locators = if blob.repair_attempts > 0 {
+                match self
+                    .ratchet_tree_repair_failed_locators
+                    .get(&blob.blob_sha256)
+                {
+                    Some((recorded_at, failed))
+                        if now.saturating_sub(*recorded_at)
+                            <= CUSTODY_REPAIR_FAILED_LOCATORS_TTL_SECS =>
+                    {
+                        let filtered: Vec<_> = blob
+                            .locators
+                            .iter()
+                            .filter(|loc| failed.contains(loc))
+                            .cloned()
+                            .collect();
+                        if filtered.is_empty() {
+                            self.ratchet_tree_repair_failed_locators
+                                .remove(&blob.blob_sha256);
+                            blob.locators.clone()
+                        } else {
+                            filtered
+                        }
+                    }
+                    Some(_) => {
+                        self.ratchet_tree_repair_failed_locators
+                            .remove(&blob.blob_sha256);
+                        blob.locators.clone()
+                    }
+                    None => blob.locators.clone(),
+                }
+            } else {
+                self.ratchet_tree_repair_failed_locators
+                    .remove(&blob.blob_sha256);
+                blob.locators.clone()
+            };
             self.ratchet_tree_custody_in_flight.insert(blob.blob_sha256);
             return Ok(Some(RatchetTreeCustodyWork {
                 blob_sha256: blob.blob_sha256,
@@ -521,7 +730,7 @@ impl AppClient {
                     available_until,
                     ciphertext: Bytes::copy_from_slice(&blob.ciphertext),
                     upload_secret_key: blob.upload_secret_key,
-                    locators: blob.locators.clone(),
+                    locators,
                     attempts: blob.repair_attempts,
                     transport: self.blossom_http_transport.clone(),
                 },
@@ -537,14 +746,23 @@ impl AppClient {
         &mut self,
         outcome: RatchetTreeCustodyOutcome,
     ) -> Result<(), AppError> {
+        self.finish_ratchet_tree_custody_work_at(outcome, unix_now_seconds())
+    }
+
+    fn finish_ratchet_tree_custody_work_at(
+        &mut self,
+        outcome: RatchetTreeCustodyOutcome,
+        now: u64,
+    ) -> Result<(), AppError> {
         self.ratchet_tree_custody_in_flight
             .remove(&outcome.blob_sha256);
-        let now = unix_now_seconds();
         match outcome.result {
             CustodyWorkResult::Deleted {
                 remaining_locators,
                 delete_attempts,
             } => {
+                self.ratchet_tree_repair_failed_locators
+                    .remove(&outcome.blob_sha256);
                 let next_retry_at = (!remaining_locators.is_empty())
                     .then(|| now.saturating_add(custody_retry_backoff_secs(delete_attempts)));
                 let purged = remaining_locators.is_empty();
@@ -564,12 +782,17 @@ impl AppClient {
             }
             CustodyWorkResult::Verified {
                 attempts,
+                failed_locators,
                 all_ok,
                 past_deadline,
             } => {
                 if past_deadline {
+                    self.ratchet_tree_repair_failed_locators
+                        .remove(&outcome.blob_sha256);
                     let _ = self.runtime.reconcile_ratchet_tree_custody(now)?;
                 } else if all_ok {
+                    self.ratchet_tree_repair_failed_locators
+                        .remove(&outcome.blob_sha256);
                     if let Err(err) = self
                         .runtime
                         .record_ratchet_tree_blob_verification(&outcome.blob_sha256, now)
@@ -583,7 +806,45 @@ impl AppClient {
                     }
                 } else {
                     let next_attempts = attempts.saturating_add(1);
-                    let next_retry = now.saturating_add(custody_retry_backoff_secs(next_attempts));
+                    let interval = self
+                        .runtime
+                        .ratchet_tree_custody_policy()
+                        .repair_check_interval_secs;
+                    let slot_attempt = next_attempts % CUSTODY_REPAIR_ATTEMPTS_PER_SLOT;
+                    let is_quick_retry = interval == 0 || slot_attempt != 0;
+                    let next_retry = if is_quick_retry {
+                        let backoff_attempt = if interval == 0 {
+                            next_attempts
+                        } else {
+                            slot_attempt
+                        };
+                        now.saturating_add(custody_retry_backoff_secs(backoff_attempt))
+                    } else {
+                        match self.custody_jitter_seed() {
+                            Ok(seed) => jittered_repair_check_due_at(
+                                &outcome.blob_sha256,
+                                now,
+                                interval,
+                                &seed,
+                            ),
+                            Err(err) => {
+                                warn!(
+                                    target: TRACE_TARGET,
+                                    method = "finish_ratchet_tree_custody_work",
+                                    error_kind = err.privacy_safe_kind(),
+                                    "failed to load custody jitter seed for repair retry; falling back to minimum interval"
+                                );
+                                now.saturating_add(interval)
+                            }
+                        }
+                    };
+                    if is_quick_retry && !failed_locators.is_empty() {
+                        self.ratchet_tree_repair_failed_locators
+                            .insert(outcome.blob_sha256, (now, failed_locators));
+                    } else {
+                        self.ratchet_tree_repair_failed_locators
+                            .remove(&outcome.blob_sha256);
+                    }
                     if let Err(err) = self.runtime.schedule_ratchet_tree_blob_retry(
                         &outcome.blob_sha256,
                         next_attempts,
@@ -607,16 +868,24 @@ impl AppClient {
     /// `HEAD` repair checks sequentially on this client (primarily for tests).
     #[cfg(test)]
     pub(crate) async fn run_ratchet_tree_custody_pass_now(&mut self) -> Result<usize, AppError> {
+        self.run_ratchet_tree_custody_pass_at(unix_now_seconds())
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn run_ratchet_tree_custody_pass_at(
+        &mut self,
+        now: u64,
+    ) -> Result<usize, AppError> {
         const MAX_CUSTODY_ITEMS_PER_PASS: usize = 64;
-        let now = unix_now_seconds();
         let _ = self.runtime.reconcile_ratchet_tree_custody(now)?;
         let mut processed = 0usize;
         while processed < MAX_CUSTODY_ITEMS_PER_PASS {
-            let Some(work) = self.prepare_ratchet_tree_custody_work()? else {
+            let Some(work) = self.prepare_ratchet_tree_custody_work_at(now)? else {
                 break;
             };
             let outcome = work.run().await;
-            self.finish_ratchet_tree_custody_work(outcome)?;
+            self.finish_ratchet_tree_custody_work_at(outcome, now)?;
             processed += 1;
         }
         Ok(processed)
@@ -657,5 +926,123 @@ impl AppClient {
         Ok(self
             .runtime
             .dismiss_expired_ratchet_tree_invitation(custody_id)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgka_traits::EpochId;
+    use cgka_traits::ratchet_tree_reference::{
+        RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS, RATCHET_TREE_CUSTODY_RETENTION_SECS,
+    };
+
+    fn sample_meta(
+        sha_byte: u8,
+        uploaded_at: Option<u64>,
+        last_verified_at: Option<u64>,
+        available_until: Option<u64>,
+        next_retry_at: Option<u64>,
+    ) -> OutboundRatchetTreeBlobMetadata {
+        OutboundRatchetTreeBlobMetadata {
+            blob_sha256: [sha_byte; 32],
+            blob_size: 128,
+            group_id: GroupId::new(vec![0x11; 16]),
+            source_epoch: EpochId(0),
+            target_epoch: EpochId(1),
+            origin_commit_id: None,
+            locators: Vec::new(),
+            attempted_locators: Vec::new(),
+            state: OutboundRatchetTreeBlobState::Released,
+            created_at: 1_700_000_000,
+            uploaded_at,
+            available_until,
+            last_verified_at,
+            repair_attempts: 0,
+            delete_attempts: 0,
+            next_retry_at,
+            condemn_reason: None,
+        }
+    }
+
+    #[test]
+    fn repair_check_due_at_jitters_across_blobs_anchors_and_seeds() {
+        let base = RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS;
+        assert_eq!(base, 7 * 24 * 60 * 60);
+        let seed_a = [0x11u8; 16];
+        let seed_b = [0x22u8; 16];
+        let t0 = 1_700_000_000;
+
+        let mut distinct_offsets = HashSet::new();
+        for sha in 0u8..16 {
+            let meta = sample_meta(
+                sha,
+                Some(t0),
+                None,
+                Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
+                None,
+            );
+            let due = repair_check_due_at(&meta, base, &seed_a);
+            assert!(due >= t0 + base && due <= t0 + base * 2);
+            distinct_offsets.insert(due - t0);
+        }
+        assert!(
+            distinct_offsets.len() > 8,
+            "blobs uploaded together must spread across jitter window"
+        );
+
+        let meta = sample_meta(
+            0x5a,
+            Some(t0),
+            None,
+            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
+            None,
+        );
+        let due_a = repair_check_due_at(&meta, base, &seed_a);
+        let due_b = repair_check_due_at(&meta, base, &seed_b);
+        assert_ne!(
+            due_a, due_b,
+            "distinct account store_epoch seeds must produce distinct schedules"
+        );
+
+        let after_first = sample_meta(
+            0x5a,
+            Some(t0),
+            Some(due_a),
+            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
+            None,
+        );
+        let due_second = repair_check_due_at(&after_first, base, &seed_a);
+        assert!(due_second >= due_a + base && due_second <= due_a + base * 2);
+        assert_ne!(
+            due_a - t0,
+            due_second - due_a,
+            "consecutive probes must re-jitter rather than repeating a fixed period"
+        );
+
+        // Retry backoff cannot fire earlier than `check_due`, and checks at/past `available_until` return `None`.
+        let with_retry = sample_meta(
+            0x5a,
+            Some(t0),
+            None,
+            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
+            Some(due_a + 300),
+        );
+        assert_eq!(
+            next_blob_repair_due_at(&with_retry, base, &seed_a),
+            Some(due_a + 300)
+        );
+        let near_deadline = sample_meta(
+            0x5a,
+            Some(t0),
+            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS - 100),
+            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
+            None,
+        );
+        assert_eq!(next_blob_repair_due_at(&near_deadline, base, &seed_a), None);
+
+        // Zero interval override runs immediately before verification, then waits 1s.
+        assert_eq!(repair_check_due_at(&meta, 0, &seed_a), 0);
+        assert_eq!(repair_check_due_at(&after_first, 0, &seed_a), due_a + 1);
     }
 }

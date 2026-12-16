@@ -3055,7 +3055,10 @@ impl<S: StorageProvider> Engine<S> {
             group_id,
             tree_key,
             consumed_key_package_ref,
-            reinit_predecessor: reinit.map(|reinit| reinit.predecessor.clone()),
+            reinit_predecessor: reinit.as_ref().map(|reinit| reinit.predecessor.clone()),
+            reinit_predecessor_blob_endpoints: reinit
+                .map(|reinit| reinit.predecessor_blob_endpoints)
+                .unwrap_or_default(),
             unverified_group_name,
             unverified_group_description,
         })
@@ -3362,6 +3365,10 @@ impl<S: StorageProvider> Engine<S> {
                             ));
                         }
                     };
+                    let predecessor_blob_endpoints =
+                        crate::reinit::reinit_tombstone_encrypted_media_v2_blossom_endpoints(
+                            &tombstone,
+                        );
                     self.inspect_processed_welcome_for_ratchet_tree_fetch(
                         storage,
                         join_builder.processed_welcome(),
@@ -3372,6 +3379,7 @@ impl<S: StorageProvider> Engine<S> {
                         Some(ReInitWelcomeTarget {
                             predecessor: &psk_old_group_id,
                             successor: &tombstone.new_group_id,
+                            predecessor_blob_endpoints,
                         }),
                         inspect_at,
                     )
@@ -5229,6 +5237,11 @@ pub enum RatchetTreeFetchInspection {
         consumed_key_package_ref: Vec<u8>,
         /// The group a `ReInit` Welcome succeeds; `None` for any other Welcome.
         reinit_predecessor: Option<GroupId>,
+        /// Authenticated `encrypted-media.v2` `blossom-v1` `default_blob_endpoints`
+        /// preserved on the `ReInit` predecessor's settled tombstone; empty for
+        /// non-`ReInit` Welcomes or predecessors without `encrypted-media.v2`
+        /// (`marmot-protocol/mdk#4432`).
+        reinit_predecessor_blob_endpoints: Vec<String>,
         /// Unverified group name decoded from `GroupContext`'s `marmot.group.profile.v1`
         /// before the ratchet tree is fetched and MLS-authenticated.
         unverified_group_name: Option<String>,
@@ -5245,11 +5258,13 @@ pub enum RatchetTreeFetchInspection {
     Rejected(EngineError),
 }
 
-/// The group a `ReInit` Welcome succeeds and the successor id its tombstone
-/// expects.
+/// The group a `ReInit` Welcome succeeds, the successor id its tombstone
+/// expects, and its authenticated predecessor `encrypted-media.v2` Blossom
+/// endpoints.
 struct ReInitWelcomeTarget<'a> {
     predecessor: &'a GroupId,
     successor: &'a GroupId,
+    predecessor_blob_endpoints: Vec<String>,
 }
 
 struct ReadOnlyWelcomeInspectProvider<'a> {

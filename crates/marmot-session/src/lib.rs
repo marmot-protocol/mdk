@@ -63,7 +63,10 @@ pub use session::{AccountDeviceSession, IngestEffects};
 // Engine items the session's API exposes, re-exported so hosts need not name
 // the engine (mdk#2602).
 pub use cgka_engine::engine::preferred_ciphersuite_ids;
-pub use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+pub use cgka_engine::reinit::{
+    KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST,
+    reinit_tombstone_encrypted_media_v2_blossom_endpoints,
+};
 pub use cgka_engine::{is_post_quantum_ciphersuite_id, known_secondary_ciphersuite_ids};
 pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{

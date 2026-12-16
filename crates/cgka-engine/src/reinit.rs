@@ -33,10 +33,11 @@ use tls_codec::{Deserialize as _, Serialize as _};
 use cgka_traits::MarmotAppEvent;
 use cgka_traits::app_components::{
     ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-    APP_COMPONENTS_COMPONENT_ID, AppComponentSet, DEVICE_ROSTER_COMPONENT_ID,
-    GROUP_REINIT_COMPONENT_ID, GroupReInitOriginV1, NOSTR_ROUTING_COMPONENT_ID,
-    NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, NostrRoutingV1, REINIT_MAX_OFFER_LIFETIME_SECS,
-    REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS, ReInitLeafProofContentV1, ReInitLeafProofV1,
+    APP_COMPONENTS_COMPONENT_ID, AppComponentSet, BLOSSOM_LOCATOR_KIND_V1,
+    DEVICE_ROSTER_COMPONENT_ID, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, GROUP_REINIT_COMPONENT_ID,
+    GroupReInitOriginV1, NOSTR_ROUTING_COMPONENT_ID, NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+    NostrRoutingV1, REINIT_MAX_OFFER_LIFETIME_SECS, REINIT_MIN_OFFER_REMAINING_LIFETIME_SECS,
+    ReInitLeafProofContentV1, ReInitLeafProofV1, decode_encrypted_media_policy_v2,
     decode_group_reinit_origin_v1, decode_nostr_routing_v1, decode_quic_varint,
     decode_reinit_leaf_proof_v1, encode_components_list, encode_group_reinit_origin_v1,
     encode_nostr_routing_v1, encode_quic_varint, encode_reinit_leaf_proof_v1,
@@ -1594,6 +1595,47 @@ pub(crate) fn validate_inbound_reinit_request_event(
         ));
     }
     Ok(req)
+}
+
+/// Extract the predecessor group's already-authenticated `encrypted-media.v2`
+/// `blossom-v1` `default_blob_endpoints` preserved in a settled
+/// [`ReInitTombstone`]'s `new_extensions_tls` (`marmot-protocol/mdk#4432`).
+///
+/// Phase 1 validation (`validate_reinit_proposal_against_parent`) guarantees
+/// carried components such as `0x800b` (`GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID`)
+/// in `new_extensions_tls` match `G_old`'s authenticated `GroupContext`
+/// byte-for-byte. Fails closed to an empty list if `new_extensions_tls` is
+/// absent/undecodable or carries no valid `encrypted-media.v2` Blossom policy.
+pub fn reinit_tombstone_encrypted_media_v2_blossom_endpoints(
+    tombstone: &ReInitTombstone,
+) -> Vec<String> {
+    let Ok(extensions) = Extensions::<openmls::prelude::GroupContext>::tls_deserialize_exact(
+        &tombstone.new_extensions_tls,
+    ) else {
+        return Vec::new();
+    };
+    let Some(bytes) = crate::app_components::app_component_bytes_of_extensions(
+        &extensions,
+        GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(policy) = decode_encrypted_media_policy_v2(bytes) else {
+        return Vec::new();
+    };
+    if !policy
+        .allowed_locator_kinds
+        .iter()
+        .any(|kind| kind == BLOSSOM_LOCATOR_KIND_V1)
+    {
+        return Vec::new();
+    }
+    policy
+        .default_blob_endpoints
+        .into_iter()
+        .filter(|endpoint| endpoint.locator_kind == BLOSSOM_LOCATOR_KIND_V1)
+        .map(|endpoint| endpoint.base_url)
+        .collect()
 }
 
 /// Verify Epoch-1 `G_new` tree `GroupInfo.signer` and 1-to-1 leaf continuity / `ReInitLeafProofV1`
@@ -4410,5 +4452,94 @@ mod tests {
         assert!(!is_allowed_reinit_upgrade(cs0020, cs0020));
         assert!(!is_allowed_reinit_upgrade(cs0001, cs0002));
         assert!(!is_allowed_reinit_upgrade(cs0020, cs0002));
+    }
+
+    #[test]
+    fn reinit_tombstone_extracts_authenticated_encrypted_media_v2_blossom_endpoints() {
+        use cgka_traits::app_components::{
+            BlobStoreEndpointV2, ENCRYPTED_MEDIA_FORMAT_V2, EncryptedMediaPolicyV2,
+            encode_encrypted_media_policy_v2,
+        };
+        use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension};
+
+        let make_tombstone = |new_extensions_tls: Vec<u8>| ReInitTombstone {
+            old_group_epoch: EpochId(3),
+            old_ciphersuite: 0x0001,
+            new_group_id: GroupId::new(vec![0x22; 16]),
+            new_version: 1,
+            new_ciphersuite: 0x0020,
+            new_extensions_tls,
+            primary_creator: MemberId::new(vec![0xaa; 32]),
+            old_creator_leaf_index: 0,
+            primary_creator_signature_key: vec![0xbb; 32],
+            local_was_committer_leaf: false,
+            old_leaf_keys: Vec::new(),
+            former_members: Vec::new(),
+            origin_commit_id: None,
+            commit_digest: [0u8; 32],
+            openmls_reinit_info: None,
+            resumption_psk_erased: false,
+            staged_creator_offers: None,
+            settled_at: 100,
+            abandonment_deadline: 200,
+            dismissed: false,
+            announced: false,
+            accepted_reinit_welcomes: Vec::new(),
+        };
+
+        assert!(
+            reinit_tombstone_encrypted_media_v2_blossom_endpoints(&make_tombstone(Vec::new()))
+                .is_empty()
+        );
+        assert!(
+            reinit_tombstone_encrypted_media_v2_blossom_endpoints(&make_tombstone(vec![0xff; 8]))
+                .is_empty()
+        );
+
+        let empty_exts = Extensions::<openmls::prelude::GroupContext>::empty()
+            .tls_serialize_detached()
+            .unwrap();
+        assert!(
+            reinit_tombstone_encrypted_media_v2_blossom_endpoints(&make_tombstone(empty_exts))
+                .is_empty()
+        );
+
+        let policy = EncryptedMediaPolicyV2::new(
+            ENCRYPTED_MEDIA_FORMAT_V2.to_owned(),
+            vec![BLOSSOM_LOCATOR_KIND_V1.to_owned(), "other-v1".to_owned()],
+            [
+                BlobStoreEndpointV2 {
+                    locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                    base_url: "https://media-a.example/".to_owned(),
+                },
+                BlobStoreEndpointV2 {
+                    locator_kind: "other-v1".to_owned(),
+                    base_url: "https://other.example/".to_owned(),
+                },
+                BlobStoreEndpointV2 {
+                    locator_kind: BLOSSOM_LOCATOR_KIND_V1.to_owned(),
+                    base_url: "https://media-b.example/sub/".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+        let mut dict = AppDataDictionary::new();
+        dict.insert(
+            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            encode_encrypted_media_policy_v2(&policy).unwrap(),
+        );
+        let exts = Extensions::<openmls::prelude::GroupContext>::single(
+            Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict)),
+        )
+        .unwrap()
+        .tls_serialize_detached()
+        .unwrap();
+        assert_eq!(
+            reinit_tombstone_encrypted_media_v2_blossom_endpoints(&make_tombstone(exts)),
+            vec![
+                "https://media-a.example/".to_owned(),
+                "https://media-b.example/sub/".to_owned(),
+            ]
+        );
     }
 }
