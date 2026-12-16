@@ -66,8 +66,8 @@ pub(crate) use blossom::{
 };
 pub use group_image::{MAX_GROUP_IMAGE_BYTES, MAX_GROUP_IMAGE_DIMENSION, MAX_GROUP_IMAGE_PIXELS};
 pub(crate) use group_image::{
-    fetch_group_image_with_transport, prepare_group_image_upload, upload_group_image,
-    upload_prepared_group_image,
+    decrypt_group_image_blob, fetch_group_image_with_transport, prepare_group_image_upload,
+    upload_group_image, upload_prepared_group_image,
 };
 pub(crate) use host_safety::is_loopback_http_endpoint;
 

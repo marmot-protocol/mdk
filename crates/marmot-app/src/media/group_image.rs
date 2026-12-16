@@ -251,16 +251,13 @@ pub(crate) async fn upload_prepared_group_image(
     Ok(())
 }
 
-/// Fetch a group avatar's ciphertext from Blossom (addressed by `image_hash_hex`)
-/// and decrypt it with the in-band content key + nonce.
-pub(crate) async fn fetch_group_image_with_transport(
+fn decrypt_group_image_ciphertext(
+    encrypted: &[u8],
     image_hash_hex: &str,
     image_key_hex: &str,
     image_nonce_hex: &str,
     media_type: &str,
-    server: &str,
-    transport: &BlossomHttpTransport,
-) -> Result<Vec<u8>, AppError> {
+) -> Result<(Zeroizing<Vec<u8>>, String), AppError> {
     let media_type = canonical_group_image_media_type(media_type)?;
     let content_key: Zeroizing<[u8; 32]> = Zeroizing::new(
         Zeroizing::new(hex::decode(image_key_hex)?)
@@ -273,6 +270,56 @@ pub(crate) async fn fetch_group_image_with_transport(
     let nonce: [u8; 12] = hex::decode(image_nonce_hex)?.try_into().map_err(|_| {
         AppError::InvalidEncryptedMedia("group image nonce must be 12 bytes".into())
     })?;
+    let actual_hash = hex::encode(Sha256::digest(encrypted));
+    if actual_hash != image_hash_hex.to_ascii_lowercase() {
+        return Err(AppError::InvalidEncryptedMedia(
+            "group image blob hash does not match component".into(),
+        ));
+    }
+    let aad = group_image_aad(&media_type);
+    let cipher = ChaCha20Poly1305::new_from_slice(content_key.as_ref())
+        .map_err(|_| AppError::InvalidEncryptedMedia("invalid group image key length".into()))?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: encrypted,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| AppError::InvalidEncryptedMedia("group image decryption failed".into()))?;
+    Ok((Zeroizing::new(plaintext), media_type))
+}
+
+/// Decrypt a locally staged group image ciphertext using its stored component
+/// metadata, returning `(plaintext, canonical_media_type)`.
+pub(crate) fn decrypt_group_image_blob(
+    encrypted: &[u8],
+    input: &AppGroupImageInput,
+) -> Result<(Zeroizing<Vec<u8>>, String), AppError> {
+    let media_type = input.media_type.as_deref().ok_or_else(|| {
+        AppError::InvalidEncryptedMedia("prepared group image media type is missing".into())
+    })?;
+    decrypt_group_image_ciphertext(
+        encrypted,
+        &input.image_hash_hex,
+        &input.image_key_hex,
+        &input.image_nonce_hex,
+        media_type,
+    )
+}
+
+/// Fetch a group avatar's ciphertext from Blossom (addressed by `image_hash_hex`)
+/// and decrypt it with the in-band content key + nonce.
+pub(crate) async fn fetch_group_image_with_transport(
+    image_hash_hex: &str,
+    image_key_hex: &str,
+    image_nonce_hex: &str,
+    media_type: &str,
+    server: &str,
+    transport: &BlossomHttpTransport,
+) -> Result<Vec<u8>, AppError> {
+    let media_type = canonical_group_image_media_type(media_type)?;
     let url = blossom_blob_url(server, &image_hash_hex.to_ascii_lowercase());
     // Group images are content-addressed over the deployment's group-image server
     // and are not part of the loopback-blob-endpoint dev/test path, so loopback
@@ -285,24 +332,14 @@ pub(crate) async fn fetch_group_image_with_transport(
         MAX_GROUP_IMAGE_BYTES as u64 + 16,
     )
     .await?;
-    let actual_hash = hex::encode(Sha256::digest(&encrypted));
-    if actual_hash != image_hash_hex.to_ascii_lowercase() {
-        return Err(AppError::InvalidEncryptedMedia(
-            "group image blob hash does not match component".into(),
-        ));
-    }
-    let aad = group_image_aad(&media_type);
-    let cipher = ChaCha20Poly1305::new_from_slice(content_key.as_ref())
-        .map_err(|_| AppError::InvalidEncryptedMedia("invalid group image key length".into()))?;
-    cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &encrypted,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| AppError::InvalidEncryptedMedia("group image decryption failed".into()))
+    let (mut plaintext, _) = decrypt_group_image_ciphertext(
+        &encrypted,
+        image_hash_hex,
+        image_key_hex,
+        image_nonce_hex,
+        &media_type,
+    )?;
+    Ok(std::mem::take(&mut *plaintext))
 }
 
 #[cfg(test)]

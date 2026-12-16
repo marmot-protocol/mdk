@@ -2751,10 +2751,8 @@ impl AppClient {
         server: Option<String>,
         allow_loopback_http: bool,
     ) -> Result<PreparedGroupImageUploadStart, AppError> {
-        let record = self
-            .app
-            .account_storage(&self.state.label)?
-            .app_storage()
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let record = storage
             .prepared_group_image_upload(upload_id)?
             .ok_or_else(|| {
                 AppError::InvalidEncryptedMedia("prepared group image upload was not found".into())
@@ -2767,16 +2765,66 @@ impl AppClient {
                 prepared_group_image_status(&record.status()),
             ));
         }
-        let mut input = AppGroupImageInput::from_component_bytes(&record.component_data)
-            .ok_or_else(|| {
+        let input =
+            AppGroupImageInput::from_component_bytes(&record.component_data).ok_or_else(|| {
                 AppError::InvalidEncryptedMedia("prepared group image component is invalid".into())
             })?;
-        let encrypted_blob = record.encrypted_blob.ok_or_else(|| {
+        let mut encrypted_blob = record.encrypted_blob.ok_or_else(|| {
             AppError::InvalidEncryptedMedia("prepared group image ciphertext is missing".into())
         })?;
-        let upload_secret = Zeroizing::new(record.upload_secret.ok_or_else(|| {
+        let mut upload_secret = Zeroizing::new(record.upload_secret.ok_or_else(|| {
             AppError::InvalidEncryptedMedia("prepared group image upload key is missing".into())
         })?);
+        let mut image_hash_hex = input.image_hash_hex.clone();
+        // Pre-upgrade staged rows may hold ciphertext produced before outbound
+        // image metadata stripping existed. Decrypt and verify before uploading:
+        // already-clean rows take the zero-write fast path, while unstripped
+        // rows are re-encrypted with fresh key material and atomically replaced.
+        let (plaintext, media_type) =
+            crate::media::decrypt_group_image_blob(&encrypted_blob, &input)?;
+        match crate::media::image_sanitize::sanitize_image_bytes(&plaintext)
+            .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?
+        {
+            std::borrow::Cow::Borrowed(_) => {}
+            std::borrow::Cow::Owned(cleaned) => {
+                let prepared = prepare_group_image_upload(&cleaned, &media_type)?;
+                let new_hash_hex = prepared.input.image_hash_hex.clone();
+                let component = AppGroupImageComponent::new(prepared.input);
+                let component_data = hex::decode(&component.data_hex)?;
+                let replaced = storage.replace_pending_prepared_group_image_payload(
+                    upload_id,
+                    &component_data,
+                    &prepared.encrypted_blob,
+                    &prepared.upload_secret,
+                    unix_now_seconds(),
+                )?;
+                if !replaced {
+                    let current =
+                        storage
+                            .prepared_group_image_upload(upload_id)?
+                            .ok_or_else(|| {
+                                AppError::InvalidEncryptedMedia(
+                                    "prepared group image upload was not found".into(),
+                                )
+                            })?;
+                    if matches!(
+                        current.state,
+                        PreparedGroupImageUploadState::Uploaded
+                            | PreparedGroupImageUploadState::Consumed
+                    ) {
+                        return Ok(PreparedGroupImageUploadStart::Complete(
+                            prepared_group_image_status(&current.status()),
+                        ));
+                    }
+                    return Err(AppError::InvalidEncryptedMedia(
+                        "prepared group image upload changed during sanitization".into(),
+                    ));
+                }
+                image_hash_hex = new_hash_hex;
+                encrypted_blob = prepared.encrypted_blob;
+                upload_secret = prepared.upload_secret;
+            }
+        }
         let server = self
             .app
             .deployment()
@@ -2784,7 +2832,7 @@ impl AppClient {
         Ok(PreparedGroupImageUploadStart::Http(
             PreparedGroupImageUploadHttp {
                 encrypted_blob,
-                image_hash_hex: std::mem::take(&mut input.image_hash_hex),
+                image_hash_hex,
                 upload_secret,
                 server,
                 allow_loopback_http,
