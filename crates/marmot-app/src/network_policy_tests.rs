@@ -1022,9 +1022,7 @@ fn run_in(process: &std::sync::Arc<marmot_account::android_keyring_model::Androi
 /// file fresh, reuses A for its save, and a fresh process opens the result.
 #[test]
 fn a_process_started_before_the_key_reuses_it() {
-    use marmot_account::android_keyring_model::{
-        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
-    };
+    use marmot_account::android_keyring_model::{AndroidKeyringDisk, AndroidKeyringProcess};
     const TEST: &str = "network_policy_tests::a_process_started_before_the_key_reuses_it";
     let Some((_, root)) = step() else {
         let dir = tempfile::tempdir().unwrap();
@@ -1034,15 +1032,15 @@ fn a_process_started_before_the_key_reuses_it() {
     let service = "mdk-test-network-policy-stale";
     let disk = AndroidKeyringDisk::new();
     // Started before any key exists, and still running later.
-    let stale = AndroidKeyringProcess::start(&disk, CommitFailure::Ignored);
-    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    let stale = AndroidKeyringProcess::start(&disk);
+    run_in(&AndroidKeyringProcess::start(&disk));
     set_network_policy(&root, service, &authenticated("first")).unwrap();
     let first = key_ref(&root);
 
     run_in(&stale);
     set_network_policy(&root, service, &authenticated("second")).unwrap();
 
-    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    run_in(&AndroidKeyringProcess::start(&disk));
     assert_eq!(key_ref(&root), first);
     assert_eq!(
         load_network_policy(&root).unwrap(),
@@ -1056,9 +1054,7 @@ fn a_process_started_before_the_key_reuses_it() {
 /// it and finishes, and the root opens afterwards.
 #[test]
 fn a_keyring_refusing_the_key_delete_still_finishes_the_reset() {
-    use marmot_account::android_keyring_model::{
-        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
-    };
+    use marmot_account::android_keyring_model::{AndroidKeyringDisk, AndroidKeyringProcess};
     const TEST: &str =
         "network_policy_tests::a_keyring_refusing_the_key_delete_still_finishes_the_reset";
     let Some((step, root)) = step() else {
@@ -1076,10 +1072,7 @@ fn a_keyring_refusing_the_key_delete_still_finishes_the_reset() {
         return;
     }
     let disk = AndroidKeyringDisk::new();
-    run_in(&AndroidKeyringProcess::start(
-        &disk,
-        CommitFailure::Reported,
-    ));
+    run_in(&AndroidKeyringProcess::start(&disk));
     set_network_policy(&root, SERVICE, &authenticated("user")).unwrap();
     let account = root.join("accounts").join("account");
     fs_private::create_dir_all_private(&account).unwrap();
@@ -1096,9 +1089,7 @@ fn a_keyring_refusing_the_key_delete_still_finishes_the_reset() {
 
 #[test]
 fn a_stale_android_reset_leaves_another_roots_key_readable() {
-    use marmot_account::android_keyring_model::{
-        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
-    };
+    use marmot_account::android_keyring_model::{AndroidKeyringDisk, AndroidKeyringProcess};
     const TEST: &str =
         "network_policy_tests::a_stale_android_reset_leaves_another_roots_key_readable";
     let Some((_, parent)) = step() else {
@@ -1109,106 +1100,62 @@ fn a_stale_android_reset_leaves_another_roots_key_readable() {
     let a = parent.join("a");
     let b = parent.join("b");
     let disk = AndroidKeyringDisk::new();
-    let stale = AndroidKeyringProcess::start(&disk, CommitFailure::Ignored);
-    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    let stale = AndroidKeyringProcess::start(&disk);
+    run_in(&AndroidKeyringProcess::start(&disk));
     set_network_policy(&a, SERVICE, &authenticated("alice")).unwrap();
     set_network_policy(&b, SERVICE, &authenticated("bob")).unwrap();
 
     run_in(&stale);
     assert_eq!(
         reset_local_root(&a).unwrap(),
-        NetworkPolicyKeyForget::RemovalUnconfirmed
+        NetworkPolicyKeyForget::Removed
     );
-    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    run_in(&AndroidKeyringProcess::start(&disk));
     assert_eq!(load_network_policy(&b).unwrap(), Some(authenticated("bob")));
 }
 
-/// The pinned Android backend reports success for a write or delete whose
-/// disk commit failed, and nothing MDK sees tells the two apart. A first
-/// authenticated save therefore returns even though its key never reached
-/// disk; the next process fails to load it, closed, until the root is reset.
-/// A reset there reports its deletion as unconfirmed.
+/// A first authenticated save whose key write fails to reach disk returns an
+/// error and leaves the root on its previous policy, in this process and the
+/// next. A retry once the disk accepts writes succeeds without a reset, even
+/// from the process whose in-memory keyring copy kept the failed key.
 #[test]
-fn the_pinned_android_backend_confirms_keys_only_by_a_later_load() {
-    use marmot_account::android_keyring_model::{
-        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
-    };
+fn a_failed_first_key_write_keeps_the_previous_policy_until_a_retry() {
+    use marmot_account::android_keyring_model::{AndroidKeyringDisk, AndroidKeyringProcess};
     const TEST: &str =
-        "network_policy_tests::the_pinned_android_backend_confirms_keys_only_by_a_later_load";
+        "network_policy_tests::a_failed_first_key_write_keeps_the_previous_policy_until_a_retry";
     let Some((_, root)) = step() else {
         let dir = tempfile::tempdir().unwrap();
         run_step(TEST, "run", dir.path());
         return;
     };
-    let service = "mdk-test-network-policy-pinned";
+    let service = "mdk-test-network-policy-first-write";
     let disk = AndroidKeyringDisk::new();
-    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
+    let failed = AndroidKeyringProcess::start(&disk);
+    run_in(&failed);
+    set_network_policy(&root, service, &NetworkPolicy::Off).unwrap();
+
     disk.fail_commits_after(0);
+    assert!(matches!(
+        set_network_policy(&root, service, &authenticated("user")),
+        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+    ));
     assert_eq!(
-        set_network_policy(&root, service, &authenticated("user")).unwrap(),
-        NetworkPolicySave::Installed
+        load_network_policy(&root).unwrap(),
+        Some(NetworkPolicy::Off)
     );
+    run_in(&AndroidKeyringProcess::start(&disk));
+    assert_eq!(
+        load_network_policy(&root).unwrap(),
+        Some(NetworkPolicy::Off)
+    );
+
     disk.heal();
-
-    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
-    assert!(matches!(
-        load_network_policy(&root),
-        Err(crate::AppError::NetworkPolicyUnavailable { .. })
-    ));
-
-    // Once the key is on disk, a reset deletes it but cannot confirm that.
-    reset_local_root(&root).unwrap();
+    run_in(&failed);
     set_network_policy(&root, service, &authenticated("user")).unwrap();
-    let key = key_ref(&root);
+    run_in(&AndroidKeyringProcess::start(&disk));
     assert_eq!(
-        reset_local_root(&root).unwrap(),
-        NetworkPolicyKeyForget::RemovalUnconfirmed
-    );
-    run_in(&AndroidKeyringProcess::start(&disk, CommitFailure::Ignored));
-    assert!(
-        marmot_account::NetworkPolicyKeyStore::new(service)
-            .unwrap()
-            .read(&key.key_id)
-            .unwrap()
-            .is_none()
-    );
-}
-
-/// A backend that reports a failed disk commit fails the first authenticated
-/// save, which then records neither a key nor a policy, even though the
-/// process's in-memory keyring already holds the new key.
-#[test]
-fn a_reported_keyring_commit_failure_fails_the_save() {
-    use marmot_account::android_keyring_model::{
-        AndroidKeyringDisk, AndroidKeyringProcess, CommitFailure,
-    };
-    const TEST: &str = "network_policy_tests::a_reported_keyring_commit_failure_fails_the_save";
-    let Some((_, root)) = step() else {
-        let dir = tempfile::tempdir().unwrap();
-        run_step(TEST, "run", dir.path());
-        return;
-    };
-    let disk = AndroidKeyringDisk::new();
-    run_in(&AndroidKeyringProcess::start(
-        &disk,
-        CommitFailure::Reported,
-    ));
-    disk.fail_commits_after(0);
-    assert!(matches!(
-        set_network_policy(
-            &root,
-            "mdk-test-network-policy-reported",
-            &authenticated("user")
-        ),
-        Err(crate::AppError::NetworkPolicyUnavailable { .. })
-    ));
-    assert_eq!(proxy::installed_network_policy(), None);
-    assert_eq!(
-        stored(&root).network_policy_snapshot().unwrap(),
-        storage_sqlite::NetworkPolicySnapshot {
-            saved: None,
-            key: None,
-        }
+        load_network_policy(&root).unwrap(),
+        Some(authenticated("user"))
     );
 }
 

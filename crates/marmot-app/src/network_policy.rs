@@ -166,10 +166,8 @@ pub enum NetworkPolicySave {
 /// credential; later saves reuse the recorded key and write no keyring entry.
 /// A recorded key this process cannot read fails the save closed, like a
 /// load: it is never replaced, and resetting the root is the way forward.
-///
-/// Where the keyring backend cannot confirm that a write reached storage
-/// (Android), a first authenticated save is confirmed only when a later
-/// process loads it; one that did not persist fails that load closed.
+/// A first key write the keyring reports as failed records nothing and keeps
+/// the previous saved policy; retrying the save does not need a reset.
 ///
 /// Use this before a client is open on `root`: it takes the root's runtime
 /// lease for the save and refuses while a client holds it. With a client
@@ -477,11 +475,6 @@ pub enum NetworkPolicyKeyForget {
     NoKey,
     /// The key was deleted and no longer reads back.
     Removed,
-    /// The keyring accepted the deletion and no longer returns the key, but
-    /// its backend does not confirm that the deletion reached storage
-    /// (Android). The key may still load after a restart; it protects only
-    /// credentials the reset wiped.
-    RemovalUnconfirmed,
     /// The shared store could not be read, so the key, if any, could not be
     /// named. The files were wiped, but a keyring entry may remain.
     StoreUnreadable(String),
@@ -514,11 +507,6 @@ const RESET_MARKER_FILE: &str = ".marmot-reset-in-progress";
 /// marker outlives the files it guards. Where directory sync is unavailable
 /// (outside Unix) the marker still guards against an interrupted process, but
 /// not against a system crash reordering those removals.
-///
-/// Keyring confirmation reads this process's view. Android caches that view
-/// per process, so a wrapping key written by a different process may remain,
-/// and its backend never confirms a deletion reached storage
-/// ([`NetworkPolicyKeyForget::RemovalUnconfirmed`]).
 pub fn reset_local_root(root: impl AsRef<Path>) -> Result<NetworkPolicyKeyForget, AppError> {
     let root = std::path::absolute(root.as_ref())?;
     #[cfg(not(unix))]
@@ -624,19 +612,14 @@ fn forget_network_policy_key(root: &Path) -> Result<NetworkPolicyKeyForget, AppE
         Ok(None) => return Ok(NetworkPolicyKeyForget::NoKey),
         Err(error) => return Ok(NetworkPolicyKeyForget::StoreUnreadable(error.to_string())),
     };
-    let deleted = NetworkPolicyKeyStore::new(&key_ref.service)
-        .and_then(|keys| keys.delete(&key_ref.key_id).map(|()| keys));
-    let keys = match deleted {
-        Ok(keys) => keys,
-        Err(error) => return Ok(NetworkPolicyKeyForget::RemovalFailed(error.to_string())),
-    };
+    if let Err(error) =
+        NetworkPolicyKeyStore::new(&key_ref.service).and_then(|keys| keys.delete(&key_ref.key_id))
+    {
+        return Ok(NetworkPolicyKeyForget::RemovalFailed(error.to_string()));
+    }
     #[cfg(test)]
     interrupt_reset_at(std::ffi::OsStr::new(RESET_KEY_FORGOTTEN)).map_err(unavailable)?;
-    Ok(if keys.confirms_persistence() {
-        NetworkPolicyKeyForget::Removed
-    } else {
-        NetworkPolicyKeyForget::RemovalUnconfirmed
-    })
+    Ok(NetworkPolicyKeyForget::Removed)
 }
 
 fn select_policy(root: &Path) -> Result<(), AppError> {
