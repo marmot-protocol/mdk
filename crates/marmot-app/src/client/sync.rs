@@ -1096,8 +1096,13 @@ impl AppClient {
             return publish_result;
         }
         let mut finish = Some(finish);
+        let mut finalizer_error = None;
         if let Err(error) = self
-            .observe_native_membership_effects_with_finalizer(effects, &mut finish)
+            .observe_native_membership_effects_with_finalizer(
+                effects,
+                &mut finish,
+                &mut finalizer_error,
+            )
             .await
         {
             self.pending_runtime_group_subscription_refresh = true;
@@ -1107,6 +1112,9 @@ impl AppClient {
                 error_kind = error.privacy_safe_kind(),
                 "native membership projection deferred"
             );
+        }
+        if let Some(error) = finalizer_error {
+            return Err(error);
         }
         if let Some(finish) = finish {
             finish(self)?;
@@ -1124,14 +1132,20 @@ impl AppClient {
     ) -> Result<(), AppError> {
         type SyncFinalizer = fn(&mut AppClient) -> Result<(), AppError>;
         let mut none: Option<SyncFinalizer> = None;
-        self.observe_native_membership_effects_with_finalizer(effects, &mut none)
-            .await
+        let mut finalizer_error = None;
+        self.observe_native_membership_effects_with_finalizer(
+            effects,
+            &mut none,
+            &mut finalizer_error,
+        )
+        .await
     }
 
     async fn observe_native_membership_effects_with_finalizer<F>(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
         finish: &mut Option<F>,
+        finalizer_error: &mut Option<AppError>,
     ) -> Result<(), AppError>
     where
         F: FnOnce(&mut Self) -> Result<(), AppError>,
@@ -1181,11 +1195,14 @@ impl AppClient {
         // Queue the activity suffix behind native cleanup, before either phase
         // can suspend. Cancellation must not leave it owned by the command.
         self.queue_own_group_system_projection_updates(effects);
-        if self.pending_applied_effects_are_app_storage_only() {
-            let failures_before = self.retained_projection_failures;
+        let has_batched_work = !self.pending_applied_effects.is_empty()
+            || !effects.events.is_empty()
+            || finish.is_some();
+        if has_batched_work && self.pending_applied_effects_are_app_storage_only() {
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
             let mut deferred_finish = finish.take();
+            let mut routes_changed_in_tx = false;
             let tx_result = self.with_app_storage_tx(|this| {
                 if batch_pq_scan {
                     this.note_peer_pq_keys(effects);
@@ -1202,26 +1219,41 @@ impl AppClient {
                     &mut deferred_prunes,
                 )?;
                 let routes_changed = this.refresh_group_routes()?.routing_changed;
+                routes_changed_in_tx = routes_changed;
                 let needs_sync = routes_dirty || routes_changed || successors_added;
+                let mut inner_finalizer_error = None;
                 if !needs_sync {
                     if let Some(finish_fn) = deferred_finish.take() {
-                        finish_fn(this)?;
+                        // Isolate the command's local finalizer + checkpoint save in
+                        // a savepoint so a refresh failure rolls back only the
+                        // finalizer's SQLite writes while keeping the already-projected
+                        // own-activity timeline row committed and the dirty mirror ready
+                        // for retry.
+                        let storage = this.app.account_storage(&this.state.label)?.app_storage();
+                        if let Err(err) = storage.with_savepoint(|| {
+                            finish_fn(this)?;
+                            this.save_state_with_pending_local_group_deletion_frontier_clears()
+                        }) {
+                            inner_finalizer_error = Some(err);
+                        }
+                    } else {
+                        this.save_state_with_pending_local_group_deletion_frontier_clears()?;
                     }
-                    this.save_state_with_pending_local_group_deletion_frontier_clears()?;
                 }
-                Ok(needs_sync)
+                Ok((needs_sync, inner_finalizer_error))
             });
             match tx_result {
-                Ok(needs_sync) => {
+                Ok((needs_sync, inner_finalizer_error)) => {
                     for id in released_deliveries {
                         self.adapter.release_account_delivery(&id);
                     }
                     self.queue_retention_prune_groups(deferred_prunes);
                     self.drain_ready_settled_scrub_groups();
                     *finish = deferred_finish;
+                    *finalizer_error = inner_finalizer_error;
                     if needs_sync {
                         self.sync_runtime_groups().await?;
-                        if finish.is_none() {
+                        if finish.is_none() && finalizer_error.is_none() {
                             self.save_state_with_pending_local_group_deletion_frontier_clears()?;
                         }
                     }
@@ -1231,9 +1263,10 @@ impl AppClient {
                     if batch_pq_scan {
                         self.note_peer_pq_keys(effects);
                     }
-                    if self.retained_projection_failures == failures_before {
-                        self.note_retained_projection_failure(&error);
+                    if routes_changed_in_tx {
+                        self.pending_runtime_group_subscription_refresh = true;
                     }
+                    self.note_retained_projection_failure(&error);
                     *finish = deferred_finish;
                     return Err(error);
                 }
@@ -2821,7 +2854,13 @@ impl AppClient {
                 }
                 // `adopt_account_pq_seed` writes the updated PQ proof
                 // signer to `engine_storage` via `self.runtime`.
+                // `LocalGroupCopyTerminated` / `LocalGroupCopyRestored` preserve
+                // step-by-step partial membership persistence on mid-batch faults.
                 matches!(
+                    event,
+                    cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated { .. }
+                        | cgka_traits::engine::GroupEvent::LocalGroupCopyRestored { .. }
+                ) || matches!(
                     event,
                     cgka_traits::engine::GroupEvent::MessageReceived { payload, .. }
                         if cgka_traits::app_event::MarmotAppEvent::decode(payload)
@@ -4919,9 +4958,6 @@ impl AppClient {
         ) {
             client.nudge_sign_in_if_not_addressed();
         }
-        let source_released = client
-            .transport_receipts()?
-            .was_released(&source_message_id_hex);
         let queued = client.pending_applied_effects.len();
         let batch_pq_scan = client.pending_applied_effects_are_app_storage_only()
             && client.effects_are_app_storage_only(&effects.effects);
@@ -4940,6 +4976,18 @@ impl AppClient {
                 false,
             );
         }
+        // Retain committed effects before any fallible receipt/backfill sync
+        // so an early error leaves the batch queued for retry (preserving
+        // one-shot withdrawals and system rows) and still runs the PQ scan.
+        let source_released = match client.transport_receipts() {
+            Ok(receipts) => receipts.was_released(&source_message_id_hex),
+            Err(error) => {
+                if batch_pq_scan {
+                    client.note_peer_pq_keys(&effects.effects);
+                }
+                return Err(error);
+            }
+        };
         let publish_error = fail_if_publish_failed(&effects.effects).err();
         let must_stay_fetchable = effects.left_object_unpersisted || source_released;
         // Structural effects keep immediate cache ordering: terminal cleanup
@@ -5047,7 +5095,6 @@ impl AppClient {
         client.prepend_pending_applied_summary(summary);
         let write_inventory_now = !must_stay_fetchable && !defer_inventory;
         let routes_dirty = if client.pending_applied_effects_are_app_storage_only() {
-            let failures_before = client.retained_projection_failures;
             let summary_before = summary.clone();
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
@@ -5087,9 +5134,7 @@ impl AppClient {
                     for event_id in new_application_event_ack_candidates {
                         client.pending_application_event_acks.remove(&event_id);
                     }
-                    if client.retained_projection_failures == failures_before {
-                        client.note_retained_projection_failure(&error);
-                    }
+                    client.note_retained_projection_failure(&error);
                     return Err(error);
                 }
             }
@@ -5603,11 +5648,13 @@ impl AppClient {
             }
             return Err(error);
         }
-        if self.pending_applied_effects_are_app_storage_only() {
-            let failures_before = self.retained_projection_failures;
+        if (!self.pending_applied_effects.is_empty() || !effects.events.is_empty())
+            && self.pending_applied_effects_are_app_storage_only()
+        {
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
             let mut route_refresh_failed = false;
+            let mut routes_changed_in_tx = false;
             let tx_result = self.with_app_storage_tx(|this| {
                 if batch_pq_scan {
                     this.note_peer_pq_keys(effects);
@@ -5626,6 +5673,7 @@ impl AppClient {
                         return Err(error);
                     }
                 };
+                routes_changed_in_tx = routes_changed;
                 let needs_sync = routes_dirty || routes_changed;
                 if !needs_sync {
                     this.save_state_with_pending_local_group_deletion_frontier_clears()?;
@@ -5651,9 +5699,10 @@ impl AppClient {
                     if batch_pq_scan {
                         self.note_peer_pq_keys(effects);
                     }
-                    if route_refresh_failed {
+                    if route_refresh_failed || routes_changed_in_tx {
                         self.pending_runtime_group_subscription_refresh = true;
-                    } else if self.retained_projection_failures == failures_before {
+                    }
+                    if !route_refresh_failed {
                         self.note_retained_projection_failure(&error);
                     }
                     return Err(error);
@@ -9488,6 +9537,133 @@ mod tests {
                 .is_empty()
         );
         assert!(client.fail_next_released_backfill_reload);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ingest_delivery_receipt_reload_failure_retains_committed_effects_and_runs_pq_scan() {
+        use cgka_traits::storage::MessageStorage;
+        use cgka_traits::{EpochId, MessageId, MessageRecord, MessageState};
+
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        AccountHome::open(dir_a.path())
+            .create_account("alice")
+            .unwrap();
+        let bob_account = AccountHome::open(dir_b.path())
+            .create_account("bob")
+            .unwrap();
+        let app_a = MarmotApp::with_relay(dir_a.path(), "wss://receipt-fault.example")
+            .with_test_relay_client(relay.clone());
+        let app_b = MarmotApp::with_relay(dir_b.path(), "wss://receipt-fault.example")
+            .with_test_relay_client(relay.clone());
+        let mut alice = app_a.client("alice").await.unwrap();
+        let mut bob = app_b.client("bob").await.unwrap();
+        alice.publish_key_package().await.unwrap();
+        bob.publish_key_package().await.unwrap();
+
+        let before_events = relay.published_events.lock().unwrap().len();
+        let group_id = alice
+            .create_group("receipt-fault-join", &[bob_account.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("created");
+        let group_hex = hex::encode(group_id.as_slice());
+
+        // Find the published gift-wrapped Welcome event addressed to Bob and
+        // decode it through the adapter into a TransportDelivery.
+        let welcome_event = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(before_events)
+            .find(|event| event.kind == 1059)
+            .cloned()
+            .expect("published Welcome gift wrap");
+        let delivery = bob
+            .adapter
+            .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
+                endpoint: cgka_traits::TransportEndpoint("wss://receipt-fault.example".into()),
+                subscription_id: Some("receipt-fault-test".into()),
+                event: welcome_event,
+            })
+            .await
+            .unwrap()
+            .pop()
+            .expect("account inbox accepts Welcome gift wrap");
+
+        // Arm `fail_next_released_backfill_reload` before taking the initial
+        // admission receipt view (an empty reconcile leaves the flag armed),
+        // then enqueue a released receipt on an existing group so the
+        // post-ingest `client.transport_receipts()` call inside
+        // `ingest_delivery` fails.
+        let dummy_group = bob
+            .create_group("dummy-receipt-group", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("created dummy group");
+        bob.fail_next_released_backfill_reload = true;
+        let initial_receipts = bob.transport_receipts().unwrap();
+        let bob_storage = app_b.account_storage("bob").unwrap();
+        let raw = MessageRecord {
+            id: MessageId::new(vec![0xfc; 32]),
+            group_id: dummy_group,
+            epoch: EpochId(0),
+            state: MessageState::PeelDeferred,
+            payload: Vec::new(),
+            deferred_peel: None,
+        };
+        bob_storage.put_message(&raw).unwrap();
+        bob_storage.release_message_for_replay(&raw).unwrap();
+
+        let mut summary = SyncSummary::default();
+        let err = crate::AppClient::ingest_delivery(
+            initial_receipts,
+            &delivery,
+            &mut summary,
+            super::InventoryWrite::Immediate,
+        )
+        .await
+        .err();
+        assert!(
+            matches!(
+                err,
+                Some(crate::AppError::Storage(
+                    cgka_traits::storage::StorageError::Busy(_)
+                ))
+            ),
+            "expected injected receipt reload failure from ingest_delivery, got {err:?}"
+        );
+        assert_eq!(
+            bob.pending_applied_effects.len(),
+            1,
+            "committed GroupJoined effects must stay queued when transport_receipts() fails"
+        );
+        // Verify `note_peer_pq_keys` still ran despite the receipt error.
+        let dup_scan = bob_storage.execute_batch_for_test(&format!(
+            "INSERT INTO group_pq_key_scans (group_id_hex) VALUES ('{group_hex}');"
+        ));
+        assert!(
+            dup_scan.is_err(),
+            "note_peer_pq_keys must still populate group_pq_key_scans on receipt reload failure"
+        );
+
+        // Retry without re-delivering the Welcome: the retained batch must
+        // project the joined group cleanly.
+        bob.observe_drained_session_events(&Default::default())
+            .await
+            .unwrap();
+        assert!(bob.pending_applied_effects.is_empty());
+        assert_eq!(
+            bob.state
+                .groups
+                .get(&group_id)
+                .map(|group| group.profile.name.as_str()),
+            Some("receipt-fault-join")
+        );
     }
 
     /// The mixed case, observed through the production recovery seam: the

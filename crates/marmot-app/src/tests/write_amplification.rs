@@ -540,16 +540,15 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
 
     // 2. Let Alice rename the group, then fail Bob's batched rename projection
     //    inside `with_app_storage_tx` after `observe_event` mutates
-    //    `state.groups` to the new name.
+    //    `state.groups` to the new name. Install the trigger before `bob.sync()`
+    //    so whichever of `sync()` or `advance_convergence_after_runtime_sync()`
+    //    converges the commit hits the trigger deterministically.
     let mut bob = app_b_after_join.client("bob").await.unwrap();
     let _ = bob.sync().await.unwrap();
     alice
         .update_group_profile(&group_id, Some("renamed-after-rollback"), None)
         .await
         .unwrap();
-    let _ = bob.sync().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(5_200)).await;
-
     app_b_after_join
         .account_storage("bob")
         .unwrap()
@@ -559,7 +558,15 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
              BEGIN SELECT RAISE(ABORT, 'injected-rename-rollback'); END;",
         )
         .unwrap();
-    let failed_rename = bob.advance_convergence_after_runtime_sync(&group_id).await;
+    let failed_rename = match bob.sync().await {
+        Err(error) => Err(error),
+        Ok(_) => {
+            tokio::time::sleep(std::time::Duration::from_millis(5_200)).await;
+            bob.advance_convergence_after_runtime_sync(&group_id)
+                .await
+                .map(|_| ())
+        }
+    };
     assert!(
         failed_rename.is_err(),
         "injected trigger must fail batched rename projection: {failed_rename:?}"

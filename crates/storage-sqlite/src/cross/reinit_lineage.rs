@@ -163,7 +163,7 @@ impl SqliteAccountStorage {
         for edge in ordered {
             let result = self
                 .app_storage()
-                .with_write_tx(|conn| stitch_single_edge_tx(conn, &edge, stitched_at));
+                .with_immediate_tx(|conn| stitch_single_edge_tx(conn, &edge, stitched_at));
             match result {
                 Ok(Some(stitched)) => newly_stitched.push(stitched),
                 Ok(None) => {}

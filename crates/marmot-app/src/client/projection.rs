@@ -46,6 +46,7 @@ struct AppStorageTxSnapshot {
     pending_settled_scrub_groups: Vec<GroupId>,
     pending_retention_prune_groups: Vec<GroupId>,
     pending_reinit_stitch_after_commit: bool,
+    retained_projection_failures: u32,
     pending_projection_updates: Vec<crate::AppProjectionUpdate>,
     pending_applied_sync_summary: crate::SyncSummary,
     pending_runtime_group_subscription_refresh: bool,
@@ -70,6 +71,7 @@ impl AppStorageTxSnapshot {
             pending_settled_scrub_groups: client.pending_settled_scrub_groups.clone(),
             pending_retention_prune_groups: client.pending_retention_prune_groups.clone(),
             pending_reinit_stitch_after_commit: client.pending_reinit_stitch_after_commit,
+            retained_projection_failures: client.retained_projection_failures,
             pending_projection_updates: client.pending_projection_updates.clone(),
             pending_applied_sync_summary: client.pending_applied_sync_summary.clone(),
             pending_runtime_group_subscription_refresh: client
@@ -93,6 +95,7 @@ impl AppStorageTxSnapshot {
         client.pending_settled_scrub_groups = self.pending_settled_scrub_groups;
         client.pending_retention_prune_groups = self.pending_retention_prune_groups;
         client.pending_reinit_stitch_after_commit = self.pending_reinit_stitch_after_commit;
+        client.retained_projection_failures = self.retained_projection_failures;
         client.pending_projection_updates = self.pending_projection_updates;
         client.pending_applied_sync_summary = self.pending_applied_sync_summary;
         client.pending_runtime_group_subscription_refresh =

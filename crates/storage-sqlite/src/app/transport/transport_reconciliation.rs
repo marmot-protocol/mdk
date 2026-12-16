@@ -229,7 +229,7 @@ impl SqliteAppStorage {
                 "transport reconciliation retention floor exceeds SQLite range".to_owned(),
             )
         })?;
-        self.with_write_tx(|tx| {
+        self.with_immediate_tx(|tx| {
             let mut active_route: Option<&TransportReconciliationRoute> = None;
             let mut inventory_since = 0;
             let mut inserted = false;
@@ -323,7 +323,7 @@ impl SqliteAppStorage {
             )
         })?;
         let (route_kind, route_id) = route.storage_key();
-        self.with_write_tx(|tx| {
+        self.with_immediate_tx(|tx| {
             let inventory_since = route_state_floor_tx(tx, route_kind, route_id, configured_floor)?;
             compact_route_tx(tx, route_kind, route_id)?;
             let inventory_since = tx
