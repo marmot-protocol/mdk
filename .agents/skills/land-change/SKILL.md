@@ -105,9 +105,9 @@ rewritten after review.
   If you cannot write a correct failing test, stop and tell the user.
 - **Every test you add or change passes the `test-audit` gate**: name the
   contract and the regression, at the cheapest layer that runs real code.
-- **Keep it surgical and small.** Touch only what the change needs: reuse
-  what exists, no speculative features or abstractions, no drive-by
-  refactors, and a deleted line is as good as an added one.
+- **Keep the change scoped.** Follow the [design rules](../../../AGENTS.md#design-rules)
+  when removing code or redesigning. Keep unrelated code and speculative
+  features or abstractions out of the change.
 
 Commit when it works.
 

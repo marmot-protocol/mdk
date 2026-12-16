@@ -53,6 +53,16 @@ before adding behavior or bindings.
 | Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md` |
 | Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md` |
 
+## Design rules
+
+- When a change adds code, remove dead code and needless indirection in the code it touches first.
+  Put standalone removals in their own commit before the addition. Report dead code elsewhere and leave it alone.
+- Design the affected part as if the new requirement had been there from the start. Plan the whole redesign
+  before the first step. Treat flags, special cases, and adapters that only preserve the old design as problems to fix.
+  Leave no shims or aliases for the old design.
+- Stop and ask before changing a public interface, widening visibility, or changing behavior that users or callers
+  rely on. If a redesign adds more than about 100 lines, explain before writing it why a smaller design won't work.
+
 ## Local disk hygiene
 
 Build output is the one thing on a shared machine that grows without bound, so clean up after yourself:
