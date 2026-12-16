@@ -9351,3 +9351,211 @@ async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_s
         source_epoch.0 + 2
     );
 }
+
+/// Paused prepared-only publication and paused `run_due_maintenance` must
+/// enforce the expiry check inside the session before staging: if the wall
+/// clock reaches `pending.not_after` between the eligibility read and
+/// preparation, no fresh private material is staged until `resume_maintenance`
+/// (`mdk#2923`).
+#[tokio::test]
+async fn paused_prepared_only_publish_and_maintenance_defer_when_clock_hits_not_after_between_reads()
+ {
+    use std::collections::VecDeque;
+
+    #[derive(Debug)]
+    struct ScriptedWallClock {
+        default_now: AtomicU64,
+        queued: Mutex<VecDeque<u64>>,
+        reads: AtomicU64,
+    }
+
+    impl ScriptedWallClock {
+        fn new(now: u64) -> Self {
+            Self {
+                default_now: AtomicU64::new(now),
+                queued: Mutex::new(VecDeque::new()),
+                reads: AtomicU64::new(0),
+            }
+        }
+
+        fn set_script(&self, queued: Vec<u64>, default_now: u64) {
+            *self.queued.lock().unwrap() = queued.into_iter().collect();
+            self.default_now.store(default_now, Ordering::Relaxed);
+            self.reads.store(0, Ordering::Relaxed);
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    impl WallClock for ScriptedWallClock {
+        fn now(&self) -> Timestamp {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(next) = self.queued.lock().unwrap().pop_front() {
+                Timestamp(next)
+            } else {
+                Timestamp(self.default_now.load(Ordering::Relaxed))
+            }
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.now().0.saturating_mul(1_000)
+        }
+    }
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("marmot kp paused prepared-only boundary").unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let publisher = FlakyKeyPackages::new(1);
+    let start = unix_now();
+    let wall = Arc::new(ScriptedWallClock::new(start));
+    let routing = StaticTransportRouting::new(vec![])
+        .key_package_endpoints(vec![TransportEndpoint("wss://keys-a.example".into())]);
+    let mut runtime = AccountDeviceRuntime::new(
+        session(database, &key, b"alice"),
+        RecordingAdapter::default(),
+        routing,
+        publisher.clone(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(29)),
+    );
+
+    // Stage one pending replacement whose initial publish fails so its private
+    // material stays persisted awaiting retry, then give it a short expiry
+    // (`start + 300`) well past retry backoff and well before any newly
+    // generated KeyPackage's lifetime.
+    assert!(
+        runtime.publish_fresh_key_package().await.is_err(),
+        "initial publish failure stages a pending replacement"
+    );
+    assert_eq!(publisher.publications().len(), 1);
+    let mut lifecycle = runtime
+        .key_package_maintenance_status()
+        .unwrap()
+        .expect("lifecycle staged");
+    let not_after = start + 300;
+    let old_ref = {
+        let staged = lifecycle
+            .pending_replacement
+            .as_mut()
+            .expect("pending replacement staged");
+        staged.not_after = Timestamp(not_after);
+        staged.key_package_ref.clone()
+    };
+    runtime
+        .session()
+        .put_key_package_lifecycle_for(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
+    let owned_before = runtime.durably_owned_key_packages().unwrap();
+    assert_eq!(owned_before.len(), 1);
+
+    runtime.pause_maintenance();
+
+    // 1) Direct caller: `has_prepared_key_package_replacement_for` reads
+    //    `not_after - 1` (eligible), then `publish_prepared_key_package` reads
+    //    `not_after` (expired) and returns `Ok(None)` without staging fresh
+    //    private material.
+    wall.set_script(vec![not_after - 1], not_after);
+    assert!(
+        runtime
+            .has_prepared_key_package_replacement_for(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap(),
+        "prepared replacement is still usable at not_after - 1"
+    );
+    let retried = runtime
+        .publish_prepared_key_package()
+        .await
+        .expect("prepared-only publish defers cleanly when expired");
+    assert!(
+        retried.is_none(),
+        "prepared-only publish must return Ok(None) instead of staging fresh material"
+    );
+    assert_eq!(publisher.publications().len(), 1);
+    assert_eq!(
+        runtime.durably_owned_key_packages().unwrap(),
+        owned_before,
+        "no fresh private material staged while paused"
+    );
+    assert_eq!(
+        runtime
+            .key_package_maintenance_status()
+            .unwrap()
+            .expect("lifecycle")
+            .pending_replacement
+            .as_ref()
+            .map(|pending| pending.key_package_ref.as_slice()),
+        Some(old_ref.as_slice()),
+        "expired pending replacement stays untouched while paused"
+    );
+
+    // 2) Scheduled `run_due_maintenance()` while paused: start with the clock
+    //    at `not_after - 1` for the initial expiry sweep (so the staged
+    //    replacement is not swept) and `not_after` thereafter to record the
+    //    baseline read count when `has_prepared_key_package_replacement_for`
+    //    skips publication. Then step the flip point forward one `now()` read
+    //    at a time until `has_prepared_key_package_replacement_for` reads
+    //    `not_after - 1` and `prepare_key_package_replacement_for` reads
+    //    `not_after` (observing one extra clock read without publishing or
+    //    staging fresh private material).
+    wall.set_script(vec![not_after - 1], not_after);
+    runtime.run_due_maintenance().await.unwrap();
+    let mut prev_reads = wall.reads();
+    assert_eq!(publisher.publications().len(), 1);
+
+    let mut hit_boundary = false;
+    for flip_after in 2..=prev_reads + 4 {
+        wall.set_script(vec![not_after - 1; flip_after as usize], not_after);
+        runtime.run_due_maintenance().await.unwrap();
+        assert_eq!(
+            publisher.publications().len(),
+            1,
+            "paused run_due_maintenance must not publish after clock hits not_after (flip_after={flip_after})"
+        );
+        assert_eq!(
+            runtime.durably_owned_key_packages().unwrap(),
+            owned_before,
+            "paused run_due_maintenance must not stage fresh private material (flip_after={flip_after})"
+        );
+        assert_eq!(
+            runtime
+                .key_package_maintenance_status()
+                .unwrap()
+                .expect("lifecycle")
+                .pending_replacement
+                .as_ref()
+                .map(|pending| pending.key_package_ref.as_slice()),
+            Some(old_ref.as_slice()),
+            "paused run_due_maintenance must leave staged ref unchanged (flip_after={flip_after})"
+        );
+        let reads = wall.reads();
+        if reads > prev_reads {
+            hit_boundary = true;
+            break;
+        }
+        prev_reads = reads;
+    }
+    assert!(
+        hit_boundary,
+        "expected paused run_due_maintenance to enter PreparedOnly preparation at not_after"
+    );
+
+    // 3) Resuming maintenance allows fresh staging and publication at `not_after`.
+    runtime.resume_maintenance();
+    wall.set_script(vec![], not_after);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(publisher.publications().len(), 2);
+    let resumed = runtime
+        .key_package_maintenance_status()
+        .unwrap()
+        .expect("lifecycle after resume");
+    assert!(resumed.pending_replacement.is_none());
+    assert_ne!(
+        resumed.current_key_package_ref.as_deref(),
+        Some(old_ref.as_slice()),
+        "resumed maintenance staged and published a fresh KeyPackage"
+    );
+}

@@ -11357,7 +11357,7 @@ fn merge_user_profile_update(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Whether a group's membership counts as social proximity for user search.
 ///

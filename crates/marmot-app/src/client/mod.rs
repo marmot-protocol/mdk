@@ -1241,6 +1241,10 @@ pub struct AppClient {
     /// work for a retry. Each maintenance run takes it before its passes
     /// (mdk#3265).
     pub(crate) device_group_work_changed: bool,
+    /// Open-time automatic KeyPackage preparation was deferred because
+    /// maintenance was paused; re-run `finish_client_open_network_maintenance`
+    /// once maintenance resumes.
+    pub(crate) open_network_maintenance_deferred: bool,
     /// This device's user changed small state (a read position, pin, mute
     /// or archive) since the last maintenance run, which records and sends
     /// it once the account is linked.
@@ -2053,7 +2057,7 @@ impl AppClient {
         // Like the primary, a secondary KeyPackage already out is sent again,
         // to the current relays: after a relay change an inviter reading only
         // those finds every suite (#3973).
-        self.publish_secondary_key_packages(true).await;
+        let _ = self.publish_secondary_key_packages(true, false).await;
         Ok(primary)
     }
 
@@ -2064,14 +2068,29 @@ impl AppClient {
     /// that cannot go out yet, for example while its announcement is pending,
     /// is left to maintenance.
     pub(crate) async fn publish_missing_secondary_key_packages(&mut self) {
-        self.publish_secondary_key_packages(false).await;
+        let _ = self.publish_secondary_key_packages(false, false).await;
+    }
+
+    /// Open-time variant of [`Self::publish_missing_secondary_key_packages`]:
+    /// while maintenance is paused, retries only already-prepared secondary
+    /// replacements and defers fresh preparation until resume, returning
+    /// whether any secondary suite was deferred.
+    pub(crate) async fn publish_missing_secondary_key_packages_for_open(&mut self) -> bool {
+        self.publish_secondary_key_packages(false, true).await
     }
 
     /// [`Self::publish_missing_secondary_key_packages`], and with
     /// `republish_published` also send each secondary KeyPackage already out
-    /// again, unchanged, to the current publication targets.
-    async fn publish_secondary_key_packages(&mut self, republish_published: bool) {
+    /// again, unchanged, to the current publication targets. When
+    /// `defer_unprepared_when_paused` is true, fresh secondary preparation
+    /// waits for resume while already-prepared publication retries still run.
+    async fn publish_secondary_key_packages(
+        &mut self,
+        republish_published: bool,
+        defer_unprepared_when_paused: bool,
+    ) -> bool {
         use cgka_traits::storage::MaintenanceStorage as _;
+        let mut deferred = false;
         // A pending replacement is resumed as the primary's is, by a fresh
         // publish, which sends its exact bytes.
         let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
@@ -2103,12 +2122,32 @@ impl AppClient {
                     ))
                 });
             let result = match state {
-                Ok(Some(false)) => self
-                    .runtime
-                    .publish_fresh_key_package_for(suite)
-                    .await
-                    .map(drop)
-                    .map_err(AppError::from),
+                Ok(Some(false)) => {
+                    // Open-time automatic maintenance retries only an
+                    // already-prepared, non-obsolete replacement while paused
+                    // and defers fresh preparation until resume. Explicit
+                    // callers such as device linking pass
+                    // `defer_unprepared_when_paused = false`.
+                    if defer_unprepared_when_paused && self.runtime.maintenance_is_paused() {
+                        match self.runtime.publish_prepared_key_package_for(suite).await {
+                            Ok(Some(_)) => Ok(()),
+                            Ok(None) => {
+                                deferred = true;
+                                continue;
+                            }
+                            Err(error) => {
+                                deferred = true;
+                                Err(AppError::from(error))
+                            }
+                        }
+                    } else {
+                        self.runtime
+                            .publish_fresh_key_package_for(suite)
+                            .await
+                            .map(drop)
+                            .map_err(AppError::from)
+                    }
+                }
                 Ok(Some(true)) if republish_published => self
                     .runtime
                     .republish_key_package_for(suite)
@@ -2128,6 +2167,7 @@ impl AppClient {
                 );
             }
         }
+        deferred
     }
 
     /// Replace the KeyPackage of each secondary suite that has one out with a

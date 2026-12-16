@@ -228,3 +228,129 @@ async fn a_linked_accounts_heartbeat_goes_out_when_it_is_due() {
         sent - due
     );
 }
+
+/// With device groups enabled, a paused worker reconnect with an unannounced
+/// prepared KeyPackage replacement and a pending strict-cutover marker must
+/// not author a device-group roster announcement commit while paused; once
+/// `resume_maintenance` runs, the announcement commit and KeyPackage
+/// publication complete (`mdk#2923`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_reconnect_defers_unannounced_prepared_cutover_without_device_group_commit() {
+    use cgka_traits::storage::{GroupStorage as _, MaintenanceStorage as _};
+
+    let (devices, group) = boxed(settled_linked_devices).await;
+    let Devices {
+        _dirs,
+        relay,
+        phone_app,
+        mut phone,
+        laptop,
+        ..
+    } = devices;
+    // Stage a non-obsolete pending_replacement without announcing it in the
+    // device group: calling `runtime.publish_fresh_key_package` directly stages
+    // the candidate and returns `KeyPackageAnnouncementPending`.
+    let err = phone
+        .runtime
+        .publish_fresh_key_package()
+        .await
+        .expect_err("unannounced candidate must wait for device-group roster announcement");
+    assert!(
+        matches!(
+            err,
+            marmot_session::AccountError::KeyPackageAnnouncementPending
+        ),
+        "expected KeyPackageAnnouncementPending, got {err:?}"
+    );
+    drop((phone, laptop));
+
+    let account = phone_app.account_home().account("alice").unwrap();
+    let storage = phone_app.account_storage("alice").unwrap();
+    let mut lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("phone lifecycle");
+    let prepared_ref = lifecycle
+        .pending_replacement
+        .as_ref()
+        .expect("unannounced pending_replacement staged")
+        .key_package_ref
+        .clone();
+    // Clear the prior current KeyPackage so strict-cutover open maintenance
+    // sees a non-current lifecycle and must drive the staged replacement.
+    lifecycle.current_key_package = None;
+    lifecycle.current_key_package_ref = None;
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
+    let epoch_before = storage.get_group(&group).unwrap().epoch;
+
+    // Hold publishes unavailable while starting the worker so initial open
+    // cannot announce or publish before we pause maintenance.
+    relay.fail_publishes_as_unavailable();
+    let runtime = MarmotAppRuntime::new(phone_app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.pause_maintenance("alice").await.unwrap();
+    relay.allow_publishes();
+
+    // Mark a strict-cutover replacement pending and trigger a real reconnect
+    // while maintenance is paused.
+    assert!(phone_app.mark_key_package_cutover_replacement_pending("alice"));
+    assert_eq!(
+        storage.get_group(&group).unwrap().epoch,
+        epoch_before,
+        "device group epoch unchanged before paused reconnect"
+    );
+
+    crate::runtime::tests::trigger_worker_reconnect(&runtime, &account.account_id_hex).await;
+
+    // Paused reconnect must not have authored a roster-announcement commit or
+    // cleared the pending cutover marker.
+    assert_eq!(
+        storage.get_group(&group).unwrap().epoch,
+        epoch_before,
+        "paused reconnect must not author a device-group announcement commit"
+    );
+    assert!(
+        phone_app.key_package_cutover_replacement_pending("alice"),
+        "unannounced cutover replacement stays pending while paused"
+    );
+    let during_pause = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("lifecycle during pause");
+    assert_eq!(
+        during_pause
+            .pending_replacement
+            .as_ref()
+            .map(|pending| pending.key_package_ref.as_slice()),
+        Some(prepared_ref.as_slice()),
+        "unannounced prepared candidate remains staged while paused"
+    );
+
+    // Resuming maintenance re-runs deferred open-time maintenance, authoring
+    // the announcement commit and publishing the prepared KeyPackage.
+    runtime.resume_maintenance("alice").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let current = storage
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .unwrap()
+                .expect("lifecycle after resume");
+            if current.pending_replacement.is_none()
+                && current.current_key_package_ref.as_deref() == Some(prepared_ref.as_slice())
+                && !phone_app.key_package_cutover_replacement_pending("alice")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("resume_maintenance announces and publishes the deferred cutover candidate");
+    assert!(
+        storage.get_group(&group).unwrap().epoch > epoch_before,
+        "resume_maintenance authored the device-group roster announcement commit"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
