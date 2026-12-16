@@ -828,7 +828,7 @@ fn policy_dns_resolver(pool: &'static BoundedDnsLookupPool) -> DnsResolver {
                 )
                 .await
                 .map_err(|_| dns_err())?
-                .map_err(|_| dns_err())
+                .map_err(tor_resolve_error)
                 .map(|ips| {
                     ips.into_iter()
                         .map(|ip| SocketAddr::new(ip, port))
@@ -839,6 +839,17 @@ fn policy_dns_resolver(pool: &'static BoundedDnsLookupPool) -> DnsResolver {
             }
         })
     })
+}
+
+/// Tor RESOLVE answering a non-public address refuses the destination, as a
+/// local lookup answering one does: it is not a transient DNS failure to
+/// retry. Every other failure stays one.
+fn tor_resolve_error(error: std::io::Error) -> AppError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        AppError::UnsafeMediaFetch("media host resolved to a non-public address".into())
+    } else {
+        AppError::BlobStore("media host DNS lookup failed".into())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2837,17 +2848,16 @@ async fn resolve_pinned_media_host_for_url(
     resolve_media_host_with(url, allow_loopback, &system_dns_resolver()).await
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "`media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS"
-)]
 fn build_shared_media_http_client(
     resolver: VettedMediaResolver,
     read_timeout: Option<Duration>,
     pooling: MediaPooling,
 ) -> Result<reqwest::Client, AppError> {
-    let mut builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
-        .dns_resolver(Arc::new(resolver));
+    let installed =
+        crate::network_proxy::installed_proxy().map_err(crate::network_proxy::config_error)?;
+    let routed = crate::network_proxy::routed_client_builder(installed.as_deref())
+        .map_err(crate::network_proxy::config_error)?;
+    let mut builder = media_http_options(routed, read_timeout).dns_resolver(Arc::new(resolver));
     if pooling == MediaPooling::Unpooled {
         builder = builder
             .pool_max_idle_per_host(0)
@@ -2858,15 +2868,27 @@ fn build_shared_media_http_client(
         .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
 }
 
-/// Every media client's policy: the process proxy, no redirects (each hop
-/// is validated and dialed by the caller), connect and total timeouts, the
-/// read timeout of its profile, and no transparent decompression.
+/// [`media_http_options`] on a caller-supplied builder routed by the process
+/// proxy. Tests use it to add their own explicit proxy first.
+#[cfg(test)]
 fn media_http_builder(
     builder: reqwest::ClientBuilder,
     read_timeout: Option<Duration>,
 ) -> Result<reqwest::ClientBuilder, AppError> {
-    let mut builder = crate::network_proxy::http_builder(builder)
-        .map_err(crate::network_proxy::config_error)?
+    let builder =
+        crate::network_proxy::http_builder(builder).map_err(crate::network_proxy::config_error)?;
+    Ok(media_http_options(builder, read_timeout))
+}
+
+/// Every media client's policy on an already-routed builder: no redirects
+/// (each hop is validated and dialed by the caller), connect and total
+/// timeouts, the read timeout of its profile, and no transparent
+/// decompression.
+fn media_http_options(
+    builder: reqwest::ClientBuilder,
+    read_timeout: Option<Duration>,
+) -> reqwest::ClientBuilder {
+    let mut builder = builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(MEDIA_HTTP_CONNECT_TIMEOUT)
         .timeout(MEDIA_HTTP_TOTAL_TIMEOUT)
@@ -2877,7 +2899,7 @@ fn media_http_builder(
     if let Some(read_timeout) = read_timeout {
         builder = builder.read_timeout(read_timeout);
     }
-    Ok(builder)
+    builder
 }
 
 #[cfg(test)]
@@ -3406,6 +3428,33 @@ mod endpoint_tests {
                 ),
                 "upload, synthesized fetch and deletion must stay under the configured server base",
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tor_resolve_error_tests {
+    use super::*;
+
+    /// A Tor RESOLVE answer outside the public range is the adapter's
+    /// destination refusal. It must stay `UnsafeMediaFetch`, which callers
+    /// treat as final, rather than a transient DNS failure they retry.
+    #[test]
+    fn a_rejected_address_refuses_while_a_timeout_stays_transient() {
+        let refused = tor_resolve_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-public address",
+        ));
+        assert!(matches!(refused, AppError::UnsafeMediaFetch(_)));
+        assert!(!crate::media::avatar::retryable(&refused));
+
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::Other,
+        ] {
+            let transient = tor_resolve_error(std::io::Error::new(kind, "resolve failed"));
+            assert!(matches!(transient, AppError::BlobStore(_)), "{kind:?}");
         }
     }
 }

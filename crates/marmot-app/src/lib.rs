@@ -2437,8 +2437,9 @@ impl MarmotApp {
 
     /// Constructor for tests and embeddings that coordinate ownership
     /// externally. Resolves the shared-storage root before constructing the app.
-    /// If the host can change its working directory, it must also supply an
-    /// `AccountHome` and secret store constructed with absolute paths.
+    /// A relative `AccountHome` root is fixed to an absolute path here; if the
+    /// host can change its working directory, it must still construct the
+    /// secret store with an absolute path.
     ///
     /// Independently scheduled processes sharing a root must use
     /// [`Self::try_with_relays_and_account_home_and_config`] so independently
@@ -2454,7 +2455,7 @@ impl MarmotApp {
         Ok(Self::with_resolved_root(
             root,
             relay_urls,
-            account_home,
+            account_home.with_absolute_root()?,
             config,
         ))
     }
@@ -2474,7 +2475,7 @@ impl MarmotApp {
         Ok(Self::with_resolved_root(
             root.as_path().to_path_buf(),
             relay_urls,
-            account_home,
+            account_home.with_absolute_root()?,
             config,
         ))
     }
@@ -2652,6 +2653,7 @@ impl MarmotApp {
         let root = std::path::absolute(root.as_ref())?;
         fs_private::create_missing_dirs_private(&root)?;
         let root = root.canonicalize()?;
+        let account_home = account_home.with_absolute_root()?;
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
         // Every process (including notification extensions and workers) loads
         // the installation policy before a relay plane or HTTP client exists.

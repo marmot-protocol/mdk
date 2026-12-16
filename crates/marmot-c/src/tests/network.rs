@@ -1,11 +1,11 @@
 use crate::MarmotStatus;
-use crate::types::network::{
-    MarmotNetworkCheckOutcome, MarmotNetworkMode, MarmotNetworkPolicy, MarmotNetworkPolicySave,
-    MarmotNetworkStatus, marmot_network_status_free,
-};
 use crate::commands::{
     marmot_check_network_policy, marmot_client_load_network_policy,
     marmot_client_set_network_policy, marmot_load_network_policy, marmot_set_network_policy,
+};
+use crate::types::network::{
+    MarmotNetworkCheckOutcome, MarmotNetworkMode, MarmotNetworkPolicy, MarmotNetworkPolicySave,
+    MarmotNetworkStatus, marmot_network_status_free,
 };
 use marmot_uniffi::conversions::{NetworkModeFfi, NetworkStatusFfi};
 use marmot_uniffi::{Marmot, MarmotKitError, SecretStore};
@@ -36,7 +36,9 @@ fn status_mirror_carries_no_credentials_and_frees_deeply() {
     assert!(matches!(value.mode, MarmotNetworkMode::Required));
     assert!(value.authenticated && value.tor_egress);
     assert_eq!(
-        unsafe { CStr::from_ptr(value.proxy_endpoint) }.to_str().unwrap(),
+        unsafe { CStr::from_ptr(value.proxy_endpoint) }
+            .to_str()
+            .unwrap(),
         "192.168.1.20:9050"
     );
     unsafe { marmot_network_status_free(crate::memory::boxed(value)) };
@@ -100,7 +102,10 @@ fn candidate_check_reports_invalid_and_off_as_outcomes() {
         unsafe { marmot_check_network_policy(&invalid, &mut outcome) },
         MarmotStatus::Ok
     );
-    assert!(matches!(outcome, MarmotNetworkCheckOutcome::InvalidCandidate));
+    assert!(matches!(
+        outcome,
+        MarmotNetworkCheckOutcome::InvalidCandidate
+    ));
     let off = policy(MarmotNetworkMode::Off, c"");
     assert_eq!(
         unsafe { marmot_check_network_policy(&off, &mut outcome) },

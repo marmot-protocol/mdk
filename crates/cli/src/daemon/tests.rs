@@ -2863,8 +2863,9 @@ async fn daemon_relays_repair_preview_does_not_reconcile_stopped_worker_or_dial_
 
     let secret_store = crate::resolve_secret_store(defaults.secret_store).expect("secret store");
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
-    let account_home = crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service)
-        .expect("open account home");
+    let account_home =
+        crate::open_account_home(defaults.root.as_path(), secret_store, &keychain_service)
+            .expect("open account home");
     let keys = Keys::generate();
     let account = account_home
         .import_nostr_account(&keys.secret_key().to_secret_hex())

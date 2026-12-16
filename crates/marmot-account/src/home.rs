@@ -662,6 +662,18 @@ impl AccountHome {
         &self.root
     }
 
+    /// Fix a relative root to the directory it names now, so a later
+    /// working-directory change cannot move account reads to another
+    /// installation. The secret store and caches are kept; a store built
+    /// from a relative path, such as [`LocalFileSecretStore`], keeps that
+    /// path, so pass it an absolute one.
+    pub fn with_absolute_root(mut self) -> std::io::Result<Self> {
+        if self.root.is_relative() {
+            self.root = std::path::absolute(&self.root)?;
+        }
+        Ok(self)
+    }
+
     /// Return the directory for `label` after validating it as a safe single
     /// path component (rejecting traversal, separators, colons, and control
     /// characters on all platforms, plus Windows-reserved names on Windows).

@@ -38,7 +38,16 @@ struct TorReply {
     is_tor: bool,
 }
 
+/// Read `IsTor` from a JSON object. Serde also accepts a struct as a
+/// positional array, so `[true]` would otherwise pass without the field.
 fn parse_tor_reply(body: &[u8]) -> Result<bool, NetworkCheckOutcome> {
+    let first = body
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .copied();
+    if first != Some(b'{') {
+        return Err(NetworkCheckOutcome::InvalidResponse);
+    }
     serde_json::from_slice::<TorReply>(body)
         .map(|reply| reply.is_tor)
         .map_err(|_| NetworkCheckOutcome::InvalidResponse)
@@ -88,12 +97,7 @@ pub async fn check_network_policy(policy: &crate::NetworkPolicy) -> NetworkCheck
     };
     // socks5, not socks5h: the address was resolved and vetted above. Keep the
     // original HTTPS URL for certificate verification, SNI and Host.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "probes a candidate proxy that is not installed; http_builder_for routes it like http_builder"
-    )]
-    let builder = reqwest::Client::builder();
-    let Ok(builder) = crate::network_proxy::http_builder_for(builder, Some(config)) else {
+    let Ok(builder) = crate::network_proxy::routed_client_builder(Some(config)) else {
         return NetworkCheckOutcome::InvalidCandidate;
     };
     let client = match builder
@@ -161,6 +165,9 @@ mod tests {
             br#"{"IsTor":"true"}"#,
             br#"{"IsTor":true,"IsTor":false}"#,
             br#"{"IsTor":false"#,
+            b"[true]",
+            b"[false]",
+            b" \n[true]",
         ] {
             assert_eq!(
                 parse_tor_reply(malformed),

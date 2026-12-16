@@ -520,7 +520,11 @@ impl NetworkPolicyKeyStore {
                 .map_err(map_keyring_error)
         }
         #[cfg(not(target_os = "android"))]
-        Ok(None)
+        {
+            // Only Android keeps each key in its own named store.
+            let _ = key_id;
+            Ok(None)
+        }
     }
 
     fn validate_key_id(key_id: &str) -> AccountHomeResult<()> {

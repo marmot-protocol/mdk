@@ -336,8 +336,10 @@ fn a_root_saved_elsewhere_with_another_policy_fails_closed() {
     }
 }
 
-/// With no saved policy, startup latches the legacy environment and fails on
-/// an invalid value instead of connecting directly.
+/// With no saved policy, client construction reads the legacy environment and
+/// fails on an invalid value instead of connecting directly. The failure
+/// installs nothing, so the host can recover in the same process by saving a
+/// valid policy, as the README and changelog document.
 #[test]
 fn invalid_environment_fails_startup_without_a_saved_policy() {
     const TEST: &str =
@@ -364,7 +366,15 @@ fn invalid_environment_fails_startup_without_a_saved_policy() {
         return;
     }
     let (_, root) = step().unwrap();
-    let error = install_network_policy(&root).unwrap_err();
+    let open = || {
+        crate::MarmotApp::try_with_relays_and_account_home_and_config(
+            &root,
+            Vec::new(),
+            marmot_account::AccountHome::open(&root),
+            crate::MarmotAppConfig::white_noise(),
+        )
+    };
+    let error = open().err().unwrap();
     assert!(
         matches!(&error, crate::AppError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput),
         "{error:?}"
@@ -377,6 +387,8 @@ fn invalid_environment_fails_startup_without_a_saved_policy() {
     );
     install_network_policy(&root).unwrap();
     assert_eq!(proxy::installed_network_policy(), Some(Ok(required())));
+    // The same process can now open a client on the corrected root.
+    open().unwrap();
 }
 
 /// A process routing by one policy must not open a root with no saved policy
@@ -705,6 +717,67 @@ fn an_open_client_save_survives_a_working_directory_change() {
     assert_eq!(reopened.load_network_policy().unwrap(), Some(required()));
 }
 
+/// A relative account home names the directory it resolved to when the app
+/// opened, on every Rust constructor that takes an `AccountHome`. Each
+/// directory holds a different account, so reading accounts from the later
+/// working directory would list the wrong installation under this root's
+/// lease and policy.
+#[test]
+fn a_relative_account_home_keeps_its_accounts_after_a_working_directory_change() {
+    const TEST: &str = "network_policy_tests::a_relative_account_home_keeps_its_accounts_after_a_working_directory_change";
+    let Some((step, dir)) = step() else {
+        for mode in ["leased", "external", "prepared"] {
+            let dir = tempfile::tempdir().unwrap();
+            run_step(TEST, mode, dir.path());
+        }
+        return;
+    };
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    for (parent, label) in [(&a, "alice"), (&b, "bob")] {
+        let profile = crate::PreparedMarmotRoot::prepare(&parent.join("profile")).unwrap();
+        marmot_account::AccountHome::open(profile.as_path())
+            .create_account(label)
+            .unwrap();
+    }
+    std::env::set_current_dir(&a).unwrap();
+    let relative = Path::new("profile");
+    let home = marmot_account::AccountHome::open(relative);
+    let config = crate::MarmotAppConfig::white_noise();
+    let app = match step.as_str() {
+        "leased" => crate::MarmotApp::try_with_relays_and_account_home_and_config(
+            relative,
+            Vec::new(),
+            home,
+            config,
+        ),
+        "external" => crate::MarmotApp::with_relays_and_account_home_and_config(
+            relative,
+            Vec::new(),
+            home,
+            config,
+        ),
+        "prepared" => crate::MarmotApp::with_prepared_root(
+            &crate::PreparedMarmotRoot::prepare(relative).unwrap(),
+            Vec::new(),
+            home,
+            config,
+        ),
+        other => panic!("unknown step {other}"),
+    }
+    .unwrap();
+    let labels = || {
+        app.account_home()
+            .accounts()
+            .unwrap()
+            .into_iter()
+            .map(|account| account.label)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels(), ["alice"]);
+    std::env::set_current_dir(&b).unwrap();
+    assert_eq!(labels(), ["alice"]);
+}
+
 /// A save racing the app's close must finish or be refused, never deadlock:
 /// the close's writer must not queue between two read acquisitions of the
 /// save, which starts with the shared store not yet opened.
@@ -1009,6 +1082,217 @@ fn a_reset_stopped_after_forgetting_the_key_blocks_startup() {
         }
         other => panic!("unknown step {other}"),
     }
+}
+
+/// A policy row naming another keyring entry is data, not authority. Reset
+/// and load must never touch an entry MDK did not generate, such as the
+/// account signing key stored under its keychain service and hex account ID.
+#[test]
+fn a_key_reference_naming_an_account_never_reaches_the_keyring() {
+    const TEST: &str =
+        "network_policy_tests::a_key_reference_naming_an_account_never_reaches_the_keyring";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    install_mock_keyring();
+    let service = "mdk-test-network-policy-account";
+    let account_id = "ab".repeat(32);
+    let signing_key = "cd".repeat(32);
+    keyring_core::Entry::new(service, &account_id)
+        .unwrap()
+        .set_password(&signing_key)
+        .unwrap();
+    set_network_policy(&root, service, &authenticated("user")).unwrap();
+    let connection = rusqlite::Connection::open(root.join("shared.sqlite3")).unwrap();
+    connection
+        .execute(
+            "UPDATE network_policy_key SET key_id = ?1",
+            rusqlite::params![account_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    assert!(matches!(
+        load_network_policy(&root),
+        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+    ));
+    assert!(matches!(
+        set_network_policy(&root, service, &authenticated("other")),
+        Err(crate::AppError::NetworkPolicyUnavailable { .. })
+    ));
+    assert_eq!(
+        reset_local_root(&root).unwrap(),
+        NetworkPolicyKeyForget::InvalidKeyReference
+    );
+    assert_eq!(
+        keyring_core::Entry::new(service, &account_id)
+            .unwrap()
+            .get_password()
+            .unwrap(),
+        signing_key
+    );
+    assert!(!root.join("shared.sqlite3").exists());
+}
+
+/// A pre-existing reset marker may be a hard link to a file outside the
+/// root. Resuming the reset must never open it for writing, so the other
+/// link keeps its contents. That marker records no confirmed deletion, so
+/// whether a key remains is reported as unknown.
+#[test]
+#[cfg(unix)]
+fn resuming_a_reset_leaves_a_hard_linked_marker_target_intact() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim");
+    fs_private::write_private(&victim, b"keep me").unwrap();
+    std::fs::hard_link(&victim, root.path().join(".marmot-reset-in-progress")).unwrap();
+
+    assert_eq!(
+        reset_local_root(root.path()).unwrap(),
+        NetworkPolicyKeyForget::RemovalUncertain
+    );
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+    assert!(!root.path().join(".marmot-reset-in-progress").exists());
+}
+
+/// A marker the reset cannot read as a regular file, such as a directory, a
+/// symlink or a file without read permission, must not stop the reset on
+/// every retry and leave the root refusing to open. The reset reports the
+/// removal as uncertain, finishes, and the root opens afterwards.
+#[test]
+#[cfg(unix)]
+fn a_malformed_marker_cannot_wedge_the_reset() {
+    use std::os::unix::fs::PermissionsExt;
+    const TEST: &str = "network_policy_tests::a_malformed_marker_cannot_wedge_the_reset";
+    let Some((step, root)) = step() else {
+        for step in ["directory", "symlink", "unreadable"] {
+            let dir = tempfile::tempdir().unwrap();
+            run_step(TEST, step, dir.path());
+        }
+        return;
+    };
+    let marker = root.join(".marmot-reset-in-progress");
+    let outside = root.join("..").join(format!("outside-{step}"));
+    match step.as_str() {
+        "directory" => {
+            fs_private::create_dir_all_private(&marker.join("nested")).unwrap();
+        }
+        "symlink" => {
+            fs_private::write_private(&outside, b"keep me").unwrap();
+            std::os::unix::fs::symlink(&outside, &marker).unwrap();
+        }
+        "unreadable" => {
+            fs_private::write_private(&marker, b"").unwrap();
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        other => panic!("unknown step {other}"),
+    }
+    let account = root.join("accounts").join("account");
+    fs_private::create_dir_all_private(&account).unwrap();
+
+    assert_eq!(
+        reset_local_root(&root).unwrap(),
+        NetworkPolicyKeyForget::RemovalUncertain
+    );
+    assert!(std::fs::symlink_metadata(&marker).is_err());
+    assert!(!root.join("accounts").exists());
+    if step == "symlink" {
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
+        std::fs::remove_file(&outside).unwrap();
+    }
+    install_network_policy(&root).unwrap();
+}
+
+/// Stop a reset partway, then finish what the stopped run would have wiped
+/// of the shared store: `read_dir` order is unspecified, so the store may
+/// already be gone when an interruption leaves the marker in place.
+fn interrupt_reset_after_the_store_goes(root: &Path) {
+    let account = root.join("accounts").join("account");
+    fs_private::create_dir_all_private(&account).unwrap();
+    fs_private::write_private(&account.join("account.json"), b"{}").unwrap();
+    *crate::network_policy::INTERRUPT_RESET_AT.lock().unwrap() = Some("accounts");
+    assert!(reset_local_root(root).is_err());
+    *crate::network_policy::INTERRUPT_RESET_AT.lock().unwrap() = None;
+    for name in ["shared.sqlite3", "shared.sqlite3-wal", "shared.sqlite3-shm"] {
+        match std::fs::remove_file(root.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            result => result.unwrap(),
+        }
+    }
+    assert!(root.join(".marmot-reset-in-progress").exists());
+    assert!(account.join("account.json").exists());
+}
+
+/// A keyring that refuses the delete reports `RemovalFailed`. If that reset
+/// stops after wiping the shared store but before clearing its marker, the
+/// key can no longer be named; the resumed reset must not report `NoKey`.
+#[test]
+fn a_resumed_reset_reports_a_key_it_can_no_longer_name() {
+    use marmot_account::android_keyring_model::{AndroidKeyringDisk, AndroidKeyringProcess};
+    const TEST: &str = "network_policy_tests::a_resumed_reset_reports_a_key_it_can_no_longer_name";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    let disk = AndroidKeyringDisk::new();
+    run_in(&AndroidKeyringProcess::start(&disk));
+    set_network_policy(&root, SERVICE, &authenticated("user")).unwrap();
+    disk.fail_commits_after(0);
+    interrupt_reset_after_the_store_goes(&root);
+
+    assert_eq!(
+        reset_local_root(&root).unwrap(),
+        NetworkPolicyKeyForget::RemovalUncertain
+    );
+    assert!(!root.join("accounts").exists());
+    assert!(!root.join(".marmot-reset-in-progress").exists());
+    assert!(!root.join("shared.sqlite3").exists());
+}
+
+/// A reset whose first attempt confirmed the key deleted, then stopped after
+/// wiping the store, resumes with no uncertainty to report.
+#[test]
+fn a_resumed_reset_after_a_confirmed_delete_reports_no_key() {
+    const TEST: &str =
+        "network_policy_tests::a_resumed_reset_after_a_confirmed_delete_reports_no_key";
+    let Some((_, root)) = step() else {
+        let dir = tempfile::tempdir().unwrap();
+        run_step(TEST, "run", dir.path());
+        return;
+    };
+    install_mock_keyring();
+    let service = "mdk-test-network-policy-resume-confirmed";
+    set_network_policy(&root, service, &authenticated("user")).unwrap();
+    let key = key_ref(&root);
+    interrupt_reset_after_the_store_goes(&root);
+    let keys = marmot_account::NetworkPolicyKeyStore::new(service).unwrap();
+    assert!(keys.read(&key.key_id).unwrap().is_none());
+
+    assert_eq!(
+        reset_local_root(&root).unwrap(),
+        NetworkPolicyKeyForget::NoKey
+    );
+    assert!(!root.join("accounts").exists());
+}
+
+/// A Windows directory junction or symlink passes a directory check, and
+/// canonicalizing it names its target. Reset must refuse the link rather
+/// than wipe the target's contents.
+#[test]
+#[cfg(windows)]
+fn reset_refuses_a_directory_link_and_keeps_its_target() {
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    fs_private::write_private(&target.join("keep"), b"keep me").unwrap();
+    let link = outside.path().join("link");
+    std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+
+    assert!(reset_local_root(&link).is_err());
+    assert_eq!(std::fs::read(target.join("keep")).unwrap(), b"keep me");
 }
 
 /// Make `process` this test process's keyring, as if the code ran in it.

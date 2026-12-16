@@ -169,25 +169,29 @@ read fails the save closed with `NetworkPolicyUnavailable`, exactly as it fails 
 installing take only the root. The IPv6 endpoint's scope id and flow label must be zero, since the saved endpoint keeps
 neither.
 
-A keyring write or delete that the backend reports failed fails the save or reset. Android needs more care. Its pinned
-keyring backend keeps each named store in its own `SharedPreferences` file that each process loads into memory once; a
-write changes that copy, then writes the whole copy back to disk and discards whether the disk write succeeded. MDK
-keeps each root's key in its own named store, so a process holding a stale copy of one file can only write over that
-root's key, whose saves and resets the root's lease already serializes, never another root's. Opening a key's store
-creates it if it is missing, and each such store's file and Android Keystore key stay behind, empty, after a reset. MDK
-cannot see a failed disk write there, so a first
-authenticated save on Android is confirmed only when a later launch loads it; if the key did not reach disk, that
-launch fails closed with `NetworkPolicyUnavailable` until the root is reset.
+A keyring write or delete that the backend reports failed fails the save or reset. On Android, `marmot-account` depends
+directly on a pinned Git backport of `android-native-keyring-store` (open-source-cooperative/android-native-keyring-store#80)
+that reports a `SharedPreferences` commit that fails to reach disk, rather than the crates.io `1.0.0` release, which
+discards that result. Because it is a direct dependency and not a workspace `[patch]`, an app pulling MDK through Git
+resolves the same source. A failed first key write therefore returns `NetworkPolicyUnavailable` before the policy commit:
+the previous policy stays in place, in this process and after a restart, and the save can be retried without a reset.
+A failed key deletion during reset returns `NetworkPolicyKeyForget::RemovalFailed` after the wipe finishes. The backend
+keeps each named store in its own `SharedPreferences` file that each process loads into memory once, so MDK keeps each
+root's key in its own named store: a process holding a stale copy of one file can only write over that root's key, whose
+saves and resets the root's lease already serializes. Opening a key's store creates it if it is missing, and each such
+store's file and Android Keystore key stay behind, empty, after a reset.
 
 Every process opening that root, including notification extensions and background workers, loads and installs the
 policy before constructing a relay plane or HTTP client. An unreadable saved policy, a missing key or a credential that
-fails to open fails closed with `NetworkPolicyUnavailable`. No stored override preserves the legacy environment
-fallback, latched at startup so an invalid value fails client construction. A process routes by one policy for its
-lifetime: a change made after any client exists is saved and returns `NetworkPolicySave::SavedForRestart`,
-`network_status` keeps reporting the live policy, and the next launch starts from the saved one. Until then, clients
-that process opens on that root keep the live policy; a root whose saved policy differs for any other reason, or that
-has no saved policy and whose `WN_SOCKS5_*` fallback differs, fails to open with `NetworkPolicyUnavailable` rather than
-route by a policy it did not choose.
+fails to open fails closed with `NetworkPolicyUnavailable`. No stored override preserves the legacy `WN_SOCKS5_*`
+fallback. With no saved policy, an invalid value fails client construction with `InvalidInput` and installs nothing, so
+the host can save a valid policy and open the client again in the same process. Only a routing call made before any
+policy is installed, outside client construction, latches the invalid value; recovery then needs a restart. A process
+routes by one policy for its lifetime: a change made after any client exists is saved and returns
+`NetworkPolicySave::SavedForRestart`, `network_status` keeps reporting the live policy, and the next launch starts
+from the saved one. Until then, clients that process opens on that root keep the live policy; a root whose saved
+policy differs for any other reason, or that has no saved policy and whose `WN_SOCKS5_*` fallback differs, fails to
+open with `NetworkPolicyUnavailable` rather than route by a policy it did not choose.
 
 Before opening a client, use the free `set_network_policy`, `load_network_policy` and `install_network_policy`. Each
 takes the root's runtime lease and refuses while a client or a reset holds it. With a client open, use
@@ -203,7 +207,13 @@ policy fail with `NetworkPolicyUnavailable`, and running the reset again finishe
 cannot be synced, the marker covers an interrupted process but not a system crash. The reset reports an unreadable store
 as `NetworkPolicyKeyForget::StoreUnreadable` after wiping the data, and a key the keyring refused to delete as
 `NetworkPolicyKeyForget::RemovalFailed`, also after wiping it: the key protects only credentials the wipe removed, and a
-reset stopped by a failing keyring would refuse the root on every retry.
+reset stopped by a failing keyring would refuse the root on every retry. A stored key reference that MDK did not generate
+(`network-policy-key-` plus 32 lowercase hex digits) is never passed to the keyring, since it could name an unrelated
+entry such as an account signing key: loads and saves fail closed, and reset wipes the files and reports
+`NetworkPolicyKeyForget::InvalidKeyReference`. The reset marker is only ever created new, never opened for writing, so a
+pre-existing marker hard-linked to another file cannot truncate it. A reset resumed after an earlier attempt already
+removed the shared store reports `NetworkPolicyKeyForget::RemovalUncertain` unless that attempt recorded the key's
+deletion. On Windows, reset refuses a root that is a symlink or junction rather than wiping its target.
 
 Opening the shared store creates a missing root owner-only and leaves an existing root's mode as the host set it; the
 database and its sidecars are always owner-only.

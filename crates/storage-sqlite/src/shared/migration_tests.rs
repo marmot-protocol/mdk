@@ -884,7 +884,13 @@ fn cache_build_root_keeps_its_relay_cache_and_then_a_saved_policy() {
             )
             .unwrap()
     };
-    let expected_row = ("available".to_owned(), 100, 200, Some(500), "Example".to_owned());
+    let expected_row = (
+        "available".to_owned(),
+        100,
+        200,
+        Some(500),
+        "Example".to_owned(),
+    );
 
     let storage = SqliteSharedStorage::open(&path).unwrap();
     assert_eq!(count(&storage.lock().unwrap()), MIGRATIONS.len() as i64);
@@ -895,7 +901,9 @@ fn cache_build_root_keeps_its_relay_cache_and_then_a_saved_policy() {
         tor_egress: true,
         sealed_credential: None,
     };
-    storage.set_network_policy(&policy, None, "save-after-upgrade").unwrap();
+    storage
+        .set_network_policy(&policy, None, "save-after-upgrade")
+        .unwrap();
     storage.close().unwrap();
 
     let reopened = SqliteSharedStorage::open(&path).unwrap();

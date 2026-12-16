@@ -176,10 +176,6 @@ hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e5
 # SQLite CVE-2026-119375). Pin the upstream 0.39.1 commit that bumps sqlcipher-src to
 # 420.0.0 (SQLCipher 4.20.0 / SQLite 3.54.1) until rusqlite/openmls advance to >=0.42.
 libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
-# android-native-keyring-store 1.0.0 discards SharedPreferences commit() results.
-# Pin the signed v1 backport of open-source-cooperative/android-native-keyring-store#80
-# until the upstream fix is released for the 1.x API MDK uses.
-android-native-keyring-store = { git = "https://github.com/bioluks/android-native-keyring-store.git", rev = "9fa7e8a1d166a672163668e8835649e7d290175d" }
 
 # Dev and test builds give workspace crates line tables only, so panics and
 # backtraces keep file:line. Full variable-level debug info cost a quarter of

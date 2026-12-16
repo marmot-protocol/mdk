@@ -15,7 +15,7 @@ impl HealthFixture {
         let root = tempfile::tempdir().unwrap();
         let home = marmot_account::AccountHome::open(root.path());
         home.create_account("health-test-account").unwrap();
-        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home);
+        let app = MarmotApp::with_relays_and_account_home(root.path(), Vec::new(), home).unwrap();
         let (collector, clock) = marmot_observability::configured();
         clock.mono.store(1000, Ordering::Relaxed);
         Self {
@@ -32,7 +32,8 @@ impl HealthFixture {
     fn reopen(self) -> Self {
         drop(self.app);
         let home = marmot_account::AccountHome::open(self.root.path());
-        let app = MarmotApp::with_relays_and_account_home(self.root.path(), Vec::new(), home);
+        let app =
+            MarmotApp::with_relays_and_account_home(self.root.path(), Vec::new(), home).unwrap();
         Self {
             app,
             tracker: AuditExpiryTracker::default(),

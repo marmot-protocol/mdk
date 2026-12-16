@@ -201,9 +201,11 @@ pub fn network_policy(ci: &ComponentInterface, out: &mut String) -> Result<()> {
     let record = |ty: Option<&Type>, want: &str| matches!(ty, Some(Type::Record { name, .. } | Type::Enum { name, .. }) if name == want);
     let optional_status = |ty: Option<&Type>| matches!(ty, Some(Type::Optional { inner_type }) if matches!(inner_type.as_ref(), Type::Record { name, .. } if name == "NetworkStatusFfi"));
     let policy_arg = |arg: &uniffi_bindgen::interface::Argument| {
-        !arg.by_ref() && matches!(arg.as_type(), Type::Record { name, .. } if name == "NetworkPolicyFfi")
+        !arg.by_ref()
+            && matches!(arg.as_type(), Type::Record { name, .. } if name == "NetworkPolicyFfi")
     };
-    let string_arg = |arg: &uniffi_bindgen::interface::Argument| !arg.by_ref() && arg.as_type() == Type::String;
+    let string_arg =
+        |arg: &uniffi_bindgen::interface::Argument| !arg.by_ref() && arg.as_type() == Type::String;
     const FUNCTIONS: [&str; 4] = [
         "set_network_policy",
         "load_network_policy",
@@ -263,7 +265,10 @@ pub fn network_policy(ci: &ComponentInterface, out: &mut String) -> Result<()> {
     };
 
     header::docs(out, set.docstring());
-    safety(out, "Strings, including the policy's, must be valid NUL-terminated UTF-8 for the call.\n`policy` must point to a readable record; `out_saved` must be writable.");
+    safety(
+        out,
+        "Strings, including the policy's, must be valid NUL-terminated UTF-8 for the call.\n`policy` must point to a readable record; `out_saved` must be writable.",
+    );
     out.push_str(r#"#[unsafe(no_mangle)]
 pub unsafe extern "C" fn marmot_set_network_policy(root_path: *const c_char, keychain_service: *const c_char,
     policy: *const crate::types::network::MarmotNetworkPolicy, out_saved: *mut crate::types::network::MarmotNetworkPolicySave) -> MarmotStatus {
@@ -279,7 +284,10 @@ pub unsafe extern "C" fn marmot_set_network_policy(root_path: *const c_char, key
 "#);
     header::docs(out, load.docstring());
     out.push_str("/// NULL with OK means no saved override. Free a non-NULL result with\n/// `marmot_network_status_free`.\n");
-    safety(out, "`root_path` must be valid NUL-terminated UTF-8; `out_policy` must be writable.");
+    safety(
+        out,
+        "`root_path` must be valid NUL-terminated UTF-8; `out_policy` must be writable.",
+    );
     out.push_str(r#"#[unsafe(no_mangle)]
 pub unsafe extern "C" fn marmot_load_network_policy(root_path: *const c_char,
     out_policy: *mut *mut crate::types::network::MarmotNetworkStatus) -> MarmotStatus {
@@ -303,7 +311,10 @@ pub unsafe extern "C" fn marmot_network_status(out_status: *mut *mut crate::type
 "#);
     header::docs(out, check.docstring());
     out.push_str("/// Every candidate result is an outcome, including an invalid policy\n/// (`INVALID_CANDIDATE`). Only a malformed record or a NULL output returns an\n/// error status. Blocks the calling thread.\n");
-    safety(out, "`policy` must point to a readable record whose strings are valid for the call.\n`out_outcome` must be writable.");
+    safety(
+        out,
+        "`policy` must point to a readable record whose strings are valid for the call.\n`out_outcome` must be writable.",
+    );
     out.push_str(r#"#[unsafe(no_mangle)]
 pub unsafe extern "C" fn marmot_check_network_policy(policy: *const crate::types::network::MarmotNetworkPolicy,
     out_outcome: *mut crate::types::network::MarmotNetworkCheckOutcome) -> MarmotStatus {
