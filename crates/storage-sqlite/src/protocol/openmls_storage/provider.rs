@@ -733,7 +733,7 @@ impl SqliteOpenMlsStorage {
 
 #[cfg(test)]
 mod tests {
-    use super::super::value_store::VALUE_ENCODING_V2_PREFIX;
+    use super::super::value_store::{VALUE_ENCODING_V2_PREFIX, VALUE_ENCODING_V3_PREFIX};
     use super::*;
     use crate::SqliteAccountStorage;
     use openmls_traits::storage::{Entity, Key};
@@ -1074,10 +1074,17 @@ mod tests {
         assert_eq!(entity, None);
     }
 
-    /// A row in the current value encoding whose MessagePack body cannot
-    /// decode. The two tests above write unprefixed bytes, which take the
-    /// legacy serde_json path; queue rows are written in this encoding today.
+    /// A row in the current v3 encoding whose body cannot decode. The two tests
+    /// above write unprefixed bytes, which take the legacy serde_json path;
+    /// queue rows are written in v3 today.
     fn corrupt_current_encoding_value() -> Vec<u8> {
+        let mut bytes = VALUE_ENCODING_V3_PREFIX.to_vec();
+        // blob_count = 0 followed by unassigned tag 0xff.
+        bytes.extend_from_slice(&[0x00, 0xff]);
+        bytes
+    }
+
+    fn corrupt_v2_encoding_value() -> Vec<u8> {
         let mut bytes = VALUE_ENCODING_V2_PREFIX.to_vec();
         // 0xc1 is the one marker MessagePack never assigns.
         bytes.push(0xc1);
@@ -1086,35 +1093,40 @@ mod tests {
 
     #[test]
     fn queued_proposals_recovers_from_undecodable_current_encoding_blob_by_clearing_queue() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let mls = &store.openmls;
-        let group_id = TestGroupId(vec![9, 8, 7, 6]);
-        let corrupt_ref = TestProposalRef(vec![0xDD]);
-        let proposal = TestQueuedProposal(vec![0xEE]);
-
-        mls.queue_proposal(&group_id, &corrupt_ref, &proposal)
-            .unwrap();
-
-        let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
-        let proposal_key = serde_json::to_vec(&(&group_id, &corrupt_ref)).unwrap();
-        mls.write_value(
-            QUEUED_PROPOSAL_LABEL,
-            proposal_key.clone(),
-            Some(group_key),
+        for corrupt_blob in [
             corrupt_current_encoding_value(),
-        )
-        .unwrap();
+            corrupt_v2_encoding_value(),
+        ] {
+            let store = SqliteAccountStorage::in_memory().unwrap();
+            let mls = &store.openmls;
+            let group_id = TestGroupId(vec![9, 8, 7, 6]);
+            let corrupt_ref = TestProposalRef(vec![0xDD]);
+            let proposal = TestQueuedProposal(vec![0xEE]);
 
-        let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
-            mls.queued_proposals(&group_id).unwrap();
-        assert_eq!(proposals, Vec::new());
+            mls.queue_proposal(&group_id, &corrupt_ref, &proposal)
+                .unwrap();
 
-        let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(&group_id).unwrap();
-        assert_eq!(refs, Vec::new());
-        let entity: Option<TestQueuedProposal> = mls
-            .read_entity(QUEUED_PROPOSAL_LABEL, proposal_key)
+            let group_key = SqliteOpenMlsStorage::group_key(&group_id).unwrap();
+            let proposal_key = serde_json::to_vec(&(&group_id, &corrupt_ref)).unwrap();
+            mls.write_value(
+                QUEUED_PROPOSAL_LABEL,
+                proposal_key.clone(),
+                Some(group_key),
+                corrupt_blob,
+            )
             .unwrap();
-        assert_eq!(entity, None);
+
+            let proposals: Vec<(TestProposalRef, TestQueuedProposal)> =
+                mls.queued_proposals(&group_id).unwrap();
+            assert_eq!(proposals, Vec::new());
+
+            let refs: Vec<TestProposalRef> = mls.queued_proposal_refs(&group_id).unwrap();
+            assert_eq!(refs, Vec::new());
+            let entity: Option<TestQueuedProposal> = mls
+                .read_entity(QUEUED_PROPOSAL_LABEL, proposal_key)
+                .unwrap();
+            assert_eq!(entity, None);
+        }
     }
 
     #[test]
