@@ -508,7 +508,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -641,7 +641,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -693,7 +693,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -924,7 +924,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -979,7 +979,7 @@ jobs:
         if: needs.changes.outputs.ci_mode != 'precheck'
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1143,7 +1143,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1216,7 +1216,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1362,7 +1362,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1590,7 +1590,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1786,7 +1786,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
