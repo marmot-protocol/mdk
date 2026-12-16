@@ -149,14 +149,17 @@ async fn run_server(args: DaemonArgs) -> Result<(), Box<dyn std::error::Error + 
         .or_else(|| discovery_relays.first().cloned())
         .or_else(|| default_account_relays.first().cloned())
         .ok_or(crate::WnError::MissingRelay)?;
-    let _socket_parent_guard = socket
+    let socket_parent = socket
         .parent()
-        .map(|parent| prepare_socket_dir(parent, &home))
-        .transpose()?;
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let socket_directory = prepare_socket_dir(socket_parent, &home)?;
+    // Keep ownership through shutdown, not just bind. Never unlink the lock
+    // file: competing starts have to lock the same inode.
+    let _socket_lease = claim_daemon_socket(&socket, &socket_directory).await?;
     if let Some(parent) = pid_path.parent() {
         create_private_dir_all(parent)?;
     }
-    remove_stale_socket(&socket).await?;
     remove_stale_pid(&pid_path).await?;
 
     // Bind via a 0700 staging dir so the socket is never reachable at
