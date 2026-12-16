@@ -380,8 +380,8 @@ async fn making_a_link_after_a_maintenance_run_owes_the_post_link_pass() {
 
 /// A chat reaches a newly linked laptop as it stands on the phone that adds
 /// it (mdk#3546): one the phone founded or accepted arrives confirmed, and
-/// an invitation still unanswered there arrives pending, from the account
-/// that sent it rather than from Alice herself. Chats from before invitation
+/// an unanswered invitation cannot publish a sibling Add until consent.
+/// Chats from before invitation
 /// generations (no admission, which stay local-only) take that state from
 /// the sibling Welcome. An identified invitation settles through its
 /// generation's shared decision, which the phone records first if it
@@ -566,7 +566,12 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
             invitation(&accepted_unrecorded),
             from_bob(laptop_blocks_bob)
         );
-        assert_eq!(invitation(&unanswered_legacy), from_bob(true));
+        assert!(
+            laptop
+                .client
+                .state_group_record(&unanswered_legacy)
+                .is_none()
+        );
         assert!(invitation(&rebuilt).0);
         let phone_store = phone.app.account_storage("alice").unwrap();
         let generation = {
@@ -585,7 +590,14 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
             None,
             "a rebuilt row records no acceptance"
         );
-        assert_eq!(invitation(&unanswered), from_bob(true));
+        assert!(laptop.client.state_group_record(&unanswered).is_none());
+        phone.client.accept_group_invite(&unanswered).unwrap();
+        passes(&relay, &mut [&mut phone, &mut laptop], 10).await;
+        let forwarded = laptop
+            .client
+            .state_group_record(&unanswered)
+            .expect("acceptance releases the sibling Add");
+        assert_eq!(forwarded.pending_confirmation, laptop_blocks_bob);
     })
 }
 

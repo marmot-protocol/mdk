@@ -2561,6 +2561,7 @@ async fn ignored_relay_replays_add_only_their_outcome_row() {
         let group = scenario.create().await;
         scenario.bob.sync().await.unwrap();
         scenario.bob.accept_group_invite(&group).unwrap();
+        scenario.bob.sync_runtime_groups().await.unwrap();
         async fn sent(client: &mut AppClient, group: &cgka_traits::GroupId) -> TransportMessage {
             let session = client.runtime.session_mut();
             let payload = cgka_traits::app_event::MarmotAppEvent::new(
@@ -2639,6 +2640,8 @@ async fn welcome_checkpoint_with_distinct_application_ack_keeps_generic_outcome(
         let mut scenario = Scenario::new().await;
         let group = scenario.create().await;
         let joined = scenario.bob.sync().await.unwrap();
+        scenario.bob.accept_group_invite(&group).unwrap();
+        scenario.bob.sync_runtime_groups().await.unwrap();
         let welcome_event = joined
             .events
             .iter()
@@ -2676,7 +2679,10 @@ async fn welcome_checkpoint_with_distinct_application_ack_keeps_generic_outcome(
             .bob
             .pending_group_projection_updates
             .insert(hex::encode(group.as_slice()));
-        scenario.bob.accept_group_invite(&group).unwrap();
+        scenario
+            .bob
+            .save_state_with_pending_local_group_deletion_frontier_clears()
+            .unwrap();
         let message_ref = EngineMessageRef::from_message_id(message_id.as_slice()).unwrap();
         assert!(actual_v5_rows(&scenario.bob_app, "bob").iter().any(|row| {
             matches!(&row.fields().event, Event::AppUpdateOutcome(outcome)

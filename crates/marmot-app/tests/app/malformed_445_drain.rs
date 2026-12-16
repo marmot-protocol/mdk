@@ -154,6 +154,10 @@ async fn malformed_group_message_does_not_starve_messages_behind_it() {
         )
     })
     .await;
+    runtime_bob_boot1
+        .accept_group_invite("bob", &group_id)
+        .await
+        .unwrap();
 
     let group_id_hex = hex::encode(group_id.as_slice());
     let nostr_group_id_hex = app_bob_boot1

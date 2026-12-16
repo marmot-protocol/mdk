@@ -812,6 +812,24 @@ async fn successive_group_joins_lose_nothing_and_catch_up() {
             .unwrap()
             .operation
             .expect("eligible fixture members");
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if app
+                    .group(&joiner.label, &hex::encode(&group))
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("invitation arrives");
+        runtime
+            .accept_group_invite(&joiner.label, &group)
+            .await
+            .unwrap();
         // An account-wide un-cover fails the assertions below; stop waiting.
         let owed = timeout(Duration::from_secs(20), async {
             loop {

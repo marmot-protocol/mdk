@@ -3545,6 +3545,9 @@ async fn app_runtime_executes_group_and_message_intents_on_managed_accounts() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     let bob_group = app
         .groups(&bob.account.label)
         .unwrap()
@@ -4706,6 +4709,9 @@ async fn app_runtime_serves_member_reads_during_scheduled_convergence() {
             if account_id_hex == &bob_id && joined == &group_id)
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     runtime.catch_up_accounts().await.unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut group_state = runtime
@@ -5079,6 +5085,9 @@ async fn group_roster_reports_removed_after_admin_eviction_without_worker_restar
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
 
     let revision_before_eviction = runtime
         .group_roster(&bob_id, &group_id)
@@ -5602,6 +5611,9 @@ async fn push_token_gossip_register_replace_and_remove_lifecycle() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
 
@@ -5765,6 +5777,9 @@ async fn push_registration_before_join_is_automatically_shared_without_catch_up(
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group)
+        .await
+        .unwrap();
     // No host retry/share/catch-up follows creation: the worker-owned receive
     // tail must discover and drain the new group's durable push outbox itself.
     wait_for_push_group_member(&app, &bob.account.label, &group).await;
@@ -5874,6 +5889,9 @@ async fn removed_member_triggers_local_push_token_cleanup() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     // Bob's token reaches Alice before Carol is added, so only Bob's re-share
     // after the add can bring it to Carol (mdk#2604).
     wait_for_member_push_token(
@@ -5893,6 +5911,9 @@ async fn removed_member_triggers_local_push_token_cleanup() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &carol.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     wait_for_member_push_token(
         &runtime,
         &carol.account.account_id_hex,
@@ -6022,6 +6043,9 @@ async fn push_debug_info_reads_real_leaves_after_a_removal() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, bob_id, &group_id)
+        .await
+        .unwrap();
     wait_for_member_push_token(&runtime, alice_id, &group_id, bob_id).await;
     runtime
         .invite_members(alice_id, &group_id, std::slice::from_ref(carol_id))
@@ -6029,6 +6053,9 @@ async fn push_debug_info_reads_real_leaves_after_a_removal() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, carol_id, &group_id)
+        .await
+        .unwrap();
     wait_for_member_push_token(&runtime, carol_id, &group_id, bob_id).await;
     wait_for_member_push_token(&runtime, carol_id, &group_id, carol_id).await;
     wait_for_member_push_token(&runtime, alice_id, &group_id, carol_id).await;
@@ -6091,6 +6118,9 @@ async fn eviction_projects_removed_from_group_notification() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
         .unwrap();
     runtime.catch_up_accounts().await.unwrap();
@@ -6145,6 +6175,9 @@ async fn admin_grant_projects_made_admin_notification() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
         .unwrap();
     runtime.catch_up_accounts().await.unwrap();
@@ -6190,6 +6223,9 @@ async fn admin_revoke_projects_removed_as_admin_notification() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     app.set_local_notifications_enabled(&bob.account.account_id_hex, true)
         .unwrap();
     runtime.catch_up_accounts().await.unwrap();
@@ -6255,6 +6291,12 @@ async fn remove_members_sends_context_free_wake_from_snapshotted_tokens() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
+    accept_group_invite_retrying_busy(&runtime, &carol.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     wait_for_push_group_member(&app, &carol.account.label, &group_id).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
@@ -6342,6 +6384,9 @@ async fn remove_members_succeeds_when_wake_publish_fails() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
     app.set_native_push_enabled(&bob.account.account_id_hex, true)
@@ -6413,6 +6458,9 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     wait_for_push_group_member(&app, &bob.account.label, &group_id).await;
     let wraps_before = gate.count();
     let unauthorized = runtime
@@ -6521,6 +6569,9 @@ async fn live_muted_chat_notifies_direct_mentions_but_not_ordinary_messages() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     // The create's Welcome wave runs beside the worker (mdk#3466): wait for
     // it to publish before Bob catches up, so his join notification comes
     // before the subscription.
@@ -6671,6 +6722,9 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
         .unwrap()
         .operation
         .expect("eligible fixture members");
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     // The create's Welcome wave runs beside the worker (mdk#3466): wait for
     // it to publish before Bob catches up and mutes the chat.
     timeout(Duration::from_secs(10), runtime.drain_in_flight_work())
@@ -7393,6 +7447,9 @@ async fn app_runtime_archive_survives_subsequent_inbound_delivery() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
 
     let group_id_hex = hex::encode(group_id.as_slice());
 
@@ -7604,6 +7661,9 @@ async fn external_signer_archive_survives_an_inbound_commit() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
 
     let archived = runtime
@@ -7829,24 +7889,29 @@ async fn app_runtime_declines_pending_invite_by_leaving_and_archiving() {
     })
     .await;
 
-    // Drain the leave's remaining projection work before comparing the full
-    // durable row across a rejected stale acceptance. Alice commits Bob's
-    // removal on her own worker, so wait for it to reach Bob's row as well.
+    // Alice must still receive and commit Bob's departure. Bob does not
+    // subscribe to that commit after declining his invite.
     runtime.catch_up_accounts().await.unwrap();
-    let reloaded = timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(10), async {
         loop {
-            let group = app.group(&bob_label, &group_id_hex).unwrap().unwrap();
+            let group = app
+                .group(&alice.account.label, &group_id_hex)
+                .unwrap()
+                .unwrap();
             if group.member_count == Some(1) {
-                break group;
+                break;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("Alice commits Bob's removal");
+    runtime.catch_up_accounts().await.unwrap();
+    let reloaded = app.group(&bob_label, &group_id_hex).unwrap().unwrap();
     assert_eq!(reloaded.self_membership, SelfMembership::Left);
     assert!(!reloaded.pending_confirmation);
     assert!(reloaded.archived);
+    assert!(reloaded.leave_requested_at_ms.is_some());
     let reloaded_bytes = serde_json::to_vec(&reloaded).unwrap();
     let stale_accept = accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
         .await
@@ -7899,6 +7964,9 @@ async fn app_runtime_emits_live_messages_for_local_accounts_without_manual_sync(
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, "bob", &group_id)
+        .await
+        .unwrap();
 
     runtime
         .send_message(
@@ -7980,6 +8048,9 @@ async fn app_runtime_carries_agent_items_and_requests() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, "bob", &group_id)
+        .await
+        .unwrap();
     let group_hex = hex::encode(group_id.as_slice());
     let tag = |parts: &[&str]| {
         parts
@@ -8300,6 +8371,9 @@ async fn app_runtime_message_subscription_returns_snapshot_then_live_updates() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
 
     runtime
         .send_message(
@@ -8392,6 +8466,9 @@ async fn app_runtime_message_subscription_kinds_filter_applies_to_live_updates()
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
 
     const CUSTOM_KIND: u64 = 30100;
     let group_id_hex = hex::encode(group_id.as_slice());
@@ -8581,6 +8658,9 @@ async fn app_runtime_chat_and_group_state_subscriptions_stream_projection_update
         .expect("eligible fixture members");
     let group_id_hex = hex::encode(group_id.as_slice());
     let chat = wait_for_chat_update(&mut bob_chats, |chat| chat.group_id_hex == group_id_hex).await;
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     assert_eq!(chat.profile.name, "runtime chats");
 
     let mut group_state = runtime
@@ -8669,6 +8749,9 @@ async fn group_state_subscription_observes_rename_applied_during_interleaved_sen
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
 
     let mut group_state = runtime
@@ -8785,6 +8868,9 @@ async fn group_state_subscription_observes_rename_applied_during_failed_send() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
 
     let mut group_state = runtime
@@ -9131,6 +9217,9 @@ async fn accepted_disband_finishes_for_both_members_without_followup_commands() 
             if account_id_hex == &bob_id && joined == &group_id)
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     runtime.catch_up_accounts().await.unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut alice_state = runtime
@@ -9212,6 +9301,7 @@ async fn relay_app_runtime_exchanges_messages_without_lab() {
 
     let joined = bob.sync().await.unwrap();
     assert_eq!(joined.joined_groups, vec![group_id.clone()]);
+    bob.accept_group_invite(&group_id).unwrap();
 
     alice
         .send(&group_id, b"hello from app runtime")
@@ -9923,6 +10013,7 @@ async fn relay_app_runtime_synthesizes_system_row_for_retention_change() {
         .operation
         .expect("eligible fixture members");
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
 
     alice.update_message_retention(&group_id, 60).await.unwrap();
 
@@ -10191,6 +10282,7 @@ async fn relay_app_runtime_projects_typed_reactions_and_deletes() {
         .operation
         .expect("eligible fixture members");
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
 
     let sent = alice
         .send(&group_id, b"message with lifecycle")
@@ -10826,6 +10918,7 @@ async fn encrypted_media_upload_sends_ciphertext_and_download_decrypts_plaintext
         .operation
         .expect("eligible fixture members");
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
     let group_state = alice.group_mls_state(&group_id).unwrap();
     assert!(
         group_state
@@ -11080,6 +11173,7 @@ async fn retained_media_rehydrates_a_retired_current_epoch_before_the_group_adva
         .expect("eligible fixture members");
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
     // Keep automatic wall-clock pruning out of this regression: relay sync
     // may take longer than a short retention window, including for the later
     // message that must remain retained across the commit.
@@ -11225,6 +11319,7 @@ async fn sweep_keeps_unread_message_in_read_marker_wall_second() {
         .expect("eligible fixture members");
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
     alice
         .update_message_retention(&group_id, 24 * 60 * 60)
         .await
@@ -11402,6 +11497,7 @@ async fn sweep_prunes_expired_messages_after_policy_turns_off() {
         .expect("eligible fixture members");
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
 
     alice
         .update_message_retention(&group_id, 24 * 60 * 60)
@@ -11508,6 +11604,7 @@ async fn encrypted_media_endpoint_updates_are_full_replacement_and_admin_only() 
         .expect("eligible fixture members");
     let group_id_hex = hex::encode(group_id.as_slice());
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
 
     let initial_group = app.group("alice", &group_id_hex).unwrap().unwrap();
     let initial_endpoints = initial_group
@@ -13195,6 +13292,7 @@ async fn account_storage_records_received_messages() {
     );
     assert_eq!(alice_groups[0].admin_policy.admins.len(), 1);
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
     let bob_groups = app.groups("bob").unwrap();
     assert_eq!(bob_groups[0].profile.name, "messages");
     assert_eq!(bob_groups[0].admin_policy, alice_groups[0].admin_policy);
@@ -14655,6 +14753,9 @@ async fn runtime_records_app_checkpoint_and_separate_broadcast_outcomes_for_rece
             if account_id_hex == &bob.account.account_id_hex && joined == &group_id)
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob.account.account_id_hex, &group_id)
+        .await
+        .unwrap();
     runtime
         .send_message(
             &alice.account.account_id_hex,
@@ -16153,6 +16254,9 @@ async fn confirmed_invite_welcome_resumes_after_restart() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
 
     welcome_policy.block();
     runtime
@@ -17009,6 +17113,9 @@ async fn convergence_settles_across_generations_with_mid_window_queued_sends() {
         )
     })
     .await;
+    accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
+        .await
+        .unwrap();
     let group_id_hex = hex::encode(group_id.as_slice());
 
     const ROUNDS: u32 = 3;
@@ -19369,6 +19476,7 @@ async fn moderation_report_wraps_reach_only_the_reports_relay_and_leave_group_re
         .operation
         .expect("eligible fixture members");
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group).unwrap();
     let sent = bob.send(&group, b"content under review").await.unwrap();
     let target = &sent.message_ids[0];
     alice.sync().await.unwrap();
@@ -19482,6 +19590,7 @@ async fn encrypted_reports_and_individual_dismissals_do_not_create_chat_rows() {
         .operation
         .expect("eligible fixture members");
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group).unwrap();
     let sent = bob.send(&group, b"content under review").await.unwrap();
     let target = &sent.message_ids[0];
     alice.sync().await.unwrap();
@@ -19879,6 +19988,7 @@ async fn delete_message_scrubs_locally_immediately_and_peer_scrubs_past_rollback
         .operation
         .expect("eligible fixture members");
     bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
 
     // Bob (non-admin) sends a chat and a tagged custom event carrying `imeta`,
     // then deletes both with kind:5.

@@ -570,6 +570,10 @@ async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message(
     })
     .await
     .expect("bob joins");
+    runtime
+        .accept_group_invite(&bob.label, &group)
+        .await
+        .unwrap();
     // Read from the lane's reader: asking the worker would be a turn, and so
     // a publish, of its own.
     let counts = runtime
@@ -731,6 +735,10 @@ async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
     })
     .await
     .expect("bob joins");
+    runtime
+        .accept_group_invite(&bob.label, &group)
+        .await
+        .unwrap();
 
     // Seed a plain message on the relay so Alice's recovery pass below sweeps,
     // stages, and exercises `Admit` as well as `Debt`/`Begin`/`Bookkeeping`.

@@ -9723,6 +9723,7 @@ mod tests {
                 .operation
                 .expect("eligible fixture members");
             bob_client.sync().await.unwrap();
+            bob_client.accept_group_invite(&group).unwrap();
             drop(alice);
             let published_before = setup_relay.published_events.lock().unwrap().len();
             let mut texts = Vec::with_capacity(message_count);

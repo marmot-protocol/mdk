@@ -1525,6 +1525,21 @@ fn sync_until_joined(home: &std::path::Path, relay: &str, account: &str, group_i
     );
 }
 
+fn sync_until_accepted(
+    home: &std::path::Path,
+    relay: &str,
+    account: &str,
+    group_id: &str,
+) -> Value {
+    let joined = sync_until_joined(home, relay, account, group_id);
+    run_json_with_relay(
+        home,
+        relay,
+        &["--account", account, "groups", "accept", group_id],
+    );
+    joined
+}
+
 fn sync_until_message(
     home: &std::path::Path,
     relay: &str,
@@ -2583,6 +2598,10 @@ fn media_upload_and_download_round_trip_through_blossom() {
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
     run_json(home.path(), &["--account", &bob, "sync"]);
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     let source_path = home.path().join("note.txt");
     let plaintext = b"hello encrypted cli media";
@@ -4280,6 +4299,10 @@ fn positional_group_and_message_commands_use_global_or_env_account() {
     } else {
         assert_eq!(bob_join["joined_groups"][0], group_id);
     }
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     run_json(
         home.path(),
@@ -4321,6 +4344,10 @@ fn messages_subscribe_streams_initial_messages_from_daemon() {
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
     run_json(home.path(), &["--account", &bob, "sync"]);
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     run_json(
         home.path(),
@@ -4438,6 +4465,10 @@ fn daemon_defaults_create_identities_and_deliver_messages_without_manual_sync_or
                 .is_some_and(|chats| chats.iter().any(|chat| chat["group_id"] == group_id))
         },
     );
+    run_json_without_relay(
+        home.path(),
+        &["--account", bob, "groups", "accept", group_id],
+    );
 
     let subscription = spawn_json_subscription_without_relay(
         home.path(),
@@ -4488,7 +4519,7 @@ fn message_send_accepts_hyphen_leading_text_after_group_flag() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     run_json(
         home.path(),
@@ -4520,7 +4551,7 @@ fn messages_plural_send_and_list_are_the_canonical_message_surface() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     run_json(
         home.path(),
@@ -4708,7 +4739,7 @@ fn messages_react_unreact_and_delete_are_typed_app_messages() {
         &["--account", &alice, "groups", "create", "lifecycle", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     let sent = run_json(
         home.path(),
@@ -4859,7 +4890,7 @@ fn messages_send_reply_to_round_trips_into_timeline_reply_preview() {
         &["--account", &alice, "groups", "create", "replies", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice sends the message Bob will reply to.
     let parent = run_json(
@@ -5140,7 +5171,7 @@ fn groups_leave_publishes_self_remove() {
         &["--account", &alice, "groups", "create", "departures", &bob],
     );
     let group_id = created["group_id"].as_str().expect("group id");
-    sync_until_joined(bob_home.path(), relay_url, &bob, group_id);
+    sync_until_accepted(bob_home.path(), relay_url, &bob, group_id);
     let group_events_before_leave = relay.event_count(445);
 
     let leave = run_json_with_relay(
@@ -5297,6 +5328,10 @@ fn chats_subscribe_streams_initial_chat_rows_from_daemon() {
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     let daemon = DaemonGuard::start(&socket, |wnd| {
         wnd.arg("--home")
@@ -5649,7 +5684,7 @@ fn chats_list_projects_unread_and_last_message() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     // A freshly joined chat with no messages still carries the additive
     // projection keys, as empty defaults (never absent), alongside the existing
@@ -5783,7 +5818,7 @@ fn chats_mark_read_clears_unread_and_persists() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice sends first (establishing her own read marker), then Bob replies so
     // Alice accrues one unread message from Bob.
@@ -5899,7 +5934,7 @@ fn chats_mark_read_at_older_message_leaves_newer_unread() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice seeds (establishing her own marker), then Bob sends two messages
     // Alice syncs one at a time so she can capture each id from the projection's
@@ -6058,7 +6093,7 @@ fn chats_mark_read_empty_chat_is_noop_success() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     // A chat with no messages has nothing to mark; mark-read succeeds as a no-op
     // and reports the empty projection rather than erroring.
@@ -6088,7 +6123,7 @@ fn chats_mark_read_unknown_message_id_is_silent_noop() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice seeds (establishing her own read marker at "seed"); Bob syncs it and
     // reacts to it, producing a real kind-7 (reaction) event id — a valid event
@@ -6200,7 +6235,7 @@ fn chats_list_archived_rows_carry_projection_keys() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     let archived = run_json(
         home.path(),
@@ -7295,7 +7330,7 @@ fn local_group_message_workflow_runs_through_the_dm_contract() {
         sorted_accounts([alice.as_str(), bob.as_str()])
     );
 
-    let bob_join = sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    let bob_join = sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
     assert_eq!(bob_join["joined_groups"][0], group_id);
 
     run_json(
@@ -7365,6 +7400,10 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
         serde_json::json!([alice])
     );
     run_json(home.path(), &["--account", &bob, "sync"]);
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     let chats = run_json(home.path(), &["--account", &bob, "chats", "list"]);
     assert_eq!(chats["chats"][0]["group_id"], group_id);
@@ -7486,6 +7525,10 @@ fn group_update_publishes_profile_component_changes() {
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
     run_json(home.path(), &["--account", &bob, "sync"]);
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     let updated = run_json(
         home.path(),
@@ -7531,6 +7574,10 @@ fn groups_set_avatar_url_round_trips_through_sync_and_show() {
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
     run_json(home.path(), &["--account", &bob, "sync"]);
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     // Set the URL avatar on alice.
     let set = run_json(
@@ -7726,7 +7773,7 @@ fn groups_promote_and_demote_update_admin_policy_authorization() {
         serde_json::json!(sorted_accounts([&alice, &bob]))
     );
 
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
     sync_until_admins(
         home.path(),
         &bob,
@@ -7773,7 +7820,7 @@ fn groups_promote_and_demote_update_admin_policy_authorization() {
             &bob,
         ],
     );
-    sync_until_joined(home.path(), test_relay_url(), &bob, demote_group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, demote_group_id);
     let observed = std::panic::catch_unwind(|| {
         sync_until_admins(
             home.path(),
@@ -7849,7 +7896,7 @@ fn group_members_invite_and_remove_flow_updates_projected_members() {
         &["--account", &alice, "group", "create", "general", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     let initial_members = run_json(
         home.path(),
@@ -7866,7 +7913,7 @@ fn group_members_invite_and_remove_flow_updates_projected_members() {
     );
     assert_eq!(invite["published"], 1);
     sync_until_member(home.path(), &bob, group_id, &carol);
-    sync_until_joined(home.path(), test_relay_url(), &carol, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &carol, group_id);
 
     let invited_members = run_json(
         home.path(),
@@ -7962,7 +8009,7 @@ fn three_user_message_lifecycle_covers_invite_remove_and_later_delivery() {
         &["--account", &alice, "group", "create", "three-way", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     run_json(
         home.path(),
@@ -7986,7 +8033,7 @@ fn three_user_message_lifecycle_covers_invite_remove_and_later_delivery() {
     );
     assert_eq!(invite["published"], 1);
     run_json(home.path(), &["--account", &bob, "sync"]);
-    let carol_join = sync_until_joined(home.path(), test_relay_url(), &carol, group_id);
+    let carol_join = sync_until_accepted(home.path(), test_relay_url(), &carol, group_id);
     assert_eq!(carol_join["joined_groups"][0], group_id);
 
     run_json(
@@ -8110,7 +8157,7 @@ fn real_local_relays_deliver_cli_messages_over_sdk_path() {
         );
         let group_id = created_group["group_id"].as_str().expect("group id");
 
-        let bob_join = sync_until_joined(home.path(), relay, &bob, group_id);
+        let bob_join = sync_until_accepted(home.path(), relay, &bob, group_id);
         assert_eq!(bob_join["joined_groups"][0], group_id);
 
         let body = format!("hello over {relay}");
@@ -8182,6 +8229,11 @@ fn daemon_real_relay_keeps_live_subscriptions_without_polling_knobs() {
     let group_id = created_group["group_id"].as_str().expect("group id");
 
     wait_until_chat_visible(home.path(), relay, &bob, group_id);
+    run_json_with_relay(
+        home.path(),
+        relay,
+        &["--account", &bob, "groups", "accept", group_id],
+    );
 
     let body = format!("daemon live hello over {relay}");
     run_json_with_relay(
@@ -8297,6 +8349,10 @@ fn plain_human_output_sanitizes_untrusted_remote_text_without_mutating_json_or_s
     assert!(
         !invites_plain.contains('\u{202e}'),
         "pending invite plain output must drop BiDi controls: {invites_plain:?}"
+    );
+    run_json(
+        home.path(),
+        &["--account", &bob, "groups", "accept", group_id],
     );
 
     run_json(
@@ -8685,7 +8741,7 @@ fn messages_edit_publishes_replacement_and_enforces_local_authorship() {
         &["--account", &alice, "groups", "create", "edits", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     let sent = run_json(
         home.path(),
@@ -8842,7 +8898,7 @@ fn groups_retention_is_inspectable_settable_and_founding() {
         created["profile"]["description"],
         "founding options description"
     );
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     let shown = run_json(
         home.path(),
@@ -8996,7 +9052,7 @@ fn groups_disband_lifecycle_exposes_pending_and_terminal_state() {
         &["--account", &alice, "groups", "create", "farewell", &bob],
     );
     let group_id = created["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     let status = run_json(
         home.path(),
@@ -9407,7 +9463,7 @@ fn groups_delete_local_removes_the_local_copy_without_leaving() {
         &["--account", &alice, "groups", "create", "local-only", &bob],
     );
     let group_id = created["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), relay_url, &bob, group_id);
+    sync_until_accepted(home.path(), relay_url, &bob, group_id);
 
     let unconfirmed = run_json_error_with_relay(
         home.path(),
@@ -9540,7 +9596,7 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
         &["--account", &alice, "groups", "create", "albums", &bob],
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &bob, group_id);
 
     let first_path = home.path().join("first.txt");
     let second_path = home.path().join("second.txt");
@@ -9857,7 +9913,7 @@ fn groups_add_members_can_assign_initial_admins_in_one_commit() {
         &["--account", &alice, "groups", "show", group_id],
     );
     assert_eq!(after["mls"]["epoch"], epoch_before + 1);
-    sync_until_joined(home.path(), test_relay_url(), &carol, group_id);
+    sync_until_accepted(home.path(), test_relay_url(), &carol, group_id);
     let recipient = run_json(
         home.path(),
         &["--account", &carol, "groups", "show", group_id],

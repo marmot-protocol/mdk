@@ -16,6 +16,20 @@ pub trait TransportRoutingPolicy: Send + Sync {
         &self,
         message: &TransportMessage,
     ) -> Result<TransportPublishTarget, TransportRoutingError>;
+    /// Pending invitations supply no ordinary publication or subscription route.
+    /// The runtime uses this target only for a locally authored departure.
+    #[doc(hidden)]
+    fn departure_publish_target(
+        &self,
+        _message: &TransportMessage,
+    ) -> Option<TransportPublishTarget> {
+        None
+    }
+    /// Frozen targets must also wait when their local copy is pending consent.
+    #[doc(hidden)]
+    fn group_awaits_confirmation(&self, _group_id: &GroupId) -> bool {
+        false
+    }
     /// Where an account-inbox message for `recipient` is published.
     fn inbox_target(
         &self,

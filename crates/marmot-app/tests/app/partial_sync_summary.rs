@@ -158,6 +158,10 @@ async fn pending_message_batch(messages: Vec<String>) -> PendingMessageBatch {
         )
     })
     .await;
+    runtime_bob_boot1
+        .accept_group_invite("bob", &group_id)
+        .await
+        .unwrap();
     runtime_bob_boot1.shutdown().await;
 
     PendingMessageBatch {

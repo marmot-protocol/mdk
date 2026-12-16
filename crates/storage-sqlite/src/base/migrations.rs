@@ -517,6 +517,8 @@ mod migration_0262_app_event_content_scrubbed;
 mod migration_0263_openmls_values_v3;
 #[path = "migrations/0264_binary_group_fanout_records.rs"]
 mod migration_0264_binary_group_fanout_records;
+#[path = "migrations/0265_declined_invitation_routes.rs"]
+mod migration_0265_declined_invitation_routes;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1955,6 +1957,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0264_binary_group_fanout_records",
         suspend_foreign_keys: &[],
         apply: migration_0264_binary_group_fanout_records::apply,
+    },
+    Migration {
+        version: 265,
+        name: "0265_declined_invitation_routes",
+        suspend_foreign_keys: &[],
+        apply: migration_0265_declined_invitation_routes::apply,
     },
 ];
 

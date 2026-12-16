@@ -1094,6 +1094,9 @@ async fn one_shot_sync(dir: &std::path::Path, url: &str) -> crate::SyncSummary {
     let mut client = app.client("bob").await.unwrap();
     assert!(client.has_in_place_recovery_runner());
     let summary = client.sync().await.unwrap();
+    for group in &summary.joined_groups {
+        client.accept_group_invite(group).unwrap();
+    }
     drop(client);
     app.inner.relay_plane.shutdown().await;
     summary
@@ -2948,7 +2951,7 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
     // Part 2: mixed single `admit_staged` batch [plain, plain, structural
     // Welcome (`routes_dirty == true`), plain] flushes immediately on the
     // structural Welcome and once more at batch end (2 checkpoints total, not
-    // 4), installs the new group's route, and projects every message.
+    // 4), holds the new group route pending consent, and projects every message.
     client.publish_key_package().await.unwrap();
     captured.0.lock().unwrap().clear();
     alice.send(&group, b"mixed-before-0").await.unwrap();
@@ -3026,13 +3029,22 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
         "joined-mid-batch"
     );
     assert!(
+        !client
+            .routing
+            .snapshot()
+            .group_routes
+            .iter()
+            .any(|entry| entry.group_id == group2)
+    );
+    client.accept_group_invite(&group2).unwrap();
+    assert!(
         client
             .routing
             .snapshot()
             .group_routes
             .iter()
             .any(|entry| entry.group_id == group2),
-        "mid-batch Welcome must refresh group routes immediately"
+        "acceptance must activate the mid-batch Welcome route"
     );
 
     // Part 3: a transient save failure at the end of a deferred plain batch

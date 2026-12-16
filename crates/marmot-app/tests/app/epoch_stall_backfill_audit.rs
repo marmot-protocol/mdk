@@ -320,6 +320,8 @@ async fn stalled_bob_in_a_live_group_with_config(
         sleep(Duration::from_millis(50)).await;
     }
 
+    bob.accept_group_invite(&group_id).unwrap();
+    bob.sync().await.unwrap();
     let nostr_group_id_hex = app_bob
         .group("bob", &group_id_hex)
         .unwrap()

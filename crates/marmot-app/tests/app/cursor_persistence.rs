@@ -231,6 +231,10 @@ async fn frozen_wake_collection_body() {
         )
     })
     .await;
+    runtime_bob_boot1
+        .accept_group_invite("bob", &group_id)
+        .await
+        .unwrap();
     // GroupJoined deliberately publishes as soon as the durable projection is
     // visible; it no longer implies that the background ordinary-subscription
     // rebuild has finished. This test cares about cursor persistence, so await

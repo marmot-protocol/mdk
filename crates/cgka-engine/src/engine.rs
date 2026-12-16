@@ -5117,6 +5117,74 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
+    /// Whether the exact locally authored carrier removes this device or its
+    /// own account from the admin policy, without changing another admin.
+    #[doc(hidden)]
+    pub fn is_local_departure_publication(
+        &self,
+        group_id: &GroupId,
+        message: &TransportMessage,
+    ) -> Result<bool, EngineError> {
+        if self.ensure_group_live(group_id).is_err() {
+            return Ok(false);
+        }
+        if let Some(intent) = self.storage.own_commit_intent(&message.id)? {
+            let SendIntent::UpdateAppComponents { updates, .. } = &intent.intent else {
+                return Ok(false);
+            };
+            return Ok(intent.group_id == *group_id
+                && crate::own_commit_intent::is_pure_self_step_down(
+                    &crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?,
+                    updates,
+                    &intent.baseline,
+                ));
+        }
+        let record = match self.storage.get_message(&message.id) {
+            Ok(record) => record,
+            Err(StorageError::NotFound) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if record.group_id != *group_id
+            || record.state != MessageState::Sent
+            || !StoredMessagePayload::decode(&record.payload)
+                .is_ok_and(|stored| stored.as_exact_transport() == Some(message))
+        {
+            return Ok(false);
+        }
+        let Some(leave) = self.storage.leave_request(group_id)? else {
+            return Ok(false);
+        };
+        if leave.last_proposed_epoch != Some(record.epoch) || leave.blocked.is_some() {
+            return Ok(false);
+        }
+        let group = match self.live_group_record(group_id) {
+            Ok(group) => group,
+            Err(EngineError::UnknownGroup(_) | EngineError::Storage(StorageError::NotFound)) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if group.epoch != record.epoch || group.is_terminal() {
+            return Ok(false);
+        }
+        let mut mls_group = match self.load_mls_group(group_id) {
+            Ok(group) => group,
+            Err(EngineError::UnknownGroup(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let provider = crate::provider::EngineOpenMlsProvider::<S>::new(
+            &self.crypto,
+            self.storage.mls_storage(),
+        );
+        Ok(self.sent_self_remove_leaving_gate_should_restore(
+            group_id,
+            &mut mls_group,
+            &group,
+            &provider,
+            std::slice::from_ref(&record),
+        )?)
+    }
+
     fn sent_self_remove_leaving_gate_should_restore(
         &self,
         group_id: &GroupId,

@@ -70,8 +70,8 @@ use crate::key_package::{
     KeyPackagePublication, KeyPackagePublisher, KeyPackageSlotWithdrawal, NoopKeyPackagePublisher,
 };
 use crate::routing::{
-    StaticTransportRouting, TransportRoutingPolicy, publish_target_group_id, publish_target_kind,
-    publish_target_relay_urls, size_check_endpoints,
+    StaticTransportRouting, TransportRoutingError, TransportRoutingPolicy, publish_target_group_id,
+    publish_target_kind, publish_target_relay_urls, size_check_endpoints,
 };
 use crate::session::{
     AccountDeviceSession, CanonicalGroupMembership, CreateGroupEffects, DetachedWelcomeHolds,
@@ -7068,24 +7068,29 @@ where
     }
 
     pub fn has_pending_outbound_fanouts(&self, group_id: &GroupId) -> AccountResult<bool> {
-        Ok(self
-            .session
-            .outbound_fanouts_for_group(group_id)?
-            .iter()
-            .any(|fanout| {
-                let outcome = fanout.outcome();
-                let has_unreserved_outstanding = (0..fanout.request().target.endpoints().len())
-                    .any(|index| {
-                        fanout
-                            .target_status(index)
-                            .is_some_and(|status| status.is_outstanding())
-                            && !self.outbound_fanout_target_detached(fanout.message_id(), index)
-                    });
-                has_unreserved_outstanding
-                    || matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
-                    || !fanout.pending_post_confirmation_welcomes().is_empty()
-                    || (outcome.accepted_targets > 0 && fanout.application_message().is_some())
-            }))
+        for fanout in self.session.outbound_fanouts_for_group(group_id)? {
+            let outcome = fanout.outcome();
+            match fanout_retirement(&fanout, &outcome) {
+                FanoutRetirement::AwaitProjection(_) => return Ok(true),
+                FanoutRetirement::Retire => continue,
+                FanoutRetirement::Keep => {}
+            }
+            let retryable = fanout
+                .target_statuses()
+                .iter()
+                .enumerate()
+                .any(|(index, status)| {
+                    status.is_outstanding()
+                        && !self.outbound_fanout_target_detached(fanout.message_id(), index)
+                })
+                || matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
+                || !fanout.pending_post_confirmation_welcomes().is_empty()
+                || (outcome.accepted_targets > 0 && fanout.application_message().is_some());
+            if retryable && self.outbound_fanout_admitted(&fanout)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Return the earliest durable retry cutoff up to the first fanout below
@@ -7102,13 +7107,14 @@ where
         let mut earliest = None;
         for fanout in self.session.outbound_fanouts_for_group(group_id)? {
             let outcome = fanout.outcome();
-            if outcome.accepted_targets > 0
-                && outcome.fanout_complete
-                && fanout.application_message().is_some()
-            {
-                // Local projection acknowledgement cleanup should not wait
-                // behind an unrelated transport backoff in the same group.
-                return Ok(None);
+            match fanout_retirement(&fanout, &outcome) {
+                // This cleanup sends nothing and need not wait for transport.
+                FanoutRetirement::AwaitProjection(_) => return Ok(None),
+                FanoutRetirement::Retire => continue,
+                FanoutRetirement::Keep => {}
+            }
+            if !self.outbound_fanout_admitted(&fanout)? {
+                continue;
             }
             if matches!(fanout.mls_state(), FanoutMlsState::Confirmed)
                 && !fanout.pending_post_confirmation_welcomes().is_empty()
@@ -7960,6 +7966,9 @@ where
             let outcome = fanout.outcome();
             let retirement = fanout_retirement(&fanout, &outcome);
             if matches!(retirement, FanoutRetirement::Keep) {
+                if !self.outbound_fanout_admitted(&fanout)? {
+                    continue;
+                }
                 let fanout_group = fanout.group_id().cloned();
                 let status = Box::pin(self.drive_outbound_fanout(
                     fanout,
@@ -9010,6 +9019,9 @@ where
         let Some(mut fanout) = self.session.transport_fanout(message_id)? else {
             return Ok(());
         };
+        if !self.publish_admitted(&fanout.target, &fanout.exact_message)? {
+            return Ok(());
+        }
         match self.welcome_hold(message_id, &fanout.exact_message.envelope)? {
             // A withdrawn or expired Welcome's remaining retries go with it,
             // once a saved acceptance that meets its policy is reconciled: an
@@ -9322,6 +9334,43 @@ where
         .await
     }
 
+    fn outbound_fanout_admitted(&self, fanout: &OutboundFanout) -> AccountResult<bool> {
+        self.publish_admitted(&fanout.request().target, &fanout.request().message)
+    }
+
+    fn publish_admitted(
+        &self,
+        target: &TransportPublishTarget,
+        message: &TransportMessage,
+    ) -> AccountResult<bool> {
+        let TransportPublishTarget::Group { group_id, .. } = target else {
+            return Ok(true);
+        };
+        Ok(!self.routing.group_awaits_confirmation(group_id)
+            || self
+                .session
+                .is_local_departure_publication(group_id, message)?)
+    }
+
+    fn admitted_publish_target(
+        &self,
+        message: &TransportMessage,
+    ) -> AccountResult<Result<TransportPublishTarget, TransportRoutingError>> {
+        match self.routing.publish_target(message) {
+            Err(TransportRoutingError::MissingGroupRoute) => {
+                let Some(target) = self.routing.departure_publish_target(message) else {
+                    return Ok(Err(TransportRoutingError::MissingGroupRoute));
+                };
+                Ok(if self.publish_admitted(&target, message)? {
+                    Ok(target)
+                } else {
+                    Err(TransportRoutingError::MissingGroupRoute)
+                })
+            }
+            target => Ok(target),
+        }
+    }
+
     async fn publish_one_with_post_confirmation_welcomes(
         &mut self,
         message: TransportMessage,
@@ -9342,7 +9391,15 @@ where
             None => (None, None, Vec::new(), CommitWelcomeSeals::default()),
         };
         if matches!(message.envelope, TransportEnvelope::GroupMessage { .. }) || pending.is_some() {
-            let target = match self.routing.publish_target(&message) {
+            let routed = match self.admitted_publish_target(&message) {
+                Ok(routed) => routed,
+                Err(error) => {
+                    self.rollback_unstaged_pending(pending, output, queue)
+                        .await?;
+                    return Err(error);
+                }
+            };
+            let target = match routed {
                 Ok(target) => target,
                 Err(error) => {
                     output.failures.push(PublishFailure {

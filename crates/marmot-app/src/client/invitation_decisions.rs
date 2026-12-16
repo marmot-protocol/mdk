@@ -192,6 +192,18 @@ impl AppClient {
         &self,
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
+        if self
+            .state
+            .groups
+            .get(group_id)
+            .is_some_and(|group| group.pending_confirmation)
+        {
+            return Ok(false);
+        }
+        self.invitation_not_declined(group_id)
+    }
+
+    pub(super) fn invitation_not_declined(&self, group_id: &GroupId) -> Result<bool, AppError> {
         let account = self.app.account_storage(&self.state.label)?;
         let Some(admission) = account.invitation_admission(group_id)? else {
             return Ok(true);
@@ -687,7 +699,7 @@ impl AppClient {
             storage.defer_uninstalled_invitation_decision(decision)?;
             return Ok(false);
         }
-        if group.is_none() {
+        let Some(group) = group else {
             // Only an actual local deletion retires this copy's application
             // work. A native admission can precede its App checkpoint; keep
             // its existing debt while that ordinary projection is missing.
@@ -702,15 +714,13 @@ impl AppClient {
                 return Ok(false);
             }
             return Ok(true);
-        }
+        };
         // Winning values durably owe this pass. Reuse its retry ownership to
         // wake an existing gap even if only application state changed, with no
         // chat epoch or device-group eligibility change. A failed read above
         // keeps the work owed; a duplicate/losing value never re-arms it.
         self.invitation_decision_changes_sibling_gaps(&group_id);
-        if let Some(group) = &group
-            && let Some(cached) = self.state.groups.get_hex_mut(&decision.group_id_hex)
-        {
+        if let Some(cached) = self.state.groups.get_hex_mut(&decision.group_id_hex) {
             *cached = group.clone();
         }
         if work.decline_owed && decision.declined {
@@ -774,10 +784,26 @@ impl AppClient {
                 }
             }
             if leave_requested || !native_member {
-                if group.is_some() {
-                    self.set_group_invite_confirmation(&group_id, false, true)?;
-                    self.invitations_settled.push(group_id.clone());
+                // A retry can find the native request before the original
+                // departure wrote its membership projection.
+                if leave_requested && group.pending_confirmation {
+                    match self
+                        .app
+                        .stored_group_self_membership(&self.state.label, &decision.group_id_hex)?
+                    {
+                        Some(SelfMembership::Member) => {
+                            self.record_local_group_departure(&group_id)?;
+                        }
+                        Some(membership) => {
+                            if let Some(group) = self.state.groups.get_mut(&group_id) {
+                                group.self_membership = membership;
+                            }
+                        }
+                        None => {}
+                    }
                 }
+                self.settle_group_invite(&group_id, true)?;
+                self.invitations_settled.push(group_id.clone());
                 // Native Leave owns the departure already, but application
                 // work stays owed until its fallible presentation save succeeds.
                 storage
@@ -789,12 +815,12 @@ impl AppClient {
             }
         } else if work.apply_owed {
             if let Some(projection) = self.accepted_invitation_projection(&group_id)? {
-                self.set_group_invite_confirmation(&group_id, false, projection.archived)?;
+                self.settle_group_invite(&group_id, projection.archived)?;
                 self.invitations_settled.push(group_id.clone());
                 storage.mark_invitation_decision_applied(decision)?;
-            } else if group.as_ref().is_none_or(|group| {
-                !group.pending_confirmation || group.self_membership != SelfMembership::Member
-            }) || account.leave_request(&group_id)?.is_some()
+            } else if !group.pending_confirmation
+                || group.self_membership != SelfMembership::Member
+                || account.leave_request(&group_id)?.is_some()
                 || self.runtime.group_record(&group_id)?.is_terminal()
             {
                 // Canonical disband can retain a pending Member projection.

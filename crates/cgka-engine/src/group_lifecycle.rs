@@ -4357,6 +4357,9 @@ impl<S: StorageProvider> Engine<S> {
             )?;
             if local_state_is_stale {
                 if consent.is_some() {
+                    // This consent replaces the old copy, including its
+                    // outstanding departure, with the verified new admission.
+                    storage.clear_leave_request(&group_id)?;
                     for snapshot in storage.list_group_snapshots(&group_id)? {
                         storage.release_group_snapshot(&group_id, &snapshot)?;
                     }
@@ -4625,6 +4628,10 @@ impl<S: StorageProvider> Engine<S> {
         // halted Unrecoverable, exit through `repair_to_stable` rather than a
         // blind `set_stable` overwrite (mdk#971). The group record written
         // above already clears the durable `unrecoverable` marker.
+        if consent.is_some() {
+            self.leave_requests.remove(&group_id);
+            self.leaving_groups.remove(&group_id);
+        }
         let joined_epoch = EpochId(mls_group.epoch().as_u64());
         self.invalidate_deferred_peel_candidate_cache(&group_id);
         let join_reason = if repaired_unrecoverable {

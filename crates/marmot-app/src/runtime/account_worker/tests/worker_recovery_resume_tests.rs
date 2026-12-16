@@ -130,6 +130,10 @@ async fn comparison_result_waits_for_worker_submission_before_durable_admission(
     .await
     .expect("peer joins before the missing message is published");
     runtime
+        .accept_group_invite(&bob.label, &group)
+        .await
+        .unwrap();
+    runtime
         .accounts()
         .workers
         .lock()

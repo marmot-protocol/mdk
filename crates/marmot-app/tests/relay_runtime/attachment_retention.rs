@@ -26,6 +26,7 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
             .operation
             .expect("eligible fixture members");
         bob.sync().await.unwrap();
+        bob.accept_group_invite(&group).unwrap();
         drop(alice);
         drop(bob);
         let runtime = MarmotAppRuntime::new(app.clone());

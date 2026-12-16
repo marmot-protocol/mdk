@@ -143,6 +143,10 @@ async fn setup_alice_and_bob_in_two_groups(
     .await
     .expect("bob joins both groups");
     runtime.catch_up_accounts().await.unwrap();
+    for group in [&group_a, &group_b] {
+        runtime.accept_group_invite("bob", group).await.unwrap();
+    }
+    runtime.catch_up_accounts().await.unwrap();
 
     // Send one seed message in Group B and confirm Bob receives it live so
     // Group B's state is live and synchronized before fault injection.
@@ -419,6 +423,7 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
     .await
     .expect("bob joins group A");
     runtime.catch_up_accounts().await.unwrap();
+    runtime.accept_group_invite("bob", &group_a).await.unwrap();
 
     let bob_storage = app.account_storage("bob").unwrap();
 

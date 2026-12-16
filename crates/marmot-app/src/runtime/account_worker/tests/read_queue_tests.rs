@@ -739,6 +739,8 @@ async fn host_reads_wait_behind_a_held_convergence_pass() {
         .expect("the create's Welcome wave settles")
         .unwrap();
     runtime.catch_up_accounts().await.unwrap();
+    runtime.accept_group_invite("bob", &group).await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
     runtime
         .update_group_profile("alice", &group, Some("changed".into()), None)
         .await
