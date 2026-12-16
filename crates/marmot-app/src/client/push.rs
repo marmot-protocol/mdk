@@ -1425,14 +1425,102 @@ impl AppClient {
         }
     }
 
-    /// Whether a snapshot this device owes can be sent now.
-    pub(crate) fn has_due_push_snapshot(&self) -> bool {
+    /// Sample or return the jittered send deadline (Unix ms) for an inviter's
+    /// owed push snapshot once its adding Commit has merged.
+    fn push_snapshot_due_at_ms(&self, group_id_hex: &str, after_epoch: u64, now_ms: i64) -> i64 {
+        let max_dur = self.push_announce_timing.snapshot_jitter_max;
+        if max_dur.is_zero()
+            || self
+                .runtime
+                .maintenance_timing()
+                .contention_jitter_max
+                .is_zero()
+        {
+            return now_ms;
+        }
+        let key = (group_id_hex.to_owned(), after_epoch);
+        let mut map = self
+            .push_snapshot_due_at_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&due_at) = map.get(&key) {
+            return due_at;
+        }
+        map.retain(|(group, _), _| group != group_id_hex);
+        let max_ms = u64::try_from(max_dur.as_millis()).unwrap_or(u64::MAX);
+        let min_ms = u64::try_from(self.push_announce_timing.snapshot_jitter_min.as_millis())
+            .unwrap_or(u64::MAX)
+            .min(max_ms);
+        let delay_ms =
+            cgka_traits::EntropySource::sample_inclusive(&cgka_traits::OsEntropy, min_ms, max_ms);
+        let due_at = now_ms.saturating_add(i64::try_from(delay_ms).unwrap_or(i64::MAX));
+        map.insert(key, due_at);
+        due_at
+    }
+
+    fn clear_push_snapshot_jitter(&self, group_id_hex: &str) {
+        self.push_snapshot_due_at_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(group, _), _| group != group_id_hex);
+    }
+
+    /// Whether any owed push snapshot is ready to send once its jitter window
+    /// finishes, so the worker's `Job::Push` timer stays armed until it comes due.
+    pub(crate) fn has_pending_push_snapshot_jitter(&self) -> bool {
+        let now_ms = self.push_now_ms();
         match self.app.owed_group_push_snapshots(&self.state.label) {
             Ok(owed) => owed.into_iter().any(|(group_id_hex, after_epoch)| {
-                !matches!(
+                matches!(
                     self.push_gossip_gate(&group_id_hex, Some(after_epoch)),
-                    PushGossipGate::NotYet
-                )
+                    PushGossipGate::Due
+                ) && self.push_snapshot_due_at_ms(&group_id_hex, after_epoch, now_ms) > now_ms
+            }),
+            Err(_) => true,
+        }
+    }
+
+    /// Earliest strictly future wait until a jittered push snapshot or repair
+    /// reply comes due in an actionable (`PushGossipGate::Due`) group, so
+    /// `Job::Push` wakes when it is ready instead of waiting for the next 15 s
+    /// fallback tick. Already-due work and held groups return `None` so
+    /// `Job::Push` falls back to the retry timer instead of busy-looping.
+    pub(crate) fn next_push_jitter_wait(&self) -> Option<std::time::Duration> {
+        let now_ms = self.push_now_ms();
+        let mut earliest: Option<i64> = self.next_future_push_repair_due_at_ms(now_ms);
+        if let Ok(owed) = self.app.owed_group_push_snapshots(&self.state.label) {
+            for (group_id_hex, after_epoch) in owed {
+                if matches!(
+                    self.push_gossip_gate(&group_id_hex, Some(after_epoch)),
+                    PushGossipGate::Due
+                ) {
+                    let due_at = self.push_snapshot_due_at_ms(&group_id_hex, after_epoch, now_ms);
+                    if due_at > now_ms {
+                        earliest = Some(earliest.map_or(due_at, |cur| cur.min(due_at)));
+                    }
+                }
+            }
+        }
+        earliest.map(|due_at| {
+            let remaining_ms = u64::try_from(due_at.saturating_sub(now_ms))
+                .unwrap_or(1)
+                .max(1);
+            std::time::Duration::from_millis(remaining_ms)
+        })
+    }
+
+    /// Whether a snapshot this device owes can be sent now.
+    pub(crate) fn has_due_push_snapshot(&self) -> bool {
+        let now_ms = self.push_now_ms();
+        match self.app.owed_group_push_snapshots(&self.state.label) {
+            Ok(owed) => owed.into_iter().any(|(group_id_hex, after_epoch)| {
+                match self.push_gossip_gate(&group_id_hex, Some(after_epoch)) {
+                    PushGossipGate::NotYet => false,
+                    PushGossipGate::Void => true,
+                    PushGossipGate::Due => {
+                        self.push_snapshot_due_at_ms(&group_id_hex, after_epoch, now_ms) <= now_ms
+                    }
+                }
             }),
             Err(error) => {
                 tracing::warn!(
@@ -1529,47 +1617,54 @@ impl AppClient {
                 return true;
             }
         };
+        let now_ms = self.push_now_ms();
         let mut pending = false;
         for (group_id_hex, after_epoch) in owed {
             let settle = match self.push_gossip_gate(&group_id_hex, Some(after_epoch)) {
                 PushGossipGate::NotYet => continue,
                 PushGossipGate::Void => true,
-                PushGossipGate::Due => match self.send_push_snapshot(&group_id_hex).await {
-                    Ok(()) => true,
-                    // The group's state changed since it was checked; the
-                    // next check settles or sends the snapshot.
-                    Err(
-                        AppError::GroupRemoved(_)
-                        | AppError::GroupDisbanding(_)
-                        | AppError::UserBlocked,
-                    ) => false,
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "marmot_app::notifications",
-                            method = "send_owed_push_snapshots",
-                            error_kind = error.privacy_safe_kind(),
-                            "push snapshot remains owed",
-                        );
-                        pending = true;
-                        false
+                PushGossipGate::Due => {
+                    if self.push_snapshot_due_at_ms(&group_id_hex, after_epoch, now_ms) > now_ms {
+                        continue;
                     }
-                },
+                    match self.send_push_snapshot(&group_id_hex).await {
+                        Ok(()) => true,
+                        // The group's state changed since it was checked; the
+                        // next check settles or sends the snapshot.
+                        Err(
+                            AppError::GroupRemoved(_)
+                            | AppError::GroupDisbanding(_)
+                            | AppError::UserBlocked,
+                        ) => false,
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "marmot_app::notifications",
+                                method = "send_owed_push_snapshots",
+                                error_kind = error.privacy_safe_kind(),
+                                "push snapshot remains owed",
+                            );
+                            pending = true;
+                            false
+                        }
+                    }
+                }
             };
-            if settle
-                && let Err(error) = self.app.replace_group_push_snapshot_owed(
+            if settle {
+                self.clear_push_snapshot_jitter(&group_id_hex);
+                if let Err(error) = self.app.replace_group_push_snapshot_owed(
                     &self.state.label,
                     &group_id_hex,
                     after_epoch,
                     None,
-                )
-            {
-                tracing::warn!(
-                    target: "marmot_app::notifications",
-                    method = "send_owed_push_snapshots",
-                    error_kind = error.privacy_safe_kind(),
-                    "sent push snapshot was not settled",
-                );
-                pending = true;
+                ) {
+                    tracing::warn!(
+                        target: "marmot_app::notifications",
+                        method = "send_owed_push_snapshots",
+                        error_kind = error.privacy_safe_kind(),
+                        "sent push snapshot was not settled",
+                    );
+                    pending = true;
+                }
             }
         }
         pending

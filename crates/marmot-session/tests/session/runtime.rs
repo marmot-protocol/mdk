@@ -3269,19 +3269,25 @@ async fn delayed_welcome_for_replaced_key_package_keeps_current_consumption() {
         "the delayed Welcome must not replace the current package's marker"
     );
     assert!(retained_entry(&lifecycle, &first).consumed);
+    let due_at = runtime
+        .maintenance_due(&[])
+        .unwrap()
+        .at
+        .expect("consumed current KeyPackage must schedule a jittered replacement");
+    wall.set(due_at.0);
     assert!(runtime.key_package_network_maintenance_due().unwrap());
 
-    wall.set(now + 10);
+    let replace_at = due_at.0;
     runtime.publish_fresh_key_package().await.unwrap();
     let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
     let replaced = retained_entry(&lifecycle, &second);
     assert!(replaced.consumed);
     assert_eq!(
         replaced.delete_at().0,
-        now + 10 + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS
+        replace_at + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS
     );
 
-    wall.set(now + 10 + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS);
+    wall.set(replace_at + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS);
     assert_eq!(
         runtime
             .sweep_expired_key_package_private_material()
@@ -3409,11 +3415,17 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
     let alice_id = initial.session().self_id();
     drop(initial);
 
+    let wall = Arc::new(TestWallClock::new(unix_now()));
     let mut runtime = AccountDeviceRuntime::new(
         session(alice_database, &key, b"alice"),
         RecordingAdapter::default(),
         policy,
         FlakyKeyPackages::new(1),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
     );
     runtime
         .publish_fresh_key_package()
@@ -3449,6 +3461,12 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
         Some(key_package_ref(&pending))
     );
     assert!(!retained_entry(&lifecycle, &first).consumed);
+    let due_at = runtime
+        .maintenance_due(&[])
+        .unwrap()
+        .at
+        .expect("promoted consumed KeyPackage must schedule a jittered replacement");
+    wall.set(due_at.0);
     assert!(runtime.key_package_network_maintenance_due().unwrap());
 }
 
@@ -7011,7 +7029,7 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
         "ingest should schedule the delayed auto-commit, not publish it immediately"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_050)).await;
     let advanced = runtime.advance_convergence(&group_id).await.unwrap();
 
     // The auto-published commit was accepted by a relay but missed required_acks

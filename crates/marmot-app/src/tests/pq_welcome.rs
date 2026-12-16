@@ -1853,6 +1853,7 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
     bob.accept_group_invite(&g1).unwrap();
     assert!(bob.state_group_record(&g1).is_some());
 
+    bob.publish_key_package().await.unwrap();
     bob.run_due_maintenance().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
     bob_cursor = relay.published_events.lock().unwrap().len();
@@ -1965,8 +1966,9 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
         bob.state_group_record(&g1).is_some(),
         "bob must join post-forget kind 442 re-invite immediately via rotated KeyPackage"
     );
-    // Catch up Bob's KeyPackage maintenance after joining G1 so Bob again holds a fresh
+    // Rotate Bob's KeyPackage after joining G1 so Bob again holds a fresh
     // unconsumed published KeyPackage (`kp_post_rejoin`) with zero maintenance owed before step 4.
+    bob.publish_key_package().await.unwrap();
     bob.run_due_maintenance().await.unwrap();
     sync_directory_from_relay(&relay, &fetcher);
     assert!(!bob.key_package_maintenance_requires_catch_up());

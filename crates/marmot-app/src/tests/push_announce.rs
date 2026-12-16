@@ -347,6 +347,7 @@ async fn token_change_after_the_window_is_shared_then_announced() {
     finish_post_join_fetch(&fx.bob, &group);
     fx.bob.can_fetch().await;
     end_join_windows(&mut fx.bob);
+    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
     assert!(!retry(&mut fx.bob).await);
     assert!(
         fx.bob
@@ -403,6 +404,7 @@ async fn changed_record_left_in_the_outbox_is_reshared_and_announced_again() {
     finish_post_join_fetch(&fx.bob, &group);
     fx.bob.can_fetch().await;
     end_join_windows(&mut fx.bob);
+    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
     assert!(!retry(&mut fx.bob).await);
 
     tokio::time::sleep(Duration::from_millis(2)).await;
@@ -439,6 +441,7 @@ async fn a_change_shared_before_the_catch_up_is_announced_after_it() {
     finish_post_join_fetch(&fx.bob, &group);
     fx.bob.can_fetch().await;
     end_join_windows(&mut fx.bob);
+    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
     assert!(!retry(&mut fx.bob).await);
     let announced = gossip_state(&fx.bob, &group_hex)
         .last_announced_at_ms
@@ -511,6 +514,7 @@ async fn an_idle_token_change_goes_out_plain_and_its_announce_follows() {
     finish_post_join_fetch(&fx.bob, &group);
     fx.bob.can_fetch().await;
     end_join_windows(&mut fx.bob);
+    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
     assert!(!retry(&mut fx.bob).await);
 
     // A worker that sampled the clock once as it opened, then went idle:
@@ -560,6 +564,7 @@ async fn settle_then_idle_for_an_hour(fx: &mut Fixture, cut: bool) {
     fx.bob.client.test_push_now_ms = Some(start);
     fx.bob.can_fetch().await;
     end_join_windows(&mut fx.bob);
+    fx.bob.client.push_announce_timing.repair_jitter_max = Duration::ZERO;
     assert!(!retry(&mut fx.bob).await);
     fx.bob.client.push_announce_timing.catch_up_settle =
         PushAnnounceTiming::default().catch_up_settle;
@@ -1034,4 +1039,35 @@ async fn large_group_join_window_spreads_announces_past_base_window() {
             joiner.label
         );
     }
+}
+
+/// Even small groups (<= 10 members) apply a randomized post-join jitter window
+/// past the 120 s base window so kind:447 announces do not echo at exact T.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_group_join_window_applies_randomized_jitter_past_base_window() {
+    let mut fx = Fixture::new().await;
+    finish_post_join_fetch(&fx.bob, &fx.group);
+    fx.bob.can_fetch().await;
+
+    let base_ms = i64::try_from(PushAnnounceTiming::default().join_window.as_millis()).unwrap();
+    fx.bob
+        .client
+        .app
+        .count_push_join_window_time(&fx.bob.label, base_ms)
+        .unwrap();
+    assert!(
+        !fx.bob.client.has_due_push_announce(),
+        "small-group joiner must not announce at exact 120 s base window"
+    );
+
+    // Within the 30 s small-group jitter ceiling (1 s..=30 s), the announce comes due.
+    fx.bob
+        .client
+        .app
+        .count_push_join_window_time(&fx.bob.label, 30_000)
+        .unwrap();
+    assert!(
+        fx.bob.client.has_due_push_announce(),
+        "small-group joiner must become due once the 30 s jitter ceiling passes"
+    );
 }

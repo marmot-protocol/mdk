@@ -18,6 +18,7 @@ fn passes_with_bob<'a>(
         for _ in 0..rounds {
             for device in devices.iter_mut() {
                 deliver_new(&mut device.client, relay, &mut device.cursor).await;
+                device.client.link_chat_add_due_at = None;
                 device.client.run_due_maintenance().await.unwrap();
             }
             deliver_new(bob, relay, bob_cursor).await;

@@ -39,6 +39,19 @@ struct RecipientState {
     coordinators: Vec<MemberId>,
 }
 
+/// Sample a ±25% jittered retry delay around [`RECOVERY_RETRY_SECS`] for
+/// `attempts` (1-indexed), avoiding fixed-cadence recovery retry fingerprints.
+fn jittered_recovery_retry_secs(entropy: &dyn cgka_traits::EntropySource, attempts: u32) -> u64 {
+    let index = usize::try_from(attempts.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(RECOVERY_RETRY_SECS.len() - 1);
+    let base = RECOVERY_RETRY_SECS[index];
+    let delta = base.div_ceil(4);
+    let min = base.saturating_sub(delta).max(1);
+    let max = base.saturating_add(delta);
+    entropy.sample_inclusive(min, max)
+}
+
 /// Whether `state` brings fresh coordinator-set or epoch evidence relative to
 /// `record`, which unparks a parked recipient episode or resets an active one.
 fn recipient_recovery_fresh_evidence(record: &Record, state: &RecipientState) -> bool {
@@ -657,10 +670,10 @@ where
             if record.role == Role::Recipient {
                 record.total_attempts = record.total_attempts.saturating_add(1);
             }
-            let index = usize::try_from(record.attempts.saturating_sub(1))
-                .unwrap_or(usize::MAX)
-                .min(RECOVERY_RETRY_SECS.len() - 1);
-            record.retry_at = now.saturating_add(RECOVERY_RETRY_SECS[index]);
+            record.retry_at = now.saturating_add(jittered_recovery_retry_secs(
+                self.entropy.as_ref(),
+                record.attempts,
+            ));
             if !peers.contains(&record.peer) {
                 peers.push(record.peer.clone());
             }
@@ -1538,4 +1551,43 @@ fn recovery_expected_refusal(error: &EngineError) -> bool {
             | EngineError::GroupRecoveryUnsettled { .. }
             | EngineError::GroupRecoverySourceMismatch { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedEntropy(u64);
+
+    impl cgka_traits::EntropySource for FixedEntropy {
+        fn fill_bytes(&self, dest: &mut [u8]) {
+            for chunk in dest.chunks_mut(8) {
+                chunk.copy_from_slice(&self.0.to_le_bytes()[..chunk.len()]);
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_retry_schedule_jitters_each_tier_by_25_percent() {
+        let expected_bounds = [
+            (1, 3, 7),
+            (2, 11, 19),
+            (3, 22, 38),
+            (4, 45, 75),
+            (5, 90, 150),
+            (9, 90, 150),
+        ];
+        for (attempts, min, max) in expected_bounds {
+            assert_eq!(
+                jittered_recovery_retry_secs(&FixedEntropy(0), attempts),
+                min,
+                "min bound mismatch for attempt {attempts}"
+            );
+            assert_eq!(
+                jittered_recovery_retry_secs(&FixedEntropy(max - min), attempts),
+                max,
+                "max bound mismatch for attempt {attempts}"
+            );
+        }
+    }
 }

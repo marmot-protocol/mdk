@@ -872,11 +872,10 @@ pub(crate) fn validate_reinit_proposal_against_parent(
                             "reinit_must_rotate_nostr_group_id",
                         ));
                     }
-                    if new_routing.relays != old_routing.relays {
-                        return Err(EngineError::ReInitAuthorizationFailed(
-                            "reinit_must_preserve_routing_relays",
-                        ));
-                    }
+                    // Active admins may migrate `0x8004` routing relays during
+                    // `ReInit` (`app-components/nostr-routing-v1.md`); admin
+                    // authorization is enforced by `authorize_proposal`, and
+                    // `decode_nostr_routing_v1` above validates the relay list.
                 }
             }
             other => {

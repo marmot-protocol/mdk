@@ -5845,7 +5845,7 @@ fn selfremove_runtime_deadline_survives_encrypted_reopen_and_clears_after_publis
             .scheduled_self_remove_auto_commit_delay_ms(&group_id)
             .unwrap()
             .expect("a processed SelfRemove must keep the runtime timer armed");
-        assert!((10..=50).contains(&delay));
+        assert!((250..=2_000).contains(&delay));
         let elapsed = if reopen {
             0
         } else {

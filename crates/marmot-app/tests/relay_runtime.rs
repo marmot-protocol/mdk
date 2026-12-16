@@ -4431,7 +4431,7 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
     // before inviting him again. Otherwise Alice's lookup can read the
     // consumed package, then journal the replacement before selecting, which
     // fences the package it read and reports Bob `Incomplete`.
-    runtime.run_due_maintenance(&bob_id).await.unwrap();
+    runtime.rotate_key_package(&bob_id).await.unwrap();
     let (replaced, pending) = bob_key_packages();
     assert!(!pending);
     assert_eq!(replaced.len(), first_key_packages.len());
@@ -9824,7 +9824,7 @@ async fn relay_app_runtime_publishes_member_leave() {
         "sync should observe the SelfRemove proposal and schedule convergence, not publish immediately"
     );
 
-    sleep(Duration::from_millis(75)).await;
+    sleep(Duration::from_millis(2_100)).await;
     let convergence = alice.retry_group_convergence(&group_id).await.unwrap();
     assert_eq!(convergence.published, 1);
     assert_eq!(alice.members(&group_id).unwrap().len(), 1);

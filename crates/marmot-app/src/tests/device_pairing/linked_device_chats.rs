@@ -51,6 +51,7 @@ fn passes<'a>(
         for _ in 0..rounds {
             for device in devices.iter_mut() {
                 deliver_new(&mut device.client, relay, &mut device.cursor).await;
+                device.client.link_chat_add_due_at = None;
                 device.client.run_due_maintenance().await.unwrap();
             }
         }
@@ -317,9 +318,9 @@ async fn the_approving_device_adds_a_new_device_to_its_chats() {
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
 
     // The phone asks the laptop for KeyPackages, takes them, and adds the
-    // laptop to each chat.
+    // laptop to each chat (one chat per pass under LINK_CHAT_ADDS_PER_PASS = 1).
     passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
-    passes(&relay, &mut [&mut phone], 1).await;
+    passes(&relay, &mut [&mut phone], chats.len()).await;
     assert_eq!(taken_from(&phone, &laptop), chats.len());
     let mut phone = reopen(phone).await;
     let mut laptop = reopen(laptop).await;
@@ -542,7 +543,7 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
         // The decision the phone records for `accepted_unrecorded` reaches the
         // laptop ahead of its Welcome, so the copy is never an invitation there.
         let mut seen = false;
-        for _ in 0..6 {
+        for _ in 0..10 {
             passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
             if !seen && let Some(group) = laptop.client.state_group_record(&accepted_unrecorded) {
                 seen = true;
@@ -3861,6 +3862,7 @@ async fn a_pass_adds_the_new_device_to_at_most_its_cap_of_chats() {
         expected(true, 1)
     );
 
+    phone.client.link_chat_add_due_at = None;
     phone.client.run_due_maintenance().await.unwrap();
     assert!(
         chats
@@ -4828,6 +4830,7 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
             .operation
             .expect("eligible fixture members")
     } else {
+        phone.client.link_chat_add_due_at = None;
         phone
             .client
             .add_linked_devices_to_chats(&[], &mut Default::default())
@@ -5019,6 +5022,7 @@ async fn a_compatibility_miss_asks_nothing_while_a_settings_edit_waits() {
     let (_, group, _) = hold_only_stock_lacking_retention(&relay, &mut phone, &mut laptop).await;
     let issuer = laptop.slot_hex();
     let storage = phone.app.account_storage("alice").unwrap().app_storage();
+    phone.client.link_chat_add_due_at = None;
     phone.client.run_due_maintenance().await.unwrap();
     assert!(
         storage
@@ -5641,4 +5645,190 @@ fn spawn_relay_forwarder(
         }
     });
     (stop, forwarder)
+}
+
+/// Linked-device onboarding adds at most one chat per pass with a randomized
+/// [2 s, 10 s] cooldown between adds while more chats remain owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_device_chat_onboarding_paces_adds_one_per_pass_with_cooldown() {
+    assert_eq!(LINK_CHAT_ADDS_PER_PASS, 1);
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let chats = chats(&mut phone, 2).await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+
+    // Phone asks laptop for private KeyPackages; laptop answers.
+    passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    assert!(held_from(&phone, &laptop) >= 2);
+
+    // Run the initial sign-in check so device_group_due surfaces the
+    // onboarding pacing cooldown rather than startup sign-in jitter.
+    phone.client.check_sign_ins_now().await.unwrap();
+    // First pass adds exactly 1 chat and schedules a [2 s, 10 s] pacing cooldown.
+    let before = crate::unix_now_seconds();
+    phone.client.run_due_maintenance().await.unwrap();
+    let after = crate::unix_now_seconds();
+    let added_after_first = chats
+        .iter()
+        .filter(|chat| leaves_of(&phone, &laptop, chat, &group) == 1)
+        .count();
+    assert_eq!(added_after_first, 1, "first pass must add exactly 1 chat");
+
+    let paced_due = phone
+        .client
+        .link_chat_add_due_at
+        .expect("pacing cooldown must be set while more chats remain owed");
+    assert!(
+        (before + 2..=after + 10).contains(&paced_due),
+        "expected onboarding pacing cooldown in {}..={}, got {paced_due}",
+        before + 2,
+        after + 10
+    );
+    let due = phone.client.device_group_due(&[]).unwrap();
+    assert!(
+        due.at.is_some_and(|at| at <= paced_due),
+        "device_group_due must wake no later than the pacing cooldown (got {:?}, paced_due={paced_due})",
+        due.at
+    );
+
+    // Pin the cooldown well ahead of wall time so slow debug CPU scheduling
+    // cannot expire a 2 s sample before the second pass checks the guard.
+    phone.client.link_chat_add_due_at = Some(crate::unix_now_seconds() + 60);
+    // Running another pass while the cooldown is active adds nothing.
+    phone.client.run_due_maintenance().await.unwrap();
+    let added_during_cooldown = chats
+        .iter()
+        .filter(|chat| leaves_of(&phone, &laptop, chat, &group) == 1)
+        .count();
+    assert_eq!(
+        added_during_cooldown, 1,
+        "second chat must wait while onboarding pacing cooldown is active"
+    );
+
+    // Once the cooldown passes, the next pass adds the second chat and clears
+    // the pacing timer since no chats remain owed.
+    phone.client.link_chat_add_due_at = None;
+    phone.client.run_due_maintenance().await.unwrap();
+    let added_after_second = chats
+        .iter()
+        .filter(|chat| leaves_of(&phone, &laptop, chat, &group) == 1)
+        .count();
+    assert_eq!(added_after_second, 2);
+    assert_eq!(phone.client.link_chat_add_due_at, None);
+
+    // Verify worker_due surfaces `link_chat_add_due_at` when no earlier device-group
+    // deadline is pending.
+    let explicit_due = crate::unix_now_seconds() + 5;
+    phone.client.link_chat_add_due_at = Some(explicit_due);
+    assert!(
+        phone
+            .client
+            .device_group_due(&[])
+            .unwrap()
+            .at
+            .is_some_and(|at| at <= explicit_due)
+    );
+    phone.client.link_chat_add_due_at = None;
+}
+
+/// Under `LINK_CHAT_ADDS_PER_PASS = 1`, a chat whose Add fails backs off
+/// per `(chat, device)` so later chats and sibling gap filling are never
+/// starved, and `device_group_due` wakes to retry the backed-off chat once its
+/// backoff expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_per_pass() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let chats = chats(&mut phone, 2).await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    // Hand over private KeyPackages from laptop to phone without adding yet.
+    passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    assert!(held_from(&phone, &laptop) >= 2);
+    phone.client.check_sign_ins_now().await.unwrap();
+
+    // Pass 1: reject the first chat's Add Commit publish so it rolls back to a
+    // quiet group and records per-(chat, device) failure backoff.
+    relay.reject_publishes_of_kind_as_too_large(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    let mut selection = Default::default();
+    let used_first = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut selection)
+        .await;
+    relay.allow_all_publish_kinds();
+    assert_eq!(used_first, 1);
+    assert_eq!(
+        phone.client.link_chat_add_failed_until.len(),
+        1,
+        "failed chat Add must record per-(chat, device) backoff"
+    );
+    let ((failed_chat, _), &retry_at) = phone
+        .client
+        .link_chat_add_failed_until
+        .iter()
+        .next()
+        .unwrap();
+    let failed_chat = failed_chat.clone();
+    let other_chat = chats
+        .iter()
+        .find(|chat| **chat != failed_chat)
+        .expect("two chats exist")
+        .clone();
+    assert_eq!(leaves_of(&phone, &laptop, &failed_chat, &group), 0);
+    assert_eq!(leaves_of(&phone, &laptop, &other_chat, &group), 0);
+    assert!(
+        phone.client.link_chat_add_due_at.is_some(),
+        "actionable second chat must still schedule the pacing wake"
+    );
+
+    // Pass 2: clear the pacing cooldown while `failed_chat` stays backed off.
+    // The second chat must be added without retrying `failed_chat`.
+    phone.client.link_chat_add_due_at = None;
+    let used_second = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut Default::default())
+        .await;
+    assert_eq!(used_second, 1);
+    assert_eq!(
+        leaves_of(&phone, &laptop, &other_chat, &group),
+        1,
+        "later chat must be added while earlier failing chat is backed off"
+    );
+    assert_eq!(
+        leaves_of(&phone, &laptop, &failed_chat, &group),
+        0,
+        "backed-off chat must not be retried before its backoff expires"
+    );
+    assert_eq!(
+        phone.client.link_chat_add_due_at, None,
+        "no pacing cooldown when only backed-off chats remain"
+    );
+
+    // Pass 3: with only `failed_chat` backed off, `add_linked_devices_to_chats`
+    // spends zero budget so sibling gap filling is not starved, and
+    // `device_group_due` wakes no later than `retry_at`.
+    let used_third = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut Default::default())
+        .await;
+    assert_eq!(used_third, 0);
+    let due = phone.client.device_group_due(&[]).unwrap();
+    assert!(
+        due.at.is_some_and(|at| at <= retry_at),
+        "device_group_due must wake for the backed-off chat retry (got {:?}, retry_at={retry_at})",
+        due.at
+    );
+
+    // Pass 4: once the failure backoff expires, `failed_chat` is retried and added.
+    phone.client.link_chat_add_failed_until.clear();
+    // Ensure laptop still holds stock if the first failed Commit spent one.
+    passes(&relay, &mut [&mut laptop], 1).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    phone.client.link_chat_add_due_at = None;
+    let used_fourth = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut Default::default())
+        .await;
+    assert_eq!(used_fourth, 1);
+    assert_eq!(leaves_of(&phone, &laptop, &failed_chat, &group), 1);
+    assert!(phone.client.link_chat_add_failed_until.is_empty());
 }

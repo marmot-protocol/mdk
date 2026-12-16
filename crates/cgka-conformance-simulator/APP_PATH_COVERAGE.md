@@ -376,7 +376,7 @@ pins the field rule, the bounded re-issue, and the horizon garbage collection.
 
 ### Fixed scheduling gap: wake the runtime for a peer's voluntary leave (#1736)
 
-The engine schedules a peer's SelfRemove auto-commit 10 to 50 ms after the proposal. Previously, its runtime deadline
+The engine schedules a peer's SelfRemove auto-commit 250 to 2,000 ms (widened from 10 to 50 ms in #4438) after the proposal. Previously, its runtime deadline
 query only exposed convergence passes. A processed proposal could therefore read as idle and lose its timer wakeup.
 On 2026-09-06 instrumented runs showed survivors unchanged for 50 to 80 seconds until unrelated post-join rotations
 carried the removal. The 2026-09-07 original-master canary spent 97 seconds at its departure checkpoint, and the

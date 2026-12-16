@@ -988,16 +988,97 @@ fn ciphersuite_upgrade_ordering_and_structural_reinit_commit_guards() {
     );
     send_alice_commit_assert_unauthorized(&mut bob, unrotated_route, false);
 
-    // 3e. ReInit changing routing relays rejected.
-    let changed_relays = build_valid_reinit_proposal_for_group(
-        &alice_mls,
-        GroupId::new(vec![0x57; 16]),
-        PQ_SUITE,
-        [0x58; 32],
-        vec!["wss://relay.two".to_owned()],
-        vec![0x77; 1952],
-    );
-    send_alice_commit_assert_unauthorized(&mut bob, changed_relays, false);
+    // 3e. ReInit with invalid `0x8004` routing payload (empty relay list) rejected as invalid.
+    let invalid_relays = {
+        let mut dict = alice_mls
+            .extensions()
+            .app_data_dictionary()
+            .unwrap()
+            .dictionary()
+            .clone();
+        let mut required_ids: BTreeSet<u16> = cgka_traits::app_components::decode_components_list(
+            dict.get(&APP_COMPONENTS_COMPONENT_ID).unwrap(),
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        required_ids.insert(GROUP_REINIT_COMPONENT_ID);
+        dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&required_ids),
+        );
+        // Version 1, 32-byte rotated route, 0 relays — violates `decode_nostr_routing_v1`.
+        let mut bad_routing = vec![1u8];
+        bad_routing.extend_from_slice(&[0x58; 32]);
+        bad_routing.push(0);
+        dict.insert(NOSTR_ROUTING_COMPONENT_ID, bad_routing);
+        dict.insert(
+            GROUP_REINIT_COMPONENT_ID,
+            encode_group_reinit_origin_v1(&GroupReInitOriginV1 {
+                old_group_id: gid.as_slice().to_vec(),
+                old_group_epoch: alice_mls.epoch().as_u64() + 1,
+                primary_creator_signature_key: vec![0x77; 1952],
+            })
+            .unwrap(),
+        );
+        let old_rc = alice_mls.extensions().required_capabilities().unwrap();
+        let mut exts = old_rc.extension_types().to_vec();
+        if !exts.contains(&ExtensionType::AppDataDictionary) {
+            exts.push(ExtensionType::AppDataDictionary);
+        }
+        ReInitProposal::new(
+            openmls::group::GroupId::from_slice(&[0x57; 16]),
+            ProtocolVersion::Mls10,
+            PQ_SUITE,
+            Extensions::from_vec(vec![
+                Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+                    &exts,
+                    old_rc.proposal_types(),
+                    old_rc.credential_types(),
+                )),
+                Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict)),
+            ])
+            .unwrap(),
+        )
+    };
+    {
+        let mut g = load_mls_group(&alice_storage, &gid);
+        let bundle = g
+            .commit_builder()
+            .consume_proposal_store(false)
+            .force_self_update(false)
+            .add_proposal(Proposal::re_init(invalid_relays))
+            .load_psks(alice_provider.storage())
+            .unwrap()
+            .build(alice_provider.crypto(), &alice_signer, |_| true)
+            .unwrap()
+            .stage_commit(&alice_provider)
+            .unwrap();
+        let auth = authorize_staged_commit(
+            &g,
+            &gid,
+            Some(g.own_leaf_index()),
+            Some(&alice.self_id()),
+            g.pending_commit().unwrap(),
+        );
+        assert!(
+            matches!(
+                auth,
+                Err(CommitAuthorityError::Proposal(
+                    ProposalRejectionCategory::InvalidEncoding
+                ))
+            ),
+            "expected InvalidEncoding for empty 0x8004 relay list, got {auth:?}"
+        );
+        let (msg, _, _) = bundle.into_messages();
+        g.clear_pending_commit(alice_provider.storage()).unwrap();
+        assert_commit_rejected_by_convergence(
+            &mut bob,
+            &gid,
+            &g,
+            msg.tls_serialize_detached().unwrap(),
+        );
+    }
 
     // 3f. ReInit missing `0x8010` from required components rejected.
     let dict_no_reinit_req = {
@@ -1034,6 +1115,176 @@ fn ciphersuite_upgrade_ordering_and_structural_reinit_commit_guards() {
         .unwrap(),
     );
     send_alice_commit_assert_unauthorized(&mut bob, missing_8010_req, false);
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[test]
+fn admin_reinit_allows_routing_relay_migration_while_rejecting_non_admin() {
+    let now_secs = SystemWallClock.now().0;
+    let build_pq_capable = |seed: &[u8]| {
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let engine = EngineBuilder::new(storage.clone())
+            .identity(pad32(seed))
+            .account_identity_proof_signer(support::proof_signer(seed))
+            .protocol_profile(ProtocolProfile::Current)
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+            .supported_app_components(non_device_components(true))
+            .maintenance_sources(Arc::new(FixedClock::at(now_secs)), Arc::new(OsEntropy))
+            .peeler(Box::new(MockPeeler))
+            .build()
+            .unwrap();
+        (engine, storage)
+    };
+    let (mut alice, alice_storage) = build_pq_capable(b"reinit-relay-alice");
+    let (mut bob, bob_storage) = build_pq_capable(b"reinit-relay-bob");
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let routing = NostrRoutingV1::new([0x31; 32], vec!["wss://relay.one".to_owned()]).unwrap();
+    let (gid, created) = alice
+        .create_group_with_ciphersuite(
+            CreateGroupRequest {
+                name: "ReInit Relay Group".into(),
+                description: "Before relay migration".into(),
+                members: vec![bob_kp],
+                required_features: vec![],
+                app_components: vec![AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: encode_nostr_routing_v1(&routing).unwrap(),
+                }],
+                initial_admins: vec![],
+            },
+            DEFAULT_CIPHERSUITE,
+        )
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    let wire_welcomes = seal_and_bind(&mut alice, &welcomes);
+    assert_eq!(
+        join_raw(&mut bob, wire_welcomes.into_iter().next().unwrap()).unwrap(),
+        gid
+    );
+
+    let alice_mls = load_mls_group(&alice_storage, &gid);
+    let alice_signer = signer_for(&alice_storage, &alice_mls, DEFAULT_CIPHERSUITE);
+    let alice_crypto = new_crypto();
+    let alice_provider: EngineOpenMlsProvider<'_, SqliteAccountStorage> =
+        EngineOpenMlsProvider::new(&alice_crypto, alice_storage.mls_storage());
+
+    let new_gid = GroupId::new(vec![0x61; 16]);
+    let migrated_relays = vec!["wss://relay.three".to_owned(), "wss://relay.two".to_owned()];
+    let (_pq_sk, pq_creator_pk) = openmls_traits::crypto::OpenMlsCrypto::signature_key_gen(
+        &new_crypto(),
+        PQ_SUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let migrated_proposal = build_valid_reinit_proposal_for_group(
+        &alice_mls,
+        new_gid.clone(),
+        PQ_SUITE,
+        [0x62; 32],
+        migrated_relays.clone(),
+        pq_creator_pk,
+    );
+
+    // Non-admin Bob proposing the same relay-migrating ReInit is rejected.
+    let mut bob_mut = load_mls_group(&bob_storage, &gid);
+    let bob_signer = signer_for(&bob_storage, &bob_mut, DEFAULT_CIPHERSUITE);
+    let bob_crypto = new_crypto();
+    let bob_provider: EngineOpenMlsProvider<'_, SqliteAccountStorage> =
+        EngineOpenMlsProvider::new(&bob_crypto, bob_storage.mls_storage());
+    let bob_commit = bob_mut
+        .commit_builder()
+        .consume_proposal_store(false)
+        .force_self_update(false)
+        .add_proposal(Proposal::re_init(migrated_proposal.clone()))
+        .load_psks(bob_provider.storage())
+        .unwrap()
+        .build(bob_provider.crypto(), &bob_signer, |_| true)
+        .unwrap()
+        .stage_commit(&bob_provider)
+        .unwrap();
+    let bob_auth = authorize_staged_commit(
+        &bob_mut,
+        &gid,
+        Some(bob_mut.own_leaf_index()),
+        Some(&bob.self_id()),
+        bob_mut.pending_commit().unwrap(),
+    );
+    assert!(matches!(
+        bob_auth,
+        Err(CommitAuthorityError::Proposal(
+            ProposalRejectionCategory::AuthorizationFailed
+        )) | Err(CommitAuthorityError::NotAdmin)
+    ));
+    let (bob_commit_out, _, _) = bob_commit.into_messages();
+    bob_mut
+        .clear_pending_commit(bob_provider.storage())
+        .unwrap();
+    assert_commit_rejected_by_convergence(
+        &mut alice,
+        &gid,
+        &bob_mut,
+        bob_commit_out.tls_serialize_detached().unwrap(),
+    );
+
+    // Active admin Alice migrating relays on ReInit with a rotated nostr_group_id
+    // is authorized and converges cleanly on Bob.
+    let mut alice_mut = load_mls_group(&alice_storage, &gid);
+    let alice_bundle = alice_mut
+        .commit_builder()
+        .consume_proposal_store(false)
+        .force_self_update(false)
+        .add_proposal(Proposal::re_init(migrated_proposal))
+        .load_psks(alice_provider.storage())
+        .unwrap()
+        .build(alice_provider.crypto(), &alice_signer, |_| true)
+        .unwrap()
+        .stage_commit(&alice_provider)
+        .unwrap();
+    let alice_auth = authorize_staged_commit(
+        &alice_mut,
+        &gid,
+        Some(alice_mut.own_leaf_index()),
+        Some(&alice.self_id()),
+        alice_mut.pending_commit().unwrap(),
+    );
+    assert!(
+        alice_auth.is_ok(),
+        "active admin ReInit migrating 0x8004 relays must be authorized, got {alice_auth:?}"
+    );
+    let (alice_commit_out, _, _) = alice_bundle.into_messages();
+    alice_mut
+        .clear_pending_commit(alice_provider.storage())
+        .unwrap();
+
+    deliver_and_settle_commit(
+        &mut bob,
+        &gid,
+        wrap_raw_mls(
+            &alice_mut,
+            alice_commit_out.tls_serialize_detached().unwrap(),
+        ),
+    );
+    let tombstone = bob
+        .reinit_tombstone(&gid)
+        .unwrap()
+        .expect("Bob must record ReInit tombstone after accepting relay-migrating ReInit");
+    assert_eq!(tombstone.new_group_id, new_gid);
+    assert_eq!(tombstone.new_ciphersuite, u16::from(PQ_SUITE));
+    let new_exts = Extensions::<openmls::prelude::GroupContext>::tls_deserialize_exact(
+        &tombstone.new_extensions_tls,
+    )
+    .unwrap();
+    let new_routing_bytes = new_exts
+        .app_data_dictionary()
+        .unwrap()
+        .dictionary()
+        .get(&NOSTR_ROUTING_COMPONENT_ID)
+        .unwrap();
+    let new_routing =
+        cgka_traits::app_components::decode_nostr_routing_v1(new_routing_bytes).unwrap();
+    assert_eq!(new_routing.nostr_group_id, [0x62; 32]);
+    assert_eq!(new_routing.relays, migrated_relays);
 }
 
 #[test]

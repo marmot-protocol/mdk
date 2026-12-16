@@ -975,10 +975,10 @@ async fn a_removed_and_relinked_device_is_not_a_rejected_sign_in() {
     }
 }
 
-/// A removal this device never recorded, as after an upgrade, is recorded by
-/// the maintenance pass that asks the worker for a sign-in read, before that
-/// pass's session maintenance can drop the expired record and before the
-/// read begins.
+/// A removal this device never recorded, as after an upgrade, is recorded on
+/// the first maintenance pass even while startup jitter defers the detached
+/// network slot read, before that pass's session maintenance can drop the
+/// expired record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_detached_check_records_a_removal_before_the_record_can_expire() {
     let (relay, [mut phone]) = alice_devices::<1>().await;
@@ -1013,9 +1013,16 @@ async fn a_detached_check_records_a_removal_before_the_record_can_expire() {
             record.key_package_ref_hex,
         ))
         .unwrap();
+    // Default startup schedule: startup jitter defers the network read, yet
+    // local removal recording still runs before session maintenance can expire
+    // the roster record.
+    phone.client.sign_in_schedule = crate::client::sign_ins::SignInSchedule::new_startup(true);
     phone.client.detach_sign_in_reads();
     boxed(|| phone.client.drive_sign_ins()).await;
-    assert!(phone.client.take_sign_in_check_request());
+    assert!(
+        !phone.client.take_sign_in_check_request(),
+        "startup jitter must still defer the network slot read"
+    );
 
     // The pass's session maintenance drops the expired record; the read
     // comes after.

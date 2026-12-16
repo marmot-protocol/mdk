@@ -51,6 +51,9 @@ impl Device {
         cursor: usize,
     ) -> Self {
         let mut client = app.client(label).await.unwrap();
+        // Zero inviter snapshot jitter in the shared non-timing push fixture;
+        // dedicated snapshot jitter tests restore PushAnnounceTiming::default().
+        client.push_announce_timing.snapshot_jitter_max = std::time::Duration::ZERO;
         client.publish_key_package().await.unwrap();
         client.sync().await.unwrap();
         Self {

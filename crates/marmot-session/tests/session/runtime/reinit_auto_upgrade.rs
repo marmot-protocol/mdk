@@ -1186,7 +1186,7 @@ mod reinit_auto_upgrade {
         fixture.run_at(reasked).await;
         let (to_bob, _) = fixture.exchange().await;
         assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
-        fixture.run_at(reasked).await;
+        fixture.run_at(reasked + 60).await;
         let (_, to_alice) = fixture.exchange().await;
         assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
     }
@@ -1547,5 +1547,57 @@ mod reinit_auto_upgrade {
             session.group_ciphersuite_id(&tombstone.new_group_id).unwrap(),
             REINIT_PQ_SUITE
         );
+    }
+
+    /// Answering a peer's `kind 462` ReInit request waits for a randomized
+    /// `[5, 60] s` jitter window instead of echoing `kind 463` immediately.
+    #[tokio::test]
+    async fn a_reinit_offer_response_waits_for_randomized_jitter_before_sending() {
+        use cgka_engine::reinit::{KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST};
+        let mut fixture = ReInitFixture::direct_message(
+            &BOTH_SUITES,
+            &BOTH_SUITES,
+            ReInitAutoUpgradeTiers::all(),
+        )
+        .await;
+        let noticed = REINIT_START + REINIT_DELAY_SECS;
+        fixture.recheck_at(noticed).await;
+        fixture.exchange().await;
+        let requested_at = noticed + REINIT_DELAY_SECS;
+        fixture.run_at(requested_at).await;
+        // Bob's maintenance baseline before ingesting Alice's kind 462 request.
+        let before_due = fixture.bob.runtime.maintenance_due(&[]).unwrap();
+        let (to_bob, _) = fixture.exchange().await;
+        assert_eq!(to_bob, vec![KIND_REINIT_KEY_PACKAGE_REQUEST]);
+
+        // Bob's offer is scheduled inside [requested_at + 5, requested_at + 60]
+        // without changing retry_while_owed.
+        let due = fixture.bob.runtime.maintenance_due(&[]).unwrap();
+        let offer_due = due
+            .at
+            .expect("maintenance_due must expose the jittered ReInit offer deadline");
+        let delay = offer_due.0.saturating_sub(requested_at);
+        assert!(
+            (5..=60).contains(&delay),
+            "expected ReInit offer jitter in 5..=60 s, got {delay} s"
+        );
+        assert_eq!(
+            due.retry_while_owed, before_due.retry_while_owed,
+            "future ReInit offer jitter must not newly mark maintenance immediately owed (before={before_due:?}, after={due:?})"
+        );
+
+        // Before the sampled deadline, Bob must not send kind 463.
+        fixture.run_at(requested_at).await;
+        let (_, to_alice) = fixture.exchange().await;
+        assert!(to_alice.is_empty(), "offer must not fire at 0 s");
+
+        fixture.run_at(offer_due.0 - 1).await;
+        let (_, to_alice) = fixture.exchange().await;
+        assert!(to_alice.is_empty(), "offer must not fire 1 s early");
+
+        // At the sampled deadline, Bob sends kind 463.
+        fixture.run_at(offer_due.0).await;
+        let (_, to_alice) = fixture.exchange().await;
+        assert_eq!(to_alice, vec![KIND_REINIT_KEY_PACKAGE_OFFER]);
     }
 }

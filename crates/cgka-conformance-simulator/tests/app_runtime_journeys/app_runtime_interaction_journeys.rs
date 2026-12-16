@@ -29,7 +29,7 @@ const MAINTENANCE_PUBLICATION_BUDGET: Duration = Duration::from_secs(150);
 /// build whose wiring silently fell back to production windows fails here.
 const FAST_MAINTENANCE_PUBLICATION_BUDGET: Duration = Duration::from_secs(45);
 /// How long the survivors of a voluntary leave may take to apply it. The
-/// engine schedules the SelfRemove auto-commit within 50 ms of the proposal,
+/// engine schedules the SelfRemove auto-commit within 2 s of the proposal,
 /// so allow 30 s for the public-runtime journey without relying on an
 /// unrelated commit or timer (see APP_PATH_COVERAGE.md).
 const STRICT_LEAVE_APPLICATION_BUDGET: Duration = Duration::from_secs(30);

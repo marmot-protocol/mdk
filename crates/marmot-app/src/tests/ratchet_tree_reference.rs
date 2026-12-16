@@ -1466,6 +1466,7 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
         now,
     )
     .await;
+    bob.sign_in_schedule = Default::default();
     crate::client::boxed(|| bob.drive_sign_ins()).await;
     deliver_event(&mut bob, &wrong_device_expired).await;
     assert_eq!(blossom.total_reads(), 0);
@@ -1591,6 +1592,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
         now,
     )
     .await;
+    bob.sign_in_schedule = Default::default();
     crate::client::boxed(|| bob.drive_sign_ins()).await;
     deliver_event(&mut bob, &other_dev_event).await;
     assert!(app.inner.sign_in_nudges.peek(&bob_acc.account_id_hex));

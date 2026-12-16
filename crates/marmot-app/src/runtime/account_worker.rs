@@ -2222,6 +2222,9 @@ async fn run_app_runtime_account_worker(
             // The receive seams below write what a recheck covers, as the
             // receive arm's do; a joined group opened the unit already.
             client.mark_read_state_recheck();
+            // Native-admitted Welcomes and commits can schedule consumed-KP
+            // replacement or session obligations, so re-read maintenance_due.
+            maintenance_due_dirty = true;
             publish_client_pending_projection_updates(
                 &mut client,
                 &events,
@@ -2276,6 +2279,9 @@ async fn run_app_runtime_account_worker(
             &command_tx,
         );
         schedule_push_work_after_turn(&mut client, &mut scheduled_push_retry, &command_tx);
+        if push_turn_wake && !schedule.pending(schedule::Job::Push) && client.push_timing_owed() {
+            schedule.wake(schedule::Job::Push);
+        }
         schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
         // Whichever seam parked or woke a convergence pass (mdk#2684), its
         // schedule read above queued the notice.
@@ -4296,17 +4302,16 @@ async fn run_app_runtime_account_worker(
                 // their rank's slots.
                 let step = telemetry.observe(RuntimeOp::WorkerMaintenancePush);
                 crate::client::boxed(|| client.advance_push_join_windows()).await;
-                if client.has_due_push_announce() || client.has_due_push_repair() {
+                if client.has_due_push_snapshot()
+                    || client.has_due_push_announce()
+                    || client.has_due_push_repair()
+                {
                     scheduled_push_retry.observe_pending(true, &command_tx);
                 }
                 step.finish(TelemetryOutcome::Success);
                 schedule.arm(
                     schedule::Job::Push,
-                    if client.push_timing_owed() {
-                        retry()
-                    } else {
-                        None
-                    },
+                    client.next_push_job_deadline(TokioInstant::now(), retry()),
                 );
             }
             if schedule.due(schedule::Job::HistoryDispatch, now, now_wall) {
@@ -15314,11 +15319,20 @@ mod tests {
         schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
         assert!(!scheduled.is_armed());
 
+        let now_ms = crate::notifications::unix_now_ms();
+        client.test_push_now_ms = Some(now_ms);
         client
             .update_group_profile(&group, Some("held snapshot, renamed"), None)
             .await
             .unwrap();
         let _ = client.take_queued_push_registration_share();
+        // While the snapshot's randomized jitter window is still pending,
+        // push_timing_owed keeps Job::Push armed without spinning retry immediately.
+        schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
+        assert!(!scheduled.is_armed());
+        assert!(client.push_timing_owed());
+
+        client.test_push_now_ms = Some(now_ms + 20_000);
         schedule_push_work_after_turn(&mut client, &mut scheduled, &commands);
         assert!(scheduled.is_armed());
         let AccountWorkerCommand::RetryPushRegistration { respond } =

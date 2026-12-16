@@ -2268,7 +2268,7 @@ fn the_stamp_and_replay_give_every_class_the_same_priority() {
     };
     let leave = route_to_group(&msg, &gid);
     m.alice.engine.ingest(leave.clone()).unwrap();
-    clock.advance_ms(75);
+    clock.advance_ms(2_000);
     // Explicit clock time, through the same drain: the host entry point's
     // wall-clock slice can expire on a loaded runner before this work lands.
     assert!(

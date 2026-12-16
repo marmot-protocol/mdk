@@ -9,15 +9,19 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use cgka_traits::GroupId;
-use sha2::{Digest, Sha256};
 use storage_sqlite::AccountGroupPushGossipState;
 
-/// Above this member count, join-window push announces add a deterministic
-/// per-member spread so large-group joiners do not fire simultaneously at the
-/// end of the 2-minute base window (mdk#2102).
+/// Above this member count, join-window push announces scale their randomized
+/// spread with group size beyond the small-group jitter window (mdk#2102).
 const PUSH_JOIN_WINDOW_JITTER_THRESHOLD: usize = 10;
 const PUSH_JOIN_WINDOW_JITTER_PER_MEMBER_MS: u64 = 3_000;
 const PUSH_JOIN_WINDOW_JITTER_CAP_MS: u64 = 15 * 60 * 1_000;
+/// Floor of the randomized join-window jitter when the window is wide enough
+/// to accommodate it, ensuring announces do not echo at exact `T`.
+const PUSH_JOIN_WINDOW_JITTER_MIN_MS: u64 = 1_000;
+/// Cap on the base join window used when deriving the small-group jitter span
+/// (`base / 4`, i.e. 30 s for the default 120 s join window).
+const PUSH_JOIN_WINDOW_SMALL_BASE_CAP_MS: u64 = 120_000;
 
 use super::PushGossipGate;
 use crate::AppError;
@@ -65,6 +69,14 @@ pub(crate) struct PushAnnounceTiming {
     /// slots after it decided to, so a reply sent by a higher rank can
     /// cancel its own.
     pub(crate) repair_slot: Duration,
+    /// Randomized jitter range added to every repair reply's slot delay
+    /// (including rank 0), capped to half a slot so rank cancellation holds.
+    pub(crate) repair_jitter_min: Duration,
+    pub(crate) repair_jitter_max: Duration,
+    /// Randomized jitter range before an inviter sends its post-add push
+    /// snapshot once the adding Commit merges.
+    pub(crate) snapshot_jitter_min: Duration,
+    pub(crate) snapshot_jitter_max: Duration,
 }
 
 impl Default for PushAnnounceTiming {
@@ -75,6 +87,10 @@ impl Default for PushAnnounceTiming {
             catch_up_timeout: Duration::from_secs(5 * 60),
             catch_up_settle: Duration::from_secs(15),
             repair_slot: Duration::from_secs(30),
+            repair_jitter_min: Duration::from_secs(2),
+            repair_jitter_max: Duration::from_secs(10),
+            snapshot_jitter_min: Duration::from_secs(2),
+            snapshot_jitter_max: Duration::from_secs(20),
         }
     }
 }
@@ -239,30 +255,29 @@ enum PushJoinWindow {
 }
 
 impl PushAnnounceTiming {
-    fn effective_join_window_ms(
-        &self,
-        member_count: usize,
-        group_id: &[u8],
-        self_id: &[u8],
-    ) -> i64 {
+    fn effective_join_window_ms(&self, member_count: usize, random_draw: u64) -> i64 {
         let base_ms = millis(self.join_window);
-        if self.join_window.is_zero() || member_count <= PUSH_JOIN_WINDOW_JITTER_THRESHOLD {
+        if self.join_window.is_zero() {
             return base_ms;
         }
-        let max_jitter_ms = (member_count as u64)
-            .saturating_mul(PUSH_JOIN_WINDOW_JITTER_PER_MEMBER_MS)
-            .min(PUSH_JOIN_WINDOW_JITTER_CAP_MS);
-        let mut hasher = Sha256::new();
-        hasher.update(b"marmot-push-join-window-jitter-v1");
-        hasher.update((group_id.len() as u64).to_be_bytes());
-        hasher.update(group_id);
-        hasher.update((self_id.len() as u64).to_be_bytes());
-        hasher.update(self_id);
-        let digest = hasher.finalize();
-        let raw = u64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ]);
-        let jitter_ms = raw % max_jitter_ms.saturating_add(1);
+        let small_max_ms = u64::try_from(base_ms)
+            .unwrap_or(0)
+            .min(PUSH_JOIN_WINDOW_SMALL_BASE_CAP_MS)
+            / 4;
+        let max_jitter_ms = if member_count > PUSH_JOIN_WINDOW_JITTER_THRESHOLD {
+            (member_count as u64)
+                .saturating_mul(PUSH_JOIN_WINDOW_JITTER_PER_MEMBER_MS)
+                .max(small_max_ms)
+                .min(PUSH_JOIN_WINDOW_JITTER_CAP_MS)
+        } else {
+            small_max_ms
+        };
+        if max_jitter_ms == 0 {
+            return base_ms;
+        }
+        let min_jitter_ms = PUSH_JOIN_WINDOW_JITTER_MIN_MS.min(max_jitter_ms);
+        let span = max_jitter_ms.saturating_sub(min_jitter_ms);
+        let jitter_ms = min_jitter_ms.saturating_add(random_draw % span.saturating_add(1));
         base_ms.saturating_add(i64::try_from(jitter_ms).unwrap_or(i64::MAX))
     }
 
@@ -270,15 +285,14 @@ impl PushAnnounceTiming {
         &self,
         state: Option<&AccountGroupPushGossipState>,
         member_count: usize,
-        group_id: &[u8],
-        self_id: &[u8],
+        random_draw: u64,
     ) -> PushJoinWindow {
         let Some(state) = state.filter(|state| state.joining_since_ms.is_some()) else {
             return PushJoinWindow::Closed;
         };
         if state.joined_at_ms.is_some()
             && state.join_window_counted_ms
-                >= self.effective_join_window_ms(member_count, group_id, self_id)
+                >= self.effective_join_window_ms(member_count, random_draw)
         {
             PushJoinWindow::Ended
         } else {
@@ -330,9 +344,9 @@ impl AppClient {
         group_id: &GroupId,
         state: Option<&AccountGroupPushGossipState>,
     ) -> PushJoinWindow {
-        if state.is_none_or(|state| state.joining_since_ms.is_none()) {
+        let Some(joining_since_ms) = state.and_then(|state| state.joining_since_ms) else {
             return PushJoinWindow::Closed;
-        }
+        };
         let member_count = self
             .runtime
             .group_record(group_id)
@@ -343,13 +357,27 @@ impl AppClient {
                     .flatten()
                     .map_or(0, |group| group.members.len())
             });
-        let self_id = self.runtime.self_id();
-        self.push_announce_timing.join_window(
-            state,
-            member_count,
-            group_id.as_slice(),
-            self_id.as_slice(),
-        )
+        let random_draw = {
+            let key = (group_id.clone(), joining_since_ms);
+            let mut draws = self
+                .push_join_window_jitter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&draw) = draws.get(&key) {
+                draw
+            } else {
+                draws.retain(|(group, _), _| group != group_id);
+                let draw = cgka_traits::EntropySource::sample_inclusive(
+                    &cgka_traits::OsEntropy,
+                    0,
+                    u64::MAX,
+                );
+                draws.insert(key, draw);
+                draw
+            }
+        };
+        self.push_announce_timing
+            .join_window(state, member_count, random_draw)
     }
 
     /// Whether this device can share `target` in `group_id` now, as a plain
@@ -839,6 +867,10 @@ impl AppClient {
         settles_owed: Option<i64>,
     ) -> bool {
         self.accepted_push_announces.remove(group_id);
+        self.push_join_window_jitter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(group, _), _| group != group_id);
         match self.app.record_group_push_gossip_announce(
             &self.state.label,
             &hex::encode(group_id.as_slice()),

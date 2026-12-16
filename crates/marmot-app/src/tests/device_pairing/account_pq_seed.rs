@@ -557,6 +557,9 @@ mod post_quantum {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let [mut phone, mut laptop] = alice_pq_devices(&relay).await;
         link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        // Take the phone's baseline before tablet and watch sign in; startup
+        // jitter defers the initial automatic check on freshly opened clients.
+        boxed(|| phone.client.check_sign_ins()).await.unwrap();
         assert_ne!(own_pq_key(&laptop, PQ_SUITE), own_pq_key(&phone, PQ_SUITE));
         let alice = AccountHome::open(phone._dir.path())
             .account("alice")

@@ -7194,7 +7194,7 @@ fn engine_ingest_retains_proposal_until_canonical_commit_consumes_it() {
         carol.drain_auto_publish().is_empty(),
         "carol should schedule before staging the SelfRemove-only commit"
     );
-    clock.advance_ms(1_000);
+    clock.advance_ms(2_000);
     let advanced = carol.advance_convergence(&group_id).unwrap();
     assert!(advanced.is_empty());
     let mut carol_auto = carol.drain_auto_publish();
@@ -7212,7 +7212,7 @@ fn engine_ingest_retains_proposal_until_canonical_commit_consumes_it() {
         alice_outcome,
         cgka_traits::ingest::IngestOutcome::Processed
     ));
-    clock.advance_ms(1_000);
+    clock.advance_ms(2_000);
     let advanced = alice.advance_convergence(&group_id).unwrap();
     assert!(advanced.is_empty());
     let auto_commit = alice
@@ -10359,7 +10359,7 @@ fn assert_by_reference_rival_adjudicates(first_label: &[u8], second_label: &[u8]
     );
     first.ingest(leave.clone()).unwrap();
     second.ingest(leave.clone()).unwrap();
-    clock.advance_ms(1_000);
+    clock.advance_ms(2_000);
     // Explicit clock time, through the same drain: the host entry point's
     // wall-clock slice can expire on a loaded runner before this work lands.
     first

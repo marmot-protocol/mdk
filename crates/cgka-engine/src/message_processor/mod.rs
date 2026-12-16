@@ -156,8 +156,8 @@ pub(crate) fn prepare_local_group_termination<S: StorageProvider>(
 }
 
 pub(crate) const MAX_CONVERGENCE_REPROCESSING_PASSES: usize = 16;
-pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_MIN_MS: u64 = 10;
-pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_SPAN_MS: u64 = 40;
+pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_MIN_MS: u64 = 250;
+pub(crate) const SELF_REMOVE_AUTO_COMMIT_JITTER_SPAN_MS: u64 = 1_750;
 
 // Retained commits supply fork context even when their state cannot gate sends.
 const GATE_CLASSIFIER_STATES: [MessageState; 5] = [

@@ -166,12 +166,24 @@ async fn a_linked_accounts_heartbeat_goes_out_when_it_is_due() {
     let (devices, group) = boxed(settled_linked_devices).await;
     let Devices {
         _dirs,
+        relay,
         phone_app,
+        laptop_app,
         phone,
         laptop,
         ..
     } = devices;
     drop((phone, laptop));
+    phone_app.close_storage().unwrap();
+    laptop_app.close_storage().unwrap();
+    // Reopen with immediate maintenance timing so this test verifies exact-second
+    // worker wakeup without waiting up to 15 minutes for random heartbeat jitter.
+    let phone_app = device_group_app_with(
+        &_dirs[0],
+        relay,
+        device_group_config(MarmotDeployment::white_noise())
+            .with_dev_maintenance_timing(marmot_session::MaintenanceTiming::immediate()),
+    );
     let runtime = MarmotAppRuntime::new(phone_app.clone());
     runtime.reconcile_accounts().await.unwrap();
     // Counted from the end of the worker's first maintenance run, just past

@@ -61,6 +61,11 @@ use crate::session::{ReInitPhase2InlineMeasurement, SessionPreparedReInitPhase2}
 /// with a new `kind 462`, while the group's epoch has not changed.
 pub(super) const REINIT_OFFER_REREQUEST_SECS: u64 = 24 * 60 * 60;
 
+/// Delay range before answering a received `kind 462` ReInit KeyPackage
+/// request with a `kind 463` offer, spreading member echoes across time.
+const REINIT_OFFER_RESPONSE_JITTER_MIN_SECS: u64 = 5;
+const REINIT_OFFER_RESPONSE_JITTER_MAX_SECS: u64 = 60;
+
 /// Requests or Commits one maintenance pass may send, so that many groups
 /// coming due together are paced across passes.
 const MAX_REINIT_AUTO_UPGRADE_SENDS_PER_PASS: usize = 1;
@@ -102,10 +107,12 @@ impl ReInitAutoUpgradeTiers {
 
 /// A received `kind 462` this device owes an answer to.
 pub(super) struct OwedReInitOffer {
+    request_id: String,
     target_ciphersuite: u16,
     sender_leaf_index: u32,
     sender: MemberId,
     event: cgka_traits::MarmotAppEvent,
+    due_at: Timestamp,
 }
 
 /// The schedule after a readiness read: `None` drops it. `delay_secs` draws
@@ -661,13 +668,37 @@ where
                     {
                         continue;
                     }
+                    let due_at = self
+                        .reinit_offers_owed
+                        .get(group_id)
+                        .filter(|existing| {
+                            existing.request_id == request.request_id
+                                && existing.target_ciphersuite == request.target_ciphersuite
+                        })
+                        .map(|existing| existing.due_at)
+                        .unwrap_or_else(|| {
+                            let max_secs = self
+                                .maintenance_timing
+                                .reinit_auto_upgrade_delay_max
+                                .as_secs()
+                                .min(REINIT_OFFER_RESPONSE_JITTER_MAX_SECS);
+                            let delay_secs = if max_secs == 0 {
+                                0
+                            } else {
+                                let min_secs = REINIT_OFFER_RESPONSE_JITTER_MIN_SECS.min(max_secs);
+                                self.entropy.sample_inclusive(min_secs, max_secs)
+                            };
+                            Timestamp(self.wall_clock.now().0.saturating_add(delay_secs))
+                        });
                     self.reinit_offers_owed.insert(
                         group_id.clone(),
                         OwedReInitOffer {
+                            request_id: request.request_id,
                             target_ciphersuite: request.target_ciphersuite,
                             sender_leaf_index: *sender_leaf_index,
                             sender: sender.clone(),
                             event,
+                            due_at,
                         },
                     );
                 }
@@ -681,11 +712,15 @@ where
         }
     }
 
-    /// Answer each owed `kind 462` with this device's `kind 463` offer. A
-    /// group that cannot send yet keeps its answer for a later pass; any
-    /// other failure drops it, and the admin asks again. While the host holds
-    /// post-quantum upgrades, a request toward one is dropped unanswered, so
-    /// another admin cannot upgrade the group under this device either.
+    /// Answer each owed `kind 462` with this device's `kind 463` offer once its
+    /// randomized 5–60 s response jitter elapses. Owed offers are kept in
+    /// memory only: if the process exits during that jitter window, the admin's
+    /// next `kind 462` request (after the 24 h cooldown or an epoch change)
+    /// re-triggers the offer. A group that cannot send yet keeps its answer for
+    /// a later pass; any other failure drops it, and the admin asks again.
+    /// While the host holds post-quantum upgrades, a request toward one is
+    /// dropped unanswered, so another admin cannot upgrade the group under this
+    /// device either.
     pub(super) async fn answer_owed_reinit_requests(
         &mut self,
         output: &mut AccountDeviceEffects,
@@ -693,11 +728,17 @@ where
         if self.maintenance_paused || self.reinit_offers_owed.is_empty() {
             return Ok(());
         }
+        let now = self.wall_clock.now();
         let owed = std::mem::take(&mut self.reinit_offers_owed);
+        let mut deferred = Vec::new();
         for (group_id, owed) in owed {
             if self.post_quantum_upgrade_hold.is_some()
                 && crate::is_post_quantum_ciphersuite_id(owed.target_ciphersuite)
             {
+                continue;
+            }
+            if owed.due_at > now {
+                deferred.push((group_id, owed));
                 continue;
             }
             let answered = boxed(|| async {
@@ -736,6 +777,9 @@ where
                     "ReInit KeyPackage offer was not sent; the admin asks again"
                 ),
             }
+        }
+        for (group_id, owed) in deferred {
+            self.reinit_offers_owed.entry(group_id).or_insert(owed);
         }
         Ok(())
     }
@@ -905,9 +949,24 @@ where
     }
 
     /// Whether this module owes work with no stored time, for
-    /// [`Self::maintenance_due`]: an answer, or a Phase 2.
+    /// [`Self::maintenance_due`]: an owed Phase 2.
     pub(super) fn reinit_work_owed(&self) -> bool {
-        self.reinit_phase2_owed || !self.reinit_offers_owed.is_empty()
+        self.reinit_phase2_owed
+    }
+
+    /// Record when owed `kind 463` ReInit offers come due, for
+    /// [`Self::maintenance_due`].
+    pub(super) fn reinit_offers_due(&self, now: Timestamp, due: &mut super::MaintenanceDue) {
+        for offer in self.reinit_offers_owed.values() {
+            if (self.post_quantum_upgrade_hold.is_some()
+                && crate::is_post_quantum_ciphersuite_id(offer.target_ciphersuite))
+                || offer.due_at <= now
+            {
+                due.owed();
+            } else {
+                due.at(offer.due_at);
+            }
+        }
     }
 
     /// The stored due time of `group_id`'s `schedule`, for
