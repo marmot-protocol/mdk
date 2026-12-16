@@ -1374,7 +1374,7 @@ fn product_reconfiguration_does_not_resume_rejected_otlp_credentials() {
         let state = c.lock();
         (state.config.clone(), state.settings.clone())
     };
-    c.configure(config, String::new()).unwrap();
+    c.configure(config, "http://127.0.0.1:9876".into()).unwrap();
     c.set_receipt(receipt, crate::generate_telemetry_install_id());
     assert!(c.telemetry_rejected.load(Ordering::Acquire));
     c.revoke_memory();
@@ -1465,9 +1465,12 @@ fn config_requires_acceptance_before_issuing_permits_for_a_changed_registry() {
     let original = collector.permit().unwrap();
 
     config.metadata.app_version = "2.0".into();
+    config.events_endpoint = Some(format!("{origin}/other-path"));
     collector.configure(config.clone(), origin.into()).unwrap();
     assert!(!original.valid());
     let current = collector.permit().unwrap();
+    assert!(current.valid());
+    assert_eq!(current.diagnostic_id, original.diagnostic_id);
 
     config.registry.push(ProductEventSchema {
         name: "app_new_view".into(),
@@ -1493,6 +1496,33 @@ fn config_requires_acceptance_before_issuing_permits_for_a_changed_registry() {
 
     grant(&collector);
     assert!(collector.permit().unwrap().valid());
+}
+
+#[test]
+fn config_requires_acceptance_before_issuing_permits_for_a_changed_scope() {
+    for change_operator in [false, true] {
+        let (collector, _) = configured();
+        grant(&collector);
+        let original = collector.permit().unwrap();
+        let mut config = collector.config_for_test();
+        let origin = if change_operator {
+            config.operator = "other_operator".into();
+            "http://127.0.0.1:9876"
+        } else {
+            config.events_endpoint = Some("https://analytics.example/api/v0/events".into());
+            "https://analytics.example"
+        };
+
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| collector.configure(config, origin.into()).unwrap())
+                .join()
+                .unwrap();
+            assert!(!original.valid());
+            assert!(collector.permit().is_none());
+            assert!(collector.collection_permit().is_none());
+        });
+    }
 }
 
 #[test]

@@ -103,13 +103,6 @@ impl ProductAnalytics {
 }
 
 impl ProductAnalytics {
-    /// A permit only while product events are collected: granted, configured and accepted by the
-    /// collector. A caller that marks an observation done holds this, not a bare permit.
-    pub(crate) fn collection_permit(&self) -> Option<DiagnosticsPermit> {
-        let permit = self.permit()?;
-        Self::enabled(&self.lock()).then_some(permit)
-    }
-
     /// Count one onboarding pause as a transition of `mdk_onboarding_summary`.
     pub(crate) fn onboarding_pause(&self, permit: &DiagnosticsPermit, pause: OnboardingPause) {
         let Some((_, outcome)) = ONBOARDING_PAUSE_STATUSES
