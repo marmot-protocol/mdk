@@ -1870,16 +1870,16 @@ async fn a_group_stored_before_rosters_is_trusted_after_its_backfill_and_one_pub
     );
 }
 
-/// A group A trusts that a failed rewind restore quarantines in the middle of
-/// the session (mdk#3272) is no longer trusted at the same publisher's next
-/// publish, while its committed roster and revision stay what they were
-/// (mdk#3273 PR 6). Carol applies alice's commit, then receives bob's rival
-/// from the same epoch, so her pass rewinds onto the retained anchor to probe
-/// it; every restore of that window's guard snapshot fails.
+/// On SQLite, a rival branch probe runs inside a rolled-back savepoint, so an
+/// anchor-rewind failure rolls back cleanly without writing a guard snapshot
+/// or quarantining the group. When open-time recovery hits an unrecoverable
+/// legacy guard snapshot (`RewindRestoreFailed`, mdk#3272), read-state
+/// withholds trust while the committed roster and its revision stay unchanged
+/// (mdk#3273 PR 6).
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
-    use cgka_traits::storage::CommittedRosterStorage;
+    use cgka_traits::storage::{CommittedRosterStorage, MessageStorage};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1968,15 +1968,20 @@ async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
     carol
         .engine_storage
         .fail_snapshot_restores_for_test(Some(Arc::new(move |_, name, in_transaction| {
-            if !in_transaction && name.starts_with("openmls-retained-probe-") {
+            assert!(
+                !name.starts_with("openmls-retained-probe-"),
+                "SQLite savepoint probe must not restore a disk-backed guard snapshot: {name}"
+            );
+            if in_transaction && name.starts_with("openmls-retained-anchor-") {
                 counted.fetch_add(1, Ordering::SeqCst);
                 return Err(cgka_traits::StorageError::Busy(
-                    "injected restore fault".into(),
+                    "injected anchor rewind fault".into(),
                 ));
             }
             Ok(())
         })));
-    // The restore fails inside the rival's delivery, which reports it.
+    // On SQLite, a failed anchor rewind inside the savepoint rolls back
+    // atomically without writing guard snapshots or quarantining the group.
     let carol_id = MemberId::new(hex::decode(&accounts[2].account_id_hex).unwrap());
     let rival: Vec<_> = relay.published_events.lock().unwrap()[carol_cursor..]
         .iter()
@@ -2007,18 +2012,54 @@ async fn a_failed_rewind_restore_withdraws_trust_in_an_unchanged_roster() {
         let _ = carol.runtime.advance_convergence(&group).await;
     }
     carol.engine_storage.fail_snapshot_restores_for_test(None);
-    assert!(hits.load(Ordering::SeqCst) > 0, "no guard restore ran");
+    assert!(
+        hits.load(Ordering::SeqCst) > 0,
+        "anchor rewind must have run"
+    );
+    assert!(
+        carol.runtime.quarantined_groups().is_empty(),
+        "atomic savepoint rollback must not quarantine the group"
+    );
+    carol.publish_read_state();
+    assert!(state.borrow().groups[&group].serves_reads);
+    assert_eq!(
+        state.borrow().trusted_rosters(),
+        vec![(group.clone(), roster.revision)]
+    );
+    drop(carol);
+
+    // An ambiguous pair of legacy stranded guard snapshots from an earlier
+    // build triggers `RewindRestoreFailed` at open, withholding trust from
+    // read-state while keeping the committed roster and its revision intact.
+    storage
+        .create_group_state_snapshot(&group, "openmls-retained-probe-legacy-a")
+        .unwrap();
+    storage
+        .create_group_state_snapshot(&group, "openmls-retained-probe-legacy-b")
+        .unwrap();
+    let mut carol = app.client("carol").await.unwrap();
     assert!(
         carol
             .runtime
             .quarantined_groups()
             .iter()
-            .any(|(quarantined, _)| *quarantined == group),
-        "the failed restore quarantines the group"
+            .any(|(quarantined, reason)| {
+                *quarantined == group
+                    && *reason
+                        == cgka_traits::engine::GroupHydrationQuarantineReason::RewindRestoreFailed
+            }),
+        "ambiguous legacy guard snapshots must quarantine the group for RewindRestoreFailed"
     );
-
+    carol.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    let state = carol.subscribe_read_state().unwrap();
     carol.publish_read_state();
-    assert!(!state.borrow().groups[&group].serves_reads);
+    assert!(
+        state
+            .borrow()
+            .groups
+            .get(&group)
+            .is_none_or(|g| !g.serves_reads)
+    );
     assert!(state.borrow().trusted_rosters().is_empty());
     assert!(trusted_members(&state, &second).is_empty());
     assert_eq!(storage.committed_roster(&group).unwrap(), Some(roster));

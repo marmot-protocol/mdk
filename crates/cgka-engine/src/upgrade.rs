@@ -155,105 +155,7 @@ impl<S: StorageProvider> Engine<S> {
         let roster_required = crate::app_components::group_requires_device_roster(&mls_group)?;
         let leaf_node_parameters =
             self.own_commit_leaf_parameters(&mls_group, &app_component_updates)?;
-        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
-        let mut commit_builder = mls_group
-            .commit_builder()
-            .leaf_node_parameters(leaf_node_parameters);
-        if let Some(new_extensions) = new_extensions {
-            commit_builder = commit_builder
-                .propose_group_context_extensions(new_extensions)
-                .map_err(|e| EngineError::Backend(format!("upgrade_gce: {e:?}")))?;
-        }
-        if !app_component_updates.is_empty() {
-            commit_builder = commit_builder.add_proposals(app_component_updates);
-        }
-        let mut builder = commit_builder
-            .load_psks(
-                <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(
-                    &provider,
-                ),
-            )
-            .map_err(|e| EngineError::Backend(format!("upgrade load_psks: {e:?}")))?;
-        let mut app_data = builder.app_data_dictionary_updater();
-        crate::app_components::apply_app_data_updates(
-            roster_required,
-            &mut app_data,
-            builder.app_data_update_proposals(),
-        )?;
-        builder.with_app_data_dictionary_updates(app_data.changes());
-        let commit_bundle = builder
-            .build(
-                <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
-                    &provider,
-                ),
-                &signer,
-                |_| true,
-            )
-            .map_err(|e| EngineError::Backend(format!("upgrade build: {e:?}")))?
-            .stage_commit(&provider)
-            .map_err(|e| EngineError::Backend(format!("upgrade stage: {e:?}")))?;
-        let (commit_out, _welcome_opt, _gi) = commit_bundle.into_contents();
-        // Self-check the staged GroupContextExtensions commit against the same
-        // integrity rule inbound processing enforces: the resulting
-        // GroupContext must keep the app_data_dictionary and may only change
-        // component state through this commit's AppDataUpdate proposals.
-        {
-            let staged_commit = mls_group
-                .pending_commit()
-                .ok_or_else(|| EngineError::Backend("upgrade produced no pending commit".into()))?;
-            crate::commit_class::authorize_own_staged_commit(
-                &mls_group,
-                group_id,
-                self.identity.self_id(),
-                staged_commit,
-            )?;
-            crate::app_components::validate_app_component_integrity_for_staged_commit(
-                &mls_group,
-                group_id,
-                staged_commit,
-            )?;
-            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-                staged_commit,
-                &mls_group,
-                self.identity.self_id(),
-                mls_group.ciphersuite(),
-            )?;
-            crate::app_components::validate_current_profile_invariants_for_staged_commit(
-                &mls_group,
-                staged_commit,
-                mls_group.own_leaf_index(),
-            )?;
-        }
-        let commit_bytes = commit_out
-            .tls_serialize_detached()
-            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-
-        let wrapped = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.clone(),
-                    aad: vec![],
-                },
-                &pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
-        let wrapped = TransportMessage {
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: pre_commit_ctx
-                    .transport_group_id()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| group_id.as_slice().to_vec()),
-            },
-            ..wrapped
-        };
-        // State: PendingPublish at the projected post-merge epoch (+1).
         let new_epoch = EpochId(pre_commit_epoch.0.saturating_add(1));
-        if mls_group.pending_commit().is_none() {
-            return Err(EngineError::Backend(
-                "upgrade produced no pending commit".into(),
-            ));
-        }
         let staged = StagedCommitHandle::from_bytes(group_id.as_slice().to_vec());
         let prepared_pending = self.epoch_manager.prepare_pending(
             group_id.clone(),
@@ -264,12 +166,116 @@ impl<S: StorageProvider> Engine<S> {
             self.current_audit_context.clone(),
         )?;
         let pending_ref = prepared_pending.pending_ref();
-        self.record_sent_openmls_message(
-            &wrapped,
-            commit_bytes.as_slice(),
-            group_id,
-            pre_commit_epoch,
-        )?;
+        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        let (wrapped, content_id) = self.storage.with_transaction(|storage| {
+            let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            let mut commit_builder = mls_group
+                .commit_builder()
+                .leaf_node_parameters(leaf_node_parameters);
+            if let Some(new_extensions) = new_extensions {
+                commit_builder = commit_builder
+                    .propose_group_context_extensions(new_extensions)
+                    .map_err(|e| EngineError::Backend(format!("upgrade_gce: {e:?}")))?;
+            }
+            if !app_component_updates.is_empty() {
+                commit_builder = commit_builder.add_proposals(app_component_updates);
+            }
+            let mut builder = commit_builder
+                .load_psks(
+                    <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::storage(
+                        &tx_provider,
+                    ),
+                )
+                .map_err(|e| EngineError::Backend(format!("upgrade load_psks: {e:?}")))?;
+            let mut app_data = builder.app_data_dictionary_updater();
+            crate::app_components::apply_app_data_updates(
+                roster_required,
+                &mut app_data,
+                builder.app_data_update_proposals(),
+            )?;
+            builder.with_app_data_dictionary_updates(app_data.changes());
+            let commit_bundle = builder
+                .build(
+                    <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
+                        &tx_provider,
+                    ),
+                    &signer,
+                    |_| true,
+                )
+                .map_err(|e| EngineError::Backend(format!("upgrade build: {e:?}")))?
+                .stage_commit(&tx_provider)
+                .map_err(|e| EngineError::Backend(format!("upgrade stage: {e:?}")))?;
+            let (commit_out, _welcome_opt, _gi) = commit_bundle.into_contents();
+            // Self-check the staged GroupContextExtensions commit against the same
+            // integrity rule inbound processing enforces: the resulting
+            // GroupContext must keep the app_data_dictionary and may only change
+            // component state through this commit's AppDataUpdate proposals.
+            {
+                let staged_commit = mls_group.pending_commit().ok_or_else(|| {
+                    EngineError::Backend("upgrade produced no pending commit".into())
+                })?;
+                crate::commit_class::authorize_own_staged_commit(
+                    &mls_group,
+                    group_id,
+                    self.identity.self_id(),
+                    staged_commit,
+                )?;
+                crate::app_components::validate_app_component_integrity_for_staged_commit(
+                    &mls_group,
+                    group_id,
+                    staged_commit,
+                )?;
+                crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
+                    staged_commit,
+                    &mls_group,
+                    self.identity.self_id(),
+                    mls_group.ciphersuite(),
+                )?;
+                crate::app_components::validate_current_profile_invariants_for_staged_commit(
+                    &mls_group,
+                    staged_commit,
+                    mls_group.own_leaf_index(),
+                )?;
+            }
+            let commit_bytes = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+
+            let wrapped = self
+                .peeler
+                .wrap_group_message(
+                    &EncryptedPayload {
+                        ciphertext: commit_bytes.clone(),
+                        aad: vec![],
+                    },
+                    &pre_commit_ctx,
+                )
+                .map_err(EngineError::Peeler)?;
+            let wrapped = TransportMessage {
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: pre_commit_ctx
+                        .transport_group_id()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| group_id.as_slice().to_vec()),
+                },
+                ..wrapped
+            };
+            if mls_group.pending_commit().is_none() {
+                return Err(EngineError::Backend(
+                    "upgrade produced no pending commit".into(),
+                ));
+            }
+            let content_id = self.persist_sent_openmls_message_with_application_stamp(
+                &wrapped,
+                commit_bytes.as_slice(),
+                group_id,
+                pre_commit_epoch,
+                None,
+            )?;
+            Ok::<_, EngineError>((wrapped, content_id))
+        })?;
+        self.sent_message_ids.insert(wrapped.id.clone());
+        self.sent_message_ids.insert(content_id);
         self.invalidate_deferred_peel_candidate_cache(group_id);
         self.epoch_manager.commit_pending(prepared_pending);
         self.audit_group(

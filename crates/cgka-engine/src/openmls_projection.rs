@@ -2197,35 +2197,42 @@ fn canonicalize_stored_openmls_messages_from_retained_anchor<S: StorageProvider>
     use crate::snapshot_guard::SnapshotRollbackGuard;
 
     let anchor_snapshot = retained_anchor_snapshot_name(work.replay_start_epoch);
-    let rewound = SnapshotRollbackGuard::rewind(
+    let mut work = Some(work);
+    let rewound = SnapshotRollbackGuard::with_rewound_anchor(
         storage,
         rewinds,
-        group_id.clone(),
+        group_id,
         RewindSite::RetainedAnchorPass,
-        &rewind_probe_snapshot_suffix(group_id, work.replay_start_epoch),
+        &rewind_probe_snapshot_suffix(
+            group_id,
+            work.as_ref().expect("work present").replay_start_epoch,
+        ),
         &anchor_snapshot,
+        |storage| {
+            crate::test_crash_hooks::pause_if_requested("retained-anchor-after-rewind");
+            canonicalize_stored_openmls_messages_from_current(
+                storage,
+                rewinds,
+                group_id,
+                work.take().expect("window runs once"),
+            )
+            .map_err(ReplayWindowError)
+        },
     )
-    .map_err(|e| OpenMlsProjectionError::Snapshot(format!("{e:?}")))?;
-    let guard = match rewound {
-        Ok(guard) => guard,
+    .map_err(|ReplayWindowError(error)| error)?;
+    match rewound {
+        Ok(result) => Ok(result),
         Err(StorageError::SnapshotMissing(_)) => {
-            return Ok(missing_retained_anchor_result(
+            let work = work.expect("work unconsumed on missing anchor");
+            Ok(missing_retained_anchor_result(
                 work.state,
                 work.outbound_intents,
                 work.policy,
                 work.now_ms,
-            ));
+            ))
         }
-        Err(e) => return Err(OpenMlsProjectionError::Snapshot(format!("{e:?}"))),
-    };
-    crate::test_crash_hooks::pause_if_requested("retained-anchor-after-rewind");
-    let result =
-        canonicalize_stored_openmls_messages_from_current(storage, rewinds, group_id, work);
-
-    guard
-        .commit()
-        .map_err(|e| OpenMlsProjectionError::Snapshot(format!("{e:?}")))?;
-    result
+        Err(e) => Err(OpenMlsProjectionError::Snapshot(format!("{e:?}"))),
+    }
 }
 
 /// Recover the live state captured before a [`SnapshotRollbackGuard`] window
@@ -2672,57 +2679,66 @@ pub(crate) fn candidate_branch_peel<S: StorageProvider>(
         .map(CandidateBranchPeel::contested_over);
     }
 
-    // Same rewind shape as the pass: snapshot the live state, roll back to the
-    // retained anchor, enumerate, then restore. The guard restores on every
-    // path, and an interrupted rewind is recovered by
-    // `recover_interrupted_rewind_guard` exactly as the pass's is — under this
-    // sweep's own site, so two interrupted rewinds stay distinguishable.
-    let snapshot_failure = |error| {
-        CandidateBranchPeelFailure::new(OpenMlsProjectionError::Snapshot(format!("{error:?}")), 0)
-    };
-    let anchor_snapshot = retained_anchor_snapshot_name(inputs.replay_start_epoch);
-    let rewound = SnapshotRollbackGuard::rewind(
-        storage,
-        rewinds,
-        group_id.clone(),
-        RewindSite::CandidateBranchSweep,
-        &rewind_probe_snapshot_suffix(group_id, inputs.replay_start_epoch),
-        &anchor_snapshot,
-    )
-    .map_err(snapshot_failure)?;
-    let guard = match rewound {
-        Ok(guard) => guard,
-        Err(StorageError::SnapshotMissing(_)) => {
-            return Ok(CandidateBranchPeel::contested_over(
-                CandidateBranchPeelEnumeration {
-                    contexts: Vec::new(),
-                    replay_probe_count: 0,
-                },
-            ));
-        }
-        Err(error) => return Err(snapshot_failure(error)),
-    };
-    crate::test_crash_hooks::pause_if_requested("candidate-branch-after-rewind");
-    let contexts = candidate_branch_peel_contexts_from_current(
-        storage,
-        rewinds,
-        group_id,
-        inputs,
-        max_rewind_commits,
-        profile_policy,
-        max_contexts,
-    );
-    let replay_probe_count = contexts.as_ref().map_or_else(
-        |failure| failure.replay_probe_count,
-        |enumeration| enumeration.replay_probe_count,
-    );
-    guard.commit().map_err(|error| {
+    // Same rewind shape as the pass: on backends with atomic savepoints this
+    // rolls back cleanly without writing a guard snapshot; elsewhere it opens a
+    // committing guard snapshot recovered by `recover_interrupted_rewind_guard`.
+    let snapshot_failure = |error, replay_probe_count| {
         CandidateBranchPeelFailure::new(
             OpenMlsProjectionError::Snapshot(format!("{error:?}")),
             replay_probe_count,
         )
+    };
+    enum SweepWindowError {
+        Failure(CandidateBranchPeelFailure),
+        Snapshot(StorageError),
+    }
+    impl From<StorageError> for SweepWindowError {
+        fn from(error: StorageError) -> Self {
+            Self::Snapshot(error)
+        }
+    }
+    let anchor_snapshot = retained_anchor_snapshot_name(inputs.replay_start_epoch);
+    let suffix = rewind_probe_snapshot_suffix(group_id, inputs.replay_start_epoch);
+    let mut replay_probe_count = 0;
+    let rewound = SnapshotRollbackGuard::with_rewound_anchor(
+        storage,
+        rewinds,
+        group_id,
+        RewindSite::CandidateBranchSweep,
+        &suffix,
+        &anchor_snapshot,
+        |storage| {
+            crate::test_crash_hooks::pause_if_requested("candidate-branch-after-rewind");
+            let contexts = candidate_branch_peel_contexts_from_current(
+                storage,
+                rewinds,
+                group_id,
+                inputs,
+                max_rewind_commits,
+                profile_policy,
+                max_contexts,
+            );
+            replay_probe_count = contexts.as_ref().map_or_else(
+                |failure| failure.replay_probe_count,
+                |enumeration| enumeration.replay_probe_count,
+            );
+            contexts.map_err(SweepWindowError::Failure)
+        },
+    )
+    .map_err(|error| match error {
+        SweepWindowError::Failure(failure) => failure,
+        SweepWindowError::Snapshot(error) => snapshot_failure(error, replay_probe_count),
     })?;
-    contexts.map(CandidateBranchPeel::contested_over)
+    match rewound {
+        Ok(enumeration) => Ok(CandidateBranchPeel::contested_over(enumeration)),
+        Err(StorageError::SnapshotMissing(_)) => Ok(CandidateBranchPeel::contested_over(
+            CandidateBranchPeelEnumeration {
+                contexts: Vec::new(),
+                replay_probe_count: 0,
+            },
+        )),
+        Err(error) => Err(snapshot_failure(error, 0)),
+    }
 }
 
 /// Whether the stored commit graph is contested: two distinct commits fork
@@ -3480,7 +3496,6 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
     profile_policy: ReplayProfilePolicy,
     sibling_context: Option<&crate::membership_effects::SiblingSelfRemovalContext>,
 ) -> Result<OpenMlsApplyOutput, OpenMlsProjectionError> {
-    let max_retained_anchor_rewind = retention.max_rewind;
     let current_record = storage.get_group(group_id)?;
     let current_epoch = current_record.epoch.0;
     // The selected branch's already-applied prefix — leading `Processed`
@@ -3489,7 +3504,6 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
     // replay of history the live state already reflects. Later own commits
     // use the same parent-authenticated checkpoints as candidate selection.
     let applied_prefix = already_applied_commit_prefix(storage, result, current_epoch)?;
-    let has_new_commits = result.accepted_commits.len() > applied_prefix.len();
     let apply_start_epoch =
         apply_start_epoch_for_canonicalization_result(storage, result, &applied_prefix)?
             .unwrap_or(current_epoch);
@@ -3526,10 +3540,6 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
     // pre-apply snapshot that `recover_interrupted_apply_snapshot` restores.
     let snapshot = apply_snapshot_name(group_id, result);
     let output = storage.with_group_savepoint(group_id, &snapshot, |storage| {
-        if has_new_commits && apply_start_epoch == current_epoch {
-            retain_current_group_epoch_snapshot(storage, group_id, max_retained_anchor_rewind)?;
-        }
-
         if rewind_to_retained_anchor {
             // The selected branch replays over the live input and queue rows,
             // never over an older copy in an anchor captured before
@@ -3559,9 +3569,6 @@ pub(crate) fn apply_openmls_canonicalization_result_with_profile_policy<S: Stora
         }
         Ok::<_, OpenMlsProjectionError>(apply_output)
     })?;
-    if result.selected_tip.is_some() {
-        retain_current_group_epoch_snapshot(storage, group_id, max_retained_anchor_rewind)?;
-    }
     Ok(output)
 }
 
@@ -3989,6 +3996,20 @@ pub(crate) fn retain_current_group_epoch_snapshot<S: StorageProvider>(
     max_retained_anchor_rewind: u64,
 ) -> Result<(), StorageError> {
     let epoch = storage.get_group(group_id)?.epoch.0;
+    retain_current_group_epoch_snapshot_at_epoch(
+        storage,
+        group_id,
+        epoch,
+        max_retained_anchor_rewind,
+    )
+}
+
+fn retain_current_group_epoch_snapshot_at_epoch<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    epoch: u64,
+    max_retained_anchor_rewind: u64,
+) -> Result<(), StorageError> {
     // State-scoped: this runs on every canonical advance, and the anchor is
     // only ever consumed as an OpenMLS/group-state rewind base. The message
     // ledger is deliberately not captured — the convergence probe works from
@@ -4769,6 +4790,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     let mut group_changes = Vec::new();
     let mut roster_tag_keys = Vec::new();
     let mut disband_former_members = None;
+    let mut epoch_record_dirty = false;
     let mut tracked_reinit_state = if retain_replayed_anchors.is_some() {
         Some(storage.get_group(group_id)?)
     } else {
@@ -4883,6 +4905,21 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     )?,
                 );
             }
+            if let Some(max_rewind) = retain_replayed_anchors {
+                // Keep applications, intermediate commits, and referenced
+                // proposals at the source epoch before installing its
+                // post-commit checkpoint, without rewriting an already-clean
+                // persisted anchor.
+                retain_epoch_anchor_before_advance(
+                    storage,
+                    group_id,
+                    &mls_group,
+                    max_rewind,
+                    tracked_reinit_state.as_ref(),
+                    &self_removed_slots,
+                    &mut epoch_record_dirty,
+                )?;
+            }
             if retain_replayed_anchors.is_some()
                 && let Some(context) = sibling_context
             {
@@ -4907,11 +4944,6 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             let before_leaves = tracked_reinit_state
                 .as_ref()
                 .map(|_| crate::reinit::snapshot_leaf_keys(&mls_group));
-            if let Some(max_rewind) = retain_replayed_anchors {
-                // Keep applications and referenced proposals replayed at the
-                // source epoch before installing its post-commit checkpoint.
-                retain_current_group_epoch_snapshot(storage, group_id, max_rewind)?;
-            }
             match storage.restore_group_state_checkpoint(group_id, checkpoint_id) {
                 Ok(()) => {}
                 Err(StorageError::SnapshotMissing(_)) => {
@@ -4961,37 +4993,13 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                 committer: stamp.committer.as_slice().to_vec(),
                 consumed_proposal_refs: stamp.consumed_proposal_refs.clone(),
             });
-            if let Some(AnchorRetention {
-                max_rewind,
-                applied_at,
-            }) = retention
-            {
+            if let Some(AnchorRetention { applied_at, .. }) = retention {
                 crate::maintenance::require_replay_rotation(
                     storage, group_id, &mls_group, applied_at,
                 )
                 .map_err(|error| OpenMlsProjectionError::Storage(format!("{error:?}")))?;
                 roster_tag_keys.extend(crate::roster_tag_keys::roster_tag_keys(&mls_group));
-                let intermediate = OpenMlsReplayOutput {
-                    observations: Vec::new(),
-                    group_changes: Vec::new(),
-                    final_epoch: resulting_epoch,
-                    final_members: marmot_members(&mls_group),
-                    disband_former_members: None,
-                    epoch_authenticators: BTreeMap::new(),
-                    roster_tag_keys: Vec::new(),
-                    final_reinit_state: tracked_reinit_state
-                        .as_ref()
-                        .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
-                };
-                update_group_record_from_replay(
-                    storage,
-                    group_id,
-                    &intermediate,
-                    &self_removed_slots,
-                    None,
-                    ReplayedRecord::Intermediate,
-                )?;
-                retain_current_group_epoch_snapshot(storage, group_id, max_rewind)?;
+                epoch_record_dirty = true;
             }
             continue;
         }
@@ -5178,25 +5186,12 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     source_epoch,
                     proposal_ref,
                 });
-                if let Some(max_retained_anchor_rewind) = retain_replayed_anchors {
-                    // A rival at this epoch may consume this proposal *by
-                    // reference* — the SelfRemove auto-commit shape, where
-                    // every peer that sees one `Leave` commits the same
-                    // `ProposalRef`. Once the commit this device adopts
-                    // merges, the proposal record is `Processed` and the
-                    // seeder stops re-supplying it, so the epoch's retained
-                    // anchor becomes the only surviving record of the pending
-                    // proposal. Refresh it now, while the store still holds
-                    // the proposal: a rewind to this epoch must land on the
-                    // state as the device *left* it, or the rival's
-                    // `ProposalRef` resolves against nothing and OpenMLS
-                    // rejects it as `MissingProposal`.
-                    retain_current_group_epoch_snapshot(
-                        storage,
-                        group_id,
-                        max_retained_anchor_rewind,
-                    )?;
-                }
+                // A rival at this epoch may consume this proposal *by
+                // reference* — the SelfRemove auto-commit shape, where every
+                // peer that sees one `Leave` commits the same `ProposalRef`.
+                // `retain_epoch_anchor_before_advance` refreshes the leaving
+                // anchor before any subsequent commit merges, and the final
+                // retention pass captures it if this epoch remains the tip.
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if reject_legacy_group_additions && staged.add_proposals().next().is_some() {
@@ -5393,6 +5388,17 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                     .map(|_| group_activity::GroupActivitySnapshot::capture(&mls_group));
                 let additions = group_activity::staged_additions(&staged)?;
                 let leavers = group_activity::staged_leavers(&mls_group, &staged);
+                if let Some(max_rewind) = retain_replayed_anchors {
+                    retain_epoch_anchor_before_advance(
+                        storage,
+                        group_id,
+                        &mls_group,
+                        max_rewind,
+                        tracked_reinit_state.as_ref(),
+                        &self_removed_slots,
+                        &mut epoch_record_dirty,
+                    )?;
+                }
                 if retain_replayed_anchors.is_some()
                     && let Some(context) = sibling_context
                 {
@@ -5495,37 +5501,13 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         reason: format!("current-profile merged state: {error}"),
                         rejection_category: None,
                     })?;
-                if let Some(max_retained_anchor_rewind) = retain_replayed_anchors {
+                if retain_replayed_anchors.is_some() {
                     // One frozen pass may adopt several consecutive commits.
-                    // Persist every resulting epoch, not only the final tip:
-                    // input held for the next generation can still fork from
-                    // any intermediate epoch inside the rewind horizon.
+                    // Mark the epoch dirty so intermediate epochs are anchored
+                    // before any subsequent commit advances past them, and the
+                    // final epoch is anchored once after `ReplayedRecord::Final`.
                     roster_tag_keys.extend(crate::roster_tag_keys::roster_tag_keys(&mls_group));
-                    let intermediate = OpenMlsReplayOutput {
-                        observations: Vec::new(),
-                        group_changes: Vec::new(),
-                        final_epoch: mls_group.epoch().as_u64(),
-                        final_members: marmot_members(&mls_group),
-                        disband_former_members: None,
-                        epoch_authenticators: BTreeMap::new(),
-                        roster_tag_keys: Vec::new(),
-                        final_reinit_state: tracked_reinit_state
-                            .as_ref()
-                            .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
-                    };
-                    update_group_record_from_replay(
-                        storage,
-                        group_id,
-                        &intermediate,
-                        &self_removed_slots,
-                        None,
-                        ReplayedRecord::Intermediate,
-                    )?;
-                    retain_current_group_epoch_snapshot(
-                        storage,
-                        group_id,
-                        max_retained_anchor_rewind,
-                    )?;
+                    epoch_record_dirty = true;
                 }
             }
             ProcessedMessageContent::ApplicationMessage(bytes) => {
@@ -5569,7 +5551,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                         let valid_offer = if let (Some(g), Some(ret), Some(leaf_idx)) =
                             (tracked_reinit_state.as_mut(), retention, sender_leaf_index)
                         {
-                            crate::reinit::record_valid_reinit_offer_in_group(
+                            let recorded = crate::reinit::record_valid_reinit_offer_in_group(
                                 &crypto,
                                 &mls_group,
                                 g,
@@ -5578,7 +5560,11 @@ fn process_openmls_messages_inner<S: StorageProvider>(
                                 &app_event,
                                 ret.applied_at.0,
                             )
-                            .is_ok()
+                            .is_ok();
+                            if recorded {
+                                epoch_record_dirty = true;
+                            }
+                            recorded
                         } else {
                             crate::reinit::ReInitKeyPackageOfferV1::decode_base64(
                                 &app_event.content,
@@ -5687,7 +5673,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             .as_ref()
             .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
     };
-    if retain_replayed_anchors.is_some() {
+    if let Some(max_rewind) = retain_replayed_anchors {
         update_group_record_from_replay(
             storage,
             group_id,
@@ -5696,8 +5682,50 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             sibling_context,
             ReplayedRecord::Final,
         )?;
+        retain_current_group_epoch_snapshot_at_epoch(
+            storage,
+            group_id,
+            output.final_epoch,
+            max_rewind,
+        )?;
     }
     Ok(output)
+}
+
+fn retain_epoch_anchor_before_advance<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    mls_group: &MlsGroup,
+    max_rewind: u64,
+    tracked_reinit_state: Option<&cgka_traits::group::Group>,
+    self_removed_slots: &BTreeSet<cgka_traits::app_components::DeviceSlotId>,
+    epoch_record_dirty: &mut bool,
+) -> Result<(), OpenMlsProjectionError> {
+    let pre_epoch = mls_group.epoch().as_u64();
+    if *epoch_record_dirty {
+        let intermediate = OpenMlsReplayOutput {
+            observations: Vec::new(),
+            group_changes: Vec::new(),
+            final_epoch: pre_epoch,
+            final_members: marmot_members(mls_group),
+            disband_former_members: None,
+            epoch_authenticators: BTreeMap::new(),
+            roster_tag_keys: Vec::new(),
+            final_reinit_state: tracked_reinit_state
+                .map(|g| (g.leaf_incarnations.clone(), g.reinit_offers.clone())),
+        };
+        update_group_record_from_replay(
+            storage,
+            group_id,
+            &intermediate,
+            self_removed_slots,
+            None,
+            ReplayedRecord::Intermediate,
+        )?;
+        *epoch_record_dirty = false;
+    }
+    retain_current_group_epoch_snapshot_at_epoch(storage, group_id, pre_epoch, max_rewind)?;
+    Ok(())
 }
 
 fn marmot_members(group: &MlsGroup) -> Vec<Member> {

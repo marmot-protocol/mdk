@@ -11,7 +11,7 @@ use cgka_traits::message::{
     OwnApplicationConvergenceStamp, StoredMessagePayload, UnsealedWelcomeOrigin,
 };
 use cgka_traits::ratchet_tree_reference::{OutboundRatchetTreeBlobState, PendingRatchetTreeRef};
-use cgka_traits::storage::{IssuedPrivateKeyPackage, LeaveRequest, StorageError, StorageProvider};
+use cgka_traits::storage::{LeaveRequest, StorageError, StorageProvider};
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MessageId};
 use sha2::{Digest, Sha256};
@@ -513,83 +513,6 @@ impl<S: StorageProvider> Engine<S> {
             ),
             None,
         )
-    }
-
-    pub(crate) fn record_sent_openmls_message(
-        &mut self,
-        msg: &TransportMessage,
-        mls_bytes: &[u8],
-        group_id: &GroupId,
-        epoch: EpochId,
-    ) -> Result<(), EngineError> {
-        self.record_sent_openmls_message_with_application_stamp(
-            msg, mls_bytes, group_id, epoch, None,
-        )
-    }
-
-    pub(crate) fn record_sent_openmls_application_message(
-        &mut self,
-        msg: &TransportMessage,
-        mls_bytes: &[u8],
-        group_id: &GroupId,
-        epoch: EpochId,
-        stamp: OwnApplicationConvergenceStamp,
-    ) -> Result<(), EngineError> {
-        self.record_sent_openmls_message_with_application_stamp(
-            msg,
-            mls_bytes,
-            group_id,
-            epoch,
-            Some(stamp),
-        )
-    }
-
-    pub(crate) fn record_sent_openmls_application_message_with_reinit_offer(
-        &mut self,
-        msg: &TransportMessage,
-        mls_bytes: &[u8],
-        group_id: &GroupId,
-        epoch: EpochId,
-        stamp: OwnApplicationConvergenceStamp,
-        answered_offer: &IssuedPrivateKeyPackage,
-    ) -> Result<(), EngineError> {
-        let content_id = self.storage.with_transaction(|storage| {
-            let content_id = self.persist_sent_openmls_message_with_application_stamp(
-                msg,
-                mls_bytes,
-                group_id,
-                epoch,
-                Some(stamp),
-            )?;
-            let private = storage.private_key_package_storage().ok_or_else(|| {
-                EngineError::Backend("private KeyPackage storage unavailable".into())
-            })?;
-            private.put_issued_private_key_package(answered_offer)?;
-            Ok::<_, EngineError>(content_id)
-        })?;
-        self.sent_message_ids.insert(msg.id.clone());
-        self.sent_message_ids.insert(content_id);
-        Ok(())
-    }
-
-    fn record_sent_openmls_message_with_application_stamp(
-        &mut self,
-        msg: &TransportMessage,
-        mls_bytes: &[u8],
-        group_id: &GroupId,
-        epoch: EpochId,
-        application_stamp: Option<OwnApplicationConvergenceStamp>,
-    ) -> Result<(), EngineError> {
-        let content_id = self.persist_sent_openmls_message_with_application_stamp(
-            msg,
-            mls_bytes,
-            group_id,
-            epoch,
-            application_stamp,
-        )?;
-        self.sent_message_ids.insert(msg.id.clone());
-        self.sent_message_ids.insert(content_id);
-        Ok(())
     }
 
     /// Stage a Commit without Welcomes together with its projected group,

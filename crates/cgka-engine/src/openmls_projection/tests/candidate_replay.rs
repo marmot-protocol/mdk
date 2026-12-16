@@ -3110,64 +3110,66 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
     assert!(healthy.contested && healthy.contexts.len() >= 2);
     assert!(healthy.replay_probe_count > 0);
     assert!(replay_state(&storage, &group_id) == before);
-    let guard_name = crate::snapshot_guard::RewindSite::CandidateBranchSweep
-        .snapshot_name(&super::rewind_probe_snapshot_suffix(&group_id, 1));
     let observer = capture_fault_observer(root.path());
     let native_before = capture_native_fingerprint(&observer);
-    for (operation, expected_count) in [("INSERT", 0), ("DELETE", healthy.replay_probe_count)] {
-        let row = if operation == "INSERT" { "NEW" } else { "OLD" };
-        observer
-            .execute_batch(&format!(
-                "CREATE TRIGGER fail_survey_snapshot BEFORE {operation} ON cgka_group_snapshots
-             WHEN {row}.group_id = X'{}' AND {row}.name = '{guard_name}'
-             BEGIN SELECT RAISE(ABORT, 'candidate-survey-snapshot-fault'); END;",
-                hex::encode(group_id.as_slice()),
-            ))
-            .unwrap();
-        let failed = match survey() {
-            Err(failure) => failure,
-            Ok(_) => panic!("the real outer snapshot fault must reach its caller"),
-        };
-        assert!(
-            matches!(&failed.error, super::OpenMlsProjectionError::Snapshot(detail)
-            if detail.contains("candidate-survey-snapshot-fault"))
-        );
-        assert_eq!(
-            failed.replay_probe_count, expected_count,
-            "snapshot failure must retain the probes actually consumed before its stage"
-        );
-        assert_eq!(capture_native_fingerprint(&observer), native_before);
-        assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger);
-        assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
-        let mut expected_snapshots = before.2.clone();
-        if operation == "DELETE" {
-            // Rollback succeeded, but both explicit release and Drop cleanup
-            // meet the same persistent backend refusal. Own that exact residue.
-            expected_snapshots.push(guard_name.clone());
-            expected_snapshots.sort();
+
+    // On SQLite (`has_atomic_group_savepoints() == true`), candidate-branch
+    // surveys roll back via SQLite savepoints and must write zero rows to
+    // `cgka_group_snapshots`.
+    observer
+        .execute_batch(
+            "CREATE TRIGGER fail_survey_snapshot_insert BEFORE INSERT ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected-survey-snapshot-insert'); END;
+             CREATE TRIGGER fail_survey_snapshot_update BEFORE UPDATE ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected-survey-snapshot-update'); END;
+             CREATE TRIGGER fail_survey_snapshot_delete BEFORE DELETE ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected-survey-snapshot-delete'); END;",
+        )
+        .unwrap();
+    let zero_snapshot_survey = survey().expect("SQLite survey must not touch cgka_group_snapshots");
+    assert!(zero_snapshot_survey.contested);
+    assert_eq!(branch_ids(&zero_snapshot_survey), branch_ids(&healthy));
+    assert_eq!(
+        zero_snapshot_survey.replay_probe_count,
+        healthy.replay_probe_count
+    );
+    assert_eq!(capture_native_fingerprint(&observer), native_before);
+    assert!(replay_state(&storage, &group_id) == before);
+
+    // An anchor-rewind failure inside the savepoint must surface as a snapshot
+    // error, preserve exact live state and work rows, and leave recovery clean.
+    storage.fail_snapshot_restores_for_test(Some(std::sync::Arc::new(|_, name, _| {
+        if name.starts_with("openmls-retained-anchor-") {
+            return Err(cgka_traits::storage::StorageError::Busy(
+                "candidate-survey-anchor-fault".into(),
+            ));
         }
-        let actual = replay_state(&storage, &group_id);
-        assert_eq!(actual.0, before.0);
-        assert_eq!(actual.1, before.1);
-        assert_eq!(actual.2, expected_snapshots);
-        observer
-            .execute_batch("DROP TRIGGER fail_survey_snapshot")
-            .unwrap();
-        if operation == "DELETE" {
-            storage
-                .release_group_snapshot(&group_id, &guard_name)
-                .unwrap();
-        }
-        let recovered = survey().unwrap();
-        assert!(recovered.contested);
-        assert_eq!(branch_ids(&recovered), branch_ids(&healthy));
-        assert_eq!(recovered.replay_probe_count, healthy.replay_probe_count);
-        assert!(replay_state(&storage, &group_id) == before);
-        assert_eq!(
-            storage.group_replay_state_fingerprint(&group_id).unwrap(),
-            fingerprint
-        );
-    }
+        Ok(())
+    })));
+    let failed = match survey() {
+        Err(failure) => failure,
+        Ok(_) => panic!("anchor rewind fault must reach its caller"),
+    };
+    storage.fail_snapshot_restores_for_test(None);
+    assert!(
+        matches!(&failed.error, super::OpenMlsProjectionError::Snapshot(detail)
+        if detail.contains("candidate-survey-anchor-fault"))
+    );
+    assert_eq!(failed.replay_probe_count, 0);
+    assert_eq!(capture_native_fingerprint(&observer), native_before);
+    assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger);
+    assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
+    assert!(replay_state(&storage, &group_id) == before);
+
+    let recovered = survey().unwrap();
+    assert!(recovered.contested);
+    assert_eq!(branch_ids(&recovered), branch_ids(&healthy));
+    assert_eq!(recovered.replay_probe_count, healthy.replay_probe_count);
+    assert!(replay_state(&storage, &group_id) == before);
+    assert_eq!(
+        storage.group_replay_state_fingerprint(&group_id).unwrap(),
+        fingerprint
+    );
 }
 
 #[test]

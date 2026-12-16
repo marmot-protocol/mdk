@@ -405,26 +405,27 @@ fn with_anchor<S: StorageProvider, T>(
     } else {
         RewindSite::RetainedAnchorPass
     };
-    let guard = match crate::snapshot_guard::SnapshotRollbackGuard::rewind(
+    let rewound = crate::snapshot_guard::SnapshotRollbackGuard::with_rewound_anchor(
         storage,
         rewinds,
-        group.clone(),
+        group,
         site,
         &rewind_probe_snapshot_suffix(group, epoch),
         &retained_anchor_snapshot_name(epoch),
-    )? {
-        Ok(guard) => guard,
-        Err(StorageError::SnapshotMissing(_)) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    crate::test_crash_hooks::pause_if_requested(if peel {
-        "candidate-peel-slice-rewound"
-    } else {
-        "canonical-replay-slice-rewound"
-    });
-    let result = f().map(Some);
-    guard.commit()?;
-    result
+        |_| {
+            crate::test_crash_hooks::pause_if_requested(if peel {
+                "candidate-peel-slice-rewound"
+            } else {
+                "canonical-replay-slice-rewound"
+            });
+            f()
+        },
+    )?;
+    match rewound {
+        Ok(value) => Ok(Some(value)),
+        Err(StorageError::SnapshotMissing(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) struct CanonicalReplay {

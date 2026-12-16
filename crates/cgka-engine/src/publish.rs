@@ -146,14 +146,6 @@ impl<S: StorageProvider> Engine<S> {
             (Vec::new(), Vec::new())
         };
 
-        // Snapshot the pre-commit epoch as a fork-recovery anchor. Done outside
-        // the durable transaction below; the write is keyed by epoch and
-        // idempotent (`INSERT OR REPLACE`), so a retried confirm re-running it
-        // is harmless.
-        if has_pending_commit {
-            self.retain_current_epoch_snapshot_for_group(&group_id)?;
-        }
-
         // One durable transaction for the plain-row writes this confirm performs
         // — merge the staged commit, mirror the Marmot record, and mark the
         // origin commit `Processed`. If the
@@ -178,6 +170,7 @@ impl<S: StorageProvider> Engine<S> {
                     &crate::disband::former_members_of(&mls_group),
                 )
             });
+        let mut indexed_route = None;
         self.storage
             .with_transaction(|storage| -> Result<(), EngineError> {
                 let mut own_commit_stamp = None;
@@ -249,6 +242,25 @@ impl<S: StorageProvider> Engine<S> {
                             self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     }
+                    // Capture the leaving pre-commit epoch anchor inside this
+                    // transaction before merging. Some staging paths (such as
+                    // SelfRemove auto-commits) pre-project the target epoch onto
+                    // `cgka_groups` before confirm; align the record with
+                    // `source_epoch` before snapping so the anchor carries
+                    // matching pre-merge state (the final post-merge record is
+                    // written below in this same transaction). On SQLite,
+                    // `create_group_state_snapshot` skips the row rewrite when
+                    // the leaving state is byte-identical to the existing
+                    // anchor, while refreshing immediately whenever ratchets,
+                    // pending proposals, or ReInit offers changed during
+                    // `source_epoch`.
+                    let mut pre_record = self.live_group_record_in(storage, &group_id)?;
+                    if pre_record.epoch != source_epoch {
+                        pre_record.epoch = source_epoch;
+                        pre_record.members = crate::group_lifecycle::marmot_members(&mls_group);
+                        storage.put_group_keeping_roster(&pre_record)?;
+                    }
+                    self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
                     let tx_provider =
                         EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
                     let roster_before = crate::device_roster_departures::capture(&mls_group)?;
@@ -431,14 +443,17 @@ impl<S: StorageProvider> Engine<S> {
                             &after,
                         )?);
                 }
+                indexed_route =
+                    self.persist_transport_group_route_in(storage, &group_id, &mls_group);
                 Ok(())
             })?;
 
-        // #740 rotation: a confirmed local UpdateAppComponents commit may have
-        // changed this group's Nostr routing component; additively refresh the
-        // transport-id index so the new nostr_group_id resolves on the inbound
-        // path (the prior id stays mapped for the overlap window).
-        self.reindex_transport_group_id(&group_id);
+        // #740 rotation: mirror the transport route committed in the merge
+        // transaction into the in-memory fast-path map.
+        if let Some(route) = indexed_route {
+            self.transport_group_id_index
+                .insert(route, group_id.clone());
+        }
 
         // Durable state has committed. From here on the steps are in-memory
         // state-machine transitions (idempotent-unsafe but infallible w.r.t. the
