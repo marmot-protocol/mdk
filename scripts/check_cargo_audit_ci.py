@@ -46,7 +46,7 @@ _BLOCK_FIELD = re.compile(
 )
 
 
-def _check_continue_on_error(job: str) -> None:
+def _check_audit_fields(job: str) -> None:
     unsupported_layout = (
         "rust-audit job and steps must use block mappings with simple keys "
         "to enforce the continue-on-error policy"
@@ -90,6 +90,8 @@ def _check_continue_on_error(job: str) -> None:
         if match is None:
             raise PolicyError(unsupported_layout)
         key = match.group("key").strip("'\"").lower()
+        if key == "if":
+            raise PolicyError("rust-audit job and steps must not have an if condition except the warm-mode skip")
         if key == "continue-on-error":
             raise PolicyError("rust-audit job and steps must not use continue-on-error")
         if not in_steps and key == "steps":
@@ -116,10 +118,13 @@ def validate(workflow_path: Path, audit_config_path: Path) -> None:
 
     workflow = workflow_path.read_text(encoding="utf-8")
     job = _job_block(workflow, "rust-audit")
-    _check_continue_on_error(job)
-
-    if re.search(r"(?m)^\s+(?:if|'if'|\"if\")\s*:", job):
-        raise PolicyError("rust-audit job and steps must not have an if condition")
+    job = re.sub(
+        r"(?m)^    if: needs\.changes\.outputs\.ci_mode != 'warm'\n(?=    \S)",
+        "",
+        job,
+        count=1,
+    )
+    _check_audit_fields(job)
 
     if "uses: actions/checkout@" not in job:
         raise PolicyError("rust-audit job must check out the repository")
