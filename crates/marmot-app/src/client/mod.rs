@@ -1431,6 +1431,10 @@ pub struct AppClient {
     /// Groups awaiting a deferred settled deleted `app_events` scrub once no
     /// retained batch holds unprojected events for them (SC-083).
     pub(super) pending_settled_scrub_groups: Vec<GroupId>,
+    /// Groups awaiting a post-commit plaintext retention prune (which toggles
+    /// `PRAGMA secure_delete = ON` and checkpoints the WAL outside any
+    /// enclosing SQLite transaction). Failed prunes remain queued for retry.
+    pub(super) pending_retention_prune_groups: Vec<GroupId>,
     /// Consecutive failures of the head retained batch. The worker stops
     /// reading deliveries while any batch is retained, so this is how long
     /// the account's receives have been held.

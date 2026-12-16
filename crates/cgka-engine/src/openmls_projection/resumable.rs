@@ -386,11 +386,11 @@ impl ReplaySource {
     }
 }
 
-/// None means the retained anchor is unavailable. The guard is consumed before
 /// Run `f` against `source`'s replay start state (rewound to its retained anchor
 /// inside an in-memory COW overlay when supported, or directly on live state
-/// when `replay_start_epoch >= current_epoch`). Live state is never mutated and
-/// no pending result escapes with an open rewind.
+/// when `replay_start_epoch >= current_epoch`). Returns `Ok(None)` when the
+/// retained anchor is unavailable; live state is never mutated and no pending
+/// result escapes with an open rewind.
 macro_rules! with_anchor_speculative {
     ($storage:expr, $rewinds:expr, $group:expr, $source:expr, $peel:expr, |$s:ident| $body:expr) => {{
         let __storage = $storage;

@@ -439,7 +439,7 @@ impl SqliteAppStorage {
             })
         };
         let mut conn = self.lock()?;
-        if self.connection.in_transaction_on_current_thread() {
+        if self.connection.is_current_thread_transaction_owner() {
             let sp = conn.savepoint().storage()?;
             let out = run(&sp)?;
             sp.commit().storage()?;

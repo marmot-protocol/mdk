@@ -595,62 +595,6 @@ struct EffectProjectionProgress {
     scrub_groups: Vec<GroupId>,
 }
 
-/// Captures in-memory projection queues mutated inside a batched
-/// `app_storage` transaction so a SQLite rollback restores exact retry state.
-struct ProjectionTxSnapshot {
-    pending_applied_effects: std::collections::VecDeque<PendingAppliedEffects>,
-    pending_application_event_acks: HashSet<cgka_traits::MessageId>,
-    pending_group_projection_updates: HashSet<String>,
-    pending_local_group_deletion_frontier_clears: HashMap<String, u64>,
-    pending_settled_scrub_groups: Vec<GroupId>,
-    pending_projection_updates: Vec<crate::AppProjectionUpdate>,
-    pending_applied_sync_summary: SyncSummary,
-    pending_runtime_group_subscription_refresh: bool,
-    saved_transport_timestamp: Option<u64>,
-    pending_seen_event_count: usize,
-    pending_member_add_push_shares: HashSet<GroupId>,
-    pending_own_add_push_snapshots: HashMap<GroupId, u64>,
-}
-
-impl ProjectionTxSnapshot {
-    fn capture(client: &AppClient) -> Self {
-        Self {
-            pending_applied_effects: client.pending_applied_effects.clone(),
-            pending_application_event_acks: client.pending_application_event_acks.clone(),
-            pending_group_projection_updates: client.pending_group_projection_updates.clone(),
-            pending_local_group_deletion_frontier_clears: client
-                .pending_local_group_deletion_frontier_clears
-                .clone(),
-            pending_settled_scrub_groups: client.pending_settled_scrub_groups.clone(),
-            pending_projection_updates: client.pending_projection_updates.clone(),
-            pending_applied_sync_summary: client.pending_applied_sync_summary.clone(),
-            pending_runtime_group_subscription_refresh: client
-                .pending_runtime_group_subscription_refresh,
-            saved_transport_timestamp: client.saved_transport_timestamp,
-            pending_seen_event_count: client.pending_seen_event_count,
-            pending_member_add_push_shares: client.pending_member_add_push_shares.clone(),
-            pending_own_add_push_snapshots: client.pending_own_add_push_snapshots.clone(),
-        }
-    }
-
-    fn restore(self, client: &mut AppClient) {
-        client.pending_applied_effects = self.pending_applied_effects;
-        client.pending_application_event_acks = self.pending_application_event_acks;
-        client.pending_group_projection_updates = self.pending_group_projection_updates;
-        client.pending_local_group_deletion_frontier_clears =
-            self.pending_local_group_deletion_frontier_clears;
-        client.pending_settled_scrub_groups = self.pending_settled_scrub_groups;
-        client.pending_projection_updates = self.pending_projection_updates;
-        client.pending_applied_sync_summary = self.pending_applied_sync_summary;
-        client.pending_runtime_group_subscription_refresh =
-            self.pending_runtime_group_subscription_refresh;
-        client.saved_transport_timestamp = self.saved_transport_timestamp;
-        client.pending_seen_event_count = self.pending_seen_event_count;
-        client.pending_member_add_push_shares = self.pending_member_add_push_shares;
-        client.pending_own_add_push_snapshots = self.pending_own_add_push_snapshots;
-    }
-}
-
 /// Whether `event` is an application message for a group the mirror holds.
 /// Such a message cannot change the group's context components, admin policy
 /// or roster, so its projection keeps the mirrored record: neither the
@@ -1239,7 +1183,6 @@ impl AppClient {
         // can suspend. Cancellation must not leave it owned by the command.
         self.queue_own_group_system_projection_updates(effects);
         if self.pending_applied_effects_are_app_storage_only() {
-            let snapshot = ProjectionTxSnapshot::capture(self);
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
             let mut deferred_finish = finish.take();
@@ -1273,9 +1216,7 @@ impl AppClient {
                     for id in released_deliveries {
                         self.adapter.release_account_delivery(&id);
                     }
-                    for group_id in deferred_prunes {
-                        let _ = self.prune_plaintext_retention_for_group(&group_id);
-                    }
+                    self.queue_retention_prune_groups(deferred_prunes);
                     self.drain_ready_settled_scrub_groups();
                     *finish = deferred_finish;
                     if needs_sync {
@@ -1287,7 +1228,6 @@ impl AppClient {
                     return Ok(());
                 }
                 Err(error) => {
-                    snapshot.restore(self);
                     if batch_pq_scan {
                         self.note_peer_pq_keys(effects);
                     }
@@ -3175,7 +3115,29 @@ impl AppClient {
         })
     }
 
+    fn queue_retention_prune_groups(&mut self, groups: impl IntoIterator<Item = GroupId>) {
+        for group_id in groups {
+            owe_settled_scrub(&mut self.pending_retention_prune_groups, &group_id);
+        }
+    }
+
+    fn drain_pending_retention_prune_groups(&mut self) {
+        let pending = std::mem::take(&mut self.pending_retention_prune_groups);
+        for group_id in pending {
+            if let Err(error) = self.prune_plaintext_retention_for_group(&group_id) {
+                tracing::warn!(
+                    target: "marmot_app::client::sync",
+                    method = "drain_pending_retention_prune_groups",
+                    error_kind = error.privacy_safe_kind(),
+                    "deferred retention prune failed; retaining group for retry"
+                );
+                owe_settled_scrub(&mut self.pending_retention_prune_groups, &group_id);
+            }
+        }
+    }
+
     fn drain_ready_settled_scrub_groups(&mut self) {
+        self.drain_pending_retention_prune_groups();
         let pending = std::mem::take(&mut self.pending_settled_scrub_groups);
         for group_id in pending {
             if self.has_unprojected_retained_events_for_group(&group_id) {
@@ -5078,7 +5040,6 @@ impl AppClient {
         client.prepend_pending_applied_summary(summary);
         let write_inventory_now = !must_stay_fetchable && !defer_inventory;
         let routes_dirty = if client.pending_applied_effects_are_app_storage_only() {
-            let snapshot = ProjectionTxSnapshot::capture(client);
             let summary_before = summary.clone();
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
@@ -5106,14 +5067,11 @@ impl AppClient {
                     for id in released_deliveries {
                         client.adapter.release_account_delivery(&id);
                     }
-                    for group_id in deferred_prunes {
-                        client.prune_plaintext_retention_for_group(&group_id)?;
-                    }
+                    client.queue_retention_prune_groups(deferred_prunes);
                     client.drain_ready_settled_scrub_groups();
                     routes_dirty
                 }
                 Err(error) => {
-                    snapshot.restore(client);
                     if batch_pq_scan {
                         client.note_peer_pq_keys(&effects.effects);
                     }
@@ -5634,7 +5592,6 @@ impl AppClient {
             return Err(error);
         }
         if self.pending_applied_effects_are_app_storage_only() {
-            let snapshot = ProjectionTxSnapshot::capture(self);
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
             let mut route_refresh_failed = false;
@@ -5667,9 +5624,7 @@ impl AppClient {
                     for id in released_deliveries {
                         self.adapter.release_account_delivery(&id);
                     }
-                    for pruned_group in deferred_prunes {
-                        self.prune_plaintext_retention_for_group(&pruned_group)?;
-                    }
+                    self.queue_retention_prune_groups(deferred_prunes);
                     self.drain_ready_settled_scrub_groups();
                     if needs_sync {
                         self.sync_runtime_groups().await?;
@@ -5680,7 +5635,6 @@ impl AppClient {
                     }
                 }
                 Err(error) => {
-                    snapshot.restore(self);
                     if batch_pq_scan {
                         self.note_peer_pq_keys(effects);
                     }

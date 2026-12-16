@@ -1247,15 +1247,6 @@ impl SharedConnection {
     /// Run a wakeup after the owning transaction commits, or immediately when
     /// called outside a transaction. Callers register only after their local
     /// savepoint succeeds. Rollback, panic, and failed commits discard wakeups.
-    pub(crate) fn in_transaction_on_current_thread(&self) -> bool {
-        let owner = self
-            .inner
-            .transaction_owner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        owner.as_ref() == Some(&std::thread::current().id())
-    }
-
     pub(crate) fn after_commit(&self, callback: impl FnOnce() + Send + 'static) {
         let owner = self
             .inner

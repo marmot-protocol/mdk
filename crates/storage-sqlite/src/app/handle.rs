@@ -59,6 +59,12 @@ impl SqliteAppStorage {
         self.connection.with_transaction(f)
     }
 
+    /// Returns whether the current thread already owns an enclosing write
+    /// transaction on this shared account connection.
+    pub fn is_current_thread_transaction_owner(&self) -> bool {
+        self.connection.is_current_thread_transaction_owner()
+    }
+
     /// Run `f` with a write-locked SQLite connection inside a transaction that
     /// nests cleanly inside an enclosing [`Self::with_transaction`].
     ///
@@ -71,7 +77,7 @@ impl SqliteAppStorage {
         f: impl FnOnce(&rusqlite::Connection) -> StorageResult<T>,
     ) -> StorageResult<T> {
         use crate::SqliteResultExt as _;
-        let nested = self.connection.in_transaction_on_current_thread();
+        let nested = self.connection.is_current_thread_transaction_owner();
         self.connection.with_transaction(|| {
             let mut conn = self.connection.lock()?;
             if nested {
@@ -98,7 +104,7 @@ impl SqliteAppStorage {
     {
         use crate::SqliteResultExt as _;
         let conn = self.lock()?;
-        if self.connection.in_transaction_on_current_thread() {
+        if self.connection.is_current_thread_transaction_owner() {
             f(&conn)
         } else {
             let tx = conn.unchecked_transaction().storage()?;

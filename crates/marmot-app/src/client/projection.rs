@@ -33,7 +33,103 @@ pub(crate) struct VerifiedReInitOrigin {
     pub(crate) joined_via_welcome: bool,
 }
 
+/// Captures in-memory `AppClient` projection state mutated inside an outermost
+/// `with_app_storage_tx` closure so any error — including a failed outer SQLite
+/// `COMMIT` after `save_state` cleared dirty sets — restores exact retry state.
+struct AppStorageTxSnapshot {
+    state_groups: crate::group_mirror::GroupMirror,
+    stale_projection_groups: HashSet<GroupId>,
+    pending_applied_effects: std::collections::VecDeque<super::sync::PendingAppliedEffects>,
+    pending_application_event_acks: HashSet<cgka_traits::MessageId>,
+    pending_group_projection_updates: HashSet<String>,
+    pending_local_group_deletion_frontier_clears: std::collections::HashMap<String, u64>,
+    pending_settled_scrub_groups: Vec<GroupId>,
+    pending_retention_prune_groups: Vec<GroupId>,
+    pending_projection_updates: Vec<crate::AppProjectionUpdate>,
+    pending_applied_sync_summary: crate::SyncSummary,
+    pending_runtime_group_subscription_refresh: bool,
+    saved_transport_timestamp: Option<u64>,
+    pending_seen_event_count: usize,
+    observed_commit_version: Option<i64>,
+    pending_member_add_push_shares: HashSet<GroupId>,
+    pending_own_add_push_snapshots: std::collections::HashMap<GroupId, u64>,
+}
+
+impl AppStorageTxSnapshot {
+    fn capture(client: &AppClient) -> Self {
+        Self {
+            state_groups: client.state.groups.clone(),
+            stale_projection_groups: client.stale_projection_groups.clone(),
+            pending_applied_effects: client.pending_applied_effects.clone(),
+            pending_application_event_acks: client.pending_application_event_acks.clone(),
+            pending_group_projection_updates: client.pending_group_projection_updates.clone(),
+            pending_local_group_deletion_frontier_clears: client
+                .pending_local_group_deletion_frontier_clears
+                .clone(),
+            pending_settled_scrub_groups: client.pending_settled_scrub_groups.clone(),
+            pending_retention_prune_groups: client.pending_retention_prune_groups.clone(),
+            pending_projection_updates: client.pending_projection_updates.clone(),
+            pending_applied_sync_summary: client.pending_applied_sync_summary.clone(),
+            pending_runtime_group_subscription_refresh: client
+                .pending_runtime_group_subscription_refresh,
+            saved_transport_timestamp: client.saved_transport_timestamp,
+            pending_seen_event_count: client.pending_seen_event_count,
+            observed_commit_version: client.observed_commit_version,
+            pending_member_add_push_shares: client.pending_member_add_push_shares.clone(),
+            pending_own_add_push_snapshots: client.pending_own_add_push_snapshots.clone(),
+        }
+    }
+
+    fn restore(self, client: &mut AppClient) {
+        client.state.groups = self.state_groups;
+        client.stale_projection_groups = self.stale_projection_groups;
+        client.pending_applied_effects = self.pending_applied_effects;
+        client.pending_application_event_acks = self.pending_application_event_acks;
+        client.pending_group_projection_updates = self.pending_group_projection_updates;
+        client.pending_local_group_deletion_frontier_clears =
+            self.pending_local_group_deletion_frontier_clears;
+        client.pending_settled_scrub_groups = self.pending_settled_scrub_groups;
+        client.pending_retention_prune_groups = self.pending_retention_prune_groups;
+        client.pending_projection_updates = self.pending_projection_updates;
+        client.pending_applied_sync_summary = self.pending_applied_sync_summary;
+        client.pending_runtime_group_subscription_refresh =
+            self.pending_runtime_group_subscription_refresh;
+        client.saved_transport_timestamp = self.saved_transport_timestamp;
+        client.pending_seen_event_count = self.pending_seen_event_count;
+        client.observed_commit_version = self.observed_commit_version;
+        client.pending_member_add_push_shares = self.pending_member_add_push_shares;
+        client.pending_own_add_push_snapshots = self.pending_own_add_push_snapshots;
+    }
+}
+
 impl AppClient {
+    /// Run `f` inside one `app_storage` SQLite write transaction. At the
+    /// outermost boundary, snapshots in-memory projection mirror and dirty
+    /// queues and restores them if `f` or SQLite `COMMIT` fails.
+    pub(crate) fn with_app_storage_tx<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        let snapshot = (!storage.is_current_thread_transaction_owner())
+            .then(|| AppStorageTxSnapshot::capture(self));
+        let result = storage.with_transaction(|| f(self));
+        if result.is_err()
+            && let Some(snapshot) = snapshot
+        {
+            snapshot.restore(self);
+        }
+        result
+    }
+
+    pub(crate) fn with_app_storage_tx_ref<T>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        storage.with_transaction(|| f(self))
+    }
+
     /// Project a fresh send intent optimistically, before the publish is tried.
     ///
     /// Inner app-event ids are NIP-01 hashes over
@@ -67,22 +163,6 @@ impl AppClient {
     /// verdict the send flow has no evidence to overturn. The one later
     /// revival is publish finalization's, on a relay acceptance of the row's
     /// own fanout (`revive_published_local_send`).
-    pub(crate) fn with_app_storage_tx<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, AppError>,
-    ) -> Result<T, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        storage.with_transaction(|| f(self))
-    }
-
-    pub(crate) fn with_app_storage_tx_ref<T>(
-        &self,
-        f: impl FnOnce(&Self) -> Result<T, AppError>,
-    ) -> Result<T, AppError> {
-        let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        storage.with_transaction(|| f(self))
-    }
-
     pub(crate) fn record_send_intent_projection(
         &self,
         group_id: &GroupId,

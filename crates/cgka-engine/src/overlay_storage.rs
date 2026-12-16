@@ -1639,7 +1639,9 @@ impl<S: StorageProvider> RosterTagKeyStorage for OverlayRosterTagKey<'_, S> {
     }
 
     fn prune_roster_tag_keys(&self, _before: u64, _per_slot: usize) -> StorageResult<()> {
-        Ok(())
+        Err(StorageError::Backend(
+            "prune_roster_tag_keys is unsupported in read-only overlay".into(),
+        ))
     }
 
     fn renew_roster_tag_keys(
@@ -1649,7 +1651,9 @@ impl<S: StorageProvider> RosterTagKeyStorage for OverlayRosterTagKey<'_, S> {
         _since: u64,
         _seen_at: u64,
     ) -> StorageResult<()> {
-        Ok(())
+        Err(StorageError::Backend(
+            "renew_roster_tag_keys is unsupported in read-only overlay".into(),
+        ))
     }
 
     fn hold_roster_tag_keys_as_removed(
@@ -1658,7 +1662,9 @@ impl<S: StorageProvider> RosterTagKeyStorage for OverlayRosterTagKey<'_, S> {
         _slot: &[u8; 32],
         _since: u64,
     ) -> StorageResult<()> {
-        Ok(())
+        Err(StorageError::Backend(
+            "hold_roster_tag_keys_as_removed is unsupported in read-only overlay".into(),
+        ))
     }
 
     fn roster_tag_keys(&self, group_id: &GroupId, since: u64) -> StorageResult<Vec<RosterTagKey>> {
@@ -2649,7 +2655,11 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
                 filter,
             );
         }
-        self.list_messages_in_states(group_id, states, at_or_after_epoch)
+        let messages = self.list_messages_in_states(group_id, states, at_or_after_epoch)?;
+        Ok(messages
+            .into_iter()
+            .filter(|record| matches_openmls_content_filter(record, filter))
+            .collect())
     }
 
     fn visit_messages_in_states(
@@ -4253,5 +4263,43 @@ impl<'a, S: StorageProvider> StorageProvider for OverlayStorage<'a, S> {
 
     fn backend(&self) -> Backend {
         self.base.backend()
+    }
+}
+
+fn matches_openmls_content_filter(record: &MessageRecord, filter: OpenMlsContentFilter) -> bool {
+    let Ok(payload) = cgka_traits::message::StoredMessagePayload::decode(&record.payload) else {
+        return true;
+    };
+    let Some(message) = payload.as_openmls_wire() else {
+        return filter == OpenMlsContentFilter::NoOpenMlsMessage;
+    };
+    let Ok(projection) = crate::openmls_projection::project_mls_message(&message.payload) else {
+        return true;
+    };
+    let Some(epoch) = projection.source_epoch else {
+        return true;
+    };
+    let delivered_application = record.state == MessageState::Processed
+        && projection.kind == crate::openmls_projection::OpenMlsContentKind::Application;
+    match filter {
+        OpenMlsContentFilter::Commits => {
+            projection.kind == crate::openmls_projection::OpenMlsContentKind::Commit
+        }
+        OpenMlsContentFilter::WithoutProcessedApplicationsThrough(through) => {
+            !(delivered_application && epoch <= through.0)
+        }
+        OpenMlsContentFilter::WithoutProcessedApplications => !delivered_application,
+        OpenMlsContentFilter::ApplicationsAt(at) => {
+            projection.kind == crate::openmls_projection::OpenMlsContentKind::Application
+                && epoch == at.0
+        }
+        OpenMlsContentFilter::CommitsAndProposalsBetween { from, through } => {
+            matches!(
+                projection.kind,
+                crate::openmls_projection::OpenMlsContentKind::Commit
+                    | crate::openmls_projection::OpenMlsContentKind::Proposal
+            ) && (from.0..=through.0).contains(&epoch)
+        }
+        OpenMlsContentFilter::NoOpenMlsMessage => false,
     }
 }
