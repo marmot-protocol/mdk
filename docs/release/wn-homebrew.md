@@ -96,7 +96,8 @@ Use `Formula/` for CLI/source-built packages, `Casks/` for app bundles, and `cmd
 
    ```sh
    install_root="$(mktemp -d)"
-   cargo install --path crates/cli --locked --bins --root "$install_root" --force
+   MDK_REQUIRE_PINNED_CONVERGENCE_POLICY=1 \
+     cargo install --path crates/cli --locked --bins --root "$install_root" --force
    "$install_root/bin/wn" --help
    "$install_root/bin/wnd" --help
    WN_HOME="$(mktemp -d)" WN_SECRET_STORE=file "$install_root/bin/wn" account create
@@ -202,6 +203,7 @@ brew uninstall wn
 - While `marmot-protocol/mdk` is private, the formula should use the Git tag and exact revision. Public tarball
   URLs return 404 without authentication.
 - The formula uses `cargo install --locked --bins --path crates/cli`, so source archives must include the workspace
-  `Cargo.lock`.
+  `Cargo.lock`. Set `MDK_REQUIRE_PINNED_CONVERGENCE_POLICY=1` on the install command so Cargo rejects any test policy
+  features inherited from a dependency.
 - crates.io install is a separate release track. The workspace currently has `publish = false`, and the CLI depends on
   local workspace crates.
