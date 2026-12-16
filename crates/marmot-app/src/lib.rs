@@ -9558,6 +9558,38 @@ impl MarmotApp {
             .then_some(storages)
     }
 
+    fn rollback_unpublished_account_setup(&self, account: &AccountSummary) -> Result<(), AppError> {
+        // Readiness and DB openers can take AccountHome's mutation lock to
+        // load an external signer's secret. Lock them before entering rollback.
+        let mut ready = self.lock_account_state_for_cache_eviction();
+        let label = &account.label;
+
+        // A cache miss must not reopen either database between eviction and
+        // removal. The per-file guards cover openers that don't go through
+        // ensure_account_state.
+        let storage = sqlcipher::database_open_lock(&self.account_storage_path(label));
+        let _storage = storage.lock();
+        let directory = sqlcipher::database_open_lock(&self.directory_cache_path(label));
+        let _directory = directory.lock();
+        self.account_home().rollback_account_setup(account, || {
+            self.drop_account_caches_with_ready(label, &mut ready);
+            self.remove_account_key_package_artifacts(label)
+        })
+    }
+
+    fn lock_account_state_for_cache_eviction(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        #[cfg(test)]
+        ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED.with(|signal| {
+            if let Some(signal) = signal.take() {
+                let _ = signal.send(());
+            }
+        });
+        self.inner
+            .account_state_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Evict every in-memory handle and warm flag bound to `label`.
     ///
     /// Must be called before the account directory is deleted on removal or
@@ -9569,6 +9601,13 @@ impl MarmotApp {
     /// the warm/stale/ready flags forces the rebuilt account to re-warm its
     /// projections from the fresh database.
     fn drop_account_caches(&self, label: &str) {
+        self.drop_account_caches_with_ready(
+            label,
+            &mut self.lock_account_state_for_cache_eviction(),
+        );
+    }
+
+    fn drop_account_caches_with_ready(&self, label: &str, ready: &mut HashSet<String>) {
         // Close live bounded windows before a label can bind to another store.
         let _ = self
             .inner
@@ -9607,11 +9646,7 @@ impl MarmotApp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(label);
-        self.inner
-            .account_state_ready
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(label);
+        ready.remove(label);
         self.inner
             .chat_list_projection_warmed
             .lock()
@@ -10179,6 +10214,8 @@ thread_local! {
     /// generation snapshot and before it records the rebuild.
     static CHAT_LIST_REFRESH_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static ACCOUNT_CACHE_EVICTION_LOCK_REQUESTED: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Per-account chat-list invalidation, as generations rather than a flag.

@@ -192,6 +192,109 @@ fn setup_phase_update_fails_when_journal_is_missing() {
     ));
 }
 
+#[test]
+fn unpublished_setup_rollback_prevents_a_later_publication_intent_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let publisher = home.clone();
+    let account = home.create_nostr_account_for_setup().unwrap();
+
+    let (eligible, wait_eligible) = std::sync::mpsc::sync_channel(0);
+    let (starting, wait_starting) = std::sync::mpsc::sync_channel(0);
+    let label = &account.label;
+    std::thread::scope(|scope| {
+        let publication = scope.spawn(move || {
+            wait_eligible.recv().unwrap();
+            starting.send(()).unwrap();
+            publisher.set_account_setup_phase(label, AccountSetupPhase::BootstrapPublicationStarted)
+        });
+        home.rollback_account_setup(&account, move || {
+            // Let the publisher start once rollback has passed its eligibility check.
+            eligible.send(()).unwrap();
+            wait_starting.recv().unwrap();
+            Ok::<_, AccountHomeError>(())
+        })
+        .unwrap();
+        assert!(matches!(
+            publication.join().unwrap(),
+            Err(AccountHomeError::UnknownAccount(removed)) if removed == *label
+        ));
+    });
+
+    let reopened = AccountHome::open(dir.path());
+    assert!(reopened.accounts().unwrap().is_empty());
+    assert!(!reopened.account_dir(&account.label).exists());
+}
+
+#[test]
+fn generic_setup_rollback_preserves_recovered_account_id_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    store.account_id_keyed.store(true, Ordering::SeqCst);
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let secret = keys.secret_key().to_secret_hex();
+    let original = home.import_account("old-label", &secret).unwrap();
+    std::fs::remove_dir_all(home.account_dir(&original.label)).unwrap();
+    let imported = home.import_nostr_account_idempotent(&secret).unwrap();
+    let account = imported.account();
+
+    let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    reopened
+        .rollback_account_setup(account, || Ok::<_, AccountHomeError>(()))
+        .unwrap();
+
+    assert!(matches!(
+        reopened.account(&account.label),
+        Err(AccountHomeError::UnknownAccount(label)) if label == account.label
+    ));
+    assert!(!reopened.account_dir(&account.label).exists());
+    assert_eq!(
+        store.load_secret(account).unwrap().secret_key(),
+        keys.secret_key()
+    );
+}
+
+#[test]
+fn import_rollback_public_api_preserves_publishing_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    for publishing in [false, true] {
+        let keys = nostr::prelude::Keys::generate();
+        let imported = home
+            .import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
+            .unwrap();
+        let account = imported.account();
+        if publishing {
+            home.set_account_setup_phase(
+                &account.label,
+                AccountSetupPhase::BootstrapPublicationStarted,
+            )
+            .unwrap();
+        }
+
+        home.rollback_nostr_account_import(&imported).unwrap();
+
+        let reopened = AccountHome::open(dir.path());
+        if publishing {
+            assert_eq!(reopened.account(&account.label).unwrap(), *account);
+            assert_eq!(
+                reopened
+                    .load_signing_keys(&account.label)
+                    .unwrap()
+                    .public_key(),
+                keys.public_key()
+            );
+        } else {
+            assert!(matches!(
+                reopened.account(&account.label),
+                Err(AccountHomeError::UnknownAccount(label)) if label == account.label
+            ));
+            assert!(!reopened.account_dir(&account.label).exists());
+        }
+    }
+}
+
 /// Runtime readiness polls read the journal while background setup advances
 /// it. Holding a reader's handle across the phase write pins the widest race
 /// window deterministically: the reader must still see one complete journal.

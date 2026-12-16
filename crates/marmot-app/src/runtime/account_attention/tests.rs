@@ -370,7 +370,7 @@ async fn unrelated_account_database_is_not_read_on_another_accounts_update() {
 async fn catalog_tracks_creation_sign_out_removal_and_external_accounts_without_workers() {
     let f = Fixture::new();
     let mut sub = f.runtime.subscribe_account_attention().await.unwrap();
-    let (new_account, _) = f
+    let new_account = f
         .runtime
         .accounts
         .create_nostr_account_from_setup(
