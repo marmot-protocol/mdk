@@ -19453,7 +19453,7 @@ async fn moderation_report_wraps_reach_only_the_reports_relay_and_leave_group_re
             vec!["L".to_owned(), "chat.whitenoise.report".to_owned()],
             vec![
                 "l".to_owned(),
-                "block".to_owned(),
+                "report".to_owned(),
                 "chat.whitenoise.report".to_owned()
             ],
         ]

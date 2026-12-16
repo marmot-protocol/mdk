@@ -1719,10 +1719,11 @@ moderation team, in addition to in-group reporting. Group reporting is unchanged
 and remains the primary path. The report is a NIP-56 kind-1984 rumor, sealed by
 the account key and gift-wrapped per NIP-59 to the configured reports key. It
 carries only the reported key, the report type from `ReportReasonFfi`, the
-`ModerationReportOriginFfi` label and the trimmed explanation (at most 1,000
-characters). It never carries message or group identifiers. "Block and Report"
-sends `BlockAndReport` with `Other` unless the user chose a reason, and still calls
-`block_user` separately.
+deployment's `report` label and the trimmed explanation (at most 1,000
+characters), with a NIP-59-randomized `created_at` timestamp. It never carries
+message or group identifiers or reveals whether the reporter also blocked the
+account. "Block and Report" sends `BlockAndReport` with `Other` unless the user
+chose a reason, and still calls `block_user` separately.
 
 Set `MarmotOptions.moderation_report_config` per build flavor, or call
 `configure_moderation_reporting` to see why a destination was rejected. Show the

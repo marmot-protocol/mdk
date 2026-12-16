@@ -1,7 +1,7 @@
 ---
 title: "Private moderation reports to the deployment operator"
 created: 2026-10-10
-updated: 2026-10-10
+updated: 2026-12-16
 tags: [marmot, moderation, nip-56, nip-59, white-noise]
 ---
 
@@ -39,19 +39,21 @@ Welcomes (`transport_nostr_peeler::gift_wrap_rumor`).
 | Field | Value |
 | --- | --- |
 | `pubkey` | the reporter's account key |
-| `created_at` | the time of submission |
+| `created_at` | randomized up to two days into the past |
 | `content` | the explanation, or `""` |
 | `tags` | exactly the three below, in this order |
 
 ```json
 ["p", "<reported pubkey hex>", "<report type>"]
 ["L", "chat.whitenoise.report"]
-["l", "<report | block>", "chat.whitenoise.report"]
+["l", "report", "chat.whitenoise.report"]
 ```
 
-The `l` value records the user action. `report` is a plain Report. `block` comes from "Block and Report". The host
-picks the report type, and a Block and Report action sends `other` unless the user chose one. Blocking is a separate,
-account-private NIP-51 operation (`block_user`), and the report does not reveal it.
+The `l` value is always `report`, for both plain "Report" and "Block and Report". Blocking is a separate,
+account-private NIP-51 operation (`block_user`), and the report's tags and labels never reveal it. Hosts should offer
+the same reason choices and defaults in both flows so the report type does not hint at a block (when no reason is
+chosen, a host sends `other`). During a rolling upgrade, operator readers should continue accepting the legacy `block`
+label from pre-`#4431` clients and treat it as equivalent to `report`.
 
 ### Seal: kind 13
 
@@ -106,10 +108,15 @@ reports and weigh them against abuse. A report is a claim by its reporter, not p
   attempt is marked in flight before any relay I/O. If shutdown, cancellation or process death interrupts it, the
   report stays queued as `CompletionUnknown`, because it may already have reached a relay. The queued row holds only the ciphertext wrap, the recipient key, an
   opaque local id and a one-way dedupe key. The wrap is deleted once a relay accepts it. A queued report addressed to a
-  different recipient than the current configuration is dropped, never redirected. An unpublished report is abandoned
-  after seven days.
-- **Idempotency.** The same account, reports key, reported key, report type and origin within 10 minutes return the
-  existing outcome and do not mint a new wrap. After a reports-key change, a repeat is a new report to the new key.
+  different recipient than the current configuration is dropped, never redirected. Pre-upgrade unversioned wraps staged
+  under older rumor privacy rules (before `#4431`) are likewise abandoned on retry rather than published, and a fresh
+  resubmission inside the idempotency window replaces a queued pre-upgrade wrap instead of deduplicating against it
+  (pre-upgrade "Block and Report" rows hashed `block` rather than `report` in `dedupe_key`, so by design a repeat
+  during that 10-minute upgrade window does not match the legacy key and submits a fresh wrap while catch-up still
+  abandons the legacy queued wrap). An unpublished report is abandoned after seven days.
+- **Idempotency.** The same account, reports key, reported key and report type within 10 minutes return the existing
+  outcome and do not mint a new wrap, regardless of whether the action was plain "Report" or "Block and Report". After
+  a reports-key change, a repeat is a new report to the new key.
 - **Rate limit.** Each account may submit 20 reports per rolling hour. Beyond that the call returns
   `ModerationReportRateLimited`. This only guards against runaway clients; it is not abuse protection.
 - **Validation.** Reporting your own key returns `CannotReportSelf`. A key that is not 64-character hex or `npub`

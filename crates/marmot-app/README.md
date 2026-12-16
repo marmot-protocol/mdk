@@ -1235,8 +1235,9 @@ authorization, durable recovery, retention, and client compatibility.
 
 `MarmotAppRuntime::submit_moderation_report` privately reports an account to the deployment's moderation team. It
 sends a kind-1984 NIP-56 rumor, sealed by the account key and gift-wrapped per NIP-59 to the configured reports key.
-The rumor carries the reported key, its report type, a `chat.whitenoise.report` origin label (`report` or `block`) and
-the optional explanation. It never carries conversation identifiers. This channel is additive: `report_message` and
+The rumor carries the reported key, its report type, a `chat.whitenoise.report` label (`report`) and
+the optional explanation, with a NIP-59-randomized `created_at` timestamp. It never carries conversation identifiers or
+whether the reporter also blocked the account. This channel is additive: `report_message` and
 the rest of group moderation are unchanged.
 
 The destination is `MarmotAppConfig::moderation_report_config` or `MarmotApp::set_moderation_report_config`. An

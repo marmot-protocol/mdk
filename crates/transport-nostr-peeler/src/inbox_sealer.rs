@@ -461,7 +461,10 @@ impl InboxSealer for NostrInboxSealer {
             .await
             .map_err(|e| PeelerError::WrapFailed(format!("signer public key: {e}")))?;
         // Outbound parity with `unseal`: never emit a relays tag this sealer
-        // would reject on ingest (#392).
+        // would reject on ingest (#392). Legacy kind-444 Welcomes keep the
+        // exact clock because receivers compare `rumor.created_at` against
+        // local forget cutoffs (`check_pre_join_reset_and_quarantine`) and
+        // `welcome_floor`; kind-442 PQ Welcomes already randomize theirs.
         let relay_strs: Vec<&str> = metadata.relays.iter().map(|relay| relay.as_str()).collect();
         validate_welcome_relays(&relay_strs).map_err(PeelerError::WrapFailed)?;
         let rumor = welcome_rumor(payload, metadata, self.clock.now().0, sender_pubkey)?;
@@ -554,7 +557,7 @@ impl InboxSealer for NostrInboxSealer {
                 ),
                 Tag::public_key(receiver),
             ])
-            .custom_created_at(NostrTimestamp::from_secs(self.clock.now().0))
+            .custom_created_at(crate::nip59::fuzzed_rumor_timestamp(self.clock.now().0))
             .finalize_unsigned(sender);
         let gift_wrap = crate::gift_wrap_rumor(self.signer.clone(), receiver, rumor).await?;
         let event = NostrTransportEvent::from_nostr_event(&gift_wrap).map_err(to_peeler_error)?;

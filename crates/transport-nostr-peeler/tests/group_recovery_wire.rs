@@ -580,3 +580,60 @@ async fn recovery_rejects_oversize() {
     oversize.payload = vec![b' '; MAX_GROUP_RECOVERY_EVENT_BYTES + 1];
     assert!(peel_recovery(&to, &oversize).await.is_err());
 }
+
+#[tokio::test]
+async fn recovery_rumor_created_at_is_fuzzed_within_nip59_window() {
+    const FIXED_NOW: u64 = 1_700_000_321;
+    const TWO_DAYS: u64 = 2 * 24 * 60 * 60;
+
+    struct FixedClock(cgka_traits::Timestamp);
+    impl cgka_traits::WallClock for FixedClock {
+        fn now(&self) -> cgka_traits::Timestamp {
+            self.0
+        }
+        fn now_ms(&self) -> u64 {
+            self.0.0 * 1_000
+        }
+    }
+
+    let sender = Keys::generate();
+    let receiver = Keys::generate();
+    let from = NostrInboxSealer::new(
+        Arc::new(sender.clone()),
+        Arc::new(FixedClock(cgka_traits::Timestamp(FIXED_NOW))),
+    );
+    let to = sealer(receiver.clone());
+
+    let mut timestamps = Vec::new();
+    for _ in 0..8 {
+        let wrapped = from
+            .seal_group_recovery(&request(), &member(&receiver))
+            .await
+            .unwrap();
+        let gift_wrap = NostrTransportEvent::from_transport_message(&wrapped)
+            .unwrap()
+            .to_verified_nostr_event()
+            .unwrap();
+        let unwrapped = nostr::nips::nip59::extract_rumor(&receiver, &gift_wrap).unwrap();
+        let ts = unwrapped.rumor.created_at.as_secs();
+        assert!(
+            (FIXED_NOW - TWO_DAYS..=FIXED_NOW).contains(&ts),
+            "recovery rumor created_at {ts} outside NIP-59 window [{}, {FIXED_NOW}]",
+            FIXED_NOW - TWO_DAYS
+        );
+        timestamps.push(ts);
+        assert_eq!(
+            peel_recovery(&to, &wrapped).await.unwrap().message,
+            request()
+        );
+    }
+    assert!(
+        timestamps.iter().any(|&ts| ts < FIXED_NOW),
+        "recovery rumor created_at stamped exact wall-clock time across all samples: {timestamps:?}"
+    );
+    let distinct = timestamps.iter().copied().collect::<HashSet<_>>();
+    assert!(
+        distinct.len() > 1,
+        "recovery rumor created_at must vary across controls: {timestamps:?}"
+    );
+}

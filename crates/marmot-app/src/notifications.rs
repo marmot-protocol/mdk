@@ -16,7 +16,7 @@ use nostr::prelude::{
     Event, EventBuilder, FinalizeEventAsync, FinalizeUnsignedEvent, Keys, Kind, PublicKey,
     Signature, Tag, Timestamp, UnsignedEvent,
 };
-use rand::{Rng as _, RngCore, rngs::OsRng};
+use rand::{RngCore, rngs::OsRng};
 use secp256k1::{
     Parity, PublicKey as SecpPublicKey, Secp256k1, SecretKey, XOnlyPublicKey, ecdh,
     schnorr::Signature as SchnorrSignature,
@@ -104,10 +104,6 @@ const PUSH_MAX_NOTIFICATION_TRIGGER_TOKENS: usize = 32;
 // 20 tokens cross it. The protocol's 32-token rumor bound remains separate.
 const PUSH_GIFT_WRAP_TOKEN_LIMIT: usize = 19;
 const PUSH_OWNER_TS_MAX_FUTURE_MS: i64 = 3_600_000;
-/// NIP-59 randomized timestamp window (48 hours into the past) applied to
-/// inner `kind 446` notification rumors so triggers do not stamp the exact
-/// send second of the companion public `kind 445` group message.
-const NOTIFICATION_RUMOR_TIMESTAMP_TWEAK_SECS: u64 = 172_800;
 const PUSH_TOKEN_PLAINTEXT_LEN: usize = 1024;
 const PUSH_MAX_PROVIDER_TOKEN_LEN: usize = PUSH_TOKEN_PLAINTEXT_LEN - 3;
 const PUSH_CIPHERTEXT_LEN: usize = PUSH_TOKEN_PLAINTEXT_LEN + 16;
@@ -1262,11 +1258,6 @@ pub(crate) fn padded_notification_trigger_chunks(
     })
 }
 
-fn fuzzed_notification_rumor_timestamp() -> Timestamp {
-    let offset = OsRng.gen_range(0..NOTIFICATION_RUMOR_TIMESTAMP_TWEAK_SECS);
-    Timestamp::from_secs(Timestamp::now().as_secs().saturating_sub(offset))
-}
-
 pub async fn build_notification_gift_wrap(
     server_pubkey_hex: &str,
     tokens: &[Vec<u8>],
@@ -1279,7 +1270,9 @@ pub async fn build_notification_gift_wrap(
     let rumor: UnsignedEvent =
         EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
             .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [PUSH_VERSION])])
-            .custom_created_at(fuzzed_notification_rumor_timestamp())
+            .custom_created_at(transport_nostr_peeler::fuzzed_rumor_timestamp(
+                Timestamp::now().as_secs(),
+            ))
             .finalize_unsigned(seal_keys.public_key());
     let gift_wrap = GiftWrapBuilder::new(server_pubkey, rumor)
         .finalize_async(&seal_keys)
@@ -4264,7 +4257,9 @@ pub(crate) mod push_v2 {
         Ok(
             EventBuilder::new(Kind::Custom(KIND_MARMOT_NOTIFICATION_RUMOR as u16), content)
                 .tags([Tag::custom(NOTIFICATION_VERSION_TAG, [PUSH_VERSION_V2])])
-                .custom_created_at(fuzzed_notification_rumor_timestamp())
+                .custom_created_at(transport_nostr_peeler::fuzzed_rumor_timestamp(
+                    Timestamp::now().as_secs(),
+                ))
                 .finalize_unsigned(seal_pubkey),
         )
     }

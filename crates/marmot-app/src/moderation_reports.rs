@@ -3,9 +3,9 @@
 //! This is additive to in-group moderation (`report_message`, `content_reports`,
 //! `dismiss_reports`), which stays the primary path: admins moderate their own groups. A
 //! moderation report tells the deployment operator about an account so it can act at the
-//! account level. It names only the reported public key, a NIP-56 report type, an origin label
-//! and an optional explanation; it never carries message content, message ids, group ids,
-//! relay or group metadata, or anything else that identifies a conversation.
+//! account level. It names only the reported public key, a NIP-56 report type, the deployment's
+//! NIP-32 `report` label and an optional explanation; it never carries message content, message
+//! ids, group ids, relay or group metadata, or whether the reporter also blocked the account.
 //!
 //! The rumor (kind 1984, authored by the reporter) is sealed by the reporter's key and wrapped
 //! by a one-time key through [`transport_nostr_peeler::gift_wrap_rumor`], the same NIP-59
@@ -31,7 +31,7 @@ use transport_nostr_peeler::NostrTransportEvent;
 
 /// Longest explanation kept, in Unicode scalar values, after trimming.
 pub const MODERATION_REPORT_EXPLANATION_MAX_CHARS: usize = 1_000;
-/// A repeat of the same (target, reason, origin) inside this window returns the first outcome.
+/// A repeat of the same (target, reason) inside this window returns the first outcome.
 pub const MODERATION_REPORT_IDEMPOTENCY_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// Local cap against runaway clients; it is not abuse protection.
 pub const MODERATION_REPORT_RATE_LIMIT: u64 = 20;
@@ -42,7 +42,34 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(20);
 const RETRY_BATCH_LIMIT: usize = 20;
 const MAX_RELAYS: usize = 16;
 const NIP56_REPORT_KIND: u16 = 1984;
+const MODERATION_REPORT_LABEL: &str = "report";
+const STAGED_WRAP_VERSION: u8 = 2;
 const DEDUPE_DOMAIN: &[u8] = b"marmot.moderation-report.dedupe.v1";
+
+/// Local outbox envelope for a staged moderation wrap.
+///
+/// Versioning the stored JSON lets retries abandon unversioned wraps staged by
+/// older builds (which could carry a `"block"` label or exact wall-clock rumor
+/// timestamp, mdk#4431) without a SQLite schema migration. Never sent on the
+/// wire.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagedModerationWrap {
+    v: u8,
+    event: NostrTransportEvent,
+}
+
+fn encode_staged_wrap(event: &NostrTransportEvent) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&StagedModerationWrap {
+        v: STAGED_WRAP_VERSION,
+        event: event.clone(),
+    })
+}
+
+fn decode_staged_wrap(json: &str) -> Option<NostrTransportEvent> {
+    let wrap: StagedModerationWrap = serde_json::from_str(json).ok()?;
+    (wrap.v == STAGED_WRAP_VERSION).then_some(wrap.event)
+}
 
 /// Host-supplied destination for moderation reports. Hosts set it per build flavor so
 /// production and staging never mix.
@@ -65,10 +92,19 @@ pub enum ModerationReportOrigin {
 
 impl ModerationReportOrigin {
     /// The `l` label value on the rumor.
+    ///
+    /// Kept for API compatibility; both variants return `"report"` so outbound
+    /// moderation reports never reveal a reporter's private `block_user` action.
     pub fn label(self) -> &'static str {
+        MODERATION_REPORT_LABEL
+    }
+
+    /// Local-only aggregate origin name for privacy-safe tracing. Never sent
+    /// on the wire or hashed into the deduplication key.
+    fn log_origin(self) -> &'static str {
         match self {
             Self::Report => "report",
-            Self::BlockAndReport => "block",
+            Self::BlockAndReport => "block_and_report",
         }
     }
 }
@@ -302,7 +338,7 @@ impl MarmotApp {
         config: &ModerationReportConfig,
     ) -> Result<ValidatedModerationReportConfig, AppError> {
         let invalid = |reason: &str| AppError::InvalidModerationReportConfig(reason.to_owned());
-        // Without the deployment's namespace a report would carry no origin
+        // Without the deployment's namespace a report would carry no report
         // label the operator's parser can match.
         let label_namespace = self
             .deployment()
@@ -420,7 +456,6 @@ impl MarmotApp {
                 reported_pubkey,
                 reason,
                 explanation,
-                origin,
                 stopping,
                 unix_now_ms(),
             )
@@ -438,7 +473,7 @@ impl MarmotApp {
         tracing::info!(
             target: "marmot_app::moderation_reports",
             method = "submit_moderation_report",
-            origin = origin.label(),
+            origin = origin.log_origin(),
             outcome,
             "moderation_report_submitted"
         );
@@ -447,17 +482,12 @@ impl MarmotApp {
 
     /// [`Self::submit_moderation_report`] at an explicit clock. Returns whether the outcome
     /// was an idempotent repeat of an earlier report.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each report field plus the explicit clock the tests drive"
-    )]
     pub(crate) async fn submit_moderation_report_at(
         &self,
         label: &str,
         reported_pubkey: &str,
         reason: ReportReason,
         explanation: &str,
-        origin: ModerationReportOrigin,
         mut stopping: Option<watch::Receiver<bool>>,
         now_ms: u64,
     ) -> Result<(ModerationReportOutcome, bool), AppError> {
@@ -475,7 +505,7 @@ impl MarmotApp {
             return Err(AppError::CannotReportSelf);
         }
         let explanation = normalize_explanation(explanation);
-        let dedupe_key = dedupe_key(&config.recipient, &reported, reason, origin);
+        let dedupe_key = dedupe_key(&config.recipient, &reported, reason);
 
         let slot = self.inner.moderation_reports.slot(label);
         let mut generation = slot.generation.subscribe();
@@ -494,13 +524,26 @@ impl MarmotApp {
             &dedupe_key,
             now_ms.saturating_sub(window_ms(MODERATION_REPORT_IDEMPOTENCY_WINDOW)),
         )? {
-            return Ok((
-                ModerationReportOutcome {
-                    report_id: existing.report_id,
-                    status: existing.outcome.into(),
-                },
-                true,
-            ));
+            let pre_fix_queued = existing
+                .event_json
+                .as_deref()
+                .is_some_and(|json| decode_staged_wrap(json).is_none());
+            if pre_fix_queued {
+                // Drop a doomed pre-upgrade wrap now so the fresh submission
+                // replaces it rather than deduplicating against a row catch-up
+                // will abandon.
+                storage
+                    .app_storage()
+                    .delete_moderation_report(&existing.report_id)?;
+            } else {
+                return Ok((
+                    ModerationReportOutcome {
+                        report_id: existing.report_id,
+                        status: existing.outcome.into(),
+                    },
+                    true,
+                ));
+            }
         }
         if storage.app_storage().moderation_reports_created_since(
             now_ms.saturating_sub(window_ms(MODERATION_REPORT_RATE_WINDOW)),
@@ -514,9 +557,9 @@ impl MarmotApp {
             reporter,
             reported,
             reason,
-            origin,
             &explanation,
             &config.label_namespace,
+            now_ms / 1_000,
         );
         // An external signer may be slow; a purge or shutdown must not wait on it.
         let wrap = tokio::select! {
@@ -538,7 +581,7 @@ impl MarmotApp {
                 dedupe_key,
                 recipient_pubkey_hex: config.recipient.to_hex(),
                 outcome: ModerationReportOutboxOutcome::AcceptedPending,
-                event_json: Some(serde_json::to_string(&event)?),
+                event_json: Some(encode_staged_wrap(&event)?),
                 created_at_ms: now_ms,
                 attempts: 0,
             })?;
@@ -637,7 +680,7 @@ impl MarmotApp {
                 .event_json
                 .as_deref()
                 .filter(|_| entry.recipient_pubkey_hex == recipient_hex)
-                .and_then(|json| serde_json::from_str::<NostrTransportEvent>(json).ok());
+                .and_then(decode_staged_wrap);
             let Some(event) = event else {
                 storage
                     .app_storage()
@@ -851,19 +894,18 @@ pub(crate) fn normalize_explanation(explanation: &str) -> String {
 
 /// Scoped to the recipient: after a reports-key change, a repeat is a new report
 /// to the new key, never an echo of a wrap addressed to the old one.
-fn dedupe_key(
-    recipient: &PublicKey,
-    reported: &PublicKey,
-    reason: ReportReason,
-    origin: ModerationReportOrigin,
-) -> String {
+///
+/// Origin is intentionally excluded so a plain "Report" followed by "Block and
+/// Report" for the same `(reported, reason)` inside the idempotency window does
+/// not emit a duplicate identical wrap.
+fn dedupe_key(recipient: &PublicKey, reported: &PublicKey, reason: ReportReason) -> String {
     let mut hasher = Sha256::new();
     for part in [
         DEDUPE_DOMAIN,
         &recipient.to_bytes()[..],
         &reported.to_bytes()[..],
         reason.as_str().as_bytes(),
-        origin.label().as_bytes(),
+        MODERATION_REPORT_LABEL.as_bytes(),
     ] {
         hasher.update((part.len() as u32).to_be_bytes());
         hasher.update(part);
@@ -872,15 +914,17 @@ fn dedupe_key(
 }
 
 /// The unsigned kind-1984 rumor. Its only tags are the reported key with its NIP-56 type and
-/// the NIP-32 origin label in `namespace`; there is never an `e` tag or any conversation
-/// identifier.
+/// the NIP-32 `report` label in `namespace`; there is never an `e` tag, any conversation
+/// identifier, or any distinction between plain "Report" and "Block and Report". Its
+/// `created_at` is randomized up to two days into the past from `now_secs`, matching the
+/// NIP-59 seal and wrap window.
 pub(crate) fn moderation_report_rumor(
     reporter: PublicKey,
     reported: PublicKey,
     reason: ReportReason,
-    origin: ModerationReportOrigin,
     explanation: &str,
     namespace: &str,
+    now_secs: u64,
 ) -> UnsignedEvent {
     let tags = [
         vec![
@@ -891,7 +935,7 @@ pub(crate) fn moderation_report_rumor(
         vec!["L".to_owned(), namespace.to_owned()],
         vec![
             "l".to_owned(),
-            origin.label().to_owned(),
+            MODERATION_REPORT_LABEL.to_owned(),
             namespace.to_owned(),
         ],
     ]
@@ -899,6 +943,7 @@ pub(crate) fn moderation_report_rumor(
     .map(|tag| Tag::parse(tag).expect("static report tags parse"));
     EventBuilder::new(Kind::from(NIP56_REPORT_KIND), explanation)
         .tags(tags)
+        .custom_created_at(transport_nostr_peeler::fuzzed_rumor_timestamp(now_secs))
         .finalize_unsigned(reporter)
 }
 

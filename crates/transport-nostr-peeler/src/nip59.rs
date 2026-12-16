@@ -7,7 +7,7 @@ use nostr::nips::nip44;
 use nostr::nips::nip59::{GiftWrapBuilder, GiftWrapSealBuilder, UnwrappedGift};
 use nostr::prelude::{
     Event, EventBuilder, FinalizeEvent, FinalizeEventAsync, FinalizeUnsignedEvent, Keys, Kind,
-    PublicKey, Tag, Timestamp, UnsignedEvent,
+    PublicKey, SecretKey, Tag, Timestamp, UnsignedEvent,
 };
 use sha2::{Digest, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
@@ -258,6 +258,20 @@ fn validate_pow_difficulty(pow_difficulty: u8) -> Result<(), PeelerError> {
     Ok(())
 }
 
+/// Randomize a NIP-59 rumor `created_at` up to two days into the past
+/// (`[base_secs.saturating_sub(172_799), base_secs]`), matching the NIP-59
+/// seal and wrap window.
+///
+/// Use for rumors whose receivers do not enforce an exact creation-time
+/// cutoff (such as `kind:1984` moderation reports and `kind:1159` group
+/// recovery controls). Rumors whose receivers compare `created_at` against a
+/// real-time cutoff (such as legacy `kind:444` Welcomes or device pairing)
+/// must keep their un-fuzzed clock.
+pub fn fuzzed_rumor_timestamp(base_secs: u64) -> Timestamp {
+    let entropy = SecretKey::generate();
+    tweaked_timestamp_from_secret(b"marmot-nip59-rumor-timestamp-tweak\0", &entropy, base_secs)
+}
+
 /// Randomize `created_at` up to two days into the past per NIP-59.
 /// Derives the offset from the fresh one-time ephemeral secret key (never the
 /// public key, which is visible on the wire) so observers cannot invert the
@@ -267,7 +281,15 @@ fn tweaked_gift_wrap_timestamp(ephemeral: &Keys) -> Timestamp {
 }
 
 fn tweaked_timestamp_with_domain(domain: &[u8], ephemeral: &Keys) -> Timestamp {
-    let secret = zeroize::Zeroizing::new(ephemeral.secret_key().secret_bytes());
+    tweaked_timestamp_from_secret(domain, ephemeral.secret_key(), Timestamp::now().as_secs())
+}
+
+fn tweaked_timestamp_from_secret(
+    domain: &[u8],
+    secret_key: &SecretKey,
+    base_secs: u64,
+) -> Timestamp {
+    let secret = zeroize::Zeroizing::new(secret_key.secret_bytes());
     let mut hasher = Sha256::new();
     hasher.update(domain);
     hasher.update(secret.as_slice());
@@ -276,8 +298,7 @@ fn tweaked_timestamp_with_domain(domain: &[u8], ephemeral: &Keys) -> Timestamp {
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]);
     let offset = sample % GIFT_WRAP_TIMESTAMP_TWEAK_SECS;
-    let now = Timestamp::now().as_secs();
-    Timestamp::from_secs(now.saturating_sub(offset))
+    Timestamp::from_secs(base_secs.saturating_sub(offset))
 }
 
 async fn mine_unsigned_event_async(
@@ -524,5 +545,29 @@ impl std::future::Future for CancellablePowFuture {
 impl Drop for CancellablePowFuture {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn fuzzed_rumor_timestamp_stays_within_nip59_window_and_saturates_at_zero() {
+        const BASE: u64 = 1_700_000_321;
+        let samples = (0..16)
+            .map(|_| fuzzed_rumor_timestamp(BASE).as_secs())
+            .collect::<Vec<_>>();
+        for &ts in &samples {
+            assert!(
+                ts <= BASE && BASE - ts < GIFT_WRAP_TIMESTAMP_TWEAK_SECS,
+                "fuzzed timestamp {ts} outside NIP-59 window for base {BASE}"
+            );
+        }
+        assert!(samples.iter().any(|&ts| ts < BASE));
+        assert!(samples.iter().copied().collect::<HashSet<_>>().len() > 1);
+        assert_eq!(fuzzed_rumor_timestamp(0).as_secs(), 0);
+        assert!(fuzzed_rumor_timestamp(60).as_secs() <= 60);
     }
 }
