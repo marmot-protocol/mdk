@@ -37,7 +37,6 @@ cgka-traits.workspace = true
 fs-private.workspace = true
 futures.workspace = true
 hex.workspace = true
-image.workspace = true
 keyring-core.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true

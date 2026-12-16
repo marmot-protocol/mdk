@@ -7687,19 +7687,11 @@ async fn create_catch_up_is_tracked_and_wired_for_prepared_initial_image() {
     // Stage and mark a prepared initial group image uploaded before starting
     // the worker, so no background scoped publish can race the direct storage
     // update against the read-state oracle (#4118).
-    let mut png = Vec::new();
-    image::ImageEncoder::write_image(
-        image::codecs::png::PngEncoder::new(&mut png),
-        &[0, 0, 0, 255],
-        1,
-        1,
-        image::ExtendedColorType::Rgba8,
-    )
-    .unwrap();
+    let png = include_bytes!("../../tests/fixtures/images/1x1.png");
     let staged = {
         let client = app.client("alice").await.unwrap();
         client
-            .stage_prepared_initial_group_image(&png, "image/png")
+            .stage_prepared_initial_group_image(png, "image/png")
             .unwrap()
     };
     app.account_storage("alice")

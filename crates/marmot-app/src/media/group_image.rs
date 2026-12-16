@@ -1,5 +1,4 @@
 use std::fmt;
-use std::io::Cursor;
 
 use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, Payload};
@@ -14,6 +13,7 @@ use cgka_traits::app_components::canonicalize_marmot_media_type;
 use super::blossom::{
     BlossomHttpTransport, blossom_blob_url, fetch_blossom_blob_bounded, upload_blossom_blob,
 };
+use crate::image_inspect::ImageFormat;
 use crate::{AppError, AppGroupImageInput};
 
 const GROUP_IMAGE_VERSION: &str = "marmot-group-image-v1";
@@ -47,44 +47,27 @@ pub(super) fn inspect_group_image_input(
             "group image exceeds {MAX_GROUP_IMAGE_BYTES}-byte size limit"
         )));
     }
-    let reader = image::ImageReader::new(Cursor::new(plaintext))
-        .with_guessed_format()
-        .map_err(|_| AppError::InvalidEncryptedMedia("group image format is invalid".into()))?;
-    let detected_format = reader.format().ok_or_else(|| {
+    let detected_format = ImageFormat::detect(plaintext).ok_or_else(|| {
         AppError::InvalidEncryptedMedia("group image format is not recognized".into())
     })?;
     let media_type = match media_type {
         Some(value) => canonical_group_image_media_type(value)?,
-        None => match detected_format {
-            image::ImageFormat::Png => "image/png",
-            image::ImageFormat::Jpeg => "image/jpeg",
-            image::ImageFormat::Gif => "image/gif",
-            image::ImageFormat::WebP => "image/webp",
-            _ => {
-                return Err(AppError::InvalidEncryptedMedia(
-                    "unsupported avatar image".into(),
-                ));
-            }
-        }
-        .to_owned(),
+        None => detected_format.mime().to_owned(),
     };
-    let declared_format = match media_type.as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        "image/gif" => image::ImageFormat::Gif,
-        "image/webp" => image::ImageFormat::WebP,
-        _ => {
-            return Err(AppError::InvalidEncryptedMedia(
-                "group image media type is not supported".into(),
-            ));
-        }
-    };
-    if detected_format != declared_format {
+    if !matches!(
+        media_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return Err(AppError::InvalidEncryptedMedia(
+            "group image media type is not supported".into(),
+        ));
+    }
+    if media_type != detected_format.mime() {
         return Err(AppError::InvalidEncryptedMedia(
             "group image media type does not match its bytes".into(),
         ));
     }
-    let (width, height) = reader.into_dimensions().map_err(|_| {
+    let (width, height) = detected_format.avatar_dimensions(plaintext).map_err(|_| {
         AppError::InvalidEncryptedMedia("group image dimensions cannot be decoded".into())
     })?;
     let pixels = u64::from(width).saturating_mul(u64::from(height));
@@ -325,24 +308,12 @@ mod tests {
     use tokio::sync::{Mutex, Notify};
 
     use super::{
-        BlossomHttpTransport, MAX_GROUP_IMAGE_BYTES, MAX_GROUP_IMAGE_DIMENSION,
-        prepare_group_image_upload, upload_prepared_group_image, validate_group_image_input,
+        BlossomHttpTransport, MAX_GROUP_IMAGE_BYTES, prepare_group_image_upload,
+        upload_prepared_group_image, validate_group_image_input,
     };
 
-    fn png(width: u32, height: u32) -> Vec<u8> {
-        use image::ImageEncoder;
-
-        let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes)
-            .write_image(
-                &vec![0_u8; width as usize * height as usize * 4],
-                width,
-                height,
-                image::ExtendedColorType::Rgba8,
-            )
-            .unwrap();
-        bytes
-    }
+    const PNG: &[u8] = include_bytes!("../../tests/fixtures/images/1x1.png");
+    const SQUARE: &[u8] = include_bytes!("../../tests/fixtures/images/2x2.png");
 
     async fn read_upload(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
         let mut request = Vec::new();
@@ -405,7 +376,7 @@ mod tests {
 
     #[test]
     fn group_image_accepts_payload_at_exact_byte_budget() {
-        let mut maximum = png(1, 1);
+        let mut maximum = PNG.to_vec();
         maximum.resize(MAX_GROUP_IMAGE_BYTES, 0);
         validate_group_image_input(&maximum, "image/png")
             .expect("the exact byte-limit image remains accepted");
@@ -413,22 +384,22 @@ mod tests {
 
     #[test]
     fn group_image_rejects_declared_type_mismatch() {
-        let error = validate_group_image_input(&png(1, 1), "image/jpeg")
+        let error = validate_group_image_input(PNG, "image/jpeg")
             .expect_err("declared type must match encoded bytes");
         assert!(error.to_string().contains("does not match"));
     }
 
     #[test]
     fn group_image_rejects_media_types_outside_avatar_allowlist() {
-        let error = validate_group_image_input(&png(1, 1), "image/tiff")
+        let error = validate_group_image_input(PNG, "image/tiff")
             .expect_err("non-avatar image media types must be rejected explicitly");
         assert!(error.to_string().contains("not supported"));
     }
 
     #[test]
     fn group_image_rejects_dimension_over_budget() {
-        let oversized = png(MAX_GROUP_IMAGE_DIMENSION + 1, 1);
-        let error = validate_group_image_input(&oversized, "image/png")
+        let oversized = include_bytes!("../../tests/fixtures/images/4097x1.png");
+        let error = validate_group_image_input(oversized, "image/png")
             .expect_err("oversized dimension must be rejected");
         assert!(error.to_string().contains("dimensions exceed"));
     }
@@ -439,7 +410,7 @@ mod tests {
         assert_zeroize_on_drop::<super::GroupImageUpload>();
         assert_zeroize_on_drop::<super::PreparedGroupImageUpload>();
 
-        let prepared = prepare_group_image_upload(&png(1, 1), "image/png").unwrap();
+        let prepared = prepare_group_image_upload(PNG, "image/png").unwrap();
         let debug = format!("{prepared:?}");
         assert!(!debug.contains(&prepared.input.image_hash_hex));
         assert!(!debug.contains(&prepared.input.image_key_hex));
@@ -470,7 +441,7 @@ mod tests {
             }
         });
 
-        let prepared = prepare_group_image_upload(&png(2, 2), "image/png").unwrap();
+        let prepared = prepare_group_image_upload(SQUARE, "image/png").unwrap();
         let hash = prepared.input.image_hash_hex.clone();
         let first = upload_prepared_group_image(
             prepared.encrypted_blob.clone(),
@@ -514,7 +485,7 @@ mod tests {
             server_accepted.notify_one();
             server_release.notified().await;
         });
-        let prepared = prepare_group_image_upload(&png(2, 2), "image/png").unwrap();
+        let prepared = prepare_group_image_upload(SQUARE, "image/png").unwrap();
         let hash = prepared.input.image_hash_hex.clone();
         let upload_url = url.clone();
         let upload = tokio::spawn(async move {

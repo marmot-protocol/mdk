@@ -11,7 +11,7 @@ use marmot_app::{inspect_image, validate_avatar_image};
 use crate::MAX_INPUT_BYTES;
 use crate::cursor::BoundedCursor;
 
-/// White Noise's public-image limits, which both checks enforce.
+/// Both checks bound dimensions and pixels. Only stickers and emoji limit frames.
 const MAX_DIMENSION: u32 = 4096;
 const MAX_PIXELS: u64 = 4096 * 4096;
 const MAX_FRAMES: u32 = 200;

@@ -111,13 +111,7 @@ use nostr_directory::npub_for_account_id_lossy;
 use nostr_directory::{FetchedFollowList, profile_content_json, public_directory_user_record};
 
 fn one_pixel_png() -> Vec<u8> {
-    use image::ImageEncoder;
-
-    let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
-        .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-        .unwrap();
-    bytes
+    include_bytes!("../tests/fixtures/images/1x1.png").to_vec()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -104,13 +104,61 @@ pub(crate) fn retryable(error: &AppError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    const PNG: &[u8] = include_bytes!("../../tests/fixtures/images/2x1.png");
+    #[test]
+    fn avatar_download_accepts_long_animations_without_relaxing_sticker_limits() {
+        for bytes in [
+            include_bytes!("../../tests/fixtures/images/201-frames.png").as_slice(),
+            include_bytes!("../../tests/fixtures/images/201-frames.gif").as_slice(),
+            include_bytes!("../../tests/fixtures/images/201-frames.webp").as_slice(),
+        ] {
+            assert!(matches!(
+                crate::image_inspect::inspect_image(bytes),
+                Err(crate::image_inspect::ImageRejection::ExceedsLimits(_))
+            ));
+            validate(bytes.to_vec(), None).unwrap();
+        }
+    }
 
-    fn encoded(format: image::ImageFormat, width: u32) -> Vec<u8> {
-        let image = image::DynamicImage::new_rgb8(width, 1);
-        let mut out = Cursor::new(Vec::new());
-        image.write_to(&mut out, format).unwrap();
-        out.into_inner()
+    #[test]
+    fn avatar_download_requires_image_data_and_valid_headers() {
+        let mut bad_crc = PNG.to_vec();
+        bad_crc[29] ^= 1;
+        assert!(validate(bad_crc, None).is_err());
+        let mut bad_frame = include_bytes!("../../tests/fixtures/images/apng.png").to_vec();
+        let control = bad_frame.windows(4).position(|w| w == b"fcTL").unwrap();
+        bad_frame[control + 11] = 3;
+        let crc = crc32fast::hash(&bad_frame[control..control + 30]);
+        bad_frame[control + 30..control + 34].copy_from_slice(&crc.to_be_bytes());
+        assert!(validate(bad_frame, None).is_err());
+        let jpeg = include_bytes!("../../tests/fixtures/images/2x1.jpg");
+        let scan = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+        assert!(validate(jpeg[..scan].to_vec(), None).is_err());
+        let mut extended = jpeg.to_vec();
+        let sof = extended.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        extended[sof + 1] = 0xc1;
+        validate(extended.clone(), None).unwrap();
+        extended[sof + 4] = 12;
+        assert!(validate(extended, None).is_err());
+        let mut webp = include_bytes!("../../tests/fixtures/images/animated.webp")[..30].to_vec();
+        webp[4..8].copy_from_slice(&22u32.to_le_bytes());
+        assert!(validate(webp, None).is_err());
+        assert!(validate(PNG[..33].to_vec(), None).is_err());
+        let mut gif = include_bytes!("../../tests/fixtures/images/2x1.gif").to_vec();
+        gif[10] = 0xff;
+        assert!(validate(gif, None).is_err());
+    }
+
+    #[test]
+    fn avatar_download_accepts_canonicalized_mime_and_maximum_canvas() {
+        let bytes = include_bytes!("../../tests/fixtures/images/4096x4096.png");
+        let image = validate(bytes.to_vec(), Some("IMAGE/PNG")).unwrap();
+        assert_eq!((image.width(), image.height()), (4096, 4096));
+        validate(
+            include_bytes!("../../tests/fixtures/images/cmyk.jpg").to_vec(),
+            Some("image/jpeg"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -120,21 +168,76 @@ mod tests {
             retryable(&malformed),
             "a corrected response at the same source must be retryable"
         );
-        assert!(validate(encoded(image::ImageFormat::Png, 1), Some("image/jpeg")).is_err());
-        assert!(validate(encoded(image::ImageFormat::Png, 4097), None).is_err());
-        let mut huge = encoded(image::ImageFormat::Png, 1);
+        assert!(validate(PNG.to_vec(), Some("image/jpeg")).is_err());
+        assert!(
+            validate(
+                include_bytes!("../../tests/fixtures/images/4097x1.png").to_vec(),
+                None
+            )
+            .is_err()
+        );
+        let mut huge = PNG.to_vec();
         huge.resize(MAX_AVATAR_BYTES + 1, 0);
         assert!(validate(huge, None).is_err());
-        for format in [
-            image::ImageFormat::Png,
-            image::ImageFormat::Jpeg,
-            image::ImageFormat::Gif,
-            image::ImageFormat::WebP,
+        for (bytes, mime, size) in [
+            (PNG, "image/png", (2, 1)),
+            (
+                include_bytes!("../../tests/fixtures/images/2x1.jpg").as_slice(),
+                "image/jpeg",
+                (2, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/2x1.gif").as_slice(),
+                "image/gif",
+                (2, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/2x1.webp").as_slice(),
+                "image/webp",
+                (2, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/4096x1.png").as_slice(),
+                "image/png",
+                (4096, 1),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/apng.png").as_slice(),
+                "image/png",
+                (2, 2),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/animated.gif").as_slice(),
+                "image/gif",
+                (2, 2),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/animated.webp").as_slice(),
+                "image/webp",
+                (4, 4),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/lossy.webp").as_slice(),
+                "image/webp",
+                (4, 4),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/progressive.jpg").as_slice(),
+                "image/jpeg",
+                (16, 16),
+            ),
+            (
+                include_bytes!("../../tests/fixtures/images/over-frame-limit.png").as_slice(),
+                "image/png",
+                (1, 1),
+            ),
         ] {
-            let bytes = encoded(format, 2);
-            let admitted = validate(bytes.clone(), None).unwrap();
-            assert_eq!(admitted.bytes(), bytes);
-            assert_eq!((admitted.width(), admitted.height()), (2, 1));
+            for declared in [None, Some(mime)] {
+                let admitted = validate(bytes.to_vec(), declared).unwrap();
+                assert_eq!(admitted.bytes(), bytes);
+                assert_eq!((admitted.width(), admitted.height()), size);
+            }
+            assert!(validate(bytes[..12].to_vec(), Some(mime)).is_err());
         }
     }
 

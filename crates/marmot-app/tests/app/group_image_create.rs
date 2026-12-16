@@ -8,7 +8,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use image::ImageEncoder as _;
 use marmot_account::AccountHome;
 use marmot_app::{
     AppPreparedGroupImageUploadState, MAX_GROUP_IMAGE_BYTES, MarmotApp, MarmotAppConfig,
@@ -20,11 +19,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 const BENCH_ACCOUNT: &str = "bench";
 
 fn one_pixel_png() -> Vec<u8> {
-    let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
-        .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-        .unwrap();
-    bytes
+    include_bytes!("../fixtures/images/1x1.png").to_vec()
 }
 
 async fn read_blossom_upload(stream: &mut tokio::net::TcpStream) -> String {
