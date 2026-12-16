@@ -2773,7 +2773,7 @@ fn execute_request_roundtrip_carries_import_bunker_sidecar_and_redacts_secret() 
 }
 
 #[test]
-fn daemon_account_ref_accepts_external_signing_account() {
+fn daemon_account_accepts_external_signing_account() {
     let home = tempfile::tempdir().expect("tempdir");
     let (defaults, _) = gated_daemon(home.path());
     let external = marmot_account::AccountHome::open(home.path())
@@ -2783,7 +2783,7 @@ fn daemon_account_ref_accepts_external_signing_account() {
         command: crate::ChatsCommand::Subscribe,
     });
     cli.account = Some(external.account_id_hex.clone());
-    let resolved = daemon_account_ref(&defaults, &cli)
+    let resolved = daemon_account(&defaults, &cli)
         .expect("external signing accounts must be accepted by streaming subscriptions");
-    assert_eq!(resolved, external.account_id_hex);
+    assert_eq!(resolved.account_id_hex, external.account_id_hex);
 }

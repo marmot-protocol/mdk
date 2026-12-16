@@ -21,8 +21,8 @@ pub(crate) async fn handle_messages_subscription(
             return Ok(());
         }
     };
-    let account_ref = match daemon_account_ref(defaults, &cli) {
-        Ok(account_ref) => account_ref,
+    let account = match daemon_account(defaults, &cli) {
+        Ok(account) => account,
         Err(message) => {
             let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
             let _ = write_stream_end(stream).await;
@@ -40,7 +40,7 @@ pub(crate) async fn handle_messages_subscription(
     };
     let mut runtime_subscription = match runtime
         .subscribe_messages(
-            &account_ref,
+            &account.label,
             marmot_app::AppMessageQuery {
                 group_id_hex: group_id.clone(),
                 kinds: kinds.clone(),
@@ -97,7 +97,7 @@ pub(crate) async fn handle_messages_subscription(
             response,
             group_id.as_deref(),
             kinds.as_deref(),
-            &account_ref,
+            &account.account_id_hex,
             &mut seen_messages,
         )
         .await
@@ -118,7 +118,7 @@ pub(crate) async fn handle_messages_subscription(
                     response,
                     group_id.as_deref(),
                     kinds.as_deref(),
-                    &account_ref,
+                    &account.account_id_hex,
                     &mut seen_messages,
                 )
                 .await
@@ -134,7 +134,7 @@ pub(crate) async fn handle_messages_subscription(
                             response,
                             group_id.as_deref(),
                             kinds.as_deref(),
-                            &account_ref,
+                            &account.account_id_hex,
                             &mut seen_messages,
                         )
                         .await
@@ -171,8 +171,8 @@ pub(crate) async fn handle_timeline_messages_subscription(
             return Ok(());
         }
     };
-    let account_ref = match daemon_account_ref(defaults, &cli) {
-        Ok(account_ref) => account_ref,
+    let account = match daemon_account(defaults, &cli) {
+        Ok(account) => account,
         Err(message) => {
             let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
             let _ = write_stream_end(stream).await;
@@ -190,7 +190,7 @@ pub(crate) async fn handle_timeline_messages_subscription(
     };
     let mut runtime_subscription = match runtime
         .subscribe_timeline_messages(
-            &account_ref,
+            &account.label,
             marmot_app::TimelineMessageQuery {
                 group_id_hex: group_id.clone(),
                 search: None,
@@ -228,7 +228,7 @@ pub(crate) async fn handle_timeline_messages_subscription(
         runtime_subscription.take_snapshot(),
         "InitialTimelinePage",
         &runtime,
-        &account_ref,
+        &account.account_id_hex,
     );
     if !write_stream_response(stream, &initial).await {
         return Ok(());
@@ -237,7 +237,12 @@ pub(crate) async fn handle_timeline_messages_subscription(
     while let Some(update) = runtime_subscription.recv().await {
         let response = match update {
             marmot_app::RuntimeTimelineMessageUpdate::Page { page } => {
-                timeline_page_stream_response(page, "TimelineUpdated", &runtime, &account_ref)
+                timeline_page_stream_response(
+                    page,
+                    "TimelineUpdated",
+                    &runtime,
+                    &account.account_id_hex,
+                )
             }
             marmot_app::RuntimeTimelineMessageUpdate::Projection(update) => {
                 timeline_projection_stream_response(update, &runtime)
@@ -250,7 +255,12 @@ pub(crate) async fn handle_timeline_messages_subscription(
     Ok(())
 }
 
-pub(crate) fn daemon_account_ref(defaults: &DaemonDefaults, cli: &Cli) -> Result<String, String> {
+/// The signing account a subscription is for. The runtime knows an account by
+/// its label, which need not be its id; streams name it by its id.
+pub(crate) fn daemon_account(
+    defaults: &DaemonDefaults,
+    cli: &Cli,
+) -> Result<marmot_account::AccountSummary, String> {
     let secret_store =
         crate::resolve_secret_store(defaults.secret_store).map_err(|err| err.to_string())?;
     let keychain_service = crate::resolve_keychain_service(defaults.keychain_service.clone());
@@ -264,7 +274,7 @@ pub(crate) fn daemon_account_ref(defaults: &DaemonDefaults, cli: &Cli) -> Result
             account.account_id_hex
         ));
     }
-    Ok(account.account_id_hex)
+    Ok(account)
 }
 
 pub(crate) async fn write_message_subscription_event(
@@ -327,8 +337,8 @@ pub(crate) async fn handle_chats_subscription(
             return Ok(());
         }
     };
-    let account_ref = match daemon_account_ref(defaults, &cli) {
-        Ok(account_ref) => account_ref,
+    let account = match daemon_account(defaults, &cli) {
+        Ok(account) => account,
         Err(message) => {
             let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
             let _ = write_stream_end(stream).await;
@@ -345,7 +355,7 @@ pub(crate) async fn handle_chats_subscription(
         return Ok(());
     };
     let mut subscription = match runtime
-        .subscribe_chats(&account_ref, include_archived)
+        .subscribe_chats(&account.label, include_archived)
         .await
     {
         Ok(subscription) => subscription,
@@ -356,7 +366,7 @@ pub(crate) async fn handle_chats_subscription(
             return Ok(());
         }
     };
-    let mut projections = chat_list_projection_index(&runtime, &account_ref, include_archived);
+    let mut projections = chat_list_projection_index(&runtime, &account.label, include_archived);
     for chat in subscription.snapshot.drain(..) {
         let projection = projections.remove(&chat.group_id_hex);
         if !write_stream_response(
@@ -369,7 +379,7 @@ pub(crate) async fn handle_chats_subscription(
         }
     }
     while let Some(chat) = subscription.recv().await {
-        let projection = chat_list_projection(&runtime, &account_ref, &chat.group_id_hex);
+        let projection = chat_list_projection(&runtime, &account.label, &chat.group_id_hex);
         if !write_stream_response(
             stream,
             &chat_stream_response(chat, projection, "ChatUpdated"),
@@ -435,8 +445,8 @@ pub(crate) async fn handle_group_state_subscription(
             return Ok(());
         }
     };
-    let account_ref = match daemon_account_ref(defaults, &cli) {
-        Ok(account_ref) => account_ref,
+    let account = match daemon_account(defaults, &cli) {
+        Ok(account) => account,
         Err(message) => {
             let _ = write_stream_response(stream, &DaemonStreamResponse::err(message)).await;
             let _ = write_stream_end(stream).await;
@@ -452,7 +462,10 @@ pub(crate) async fn handle_group_state_subscription(
         let _ = write_stream_end(stream).await;
         return Ok(());
     };
-    let mut subscription = match runtime.subscribe_group_state(&account_ref, &group_id).await {
+    let mut subscription = match runtime
+        .subscribe_group_state(&account.label, &group_id)
+        .await
+    {
         Ok(subscription) => subscription,
         Err(err) => {
             let _ =
@@ -463,7 +476,7 @@ pub(crate) async fn handle_group_state_subscription(
     };
     let group_id_value = GroupId::new(hex::decode(&group_id)?);
     let initial_mls = runtime
-        .group_mls_state(&account_ref, &group_id_value)
+        .group_mls_state(&account.label, &group_id_value)
         .await
         .ok()
         .map(crate::commands::groups::group_mls_state_json);
@@ -481,7 +494,7 @@ pub(crate) async fn handle_group_state_subscription(
     }
     while let Some(group) = subscription.recv().await {
         let mls = runtime
-            .group_mls_state(&account_ref, &group_id_value)
+            .group_mls_state(&account.label, &group_id_value)
             .await
             .ok()
             .map(crate::commands::groups::group_mls_state_json);

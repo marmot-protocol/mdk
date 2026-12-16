@@ -5401,6 +5401,65 @@ fn chats_subscribe_streams_initial_chat_rows_from_daemon() {
     daemon.stop();
 }
 
+/// A home set up by a host that names its account keeps the record under that
+/// name, not under the account id. `wnd` streams must find it all the same.
+#[test]
+fn subscriptions_reach_an_account_stored_under_a_label() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket = home.path().join("dev").join("wnd.sock");
+    let bot = AccountHome::open(home.path())
+        .create_account("bot")
+        .expect("labelled account")
+        .account_id_hex;
+    let created_group = run_json(
+        home.path(),
+        &["--account", &bot, "groups", "create", "solo"],
+    );
+    let group_id = created_group["group_id"].as_str().expect("group id");
+    run_json(
+        home.path(),
+        &["--account", &bot, "messages", "send", group_id, "to myself"],
+    );
+
+    let daemon = DaemonGuard::start(&socket, |wnd| {
+        wnd.arg("--home")
+            .arg(home.path())
+            .arg("--discovery-relays")
+            .arg(test_relay_url())
+            .arg("--default-account-relays")
+            .arg(test_relay_url())
+            .arg("--secret-store")
+            .arg("file")
+            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+    });
+
+    let chats = spawn_json_subscription(home.path(), &["--account", &bot, "chats", "subscribe"]);
+    chats.wait_for(Duration::from_secs(20), |line| {
+        line["result"]["trigger"] == "InitialChat" && line["result"]["chat"]["group_id"] == group_id
+    });
+    let messages = spawn_json_subscription(
+        home.path(),
+        &["--account", &bot, "messages", "subscribe", group_id],
+    );
+    let message = messages.wait_for(Duration::from_secs(20), |line| {
+        line["result"]["trigger"] == "InitialMessage"
+    });
+    assert_eq!(message["result"]["message"]["plaintext"], "to myself");
+    let state = spawn_json_subscription(
+        home.path(),
+        &["--account", &bot, "groups", "subscribe-state", group_id],
+    );
+    state.wait_for(Duration::from_secs(20), |line| {
+        line["result"]["group"].is_object()
+    });
+
+    drop((chats, messages, state));
+    daemon.stop();
+}
+
 #[test]
 fn notifications_subscribe_streams_runtime_notifications_from_daemon() {
     let home = tempfile::tempdir().expect("tempdir");
