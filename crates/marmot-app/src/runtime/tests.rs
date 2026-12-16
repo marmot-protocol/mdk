@@ -6319,8 +6319,113 @@ async fn stuck_worker_reap_does_not_block_a_healthy_account() {
     runtime.shutdown().await;
 }
 
+// Only the reaper deadline uses the paused clock. Setup and withdrawal use real time.
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_worker_reap_keeps_sign_out_durable() {
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(relay.clone());
+        let alice = app.account_home().create_account("alice").unwrap();
+        let runtime = MarmotAppRuntime::new(app.clone());
+        runtime.reconcile_accounts().await.unwrap();
+        runtime.rotate_key_package("alice").await.unwrap();
+
+        let manager = runtime.accounts();
+        let tasks = manager.workers.lock().await[&alice.account_id_hex]
+            .tasks
+            .clone();
+        let (release, held) = oneshot::channel::<()>();
+        let task = tasks.spawn(held);
+        let stopping = tasks.token();
+        {
+            let mut sign_out = Box::pin(runtime.sign_out("alice", SignOutOptions::default()));
+            timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    () = stopping.cancelled() => {},
+                    result = &mut sign_out => panic!("sign-out returned before the held worker task drained: {result:?}"),
+                }
+            })
+            .await
+            .expect("sign-out reaches worker reaping");
+            assert!(
+                relay
+                    .published_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.kind == 5),
+                "the relay accepted the KeyPackage deletion before teardown"
+            );
+            assert!(
+                app.account_home().account("alice").unwrap().signed_out,
+                "sign-out is durable while the worker is still reaping"
+            );
+
+            if !cancel {
+                tokio::time::pause();
+                tokio::time::advance(APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT.saturating_mul(2)).await;
+                let outcome = sign_out
+                    .await
+                    .expect("durable sign-out returns a cleanup report");
+                tokio::time::resume();
+                assert_eq!(outcome.key_packages_deleted, 1);
+                assert!(!outcome.local_cleanup.completed);
+                assert_eq!(
+                    outcome.local_cleanup.reason.as_deref(),
+                    Some("operation failed")
+                );
+            }
+        }
+
+        release.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        manager
+            .reconcile_for_account(&alice.account_id_hex)
+            .await
+            .unwrap();
+        assert!(app.account_home().account("alice").unwrap().signed_out);
+        assert!(
+            !manager
+                .workers
+                .lock()
+                .await
+                .contains_key(&alice.account_id_hex)
+        );
+        let signed_in = manager.sign_in_account("alice").await.unwrap();
+        assert!(signed_in.running && !signed_in.signed_out);
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deactivation_waits_for_worker_abort_before_committing_sign_out() {
+async fn sign_out_returns_an_error_if_shutdown_preempts_the_intent_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(dir.path(), vec![]);
+    app.account_home().create_account("alice").unwrap();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let manager = runtime.accounts();
+
+    let transaction = manager.worker_transactions.lock().await;
+    let mut sign_out = Box::pin(runtime.sign_out(
+        "alice",
+        SignOutOptions {
+            delete_key_packages: false,
+        },
+    ));
+    assert!(futures::poll!(sign_out.as_mut()).is_pending());
+    let mut shutdown = Box::pin(manager.shutdown());
+    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+    drop(transaction);
+
+    assert!(matches!(sign_out.await, Err(AppError::RuntimeStopping)));
+    assert!(!app.account_home().account("alice").unwrap().signed_out);
+    shutdown.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deactivation_completes_cleanup_after_worker_abort() {
     let dir = tempfile::tempdir().expect("tempdir");
     let app = MarmotApp::with_relays(dir.path(), vec![]);
     let alice = app

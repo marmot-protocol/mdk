@@ -1411,9 +1411,8 @@ pub struct SignOutOutcome {
     /// this outcome.
     pub key_package_failures: Vec<RelayFailure>,
     /// Result of the always-run local teardown (worker shutdown, subscription
-    /// deactivation, in-memory cache eviction). Unlike a wipe this never
-    /// deletes on-disk state, so `completed` is `true` whenever the teardown
-    /// ran; `reason` carries a privacy-safe summary on the rare failure.
+    /// deactivation, in-memory cache eviction). An incomplete cleanup
+    /// includes a privacy-safe reason and does not undo the sign-out.
     pub local_cleanup: LocalCleanupReport,
 }
 
@@ -5600,20 +5599,20 @@ impl MarmotAppRuntime {
     /// mdk#477 / parent mdk-android#347.
     ///
     /// Steps:
-    /// 1. **Local teardown (always).** Shut the managed account worker down
-    ///    (which deactivates its transport subscriptions) and evict the
-    ///    account's in-memory storage/directory caches. This mirrors what
-    ///    today's logout already does. It does **NOT** call `remove_account`,
-    ///    so the SQLCipher session database (MLS state + projections), the
-    ///    cached media/source-epoch secrets, the on-disk KeyPackage material,
-    ///    the SQL account record, and the secret-store nsec all stay on disk.
-    ///    The account remains a live record in the picker and can be
-    ///    re-activated with its groups, message history, and drafts intact.
-    /// 2. **KeyPackage hygiene (when `delete_key_packages`).** Ask the relays
+    /// 1. **KeyPackage hygiene (when `delete_key_packages`).** Ask the relays
     ///    to delete this device's KeyPackage slot, and only it
     ///    (`foundation/key-packages.md`, "Stopping publication"), so inviters
     ///    stop selecting a device that is signed out. The account's other
     ///    devices keep their slots. Signing back in republishes.
+    /// 2. **Local teardown (always).** Persist sign-out, then shut down the
+    ///    worker and its subscriptions and evict the account's in-memory caches.
+    ///    The account directory and signing secret stay on disk.
+    ///    The account remains a live record in the picker and can be
+    ///    re-activated with its groups, message history, and drafts intact.
+    ///
+    /// An error before sign-out is persisted is returned to the caller. Once
+    /// persisted, a teardown error is reported in [`SignOutOutcome::local_cleanup`]
+    /// and the account stays signed out.
     ///
     /// # Invariants
     /// - The MLS state DB is never touched — that is the "sign back in and
@@ -5676,12 +5675,12 @@ impl MarmotAppRuntime {
                 .await;
             }
 
-            // Step 2 (local teardown): shut the worker down (deactivating its
-            // subscriptions) and drop in-memory caches. Crucially this does NOT
-            // remove the account directory, so all on-disk state survives for a
-            // later sign-in. Teardown is treated as completed whenever it runs; the
-            // rare error path records a privacy-safe reason without aborting.
-            match self.accounts.deactivate_account(account_ref).await {
+            // Only cleanup errors after the durable write belong in the report.
+            match self
+                .accounts
+                .deactivate_account_marking(account_ref, false)
+                .await?
+            {
                 Ok(()) => {
                     outcome.local_cleanup = LocalCleanupReport {
                         completed: true,
@@ -8457,23 +8456,6 @@ impl AccountManager {
         .await
     }
 
-    /// Non-destructive deactivation of an account on this device: persist a
-    /// signed-out marker, shut its managed worker down (which deactivates the
-    /// worker's transport subscriptions), and evict its in-memory
-    /// storage/directory caches, but leave every byte of on-disk state in place.
-    ///
-    /// This is the teardown half of [`MarmotAppRuntime::sign_out`]. Unlike
-    /// [`remove_account`](Self::remove_account) it does **not** call
-    /// `account_home().remove_account`, so the account directory — the
-    /// SQLCipher session database (MLS state + projections), cached
-    /// media/source-epoch secrets, on-disk KeyPackage material, the SQL account
-    /// record, and the secret-store nsec — survives. The durable signed-out
-    /// marker prevents later [`reconcile`](Self::reconcile) /
-    /// [`restart_account`](Self::restart_account) calls from recreating the
-    /// worker until an explicit sign-in clears it.
-    ///
-    /// Dropping the in-memory caches is harmless when the directory is kept: a
-    /// later sign-in simply re-warms them from the unchanged on-disk database.
     /// Fence `account_ref`'s moderation reports for a teardown. An unknown
     /// account has none; the teardown reports that itself.
     async fn fence_moderation_reports(
@@ -8526,17 +8508,22 @@ impl AccountManager {
         ))
     }
 
+    /// Persist sign-out, stop the account worker and evict its caches without
+    /// removing its account directory. Reconciliation cannot restart the
+    /// worker until explicit sign-in clears the durable marker, even if
+    /// cleanup is cancelled or returns an error.
     pub async fn deactivate_account(&self, account_ref: &str) -> Result<(), AppError> {
-        self.deactivate_account_marking(account_ref, false).await
+        self.deactivate_account_marking(account_ref, false).await?
     }
 
-    /// [`Self::deactivate_account`], which also marks the account unlinked,
-    /// in the same write that signs it out, when `unlinked` (D67).
+    /// The outer result covers persisting sign-out intent; the inner result
+    /// covers cleanup after the write. When `unlinked` (D67), the same write
+    /// records both flags.
     async fn deactivate_account_marking(
         &self,
         account_ref: &str,
         unlinked: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<Result<(), AppError>, AppError> {
         let account = self.resolve(account_ref)?;
         self.finish_nip46_account(&account).await;
         // Acquire teardown fences in the same canonical order as removal
@@ -8554,25 +8541,30 @@ impl AccountManager {
         let _worker_transaction = self.worker_transactions.lock().await;
         lock_wait.finish(TelemetryOutcome::Success);
         self.shared.lifecycle().ensure_running()?;
-        let account = self.app.account_home().account(account_ref)?;
-        self.ensure_worker_reaped(&account.account_id_hex).await?;
+        let account = self.resolve_original(&account)?;
+
+        // Hold the worker map lock so the write and handoff to the reaper
+        // cannot be interrupted. If the write fails, leave the worker alone.
+        let mut workers = self.workers.lock().await;
+        let home = self.app.account_home();
+        if unlinked {
+            home.mark_account_unlinked(&account.label)?;
+            self.app
+                .stop_unlinked_account_publishing(&account.account_id_hex);
+        } else {
+            home.set_account_signed_out(&account.label, true)?;
+        }
         let _teardown = AccountTeardownGuard::new(self, account.account_id_hex.clone());
-        async {
-            let worker = self.workers.lock().await.remove(&account.account_id_hex);
-            if let Some(worker) = worker {
-                self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
-                self.ensure_worker_reaped(&account.account_id_hex).await?;
-            }
+        let worker = workers.remove(&account.account_id_hex);
+        drop(workers);
+        if let Some(worker) = worker {
+            self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
+        }
+
+        let cleanup = async {
+            self.ensure_worker_reaped(&account.account_id_hex).await?;
             self.ensure_account_opens_drained(&account.account_id_hex)
                 .await?;
-            let home = self.app.account_home();
-            if unlinked {
-                self.app
-                    .stop_unlinked_account_publishing(&account.account_id_hex);
-                home.mark_account_unlinked(&account.label)?;
-            } else {
-                home.set_account_signed_out(&account.label, true)?;
-            }
             self.erase_nip46_session(&account.label, Nip46Removal::Recorded)?;
             self.clear_startup_retry(&account.account_id_hex);
             self.shared
@@ -8580,10 +8572,10 @@ impl AccountManager {
                 .forget_account(&account.account_id_hex);
             self.shared.attachment_cancellations.send_modify(|_| {});
             self.app.drop_account_caches(&account.label);
-            Ok::<(), AppError>(())
+            report_purge
         }
-        .await?;
-        report_purge
+        .await;
+        Ok(cleanup)
     }
 
     /// Deactivate the account once its worker reports that the device group
@@ -8609,6 +8601,7 @@ impl AccountManager {
             if let Err(error) = accounts
                 .deactivate_account_marking(&account_label, true)
                 .await
+                .and_then(std::convert::identity)
             {
                 tracing::warn!(
                     target: "marmot_app::runtime",
