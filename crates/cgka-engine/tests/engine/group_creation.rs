@@ -1564,13 +1564,15 @@ fn late_founding_welcome_write_failure_restores_state_and_allows_retry() {
         } else {
             ""
         };
-        observer.execute_batch(&format!(
-            "CREATE TRIGGER fail_second_founding_welcome BEFORE INSERT ON cgka_messages
+        observer
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_second_founding_welcome BEFORE INSERT ON cgka_messages
              WHEN (SELECT COUNT(*) FROM cgka_messages WHERE group_id = NEW.group_id) = 1
-              AND (SELECT json_array_length(json_extract(record, '$.members')) FROM cgka_groups WHERE id = NEW.group_id) = 3
+              AND EXISTS(SELECT 1 FROM cgka_groups WHERE id = NEW.group_id)
               {late_route}
              BEGIN SELECT RAISE(ABORT, 'second-founding-welcome-fault'); END;",
-        )).unwrap();
+            ))
+            .unwrap();
         let failed = alice.create_group(request.clone());
         assert!(
             matches!(&failed, Err(EngineError::Storage(cgka_traits::storage::StorageError::Backend(detail)))
@@ -5011,12 +5013,16 @@ fn failed_legacy_founding_preserves_an_existing_live_route() {
     assert_eq!(routes_before.len(), 1);
     assert_eq!(routes_before[0].0, route);
     assert_eq!(routes_before[0].1, existing_group.as_slice());
-    observer.execute_batch(
-        "CREATE TRIGGER fail_second_route_welcome BEFORE INSERT ON cgka_messages
-         WHEN (SELECT COUNT(*) FROM cgka_messages WHERE group_id = NEW.group_id) = 1
-          AND (SELECT json_array_length(json_extract(record, '$.members')) FROM cgka_groups WHERE id = NEW.group_id) = 3
-         BEGIN SELECT RAISE(ABORT, 'founding-route-welcome-fault'); END;"
-    ).unwrap();
+    observer
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_second_route_welcome BEFORE INSERT ON cgka_messages
+         WHEN NEW.group_id != X'{}'
+          AND (SELECT COUNT(*) FROM cgka_messages WHERE group_id = NEW.group_id) = 1
+          AND EXISTS(SELECT 1 FROM cgka_groups WHERE id = NEW.group_id)
+         BEGIN SELECT RAISE(ABORT, 'founding-route-welcome-fault'); END;",
+            hex::encode(existing_group.as_slice()),
+        ))
+        .unwrap();
     let failed = alice.create_group(CreateGroupRequest {
         name: "failed routed group".into(),
         description: String::new(),

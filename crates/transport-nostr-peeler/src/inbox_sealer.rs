@@ -36,12 +36,207 @@ use std::sync::Arc;
 
 const KEY_PACKAGE_EVENT_TAG: &str = "e";
 
+const PQ_WELCOME_REWRAP_MAGIC: &[u8; 7] = b"MDKPQRW";
+const PQ_WELCOME_REWRAP_VERSION: u16 = 1;
+const MAX_PQ_REWRAP_FIELD_LEN: usize = 1 << 30;
+const MAX_PQ_REWRAP_LOCATORS: usize = 1 << 16;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PqWelcomeRewrapMaterial {
     pq_welcome_rewrap_v1: u8,
     target: cgka_traits::peeler::PqWelcomeWrapTarget,
     mls_welcome: Vec<u8>,
     ratchet_tree_reference: Option<RatchetTreeReference>,
+}
+
+impl PqWelcomeRewrapMaterial {
+    fn encode_binary(&self) -> Result<Vec<u8>, PeelerError> {
+        let mut out = Vec::with_capacity(
+            PQ_WELCOME_REWRAP_MAGIC.len()
+                + 2
+                + self.target.wrap_pk.len()
+                + self.target.key_package_ref.len()
+                + self.mls_welcome.len()
+                + 64,
+        );
+        out.extend_from_slice(PQ_WELCOME_REWRAP_MAGIC);
+        out.extend_from_slice(&PQ_WELCOME_REWRAP_VERSION.to_be_bytes());
+        out.extend_from_slice(&self.target.kem_id.to_be_bytes());
+        encode_rewrap_var_bytes(&self.target.wrap_pk, &mut out, "wrap_pk")?;
+        encode_rewrap_var_bytes(&self.target.key_package_ref, &mut out, "key_package_ref")?;
+        out.push(self.target.delivery_kind);
+        encode_rewrap_var_bytes(&self.mls_welcome, &mut out, "mls_welcome")?;
+        match &self.ratchet_tree_reference {
+            None => out.push(0),
+            Some(reference) => {
+                if reference.locators.len() > MAX_PQ_REWRAP_LOCATORS {
+                    return Err(PeelerError::WrapFailed(
+                        "PQ welcome rewrap ratchet_tree locators exceed limit".into(),
+                    ));
+                }
+                out.push(1);
+                out.push(reference.version);
+                out.extend_from_slice(&reference.blob_sha256);
+                out.extend_from_slice(&reference.blob_size.to_be_bytes());
+                out.extend_from_slice(&reference.available_until.to_be_bytes());
+                let mut locators_body = Vec::new();
+                for locator in &reference.locators {
+                    encode_rewrap_var_bytes(
+                        locator.kind.as_bytes(),
+                        &mut locators_body,
+                        "locator kind",
+                    )?;
+                    encode_rewrap_var_bytes(
+                        locator.value.as_bytes(),
+                        &mut locators_body,
+                        "locator value",
+                    )?;
+                }
+                encode_rewrap_var_bytes(&locators_body, &mut out, "locators")?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_binary(bytes: &[u8]) -> Result<Self, PeelerError> {
+        let mut rem = bytes
+            .strip_prefix(PQ_WELCOME_REWRAP_MAGIC)
+            .ok_or_else(|| PeelerError::WrapFailed("invalid PQ welcome rewrap magic".into()))?;
+        let version = take_u16(&mut rem, "PQ welcome rewrap version")?;
+        if version != PQ_WELCOME_REWRAP_VERSION {
+            return Err(PeelerError::WrapFailed(format!(
+                "unsupported PQ welcome rewrap version {version}"
+            )));
+        }
+        let kem_id = take_u16(&mut rem, "kem_id")?;
+        let wrap_pk = take_var_bytes(&mut rem, "wrap_pk")?.to_vec();
+        let key_package_ref = take_var_bytes(&mut rem, "key_package_ref")?.to_vec();
+        let delivery_kind = take_u8(&mut rem, "delivery_kind")?;
+        let mls_welcome = take_var_bytes(&mut rem, "mls_welcome")?.to_vec();
+        let ratchet_tree_reference = match take_u8(&mut rem, "ratchet_tree_reference tag")? {
+            0 => None,
+            1 => {
+                let version = take_u8(&mut rem, "ratchet_tree version")?;
+                let blob_sha256: [u8; 32] = take_slice(&mut rem, 32, "blob_sha256")?
+                    .try_into()
+                    .expect("slice len is 32");
+                let blob_size = take_u32(&mut rem, "blob_size")?;
+                let available_until = take_u64(&mut rem, "available_until")?;
+                let mut locators_rem = take_var_bytes(&mut rem, "locators")?;
+                let mut locators = Vec::new();
+                while !locators_rem.is_empty() {
+                    if locators.len() == MAX_PQ_REWRAP_LOCATORS {
+                        return Err(PeelerError::WrapFailed(
+                            "PQ welcome rewrap locators exceed limit".into(),
+                        ));
+                    }
+                    let kind =
+                        std::str::from_utf8(take_var_bytes(&mut locators_rem, "locator kind")?)
+                            .map_err(|e| {
+                                PeelerError::WrapFailed(format!("invalid locator kind UTF-8: {e}"))
+                            })?
+                            .to_owned();
+                    let value =
+                        std::str::from_utf8(take_var_bytes(&mut locators_rem, "locator value")?)
+                            .map_err(|e| {
+                                PeelerError::WrapFailed(format!("invalid locator value UTF-8: {e}"))
+                            })?
+                            .to_owned();
+                    locators.push(RatchetTreeLocator { kind, value });
+                }
+                Some(RatchetTreeReference {
+                    version,
+                    blob_sha256,
+                    blob_size,
+                    available_until,
+                    locators,
+                })
+            }
+            tag => {
+                return Err(PeelerError::WrapFailed(format!(
+                    "invalid PQ welcome rewrap option tag {tag}"
+                )));
+            }
+        };
+        if !rem.is_empty() {
+            return Err(PeelerError::WrapFailed(
+                "trailing bytes in PQ welcome rewrap material".into(),
+            ));
+        }
+        Ok(Self {
+            pq_welcome_rewrap_v1: 1,
+            target: cgka_traits::peeler::PqWelcomeWrapTarget {
+                kem_id,
+                wrap_pk,
+                key_package_ref,
+                delivery_kind,
+            },
+            mls_welcome,
+            ratchet_tree_reference,
+        })
+    }
+}
+
+fn encode_rewrap_var_bytes(
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+    label: &str,
+) -> Result<(), PeelerError> {
+    if bytes.len() > MAX_PQ_REWRAP_FIELD_LEN {
+        return Err(PeelerError::WrapFailed(format!(
+            "PQ welcome rewrap {label} exceeds format limit"
+        )));
+    }
+    cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, out)
+        .map_err(|e| PeelerError::WrapFailed(format!("PQ welcome rewrap {label}: {e}")))?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn take_slice<'a>(rem: &mut &'a [u8], len: usize, label: &str) -> Result<&'a [u8], PeelerError> {
+    if rem.len() < len {
+        return Err(PeelerError::WrapFailed(format!(
+            "truncated PQ welcome rewrap {label}"
+        )));
+    }
+    let (head, tail) = rem.split_at(len);
+    *rem = tail;
+    Ok(head)
+}
+
+fn take_u8(rem: &mut &[u8], label: &str) -> Result<u8, PeelerError> {
+    Ok(take_slice(rem, 1, label)?[0])
+}
+
+fn take_u16(rem: &mut &[u8], label: &str) -> Result<u16, PeelerError> {
+    let b = take_slice(rem, 2, label)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn take_u32(rem: &mut &[u8], label: &str) -> Result<u32, PeelerError> {
+    let b = take_slice(rem, 4, label)?;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn take_u64(rem: &mut &[u8], label: &str) -> Result<u64, PeelerError> {
+    let b = take_slice(rem, 8, label)?;
+    Ok(u64::from_be_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn take_var_bytes<'a>(rem: &mut &'a [u8], label: &str) -> Result<&'a [u8], PeelerError> {
+    let (len, prefix_len) = cgka_traits::app_components::decode_quic_varint(rem)
+        .map_err(|e| PeelerError::WrapFailed(format!("PQ welcome rewrap {label} length: {e}")))?;
+    let len = usize::try_from(len)
+        .map_err(|_| PeelerError::WrapFailed(format!("PQ welcome rewrap {label} too large")))?;
+    if len > MAX_PQ_REWRAP_FIELD_LEN {
+        return Err(PeelerError::WrapFailed(format!(
+            "PQ welcome rewrap {label} exceeds format limit"
+        )));
+    }
+    take_slice(rem, prefix_len, label)?;
+    take_slice(rem, len, label)
 }
 const KEY_PACKAGE_REF_TAG: &str = "i";
 const MAX_KEY_PACKAGE_REF_LEN: usize = 64;
@@ -446,13 +641,13 @@ impl InboxSealer for NostrInboxSealer {
             let event =
                 NostrTransportEvent::from_nostr_event(&gift_wrap).map_err(to_peeler_error)?;
             let message = event.to_transport_message().map_err(to_peeler_error)?;
-            let rewrap = serde_json::to_vec(&PqWelcomeRewrapMaterial {
+            let rewrap = PqWelcomeRewrapMaterial {
                 pq_welcome_rewrap_v1: 1,
                 target: pq_wrap.clone(),
                 mls_welcome: payload.ciphertext.clone(),
                 ratchet_tree_reference: metadata.ratchet_tree_reference.clone(),
-            })
-            .map_err(|e| PeelerError::WrapFailed(format!("PQ welcome rewrap serialize: {e}")))?;
+            }
+            .encode_binary()?;
             return Ok((message, Some(rewrap)));
         }
         let sender_pubkey = self
@@ -495,7 +690,12 @@ impl InboxSealer for NostrInboxSealer {
             ));
         };
         let recipient_pubkey = recipient_pubkey(recipient)?;
-        if let Ok(pq_rewrap) = serde_json::from_slice::<PqWelcomeRewrapMaterial>(material) {
+        let pq_rewrap = if material.starts_with(PQ_WELCOME_REWRAP_MAGIC) {
+            Some(PqWelcomeRewrapMaterial::decode_binary(material)?)
+        } else {
+            serde_json::from_slice::<PqWelcomeRewrapMaterial>(material).ok()
+        };
+        if let Some(pq_rewrap) = pq_rewrap {
             if pq_rewrap.pq_welcome_rewrap_v1 != 1 {
                 return Err(PeelerError::WrapFailed(format!(
                     "unsupported PQ welcome rewrap version {}",
@@ -2928,5 +3128,162 @@ mod tests {
             strict_reinit_receiver.unseal(&legacy_reinit_msg).await,
             Err(PeelerError::LegacyWelcomeRejected)
         ));
+    }
+
+    #[tokio::test]
+    async fn pq_welcome_rewrap_material_uses_binary_encoding_and_decodes_legacy_json() {
+        let sender_keys = Keys::generate();
+        let receiver_keys = Keys::generate();
+        let receiver_member = MemberId::new(receiver_keys.public_key().to_bytes().to_vec());
+        let kp_ref = vec![0x42; 48];
+        let (wrap_target, local_wrap_key) = test_wrap_keypair(
+            [0x42; 32],
+            kp_ref.clone(),
+            cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+        );
+        let sha = [0x99; 32];
+        let reference = RatchetTreeReference {
+            version: 1,
+            blob_sha256: sha,
+            blob_size: 4096,
+            available_until: 1_900_000_000,
+            locators: vec![
+                RatchetTreeLocator::canonical_blossom_v1("https://blossom.example", &sha).unwrap(),
+            ],
+        };
+
+        let sender_sealer = sealer(&sender_keys);
+        let receiver_sealer = sealer(&receiver_keys)
+            .with_welcome_wrap_key_source(Arc::new(InMemoryWrapKeySource(vec![local_wrap_key])));
+
+        // Representative ~350 KB PQ MLS Welcome bytes.
+        let mls_welcome: Vec<u8> = (0..350_000).map(|i| ((i * 29) & 0xff) as u8).collect();
+        let mut meta = WelcomeMetadata::published(
+            MessageId::new([0x33; 32]),
+            vec![TransportEndpoint("wss://relay.example".into())],
+        );
+        meta.pq_wrap = Some(wrap_target.clone());
+        meta.ratchet_tree_reference = Some(reference.clone());
+
+        let (sealed, rewrap_material) = sender_sealer
+            .seal_welcome_for_pow(&outbound(&receiver_member, mls_welcome.clone(), meta), 0)
+            .await
+            .unwrap();
+        let binary_rewrap = rewrap_material.expect("PQ welcome must return rewrap_material");
+        assert!(binary_rewrap.starts_with(b"MDKPQRW\0\x01"));
+
+        let legacy_json_rewrap = serde_json::to_vec(&PqWelcomeRewrapMaterial {
+            pq_welcome_rewrap_v1: 1,
+            target: wrap_target,
+            mls_welcome: mls_welcome.clone(),
+            ratchet_tree_reference: Some(reference.clone()),
+        })
+        .unwrap();
+        assert!(
+            legacy_json_rewrap.len() >= binary_rewrap.len() * 3 + binary_rewrap.len() / 2,
+            "expected >=3.5x reduction on PQ rewrap_material: json={} bin={}",
+            legacy_json_rewrap.len(),
+            binary_rewrap.len()
+        );
+
+        // Both binary and legacy JSON rewrap_material produce valid PoW rewraps.
+        for (label, material) in [
+            ("binary", binary_rewrap.as_slice()),
+            ("legacy-json", legacy_json_rewrap.as_slice()),
+        ] {
+            let rewrapped = sender_sealer
+                .rewrap_welcome_with_pow(&sealed, Some(material), 4)
+                .await
+                .unwrap_or_else(|e| panic!("{label} rewrap failed: {e:?}"))
+                .expect("rewrap must emit a message");
+            assert!(sender_sealer.message_pow_difficulty(&rewrapped) >= 4);
+            let peeled = receiver_sealer.unseal(&rewrapped).await.unwrap();
+            assert_eq!(
+                peeled.content,
+                PeeledContent::Welcome {
+                    created_at: None,
+                    bytes: mls_welcome.clone(),
+                    key_package_event_id: None,
+                    key_package_ref: None,
+                    ratchet_tree_reference: Some(reference.clone()),
+                    pq_welcome: Some(PqWelcomeProvenance {
+                        delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+                        key_package_ref: kp_ref.clone(),
+                    }),
+                }
+            );
+        }
+
+        // Corrupt/unknown-version MDKPQRW bytes fail closed (never fall back to JSON or kind-13).
+        let mut bad_ver = binary_rewrap.clone();
+        bad_ver[7..9].copy_from_slice(&2_u16.to_be_bytes());
+        assert!(matches!(
+            sender_sealer
+                .rewrap_welcome_with_pow(&sealed, Some(&bad_ver), 4)
+                .await,
+            Err(PeelerError::WrapFailed(msg)) if msg == "unsupported PQ welcome rewrap version 2"
+        ));
+        let mut trailing = binary_rewrap.clone();
+        trailing.push(0);
+        assert!(matches!(
+            sender_sealer
+                .rewrap_welcome_with_pow(&sealed, Some(&trailing), 4)
+                .await,
+            Err(PeelerError::WrapFailed(msg)) if msg == "trailing bytes in PQ welcome rewrap material"
+        ));
+        assert!(matches!(
+            sender_sealer
+                .rewrap_welcome_with_pow(&sealed, Some(&binary_rewrap[..12]), 4)
+                .await,
+            Err(PeelerError::WrapFailed(msg)) if msg.contains("truncated")
+        ));
+        let mut huge = b"MDKPQRW\0\x01\x00\x01".to_vec();
+        cgka_traits::app_components::encode_quic_varint(
+            (MAX_PQ_REWRAP_FIELD_LEN as u64) + 1,
+            &mut huge,
+        )
+        .unwrap();
+        assert!(matches!(
+            sender_sealer
+                .rewrap_welcome_with_pow(&sealed, Some(&huge), 4)
+                .await,
+            Err(PeelerError::WrapFailed(msg)) if msg == "PQ welcome rewrap wrap_pk exceeds format limit"
+        ));
+    }
+
+    #[test]
+    fn golden_hex_bytes_pin_mdkpqrw_v1_layout() {
+        let sha = [0x99; 32];
+        let material = PqWelcomeRewrapMaterial {
+            pq_welcome_rewrap_v1: 1,
+            target: cgka_traits::peeler::PqWelcomeWrapTarget {
+                kem_id: 2,
+                wrap_pk: vec![0x11, 0x22, 0x33],
+                key_package_ref: vec![0x44, 0x55],
+                delivery_kind: cgka_traits::peeler::PQ_WELCOME_DELIVERY_KIND_PUBLISHED,
+            },
+            mls_welcome: vec![0xde, 0xad, 0xbe, 0xef],
+            ratchet_tree_reference: Some(RatchetTreeReference {
+                version: 1,
+                blob_sha256: sha,
+                blob_size: 4096,
+                available_until: 1_900_000_000,
+                locators: vec![
+                    RatchetTreeLocator::canonical_blossom_v1("https://b.example", &sha).unwrap(),
+                ],
+            }),
+        };
+        let expected_hex = "4d444b5051525700010002031122330244550104deadbeef010199999999999999999999999999999999999999999999999999999999999999990000100000000000713fb300405f0a626c6f73736f6d2d7631405268747470733a2f2f622e6578616d706c652f39393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939393939";
+        let encoded = material.encode_binary().unwrap();
+        assert_eq!(hex::encode(&encoded), expected_hex);
+        let decoded =
+            PqWelcomeRewrapMaterial::decode_binary(&hex::decode(expected_hex).unwrap()).unwrap();
+        assert_eq!(decoded.pq_welcome_rewrap_v1, material.pq_welcome_rewrap_v1);
+        assert_eq!(decoded.target, material.target);
+        assert_eq!(decoded.mls_welcome, material.mls_welcome);
+        assert_eq!(
+            decoded.ratchet_tree_reference,
+            material.ratchet_tree_reference
+        );
     }
 }

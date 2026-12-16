@@ -7,6 +7,7 @@ use super::rows::{REPLAY_SNAPSHOT_VERSION, ReplaySnapshot};
 use crate::base::connection::CachedSql;
 use crate::protocol::openmls_storage::mls_group_key;
 use crate::protocol::storage::messages::ordered_messages_on_connection;
+use crate::protocol::storage::record_codec::decode_group;
 #[cfg(feature = "test-conformance-replay")]
 use crate::serialize;
 use crate::{
@@ -155,7 +156,7 @@ fn capture_snapshot(
         .query_row_cached(
             "SELECT record FROM cgka_groups WHERE id = ?1",
             params![group_id.as_slice()],
-            |row| Ok(deserialize(row.get_ref(0)?.as_blob()?)),
+            |row| Ok(decode_group(row.get_ref(0)?.as_blob()?)),
         )
         .optional()
         .storage()?
@@ -197,7 +198,7 @@ pub(super) fn capture_group_state(
         .ok_or(StorageError::NotFound)?;
 
     Ok(GroupStateCheckpoint {
-        group: deserialize(&group_blob)?,
+        group: decode_group(&group_blob)?,
         validated_tree_marker: validated_tree_marker(conn, group_id)?,
         openmls_values: openmls_values(conn, &mls_group_key)?,
     })

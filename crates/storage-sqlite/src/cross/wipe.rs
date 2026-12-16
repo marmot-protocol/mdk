@@ -231,7 +231,7 @@ impl SqliteAccountStorage {
                 };
                 let active = group_record.is_some();
                 let group_reinitialized = group_record.as_deref().is_some_and(|record| {
-                    crate::deserialize::<cgka_traits::Group>(record)
+                    crate::protocol::storage::record_codec::decode_group(record)
                         .is_ok_and(|group| group.reinitialized.is_some())
                 });
                 let terminal = disbanded_or_lineage_predecessor || group_reinitialized;
@@ -341,7 +341,7 @@ impl SqliteAccountStorage {
                             .storage()?;
                         let hop_terminal = hop_disbanded_or_predecessor
                             || hop_record.as_deref().is_some_and(|record| {
-                                crate::deserialize::<cgka_traits::Group>(record)
+                                crate::protocol::storage::record_codec::decode_group(record)
                                     .is_ok_and(|group| group.reinitialized.is_some())
                             });
                         if hop_terminal {
@@ -468,7 +468,7 @@ fn active_trusted_device_group_forget(
     };
     // An unreadable record cannot authorize extra reset cleanup. Ordinary
     // forget must still be able to discard that unusable local copy.
-    let Ok(group) = crate::deserialize::<cgka_traits::Group>(&record) else {
+    let Ok(group) = crate::protocol::storage::record_codec::decode_group(&record) else {
         return Ok(false);
     };
     if group.is_terminal() {

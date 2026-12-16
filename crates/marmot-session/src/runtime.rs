@@ -10508,13 +10508,43 @@ where
         } else {
             audit_v5::RouteSource::ResolvedInbox
         };
-        if existing_fanout
-            .as_ref()
-            .is_some_and(|fanout| fanout.exact_message != message)
-        {
-            return Err(AccountError::Transport(TransportAdapterError::Publish(
-                "persisted exact transport event does not match retry input".into(),
-            )));
+        if let Some(fanout) = existing_fanout.as_ref() {
+            let compacted_settled_welcome = matches!(
+                fanout.exact_message.envelope,
+                TransportEnvelope::Welcome { .. }
+            ) && fanout.exact_message.payload.is_empty()
+                && fanout.exact_message.id == message.id
+                && fanout.exact_message.timestamp == message.timestamp
+                && fanout.exact_message.causal_deps == message.causal_deps
+                && fanout.exact_message.source == message.source
+                && fanout.exact_message.envelope == message.envelope
+                && !fanout.targets.is_empty()
+                && fanout.targets.iter().all(|target| {
+                    matches!(
+                        target.state,
+                        TransportFanoutAttemptState::Accepted
+                            | TransportFanoutAttemptState::PolicyProhibited
+                    )
+                })
+                && accepted_fanout_targets(fanout) >= fanout.required_acks.max(1);
+            if compacted_settled_welcome {
+                let accepted_before = accepted_fanout_targets(fanout);
+                self.settle_met_welcome(&message, accepted_before, fanout.required_acks);
+                return Ok(PreparedLegacyPublish::Complete(PublishStatus {
+                    met_required_acks: true,
+                    accepted_by_any_endpoint: accepted_before > 0,
+                    possible_ambiguous_exposure: fanout.possible_exposure,
+                    retry_deferred: false,
+                    terminal_failure: false,
+                    withdrawn: false,
+                    awaits_commit: false,
+                }));
+            }
+            if fanout.exact_message != message {
+                return Err(AccountError::Transport(TransportAdapterError::Publish(
+                    "persisted exact transport event does not match retry input".into(),
+                )));
+            }
         }
         let target = if let Some(fanout) = existing_fanout.as_ref() {
             fanout.target.clone()

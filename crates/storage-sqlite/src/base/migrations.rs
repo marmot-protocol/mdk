@@ -515,6 +515,8 @@ mod migration_0261_salted_push_token_fingerprints;
 mod migration_0262_app_event_content_scrubbed;
 #[path = "migrations/0263_openmls_values_v3.rs"]
 mod migration_0263_openmls_values_v3;
+#[path = "migrations/0264_binary_group_fanout_records.rs"]
+mod migration_0264_binary_group_fanout_records;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1947,6 +1949,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0263_openmls_values_v3",
         suspend_foreign_keys: &[],
         apply: migration_0263_openmls_values_v3::apply,
+    },
+    Migration {
+        version: 264,
+        name: "0264_binary_group_fanout_records",
+        suspend_foreign_keys: &[],
+        apply: migration_0264_binary_group_fanout_records::apply,
     },
 ];
 
@@ -4893,6 +4901,138 @@ mod tests {
         );
         assert_eq!(applied_migrations_from_connection(&older), before_ledger);
         older.close().unwrap();
+    }
+
+    #[test]
+    fn migration_0264_refuses_downgrade_to_schema_263_before_reading_binary_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("binary-records-0264.sqlite");
+        let key = SqlCipherKey::new("binary-records-0264-key").unwrap();
+
+        let group = sample_group(gid(0x64), 0, 0);
+        {
+            let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+            storage.put_group(&group).unwrap();
+            storage.close().unwrap();
+        }
+
+        let old_263: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 263)
+            .map(|migration| Migration {
+                version: migration.version,
+                name: migration.name,
+                suspend_foreign_keys: migration.suspend_foreign_keys,
+                apply: migration.apply,
+            })
+            .collect();
+        assert_eq!(old_263.last().unwrap().version, 263);
+
+        let mut older = Connection::open(&path).unwrap();
+        open_hardened_sqlcipher(&older, &key, SqlCipherHardening::live_cache()).unwrap();
+        let before_record: Vec<u8> = older
+            .query_row(
+                "SELECT record FROM cgka_groups WHERE id = ?1",
+                [group.id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(before_record.starts_with(b"MDKGR\0\x01"));
+        let before_ledger = applied_migrations_from_connection(&older);
+
+        let error = run(&mut older, &old_263)
+            .expect_err("a schema-263 binary must refuse a schema-264 binary-record database");
+        assert!(matches!(
+            error,
+            StorageError::UnsupportedSchemaVersion {
+                found,
+                latest_supported: 263,
+            } if found == MIGRATIONS.last().unwrap().version
+        ));
+
+        let after_record: Vec<u8> = older
+            .query_row(
+                "SELECT record FROM cgka_groups WHERE id = ?1",
+                [group.id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_record, before_record);
+        assert_eq!(applied_migrations_from_connection(&older), before_ledger);
+        older.close().unwrap();
+    }
+
+    #[test]
+    fn migration_0264_backfills_unreleased_post_confirmation_welcomes_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        run_through(&mut conn, 263).unwrap();
+
+        let pending_json = serde_json::json!({
+            "post_confirmation_welcomes_pending": true,
+            "post_confirmation_welcomes": [
+                { "id": [1, 2, 3, 4] },
+                { "id": [5, 6, 7, 8] }
+            ]
+        });
+        let released_json = serde_json::json!({
+            "post_confirmation_welcomes_pending": false,
+            "post_confirmation_welcomes": [
+                { "id": [9, 9, 9, 9] }
+            ]
+        });
+        conn.execute(
+            "INSERT INTO cgka_outbound_fanout (message_id, group_id, record) VALUES (?1, NULL, ?2)",
+            params![
+                &[0xaa_u8; 4][..],
+                serde_json::to_vec(&pending_json).unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cgka_outbound_fanout (message_id, group_id, record) VALUES (?1, NULL, ?2)",
+            params![
+                &[0xbb_u8; 4][..],
+                serde_json::to_vec(&released_json).unwrap()
+            ],
+        )
+        .unwrap();
+        // A corrupt row must not fail migration or block account open; per-group
+        // hydration quarantine owns corrupt artifact isolation.
+        conn.execute(
+            "INSERT INTO cgka_outbound_fanout (message_id, group_id, record) VALUES (?1, NULL, ?2)",
+            params![&[0xcc_u8; 4][..], &[0xff_u8][..]],
+        )
+        .unwrap();
+
+        run_through(&mut conn, 264).unwrap();
+
+        let indexed: Vec<(Vec<u8>, Vec<u8>)> = conn
+            .prepare(
+                "SELECT outbound_message_id, welcome_id
+                 FROM cgka_outbound_fanout_pending_welcomes
+                 ORDER BY outbound_message_id, welcome_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            indexed,
+            vec![
+                (vec![0xaa; 4], vec![1, 2, 3, 4]),
+                (vec![0xaa; 4], vec![5, 6, 7, 8]),
+            ]
+        );
+        let corrupt_row: Vec<u8> = conn
+            .query_row(
+                "SELECT record FROM cgka_outbound_fanout WHERE message_id = ?1",
+                params![&[0xcc_u8; 4][..]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(corrupt_row, vec![0xff]);
     }
 
     #[test]

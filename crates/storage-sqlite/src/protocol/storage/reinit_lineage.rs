@@ -167,8 +167,7 @@ pub(crate) fn has_reinitialized_state_tx(
     let Some(record) = record else {
         return Ok(false);
     };
-    Ok(crate::deserialize::<cgka_traits::Group>(&record)
-        .is_ok_and(|group| group.reinitialized.is_some()))
+    Ok(super::record_codec::decode_group(&record).is_ok_and(|group| group.reinitialized.is_some()))
 }
 
 /// `group_id`'s `ReInit` tombstone, without its secrets, while this device
@@ -190,7 +189,7 @@ pub(crate) fn reinit_tombstone_awaiting_successor_tx(
         .optional()
         .storage()?;
     Ok(record
-        .and_then(|record| crate::deserialize::<cgka_traits::Group>(&record).ok())
+        .and_then(|record| super::record_codec::decode_group(&record).ok())
         .and_then(|group| group.reinitialized)
         .map(cgka_traits::group::ReInitTombstone::without_secrets))
 }

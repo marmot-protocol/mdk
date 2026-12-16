@@ -5943,11 +5943,10 @@ fn late_member_projection_failure(invite: bool) {
     observer
         .execute_batch(&format!(
             "CREATE TRIGGER fail_ordinary_invite_projection BEFORE UPDATE ON cgka_groups
-         WHEN NEW.id = X'{}' AND json_array_length(json_extract(NEW.record, '$.members')) = {}
+         WHEN NEW.id = X'{}' AND NEW.record != OLD.record
           AND (SELECT COUNT(*) FROM cgka_messages WHERE group_id = NEW.id) = {}
          BEGIN SELECT RAISE(ABORT, 'ordinary-invite-projection-fault'); END;",
             hex::encode(group_id.as_slice()),
-            if invite { 3 } else { 1 },
             messages_before.len() + if invite { 4 } else { 2 },
         ))
         .unwrap();

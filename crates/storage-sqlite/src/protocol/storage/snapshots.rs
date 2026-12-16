@@ -412,14 +412,14 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(blob.starts_with(b"MDKS\0\x02"));
+        assert!(blob.starts_with(b"MDKS\0\x03"));
         assert!(
             blob.len() < 20_000,
             "raw message bytes must not expand back into a JSON number array: {}",
             blob.len()
         );
 
-        blob[4..6].copy_from_slice(&3_u16.to_be_bytes());
+        blob[4..6].copy_from_slice(&4_u16.to_be_bytes());
         store
             .lock()
             .unwrap()
@@ -435,7 +435,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("unsupported group snapshot version 3")
+                .contains("unsupported group snapshot version 4")
         );
         assert_eq!(store.get_group(&group.id).unwrap(), group);
         assert_eq!(store.get_message(&message.id).unwrap(), message);
@@ -759,7 +759,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(checkpoint_blob.starts_with(b"MDKS\0\x02"));
+        assert!(checkpoint_blob.starts_with(b"MDKS\0\x03"));
         // Exact retry is idempotent.
         store
             .create_group_state_checkpoint(&g1.id, &checkpoint)
