@@ -49,7 +49,7 @@ impl ModerationReportOutboxOutcome {
 pub struct ModerationReportOutboxEntry {
     /// Opaque local id, 32 lowercase hex characters.
     pub report_id: String,
-    /// One-way key of the report's target, reason and origin (64 hex characters).
+    /// One-way key of the report's target and reason (64 hex characters).
     pub dedupe_key: String,
     pub recipient_pubkey_hex: String,
     pub outcome: ModerationReportOutboxOutcome,

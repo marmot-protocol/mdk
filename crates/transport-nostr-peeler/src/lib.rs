@@ -26,7 +26,9 @@ pub use inbox_sealer::{
     AccountGiftWrap, NostrInboxSealer, WelcomePeelProvenance, pq_welcome_event_len,
     sealed_welcome_event_len,
 };
-pub use nip59::{MAX_GIFT_WRAP_POW_DIFFICULTY, gift_wrap_rumor, gift_wrap_rumor_with_pow};
+pub use nip59::{
+    MAX_GIFT_WRAP_POW_DIFFICULTY, fuzzed_rumor_timestamp, gift_wrap_rumor, gift_wrap_rumor_with_pow,
+};
 pub use peeler::NostrMlsPeeler;
 pub use pq_welcome::{
     MARMOT_PQ_WELCOME_AEAD_TAG_LEN, MARMOT_PQ_WELCOME_MIN_LEN_0X647A,

@@ -33,7 +33,7 @@ pub struct MarmotDeployment {
     pub profile_image_endpoint: Option<String>,
     /// Optional Open Ranking discovery tier for directory search.
     pub open_ranking: Option<OpenRankingProvider>,
-    /// NIP-32 namespace of the origin label on moderation reports. The
+    /// NIP-32 namespace of the report label on moderation reports. The
     /// operator's report parser matches it. Reporting refuses a destination
     /// while this is unset.
     pub moderation_label_namespace: Option<String>,
