@@ -2800,6 +2800,8 @@ pub(crate) fn add_group(
 
 /// Decide whether per-endpoint publish failures should abort an app-layer
 /// operation, gated on how the underlying MLS pending state resolved.
+/// Application sends check their own fanout's outcome first: the MLS
+/// resolution in this batch may belong to a different operation.
 ///
 /// A `PublishFailure` lands in `effects.failures` whenever an outbound message
 /// fails to reach the required acknowledgement count. On its own that is *not*

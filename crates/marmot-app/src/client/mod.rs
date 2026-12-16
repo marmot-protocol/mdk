@@ -6986,37 +6986,56 @@ impl AppClient {
         group_id: &GroupId,
         app_event_id: &str,
     ) -> Result<(), AppError> {
-        let mut retained = effects.clone();
-        retained
-            .failed_app_messages
-            .retain(|failed| failed.group_id != *group_id || failed.app_event_id != app_event_id);
-        self.retain_applied_effects(&retained);
-        // Every attempted application fanout lands in exactly one of the
-        // published, unresolved, or failed lists. A send in none of them was
-        // never fanned out: unsettled convergence or an in-flight publication
-        // made the engine queue it durably, and the queued-outbound drain
-        // publishes it later. An unrelated failure in the same batch is not
-        // evidence about that intent, so it must not retract the row.
-        let current_send_failed = effects
+        let is_current_send = |message_group: &GroupId, message_event: &str| {
+            message_group == group_id && message_event == app_event_id
+        };
+        let current_send_failure = effects
             .failed_app_messages
             .iter()
-            .any(|failed| failed.group_id == *group_id && failed.app_event_id == app_event_id);
-        let current_send_is_retained =
-            effects.published_app_messages.iter().any(|published| {
-                published.group_id == *group_id && published.app_event_id == app_event_id
-            }) || effects.unresolved_app_messages.iter().any(|unresolved| {
-                unresolved.group_id == *group_id && unresolved.app_event_id == app_event_id
-            }) || (!current_send_failed
-                && effects
-                    .queued
-                    .iter()
-                    .any(|queued| queued.group_id == *group_id));
-        if current_send_is_retained {
+            .find(|failed| is_current_send(&failed.group_id, &failed.app_event_id));
+        if current_send_failure.is_some() {
+            let mut retained = effects.clone();
+            retained
+                .failed_app_messages
+                .retain(|failed| !is_current_send(&failed.group_id, &failed.app_event_id));
+            self.retain_applied_effects(&retained);
+        } else {
+            self.retain_applied_effects(effects);
+        }
+
+        if effects
+            .published_app_messages
+            .iter()
+            .any(|published| is_current_send(&published.group_id, &published.app_event_id))
+            || effects
+                .unresolved_app_messages
+                .iter()
+                .any(|unresolved| is_current_send(&unresolved.group_id, &unresolved.app_event_id))
+        {
             return Ok(());
         }
-        let publish_err = match fail_if_publish_failed(effects) {
-            Ok(()) => return Ok(()),
-            Err(publish_err) => publish_err,
+        let publish_err = if let Some(failed) = current_send_failure {
+            // A folded commit's confirmation says nothing about this fanout.
+            // Classify the failure using this message's transport id alone.
+            effects
+                .failures
+                .iter()
+                .find(|failure| failure.message_id == failed.message_id)
+                .map_or_else(
+                    || AppError::Publish(failed.reason.clone()),
+                    |failure| publish_failure_error(std::slice::from_ref(failure)),
+                )
+        } else if effects
+            .queued
+            .iter()
+            .any(|queued| queued.group_id == *group_id)
+        {
+            return Ok(());
+        } else {
+            match fail_if_publish_failed(effects) {
+                Ok(()) => return Ok(()),
+                Err(publish_err) => publish_err,
+            }
         };
         // This send failed, but the aggregate batch can still contain a
         // successfully published sibling. Finalize and broadcast that sibling

@@ -21770,7 +21770,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
     let published_message_id = cgka_traits::MessageId::new(vec![0xcd; 32]);
     let failed_message_id = cgka_traits::MessageId::new(vec![0xee; 32]);
     let retention = AppMessageRetentionDecision::new(10, 0);
-    let effects = marmot_session::AccountDeviceEffects {
+    let mut effects = marmot_session::AccountDeviceEffects {
         published_app_messages: vec![marmot_session::PublishedApplicationMessage {
             publication_observation: None,
             authority: None,
@@ -21795,6 +21795,23 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
         ..Default::default()
     };
 
+    if matches!(
+        observation,
+        MixedPublishObservation::DirectSendCurrentFailed
+    ) {
+        effects.failures[0].no_usable_relay = true;
+        effects.failures.push(marmot_session::PublishFailure {
+            oversized: None,
+            no_usable_relay: false,
+            message_id: cgka_traits::MessageId::new(vec![0xcc; 32]),
+            reason: "folded commit missed some endpoints".to_owned(),
+        });
+        effects
+            .pending
+            .push(marmot_session::PendingResolution::Confirmed {
+                pending: cgka_traits::engine_state::PendingStateRef::new(7),
+            });
+    }
     let result = match observation {
         MixedPublishObservation::DirectSend => {
             let result = client
@@ -21809,7 +21826,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
             .observe_recovery_evidence_then_gate_send_publish(
                 &effects,
                 &group_id,
-                "failed-current-message",
+                failed_app_event_id,
             )
             .await
             .map(|()| SyncSummary::default()),
@@ -21829,6 +21846,14 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
             result.is_ok(),
             "an unrelated sibling failure must not fail the current delivered send"
         );
+    } else if matches!(
+        observation,
+        MixedPublishObservation::DirectSendCurrentFailed
+    ) {
+        assert!(
+            matches!(result, Err(AppError::NoUsableRelay)),
+            "the current send must report its own failure despite the folded confirmation: {result:?}"
+        );
     } else {
         assert!(
             result.is_err(),
@@ -21845,8 +21870,15 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
     );
     assert_eq!(
         broadcast_updates.len(),
-        2,
-        "the delivered and failed sibling updates must remain available once for runtime broadcast"
+        if matches!(
+            observation,
+            MixedPublishObservation::DirectSendCurrentFailed
+        ) {
+            1
+        } else {
+            2
+        },
+        "publish updates must be broadcast once, except the current send's retraction owned by its caller"
     );
     assert!(client.take_pending_projection_updates().is_empty());
     assert!(
@@ -21917,8 +21949,15 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
         .expect("failed sibling remains visible in the timeline");
     assert_eq!(
         failed_row.invalidation_status.as_deref(),
-        Some(crate::LOCAL_PUBLISH_FAILED_REASON),
-        "a terminally failed sibling must leave Sending without failing the delivered current send"
+        if matches!(
+            observation,
+            MixedPublishObservation::DirectSendCurrentFailed
+        ) {
+            None
+        } else {
+            Some(crate::LOCAL_PUBLISH_FAILED_REASON)
+        },
+        "the gate retracts failed siblings, while the caller retracts a failed current send"
     );
 }
 
