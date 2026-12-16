@@ -1010,10 +1010,6 @@ fn reset_command(home: &Path, confirm: bool) -> Result<CommandOutput, WnError> {
         marmot_app::NetworkPolicyKeyForget::NoKey | marmot_app::NetworkPolicyKeyForget::Removed => {
             None
         }
-        marmot_app::NetworkPolicyKeyForget::RemovalUnconfirmed => Some(
-            "the platform keyring did not confirm deleting the network policy key; it may remain"
-                .to_owned(),
-        ),
         marmot_app::NetworkPolicyKeyForget::StoreUnreadable(details) => Some(format!(
             "could not read the network policy store ({details}); a network policy key may remain in the platform keyring"
         )),

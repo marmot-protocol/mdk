@@ -377,12 +377,9 @@ impl AccountSecretStore for KeychainSecretStore {
 /// database, so the keyring holds a single long-lived secret per root rather
 /// than one entry per save.
 ///
-/// Every write and delete returns the backend's error. A read back after
-/// either checks only what this process sees. The pinned Android backend
-/// updates its in-memory `SharedPreferences` before writing them to disk and
-/// discards the disk write's result, so on Android a successful write or
-/// delete is not known to have reached storage, and nothing here can detect
-/// that it did not; see [`Self::confirms_persistence`].
+/// Every write and delete returns the backend's error, including Android's
+/// failed `SharedPreferences` disk commits. A read back after either checks
+/// only what this process sees.
 ///
 /// On Android each key lives in its own named keyring store, so in its own
 /// `SharedPreferences` file. The backend writes a process's whole cached copy
@@ -403,10 +400,6 @@ const NETWORK_POLICY_KEY_PREFIX: &str = "network-policy-key-v1:";
 /// What [`NetworkPolicyKeyStore::delete`] writes over a key before deleting
 /// it. Reads treat it as no key.
 const NETWORK_POLICY_KEY_TOMBSTONE: &str = "network-policy-key-deleted-v1";
-
-/// The vendor prefix of `android-native-keyring-store`, whose writes and
-/// deletes report success whether or not they reached disk.
-const UNCONFIRMED_PERSISTENCE_VENDOR: &str = "Android SharedPreferences/KeyStore";
 
 impl NetworkPolicyKeyStore {
     pub fn new(service_name: impl Into<String>) -> AccountHomeResult<Self> {
@@ -433,22 +426,8 @@ impl NetworkPolicyKeyStore {
         }
     }
 
-    /// Whether this keyring's backend reports a write or delete that did not
-    /// reach storage. False for the Android backend, which reports success
-    /// regardless; then only a later process loading the key confirms a write.
-    #[must_use]
-    pub fn confirms_persistence(&self) -> bool {
-        #[cfg(test)]
-        if let Some(process) = &self.process {
-            return process.confirms_persistence();
-        }
-        keyring_core::get_default_store()
-            .is_some_and(|store| !store.vendor().starts_with(UNCONFIRMED_PERSISTENCE_VENDOR))
-    }
-
     /// Write `key` under `key_id`, then read it back. A backend error fails
-    /// the write even when this process already reads the new value. The
-    /// read back is not proof of persistence; see the type's docs.
+    /// the write even when this process already reads the new value.
     pub fn write(&self, key_id: &str, key: &NetworkPolicyKey) -> AccountHomeResult<()> {
         Self::validate_key_id(key_id)?;
         let encoded = Zeroizing::new(format!(
@@ -610,50 +589,20 @@ mod tests {
 
     fn on(
         disk: &std::sync::Arc<crate::android_keyring_model::AndroidKeyringDisk>,
-        on_failure: crate::android_keyring_model::CommitFailure,
     ) -> NetworkPolicyKeyStore {
         NetworkPolicyKeyStore::with_process(
             "service",
-            crate::android_keyring_model::AndroidKeyringProcess::start(disk, on_failure),
+            crate::android_keyring_model::AndroidKeyringProcess::start(disk),
         )
     }
 
-    /// The pinned Android backend reports a write whose disk commit failed as
-    /// a success, and this process then reads the key back from memory.
-    /// Nothing here can see the failure, so the store must not claim the
-    /// write persisted; the next process does not load it.
+    /// A failed disk commit fails the write, even though this process already
+    /// reads the new key from memory.
     #[test]
-    fn the_pinned_android_backend_never_confirms_persistence() {
-        use crate::android_keyring_model::{AndroidKeyringDisk, CommitFailure};
+    fn a_failed_commit_fails_the_write_despite_an_in_memory_readback() {
+        use crate::android_keyring_model::AndroidKeyringDisk;
         let disk = AndroidKeyringDisk::new();
-        let keys = on(&disk, CommitFailure::Ignored);
-        let key = Zeroizing::new([3_u8; 32]);
-
-        disk.fail_commits_after(0);
-        keys.write("key-1", &key).unwrap();
-        assert_eq!(
-            keys.read("key-1").unwrap().unwrap().as_slice(),
-            key.as_slice(),
-            "the in-memory copy took the write"
-        );
-        assert!(!keys.confirms_persistence());
-        assert!(
-            on(&disk, CommitFailure::Ignored)
-                .read("key-1")
-                .unwrap()
-                .is_none(),
-            "a later process does not load it"
-        );
-        assert!(network_policy_key_store().confirms_persistence());
-    }
-
-    /// A backend that reports a failed disk commit fails the write, even
-    /// though this process already reads the new key from memory.
-    #[test]
-    fn a_reported_commit_failure_fails_the_write_despite_an_in_memory_readback() {
-        use crate::android_keyring_model::{AndroidKeyringDisk, CommitFailure};
-        let disk = AndroidKeyringDisk::new();
-        let keys = on(&disk, CommitFailure::Reported);
+        let keys = on(&disk);
         let key = Zeroizing::new([3_u8; 32]);
 
         disk.fail_commits_after(0);
@@ -663,23 +612,17 @@ mod tests {
             key.as_slice(),
             "the in-memory copy took the write"
         );
-        assert!(
-            on(&disk, CommitFailure::Reported)
-                .read("key-1")
-                .unwrap()
-                .is_none()
-        );
+        assert!(on(&disk).read("key-1").unwrap().is_none());
     }
 
-    /// With a backend that reports failed commits, a delete whose removal
-    /// commit failed leaves this process seeing no key while the disk keeps
-    /// it. A retry must still reach the disk instead of accepting the cached
-    /// absence, which the tombstone write ensures.
+    /// A delete whose removal commit failed leaves this process seeing no key
+    /// while the disk keeps it. A retry must still reach the disk instead of
+    /// accepting the cached absence, which the tombstone write ensures.
     #[test]
     fn a_delete_retry_after_a_failed_commit_still_reaches_the_disk() {
-        use crate::android_keyring_model::{AndroidKeyringDisk, CommitFailure};
+        use crate::android_keyring_model::AndroidKeyringDisk;
         let disk = AndroidKeyringDisk::new();
-        let keys = on(&disk, CommitFailure::Reported);
+        let keys = on(&disk);
         let key = Zeroizing::new([4_u8; 32]);
         keys.write("key-1", &key).unwrap();
 
@@ -695,12 +638,7 @@ mod tests {
 
         disk.heal();
         keys.delete("key-1").unwrap();
-        assert!(
-            on(&disk, CommitFailure::Reported)
-                .read("key-1")
-                .unwrap()
-                .is_none()
-        );
+        assert!(on(&disk).read("key-1").unwrap().is_none());
     }
 
     #[test]

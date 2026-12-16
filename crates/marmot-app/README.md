@@ -203,8 +203,7 @@ policy fail with `NetworkPolicyUnavailable`, and running the reset again finishe
 cannot be synced, the marker covers an interrupted process but not a system crash. The reset reports an unreadable store
 as `NetworkPolicyKeyForget::StoreUnreadable` after wiping the data, and a key the keyring refused to delete as
 `NetworkPolicyKeyForget::RemovalFailed`, also after wiping it: the key protects only credentials the wipe removed, and a
-reset stopped by a failing keyring would refuse the root on every retry. On Android, whose keyring backend never
-confirms that a deletion reached disk, a deleted key is reported as `NetworkPolicyKeyForget::RemovalUnconfirmed`.
+reset stopped by a failing keyring would refuse the root on every retry.
 
 Opening the shared store creates a missing root owner-only and leaves an existing root's mode as the host set it; the
 database and its sidecars are always owner-only.

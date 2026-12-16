@@ -7,8 +7,8 @@
 //! into memory the first time it opens it and from then on reads only that
 //! copy. An edit changes the copy first, then `commit()` writes the whole copy
 //! back to disk, replacing whatever other processes wrote to that file since
-//! this one loaded it. The pinned backend ignores `commit()`'s result, so a
-//! failed disk write still reports success; a patched backend returns it.
+//! this one loaded it. A failed disk write returns an error after the copy has
+//! already changed.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,21 +19,8 @@ use keyring_core::{Credential, CredentialStore, Entry, Error, Result};
 
 type Values = HashMap<String, Vec<u8>>;
 
-/// The vendor string of the pinned backend, which [`AndroidKeyringProcess`]
-/// reports in [`CommitFailure::Ignored`] mode.
-const PINNED_VENDOR: &str = "Android SharedPreferences/KeyStore, https://github.com/open-source-cooperative/android-native-keyring-store";
-
 /// The file of the default store, which the keyring opens at setup.
 const DEFAULT_FILE: &str = "keyring-default";
-
-/// What a backend does when the disk write of `commit()` fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommitFailure {
-    /// Report success, as the pinned backend does.
-    Ignored,
-    /// Return an error, as a backend that propagates `commit()` would.
-    Reported,
-}
 
 /// The `SharedPreferences` files every process shares, by file name.
 #[derive(Debug, Default)]
@@ -88,7 +75,6 @@ impl AndroidKeyringDisk {
 pub struct AndroidKeyringProcess {
     disk: Arc<AndroidKeyringDisk>,
     loaded: Mutex<HashMap<String, Arc<Mutex<Values>>>>,
-    on_failure: CommitFailure,
 }
 
 /// The process whose keyring code under test runs in, set by [`run_in`].
@@ -116,11 +102,10 @@ impl AndroidKeyringProcess {
     /// Start a process. Setting up the keyring opens the default store, so
     /// its file is loaded as it is now.
     #[must_use]
-    pub fn start(disk: &Arc<AndroidKeyringDisk>, on_failure: CommitFailure) -> Arc<Self> {
+    pub fn start(disk: &Arc<AndroidKeyringDisk>) -> Arc<Self> {
         let process = Arc::new(Self {
             disk: disk.clone(),
             loaded: Mutex::default(),
-            on_failure,
         });
         process.file(DEFAULT_FILE);
         process
@@ -135,12 +120,6 @@ impl AndroidKeyringProcess {
             process: self.clone(),
             file,
         })
-    }
-
-    /// Whether this backend reports a commit that did not reach disk.
-    #[must_use]
-    pub fn confirms_persistence(&self) -> bool {
-        self.on_failure == CommitFailure::Reported
     }
 
     fn file(&self, name: &str) -> Arc<Mutex<Values>> {
@@ -162,17 +141,11 @@ impl AndroidKeyringProcess {
             file: file.to_owned(),
             cache: self.file(file),
             disk: self.disk.clone(),
-            on_failure: self.on_failure,
         }))
     }
 
     fn vendor(&self) -> String {
-        match self.on_failure {
-            CommitFailure::Ignored => PINNED_VENDOR.to_owned(),
-            CommitFailure::Reported => {
-                "Android SharedPreferences model with reported commits".into()
-            }
-        }
+        "Android SharedPreferences model".into()
     }
 }
 
@@ -188,7 +161,6 @@ struct Cred {
     file: String,
     cache: Arc<Mutex<Values>>,
     disk: Arc<AndroidKeyringDisk>,
-    on_failure: CommitFailure,
 }
 
 impl Cred {
@@ -206,10 +178,7 @@ impl Cred {
             self.disk.files().insert(self.file.clone(), cache.clone());
             return Ok(());
         }
-        match self.on_failure {
-            CommitFailure::Ignored => Ok(()),
-            CommitFailure::Reported => Err(Error::PlatformFailure("commit failed".into())),
-        }
+        Err(Error::PlatformFailure("commit failed".into()))
     }
 }
 
