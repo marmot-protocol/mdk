@@ -775,14 +775,23 @@ fn plan_jpeg(
                 }
                 pos = seg_end;
             }
-            // APP14: keep only Adobe color-transform markers required for YCCK/CMYK decoding.
+            // APP14: keep only the canonical 12-byte Adobe color-transform marker
+            // required for YCCK/CMYK decoding, stripping any trailing bytes.
             0xEE => {
-                let mut prefix = [0_u8; 5];
+                let mut prefix = [0_u8; 12];
                 if payload_len >= 12
                     && read_exact_at(source, payload_start, &mut prefix)?
-                    && &prefix == b"Adobe"
+                    && &prefix[0..5] == b"Adobe"
                 {
-                    push_copy(&mut body_steps, seg_start, seg_end - seg_start);
+                    if payload_len == 12 {
+                        push_copy(&mut body_steps, seg_start, seg_end - seg_start);
+                    } else {
+                        let mut adobe = Vec::with_capacity(16);
+                        adobe.extend_from_slice(&[0xFF, 0xEE, 0x00, 0x0E]);
+                        adobe.extend_from_slice(&prefix);
+                        body_steps.push(PlanStep::Bytes(adobe));
+                        changed = true;
+                    }
                 } else {
                     changed = true;
                 }
@@ -1047,9 +1056,6 @@ fn plan_webp(
         let padded_end = data_end
             .checked_add(pad)
             .ok_or(SanitizeError::Malformed("WebP chunk offset overflow"))?;
-        if padded_end > riff_end && data_end != riff_end {
-            return Err(SanitizeError::Malformed("truncated WebP chunk padding"));
-        }
         let has_source_pad = padded_end <= riff_end;
         let chunk_copy_len = if has_source_pad {
             padded_end - pos
@@ -1071,13 +1077,14 @@ fn plan_webp(
             b"VP8 " | b"VP8L" => {
                 saw_image = true;
                 image_chunk_count = image_chunk_count.saturating_add(1);
-                push_copy(&mut body_steps, pos, chunk_copy_len);
-                body_len = body_len.saturating_add(chunk_copy_len);
-                if pad == 1 && !has_source_pad {
-                    body_steps.push(PlanStep::Bytes(vec![0]));
-                    body_len = body_len.saturating_add(1);
-                    changed = true;
-                }
+                push_webp_chunk(
+                    &mut body_steps,
+                    &mut body_len,
+                    &mut changed,
+                    pos,
+                    chunk_copy_len,
+                    pad == 1 && !has_source_pad,
+                );
                 saw_canonical_exif_at_end = false;
             }
             b"ICCP" => {
@@ -1085,13 +1092,14 @@ fn plan_webp(
                     changed = true;
                 } else {
                     saw_iccp = true;
-                    push_copy(&mut body_steps, pos, chunk_copy_len);
-                    body_len = body_len.saturating_add(chunk_copy_len);
-                    if pad == 1 && !has_source_pad {
-                        body_steps.push(PlanStep::Bytes(vec![0]));
-                        body_len = body_len.saturating_add(1);
-                        changed = true;
-                    }
+                    push_webp_chunk(
+                        &mut body_steps,
+                        &mut body_len,
+                        &mut changed,
+                        pos,
+                        chunk_copy_len,
+                        pad == 1 && !has_source_pad,
+                    );
                     saw_canonical_exif_at_end = false;
                 }
             }
@@ -1100,13 +1108,14 @@ fn plan_webp(
                     changed = true;
                 } else {
                     saw_alph = true;
-                    push_copy(&mut body_steps, pos, chunk_copy_len);
-                    body_len = body_len.saturating_add(chunk_copy_len);
-                    if pad == 1 && !has_source_pad {
-                        body_steps.push(PlanStep::Bytes(vec![0]));
-                        body_len = body_len.saturating_add(1);
-                        changed = true;
-                    }
+                    push_webp_chunk(
+                        &mut body_steps,
+                        &mut body_len,
+                        &mut changed,
+                        pos,
+                        chunk_copy_len,
+                        pad == 1 && !has_source_pad,
+                    );
                     saw_canonical_exif_at_end = false;
                 }
             }
@@ -1115,13 +1124,14 @@ fn plan_webp(
                     changed = true;
                 } else {
                     saw_anim = true;
-                    push_copy(&mut body_steps, pos, chunk_copy_len);
-                    body_len = body_len.saturating_add(chunk_copy_len);
-                    if pad == 1 && !has_source_pad {
-                        body_steps.push(PlanStep::Bytes(vec![0]));
-                        body_len = body_len.saturating_add(1);
-                        changed = true;
-                    }
+                    push_webp_chunk(
+                        &mut body_steps,
+                        &mut body_len,
+                        &mut changed,
+                        pos,
+                        chunk_copy_len,
+                        pad == 1 && !has_source_pad,
+                    );
                     saw_canonical_exif_at_end = false;
                 }
             }
@@ -1132,7 +1142,7 @@ fn plan_webp(
                 saw_image = true;
                 saw_anim = true;
                 let (frame_steps, frame_len, frame_changed) =
-                    plan_webp_anmf(source, pos, data_start, data_end, chunk_copy_len, cancelled)?;
+                    plan_webp_anmf(source, pos, data_start, data_end, cancelled)?;
                 if frame_changed {
                     changed = true;
                     for step in frame_steps {
@@ -1140,13 +1150,14 @@ fn plan_webp(
                     }
                     body_len = body_len.saturating_add(frame_len);
                 } else {
-                    push_copy(&mut body_steps, pos, chunk_copy_len);
-                    body_len = body_len.saturating_add(chunk_copy_len);
-                    if pad == 1 && !has_source_pad {
-                        body_steps.push(PlanStep::Bytes(vec![0]));
-                        body_len = body_len.saturating_add(1);
-                        changed = true;
-                    }
+                    push_webp_chunk(
+                        &mut body_steps,
+                        &mut body_len,
+                        &mut changed,
+                        pos,
+                        chunk_copy_len,
+                        pad == 1 && !has_source_pad,
+                    );
                 }
                 saw_canonical_exif_at_end = false;
             }
@@ -1275,12 +1286,28 @@ fn plan_webp(
     finish_plan(steps, changed, source_len)
 }
 
+fn push_webp_chunk(
+    steps: &mut Vec<PlanStep>,
+    total_len: &mut u64,
+    changed: &mut bool,
+    offset: u64,
+    copy_len: u64,
+    append_pad: bool,
+) {
+    push_copy(steps, offset, copy_len);
+    *total_len = total_len.saturating_add(copy_len);
+    if append_pad {
+        steps.push(PlanStep::Bytes(vec![0]));
+        *total_len = total_len.saturating_add(1);
+        *changed = true;
+    }
+}
+
 fn plan_webp_anmf(
     source: &mut impl RandomAccessSource,
     chunk_start: u64,
     data_start: u64,
     data_end: u64,
-    _chunk_copy_len: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<PlanStep>, u64, bool), SanitizeError> {
     let mut pos = data_start + 16;
@@ -1314,11 +1341,6 @@ fn plan_webp_anmf(
         let sub_padded_end = sub_data_end
             .checked_add(pad)
             .ok_or(SanitizeError::Malformed("WebP ANMF sub-chunk overflow"))?;
-        if sub_padded_end > data_end && sub_data_end != data_end {
-            return Err(SanitizeError::Malformed(
-                "truncated WebP ANMF sub-chunk padding",
-            ));
-        }
         let has_pad = sub_padded_end <= data_end;
         let copy_len = if has_pad {
             sub_padded_end - pos
@@ -1328,22 +1350,24 @@ fn plan_webp_anmf(
         match &fourcc {
             b"VP8 " | b"VP8L" => {
                 saw_frame_image = true;
-                push_copy(&mut sub_steps, pos, copy_len);
-                sub_len = sub_len.saturating_add(copy_len);
-                if pad == 1 && !has_pad {
-                    sub_steps.push(PlanStep::Bytes(vec![0]));
-                    sub_len = sub_len.saturating_add(1);
-                    sub_changed = true;
-                }
+                push_webp_chunk(
+                    &mut sub_steps,
+                    &mut sub_len,
+                    &mut sub_changed,
+                    pos,
+                    copy_len,
+                    pad == 1 && !has_pad,
+                );
             }
             b"ALPH" => {
-                push_copy(&mut sub_steps, pos, copy_len);
-                sub_len = sub_len.saturating_add(copy_len);
-                if pad == 1 && !has_pad {
-                    sub_steps.push(PlanStep::Bytes(vec![0]));
-                    sub_len = sub_len.saturating_add(1);
-                    sub_changed = true;
-                }
+                push_webp_chunk(
+                    &mut sub_steps,
+                    &mut sub_len,
+                    &mut sub_changed,
+                    pos,
+                    copy_len,
+                    pad == 1 && !has_pad,
+                );
             }
             _ => {
                 sub_changed = true;

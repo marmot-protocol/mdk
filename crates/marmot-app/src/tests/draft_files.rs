@@ -548,7 +548,7 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
             "alice",
             legacy.revision.clone(),
             vec!["legacy-photo".into()],
-            Some(url),
+            Some(url.clone()),
             Arc::new(crate::MediaFileTransferControl::default()),
         )
         .await
@@ -594,6 +594,42 @@ async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admis
             .draft
             .is_none()
     );
+
+    // 4. Saving an inline draft with a malformed JPEG preserves the user's text
+    // while upload staging still fails closed before any bytes leave the device.
+    let malformed = b"\xFF\xD8\xFF\xE1\x00\x10truncated".to_vec();
+    let saved_malformed = app
+        .save_message_draft(
+            "alice",
+            &group_hex,
+            "keep my typed text",
+            None,
+            vec![crate::MessageDraftAttachment {
+                id: "malformed-inline".into(),
+                file_name: "broken.jpg".into(),
+                media_type: "image/jpeg".into(),
+                plaintext: malformed.clone(),
+                dim: None,
+                thumbhash: None,
+                duration_seconds: None,
+                waveform_samples: vec![],
+            }],
+        )
+        .unwrap();
+    assert_eq!(saved_malformed.content, "keep my typed text");
+    assert_eq!(saved_malformed.media_attachments[0].plaintext, malformed);
+    let malformed_selected = app.selected_message_draft("alice", &group_hex).unwrap();
+    let upload_err = runtime
+        .upload_message_draft_attachments(
+            "alice",
+            malformed_selected.revision,
+            vec!["malformed-inline".into()],
+            Some(url),
+            Arc::new(crate::MediaFileTransferControl::default()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(upload_err, AppError::InvalidEncryptedMedia(_)));
 
     runtime.shutdown_and_close().await.unwrap();
     server.abort();

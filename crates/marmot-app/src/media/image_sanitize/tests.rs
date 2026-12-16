@@ -140,10 +140,13 @@ fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
     let icc_payload = b"ICC_PROFILE\0\x01\x01KeepThisIccProfile";
     jpeg.extend(jpeg_segment(0xE2, icc_payload));
     jpeg.extend(jpeg_segment(0xE2, b"MPF\0SecretEmbeddedPreview"));
-    // APP13 Photoshop/IPTC (must be dropped) and APP14 Adobe (must be preserved).
+    // APP13 Photoshop/IPTC (must be dropped) and APP14 Adobe (canonical 12 bytes
+    // preserved, any trailing bytes stripped).
     jpeg.extend(jpeg_segment(0xED, b"Photoshop 3.0\0SecretIptc"));
     let adobe_payload = b"Adobe\x00\x64\x00\x00\x00\x00\x01";
-    jpeg.extend(jpeg_segment(0xEE, adobe_payload));
+    let mut oversized_adobe = adobe_payload.to_vec();
+    oversized_adobe.extend_from_slice(b"SecretAdobeTail");
+    jpeg.extend(jpeg_segment(0xEE, &oversized_adobe));
     // COM comment (must be dropped).
     jpeg.extend(jpeg_segment(0xFE, b"SecretComment"));
     jpeg.extend_from_slice(&base[2..]);
@@ -160,6 +163,7 @@ fn jpeg_strips_exif_xmp_iptc_mpf_com_jfif_thumbnail_and_trailing_bytes() {
         b"SecretXmp",
         b"SecretEmbeddedPreview",
         b"SecretIptc",
+        b"SecretAdobeTail",
         b"SecretComment",
         b"TrailingMotionPhotoMp4Bytes",
         b"Exif\0\0",

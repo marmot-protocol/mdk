@@ -388,7 +388,7 @@ impl MarmotApp {
         validate_message_draft_inputs(&attachments)?;
         for input in &mut attachments {
             if let MessageDraftAttachmentInput::Inline(attachment) = input {
-                crate::media::sanitize_attachment_plaintext_in_place(&mut attachment.plaintext)?;
+                sanitize_draft_inline_attachment(&mut attachment.plaintext);
             }
         }
         let storage = self.draft_storage(account_ref)?;
@@ -549,7 +549,7 @@ impl MarmotApp {
         self.ensure_account_state(&account.label)?;
         validate_message_draft_attachments(&media_attachments)?;
         for attachment in &mut media_attachments {
-            crate::media::sanitize_attachment_plaintext_in_place(&mut attachment.plaintext)?;
+            sanitize_draft_inline_attachment(&mut attachment.plaintext);
         }
         let attachments = media_attachments
             .into_iter()
@@ -621,6 +621,17 @@ fn validate_message_draft_inputs(inputs: &[MessageDraftAttachmentInput]) -> Resu
         }
     }
     Ok(())
+}
+
+/// Strip metadata from valid inline draft images on save, while leaving a
+/// malformed container untouched so saving the user's draft text is not
+/// blocked; upload staging still fails closed before any bytes leave the device.
+fn sanitize_draft_inline_attachment(plaintext: &mut Vec<u8>) {
+    if let Ok(std::borrow::Cow::Owned(cleaned)) =
+        crate::media::image_sanitize::sanitize_attachment_bytes(plaintext)
+    {
+        *plaintext = cleaned;
+    }
 }
 
 fn validate_attachment_id<'a>(ids: &mut HashSet<&'a str>, id: &'a str) -> Result<(), AppError> {

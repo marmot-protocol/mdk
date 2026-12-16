@@ -511,7 +511,10 @@ impl MarmotApp {
                                 .map_err(|error| {
                                     crate::drafts::revision_error(error, &group_hex)
                                 })?;
-                            let hashes_match = plaintext_hashes.len() == request.attachments.len()
+                            let hashes_match = selected.content.trim() == request.content.trim()
+                                && selected.reply_to_message_id_hex == request.reply_to
+                                && draft_media_describes_refs(&selected, &request.attachments)
+                                && plaintext_hashes.len() == request.attachments.len()
                                 && (plaintext_hashes.iter().zip(&request.attachments).all(
                                     |(hash, reference)| {
                                         hex::decode(&reference.plaintext_sha256)
@@ -525,11 +528,7 @@ impl MarmotApp {
                                     &plaintext_hashes,
                                     &request.attachments,
                                 )?);
-                            if selected.content.trim() != request.content.trim()
-                                || selected.reply_to_message_id_hex != request.reply_to
-                                || !draft_media_describes_refs(&selected, &request.attachments)
-                                || !hashes_match
-                            {
+                            if !hashes_match {
                                 return Err(AppError::InvalidMessageDraft(
                                     "captured media must describe the draft selected for consumption".into(),
                                 ));
@@ -767,21 +766,14 @@ impl MarmotApp {
                     else {
                         return Ok(false);
                     };
-                    let mut raw_hash = Sha256::new();
-                    let mut raw_buf = zeroize::Zeroizing::new(vec![0_u8; 64 * 1024]);
-                    let mut offset = 0_u64;
-                    while offset < expected_len {
-                        let take = (expected_len - offset).min(raw_buf.len() as u64) as usize;
-                        let Ok(read) = reader.read_at(offset, &mut raw_buf[..take]) else {
-                            return Ok(false);
-                        };
-                        if read == 0 {
-                            return Ok(false);
-                        }
-                        raw_hash.update(&raw_buf[..read]);
-                        offset += read as u64;
-                    }
-                    if <[u8; 32]>::from(raw_hash.finalize()) != digest {
+                    let Ok(Some(raw_digest)) = crate::media::outgoing::media_reader_raw_sha256(
+                        &mut reader,
+                        expected_len,
+                        || Ok(()),
+                    ) else {
+                        return Ok(false);
+                    };
+                    if raw_digest != digest {
                         return Ok(false);
                     }
                     let mut src = crate::media::image_sanitize::MediaReaderSource::new(&mut reader);

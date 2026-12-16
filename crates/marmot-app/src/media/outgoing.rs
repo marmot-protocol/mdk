@@ -290,30 +290,35 @@ impl HostSource {
             })
     }
 
+    /// Returns `(raw_len, raw_plaintext_sha256_hex)` without sanitizing, used to
+    /// replay pre-upgrade (`v1`) media upload receipts.
+    pub(crate) fn raw_plaintext_digest(mut self) -> Result<(u64, String), AppError> {
+        let mut hash = Sha256::new();
+        let mut buffer = Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES]);
+        while self.read < self.len {
+            self.control.check()?;
+            let len = (self.len - self.read).min(buffer.len() as u64) as usize;
+            self.read_exact(&mut buffer[..len]).map_err(source_error)?;
+            hash.update(&buffer[..len]);
+        }
+        if !self.unchanged() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "media source changed during reading".into(),
+            ));
+        }
+        self.control.check()?;
+        Ok((self.len, hex::encode(hash.finalize())))
+    }
+
     /// Returns `(sanitized_len, sanitized_plaintext_sha256_hex)` so replay
     /// fingerprints match the sanitized attachment uploaded on the first attempt.
     pub(crate) fn plaintext_digest(mut self) -> Result<(u64, String), AppError> {
         let (plan, sanitized_len) = self.plan_sanitization()?;
-        let watch = self.watch()?;
-        let digest = match plan {
+        match plan {
             super::image_sanitize::SanitizePlan::NotImage
-            | super::image_sanitize::SanitizePlan::Unchanged { .. } => {
-                let mut hash = Sha256::new();
-                let mut buffer = Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES]);
-                while self.read < self.len {
-                    self.control.check()?;
-                    let len = (self.len - self.read).min(buffer.len() as u64) as usize;
-                    self.read_exact(&mut buffer[..len]).map_err(source_error)?;
-                    hash.update(&buffer[..len]);
-                }
-                if !self.unchanged() {
-                    return Err(AppError::InvalidEncryptedMedia(
-                        "media source changed during reading".into(),
-                    ));
-                }
-                hex::encode(hash.finalize())
-            }
+            | super::image_sanitize::SanitizePlan::Unchanged { .. } => self.raw_plaintext_digest(),
             plan @ super::image_sanitize::SanitizePlan::Rewritten { .. } => {
+                let watch = self.watch()?;
                 let control = self.control.clone();
                 let cancelled = || control.is_cancelled();
                 let mut file_source =
@@ -326,11 +331,10 @@ impl HostSource {
                         "media source changed during reading".into(),
                     ));
                 }
-                hex::encode(hash)
+                self.control.check()?;
+                Ok((sanitized_len, hex::encode(hash)))
             }
-        };
-        self.control.check()?;
-        Ok((sanitized_len, digest))
+        }
     }
 
     /// A second handle on the source, for checking it is unchanged while the
@@ -1128,6 +1132,31 @@ fn admit_send_body_at(
     }
 }
 
+/// Computes the raw SHA-256 of `len` bytes from `reader` using `read_at`
+/// without mutating its cursor. Returns `Ok(None)` on premature EOF.
+pub(crate) fn media_reader_raw_sha256<C: MediaCatalog>(
+    reader: &mut media_store::MediaReader<C>,
+    len: u64,
+    check: impl Fn() -> Result<(), AppError>,
+) -> Result<Option<[u8; 32]>, AppError> {
+    let mut hash = Sha256::new();
+    let mut buf = Zeroizing::new(vec![0_u8; FILE_TRANSFER_BUFFER_BYTES]);
+    let mut offset = 0_u64;
+    while offset < len {
+        check()?;
+        let take = (len - offset).min(buf.len() as u64) as usize;
+        let read = reader
+            .read_at(offset, &mut buf[..take])
+            .map_err(staging_error)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        hash.update(&buf[..read]);
+        offset += read as u64;
+    }
+    Ok(Some(hash.finalize().into()))
+}
+
 /// Stages each draft attachment `request` names as an upload, read from the
 /// copy the draft holds (inline bytes or its staged file), within the
 /// aggregate wire bound. The draft keeps its own copy until it is sent or
@@ -1236,24 +1265,9 @@ pub(crate) fn stage_draft_sources(
                     plan @ super::image_sanitize::SanitizePlan::Rewritten { .. } => {
                         // Pre-upgrade draft holding an unstripped raster image:
                         // verify the draft file's integrity before staging clean bytes.
-                        let mut raw_hash = Sha256::new();
-                        let mut raw_buf = Zeroizing::new(vec![0_u8; FILE_TRANSFER_BUFFER_BYTES]);
-                        let mut offset = 0_u64;
-                        while offset < len {
-                            control.check()?;
-                            let take = (len - offset).min(raw_buf.len() as u64) as usize;
-                            let read = reader
-                                .read_at(offset, &mut raw_buf[..take])
-                                .map_err(staging_error)?;
-                            if read == 0 {
-                                return Err(AppError::InvalidMessageDraft(
-                                    "draft attachment no longer matches its digest".into(),
-                                ));
-                            }
-                            raw_hash.update(&raw_buf[..read]);
-                            offset += read as u64;
-                        }
-                        if <[u8; 32]>::from(raw_hash.finalize()) != digest {
+                        if media_reader_raw_sha256(&mut reader, len, || control.check())?
+                            != Some(digest)
+                        {
                             return Err(AppError::InvalidMessageDraft(
                                 "draft attachment no longer matches its digest".into(),
                             ));
