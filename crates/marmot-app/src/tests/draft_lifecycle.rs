@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+
 use super::*;
 
 /// The window keeps only its latest snapshot, so a refresh queued before the
@@ -250,7 +252,7 @@ async fn attachment_draft_reply_validates_references_before_clearing() {
             value: format!("https://media.example/{}.bin", hex::encode([0x33_u8; 32])),
         }],
         ciphertext_sha256: hex::encode([0x33_u8; 32]),
-        plaintext_sha256: hex::encode([0x11_u8; 32]),
+        plaintext_sha256: hex::encode(Sha256::digest([1, 2, 3])),
         nonce_hex: hex::encode([0x22_u8; 12]),
         file_name: "a.png".into(),
         media_type: "image/png".into(),
