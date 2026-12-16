@@ -324,6 +324,7 @@ for name, source, config, expected, negative in cases:
         "java",
         "-XX:+UseParallelGC",
         "-Xmx2g",
+        f"-Djava.io.tmpdir={case}",
         "-Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.MemFPSet",
         "-jar",
         str(jar),

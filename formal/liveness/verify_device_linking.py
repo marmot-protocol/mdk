@@ -153,6 +153,7 @@ for name, source, config, expected, negative in cases:
     (case / 'DeviceLinking.tla').write_text(source)
     (case / 'DeviceLinking.cfg').write_text(config)
     command = ['java', '-XX:+UseParallelGC', '-Xmx2g',
+               f'-Djava.io.tmpdir={case}',
                '-Dtlc2.tool.fp.FPSet.impl=tlc2.tool.fp.MemFPSet', '-jar', str(jar),
                '-workers', '1', '-deadlock', '-lncheck', 'final',
                '-metadir', str(case / 'states'),
