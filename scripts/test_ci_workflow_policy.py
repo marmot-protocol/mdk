@@ -579,24 +579,21 @@ class MergeGatePolicyTests(unittest.TestCase):
             self.assertEqual(broken["tree_state"], "red")
             self.assertIn("unable to verify origin/tree-state", broken["tree_state_reason"])
 
-    def test_fast_team_gate_skips_heavy_compile_jobs_and_honors_ci_apple(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        jobs = workflow.split("\njobs:\n", 1)[1]
-        blocks = {
-            block.split(":\n", 1)[0]: block
-            for block in re.split(r"(?m)^  (?=[a-z0-9-]+:$)", jobs)
-            if ":\n" in block
-        }
-        for job_name in ("rust-wasm-check", "rust-android-check", "rust-clippy", "rust-test-build"):
-            with self.subTest(job=job_name):
-                self.assertIn("needs.changes.outputs.ci_mode != 'fast'", blocks[job_name])
-        # `ci:apple` must trigger both macOS jobs even when changed paths leave run_ios=false.
-        for job_name in ("ios-account-clippy", "marmotkit-native-host"):
-            with self.subTest(job=job_name):
+    def test_ci_mode_selects_checks_without_rust_caches(self):
+        blocks = _workflow_job_blocks(".github/workflows/ci.yml")
+        for job in ("rust-wasm-check", "rust-android-check", "rust-clippy", "rust-test-build"):
+            with self.subTest(job=job):
+                self.assertIn("needs.changes.outputs.ci_mode != 'fast'", blocks[job])
+        for job in ("rust-format", "rust-audit"):
+            with self.subTest(job=job):
+                self.assertIn("    needs: changes\n    if: needs.changes.outputs.ci_mode != 'warm'\n", blocks[job])
+        self.assertIn("    if: needs.changes.outputs.ci_mode == 'full'\n", blocks["tla-liveness"])
+        for job, mode in (("ios-account-clippy", "!= 'fast'"), ("marmotkit-native-host", "== 'full'")):
+            with self.subTest(job=job):
                 self.assertIn(
                     "needs.changes.outputs.apple_opt_in == 'true'\n"
-                    "      || (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_ios == 'true')",
-                    blocks[job_name],
+                    f"      || (needs.changes.outputs.ci_mode {mode} && needs.changes.outputs.run_ios == 'true')\n",
+                    blocks[job],
                 )
 
     def test_android_check_and_workflow_call_contracts(self):

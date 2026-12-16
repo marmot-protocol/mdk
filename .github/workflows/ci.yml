@@ -335,7 +335,8 @@ jobs:
 
   rust-format:
     name: Rust format
-    needs: signatures
+    needs: changes
+    if: needs.changes.outputs.ci_mode != 'warm'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -448,7 +449,8 @@ jobs:
 
   rust-audit:
     name: Rust audit
-    needs: signatures
+    needs: changes
+    if: needs.changes.outputs.ci_mode != 'warm'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -879,7 +881,7 @@ jobs:
     needs: changes
     if: >-
       needs.changes.outputs.apple_opt_in == 'true'
-      || (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_ios == 'true')
+      || (needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_ios == 'true')
     runs-on: macos-latest
     # The smoke took 6-9 minutes as a step of ios-account-clippy.
     timeout-minutes: 20
@@ -1835,7 +1837,7 @@ jobs:
   tla-liveness:
     name: TLA+ liveness and counterexample
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast'
+    if: needs.changes.outputs.ci_mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

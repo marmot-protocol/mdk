@@ -140,6 +140,20 @@ class CargoAuditCiPolicyTests(unittest.TestCase):
             fixture.write_text(workflow, encoding="utf-8")
             validate(fixture, AUDIT_CONFIG)
 
+    def test_rejects_altered_or_repeated_warm_exception(self) -> None:
+        guard = "    if: needs.changes.outputs.ci_mode != 'warm'\n"
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        for replacement in (guard.replace("warm", "fast"), guard + guard, guard + "      && false\n"):
+            with self.subTest(replacement=replacement):
+                self.assert_workflow_rejected(workflow.replace(guard, replacement), "must not have an if condition")
+
+    def test_rejects_condition_as_first_step_key(self) -> None:
+        self.assert_mutation_rejected(
+            "      - name: Audit Rust dependencies\n",
+            "      - if: false\n        name: Audit Rust dependencies\n",
+            "must not have an if condition",
+        )
+
     def test_rejects_job_level_condition(self) -> None:
         self.assert_mutation_rejected(
             "  rust-audit:\n",
