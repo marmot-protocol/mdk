@@ -48,6 +48,7 @@ use crate::runtime::account_worker::recovery_credits::{
 mod audit_rows;
 mod comparison;
 mod epoch_gap;
+mod held_frames_priority;
 mod inbox;
 
 const RELAY: &str = "wss://a.example";

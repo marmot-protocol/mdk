@@ -174,8 +174,10 @@ impl RunnerRoute {
 /// Routes the caller wants served first. Not `Debug`: it carries routes.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PriorityHints {
-    /// Groups whose live frames are held behind a fence. Each survey adds
-    /// every route of each group its own fences hold.
+    /// Groups with buffered live frames held behind a fence (or explicit
+    /// caller priority hints). Each survey adds every route of each group
+    /// with buffered live frames (`survey.held_frames`), keeping quiet
+    /// fenced routes (`survey.fenced`) in a separate tier.
     pub(crate) held: BTreeSet<TransportReconciliationRoute>,
     /// Groups with an open conversation window. Each survey adds the routes
     /// whose group has one open.
@@ -2367,24 +2369,25 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             return Err(exit);
         }
         let mut hints = self.hints.borrow().clone();
-        let mut wake_held = hints.held.clone();
-        wake_held.extend(std::mem::take(&mut survey.held_frames));
-        hints.held.append(&mut survey.fenced);
+        hints.held.extend(std::mem::take(&mut survey.held_frames));
         hints.window.append(&mut survey.window);
         // Under `WakeScope::HeldFramesOnly` (`CursorPersistence::Frozen`), fetch
         // only what live input actually waits on: routes of groups with a
         // buffered live frame held behind a fence (or explicit caller hints).
         // Never fall back to `survey.fenced` so quiet groups sharing a batched
         // live REQ's armed fence wait for an Advance process or explicit repair.
+        // Under `WakeScope::AllDebt`, `survey.fenced` stays separate from
+        // `hints.held` so active groups with buffered live frames run ahead of
+        // quiet fenced groups (`select::class`).
         match wake_scope {
             WakeScope::AllDebt => {}
             WakeScope::HeldFramesOnly => {
                 survey
                     .candidates
-                    .retain(|candidate| wake_held.contains(&candidate.key.route));
+                    .retain(|candidate| hints.held.contains(&candidate.key.route));
                 survey
                     .rechecks
-                    .retain(|candidate| wake_held.contains(&candidate.key.route));
+                    .retain(|candidate| hints.held.contains(&candidate.key.route));
             }
         }
         Ok(PreparedPick {
@@ -2438,7 +2441,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
         };
         for work in picked {
-            let fenced = hints.held.contains(&work.primary.key.route);
+            let fenced = work.fenced;
             let ctx = self.lane_context();
             let req = self.build_lane_request(work, fenced, None, lane_cancel.child_token());
             in_flight.insert(&req.meta);
@@ -2535,7 +2538,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 };
             }
         };
-        let fenced = hints.held.contains(&work.primary.key.route);
+        let fenced = work.fenced;
         let ctx = self.lane_context();
         let req = self.build_lane_request(work, fenced, pass.cloned(), self.cancel.child_token());
         let outcome = ctx.execute(req).await;
