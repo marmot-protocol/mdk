@@ -1,6 +1,6 @@
 services:
   setup:
-    image: busybox:1.37.0
+    image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
     volumes:
       - ./dev/data:/data
     command: >
@@ -12,7 +12,7 @@ services:
       "
 
   nostr-rs-relay:
-    image: scsibug/nostr-rs-relay:0.9.0
+    image: scsibug/nostr-rs-relay:0.9.0@sha256:03f54bfbffff80a50db62c9287913bd25a2dec08033b56d2122bc2550363d5c5
     platform: linux/amd64
     ports:
       - "127.0.0.1:28080:8080"
@@ -27,7 +27,7 @@ services:
         condition: service_completed_successfully
 
   strfry-nostr-relay:
-    image: dockurr/strfry:1.0.4
+    image: dockurr/strfry:1.0.4@sha256:df140472554e5a0b5bbe08ec417805d283098621833e44827d8018c98b74243d
     ports:
       - "127.0.0.1:27777:7777"
     volumes:
