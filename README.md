@@ -217,6 +217,45 @@ cross-platform matrix and conditional `bindings-profile.yml` under a serialized
 `ci.yml` only to refresh Rust dependency caches when `Cargo.lock`, a
 `Cargo.toml`, the toolchain pin, Cargo config or `ci.yml` changes.
 
+To test several signed PRs together, dispatch [Batch check](.github/workflows/ci-batch.yml)
+on `master`. Give it up to eight independent, ready PRs from this repository,
+in priority order. For example, `gh workflow run ci-batch.yml --ref master -f 'prs=42 57'`.
+It tests the combined tree first. On failure it splits the group, keeping
+earlier passing changes. A passing retry blocks the whole batch. If `master`
+or a PR head moves during the check, start a new run.
+
+Batch check runs Rust formatting, affected nextest suites and the simulator
+smoke when applicable. It can reuse passing commands from the last successful
+batch on `master` after verifying its attestation. The key covers the command,
+runner, tools, shared files, fixtures and Cargo dependencies. This assumes
+crates declare their dependencies and do not read unrelated crates' Rust
+sources during builds or tests. Use normal CI for stacked PRs, submodules,
+toolchain changes or changes to `.cargo/` or the `Justfile`.
+
+Download the `batch` artifact, even on a partial failure. `report.json` lists
+the pinned heads, changes to test files, checks run or reused, and refusals.
+For a failed check, apply its `repro-*.patch` to the recorded base in a
+disposable checkout and run the command in the report. Treat PR code as untrusted.
+To verify a passing subset, start with a clean checkout at the current
+`origin/master` and set `batch` to the absolute path of the downloaded folder:
+
+```bash
+(
+  set -euo pipefail
+  git fetch origin master
+  test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
+  gh attestation verify "$batch/report.json" -R marmot-protocol/mdk --deny-self-hosted-runners \
+    --source-ref refs/heads/master --source-digest "$(git rev-parse HEAD)" \
+    --signer-workflow marmot-protocol/mdk/.github/workflows/ci-batch.yml
+  echo "$(jq -er .sha256 "$batch/report.json")  $batch/batch.patch" | sha256sum --check
+  git apply --index "$batch/batch.patch"
+  test "$(git write-tree)" = "$(jq -er .tree "$batch/report.json")"
+)
+```
+
+Check that the PR heads still match. The workflow never pushes or merges.
+Review the combined patch and submit it through the usual signed PR process.
+
 Linux builds that run `prepare-build` and workspace test shards keep unused
 SDKs when the runner has at least 32 GiB free. Below that threshold they
 remove unused SDKs. The builds stop if less than 32 GiB remains after cleanup.
