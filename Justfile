@@ -647,7 +647,7 @@ campaign-toolchain-gate:
 # Prove the normal-build convergence policy pin (mdk#970). The broader test
 # matrix explicitly enables test-policy-overrides; this target must not.
 test-convergence-policy-pin:
-    cargo test -p cgka-engine --test convergence_policy_pin --locked
+    bash scripts/test_convergence_policy_pin.sh
 
 # Check that `cgka-engine` still compiles cleanly without default features
 # (classical-only build with `pq-ciphersuites-experimental` disabled).

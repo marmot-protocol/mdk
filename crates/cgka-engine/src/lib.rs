@@ -32,6 +32,14 @@
 //! - [`app_components`] - Marmot app-component state in `app_data_dictionary`.
 //! - [`commit_class`] - the one class that decides a Commit's authority and priority.
 
+// Packaging sets this requirement. Cargo can unify features from other crates,
+// and conformance builds can use the same optimization profile as shipping builds.
+#[cfg(feature = "test-policy-overrides")]
+const _: () = assert!(
+    option_env!("MDK_REQUIRE_PINNED_CONVERGENCE_POLICY").is_none(),
+    "shipping builds require the pinned convergence policy; remove cgka-engine/test-policy-overrides from the dependency graph"
+);
+
 mod account_devices_activation;
 pub mod account_identity_proof;
 pub mod app_components;

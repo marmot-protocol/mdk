@@ -48,6 +48,7 @@ def target_rustflags():
 with open(os.environ["BUILD_TEST_LOG"], "a") as log:
     log.write(json.dumps({"tool": name, "args": args,
         "strip": os.environ.get("CARGO_PROFILE_RELEASE_STRIP"),
+        "pinned_convergence": os.environ.get("MDK_REQUIRE_PINNED_CONVERGENCE_POLICY"),
         "target_dir": os.environ.get("CARGO_TARGET_DIR"),
         "macos_flags": os.environ.get("CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"),
         "rustflags": os.environ.get("RUSTFLAGS"),
@@ -156,6 +157,23 @@ class BuildPhases(unittest.TestCase):
 
     def commands(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_packaged_libraries_require_pinned_convergence(self):
+        phases = [
+            ("xcframework.sh", "generate"),
+            ("xcframework.sh", "native", TARGETS[0]),
+            ("xcframework-macos.sh", "native"),
+            ("kotlin-bindings.sh", "generate"),
+            ("kotlin-bindings.sh", "native"),
+        ]
+        self.env.pop("MDK_REQUIRE_PINNED_CONVERGENCE_POLICY", None)
+        for script, *args in phases:
+            with self.subTest(script=script, args=args):
+                self.log.unlink(missing_ok=True)
+                self.run_phase(script, *args, ANDROID_ABIS="arm64-v8a")
+                builds = [c for c in self.commands() if c["tool"] == "cargo" and c["args"][0] == "rustc"]
+                self.assertEqual(len(builds), 1, self.commands())
+                self.assertEqual(builds[0]["pinned_convergence"], "1")
 
     def test_app_performance_telemetry_switch_reaches_cargo(self):
         phases = [

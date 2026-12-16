@@ -651,7 +651,8 @@ Then smoke-test installed binaries from the release commit:
 
 ```sh
 install_root="$(mktemp -d)"
-cargo install --path crates/cli --locked --bins --root "$install_root" --force
+MDK_REQUIRE_PINNED_CONVERGENCE_POLICY=1 \
+  cargo install --path crates/cli --locked --bins --root "$install_root" --force
 "$install_root/bin/wn" --help
 "$install_root/bin/wnd" --help
 release_smoke_relay="${WN_RELEASE_SMOKE_RELAY:?set WN_RELEASE_SMOKE_RELAY to a disposable test relay}"
