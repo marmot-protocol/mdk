@@ -182,6 +182,13 @@ pub(crate) fn prepare_group_image_upload(
     media_type: &str,
 ) -> Result<PreparedGroupImageUpload, AppError> {
     let media_type = validate_group_image_input(plaintext, media_type)?;
+    let sanitized = super::image_sanitize::sanitize_image_bytes(plaintext)
+        .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?;
+    if sanitized.len() > MAX_GROUP_IMAGE_BYTES {
+        return Err(AppError::InvalidEncryptedMedia(format!(
+            "group image exceeds {MAX_GROUP_IMAGE_BYTES}-byte size limit"
+        )));
+    }
     let mut content_key = Zeroizing::new([0_u8; 32]);
     OsRng.fill_bytes(content_key.as_mut());
     let mut nonce = [0_u8; 12];
@@ -193,7 +200,7 @@ pub(crate) fn prepare_group_image_upload(
         .encrypt(
             Nonce::from_slice(&nonce),
             Payload {
-                msg: plaintext,
+                msg: sanitized.as_ref(),
                 aad: &aad,
             },
         )
@@ -504,5 +511,79 @@ mod tests {
         assert!(upload.await.unwrap_err().is_cancelled());
         release.notify_one();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn group_image_upload_strips_exif_xmp_and_comment_metadata_before_encryption() {
+        use chacha20poly1305::aead::{Aead, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+        // Build a valid 2x2 JPEG and inject EXIF (with GPS/camera strings + Orientation=1),
+        // XMP, a COM comment, and trailing bytes after EOI.
+        let mut base = Vec::new();
+        let img = image::DynamicImage::new_rgb8(2, 2);
+        img.write_to(
+            &mut std::io::Cursor::new(&mut base),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        assert_eq!(&base[..2], &[0xFF, 0xD8]);
+
+        let mut jpeg = vec![0xFF, 0xD8];
+        // Minimal EXIF APP1 with Orientation=1 + sensitive ASCII payload (GPS/device).
+        let mut exif =
+            b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0".to_vec();
+        exif.extend_from_slice(b"GPS:37.7749,-122.4194;Model:SecretPhone15");
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&exif);
+
+        // XMP APP1
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>SecretXmpAuthor</x:xmpmeta>";
+        jpeg.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(xmp);
+
+        // COM marker
+        let com = b"SecretJpegComment";
+        jpeg.extend_from_slice(&[0xFF, 0xFE]);
+        jpeg.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(com);
+
+        jpeg.extend_from_slice(&base[2..]);
+        jpeg.extend_from_slice(b"TrailingMotionPhotoSecret");
+
+        let prepared = prepare_group_image_upload(&jpeg, "image/jpeg").unwrap();
+        let key = hex::decode(&prepared.input.image_key_hex).unwrap();
+        let nonce = hex::decode(&prepared.input.image_nonce_hex).unwrap();
+        let aad = super::group_image_aad("image/jpeg");
+        let decrypted = ChaCha20Poly1305::new_from_slice(&key)
+            .unwrap()
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &prepared.encrypted_blob,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+
+        for secret in [
+            b"GPS:37.7749" as &[u8],
+            b"SecretPhone15",
+            b"SecretXmpAuthor",
+            b"SecretJpegComment",
+            b"TrailingMotionPhotoSecret",
+            b"Exif\0\0",
+        ] {
+            assert!(
+                !decrypted.windows(secret.len()).any(|w| w == secret),
+                "decrypted group image must not retain metadata {:?}",
+                String::from_utf8_lossy(secret)
+            );
+        }
+        let decoded = image::load_from_memory_with_format(&decrypted, image::ImageFormat::Jpeg)
+            .expect("sanitized group JPEG must remain valid and decodable");
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
     }
 }

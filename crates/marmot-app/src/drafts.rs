@@ -382,10 +382,15 @@ impl MarmotApp {
         expected: &MessageDraftRevision,
         content: &str,
         reply: Option<&str>,
-        attachments: Vec<MessageDraftAttachmentInput>,
+        mut attachments: Vec<MessageDraftAttachmentInput>,
         keep_unnamed: bool,
     ) -> Result<SelectedMessageDraft, AppError> {
         validate_message_draft_inputs(&attachments)?;
+        for input in &mut attachments {
+            if let MessageDraftAttachmentInput::Inline(attachment) = input {
+                crate::media::sanitize_attachment_plaintext_in_place(&mut attachment.plaintext)?;
+            }
+        }
         let storage = self.draft_storage(account_ref)?;
         let attachments = attachments.into_iter().map(Into::into).collect::<Vec<_>>();
         let group = expected.group_id_hex();
@@ -538,11 +543,14 @@ impl MarmotApp {
         group_id_hex: &str,
         content: &str,
         reply_to_message_id_hex: Option<&str>,
-        media_attachments: Vec<MessageDraftAttachment>,
+        mut media_attachments: Vec<MessageDraftAttachment>,
     ) -> Result<MessageDraft, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
         validate_message_draft_attachments(&media_attachments)?;
+        for attachment in &mut media_attachments {
+            crate::media::sanitize_attachment_plaintext_in_place(&mut attachment.plaintext)?;
+        }
         let attachments = media_attachments
             .into_iter()
             .map(Into::into)

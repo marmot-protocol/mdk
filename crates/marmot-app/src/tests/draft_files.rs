@@ -404,3 +404,197 @@ async fn staging_refuses_oversize_and_cancelled_copies_and_saves_release_files()
     assert_eq!(media_files(), 0, "the save unlinked the released file");
     runtime.shutdown_and_close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn draft_image_attachments_strip_exif_on_staging_upload_and_captured_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = open_app(dir.path());
+    let group = group_fixture(&app).await;
+    let group_hex = hex::encode(group.as_slice());
+    let runtime = MarmotAppRuntime::new(app.clone());
+
+    let jpeg =
+        crate::media::tests::test_jpeg_with_exif_secret(1, b"GPS:37.7749,-122.4194;DraftCam\0");
+    let expected_clean = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
+        .unwrap()
+        .into_owned();
+    let source_dir = tempfile::tempdir().unwrap();
+    let path = source_dir.path().join("photo.jpg");
+    std::fs::write(&path, &jpeg).unwrap();
+
+    // 1. New file-backed draft strips EXIF on ingress, uploads cleanly, and
+    // matches `submit_prepared_media_snapshot` draft consumption.
+    let started = app.selected_message_draft("alice", &group_hex).unwrap();
+    let staged = runtime
+        .stage_message_draft_attachment_file(
+            "alice",
+            started.revision,
+            crate::MessageDraftAttachmentFileRequest {
+                id: "photo".into(),
+                source_path: path.to_string_lossy().into_owned(),
+                expected_size: Some(jpeg.len() as u64),
+                file_name: "photo.jpg".into(),
+                media_type: "image/jpeg".into(),
+                dim: Some("4x3".into()),
+                thumbhash: None,
+                duration_seconds: None,
+                waveform_samples: vec![],
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+        )
+        .await
+        .unwrap();
+    let read_back = runtime
+        .read_message_draft_attachment(
+            "alice",
+            staged.revision.clone(),
+            "photo".into(),
+            0,
+            expected_clean.len() + 64,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_back.as_slice(), expected_clean.as_slice());
+
+    let (url, puts, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
+    let uploaded = runtime
+        .upload_message_draft_attachments(
+            "alice",
+            staged.revision.clone(),
+            vec!["photo".into()],
+            Some(url.clone()),
+            Arc::new(crate::MediaFileTransferControl::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let refs: Vec<_> = uploaded
+        .attachments
+        .into_iter()
+        .map(|a| a.reference)
+        .collect();
+    assert_eq!(
+        refs[0].plaintext_sha256,
+        hex::encode(Sha256::digest(&expected_clean))
+    );
+    runtime
+        .submit_prepared_media_snapshot(
+            "alice",
+            &group,
+            refs,
+            None,
+            "draft-photo-token".into(),
+            Some(staged.revision),
+        )
+        .await
+        .unwrap();
+    assert!(
+        app.selected_message_draft("alice", &group_hex)
+            .unwrap()
+            .draft
+            .is_none()
+    );
+
+    // 2. Inline draft save strips EXIF immediately on ingress.
+    let inline = app
+        .save_message_draft(
+            "alice",
+            &group_hex,
+            "inline",
+            None,
+            vec![crate::MessageDraftAttachment {
+                id: "inline-photo".into(),
+                file_name: "photo.jpg".into(),
+                media_type: "image/jpeg".into(),
+                plaintext: jpeg.clone(),
+                dim: Some("4x3".into()),
+                thumbhash: None,
+                duration_seconds: None,
+                waveform_samples: vec![],
+            }],
+        )
+        .unwrap();
+    assert_eq!(inline.media_attachments[0].plaintext, expected_clean);
+
+    // 3. Simulated pre-upgrade draft (raw EXIF JPEG persisted directly in
+    // SQLite) is still stripped on upload AND accepted by captured-media
+    // consumption while rejecting forged digests.
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .save_message_draft(
+            &group_hex,
+            "pre-upgrade",
+            None,
+            &[storage_sqlite::StoredMessageDraftAttachment {
+                id: "legacy-photo".into(),
+                file_name: "photo.jpg".into(),
+                media_type: "image/jpeg".into(),
+                plaintext: jpeg,
+                dim: Some("4x3".into()),
+                thumbhash: None,
+                duration_seconds: None,
+                waveform_samples: vec![],
+            }],
+        )
+        .unwrap();
+    let legacy = app.selected_message_draft("alice", &group_hex).unwrap();
+    let legacy_uploaded = runtime
+        .upload_message_draft_attachments(
+            "alice",
+            legacy.revision.clone(),
+            vec!["legacy-photo".into()],
+            Some(url),
+            Arc::new(crate::MediaFileTransferControl::default()),
+        )
+        .await
+        .unwrap();
+    let legacy_refs: Vec<_> = legacy_uploaded
+        .attachments
+        .into_iter()
+        .map(|a| a.reference)
+        .collect();
+    assert_eq!(
+        legacy_refs[0].plaintext_sha256,
+        hex::encode(Sha256::digest(&expected_clean))
+    );
+    let mut forged = legacy_refs.clone();
+    forged[0].plaintext_sha256 = hex::encode(Sha256::digest(b"forged"));
+    assert!(matches!(
+        runtime
+            .submit_prepared_media_snapshot(
+                "alice",
+                &group,
+                forged,
+                Some("pre-upgrade".into()),
+                "legacy-forged".into(),
+                Some(legacy.revision.clone()),
+            )
+            .await,
+        Err(AppError::InvalidMessageDraft(_))
+    ));
+    runtime
+        .submit_prepared_media_snapshot(
+            "alice",
+            &group,
+            legacy_refs,
+            Some("pre-upgrade".into()),
+            "legacy-ok".into(),
+            Some(legacy.revision),
+        )
+        .await
+        .unwrap();
+    assert!(
+        app.selected_message_draft("alice", &group_hex)
+            .unwrap()
+            .draft
+            .is_none()
+    );
+
+    runtime.shutdown_and_close().await.unwrap();
+    server.abort();
+}

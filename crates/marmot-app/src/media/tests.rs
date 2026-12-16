@@ -1462,10 +1462,10 @@ async fn profile_image_upload_rejects_mismatched_raster_bytes_before_network() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_uses_media_extension_and_accepts_test_loopback_policy() {
-    let png_header = b"\x89PNG\r\n\x1a\n";
+    let png = test_png_bytes(1, 1);
     let server = spawn_http_response(http_json_response("{}"));
     let url = upload_profile_image_with_policy(
-        png_header,
+        &png,
         " IMAGE/PNG ; charset=binary",
         &server,
         &signing_keys(),
@@ -1480,22 +1480,330 @@ async fn profile_image_upload_uses_media_extension_and_accepts_test_loopback_pol
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_image_upload_rejects_cross_site_descriptor_url() {
-    let png_header = b"\x89PNG\r\n\x1a\n";
-    let hash = hex::encode(Sha256::digest(png_header));
+    let png = test_png_bytes(1, 1);
+    let hash = hex::encode(Sha256::digest(&png));
     let descriptor = serde_json::json!({
         "url": format!("https://attacker.example/{hash}.png"),
         "sha256": hash,
     });
     let server = spawn_http_response(http_json_response(&descriptor.to_string()));
-    let error =
-        upload_profile_image_with_policy(png_header, "image/png", &server, &signing_keys(), true)
-            .await
-            .unwrap_err();
+    let error = upload_profile_image_with_policy(&png, "image/png", &server, &signing_keys(), true)
+        .await
+        .unwrap_err();
 
     assert!(
         error.to_string().contains("unsafe upload descriptor host"),
         "unexpected error: {error}"
     );
+}
+
+fn test_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let img = image::DynamicImage::new_rgb8(width, height);
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+pub(crate) fn test_jpeg_with_exif_secret(orientation: u8, secret: &[u8]) -> Vec<u8> {
+    let img = image::DynamicImage::new_rgb8(4, 3);
+    let mut base = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut base, image::ImageFormat::Jpeg).unwrap();
+    let base = base.into_inner();
+    let mut out = vec![0xFF, 0xD8];
+    // Big-endian TIFF IFD0 with Orientation + trailing secret ASCII tag payload.
+    let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x02".to_vec();
+    exif.extend_from_slice(&[
+        0x01,
+        0x12,
+        0x00,
+        0x03,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0x00,
+        orientation,
+        0x00,
+        0x00,
+    ]);
+    exif.extend_from_slice(&[0x01, 0x0F, 0x00, 0x02]);
+    exif.extend_from_slice(&(secret.len() as u32).to_be_bytes());
+    exif.extend_from_slice(&38_u32.to_be_bytes());
+    exif.extend_from_slice(&0_u32.to_be_bytes());
+    exif.extend_from_slice(secret);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&exif);
+    let com = b"SecretJpegComment";
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    out.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(com);
+    out.extend_from_slice(&base[2..]);
+    out.extend_from_slice(b"TrailingMotionSecret");
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_image_upload_strips_exif_metadata_and_rejects_malformed_containers() {
+    use image::ImageDecoder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Truncated PNG must be rejected before any network call.
+    let err = upload_profile_image(
+        b"\x89PNG\r\n\x1a\n",
+        "image/png",
+        "https://blossom.example",
+        &signing_keys(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("profile image is invalid"),
+        "unexpected error: {err}"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let capture = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap();
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[header_end..header_end + content_len].to_vec();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        body
+    });
+
+    let jpeg = test_jpeg_with_exif_secret(6, b"GPS:37.7749,-122.4194;ProfileCam\0");
+    let url = upload_profile_image_with_policy(&jpeg, "image/jpeg", &server, &signing_keys(), true)
+        .await
+        .expect("EXIF-bearing profile JPEG should upload after stripping");
+    let uploaded = capture.await.unwrap();
+
+    for secret in [
+        b"GPS:37.7749" as &[u8],
+        b"ProfileCam",
+        b"SecretJpegComment",
+        b"TrailingMotionSecret",
+    ] {
+        assert!(!uploaded.windows(secret.len()).any(|w| w == secret));
+    }
+    assert!(url.contains(&hex::encode(Sha256::digest(&uploaded))));
+    let mut decoder =
+        image::ImageReader::with_format(std::io::Cursor::new(&uploaded), image::ImageFormat::Jpeg)
+            .into_decoder()
+            .unwrap();
+    assert_eq!(
+        decoder.orientation().unwrap(),
+        image::metadata::Orientation::Rotate90
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_encrypted_media_strips_exif_from_images_and_rejects_malformed_images() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let allowed = [BLOSSOM_LOCATOR_KIND_V1.to_owned()];
+    let secret = media_secret();
+
+    // Malformed JPEG fails closed before any network call.
+    let bad_request = MediaUploadRequest {
+        attachments: vec![MediaUploadAttachmentRequest {
+            file_name: "broken.jpg".into(),
+            media_type: "image/jpeg".into(),
+            plaintext: b"\xFF\xD8\xFF\xE1\x00\x10short".to_vec(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send: false,
+        blossom_server: Some("http://127.0.0.1:9".into()),
+        message_tags: Vec::new(),
+    };
+    assert!(
+        upload_encrypted_media(
+            bad_request,
+            7,
+            &secret,
+            operation_policy(EncryptedMediaVersion::V2, &[], &allowed, true),
+            &BlossomHttpTransport::new(true),
+        )
+        .await
+        .is_err()
+    );
+
+    // Upload one EXIF-bearing JPEG (even declared as application/octet-stream)
+    // and one plain non-raster payload, then download and verify both.
+    let blobs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        Vec<u8>,
+    >::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_blobs = blobs.clone();
+    let server_base = server_url.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let first_line = headers.lines().next().unwrap_or_default().to_owned();
+            if first_line.starts_with("PUT ") {
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let body = buf[header_end..header_end + content_len].to_vec();
+                let hash = hex::encode(Sha256::digest(&body));
+                server_blobs.lock().unwrap().insert(hash.clone(), body);
+                let desc = serde_json::json!({
+                    "url": format!("{server_base}/{hash}.bin"),
+                    "sha256": hash,
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{desc}",
+                    desc.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            } else if first_line.starts_with("GET ") {
+                let path = first_line.split_whitespace().nth(1).unwrap_or_default();
+                let hash = path
+                    .trim_start_matches('/')
+                    .strip_suffix(".bin")
+                    .unwrap_or_default();
+                let body = server_blobs.lock().unwrap().get(hash).cloned().unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        }
+    });
+
+    let jpeg = test_jpeg_with_exif_secret(1, b"GPS:48.8566,2.3522;ChatCam\0");
+    let raw_doc = b"%PDF-1.7\nhello world".to_vec();
+    let upload = upload_encrypted_media(
+        MediaUploadRequest {
+            attachments: vec![
+                MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "application/octet-stream".into(),
+                    plaintext: jpeg.clone(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                },
+                MediaUploadAttachmentRequest {
+                    file_name: "doc.pdf".into(),
+                    media_type: "application/pdf".into(),
+                    plaintext: raw_doc.clone(),
+                    dim: None,
+                    thumbhash: None,
+                },
+            ],
+            caption: None,
+            send: false,
+            blossom_server: Some(server_url),
+            message_tags: Vec::new(),
+        },
+        7,
+        &secret,
+        operation_policy(EncryptedMediaVersion::V2, &[], &allowed, true),
+        &BlossomHttpTransport::new(true),
+    )
+    .await
+    .unwrap();
+
+    let downloaded_jpeg = download_encrypted_media(
+        upload.attachments[0].reference.clone(),
+        &secret,
+        &[],
+        &allowed,
+        true,
+    )
+    .await
+    .unwrap();
+    for secret_bytes in [
+        b"GPS:48.8566" as &[u8],
+        b"ChatCam",
+        b"SecretJpegComment",
+        b"TrailingMotionSecret",
+        b"Exif\0\0",
+    ] {
+        assert!(
+            !downloaded_jpeg
+                .plaintext
+                .windows(secret_bytes.len())
+                .any(|w| w == secret_bytes)
+        );
+    }
+    assert_eq!(
+        upload.attachments[0].reference.plaintext_sha256,
+        hex::encode(Sha256::digest(&downloaded_jpeg.plaintext))
+    );
+    let decoded =
+        image::load_from_memory_with_format(&downloaded_jpeg.plaintext, image::ImageFormat::Jpeg)
+            .unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (4, 3));
+
+    let downloaded_doc = download_encrypted_media(
+        upload.attachments[1].reference.clone(),
+        &secret,
+        &[],
+        &allowed,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(downloaded_doc.plaintext, raw_doc);
+    server.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

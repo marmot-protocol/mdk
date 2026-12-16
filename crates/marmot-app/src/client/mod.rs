@@ -501,7 +501,7 @@ impl EncryptedMediaUploadHttp {
                 )
                 .await?
             }
-            crate::media::file_transfer::MediaUploadPayload::Bytes(request) => {
+            crate::media::file_transfer::MediaUploadPayload::Bytes(mut request) => {
                 crate::media::validate_media_upload_batch(&request.attachments)?;
                 let (stage, stage_cancel) = (staging.clone(), cancel.clone());
                 let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -514,20 +514,31 @@ impl EncryptedMediaUploadHttp {
                                 result_tx.send((request, reserved, Err(AppError::TransportClosed)));
                             return;
                         }
-                        let staged = request.attachments.iter().try_for_each(|attachment| {
-                            let len = attachment.plaintext.len() as u64;
-                            stage
-                                .stage(reserved.tokens_mut(), len, |media, target| {
-                                    crate::media::outgoing::stage_body(
-                                        media,
-                                        target,
-                                        &mut std::io::Cursor::new(&attachment.plaintext),
-                                        len,
-                                        &|| stage_cancel.is_cancelled(),
-                                    )
-                                })
-                                .map(|_| ())
-                        });
+                        let staged = (|| -> Result<(), AppError> {
+                            for attachment in &mut request.attachments {
+                                if stage_cancel.is_cancelled() {
+                                    return Err(AppError::TransportClosed);
+                                }
+                                crate::media::sanitize_attachment_plaintext_in_place(
+                                    &mut attachment.plaintext,
+                                )?;
+                            }
+                            crate::media::validate_media_upload_batch(&request.attachments)?;
+                            request.attachments.iter().try_for_each(|attachment| {
+                                let len = attachment.plaintext.len() as u64;
+                                stage
+                                    .stage(reserved.tokens_mut(), len, |media, target| {
+                                        crate::media::outgoing::stage_body(
+                                            media,
+                                            target,
+                                            &mut std::io::Cursor::new(&attachment.plaintext),
+                                            len,
+                                            &|| stage_cancel.is_cancelled(),
+                                        )
+                                    })
+                                    .map(|_| ())
+                            })
+                        })();
                         if let Err((_, mut rejected, _)) =
                             result_tx.send((request, reserved, staged))
                         {
@@ -597,12 +608,12 @@ fn stage_file_sources(
     let mut sources = Vec::with_capacity(attachments.len());
     for (attachment, descriptor) in attachments.into_iter().zip(descriptors) {
         control.check()?;
-        let source = crate::media::outgoing::HostSource::open(
+        let mut source = crate::media::outgoing::HostSource::open(
             std::path::Path::new(&attachment.source_path),
             attachment.expected_size,
             control.clone(),
         )?;
-        let len = source.len();
+        let (plan, len) = source.plan_sanitization()?;
         total = total
             .checked_add(len + MEDIA_AEAD_TAG_BYTES)
             .filter(|total| *total <= MAX_FILE_MEDIA_CIPHERTEXT_BYTES)
@@ -610,7 +621,7 @@ fn stage_file_sources(
                 AppError::InvalidEncryptedMedia("file attachments exceed transfer bound".into())
             })?;
         let (file, digest) = staging.stage(tokens, len, |media, target| {
-            crate::media::outgoing::stage_host_source(media, target, source)
+            crate::media::outgoing::stage_host_source_with_plan(media, target, source, plan)
         })?;
         sources.push(descriptor.staged(file, len, digest));
     }

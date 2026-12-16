@@ -5,7 +5,7 @@
 //! store call here runs on the blocking pool.
 use std::sync::Arc;
 
-use media_store::{Category, StageOutcome};
+use media_store::StageOutcome;
 use storage_sqlite::{
     MessageDraftAttachmentFileMeta, MessageDraftAttachmentRead, MessageDraftStageRefusal,
 };
@@ -181,7 +181,7 @@ impl MarmotAppRuntime {
                 request.expected_size,
                 control.clone(),
             )?;
-            let len = source.len();
+            let (plan, len) = source.plan_sanitization()?;
             if len > MAX_MESSAGE_DRAFT_ATTACHMENT_FILE_BYTES {
                 return Err(blob_limit());
             }
@@ -214,16 +214,7 @@ impl MarmotAppRuntime {
                 control: &control,
                 refused: std::cell::Cell::new(None),
             };
-            let outcome = media
-                .stage(
-                    &checked,
-                    Category::Retained,
-                    &mut source,
-                    len,
-                    crate::unix_now_seconds(),
-                    &|| control.is_cancelled(),
-                )
-                .map_err(crate::media::outgoing::staging_error)?;
+            let outcome = source.stage_into_with_plan(&media, &checked, plan)?;
             if outcome == StageOutcome::Superseded {
                 return Err(checked
                     .refused

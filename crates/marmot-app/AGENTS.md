@@ -842,7 +842,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   The retired agent text stream component (`0x8006`) has no typed projection: `CARRIED_OPAQUE_COMPONENTS` reads it
   from MLS into `AppGroupRecord::unknown_components`, so a group that requires it keeps it in its record.
 - Keep encrypted-media DTOs, exporter labels, and Blossom upload/download helpers in the `src/media/` module
-  (`blossom.rs`, `crypto.rs`, `group_image.rs`, `host_safety.rs`, `avatar.rs` for downloaded avatar admission).
+  (`blossom.rs`, `crypto.rs`, `group_image.rs`, `host_safety.rs`, `avatar.rs` for downloaded avatar admission,
+  `image_sanitize.rs` for lossless outbound EXIF/XMP/IPTC/comment/trailing container metadata stripping across JPEG,
+  PNG/APNG, WebP, and GIF uploads and composer drafts, preserving only canonical non-default `Orientation` `2..=8` and
+  failing closed on malformed supported image containers).
   Blossom HTTP clients are shared per transport and timeout profile (`SharedMediaClients`) and dial only through
   `VettedMediaResolver`, which serves the transport's vetted, port-free address sets (its own resolver answers a
   miss) and vets every address it returns; IP-literal hosts are vetted before a client is handed out. An account's

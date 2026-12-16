@@ -97,7 +97,11 @@ impl MediaSendSources {
         match self {
             Self::Bytes(request) => {
                 for attachment in request.attachments {
-                    fingerprint.update(hex::encode(Sha256::digest(&attachment.plaintext)));
+                    let sanitized = crate::media::image_sanitize::sanitize_attachment_bytes(
+                        &attachment.plaintext,
+                    )
+                    .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?;
+                    fingerprint.update(hex::encode(Sha256::digest(sanitized.as_ref())));
                 }
             }
             Self::Files(request, control) => {
@@ -108,13 +112,14 @@ impl MediaSendSources {
                         attachment.expected_size,
                         control.clone(),
                     )?;
-                    total += source.len() + MEDIA_AEAD_TAG_BYTES;
+                    let (len, digest) = source.plaintext_digest()?;
+                    total += len + MEDIA_AEAD_TAG_BYTES;
                     if total > MAX_FILE_MEDIA_CIPHERTEXT_BYTES {
                         return Err(AppError::InvalidEncryptedMedia(
                             "file attachments exceed transfer bound".into(),
                         ));
                     }
-                    fingerprint.update(source.plaintext_digest()?);
+                    fingerprint.update(digest);
                 }
             }
         }

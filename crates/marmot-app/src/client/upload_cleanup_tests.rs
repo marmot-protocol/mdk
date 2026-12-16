@@ -2710,3 +2710,127 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
         runtime.shutdown_and_close().await.unwrap();
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("exif token retry", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let (url, puts, server) = upload_endpoint().await;
+    let jpeg =
+        crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:40.7128,-74.0060;RetryCam\0");
+    let expected_clean = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
+        .unwrap()
+        .into_owned();
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("photo.jpg");
+    std::fs::write(&file_path, &jpeg).unwrap();
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    let first = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: jpeg.clone(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            "exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        first.0.attachments[0].reference.plaintext_sha256,
+        hex::encode(Sha256::digest(&expected_clean))
+    );
+
+    // Retry via file-backed API with the original unstripped JPEG matches the
+    // saved receipt without issuing another PUT.
+    let replay = runtime
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            crate::MediaFileUploadRequest {
+                attachments: vec![crate::MediaFileUploadAttachmentRequest {
+                    source_path: file_path.to_string_lossy().into_owned(),
+                    expected_size: Some(jpeg.len() as u64),
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url.clone()),
+                message_tags: Vec::new(),
+            },
+            Arc::new(crate::MediaFileTransferControl::default()),
+            "exif-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Retry via bytes API with a different image still conflicts on the token.
+    let other_img = {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .unwrap();
+        out.into_inner()
+    };
+    let conflict = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            crate::MediaUploadRequest {
+                attachments: vec![crate::MediaUploadAttachmentRequest {
+                    file_name: "photo.jpg".into(),
+                    media_type: "image/jpeg".into(),
+                    plaintext: other_img,
+                    dim: Some("4x3".into()),
+                    thumbhash: None,
+                }],
+                caption: Some("hi".into()),
+                send: true,
+                blossom_server: Some(url),
+                message_tags: Vec::new(),
+            },
+            "exif-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(conflict.to_string().contains("already bound"));
+
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}

@@ -305,7 +305,7 @@ Publish Nostr kind:0 metadata using one coherent snapshot of the selected accoun
 
 **Current.**
 
-Upload a public raster profile image to Blossom with the account's signer. The returned HTTPS URL can be published as kind:0 `picture`.
+Upload a public raster profile image to Blossom with the account's signer. MDK losslessly strips EXIF, XMP, IPTC, comments, embedded thumbnails, and trailing container bytes from JPEG, PNG, WebP, and GIF images before upload (retaining only a canonical non-default `Orientation` tag `2..=8` when present) and rejects malformed containers before dialing. The returned HTTPS URL can be published as kind:0 `picture`.
 
 ### `Marmot::download_profile_image`
 
@@ -1128,7 +1128,7 @@ Create a group with an optional initial avatar, returning the same optional grou
 
 **Current.**
 
-Validate and durably encrypt a founding image without performing any network transfer. The opaque id survives process restart; keys, ciphertext, and the content hash stay inside MDK's SQLCipher database.
+Validate, losslessly strip EXIF/XMP/IPTC/comment/trailing container metadata (retaining only a canonical non-default `Orientation` tag `2..=8` when present), and durably encrypt a founding image without performing any network transfer. The opaque id survives process restart; keys, ciphertext, and the content hash stay inside MDK's SQLCipher database.
 
 ### `Marmot::upload_prepared_group_image`
 
@@ -1432,7 +1432,7 @@ Update the group name and description.
 
 **Current.**
 
-Encrypt and upload a group avatar to Blossom, then commit the `marmot.group.blossom.image.v1` component. `plaintext` must contain the decoded image bytes; use `clear_group_image` to remove an existing encrypted Blossom avatar.
+Encrypt and upload a group avatar to Blossom, then commit the `marmot.group.blossom.image.v1` component. `plaintext` must contain the encoded image bytes; MDK losslessly strips EXIF/XMP/IPTC/comment/trailing container metadata (retaining only a canonical non-default `Orientation` tag `2..=8` when present) before encryption. Use `clear_group_image` to remove an existing encrypted Blossom avatar.
 
 ### `Marmot::clear_group_image`
 
@@ -1713,6 +1713,8 @@ Backward-compatible single-attachment send helper. Prefer `send_media_attachment
 Encrypt plaintext attachments, upload the ciphertext blobs, and optionally send the resulting media references into the group. Upload references include local `source_epoch_identity`; preserve it unchanged when saving or sending them. Each body is first kept in the account's encrypted media store, so the sender reads its own attachments locally once the message is confirmed; a body the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull` before anything is uploaded.
 
 MDK signs each ciphertext's Blossom upload with a fresh key, not the Nostr account key. Server fallback reuses that upload key for the same ciphertext. If no server accepts the upload key, the upload fails without asking the account to sign.
+
+For JPEG, PNG/APNG, WebP, and GIF attachments (detected from magic bytes), MDK losslessly strips EXIF, XMP, IPTC, comments, embedded thumbnails, and trailing container bytes before staging and encryption (retaining only a canonical non-default `Orientation` tag `2..=8` when present) and fails closed if a supported image container is malformed. Other file types (such as PDF, video, audio, or HEIC/AVIF) pass through unchanged.
 
 When the group has moved to another epoch or branch by the time an upload finishes, every upload call encrypts the stored bodies again at the current epoch and uploads them again, up to twice, before it returns or sends, under the same server rules as its first upload. A commit still held in convergence when the upload finishes is not seen then: admission can apply it and fail the same call with `MediaReferenceStaleEpoch`. When a ReInit replaced the group while the upload was in flight and this device has joined the successor, the bodies are encrypted again for the successor at its current epoch, and the returned references and a sent message belong to the successor (mdk#4194). Each re-upload leaves the superseded blob on the server. If the group keeps moving through both re-uploads, the call fails with `MediaReferenceStaleEpoch` and releases the stored bodies; with `send = false` that error now comes from the upload call itself. `processed_bytes` keeps its maximum through a re-upload. Byte uploads (`upload_media` and its client-token form) allow up to 48 minutes for the outer worker-response wait (`AccountWorkerResponseTimedOut`) so up to two re-uploads fit within the deadline; waiting for a media admission slot keeps the 16-minute bound.
 
