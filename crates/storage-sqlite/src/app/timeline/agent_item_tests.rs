@@ -284,13 +284,17 @@ fn a_backdated_edit_received_later_cannot_take_an_item_shown_from_its_edits() {
 }
 
 /// The agent deleting an item it never sent this device removes the row
-/// built from its edits, as it would the item's own.
+/// built from its edits, as it would the item's own, and settled scrubbing
+/// clears both the edit row in `app_events` and the synthetic `message_timeline`
+/// row keyed by the missing item's id (retaining only structural thread tags).
 #[test]
 fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
-    let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .record_app_event(&item_edit("edit-2", ITEM, 20, 2, "running"))
-        .unwrap();
+    let account = SqliteAccountStorage::in_memory().unwrap();
+    let store = account.app_storage();
+    let thread_root = hex('e');
+    let mut edit_with_thread = item_edit("edit-2", ITEM, 20, 2, "running");
+    edit_with_thread.tags.push(tag(&["E", &thread_root]));
+    store.record_app_event(&edit_with_thread).unwrap();
     let delete = |id: &str, sender: &str, at: u64| {
         event(
             id,
@@ -312,6 +316,135 @@ fn an_item_shown_from_its_edits_can_be_deleted_by_its_agent() {
         assert!(row(&store, ITEM).deleted);
         store.rebuild_message_timeline_for_group(GROUP).unwrap();
     }
+
+    // Before scrubbing, the synthetic message_timeline row still holds the
+    // edit's agent-item tags (title, command fields, native payload).
+    let raw_tags_before: String = account
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT tags_json FROM message_timeline
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            rusqlite::params![GROUP, ITEM],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(raw_tags_before.contains("Running a command"));
+    assert!(raw_tags_before.contains("item/completed"));
+
+    // Settled scrub clears both `app_events(edit-2)` and the synthetic
+    // `message_timeline(ITEM)` row while preserving only the structural `E` tag.
+    let scrubbed = store
+        .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
+        .unwrap();
+    assert!(scrubbed.scrubbed_events >= 2);
+    let (edit_pt, edit_tags, edit_scrubbed): (String, String, i64) = account
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plaintext, tags_json, content_scrubbed FROM app_events
+             WHERE group_id_hex = ?1 AND message_id_hex = 'edit-2'",
+            rusqlite::params![GROUP],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (edit_pt.as_str(), edit_tags.as_str(), edit_scrubbed),
+        ("", "[]", 1)
+    );
+
+    let (tl_pt, tl_tags, tl_deleted, tl_edit, tl_media): (
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) = account
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plaintext, tags_json, deleted, edit_json, media_json
+             FROM message_timeline
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            rusqlite::params![GROUP, ITEM],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(tl_pt, "");
+    assert_eq!(tl_deleted, 1);
+    assert_eq!(tl_edit, None);
+    assert_eq!(tl_media, None);
+    assert_eq!(tl_tags, format!(r#"[["E","{thread_root}"]]"#));
+
+    // Full timeline rebuild preserves the deleted tombstone and its structural
+    // thread placement because scrub persisted a scrubbed app_events tombstone.
+    store.rebuild_message_timeline_for_group(GROUP).unwrap();
+    let rebuilt = row(&store, ITEM);
+    assert!(rebuilt.deleted);
+    assert_eq!(rebuilt.plaintext, "");
+    assert!(rebuilt.tags.is_empty());
+    assert_eq!(
+        rebuilt
+            .thread
+            .as_ref()
+            .map(|thread| thread.root_message_id_hex.as_str()),
+        Some(thread_root.as_str()),
+    );
+    let rebuilt_raw_tags: String = account
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT tags_json FROM message_timeline
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            rusqlite::params![GROUP, ITEM],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rebuilt_raw_tags, format!(r#"[["E","{thread_root}"]]"#));
+
+    // A late-arriving edit targeting the scrubbed synthetic item is inserted
+    // scrubbed directly (even before any epoch advance).
+    let late_edit = item_edit("edit-3-late", ITEM, 30, 3, "done");
+    store.record_app_event(&late_edit).unwrap();
+    let (late_pt, late_tags, late_scrubbed): (String, String, i64) = account
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plaintext, tags_json, content_scrubbed FROM app_events
+             WHERE group_id_hex = ?1 AND message_id_hex = 'edit-3-late'",
+            rusqlite::params![GROUP],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (late_pt.as_str(), late_tags.as_str(), late_scrubbed),
+        ("", "[]", 1)
+    );
+
+    // Late arrival of the missing original item cannot resurrect content or tags.
+    store
+        .record_app_event(&item(ITEM, 10, 1, "running", 1))
+        .unwrap();
+    let (orig_pt, orig_tags, orig_scrubbed): (String, String, i64) = account
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT plaintext, tags_json, content_scrubbed FROM app_events
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            rusqlite::params![GROUP, ITEM],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(orig_pt, "");
+    assert_eq!(orig_tags, format!(r#"[["E","{thread_root}"]]"#));
+    assert_eq!(orig_scrubbed, 1);
+    assert!(row(&store, ITEM).deleted);
+
+    // Repeating settled scrub is a fast no-op even when structural tags remain.
+    let repeat = store
+        .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
+        .unwrap();
+    assert_eq!(repeat.scrubbed_events, 0);
 }
 
 #[test]

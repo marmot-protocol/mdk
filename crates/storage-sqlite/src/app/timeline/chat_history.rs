@@ -423,6 +423,7 @@ impl SqliteAppStorage {
                         CASE WHEN event.kind IN (1985, 4891) AND event.authority_state = 2
                              THEN event.moderation_grant END,
                         event.invalidated != 0
+                        OR event.content_scrubbed != 0
                         OR ifnull(event.retention_expires_at <= ?5, 0)
                         OR event.kind = 1210
                         OR (event.direction = 'sent' AND event.source_message_id_hex IS NULL)

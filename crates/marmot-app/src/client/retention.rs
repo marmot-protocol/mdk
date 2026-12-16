@@ -10,10 +10,10 @@ use crate::{
 const RETENTION_SWEEP_CLOCK_SKEW_TOLERANCE_MS: u64 = 5_000;
 
 /// What the sweep does with one group after storage answers
-/// [`storage_sqlite::RetentionExpiryScan`]. Inspection order mirrors the old
-/// page classifier: a boundary row still inside clock-skew tolerance defers
-/// everything, an expired row the unread projection still counts defers the
-/// prune, and only a provably expired group prunes.
+/// [`storage_sqlite::RetentionExpiryScan`]. A boundary row still inside
+/// clock-skew tolerance defers the group; otherwise any provably expired row
+/// not protected as unread prunes (leaving unread rows and their modifiers
+/// intact); and a group whose only expired rows are unread defers until read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExpiredGroupDecision {
     DeferClockSkew,
@@ -25,10 +25,10 @@ enum ExpiredGroupDecision {
 fn decide_expired_group_action(scan: &storage_sqlite::RetentionExpiryScan) -> ExpiredGroupDecision {
     if scan.skew_boundary_rows {
         ExpiredGroupDecision::DeferClockSkew
-    } else if scan.expired_unread {
-        ExpiredGroupDecision::DeferUnread
-    } else if scan.expired_rows {
+    } else if scan.prunable_expired_rows {
         ExpiredGroupDecision::Prune
+    } else if scan.expired_unread || scan.expired_rows {
+        ExpiredGroupDecision::DeferUnread
     } else {
         ExpiredGroupDecision::NoExpiredMessages
     }
@@ -156,9 +156,9 @@ impl AppClient {
                 if group_id_bytes.is_empty() {
                     return Err(AppError::UnknownGroup(group_id_hex.to_owned()));
                 }
-                let pruned = self.secure_delete_expired_plaintext_for_group_at(
+                let pruned = self.secure_delete_read_expired_plaintext_for_group_at(
                     &GroupId::new(group_id_bytes),
-                    raw_now_seconds,
+                    skew_now_seconds,
                 )?;
                 Ok(pruned_group_outcome(group_id_hex, pruned))
             }
@@ -265,11 +265,13 @@ mod tests {
         skew_boundary_rows: bool,
         expired_unread: bool,
         expired_rows: bool,
+        prunable_expired_rows: bool,
     ) -> storage_sqlite::RetentionExpiryScan {
         storage_sqlite::RetentionExpiryScan {
             skew_boundary_rows,
             expired_unread,
             expired_rows,
+            prunable_expired_rows,
         }
     }
 
@@ -294,21 +296,29 @@ mod tests {
     }
 
     #[test]
-    fn decision_defers_skew_before_unread_before_pruning() {
+    fn decision_defers_skew_before_pruning_prunable_before_unread_only() {
         assert_eq!(
-            decide_expired_group_action(&scan(true, true, true)),
+            decide_expired_group_action(&scan(true, true, true, true)),
             ExpiredGroupDecision::DeferClockSkew
         );
         assert_eq!(
-            decide_expired_group_action(&scan(false, true, true)),
-            ExpiredGroupDecision::DeferUnread
-        );
-        assert_eq!(
-            decide_expired_group_action(&scan(false, false, true)),
+            decide_expired_group_action(&scan(false, true, true, true)),
             ExpiredGroupDecision::Prune
         );
         assert_eq!(
-            decide_expired_group_action(&scan(false, false, false)),
+            decide_expired_group_action(&scan(false, true, true, false)),
+            ExpiredGroupDecision::DeferUnread
+        );
+        assert_eq!(
+            decide_expired_group_action(&scan(false, false, true, true)),
+            ExpiredGroupDecision::Prune
+        );
+        assert_eq!(
+            decide_expired_group_action(&scan(false, false, true, false)),
+            ExpiredGroupDecision::DeferUnread
+        );
+        assert_eq!(
+            decide_expired_group_action(&scan(false, false, false, false)),
             ExpiredGroupDecision::NoExpiredMessages
         );
     }
@@ -469,5 +479,122 @@ mod tests {
             .any(|message| message.message_id_hex == sent_id),
             "expired row in hidden/non-chat-list group must be pruned"
         );
+    }
+
+    /// Regression for #4433: an unread expired message must protect only itself
+    /// (and its modifiers) and must not freeze retention pruning of older
+    /// already-read expired messages in the same group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sweep_prunes_read_expired_rows_alongside_unread_expired_row() {
+        use cgka_traits::app_event::AppMessageRetentionDecision;
+        use std::sync::Arc;
+        use storage_sqlite::StoredAppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://retention.example")
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group("partial retention", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let storage = app.account_storage("alice").unwrap().app_storage();
+        let peer = "bb".repeat(32);
+
+        let record = |id: &str, at: u64, plaintext: &str| {
+            storage
+                .record_app_event_with_retention(
+                    &StoredAppEvent {
+                        group_id_hex: group_id_hex.clone(),
+                        message_id_hex: id.to_owned(),
+                        source_message_id_hex: Some(format!("src-{id}")),
+                        source_epoch: Some(1),
+                        direction: "received".to_owned(),
+                        sender: peer.clone(),
+                        plaintext: plaintext.to_owned(),
+                        kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                        tags: Vec::new(),
+                        recorded_at: at,
+                        received_at: at,
+                        origin_commit_id: None,
+                        moderation_grant: false,
+                    },
+                    Some(AppMessageRetentionDecision::new(at, 60)),
+                )
+                .unwrap();
+        };
+
+        record("msg-read-old", 1_000, "old secret read");
+        record("msg-unread-new", 1_010, "new unread secret");
+
+        app.mark_timeline_message_read("alice", &group_id_hex, "msg-read-old")
+            .unwrap();
+
+        // Both rows expired well before sweep_now_ms (expires_at <= 1_070).
+        let sweep_now_ms = 2_000 * 1_000;
+        assert_eq!(
+            client.next_retention_sweep_due(sweep_now_ms).unwrap(),
+            Some(sweep_now_ms),
+            "read expired row must make a sweep due immediately despite newer unread expired row"
+        );
+
+        let first = client.sweep_expired_retention(sweep_now_ms).unwrap();
+        let outcome = first
+            .groups
+            .iter()
+            .find(|g| g.group_id_hex == group_id_hex)
+            .expect("group reported");
+        assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
+        assert_eq!(outcome.pruned_messages, 1);
+
+        let timeline_ids = || -> Vec<String> {
+            app.timeline_messages_with_query(
+                "alice",
+                crate::TimelineMessageQuery {
+                    group_id_hex: Some(group_id_hex.clone()),
+                    ..crate::TimelineMessageQuery::default()
+                },
+            )
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| m.message_id_hex)
+            .collect()
+        };
+        assert_eq!(timeline_ids(), vec!["msg-unread-new"]);
+
+        // With only the unread expired row remaining, no sweep is due and a
+        // repeat sweep defers as unread rather than spinning.
+        assert_eq!(client.next_retention_sweep_due(sweep_now_ms).unwrap(), None);
+        let second = client.sweep_expired_retention(sweep_now_ms).unwrap();
+        let outcome = second
+            .groups
+            .iter()
+            .find(|g| g.group_id_hex == group_id_hex)
+            .expect("group reported");
+        assert_eq!(outcome.status, RetentionSweepStatus::DeferredUnread);
+
+        // Once read, the remaining unread expired row becomes due and prunes.
+        app.mark_timeline_message_read("alice", &group_id_hex, "msg-unread-new")
+            .unwrap();
+        assert_eq!(
+            client.next_retention_sweep_due(sweep_now_ms).unwrap(),
+            Some(sweep_now_ms)
+        );
+        let third = client.sweep_expired_retention(sweep_now_ms).unwrap();
+        let outcome = third
+            .groups
+            .iter()
+            .find(|g| g.group_id_hex == group_id_hex)
+            .expect("group reported");
+        assert_eq!(outcome.status, RetentionSweepStatus::Pruned);
+        assert_eq!(outcome.pruned_messages, 1);
+        assert!(timeline_ids().is_empty());
     }
 }

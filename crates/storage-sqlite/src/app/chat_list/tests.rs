@@ -6409,3 +6409,327 @@ fn chat_pin_named_by_a_head_resolved_before_a_stitch_reports_the_successor() {
     assert_eq!(pinned, new);
     assert_eq!(state.ordered_group_ids, vec![new]);
 }
+
+/// Regression for #4433: unread expired rows must protect only themselves (and
+/// their modifiers) without freezing pruning of older already-read expired rows,
+/// own sent expired rows, or blocked-sender expired rows in the same group.
+#[test]
+fn retention_scan_and_partial_prune_prune_read_rows_while_keeping_unread_and_modifiers() {
+    use cgka_traits::app_components::{
+        ENCRYPTED_MEDIA_FORMAT_V2, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+    };
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_EDIT, MARMOT_APP_EVENT_KIND_REACTION};
+
+    let store = setup_store();
+    let app = store.app_storage();
+    let blocked_peer = "dd".repeat(32);
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+            params![&blocked_peer],
+        )
+        .unwrap();
+
+    app.initialize_chat_read_state(LOCAL, GROUP, &no_mentions)
+        .unwrap();
+
+    // Epoch 1: read media message whose epoch secret should retire once pruned.
+    app.remember_encrypted_media_epoch_secret(
+        GROUP,
+        GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        1,
+        &[0xA1; 32],
+    )
+    .unwrap();
+    let mut read_media = chat_with_tags(
+        "m1-read-media",
+        REMOTE,
+        100,
+        "read photo caption",
+        vec![vec![
+            "imeta".to_owned(),
+            "url https://blossom.example/read-blob".to_owned(),
+            "m image/png".to_owned(),
+            format!("x {}", "11".repeat(32)),
+            "n deadbeef".to_owned(),
+            format!("v {ENCRYPTED_MEDIA_FORMAT_V2}"),
+        ]],
+    );
+    read_media.source_epoch = Some(1);
+    record_expiring(&app, &read_media).unwrap();
+
+    // Epoch 2: unread message plus an edit and reaction targeting it; its media
+    // epoch secret must stay intact while unread.
+    app.remember_encrypted_media_epoch_secret(
+        GROUP,
+        GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+        2,
+        &[0xB2; 32],
+    )
+    .unwrap();
+    let mut unread_msg = chat_with_tags(
+        "m2-unread",
+        REMOTE,
+        110,
+        "unread original",
+        vec![vec![
+            "imeta".to_owned(),
+            "url https://blossom.example/unread-blob".to_owned(),
+            "m image/png".to_owned(),
+            format!("x {}", "22".repeat(32)),
+            "n cafebabe".to_owned(),
+            format!("v {ENCRYPTED_MEDIA_FORMAT_V2}"),
+        ]],
+    );
+    unread_msg.source_epoch = Some(2);
+    record_expiring(&app, &unread_msg).unwrap();
+
+    let unread_edit = StoredAppEvent {
+        kind: MARMOT_APP_EVENT_KIND_EDIT,
+        source_epoch: Some(2),
+        ..chat_with_tags(
+            "m2-edit",
+            REMOTE,
+            112,
+            "unread edited body",
+            vec![vec!["e".to_owned(), "m2-unread".to_owned()]],
+        )
+    };
+    record_expiring(&app, &unread_edit).unwrap();
+
+    let unread_react = StoredAppEvent {
+        kind: MARMOT_APP_EVENT_KIND_REACTION,
+        source_epoch: Some(2),
+        ..chat_with_tags(
+            "m2-react",
+            REMOTE,
+            113,
+            "🔥",
+            vec![vec!["e".to_owned(), "m2-unread".to_owned()]],
+        )
+    };
+    record_expiring(&app, &unread_react).unwrap();
+
+    // Own sent message and blocked-sender message newer than m2-unread: neither
+    // counts as unread, so both must prune in the first partial sweep.
+    let mut sent_after = chat("m3-sent", LOCAL, 115, "my sent message");
+    sent_after.direction = "sent".to_owned();
+    sent_after.source_epoch = Some(2);
+    record_expiring(&app, &sent_after).unwrap();
+
+    let mut blocked_after = chat("m4-blocked", &blocked_peer, 120, "blocked spam");
+    blocked_after.source_epoch = Some(2);
+    record_expiring(&app, &blocked_after).unwrap();
+
+    // Mark m1-read-media as the read marker (so m1 is read and m2 is unread).
+    app.mark_timeline_message_read(LOCAL, GROUP, "m1-read-media", &no_mentions)
+        .unwrap();
+
+    let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(!scan.skew_boundary_rows);
+    assert!(scan.expired_rows);
+    assert!(scan.expired_unread);
+    assert!(
+        scan.prunable_expired_rows,
+        "read, sent, and blocked expired rows must be reported prunable despite m2-unread"
+    );
+
+    let first = app
+        .secure_prune_read_expired_app_events(GROUP, 195, LOCAL, &no_mentions)
+        .unwrap();
+    assert_eq!(first.pruned_messages, 3);
+    assert_eq!(first.pruned_media_epoch_secrets, 1);
+
+    // Forensic SQLite check: m1, m3, m4 are gone; m2 + its edit + its reaction survive.
+    let remaining_event_ids: Vec<String> = {
+        let conn = store.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_id_hex FROM app_events
+                 WHERE group_id_hex = ?1 ORDER BY message_id_hex",
+            )
+            .unwrap();
+        stmt.query_map(params![GROUP], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        remaining_event_ids,
+        vec!["m2-edit", "m2-react", "m2-unread"]
+    );
+
+    // Epoch 1 media secret retired; epoch 2 media secret kept for unread m2.
+    assert!(
+        app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 2)
+            .unwrap()
+            .is_some()
+    );
+
+    // Unread message keeps its edit, reaction, and unread badge even though the
+    // read-marker row (m1-read-media) itself was pruned.
+    let timeline_m2 = app.timeline_message(GROUP, "m2-unread").unwrap().unwrap();
+    assert_eq!(timeline_m2.plaintext, "unread edited body");
+    assert_eq!(
+        timeline_m2.reactions.by_emoji.get("🔥").map(Vec::as_slice),
+        Some([REMOTE.to_owned()].as_slice())
+    );
+    let chat_row = app.chat_list_row(GROUP).unwrap().unwrap();
+    assert_eq!(chat_row.unread_count, 1);
+    assert_eq!(
+        chat_row.first_unread_message_id_hex.as_deref(),
+        Some("m2-unread")
+    );
+
+    // Second scan sees only unread m2 + its modifiers -> prunable_expired_rows = false!
+    let scan_after = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(scan_after.expired_rows);
+    assert!(scan_after.expired_unread);
+    assert!(
+        !scan_after.prunable_expired_rows,
+        "only unread row and its modifiers remain; sweep must not spin"
+    );
+    let noop = app
+        .secure_prune_read_expired_app_events(GROUP, 195, LOCAL, &no_mentions)
+        .unwrap();
+    assert_eq!(noop.pruned_messages, 0);
+
+    // Marking m2-unread read makes all three remaining rows prunable.
+    app.mark_timeline_message_read(LOCAL, GROUP, "m2-unread", &no_mentions)
+        .unwrap();
+    let scan_read = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(!scan_read.expired_unread);
+    assert!(scan_read.prunable_expired_rows);
+    let final_prune = app
+        .secure_prune_read_expired_app_events(GROUP, 195, LOCAL, &no_mentions)
+        .unwrap();
+    assert_eq!(final_prune.pruned_messages, 3);
+    assert_eq!(final_prune.pruned_media_epoch_secrets, 1);
+    assert!(
+        app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 2)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn retention_scan_without_read_cursor_prunes_sent_and_blocked_while_keeping_received() {
+    let store = setup_store();
+    let app = store.app_storage();
+    let blocked_peer = "ee".repeat(32);
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 1)",
+            params![&blocked_peer],
+        )
+        .unwrap();
+
+    record_expiring(&app, &chat("their-msg", REMOTE, 100, "received unread")).unwrap();
+    let mut my_msg = chat("my-msg", LOCAL, 105, "sent message");
+    my_msg.direction = "sent".to_owned();
+    record_expiring(&app, &my_msg).unwrap();
+    record_expiring(&app, &chat("blocked-msg", &blocked_peer, 110, "blocked")).unwrap();
+
+    let scan = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(scan.expired_rows);
+    assert!(scan.expired_unread);
+    assert!(scan.prunable_expired_rows);
+
+    let pruned = app
+        .secure_prune_read_expired_app_events(GROUP, 195, LOCAL, &no_mentions)
+        .unwrap();
+    assert_eq!(pruned.pruned_messages, 2);
+
+    let scan_after = app.retention_expiry_scan(LOCAL, GROUP, 200, 195).unwrap();
+    assert!(scan_after.expired_rows);
+    assert!(scan_after.expired_unread);
+    assert!(!scan_after.prunable_expired_rows);
+    assert!(app.timeline_message(GROUP, "their-msg").unwrap().is_some());
+}
+
+#[test]
+fn retention_scan_stitched_successor_with_only_protected_modifier_does_not_schedule_empty_prune() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = setup_store();
+    let app = store.app_storage();
+    let pred = GroupId::new(vec![0xaa; 16]);
+    let succ = GroupId::new(vec![0xbb; 16]);
+    let pred_hex = hex::encode(pred.as_slice());
+    let succ_hex = hex::encode(succ.as_slice());
+
+    // Seed pred and succ groups and stitch pred -> succ.
+    {
+        let conn = store.lock().unwrap();
+        for (gid, hex_id) in [(&pred, &pred_hex), (&succ, &succ_hex)] {
+            conn.execute(
+                "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 1, x'00')",
+                params![gid.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES (?1, '', 100)",
+                params![hex_id],
+            )
+            .unwrap();
+        }
+    }
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: pred,
+            successor_group_id: succ,
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(120),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(125).unwrap();
+
+    // Predecessor has an expired unread message (no read cursor yet).
+    let mut pred_msg = chat("pred-unread", REMOTE, 100, "unread in predecessor");
+    pred_msg.group_id_hex = pred_hex.clone();
+    record_expiring(&app, &pred_msg).unwrap();
+
+    // Successor has ONLY an expired reaction targeting the predecessor's unread message.
+    let mut succ_react = chat("succ-react", REMOTE, 130, "👍");
+    succ_react.group_id_hex = succ_hex.clone();
+    succ_react.kind = cgka_traits::MARMOT_APP_EVENT_KIND_REACTION;
+    succ_react.tags = vec![vec!["e".to_owned(), "pred-unread".to_owned()]];
+    record_expiring(&app, &succ_react).unwrap();
+
+    // Successor scan must see `prunable_expired_rows == false` so the sweep does
+    // not repeatedly schedule an empty prune.
+    let scan = app
+        .retention_expiry_scan(LOCAL, &succ_hex, 200, 195)
+        .unwrap();
+    assert!(scan.expired_rows);
+    assert!(!scan.prunable_expired_rows);
+    let noop = app
+        .secure_prune_read_expired_app_events(&succ_hex, 195, LOCAL, &no_mentions)
+        .unwrap();
+    assert_eq!(noop.pruned_messages, 0);
+
+    // Once the predecessor's message is read, the successor's reaction becomes prunable.
+    app.mark_timeline_message_read(LOCAL, &succ_hex, "pred-unread", &no_mentions)
+        .unwrap();
+    let scan_after = app
+        .retention_expiry_scan(LOCAL, &succ_hex, 200, 195)
+        .unwrap();
+    assert!(scan_after.prunable_expired_rows);
+    let pruned = app
+        .secure_prune_read_expired_app_events(&succ_hex, 195, LOCAL, &no_mentions)
+        .unwrap();
+    assert_eq!(pruned.pruned_messages, 1);
+}

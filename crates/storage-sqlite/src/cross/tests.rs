@@ -2314,3 +2314,334 @@ fn stitch_batch_interrupted_after_a_commit_returns_the_committed_edges() {
         "the interrupted hop stays pending for the next pass"
     );
 }
+
+/// Regression for #4433: `forget_group_local_data` must clean up
+/// `small_state_items`, `invitation_decisions`, and `attachment_body_removals`
+/// (both pre-existing rows and rows newly emitted by the `attachment_acquisition`
+/// delete trigger during `wipe_hop_app_tables_tx`) across the head and any
+/// stitched `ReInit` predecessor hops, while leaving surviving groups and
+/// non-forget `delete_local_group_data` state intact.
+#[test]
+fn forget_group_local_data_cleans_small_state_invitation_decisions_and_attachment_removals() {
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let cursor_at_zero = store
+        .app_storage()
+        .attachment_removals(None, 64)
+        .unwrap()
+        .next_cursor;
+    let g_pred = GroupId::new(vec![0x61; 16]);
+    let g_forget = GroupId::new(vec![0x62; 16]);
+    let g_keep = GroupId::new(vec![0x63; 16]);
+    let g_local_del = GroupId::new(vec![0x64; 16]);
+    let g_pred_hex = hex::encode(g_pred.as_slice());
+    let g_forget_hex = hex::encode(g_forget.as_slice());
+    let g_keep_hex = hex::encode(g_keep.as_slice());
+    let g_local_del_hex = hex::encode(g_local_del.as_slice());
+
+    // Stitch g_pred -> g_forget before seeding live attachment_acquisition rows
+    // so stitch's timeline rebuild does not prune the synthetic non-imeta rows
+    // before forget_group_local_data runs.
+    {
+        let conn = store.lock().unwrap();
+        for (idx, (gid, hex_id)) in [
+            (&g_pred, &g_pred_hex),
+            (&g_forget, &g_forget_hex),
+            (&g_keep, &g_keep_hex),
+            (&g_local_del, &g_local_del_hex),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = (idx as u8) + 1;
+            let generation = [tag; 32];
+            let change_id = [tag; 16];
+            conn.execute(
+                "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 2, x'00')",
+                params![gid.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES (?1, '', 100)",
+                params![hex_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_events(
+                    group_id_hex, message_id_hex, source_message_id_hex, source_epoch,
+                    direction, sender, plaintext, kind, tags_json, recorded_at, received_at
+                 ) VALUES (?1, ?2, ?3, 1, 'received', 'alice', 'body', 9, '[]', 100, 100)",
+                params![hex_id, format!("msg-{tag}"), format!("src-{tag}")],
+            )
+            .unwrap();
+            // Seed pre-existing rows in all three target tables.
+            conn.execute(
+                "INSERT INTO small_state_items(
+                    group_id_hex, item, version, change_id, flag, mute_until,
+                    read_epoch, read_at, read_message_id_hex, observed, unsent, updated_at
+                 ) VALUES (?1, 'pin', 1, ?2, 1, NULL, NULL, NULL, NULL, NULL, 1, 100)",
+                params![hex_id, change_id.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO small_state_items(
+                    group_id_hex, item, version, change_id, flag, mute_until,
+                    read_epoch, read_at, read_message_id_hex, observed, unsent, updated_at
+                 ) VALUES (?1, 'read', NULL, NULL, NULL, NULL, 1, 100, ?2, NULL, 0, 100)",
+                params![hex_id, format!("msg-{tag}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO invitation_decisions(
+                    group_id_hex, generation, version, declined, unsent, apply_owed, decline_owed
+                 ) VALUES (?1, ?2, 1, 1, 1, 0, 1)",
+                params![hex_id, generation.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachment_body_removals(
+                    sequence, group_id_hex, message_id_hex, source_message_id_hex,
+                    attachment_index, state
+                 ) VALUES (
+                    (SELECT high_water FROM attachment_body_removal_meta WHERE id = 1) + 1,
+                    ?1, ?2, ?3, 0, 3
+                 )",
+                params![hex_id, format!("pre-msg-{tag}"), format!("pre-src-{tag}")],
+            )
+            .unwrap();
+        }
+    }
+
+    // Stitch g_pred -> g_forget so forget_group_local_data walks both hops.
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g_pred.clone(),
+            successor_group_id: g_forget.clone(),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(150),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(160).unwrap();
+
+    // Seed retained attachments after stitching so deleting `app_events` fires
+    // the `attachment_body_acquisition_removed` BEFORE DELETE trigger during
+    // local delete and forget.
+    {
+        let conn = store.lock().unwrap();
+        for (idx, hex_id) in [&g_pred_hex, &g_forget_hex, &g_keep_hex, &g_local_del_hex]
+            .into_iter()
+            .enumerate()
+        {
+            let tag = (idx as u8) + 1;
+            let tok = [tag; 16];
+            let digest = [tag; 32];
+            conn.execute(
+                "INSERT INTO attachment_acquisition(
+                    token, group_id_hex, message_id_hex, attachment_index,
+                    source_message_id_hex, source_epoch, slot_json, plaintext_digest, state, due
+                 ) VALUES (?1, ?2, ?3, 0, ?4, 1, '{}', ?5, 3, NULL)",
+                params![
+                    tok.as_slice(),
+                    hex_id,
+                    format!("msg-{tag}"),
+                    format!("src-{tag}"),
+                    digest.as_slice()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO retained_attachment_bytes(token, bytes, byte_len)
+                 VALUES (?1, x'deadbeef', 4)",
+                params![tok.as_slice()],
+            )
+            .unwrap();
+        }
+    }
+
+    // Non-forget local delete preserves small_state_items, invitation_decisions,
+    // and attachment_body_removals (and emits the trigger removal for the wiped attachment).
+    assert!(
+        store
+            .delete_local_group_data(&g_local_del_hex)
+            .unwrap()
+            .did_delete()
+    );
+    for table in [
+        "small_state_items",
+        "invitation_decisions",
+        "attachment_body_removals",
+    ] {
+        assert!(
+            count(
+                &store,
+                &format!("SELECT count(*) FROM {table} WHERE group_id_hex = '{g_local_del_hex}'")
+            ) > 0,
+            "{table} must survive non-forget delete_local_group_data"
+        );
+    }
+
+    // Capture a cursor after seeding + local delete, before forgetting g_forget.
+    let cursor_before_forget = store
+        .app_storage()
+        .attachment_removals(None, 64)
+        .unwrap()
+        .next_cursor;
+    let hw_before: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT high_water FROM attachment_body_removal_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Explicit forget_group_local_data must leave zero rows for g_forget AND g_pred.
+    assert!(
+        store
+            .forget_group_local_data(&g_forget_hex, Timestamp(500))
+            .unwrap()
+    );
+    let hw_after: i64 = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT high_water FROM attachment_body_removal_meta WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        hw_after > hw_before,
+        "forgetting retained attachments must advance high_water ({hw_before} -> {hw_after})"
+    );
+    for hex_id in [&g_forget_hex, &g_pred_hex] {
+        for table in [
+            "small_state_items",
+            "invitation_decisions",
+            "attachment_body_removals",
+        ] {
+            assert_eq!(
+                count(
+                    &store,
+                    &format!("SELECT count(*) FROM {table} WHERE group_id_hex = '{hex_id}'")
+                ),
+                0,
+                "{table} still retained rows for forgotten group {hex_id}"
+            );
+        }
+    }
+
+    // Unrelated surviving group keeps its small_state_items and invitation_decisions
+    // intact, while the attachment_body_removals journal was cleared (keeping
+    // high_water) so no forgotten group IDs remain AND any pre-forget host cursor
+    // receives reset_required=true to evict forgotten derivative caches.
+    for table in ["small_state_items", "invitation_decisions"] {
+        assert!(
+            count(
+                &store,
+                &format!("SELECT count(*) FROM {table} WHERE group_id_hex = '{g_keep_hex}'")
+            ) > 0,
+            "{table} lost rows for unrelated surviving group"
+        );
+    }
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM attachment_body_removals"),
+        0,
+        "journal must be cleared when a forgotten group had removal rows"
+    );
+
+    // Both an old cursor and the pre-forget cursor (which sits behind the
+    // trigger-emitted high_water bump) receive reset_required=true without
+    // leaking forgotten group IDs.
+    for stale_cursor in [&cursor_at_zero, &cursor_before_forget] {
+        let reset = store
+            .app_storage()
+            .attachment_removals(Some(stale_cursor), 64)
+            .unwrap();
+        assert!(
+            reset.reset_required,
+            "pre-forget cursor {stale_cursor} must trigger derivative-cache reconciliation (got next_cursor={})",
+            reset.next_cursor
+        );
+        assert!(reset.removals.is_empty());
+    }
+
+    // Reconciling from the fresh reset cursor resumes normal incremental reads
+    // for surviving groups.
+    let reset_cursor = store
+        .app_storage()
+        .attachment_removals(Some(&cursor_before_forget), 64)
+        .unwrap()
+        .next_cursor;
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO attachment_body_removals(
+                sequence, group_id_hex, message_id_hex, source_message_id_hex,
+                attachment_index, state
+             ) VALUES (
+                (SELECT high_water FROM attachment_body_removal_meta WHERE id = 1) + 1,
+                ?1, 'post-msg-keep', 'post-src-keep', 0, 3
+             )",
+            params![&g_keep_hex],
+        )
+        .unwrap();
+    // Even with a new surviving-group row appended after the forget, the
+    // pre-forget cursor must still request a reset so forgotten thumbnails
+    // cannot be missed.
+    let still_stale = store
+        .app_storage()
+        .attachment_removals(Some(&cursor_before_forget), 64)
+        .unwrap();
+    assert!(still_stale.reset_required);
+    assert!(still_stale.removals.is_empty());
+
+    let live_feed = store
+        .app_storage()
+        .attachment_removals(Some(&reset_cursor), 64)
+        .unwrap();
+    assert!(!live_feed.reset_required);
+    assert_eq!(live_feed.removals.len(), 1);
+    assert_eq!(live_feed.removals[0].group_id_hex, g_keep_hex);
+    assert_eq!(live_feed.removals[0].message_id_hex, "post-msg-keep");
+
+    // Forgetting an unrelated group that has NO attachment_body_removals rows
+    // leaves surviving groups' journal rows untouched.
+    let g_empty = GroupId::new(vec![0x99; 16]);
+    let g_empty_hex = hex::encode(g_empty.as_slice());
+    {
+        let conn = store.lock().unwrap();
+        conn.execute(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 1, x'00')",
+            params![g_empty.as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES (?1, '', 100)",
+            params![&g_empty_hex],
+        )
+        .unwrap();
+    }
+    assert!(
+        store
+            .forget_group_local_data(&g_empty_hex, Timestamp(600))
+            .unwrap()
+    );
+    assert_eq!(
+        count(
+            &store,
+            &format!(
+                "SELECT count(*) FROM attachment_body_removals WHERE group_id_hex = '{g_keep_hex}'"
+            )
+        ),
+        1,
+        "forgetting a group with no removal records must not clear unrelated journal entries"
+    );
+}

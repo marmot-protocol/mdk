@@ -187,11 +187,12 @@ pub use app::timeline::{
     ConversationPresentationPage, ConversationWindowQuery, DeletionSource, HistoryExportEvent,
     HistoryExportRow, HistoryImportProvenance, HistoryImportSource, ImportedAppEvent,
     ImportedFileKey, LOCAL_PUBLISH_FAILED_REASON, LatestHistoryImport, MAX_TIMELINE_LIMIT,
-    SecurePruneAppEventsResult, StoredAppEvent, TimelineAttachmentType, TimelineEditHistoryPage,
-    TimelineEditSummary, TimelineEditVersion, TimelineMessageChange, TimelineMessageQuery,
-    TimelineMessageRecord, TimelineMessageTarget, TimelinePage, TimelinePagination,
-    TimelineProjectionUpdate, TimelineReactionSummary, TimelineRemoveReason, TimelineReplyPreview,
-    TimelineThreadRef, TimelineUpdateTrigger, TimelineUserReaction,
+    ScrubDeletedAppEventsResult, SecurePruneAppEventsResult, StoredAppEvent,
+    TimelineAttachmentType, TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion,
+    TimelineMessageChange, TimelineMessageQuery, TimelineMessageRecord, TimelineMessageTarget,
+    TimelinePage, TimelinePagination, TimelineProjectionUpdate, TimelineReactionSummary,
+    TimelineRemoveReason, TimelineReplyPreview, TimelineThreadRef, TimelineUpdateTrigger,
+    TimelineUserReaction,
 };
 pub use app::transport::prepared_group_image_upload::{
     ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS,

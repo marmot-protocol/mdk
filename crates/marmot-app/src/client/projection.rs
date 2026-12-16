@@ -615,8 +615,11 @@ impl AppClient {
         for id in cleared {
             self.mark_group_projection_dirty_hex(id);
         }
+        let mut scrubbed_groups = std::collections::HashSet::new();
         for group_id in live_group_ids {
+            scrubbed_groups.insert(group_id.clone());
             self.cleanup_stale_push_tokens_best_effort(&group_id);
+            self.scrub_settled_deleted_app_events_best_effort(&group_id);
             // Reopen repairs a lost removal-withdrawal announcement from the
             // canonical local leaf, including after the migration backfill ran.
             changed |= self.reconcile_canonical_self_membership(&group_id)?;
@@ -662,6 +665,15 @@ impl AppClient {
             if dirty {
                 self.mark_group_projection_dirty_hex(group_id_hex);
                 changed = true;
+            }
+        }
+        // Also reconcile settled delete scrubs for standalone terminal groups
+        // (removed, disbanded, or reinitialized copies absent from
+        // `live_group_ids`), so upgrades and restarts after a failed best-effort
+        // scrub do not leave deleted plaintext or media secrets behind.
+        for group_id in self.engine_storage.list_groups()? {
+            if scrubbed_groups.insert(group_id.clone()) {
+                self.scrub_settled_deleted_app_events_best_effort(&group_id);
             }
         }
         Ok(changed)
@@ -1325,7 +1337,7 @@ impl AppClient {
                 .app
                 .account_storage(&self.state.label)
                 .and_then(|storage| {
-                    storage.with_transaction(|_| {
+                    storage.with_transaction(|storage| {
                         let finalized = self.app.finalize_account_app_event_source_retention(
                             &self.state.label,
                             &group_id_hex,
@@ -1338,11 +1350,42 @@ impl AppClient {
                         // Revive after the source write, so the revival reprojects the
                         // finalized row and its update supersedes the finalize update.
                         let revived = self.revive_published_local_send(published, &group_id_hex)?;
-                        Ok::<_, AppError>(finalized.into_iter().chain(revived))
+                        // Check after revival so a delete whose first publish failed
+                        // (`local_publish_failed`) is recognized as active and scrubbed
+                        // once this outer transaction commits.
+                        let is_delete_control =
+                            storage.app_storage().is_delete_or_remove_app_event(
+                                &group_id_hex,
+                                &published.app_event_id,
+                            )?;
+                        Ok::<_, AppError>((finalized.into_iter().chain(revived), is_delete_control))
                     })
                 });
             match finalized {
-                Ok(row_updates) => updates.extend(row_updates),
+                Ok((row_updates, is_delete_control)) => {
+                    updates.extend(row_updates);
+                    if is_delete_control
+                        && let Err(error) = self.scrub_deleted_app_events_by_control(
+                            &published.group_id,
+                            &published.app_event_id,
+                        )
+                    {
+                        // Keep the accepted fanout durable until logical
+                        // erasure commits; replaying it never republishes
+                        // network bytes.
+                        for published in &effects.published_app_messages {
+                            self.pending_convergence_groups
+                                .insert(published.group_id.clone());
+                        }
+                        tracing::warn!(
+                            target: "marmot_app::client::projection",
+                            method = "finalize_published_app_message_source_retention",
+                            error_kind = error.privacy_safe_kind(),
+                            "published delete scrub deferred",
+                        );
+                        return Ok((updates, false));
+                    }
+                }
                 Err(error) => {
                     // Keep the accepted fanouts durable until projection can
                     // be repaired. Replaying them does not publish again.
@@ -1462,6 +1505,103 @@ impl AppClient {
             &self.state.label,
             &hex::encode(group_id.as_slice()),
             now_seconds,
+        )
+    }
+
+    pub(crate) fn secure_delete_read_expired_plaintext_for_group_at(
+        &self,
+        group_id: &GroupId,
+        now_seconds: u64,
+    ) -> Result<SecureDeleteExpiredResult, AppError> {
+        self.app.secure_prune_read_expired_account_app_events(
+            &self.state.label,
+            &hex::encode(group_id.as_slice()),
+            now_seconds,
+        )
+    }
+
+    fn deleted_event_scrub_horizons(
+        &self,
+        group_id: &GroupId,
+    ) -> Option<(Option<u64>, Option<u64>)> {
+        // Storage resolves and scrubs the entire ReInit lineage chain, applying
+        // these cutoffs to the lineage head while predecessor hops always
+        // receive terminal cutoffs. Resolve the lineage head first so a
+        // terminal predecessor never passes unlimited cutoffs to an active
+        // successor.
+        let requested_hex = hex::encode(group_id.as_slice());
+        let storage = self.app.account_storage(&self.state.label).ok()?;
+        let head_hex = storage
+            .app_storage()
+            .resolve_reinit_lineage_head_hex_rw(&requested_hex)
+            .ok()?;
+        let head_id = if head_hex == requested_hex {
+            group_id.clone()
+        } else {
+            GroupId::new(hex::decode(&head_hex).ok()?)
+        };
+        if super::group_is_quarantined(&self.runtime, &head_id) {
+            return None;
+        }
+        let record = match self.runtime.group_record(&head_id) {
+            Ok(record) => record,
+            Err(_) => self.engine_storage.get_group(&head_id).ok()?,
+        };
+        if record.is_terminal() {
+            return Some((Some(u64::MAX), Some(u64::MAX)));
+        }
+        // MDK uses the protocol-pinned convergence and past-epoch depths
+        // (`CanonicalizationPolicy::default()`), avoiding OpenMLS tree
+        // hydration on hot commit/sync paths (matching
+        // `oldest_live_prior_route_epoch`).
+        let policy = marmot_session::CanonicalizationPolicy::default();
+        let max_rewind = policy.convergence.max_rewind_commits;
+        let media_depth = max_rewind.max(policy.app_message_past_epoch_limit);
+        Some((
+            record.epoch.0.checked_sub(max_rewind),
+            record.epoch.0.checked_sub(media_depth),
+        ))
+    }
+
+    pub(crate) fn scrub_settled_deleted_app_events_best_effort(&self, group_id: &GroupId) {
+        if self.has_unprojected_retained_events_for_group(group_id) {
+            return;
+        }
+        let Some((settled_before, retire_media_before)) =
+            self.deleted_event_scrub_horizons(group_id)
+        else {
+            return;
+        };
+        let group_id_hex = hex::encode(group_id.as_slice());
+        if let Err(error) = self.app.scrub_settled_deleted_account_app_events(
+            &self.state.label,
+            &group_id_hex,
+            settled_before,
+            retire_media_before,
+        ) {
+            tracing::warn!(
+                target: "marmot_app::client::projection",
+                method = "scrub_settled_deleted_app_events_best_effort",
+                error_kind = error.privacy_safe_kind(),
+                "settled deleted app-event scrub deferred",
+            );
+        }
+    }
+
+    pub(crate) fn scrub_deleted_app_events_by_control(
+        &self,
+        group_id: &GroupId,
+        control_message_id_hex: &str,
+    ) -> Result<storage_sqlite::ScrubDeletedAppEventsResult, AppError> {
+        let retire_media_before = self
+            .deleted_event_scrub_horizons(group_id)
+            .and_then(|(_, retire)| retire);
+        let group_id_hex = hex::encode(group_id.as_slice());
+        self.app.scrub_deleted_account_app_events_by_control(
+            &self.state.label,
+            &group_id_hex,
+            control_message_id_hex,
+            retire_media_before,
         )
     }
 
@@ -2142,5 +2282,1099 @@ mod read_marker_error_code_tests {
             })
             .collect();
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod deleted_event_scrub_tests {
+    /// Regression for #4433: invoking settled scrub with a terminal ReInit
+    /// predecessor group ID must still resolve the active successor head before
+    /// computing scrub horizons, so predecessor deletions scrub while active
+    /// successor deletions within the rollback horizon and active-epoch media
+    /// secrets remain untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn predecessor_scrub_resolves_active_reinit_head_horizons() {
+        use cgka_traits::group::GroupReInitLineageEdge;
+        use cgka_traits::storage::GroupStorage;
+        use cgka_traits::transport::Timestamp;
+        use cgka_traits::types::EpochId;
+        use std::sync::Arc;
+        use storage_sqlite::StoredAppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-reinit.example")
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let pred_id = client
+            .create_group("pred", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("pred group");
+        let succ_id = client
+            .create_group("succ", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("succ group");
+        let pred_hex = hex::encode(pred_id.as_slice());
+        let succ_hex = hex::encode(succ_id.as_slice());
+
+        // Mark predecessor terminal while successor stays active, and stitch pred -> succ.
+        let mut pred_record = client.runtime.group_record(&pred_id).unwrap();
+        pred_record.removed = true;
+        let storage = app.account_storage("alice").unwrap();
+        storage.put_group(&pred_record).unwrap();
+        assert!(
+            client.runtime.group_record(&pred_id).unwrap().is_terminal(),
+            "predecessor must be terminal for this regression"
+        );
+        assert!(
+            !client.runtime.group_record(&succ_id).unwrap().is_terminal(),
+            "successor must remain active"
+        );
+        storage
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: pred_id.clone(),
+                successor_group_id: succ_id.clone(),
+                old_group_epoch: EpochId(pred_record.epoch.0),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(150),
+            })
+            .unwrap();
+        storage.stitch_all_pending_reinit_continuity(160).unwrap();
+
+        let peer = "bb".repeat(32);
+        let app_storage = storage.app_storage();
+        let record_msg = |group_hex: &str, id: &str, kind: u64, epoch: u64, pt: &str, tags| {
+            app_storage
+                .record_app_event(&StoredAppEvent {
+                    group_id_hex: group_hex.to_owned(),
+                    message_id_hex: id.to_owned(),
+                    source_message_id_hex: Some(format!("src-{id}")),
+                    source_epoch: Some(epoch),
+                    direction: "received".to_owned(),
+                    sender: peer.clone(),
+                    plaintext: pt.to_owned(),
+                    kind,
+                    tags,
+                    recorded_at: 1_000,
+                    received_at: 1_000,
+                    origin_commit_id: None,
+                    moderation_grant: false,
+                })
+                .unwrap();
+        };
+
+        // Predecessor has a deleted message (must scrub because predecessor hop is terminal).
+        record_msg(
+            &pred_hex,
+            "m-pred",
+            cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            1,
+            "terminal predecessor secret",
+            Vec::new(),
+        );
+        record_msg(
+            &pred_hex,
+            "d-pred",
+            cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+            1,
+            "",
+            vec![vec!["e".to_owned(), "m-pred".to_owned()]],
+        );
+
+        // Active successor has an unsettled deletion within rollback horizon and
+        // an unreferenced `retention_managed = 1` active-epoch media secret
+        // (created by attaching a media message then scrubbing it with `None`
+        // media retirement cutoff, as happens on an immediate local delete).
+        let succ_epoch = client.runtime.group_record(&succ_id).unwrap().epoch.0;
+        let media_component_id = super::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID;
+        app_storage
+            .remember_encrypted_media_epoch_secret(
+                &succ_hex,
+                media_component_id,
+                succ_epoch,
+                &[0x42; 32],
+            )
+            .unwrap();
+        record_msg(
+            &succ_hex,
+            "m-succ-media",
+            cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            succ_epoch,
+            "locally deleted attachment",
+            vec![vec![
+                "imeta".to_owned(),
+                format!(
+                    "v {}",
+                    cgka_traits::app_components::ENCRYPTED_MEDIA_FORMAT_V2
+                ),
+                "url https://blossom.example/succ-media".to_owned(),
+            ]],
+        );
+        record_msg(
+            &succ_hex,
+            "d-succ-media",
+            cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+            succ_epoch,
+            "",
+            vec![vec!["e".to_owned(), "m-succ-media".to_owned()]],
+        );
+        let local_scrub = app_storage
+            .scrub_deleted_app_events_by_control(&succ_hex, "d-succ-media", None)
+            .unwrap();
+        assert_eq!(local_scrub.scrubbed_events, 1);
+        assert_eq!(local_scrub.pruned_media_epoch_secrets, 0);
+
+        record_msg(
+            &succ_hex,
+            "m-succ",
+            cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            succ_epoch,
+            "active successor unsettled secret",
+            Vec::new(),
+        );
+        record_msg(
+            &succ_hex,
+            "d-succ",
+            cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+            succ_epoch,
+            "",
+            vec![vec!["e".to_owned(), "m-succ".to_owned()]],
+        );
+
+        // Trigger scrub using the terminal predecessor's ID.
+        let resolved_head = app_storage
+            .resolve_reinit_lineage_head_hex_rw(&pred_hex)
+            .unwrap();
+        assert_eq!(resolved_head, succ_hex, "pred must be stitched to succ");
+        client.scrub_settled_deleted_app_events_best_effort(&pred_id);
+
+        // Withdrawing d-pred cannot restore m-pred because the terminal
+        // predecessor hop was scrubbed.
+        assert!(
+            app_storage
+                .invalidate_app_event_by_source("src-d-pred", "reorg")
+                .unwrap()
+                .is_some()
+        );
+        let pred_row = app_storage
+            .timeline_message(&succ_hex, "m-pred")
+            .unwrap()
+            .expect("pred tombstone visible on lineage");
+        assert!(
+            pred_row.deleted,
+            "pred_row must stay deleted (got plaintext={:?}, group={})",
+            pred_row.plaintext, pred_row.group_id_hex
+        );
+        assert_eq!(pred_row.plaintext, "");
+
+        // Withdrawing d-succ MUST restore m-succ because the active successor's
+        // deletion was still within the convergence rollback horizon (SC-083).
+        assert!(
+            app_storage
+                .invalidate_app_event_by_source("src-d-succ", "reorg")
+                .unwrap()
+                .is_some()
+        );
+        let succ_row = app_storage
+            .timeline_message(&succ_hex, "m-succ")
+            .unwrap()
+            .expect("succ message visible");
+        assert!(!succ_row.deleted);
+        assert_eq!(succ_row.plaintext, "active successor unsettled secret");
+
+        // Active successor's unreferenced active-epoch media secret must survive.
+        assert!(
+            app_storage
+                .encrypted_media_epoch_secret(&succ_hex, media_component_id, succ_epoch)
+                .unwrap()
+                .is_some(),
+            "active successor epoch secret must not be retired by a predecessor scrub"
+        );
+    }
+
+    /// Regression for #4433: startup reconciliation must also scrub standalone
+    /// terminal groups (removed/disbanded copies absent from `live_group_ids`)
+    /// so upgrades and restarts after a failed best-effort scrub clear deleted
+    /// plaintext and unreferenced media secrets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_live_engine_groups_scrubs_standalone_terminal_groups() {
+        use std::sync::Arc;
+        use storage_sqlite::StoredAppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-terminal.example")
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group("standalone terminal", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group");
+        let group_hex = hex::encode(group_id.as_slice());
+        let epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
+        let peer = "cc".repeat(32);
+
+        // Seed an unscrubbed deleted media message backed by a cached epoch
+        // secret (marking it `retention_managed = 1`), then mark the group
+        // terminal and reopen a fresh client (so the terminal group is absent
+        // from `live_group_ids`).
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        let media_component_id = super::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID;
+        app_storage
+            .remember_encrypted_media_epoch_secret(
+                &group_hex,
+                media_component_id,
+                epoch,
+                &[0x55; 32],
+            )
+            .unwrap();
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "m-term".to_owned(),
+                source_message_id_hex: Some("src-m-term".to_owned()),
+                source_epoch: Some(epoch),
+                direction: "received".to_owned(),
+                sender: peer.clone(),
+                plaintext: "terminal secret that must scrub on reopen".to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: vec![vec![
+                    "imeta".to_owned(),
+                    format!(
+                        "v {}",
+                        cgka_traits::app_components::ENCRYPTED_MEDIA_FORMAT_V2
+                    ),
+                    "url https://blossom.example/term".to_owned(),
+                ]],
+                recorded_at: 1_000,
+                received_at: 1_000,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "d-term".to_owned(),
+                source_message_id_hex: Some("src-d-term".to_owned()),
+                source_epoch: Some(epoch),
+                direction: "received".to_owned(),
+                sender: peer,
+                plaintext: String::new(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+                tags: vec![vec!["e".to_owned(), "m-term".to_owned()]],
+                recorded_at: 1_001,
+                received_at: 1_001,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        let mut record = client.runtime.group_record(&group_id).unwrap();
+        record.removed = true;
+        storage.put_group(&record).unwrap();
+        drop(client);
+
+        let mut reopened = app.client("alice").await.unwrap();
+        assert!(
+            !reopened
+                .runtime
+                .live_group_ids()
+                .unwrap()
+                .contains(&group_id),
+            "standalone terminal group must be absent from live_group_ids on reopen"
+        );
+        reopened.reconcile_live_engine_groups().unwrap();
+
+        // Withdrawing d-term cannot restore m-term because startup scrubbed it.
+        assert!(
+            app_storage
+                .invalidate_app_event_by_source("src-d-term", "reorg")
+                .unwrap()
+                .is_some()
+        );
+        let row = app_storage
+            .timeline_message(&group_hex, "m-term")
+            .unwrap()
+            .expect("tombstone present");
+        assert!(row.deleted);
+        assert_eq!(row.plaintext, "");
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-term"),
+            (String::new(), "[]".to_owned(), 1),
+            "raw app_events columns must be scrubbed on reopen"
+        );
+        assert!(
+            app_storage
+                .encrypted_media_epoch_secret(&group_hex, media_component_id, epoch)
+                .unwrap()
+                .is_none(),
+            "terminal group unreferenced media epoch secret must retire on reopen"
+        );
+    }
+
+    fn raw_app_event_scrub_columns(
+        app: &crate::MarmotApp,
+        label: &str,
+        group_id_hex: &str,
+        message_id_hex: &str,
+    ) -> (String, String, i64) {
+        let path = app.account_storage_path(label);
+        let keys = app.account_home().load_signing_keys(label).unwrap();
+        let key = app
+            .sqlcipher_key(label, &keys, &path, crate::SqlcipherDatabaseKind::Session)
+            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &conn,
+            &key,
+            storage_sqlite::SqlCipherHardening::cipher_only(),
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT plaintext, tags_json, content_scrubbed
+             FROM app_events
+             WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            rusqlite::params![group_id_hex, message_id_hex],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// Regression for #4433: a queued local delete published later via
+    /// `retry_group_convergence` (outside the direct send path and without a
+    /// scheduled publication-progress observer) must immediately scrub raw
+    /// `app_events` plaintext and tags once finalized.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_group_convergence_scrubs_queued_local_delete() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-retry.example")
+            .with_test_relay_client(relay.clone());
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group("retry delete", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group");
+        let group_hex = hex::encode(group_id.as_slice());
+
+        let msg_id = client
+            .send(&group_id, b"queued delete secret body")
+            .await
+            .unwrap()
+            .message_ids
+            .into_iter()
+            .next()
+            .expect("sent message");
+
+        // Relay drops the ack (possibly exposed) when user deletes -> delete
+        // stays queued (`CompletionUnknown`) and raw target plaintext is not
+        // scrubbed on the direct send path.
+        relay.fail_publishes_as_possibly_exposed();
+        let delete_summary = client.delete_message(&group_id, &msg_id).await.unwrap();
+        assert_eq!(
+            delete_summary.accept_disposition,
+            cgka_traits::SendAcceptDisposition::CompletionUnknown,
+        );
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            ("queued delete secret body".to_owned(), "[]".to_owned(), 0),
+        );
+
+        // Relay recovers -> wake the retained outbound fanout and let explicit
+        // `retry_group_convergence` publish and finalize the queued delete,
+        // scrubbing raw `app_events` immediately.
+        relay.allow_publishes();
+        assert_eq!(client.note_connectivity_restored().unwrap(), 1);
+        client.retry_group_convergence(&group_id).await.unwrap();
+        assert!(
+            client
+                .runtime
+                .session()
+                .outbound_fanouts()
+                .unwrap()
+                .is_empty(),
+            "retry_group_convergence must publish and retire the queued delete fanout"
+        );
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            (String::new(), "[]".to_owned(), 1),
+        );
+    }
+
+    /// Regression for #4433: a local delete that first fails with
+    /// `local_publish_failed` (`invalidated = 1`) and is later accepted and
+    /// revived during finalization must scrub raw `app_events` plaintext and
+    /// tags immediately after the outer transaction commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finalize_published_delete_scrubs_revived_local_delete() {
+        use cgka_traits::app_event::AppMessageRetentionDecision;
+        use std::sync::Arc;
+        use storage_sqlite::StoredAppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let account = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-finalize.example")
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group("revived delete", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group");
+        let group_hex = hex::encode(group_id.as_slice());
+        let epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "m-revived".to_owned(),
+                source_message_id_hex: Some("src-m-revived".to_owned()),
+                source_epoch: Some(epoch),
+                direction: "sent".to_owned(),
+                sender: account.account_id_hex.clone(),
+                plaintext: "revived delete secret body".to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: vec![vec![
+                    "imeta".to_owned(),
+                    "url https://blossom.example/secret-blob".to_owned(),
+                ]],
+                recorded_at: 1_000,
+                received_at: 1_000,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "d-revived".to_owned(),
+                source_message_id_hex: None,
+                source_epoch: None,
+                direction: "sent".to_owned(),
+                sender: account.account_id_hex.clone(),
+                plaintext: String::new(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+                tags: vec![vec!["e".to_owned(), "m-revived".to_owned()]],
+                recorded_at: 1_005,
+                received_at: 1_005,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        assert!(
+            app_storage
+                .invalidate_app_event_by_message_id(&group_hex, "d-revived", "local_publish_failed")
+                .unwrap()
+                .is_some()
+        );
+
+        let mut effects = marmot_session::AccountDeviceEffects::default();
+        effects
+            .published_app_messages
+            .push(marmot_session::PublishedApplicationMessage {
+                publication_observation: None,
+                group_id: group_id.clone(),
+                message_id: cgka_traits::MessageId::new(vec![0x22; 32]),
+                app_event_id: "d-revived".to_owned(),
+                source_epoch: cgka_traits::EpochId(epoch),
+                retention: AppMessageRetentionDecision::new(1_005, 0),
+                authority: None,
+            });
+
+        let (_updates, finalized) = client
+            .finalize_published_app_message_source_retention_with_status(&effects)
+            .unwrap();
+        assert!(finalized);
+
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-revived"),
+            (String::new(), "[]".to_owned(), 1),
+            "revived delete must scrub raw app_events immediately"
+        );
+        let source_hex = hex::encode([0x22; 32]);
+        assert!(
+            app_storage
+                .invalidate_app_event_by_source(&source_hex, "reorg")
+                .unwrap()
+                .is_some()
+        );
+        let row = app_storage
+            .timeline_message(&group_hex, "m-revived")
+            .unwrap()
+            .expect("scrubbed tombstone present");
+        assert!(row.deleted);
+        assert_eq!(row.plaintext, "");
+        assert!(row.tags.is_empty());
+    }
+
+    /// Regression for #4433 (SC-083): a winning rival disband emits
+    /// `[GroupStateChanged(GroupDisbanded), AppMessageInvalidated(delete)]` in
+    /// one convergence batch after the engine record is already terminal.
+    /// Settled scrubbing must wait until the batch's withdrawals have applied
+    /// so the target of a withdrawn losing-branch delete is restored rather
+    /// than permanently erased, while non-withdrawn deletes still scrub.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_disband_with_queued_delete_withdrawal_preserves_restored_message() {
+        use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent, GroupStateChange};
+        use std::sync::Arc;
+        use storage_sqlite::StoredAppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let account = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-disband-batch.example")
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group("rival disband", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group");
+        let group_hex = hex::encode(group_id.as_slice());
+        let epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
+        let peer = "bb".repeat(32);
+
+        // Advance engine storage to terminal disbanded state (as convergence
+        // does before returning the event batch to the app).
+        let storage = app.account_storage("alice").unwrap();
+        let mut record = client.runtime.group_record(&group_id).unwrap();
+        record.disbanded = Some(cgka_traits::group::DisbandTombstone {
+            epoch: cgka_traits::EpochId(epoch),
+            actor: cgka_traits::MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
+            origin_commit_id: None,
+            commit_digest: [0x33; 32],
+            local_was_committer_leaf: false,
+            former_members: Vec::new(),
+            announced: true,
+        });
+        storage.put_group(&record).unwrap();
+        drop(client);
+
+        let mut reopened = app.client("alice").await.unwrap();
+        let app_storage = storage.app_storage();
+        let del_wire_id = cgka_traits::MessageId::new(vec![0x44; 32]);
+        let del_source_hex = hex::encode(del_wire_id.as_slice());
+        let restored_tags = vec![vec![
+            "imeta".to_owned(),
+            "url https://blossom.example/must-survive".to_owned(),
+        ]];
+        for (id, body, tags, del_id, del_src) in [
+            (
+                "m-restored",
+                "plaintext whose delete loses the fork",
+                restored_tags.clone(),
+                "d-withdrawn",
+                del_source_hex.clone(),
+            ),
+            (
+                "m-kept-deleted",
+                "plaintext whose delete survives disband",
+                Vec::new(),
+                "d-kept",
+                "src-d-kept".to_owned(),
+            ),
+        ] {
+            app_storage
+                .record_app_event(&StoredAppEvent {
+                    group_id_hex: group_hex.clone(),
+                    message_id_hex: id.to_owned(),
+                    source_message_id_hex: Some(format!("src-{id}")),
+                    source_epoch: Some(epoch),
+                    direction: "received".to_owned(),
+                    sender: peer.clone(),
+                    plaintext: body.to_owned(),
+                    kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                    tags,
+                    recorded_at: 1_000,
+                    received_at: 1_000,
+                    origin_commit_id: None,
+                    moderation_grant: false,
+                })
+                .unwrap();
+            app_storage
+                .record_app_event(&StoredAppEvent {
+                    group_id_hex: group_hex.clone(),
+                    message_id_hex: del_id.to_owned(),
+                    source_message_id_hex: Some(del_src),
+                    source_epoch: Some(epoch),
+                    direction: "received".to_owned(),
+                    sender: peer.clone(),
+                    plaintext: String::new(),
+                    kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+                    tags: vec![vec!["e".to_owned(), id.to_owned()]],
+                    recorded_at: 1_001,
+                    received_at: 1_001,
+                    origin_commit_id: None,
+                    moderation_grant: false,
+                })
+                .unwrap();
+        }
+
+        let effects = marmot_session::AccountDeviceEffects {
+            events: vec![
+                GroupEvent::GroupStateChanged {
+                    group_id: group_id.clone(),
+                    epoch: cgka_traits::EpochId(epoch),
+                    actor: None,
+                    change: GroupStateChange::GroupDisbanded,
+                    origin_commit_id: None,
+                },
+                GroupEvent::AppMessageInvalidated {
+                    group_id: group_id.clone(),
+                    message_id: del_wire_id,
+                    epoch: cgka_traits::EpochId(epoch),
+                    reason: AppMessageInvalidationReason::LosingBranch,
+                    decrypted_payload_ref: None,
+                },
+            ],
+            ..Default::default()
+        };
+        reopened.retain_effect_projection(&effects, "", 1_010, false);
+        reopened
+            .retry_applied_effect_projections_buffered()
+            .await
+            .unwrap();
+
+        let restored = app_storage
+            .timeline_message(&group_hex, "m-restored")
+            .unwrap()
+            .expect("restored message present");
+        assert!(!restored.deleted, "withdrawn delete must restore message");
+        assert_eq!(restored.plaintext, "plaintext whose delete loses the fork");
+        assert_eq!(restored.tags, restored_tags);
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-restored"),
+            (
+                "plaintext whose delete loses the fork".to_owned(),
+                serde_json::to_string(&restored_tags).unwrap(),
+                0,
+            ),
+        );
+
+        // Non-withdrawn deleted message in the disbanded group must still scrub.
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-kept-deleted"),
+            (String::new(), "[]".to_owned(), 1),
+        );
+    }
+
+    /// Regression for #4433 (SC-083): a long rival branch (> `max_rewind_commits`)
+    /// advances the engine epoch past a losing-branch delete before the app
+    /// projects `[EpochChanged, AppMessageInvalidated(delete)]` — either in one
+    /// batch or split across two retained batches. Scrubbing must wait until
+    /// all queued batches for the group finish projecting so the target is
+    /// restored, while non-withdrawn settled deletes still scrub afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_long_rival_epoch_jump_with_queued_delete_withdrawal_preserves_restored_message()
+    {
+        use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
+        use std::sync::Arc;
+        use storage_sqlite::StoredAppEvent;
+
+        for split_batches in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            marmot_account::AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-reorg-batch.example")
+                .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+            let mut client = app.client("alice").await.unwrap();
+            let group_id = client
+                .create_group("long rival reorg", &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("group");
+            let group_hex = hex::encode(group_id.as_slice());
+            let base_epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
+            let jumped_epoch = base_epoch + 7;
+            let peer = "cc".repeat(32);
+
+            let storage = app.account_storage("alice").unwrap();
+            let mut record = client.runtime.group_record(&group_id).unwrap();
+            record.epoch = cgka_traits::EpochId(jumped_epoch);
+            storage.put_group(&record).unwrap();
+            drop(client);
+
+            let mut reopened = app.client("alice").await.unwrap();
+            let app_storage = storage.app_storage();
+            let del_wire_id = cgka_traits::MessageId::new(vec![0x55; 32]);
+            let del_source_hex = hex::encode(del_wire_id.as_slice());
+            let restored_tags = vec![vec![
+                "imeta".to_owned(),
+                "url https://blossom.example/reorg-survive".to_owned(),
+            ]];
+
+            for (id, body, tags, del_id, del_src) in [
+                (
+                    "m-reorg-restored",
+                    "plaintext restored after 7-commit rival",
+                    restored_tags.clone(),
+                    "d-reorg-withdrawn",
+                    del_source_hex.clone(),
+                ),
+                (
+                    "m-reorg-settled",
+                    "plaintext with non-withdrawn settled delete",
+                    Vec::new(),
+                    "d-reorg-settled",
+                    "src-d-reorg-settled".to_owned(),
+                ),
+            ] {
+                app_storage
+                    .record_app_event(&StoredAppEvent {
+                        group_id_hex: group_hex.clone(),
+                        message_id_hex: id.to_owned(),
+                        source_message_id_hex: Some(format!("src-{id}")),
+                        source_epoch: Some(base_epoch + 1),
+                        direction: "received".to_owned(),
+                        sender: peer.clone(),
+                        plaintext: body.to_owned(),
+                        kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                        tags,
+                        recorded_at: 1_000,
+                        received_at: 1_000,
+                        origin_commit_id: None,
+                        moderation_grant: false,
+                    })
+                    .unwrap();
+                app_storage
+                    .record_app_event(&StoredAppEvent {
+                        group_id_hex: group_hex.clone(),
+                        message_id_hex: del_id.to_owned(),
+                        source_message_id_hex: Some(del_src),
+                        source_epoch: Some(base_epoch + 1),
+                        direction: "received".to_owned(),
+                        sender: peer.clone(),
+                        plaintext: String::new(),
+                        kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+                        tags: vec![vec!["e".to_owned(), id.to_owned()]],
+                        recorded_at: 1_001,
+                        received_at: 1_001,
+                        origin_commit_id: None,
+                        moderation_grant: false,
+                    })
+                    .unwrap();
+            }
+
+            let epoch_evt = GroupEvent::EpochChanged {
+                group_id: group_id.clone(),
+                from: cgka_traits::EpochId(base_epoch + 1),
+                to: cgka_traits::EpochId(jumped_epoch),
+            };
+            let inv_evt = GroupEvent::AppMessageInvalidated {
+                group_id: group_id.clone(),
+                message_id: del_wire_id,
+                epoch: cgka_traits::EpochId(base_epoch + 1),
+                reason: AppMessageInvalidationReason::LosingBranch,
+                decrypted_payload_ref: None,
+            };
+
+            if split_batches {
+                let batch_0 = marmot_session::AccountDeviceEffects {
+                    events: vec![epoch_evt],
+                    ..Default::default()
+                };
+                let batch_1 = marmot_session::AccountDeviceEffects {
+                    events: vec![inv_evt],
+                    ..Default::default()
+                };
+                reopened.retain_effect_projection(&batch_0, "", 1_010, false);
+                reopened.retain_effect_projection(&batch_1, "", 1_011, false);
+            } else {
+                let batch = marmot_session::AccountDeviceEffects {
+                    events: vec![epoch_evt, inv_evt],
+                    ..Default::default()
+                };
+                reopened.retain_effect_projection(&batch, "", 1_010, false);
+            }
+
+            reopened
+                .retry_applied_effect_projections_buffered()
+                .await
+                .unwrap();
+
+            let restored = app_storage
+                .timeline_message(&group_hex, "m-reorg-restored")
+                .unwrap()
+                .expect("restored message present");
+            assert!(
+                !restored.deleted,
+                "split_batches={split_batches}: withdrawn delete must restore target"
+            );
+            assert_eq!(
+                restored.plaintext,
+                "plaintext restored after 7-commit rival"
+            );
+            assert_eq!(restored.tags, restored_tags);
+            assert_eq!(
+                raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reorg-restored"),
+                (
+                    "plaintext restored after 7-commit rival".to_owned(),
+                    serde_json::to_string(&restored_tags).unwrap(),
+                    0,
+                ),
+            );
+            assert_eq!(
+                raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reorg-settled"),
+                (String::new(), "[]".to_owned(), 1),
+                "split_batches={split_batches}: non-withdrawn settled delete must scrub after batch"
+            );
+        }
+    }
+
+    /// Regression for #4433: if local-delete scrubbing fails transiently when
+    /// a queued delete finishes publishing, finalization must keep the
+    /// accepted outbound fanout unacknowledged until logical erasure commits,
+    /// and reopening a quiet group without epoch advancement must also recover
+    /// any published own delete while preserving active-epoch media secrets and
+    /// remote unsettled deletes (SC-083).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_local_delete_scrub_preserves_fanout_and_recovers_on_retry_and_reopen() {
+        use std::sync::Arc;
+        use storage_sqlite::StoredAppEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let account = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://scrub-retry-fault.example")
+            .with_test_relay_client(relay.clone());
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group("scrub retry fault", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("group");
+        let group_hex = hex::encode(group_id.as_slice());
+
+        // Path A: queued local delete hits a transient SQLite failure during
+        // scrubbing -> accepted fanout stays durable (unacknowledged) until a
+        // subsequent retry commits erasure (with no epoch advancement).
+        let msg_id = client
+            .send(&group_id, b"local delete surviving transient scrub error")
+            .await
+            .unwrap()
+            .message_ids
+            .into_iter()
+            .next()
+            .expect("sent message");
+        relay.fail_publishes_as_possibly_exposed();
+        let delete_summary = client.delete_message(&group_id, &msg_id).await.unwrap();
+        assert_eq!(
+            delete_summary.accept_disposition,
+            cgka_traits::SendAcceptDisposition::CompletionUnknown,
+        );
+
+        let path = app.account_storage_path("alice");
+        let keys = app.account_home().load_signing_keys("alice").unwrap();
+        let key = app
+            .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
+            .unwrap();
+        storage_sqlite::expect_uncounted_writes_for_test(&path);
+        let fault_conn = rusqlite::Connection::open(&path).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &fault_conn,
+            &key,
+            storage_sqlite::SqlCipherHardening::cipher_only(),
+        )
+        .unwrap();
+        fault_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_local_scrub
+                 BEFORE UPDATE ON app_events
+                 WHEN NEW.content_scrubbed = 1
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected transient scrub failure');
+                 END;",
+            )
+            .unwrap();
+
+        relay.allow_publishes();
+        assert_eq!(client.note_connectivity_restored().unwrap(), 1);
+        client.retry_group_convergence(&group_id).await.unwrap();
+        assert!(
+            !client
+                .runtime
+                .session()
+                .outbound_fanouts()
+                .unwrap()
+                .is_empty(),
+            "accepted delete fanout must stay unacknowledged when scrub fails"
+        );
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            (
+                "local delete surviving transient scrub error".to_owned(),
+                "[]".to_owned(),
+                0,
+            ),
+        );
+
+        fault_conn
+            .execute_batch("DROP TRIGGER fail_local_scrub;")
+            .unwrap();
+        drop(fault_conn);
+
+        client.retry_group_convergence(&group_id).await.unwrap();
+        assert!(
+            client
+                .runtime
+                .session()
+                .outbound_fanouts()
+                .unwrap()
+                .is_empty(),
+            "accepted delete fanout must retire once scrub commits"
+        );
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, &msg_id),
+            (String::new(), "[]".to_owned(), 1),
+        );
+
+        // Path B: reopening a quiet group (no epoch advance, no remaining
+        // fanout) must still scrub an unscrubbed published own delete via
+        // `reconcile_live_engine_groups`, while keeping active-epoch media
+        // secrets and remote unsettled deletes intact.
+        let epoch = client.runtime.group_record(&group_id).unwrap().epoch.0;
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        let media_component_id = super::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID;
+        app_storage
+            .remember_encrypted_media_epoch_secret(
+                &group_hex,
+                media_component_id,
+                epoch,
+                &[0x77; 32],
+            )
+            .unwrap();
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "m-reopen-local".to_owned(),
+                source_message_id_hex: Some("src-m-reopen-local".to_owned()),
+                source_epoch: Some(epoch),
+                direction: "sent".to_owned(),
+                sender: account.account_id_hex.clone(),
+                plaintext: "local delete missed before crash".to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: vec![vec![
+                    "imeta".to_owned(),
+                    format!(
+                        "v {}",
+                        cgka_traits::app_components::ENCRYPTED_MEDIA_FORMAT_V2
+                    ),
+                    "url https://blossom.example/reopen-local".to_owned(),
+                ]],
+                recorded_at: 2_000,
+                received_at: 2_000,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "d-reopen-local".to_owned(),
+                source_message_id_hex: Some("src-d-reopen-local".to_owned()),
+                source_epoch: Some(epoch),
+                direction: "sent".to_owned(),
+                sender: account.account_id_hex.clone(),
+                plaintext: String::new(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+                tags: vec![vec!["e".to_owned(), "m-reopen-local".to_owned()]],
+                recorded_at: 2_001,
+                received_at: 2_001,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        let peer = "dd".repeat(32);
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "m-reopen-peer".to_owned(),
+                source_message_id_hex: Some("src-m-reopen-peer".to_owned()),
+                source_epoch: Some(epoch),
+                direction: "received".to_owned(),
+                sender: peer.clone(),
+                plaintext: "peer delete inside rollback horizon".to_owned(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+                tags: Vec::new(),
+                recorded_at: 2_002,
+                received_at: 2_002,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        app_storage
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: group_hex.clone(),
+                message_id_hex: "d-reopen-peer".to_owned(),
+                source_message_id_hex: Some("src-d-reopen-peer".to_owned()),
+                source_epoch: Some(epoch),
+                direction: "received".to_owned(),
+                sender: peer,
+                plaintext: String::new(),
+                kind: cgka_traits::MARMOT_APP_EVENT_KIND_DELETE,
+                tags: vec![vec!["e".to_owned(), "m-reopen-peer".to_owned()]],
+                recorded_at: 2_003,
+                received_at: 2_003,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+        drop(client);
+
+        let mut reopened = app.client("alice").await.unwrap();
+        reopened.reconcile_live_engine_groups().unwrap();
+
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reopen-local"),
+            (String::new(), "[]".to_owned(), 1),
+            "published own delete must scrub on reopen without epoch advancement"
+        );
+        assert_eq!(
+            raw_app_event_scrub_columns(&app, "alice", &group_hex, "m-reopen-peer"),
+            (
+                "peer delete inside rollback horizon".to_owned(),
+                "[]".to_owned(),
+                0,
+            ),
+            "remote delete inside rollback horizon must remain unscrubbed (SC-083)"
+        );
+        assert!(
+            app_storage
+                .encrypted_media_epoch_secret(&group_hex, media_component_id, epoch)
+                .unwrap()
+                .is_some(),
+            "active-epoch media secret must remain available until epoch leaves active window"
+        );
     }
 }

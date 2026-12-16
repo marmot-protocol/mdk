@@ -474,6 +474,11 @@ pub struct RetentionExpiryScan {
     pub expired_unread: bool,
     /// A row is due at `skew_now_seconds`: provably expired.
     pub expired_rows: bool,
+    /// At least one provably expired row (`retention_expires_at <=
+    /// skew_now_seconds`) is not protected as unread (nor a modifier of an
+    /// expired unread row), so a partial retention sweep can prune now even if
+    /// `expired_unread` is true.
+    pub prunable_expired_rows: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3050,6 +3055,189 @@ fn timeline_exists_tx(
     .map(|value| value != 0)
 }
 
+/// Shared SQL predicate over `app_events` (aliased as `e`) matching rows that
+/// retention must keep because they are still unread (or are `kind IN (7, 1009,
+/// 1018)` modifiers of an expired unread row). Used by both
+/// [`retention_expiry_scan_tx`] and partial read-only retention pruning so the
+/// scan and prune can never disagree on whether work is due.
+///
+/// Returns `Ok(None)` when no row in `group_id_hex` can be unread (for example,
+/// a `ReInit` predecessor hop strictly before the head's read cursor).
+pub(crate) fn unread_protected_app_event_predicate_tx(
+    tx: &Connection,
+    local_account_id_hex: &str,
+    group_id_hex: &str,
+    cutoff_seconds: u64,
+    first_param: usize,
+) -> StorageResult<Option<(String, Vec<rusqlite::types::Value>)>> {
+    let group_id_hex = canonical_group_id_hex(group_id_hex);
+    let group_id_hex = group_id_hex.as_ref();
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
+    let head_hex = chain.last().map(String::as_str).unwrap_or(group_id_hex);
+    let hop_idx = chain
+        .iter()
+        .position(|hop| hop == group_id_hex)
+        .unwrap_or(0);
+    let read_state = read_state_tx(tx, head_hex)?;
+    unread_protected_app_event_predicate_with_state(
+        local_account_id_hex,
+        &chain,
+        hop_idx,
+        read_state.as_ref(),
+        cutoff_seconds,
+        first_param,
+    )
+}
+
+fn unread_protected_app_event_predicate_with_state(
+    local_account_id_hex: &str,
+    chain: &[String],
+    hop_idx: usize,
+    read_state: Option<&ConversationReadState>,
+    cutoff_seconds: u64,
+    first_param: usize,
+) -> StorageResult<Option<(String, Vec<rusqlite::types::Value>)>> {
+    let mut params = Vec::new();
+    match read_state {
+        Some(read_state) if read_state.has_read_marker() => {
+            if matches!(
+                hop_read_state(Some(read_state), hop_idx),
+                HopReadCursor::None | HopReadCursor::BeforeMarker
+            ) {
+                return Ok(None);
+            }
+            let local_p = first_param;
+            params.push(rusqlite::types::Value::Text(
+                local_account_id_hex.to_owned(),
+            ));
+            let cutoff_p = first_param + params.len();
+            params.push(rusqlite::types::Value::Integer(u64_to_i64(cutoff_seconds)?));
+            let Some((own_cursor_sql, own_cursor_params)) = unread_cursor_clause_for_hop(
+                hop_read_state(Some(read_state), hop_idx),
+                first_param + params.len(),
+            )?
+            else {
+                return Ok(None);
+            };
+            params.extend(own_cursor_params);
+            let activity_filter = chat_list_activity_filter_sql("");
+            let own_clause = format!(
+                "EXISTS (
+                    SELECT 1 FROM message_timeline
+                    WHERE message_timeline.group_id_hex = e.group_id_hex
+                      AND message_timeline.message_id_hex = e.message_id_hex
+                      AND {activity_filter}
+                      AND deleted = 0
+                      AND invalidation_status IS NULL
+                      AND sender NOT IN (SELECT public_key FROM user_blocks)
+                      AND sender != ?{local_p}
+                      AND {NOT_IMPORTED_SQL}
+                      AND {NOT_AGENT_THREAD_WORDS_SQL}
+                      AND {own_cursor_sql}
+                )"
+            );
+            let mut modifier_branches = Vec::new();
+            for (i, hop) in chain[..=hop_idx].iter().enumerate() {
+                let hop_cursor = hop_read_state(Some(read_state), i);
+                if matches!(
+                    hop_cursor,
+                    HopReadCursor::None | HopReadCursor::BeforeMarker
+                ) {
+                    continue;
+                }
+                let hop_p = first_param + params.len();
+                params.push(rusqlite::types::Value::Text(hop.clone()));
+                let Some((hop_cursor_sql, hop_cursor_params)) =
+                    unread_cursor_clause_for_hop(hop_cursor, first_param + params.len())?
+                else {
+                    continue;
+                };
+                params.extend(hop_cursor_params);
+                modifier_branches.push(format!(
+                    "EXISTS (
+                        SELECT 1 FROM message_timeline
+                        WHERE message_timeline.group_id_hex = ?{hop_p}
+                          AND message_timeline.message_id_hex IN (
+                              SELECT mme.target_message_id_hex
+                              FROM message_modifier_edges AS mme
+                              WHERE mme.group_id_hex = e.group_id_hex
+                                AND mme.modifier_message_id_hex = e.message_id_hex
+                          )
+                          AND {activity_filter}
+                          AND deleted = 0
+                          AND invalidation_status IS NULL
+                          AND sender NOT IN (SELECT public_key FROM user_blocks)
+                          AND sender != ?{local_p}
+                          AND {NOT_IMPORTED_SQL}
+                          AND {NOT_AGENT_THREAD_WORDS_SQL}
+                          AND EXISTS (
+                              SELECT 1 FROM app_events AS target
+                              WHERE target.group_id_hex = message_timeline.group_id_hex
+                                AND target.message_id_hex = message_timeline.message_id_hex
+                                AND target.retention_expires_at <= ?{cutoff_p}
+                          )
+                          AND {hop_cursor_sql}
+                    )"
+                ));
+            }
+            let predicate = if modifier_branches.is_empty() {
+                own_clause
+            } else {
+                format!(
+                    "({own_clause} OR (e.kind IN (7, 1009, 1018) AND ({})))",
+                    modifier_branches.join(" OR ")
+                )
+            };
+            Ok(Some((predicate, params)))
+        }
+        _ => {
+            let cutoff_p = first_param;
+            params.push(rusqlite::types::Value::Integer(u64_to_i64(cutoff_seconds)?));
+            let mut hop_placeholders = Vec::with_capacity(hop_idx + 1);
+            for hop in &chain[..=hop_idx] {
+                let hop_p = first_param + params.len();
+                params.push(rusqlite::types::Value::Text(hop.clone()));
+                hop_placeholders.push(format!("?{hop_p}"));
+            }
+            let hop_in = hop_placeholders.join(", ");
+            let predicate = format!(
+                "((e.direction = 'received'
+                    AND e.sender NOT IN (SELECT public_key FROM user_blocks)
+                    AND NOT marmot_agent_thread_words(e.kind, e.tags_json, e.sender)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM app_event_imports AS imported
+                        WHERE imported.group_id_hex = e.group_id_hex
+                          AND imported.message_id_hex = e.message_id_hex
+                    ))
+                 OR (e.kind IN (7, 1009, 1018)
+                    AND EXISTS (
+                        SELECT 1 FROM app_events AS target
+                        WHERE target.group_id_hex IN ({hop_in})
+                          AND target.message_id_hex IN (
+                              SELECT mme.target_message_id_hex
+                              FROM message_modifier_edges AS mme
+                              WHERE mme.group_id_hex = e.group_id_hex
+                                AND mme.modifier_message_id_hex = e.message_id_hex
+                          )
+                          AND target.direction = 'received'
+                          AND target.retention_expires_at IS NOT NULL
+                          AND target.retention_expires_at <= ?{cutoff_p}
+                          AND target.sender NOT IN (SELECT public_key FROM user_blocks)
+                          AND NOT marmot_agent_thread_words(
+                              target.kind, target.tags_json, target.sender
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM app_event_imports AS imported
+                              WHERE imported.group_id_hex = target.group_id_hex
+                                AND imported.message_id_hex = target.message_id_hex
+                          )
+                    )))"
+            );
+            Ok(Some((predicate, params)))
+        }
+    }
+}
+
 /// Read-side facts for the marmot-app retention sweep (mdk#2425). The unread
 /// leg reuses [`unread_cursor_clause`] under the projection's exact row
 /// universe, so the sweep cannot classify a row as read that the projection
@@ -3080,7 +3268,7 @@ fn retention_expiry_scan_tx(
         tx,
         "SELECT EXISTS(SELECT 1 FROM app_events
                   WHERE group_id_hex = ?1 AND retention_expires_at <= ?2)",
-        &[group.clone(), skew_now],
+        &[group.clone(), skew_now.clone()],
     )?;
 
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
@@ -3089,7 +3277,8 @@ fn retention_expiry_scan_tx(
         .iter()
         .position(|hop| hop == group_id_hex)
         .unwrap_or(0);
-    let expired_unread = match read_state_tx(tx, head_hex)? {
+    let read_state = read_state_tx(tx, head_hex)?;
+    let expired_unread = match read_state.as_ref() {
         // Each unread row looks up its own expiry through the unique
         // `(group_id_hex, message_id_hex)` key, so the check walks the unread
         // rows only. Listing the group's expired message ids instead cost its
@@ -3097,7 +3286,7 @@ fn retention_expiry_scan_tx(
         // (mdk#3986).
         Some(read_state) if read_state.has_read_marker() => {
             if let Some((cursor_sql, cursor_params)) =
-                unread_cursor_clause_for_hop(hop_read_state(Some(&read_state), hop_idx), 4)?
+                unread_cursor_clause_for_hop(hop_read_state(Some(read_state), hop_idx), 4)?
             {
                 let activity_filter = chat_list_activity_filter_sql("");
                 let sql = format!(
@@ -3117,7 +3306,7 @@ fn retention_expiry_scan_tx(
                         AND {cursor_sql})"
                 );
                 let mut params = vec![
-                    group,
+                    group.clone(),
                     rusqlite::types::Value::Text(local_account_id_hex.to_owned()),
                     now,
                 ];
@@ -3146,14 +3335,43 @@ fn retention_expiry_scan_tx(
                             WHERE imported.group_id_hex = app_events.group_id_hex
                               AND imported.message_id_hex = app_events.message_id_hex))"
             ),
-            &[group, now],
+            &[group.clone(), now],
         )?,
+    };
+
+    let prunable_expired_rows = if !expired_rows {
+        false
+    } else if !expired_unread && hop_idx == 0 {
+        true
+    } else if let Some((unread_sql, unread_params)) =
+        unread_protected_app_event_predicate_with_state(
+            local_account_id_hex,
+            &chain,
+            hop_idx,
+            read_state.as_ref(),
+            skew_now_seconds,
+            3,
+        )?
+    {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM app_events AS e
+              WHERE e.group_id_hex = ?1
+                AND e.retention_expires_at IS NOT NULL
+                AND e.retention_expires_at <= ?2
+                AND NOT ({unread_sql}))"
+        );
+        let mut params = vec![group, skew_now];
+        params.extend(unread_params);
+        timeline_exists_tx(tx, &sql, &params)?
+    } else {
+        true
     };
 
     Ok(RetentionExpiryScan {
         skew_boundary_rows,
         expired_unread,
         expired_rows,
+        prunable_expired_rows,
     })
 }
 

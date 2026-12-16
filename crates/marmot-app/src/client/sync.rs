@@ -585,6 +585,10 @@ struct EffectProjectionProgress {
     /// Groups a recorded message owes a plaintext-retention prune, run once
     /// per group when the batch's events are projected (mdk#3805).
     retention_prunes: Vec<GroupId>,
+    /// Groups whose settled deleted `app_events` scrub is owed once this batch
+    /// and any other retained batches for the group have finished projecting
+    /// (including `AppMessageInvalidated` withdrawals; SC-083).
+    scrub_groups: Vec<GroupId>,
 }
 
 /// Whether `event` is an application message for a group the mirror holds.
@@ -610,6 +614,12 @@ fn plain_message_on_mirrored_group(
 fn owe_retention_prune(retention_prunes: &mut Vec<GroupId>, group_id: &GroupId) {
     if !retention_prunes.contains(group_id) {
         retention_prunes.push(group_id.clone());
+    }
+}
+
+fn owe_settled_scrub(scrub_groups: &mut Vec<GroupId>, group_id: &GroupId) {
+    if !scrub_groups.contains(group_id) {
+        scrub_groups.push(group_id.clone());
     }
 }
 
@@ -1080,10 +1090,38 @@ impl AppClient {
         let queued = self.pending_applied_effects.len();
         self.retain_effect_projection(effects, "", unix_now_seconds(), false);
         if self.pending_applied_effects.len() > queued {
-            self.pending_applied_effects
-                .back_mut()
-                .expect("new batch")
-                .native_only = true;
+            let batch = self.pending_applied_effects.back_mut().expect("new batch");
+            batch.native_only = true;
+            // Outbound commits advance epochs on this native-only path without
+            // passing `EpochChanged` through `observe_drained_session_events`;
+            // defer the settled delete scrub onto this batch so it runs only
+            // after all earlier retained effect batches (which may carry
+            // `AppMessageInvalidated` withdrawals) have projected (SC-083).
+            let has_unprojected_invalidation = |target: &GroupId| {
+                effects.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        cgka_traits::engine::GroupEvent::AppMessageInvalidated { group_id, .. }
+                            if group_id == target
+                    )
+                })
+            };
+            for event in &effects.events {
+                match event {
+                    cgka_traits::engine::GroupEvent::EpochChanged { group_id, .. }
+                    | cgka_traits::engine::GroupEvent::CommitRolledBack { group_id, .. }
+                    | cgka_traits::engine::GroupEvent::GroupStateChanged {
+                        group_id,
+                        change:
+                            cgka_traits::engine::GroupStateChange::GroupDisbanded
+                            | cgka_traits::engine::GroupStateChange::GroupReinitialized { .. },
+                        ..
+                    } if !has_unprojected_invalidation(group_id) => {
+                        owe_settled_scrub(&mut batch.progress.scrub_groups, group_id)
+                    }
+                    _ => {}
+                }
+            }
         }
         let successors_added = self.project_created_reinit_successors(&effects.events)?;
         if successors_added {
@@ -2236,6 +2274,7 @@ impl AppClient {
                         group_metadata.as_ref(),
                         &mut event_summary,
                         &mut progress.retention_prunes,
+                        &mut progress.scrub_groups,
                     )
                 {
                     self.record_v5_event_projection_failure(
@@ -2291,6 +2330,7 @@ impl AppClient {
                     &mut event_summary,
                     &mut event_progress.terminal_cleanup,
                     reinit_origin.as_ref(),
+                    &mut progress.scrub_groups,
                 );
                 match projected {
                     Ok(dirty) => progress.routes_dirty |= dirty,
@@ -2501,7 +2541,7 @@ impl AppClient {
         }
     }
 
-    fn retain_effect_projection(
+    pub(super) fn retain_effect_projection(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
         source_message_id_hex: &str,
@@ -2787,8 +2827,68 @@ impl AppClient {
             summary.merge(pending.uncommitted_summary);
             self.pending_applied_effects.pop_front();
             self.retained_projection_failures = 0;
+            for group_id in pending.progress.scrub_groups {
+                owe_settled_scrub(&mut self.pending_settled_scrub_groups, &group_id);
+            }
+            self.drain_ready_settled_scrub_groups();
         }
         Ok(routes_dirty)
+    }
+
+    /// Returns whether any retained, unprojected effect batch still holds
+    /// unprojected events for `group_id` (or another hop in its `ReInit`
+    /// lineage). Settled scrubbing skips the group until those batches finish
+    /// so queued `AppMessageInvalidated` withdrawals apply before reading the
+    /// post-reorg engine epoch or terminal state (SC-083).
+    pub(crate) fn has_unprojected_retained_events_for_group(&self, group_id: &GroupId) -> bool {
+        if self.pending_applied_effects.is_empty() {
+            return false;
+        }
+        let requested_hex = hex::encode(group_id.as_slice());
+        let lineage = match self.app.account_storage(&self.state.label).and_then(|s| {
+            s.app_storage()
+                .reinit_lineage_chain_hex_rw(&requested_hex)
+                .map_err(AppError::from)
+        }) {
+            Ok(chain) => chain,
+            // Fail closed while retained batches are pending so we never scrub
+            // ahead of an unprojected withdrawal if lineage lookup fails.
+            Err(_) => return true,
+        };
+        self.pending_applied_effects.iter().any(|pending| {
+            if pending.activity_only || pending.native_only {
+                return false;
+            }
+            pending
+                .effects
+                .events
+                .iter()
+                .enumerate()
+                .any(|(idx, event)| {
+                    !pending
+                        .progress
+                        .events
+                        .get(idx)
+                        .is_some_and(|progress| progress.completed)
+                        && event_group_id(event).is_some_and(|event_group| {
+                            event_group == group_id
+                                || lineage
+                                    .iter()
+                                    .any(|hop| hop == &hex::encode(event_group.as_slice()))
+                        })
+                })
+        })
+    }
+
+    fn drain_ready_settled_scrub_groups(&mut self) {
+        let pending = std::mem::take(&mut self.pending_settled_scrub_groups);
+        for group_id in pending {
+            if self.has_unprojected_retained_events_for_group(&group_id) {
+                owe_settled_scrub(&mut self.pending_settled_scrub_groups, &group_id);
+            } else {
+                self.scrub_settled_deleted_app_events_best_effort(&group_id);
+            }
+        }
     }
 
     /// A strict read of a quarantined group cannot succeed until it rehydrates,
@@ -2841,7 +2941,9 @@ impl AppClient {
     }
 
     /// Commands without a returned summary retain their ordered output for the worker.
-    async fn retry_applied_effect_projections_buffered(&mut self) -> Result<bool, AppError> {
+    pub(super) async fn retry_applied_effect_projections_buffered(
+        &mut self,
+    ) -> Result<bool, AppError> {
         let mut summary = self.take_pending_applied_sync_summary();
         let result = self.retry_applied_effect_projections(&mut summary).await;
         self.pending_applied_sync_summary.merge(summary);
@@ -2862,6 +2964,8 @@ impl AppClient {
     /// released in the same batch or changing their ordering and provenance.
     pub(super) fn forget_pending_effect_projections(&mut self, group_id: &cgka_traits::GroupId) {
         let group_hex = hex::encode(group_id.as_slice());
+        self.pending_settled_scrub_groups
+            .retain(|id| id != group_id);
         self.pending_resumed_message_notifications
             .retain(|(group, _), _| group != group_id);
         for summary in [
@@ -2964,6 +3068,11 @@ impl AppClient {
                 .take(failed_cursor)
                 .filter(|report| &report.group_id != group_id)
                 .count();
+            pending
+                .progress
+                .retention_prunes
+                .retain(|id| id != group_id);
+            pending.progress.scrub_groups.retain(|id| id != group_id);
             std::sync::Arc::make_mut(&mut pending.effects)
                 .failed_app_messages
                 .retain(|report| &report.group_id != group_id);
@@ -5424,6 +5533,7 @@ impl AppClient {
         summary: &mut SyncSummary,
     ) -> Result<(), AppError> {
         let mut retention_prunes = Vec::new();
+        let mut scrub_groups = Vec::new();
         self.project_received_message_unpruned(
             message,
             sender_leaf,
@@ -5431,15 +5541,24 @@ impl AppClient {
             group_metadata,
             summary,
             &mut retention_prunes,
+            &mut scrub_groups,
         )?;
         for group_id in retention_prunes {
             self.prune_plaintext_retention_for_group(&group_id)?;
+        }
+        for group_id in scrub_groups {
+            self.scrub_settled_deleted_app_events_best_effort(&group_id);
         }
         Ok(())
     }
 
     /// Record `message`, leaving the prune of its group's expired plaintext
-    /// owed in `retention_prunes`, its batch's.
+    /// owed in `retention_prunes`, its batch's, and any settled delete scrub
+    /// owed in `scrub_groups`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal per-message projection threading batch prune and scrub queues"
+    )]
     fn project_received_message_unpruned(
         &mut self,
         message: crate::ReceivedMessage,
@@ -5448,6 +5567,7 @@ impl AppClient {
         group_metadata: Option<&cgka_traits::Group>,
         summary: &mut SyncSummary,
         retention_prunes: &mut Vec<GroupId>,
+        scrub_groups: &mut Vec<GroupId>,
     ) -> Result<(), AppError> {
         if notifications::is_push_gossip_kind(message.kind) {
             self.ingest_push_gossip_for_group(&message, sender_leaf, group_metadata);
@@ -5553,7 +5673,18 @@ impl AppClient {
                 message.received_at,
             )?
         };
+        let may_have_settled_delete = matches!(
+            message.kind,
+            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE
+                | cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REMOVE
+        ) || projection_update
+            .timeline_messages
+            .iter()
+            .any(|row| row.deleted);
         summary.projection_updates.push(projection_update);
+        if may_have_settled_delete {
+            owe_settled_scrub(scrub_groups, &message.group_id);
+        }
         // A recorded message moves no account answer; its group's entry is
         // checked again at the next publish (mdk#3805).
         self.mark_read_state_groups_dirty([&message.group_id]);
@@ -5942,12 +6073,18 @@ impl AppClient {
         summary: &mut SyncSummary,
     ) -> Result<bool, AppError> {
         let reinit_origin = self.reinit_origin_for_event(event)?;
-        self.observe_event_projection_effects_with_cleanup(
+        let mut scrub_groups = Vec::new();
+        let dirty = self.observe_event_projection_effects_with_cleanup(
             event,
             summary,
             &mut None,
             reinit_origin.as_ref(),
-        )
+            &mut scrub_groups,
+        )?;
+        for group_id in scrub_groups {
+            self.scrub_settled_deleted_app_events_best_effort(&group_id);
+        }
+        Ok(dirty)
     }
 
     fn observe_event_projection_effects_with_cleanup(
@@ -5956,6 +6093,7 @@ impl AppClient {
         summary: &mut SyncSummary,
         cleanup: &mut Option<Option<storage_sqlite::TimelineProjectionUpdate>>,
         reinit_origin: Option<&super::projection::VerifiedReInitOrigin>,
+        scrub_groups: &mut Vec<GroupId>,
     ) -> Result<bool, AppError> {
         let mut routes_dirty = false;
         // Timeline invalidation dispatch: `AppMessageInvalidated` withdraws
@@ -6040,6 +6178,7 @@ impl AppClient {
         | cgka_traits::engine::GroupEvent::CommitRolledBack { group_id, .. } = event
         {
             self.cleanup_stale_push_v2_tokens_best_effort(group_id);
+            owe_settled_scrub(scrub_groups, group_id);
         }
         if let cgka_traits::engine::GroupEvent::GroupStateChanged {
             group_id, change, ..
@@ -6059,10 +6198,12 @@ impl AppClient {
                         &group_id_hex,
                         &[],
                     );
+                    owe_settled_scrub(scrub_groups, group_id);
                 }
                 cgka_traits::engine::GroupStateChange::GroupReinitialized { .. } => {
                     routes_dirty = true;
                     self.retire_reinitialized_group_push_and_state(group_id)?;
+                    owe_settled_scrub(scrub_groups, group_id);
                     self.wake_held_external_ratchet_tree_welcomes()?;
                 }
                 _ => {}
@@ -6465,6 +6606,7 @@ impl AppClient {
                         group_metadata.as_ref(),
                         &mut event_summary,
                         &mut progress.retention_prunes,
+                        &mut progress.scrub_groups,
                     )?;
                 }
                 match event {
@@ -6510,6 +6652,7 @@ impl AppClient {
                     &mut event_summary,
                     &mut event_progress.terminal_cleanup,
                     reinit_origin.as_ref(),
+                    &mut progress.scrub_groups,
                 )?;
                 if self.state.groups.len() != before {
                     progress.routes_dirty = true;
