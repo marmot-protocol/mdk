@@ -1138,8 +1138,7 @@ impl AppClient {
     {
         let queued = self.pending_applied_effects.len();
         let batch_pq_scan = self.pending_applied_effects_are_app_storage_only()
-            && effects.published_app_messages.is_empty()
-            && effects.failed_app_messages.is_empty();
+            && self.effects_are_app_storage_only(effects);
         if batch_pq_scan {
             self.retain_effect_projection_without_pq_scan(effects, "", unix_now_seconds(), false);
         } else {
@@ -1183,6 +1182,7 @@ impl AppClient {
         // can suspend. Cancellation must not leave it owned by the command.
         self.queue_own_group_system_projection_updates(effects);
         if self.pending_applied_effects_are_app_storage_only() {
+            let failures_before = self.retained_projection_failures;
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
             let mut deferred_finish = finish.take();
@@ -1231,11 +1231,16 @@ impl AppClient {
                     if batch_pq_scan {
                         self.note_peer_pq_keys(effects);
                     }
-                    self.note_retained_projection_failure(&error);
+                    if self.retained_projection_failures == failures_before {
+                        self.note_retained_projection_failure(&error);
+                    }
                     *finish = deferred_finish;
                     return Err(error);
                 }
             }
+        }
+        if batch_pq_scan {
+            self.note_peer_pq_keys(effects);
         }
         let successors_added = self.project_created_reinit_successors(&effects.events)?;
         if successors_added {
@@ -2804,34 +2809,37 @@ impl AppClient {
         Ok(())
     }
 
+    fn effects_are_app_storage_only(&self, effects: &marmot_session::AccountDeviceEffects) -> bool {
+        let device_group = self.runtime.device_tag_group();
+        effects.published_app_messages.is_empty()
+            && effects.failed_app_messages.is_empty()
+            && !effects.events.iter().any(|event| {
+                if let Some(dg) = device_group
+                    && crate::groups::event_group_id(event) == Some(dg)
+                {
+                    return true;
+                }
+                // `adopt_account_pq_seed` writes the updated PQ proof
+                // signer to `engine_storage` via `self.runtime`.
+                matches!(
+                    event,
+                    cgka_traits::engine::GroupEvent::MessageReceived { payload, .. }
+                        if cgka_traits::app_event::MarmotAppEvent::decode(payload)
+                            .is_ok_and(|decoded| {
+                                decoded.kind == crate::client::account_pq_seed::KIND_ACCOUNT_PQ_SEED
+                            })
+                )
+            })
+    }
+
     /// Returns whether every currently retained projection batch can execute
     /// purely against `app_storage` without `.await` points or `engine_storage`
     /// writes, making it safe to coalesce inside a single `app_storage` SQLite
     /// write transaction without deadlocking across connections.
     pub(super) fn pending_applied_effects_are_app_storage_only(&self) -> bool {
-        let device_group = self.runtime.device_tag_group();
-        self.pending_applied_effects.iter().all(|pending| {
-            !pending.drained
-                && pending.effects.published_app_messages.is_empty()
-                && pending.effects.failed_app_messages.is_empty()
-                && !pending.effects.events.iter().any(|event| {
-                    if let Some(dg) = device_group
-                        && crate::groups::event_group_id(event) == Some(dg)
-                    {
-                        return true;
-                    }
-                    // `adopt_account_pq_seed` writes the updated PQ proof
-                    // signer to `engine_storage` via `self.runtime`.
-                    matches!(
-                        event,
-                        cgka_traits::engine::GroupEvent::MessageReceived { payload, .. }
-                            if cgka_traits::app_event::MarmotAppEvent::decode(payload)
-                                .is_ok_and(|decoded| {
-                                    decoded.kind == crate::client::account_pq_seed::KIND_ACCOUNT_PQ_SEED
-                                })
-                    )
-                })
-        })
+        self.pending_applied_effects
+            .iter()
+            .all(|pending| !pending.drained && self.effects_are_app_storage_only(&pending.effects))
     }
 
     fn project_next_retained_batch_sync(
@@ -4911,10 +4919,12 @@ impl AppClient {
         ) {
             client.nudge_sign_in_if_not_addressed();
         }
+        let source_released = client
+            .transport_receipts()?
+            .was_released(&source_message_id_hex);
         let queued = client.pending_applied_effects.len();
         let batch_pq_scan = client.pending_applied_effects_are_app_storage_only()
-            && effects.effects.published_app_messages.is_empty()
-            && effects.effects.failed_app_messages.is_empty();
+            && client.effects_are_app_storage_only(&effects.effects);
         if batch_pq_scan {
             client.retain_effect_projection_without_pq_scan(
                 &effects.effects,
@@ -4930,9 +4940,6 @@ impl AppClient {
                 false,
             );
         }
-        let source_released = client
-            .transport_receipts()?
-            .was_released(&source_message_id_hex);
         let publish_error = fail_if_publish_failed(&effects.effects).err();
         let must_stay_fetchable = effects.left_object_unpersisted || source_released;
         // Structural effects keep immediate cache ordering: terminal cleanup
@@ -5040,6 +5047,7 @@ impl AppClient {
         client.prepend_pending_applied_summary(summary);
         let write_inventory_now = !must_stay_fetchable && !defer_inventory;
         let routes_dirty = if client.pending_applied_effects_are_app_storage_only() {
+            let failures_before = client.retained_projection_failures;
             let summary_before = summary.clone();
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
@@ -5079,11 +5087,16 @@ impl AppClient {
                     for event_id in new_application_event_ack_candidates {
                         client.pending_application_event_acks.remove(&event_id);
                     }
-                    client.note_retained_projection_failure(&error);
+                    if client.retained_projection_failures == failures_before {
+                        client.note_retained_projection_failure(&error);
+                    }
                     return Err(error);
                 }
             }
         } else {
+            if batch_pq_scan {
+                client.note_peer_pq_keys(&effects.effects);
+            }
             if let Some(before) = rejoin_offers_before {
                 client.reconcile_rejoin_offer_changes(before)?;
             }
@@ -5571,8 +5584,7 @@ impl AppClient {
         let publish_failed = fail_if_publish_failed(effects);
         let batch_pq_scan = publish_failed.is_ok()
             && self.pending_applied_effects_are_app_storage_only()
-            && effects.published_app_messages.is_empty()
-            && effects.failed_app_messages.is_empty();
+            && self.effects_are_app_storage_only(effects);
         if batch_pq_scan {
             self.retain_effect_projection_without_pq_scan(effects, "", unix_now_seconds(), false);
         } else {
@@ -5592,6 +5604,7 @@ impl AppClient {
             return Err(error);
         }
         if self.pending_applied_effects_are_app_storage_only() {
+            let failures_before = self.retained_projection_failures;
             let mut released_deliveries = Vec::new();
             let mut deferred_prunes = Vec::new();
             let mut route_refresh_failed = false;
@@ -5640,13 +5653,16 @@ impl AppClient {
                     }
                     if route_refresh_failed {
                         self.pending_runtime_group_subscription_refresh = true;
-                    } else {
+                    } else if self.retained_projection_failures == failures_before {
                         self.note_retained_projection_failure(&error);
                     }
                     return Err(error);
                 }
             }
         } else {
+            if batch_pq_scan {
+                self.note_peer_pq_keys(effects);
+            }
             self.refresh_group(group_id);
 
             // Completed deltas stay in the client through route, notification and
@@ -6288,8 +6304,17 @@ impl AppClient {
             // dirty too), so it compares versions as a skip does: a foreign
             // commit since the last checkpoint invalidates the list here.
             if changed_groups != 0 || created_group_id_hex.is_some() {
-                let stitched = self.stitch_reinit_continuity_after_commit();
-                self.pending_projection_updates.extend(stitched);
+                if storage.as_ref().is_ok_and(|account| {
+                    account.app_storage().is_current_thread_transaction_owner()
+                }) {
+                    // `stitch_reinit_continuity_after_commit` acquires `prune_commit.write()`;
+                    // defer until the outermost `with_app_storage_tx` releases SQLite so we
+                    // never invert the `prune_commit` -> SQLite lock order.
+                    self.pending_reinit_stitch_after_commit = true;
+                } else {
+                    let stitched = self.stitch_reinit_continuity_after_commit();
+                    self.pending_projection_updates.extend(stitched);
+                }
             }
             if created_group_id_hex.is_some()
                 && (pre_save_commit_version.is_none()

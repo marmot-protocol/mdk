@@ -45,6 +45,7 @@ struct AppStorageTxSnapshot {
     pending_local_group_deletion_frontier_clears: std::collections::HashMap<String, u64>,
     pending_settled_scrub_groups: Vec<GroupId>,
     pending_retention_prune_groups: Vec<GroupId>,
+    pending_reinit_stitch_after_commit: bool,
     pending_projection_updates: Vec<crate::AppProjectionUpdate>,
     pending_applied_sync_summary: crate::SyncSummary,
     pending_runtime_group_subscription_refresh: bool,
@@ -68,6 +69,7 @@ impl AppStorageTxSnapshot {
                 .clone(),
             pending_settled_scrub_groups: client.pending_settled_scrub_groups.clone(),
             pending_retention_prune_groups: client.pending_retention_prune_groups.clone(),
+            pending_reinit_stitch_after_commit: client.pending_reinit_stitch_after_commit,
             pending_projection_updates: client.pending_projection_updates.clone(),
             pending_applied_sync_summary: client.pending_applied_sync_summary.clone(),
             pending_runtime_group_subscription_refresh: client
@@ -90,6 +92,7 @@ impl AppStorageTxSnapshot {
             self.pending_local_group_deletion_frontier_clears;
         client.pending_settled_scrub_groups = self.pending_settled_scrub_groups;
         client.pending_retention_prune_groups = self.pending_retention_prune_groups;
+        client.pending_reinit_stitch_after_commit = self.pending_reinit_stitch_after_commit;
         client.pending_projection_updates = self.pending_projection_updates;
         client.pending_applied_sync_summary = self.pending_applied_sync_summary;
         client.pending_runtime_group_subscription_refresh =
@@ -111,15 +114,24 @@ impl AppClient {
         f: impl FnOnce(&mut Self) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
-        let snapshot = (!storage.is_current_thread_transaction_owner())
-            .then(|| AppStorageTxSnapshot::capture(self));
+        let outermost = !storage.is_current_thread_transaction_owner();
+        let snapshot = outermost.then(|| AppStorageTxSnapshot::capture(self));
         let result = storage.with_transaction(|| f(self));
-        if result.is_err()
-            && let Some(snapshot) = snapshot
-        {
-            snapshot.restore(self);
+        match result {
+            Ok(value) => {
+                if outermost && std::mem::take(&mut self.pending_reinit_stitch_after_commit) {
+                    let stitched = self.stitch_reinit_continuity_after_commit();
+                    self.pending_projection_updates.extend(stitched);
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Some(snapshot) = snapshot {
+                    snapshot.restore(self);
+                }
+                Err(error)
+            }
         }
-        result
     }
 
     pub(crate) fn with_app_storage_tx_ref<T>(

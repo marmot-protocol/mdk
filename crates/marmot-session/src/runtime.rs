@@ -10079,8 +10079,10 @@ where
                     } else {
                         false
                     };
-                    let drained_all =
-                        checking.is_empty() && sending.is_empty() && pending_sends.is_empty();
+                    let drained_all = ready.is_empty()
+                        && checking.is_empty()
+                        && sending.is_empty()
+                        && pending_sends.is_empty();
                     let exiting = quorum_exit || drained_all;
                     if fanout_dirty || observed_at_ms.is_some() {
                         // When every target finished and confirmation will
@@ -10114,28 +10116,31 @@ where
                     if exiting {
                         break;
                     }
-                    if let Some(signal) = &secondary_retry_yield {
-                        // Only relay futures are yielded/cancelled. No engine
-                        // transaction or confirmation future is dropped, and
-                        // ready receipts win ties.
-                        let yielded = {
-                            let polled =
-                                poll_fanout_steps(&mut checking, &mut sending, &mut ready).fuse();
-                            let requested = signal.clone().fuse();
-                            futures::pin_mut!(polled, requested);
-                            futures::select_biased! {
-                                () = polled => false,
-                                () = requested => true,
+                    if ready.is_empty() {
+                        if let Some(signal) = &secondary_retry_yield {
+                            // Only relay futures are yielded/cancelled. No engine
+                            // transaction or confirmation future is dropped, and
+                            // ready receipts win ties.
+                            let yielded = {
+                                let polled =
+                                    poll_fanout_steps(&mut checking, &mut sending, &mut ready)
+                                        .fuse();
+                                let requested = signal.clone().fuse();
+                                futures::pin_mut!(polled, requested);
+                                futures::select_biased! {
+                                    () = polled => false,
+                                    () = requested => true,
+                                }
+                            };
+                            if yielded {
+                                drain_ready_sending_now(&mut sending, &mut ready);
+                                if ready.is_empty() {
+                                    break;
+                                }
                             }
-                        };
-                        if yielded {
-                            drain_ready_sending_now(&mut sending, &mut ready);
-                            if ready.is_empty() {
-                                break;
-                            }
+                        } else {
+                            poll_fanout_steps(&mut checking, &mut sending, &mut ready).await;
                         }
-                    } else {
-                        poll_fanout_steps(&mut checking, &mut sending, &mut ready).await;
                     }
                 }
                 let Some(step) = ready.pop_front() else {

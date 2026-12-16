@@ -161,10 +161,9 @@ impl SqliteAccountStorage {
         let ordered = sort_edges_oldest_to_newest(pending);
         let mut newly_stitched = Vec::new();
         for edge in ordered {
-            let result = self.connection.with_transaction(|| {
-                let conn = self.lock()?;
-                stitch_single_edge_tx(&conn, &edge, stitched_at)
-            });
+            let result = self
+                .app_storage()
+                .with_write_tx(|conn| stitch_single_edge_tx(conn, &edge, stitched_at));
             match result {
                 Ok(Some(stitched)) => newly_stitched.push(stitched),
                 Ok(None) => {}

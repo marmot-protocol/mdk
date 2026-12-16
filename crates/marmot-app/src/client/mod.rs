@@ -1435,6 +1435,11 @@ pub struct AppClient {
     /// `PRAGMA secure_delete = ON` and checkpoints the WAL outside any
     /// enclosing SQLite transaction). Failed prunes remain queued for retry.
     pub(super) pending_retention_prune_groups: Vec<GroupId>,
+    /// Set when `save_state` runs inside an enclosing `with_app_storage_tx`
+    /// with dirty group updates so `stitch_reinit_continuity_after_commit()`
+    /// runs after the outer SQLite transaction releases its lock (preserving
+    /// `prune_commit` → SQLite lock order).
+    pub(super) pending_reinit_stitch_after_commit: bool,
     /// Consecutive failures of the head retained batch. The worker stops
     /// reading deliveries while any batch is retained, so this is how long
     /// the account's receives have been held.

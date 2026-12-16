@@ -593,3 +593,172 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
         .expect("renamed group must persist after retry and reopen");
     assert_eq!(reopened_renamed.profile.name, "renamed-after-rollback");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_dirty_group_save_does_not_deadlock_with_prune_commit_reader() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let dir_a = tempfile::tempdir().expect("dir a");
+    AccountHome::open(dir_a.path())
+        .create_account("alice")
+        .unwrap();
+    let app_a = MarmotApp::with_relay_and_config(
+        dir_a.path(),
+        url,
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    let mut alice = app_a.client("alice").await.unwrap();
+    alice.publish_key_package().await.unwrap();
+    let group_id = alice
+        .create_group("deadlock-check", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("created");
+    let group_hex = hex::encode(group_id.as_slice());
+    alice.pending_group_projection_updates.insert(group_hex);
+
+    // Synchronize the exact lock-order inversion window:
+    // - Thread 1 holds the SQLite transaction slot inside `with_app_storage_tx`
+    //   and runs `save_state_with_pending_local_group_deletion_frontier_clears`
+    //   with a dirty group projection.
+    // - Thread 2 mimics `subscribe_timeline_messages`: acquires
+    //   `prune_commit.read()` (`pin_before_pruning`) then calls
+    //   `block_list_revision()`, which acquires the SQLite connection lock.
+    // Because `save_state` defers `stitch_reinit_continuity_after_commit()`
+    // until after the outer SQLite transaction commits, neither thread blocks
+    // on the other's lock.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let app_reader = app_a.clone();
+    let reader_barrier = std::sync::Arc::clone(&barrier);
+    let reader = std::thread::spawn(move || {
+        let policy = app_reader.timeline_read_policy("alice");
+        let _pin = policy.pin_before_pruning();
+        reader_barrier.wait();
+        let storage = app_reader.account_storage("alice").unwrap();
+        storage.app_storage().block_list_revision().unwrap()
+    });
+
+    alice
+        .with_app_storage_tx(|this| {
+            barrier.wait();
+            // Give the reader thread a brief window to enter `block_list_revision()`
+            // while holding `prune_commit.read()`.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            this.save_state_with_pending_local_group_deletion_frontier_clears()
+        })
+        .unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rev = reader.join().expect("reader thread panicked");
+        let _ = done_tx.send(rev);
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("reader thread deadlocked with batched dirty group save");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_group_batch_with_pq_seed_kind_still_runs_peer_pq_key_scan() {
+    let relay = MockRelay::run().await.expect("relay");
+    let url = relay.url().await.to_string();
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let dir_b = tempfile::tempdir().expect("dir b");
+    AccountHome::open(dir_a.path())
+        .create_account("alice")
+        .unwrap();
+    AccountHome::open(dir_b.path())
+        .create_account("bob")
+        .unwrap();
+    let alice_pub = AccountHome::open(dir_a.path())
+        .account("alice")
+        .unwrap()
+        .account_id_hex;
+    let bob_pub = AccountHome::open(dir_b.path())
+        .account("bob")
+        .unwrap()
+        .account_id_hex;
+
+    let mk_app = |dir: &tempfile::TempDir| {
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            url.clone(),
+            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        )
+    };
+    let app_a = mk_app(&dir_a);
+    let app_b = mk_app(&dir_b);
+    let mut alice = app_a.client("alice").await.unwrap();
+    let mut bob = app_b.client("bob").await.unwrap();
+    alice.publish_key_package().await.unwrap();
+    bob.publish_key_package().await.unwrap();
+
+    let group_id = alice
+        .create_group("pq-scan-ordinary", &[bob_pub.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("created");
+    let group_hex = hex::encode(group_id.as_slice());
+    let _ = bob.sync().await.unwrap();
+
+    // Clear the recorded PQ key scan row for this ordinary group, then feed a
+    // single convergence batch containing BOTH `EpochChanged` AND a
+    // `MessageReceived` whose inner event kind equals `KIND_ACCOUNT_PQ_SEED`.
+    // The fallback branch must still invoke `note_peer_pq_keys` so the scan
+    // cannot be suppressed by a peer sending a PQ-seed-kind message.
+    app_b
+        .account_storage("bob")
+        .unwrap()
+        .execute_batch_for_test(&format!(
+            "DELETE FROM group_pq_key_scans WHERE group_id_hex = '{group_hex}';"
+        ))
+        .unwrap();
+    let pq_seed_payload = cgka_traits::app_event::MarmotAppEvent::new(
+        alice_pub.clone(),
+        unix_now_seconds(),
+        crate::client::account_pq_seed::KIND_ACCOUNT_PQ_SEED,
+        vec![],
+        "{}",
+    )
+    .encode()
+    .unwrap();
+    let effects = marmot_session::AccountDeviceEffects {
+        events: vec![
+            cgka_traits::engine::GroupEvent::EpochChanged {
+                group_id: group_id.clone(),
+                from: cgka_traits::EpochId(0),
+                to: cgka_traits::EpochId(1),
+            },
+            cgka_traits::engine::GroupEvent::MessageReceived {
+                group_id: group_id.clone(),
+                message_id: cgka_traits::MessageId::new(vec![0xAB; 32]),
+                sender: cgka_traits::MemberId::new(hex::decode(&alice_pub).unwrap()),
+                sender_leaf_index: Some(0),
+                epoch: cgka_traits::EpochId(1),
+                payload: pq_seed_payload,
+                retention: None,
+                authority: None,
+                encrypted_media_secret: None,
+            },
+        ],
+        ..Default::default()
+    };
+    bob.observe_scheduled_convergence_effects(&group_id, &effects)
+        .await
+        .unwrap();
+    // Prove the scan actually ran by checking that `group_pq_key_scans` was
+    // repopulated for `group_hex` (a `BEFORE INSERT` or query check works;
+    // here a direct `DELETE` returning 1 row or an `INSERT` conflict proves it).
+    let insert_duplicate = app_b
+        .account_storage("bob")
+        .unwrap()
+        .execute_batch_for_test(&format!(
+            "INSERT INTO group_pq_key_scans (group_id_hex) VALUES ('{group_hex}');"
+        ));
+    assert!(
+        insert_duplicate.is_err(),
+        "note_peer_pq_keys must have inserted the group_pq_key_scans row despite KIND_ACCOUNT_PQ_SEED in the batch"
+    );
+}
