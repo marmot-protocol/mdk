@@ -342,6 +342,64 @@ class PqAndLinkedDeviceAssertionsTest(unittest.TestCase):
                 _slot(rc_run.PQ_CIPHERSUITE_ID, primary=False, published=False),
             ],
         }))
+        # Stale pre-PQ 0x0001 primary without a PQ account key hash must fail.
+        self.assertFalse(rc_run.pq_key_package_slots_ready({
+            **ready,
+            "key_package_slots": [
+                {**_slot(rc_run.CLASSICAL_CIPHERSUITE_ID, primary=True), "account_pq_key_hash_hex": None},
+                _slot(rc_run.PQ_CIPHERSUITE_ID, primary=False),
+            ],
+        }))
+
+        # Classical device group upgrading from pre-PQ stable intentionally holds its first
+        # 0x0020 KeyPackage for SECONDARY_ADVERTISEMENT_DWELL_SECS (15 min) while primary 0x0001
+        # and own device-group leaf already carry the upgraded device's PQ account key hash.
+        classical_dwell = _security_status(
+            ciphersuite=rc_run.CLASSICAL_CIPHERSUITE_ID,
+            post_quantum=False,
+            own_slot=slot_a,
+            other_slot=slot_b,
+            pq_hash="aa" * 32,
+            own_leaf_hash="aa" * 32,
+            other_leaf_hash=None,
+            required_components=[0x800D, 0x800E],
+            slots=[
+                _slot(rc_run.CLASSICAL_CIPHERSUITE_ID, primary=True, slot_id=slot_a, pq_hash="aa" * 32),
+                _slot(rc_run.PQ_CIPHERSUITE_ID, primary=False, published=False),
+            ],
+        )
+        self.assertFalse(rc_run.pq_key_package_slots_ready(classical_dwell))
+        self.assertTrue(rc_run.pq_key_package_slots_ready(classical_dwell, allow_secondary_dwell=True))
+        # Dwell is never allowed for single-device accounts or PQ device groups.
+        self.assertFalse(
+            rc_run.pq_key_package_slots_ready({**classical_dwell, "device_group": None}, allow_secondary_dwell=True)
+        )
+        self.assertFalse(rc_run.pq_key_package_slots_ready({
+            **ready,
+            "key_package_slots": [
+                _slot(rc_run.CLASSICAL_CIPHERSUITE_ID, primary=True, slot_id=slot_a),
+                _slot(rc_run.PQ_CIPHERSUITE_ID, primary=False, published=False),
+            ],
+        }, allow_secondary_dwell=True))
+        # Dwell still requires own device-group leaf and primary 0x0001 slot to carry the PQ key hash,
+        # and the 0x0020 slot to be configured.
+        missing_own_leaf = {
+            **classical_dwell,
+            "device_group": {
+                **classical_dwell["device_group"],
+                "devices": [
+                    {**d, "account_pq_key_hash_hex": None} if d["is_this_device"] else d
+                    for d in classical_dwell["device_group"]["devices"]
+                ],
+            },
+        }
+        self.assertFalse(rc_run.pq_key_package_slots_ready(missing_own_leaf, allow_secondary_dwell=True))
+        self.assertFalse(rc_run.pq_key_package_slots_ready({
+            **classical_dwell,
+            "key_package_slots": [
+                _slot(rc_run.CLASSICAL_CIPHERSUITE_ID, primary=True, slot_id=slot_a, pq_hash="aa" * 32),
+            ],
+        }, allow_secondary_dwell=True))
 
     def test_assert_device_security_converged_pq_and_classical_and_failures(self) -> None:
         slot_a = "10" * 32
@@ -361,6 +419,7 @@ class PqAndLinkedDeviceAssertionsTest(unittest.TestCase):
         self.assertEqual(summary["device_group_ciphersuite"], rc_run.PQ_CIPHERSUITE_ID)
         self.assertTrue(summary["device_group_post_quantum"])
         self.assertTrue(summary["pq_key_hashes_match"])
+        self.assertTrue(summary["pq_secondary_key_packages_published"])
 
         # Classical device group inherited from pre-PQ stable still passes continuity + KP readiness.
         cl_a = _security_status(
@@ -379,6 +438,69 @@ class PqAndLinkedDeviceAssertionsTest(unittest.TestCase):
         self.assertEqual(cl_summary["device_group_ciphersuite"], rc_run.CLASSICAL_CIPHERSUITE_ID)
         self.assertFalse(cl_summary["device_group_post_quantum"])
         self.assertFalse(cl_summary["pq_key_hashes_match"])
+        self.assertTrue(cl_summary["pq_secondary_key_packages_published"])
+
+        # Classical device group with both upgraded devices holding 0x0020 in the 15-min
+        # secondary advertisement dwell passes when allow_secondary_dwell=True and fails otherwise.
+        cl_dwell_a = _security_status(
+            ciphersuite=rc_run.CLASSICAL_CIPHERSUITE_ID, post_quantum=False,
+            own_slot=slot_a, other_slot=slot_b, pq_hash="aa" * 32,
+            own_leaf_hash="aa" * 32, other_leaf_hash="bb" * 32,
+            required_components=[0x800D, 0x800E],
+            slots=[
+                _slot(rc_run.CLASSICAL_CIPHERSUITE_ID, primary=True, slot_id=slot_a, pq_hash="aa" * 32),
+                _slot(rc_run.PQ_CIPHERSUITE_ID, primary=False, published=False),
+            ],
+        )
+        cl_dwell_b = _security_status(
+            ciphersuite=rc_run.CLASSICAL_CIPHERSUITE_ID, post_quantum=False,
+            own_slot=slot_b, other_slot=slot_a, pq_hash="bb" * 32,
+            own_leaf_hash="bb" * 32, other_leaf_hash="aa" * 32,
+            required_components=[0x800D, 0x800E],
+            slots=[
+                _slot(rc_run.CLASSICAL_CIPHERSUITE_ID, primary=True, slot_id=slot_b, pq_hash="bb" * 32),
+                _slot(rc_run.PQ_CIPHERSUITE_ID, primary=False, published=False),
+            ],
+        )
+        with self.assertRaisesRegex(rc_run.ScenarioFailure, "device A PQ key packages are not ready"):
+            rc_run.assert_device_security_converged(cl_dwell_a, cl_dwell_b, expected_slots)
+        dwell_summary = rc_run.assert_device_security_converged(
+            cl_dwell_a, cl_dwell_b, expected_slots, expected_group_id="01" * 16, allow_secondary_dwell=True
+        )
+        self.assertEqual(dwell_summary["device_group_ciphersuite"], rc_run.CLASSICAL_CIPHERSUITE_ID)
+        self.assertFalse(dwell_summary["device_group_post_quantum"])
+        self.assertFalse(dwell_summary["pq_key_hashes_match"])
+        self.assertFalse(dwell_summary["pq_secondary_key_packages_published"])
+
+        # Classical device group with a published 0x0020 slot carrying a mismatched PQ hash must fail.
+        cl_mismatched_kp_b = _security_status(
+            ciphersuite=rc_run.CLASSICAL_CIPHERSUITE_ID, post_quantum=False,
+            own_slot=slot_b, other_slot=slot_a, pq_hash="bb" * 32,
+            own_leaf_hash="bb" * 32, other_leaf_hash="aa" * 32,
+            required_components=[0x800D, 0x800E],
+            slots=[
+                _slot(rc_run.CLASSICAL_CIPHERSUITE_ID, primary=True, slot_id=slot_b, pq_hash="bb" * 32),
+                _slot(rc_run.PQ_CIPHERSUITE_ID, primary=False, slot_id=slot_b, pq_hash="ee" * 32),
+            ],
+        )
+        with self.assertRaisesRegex(rc_run.ScenarioFailure, "did not carry its account PQ key hash"):
+            rc_run.assert_device_security_converged(cl_a, cl_mismatched_kp_b, expected_slots)
+
+        # Classical device group whose leaves do not match each upgraded device's PQ hash must fail.
+        cl_stale_leaf_a = _security_status(
+            ciphersuite=rc_run.CLASSICAL_CIPHERSUITE_ID, post_quantum=False,
+            own_slot=slot_a, other_slot=slot_b, pq_hash="aa" * 32,
+            own_leaf_hash="ff" * 32, other_leaf_hash="bb" * 32,
+            required_components=[0x800D, 0x800E],
+        )
+        cl_stale_leaf_b = _security_status(
+            ciphersuite=rc_run.CLASSICAL_CIPHERSUITE_ID, post_quantum=False,
+            own_slot=slot_b, other_slot=slot_a, pq_hash="bb" * 32,
+            own_leaf_hash="bb" * 32, other_leaf_hash="ff" * 32,
+            required_components=[0x800D, 0x800E],
+        )
+        with self.assertRaisesRegex(rc_run.ScenarioFailure, "classical device group leaves"):
+            rc_run.assert_device_security_converged(cl_stale_leaf_a, cl_stale_leaf_b, expected_slots)
 
         # Divergent PQ account key hash on a PQ device group must fail.
         bad_pq_b = _security_status(

@@ -321,10 +321,37 @@ async def link_snapshot(driver):
     return None if result is None else json.loads(result[0])
 
 
-def pq_key_package_slots_ready(status: dict | None) -> bool:
+def _own_device_group_leaf_matches_pq_key(status: dict, account_hash: str) -> bool:
+    dg = status.get("device_group")
+    if not isinstance(dg, dict):
+        return False
+    devices = dg.get("devices")
+    if not isinstance(devices, list):
+        return False
+    own = [d for d in devices if isinstance(d, dict) and d.get("is_this_device") is True]
+    return len(own) == 1 and own[0].get("account_pq_key_hash_hex") == account_hash
+
+
+def _secondary_pq_slot_published(status: dict | None) -> bool:
+    if not isinstance(status, dict):
+        return False
+    slots = status.get("key_package_slots")
+    if not isinstance(slots, list):
+        return False
+    return any(
+        isinstance(slot, dict)
+        and slot.get("ciphersuite") == PQ_CIPHERSUITE_ID
+        and slot.get("primary") is False
+        and slot.get("published") is True
+        for slot in slots
+    )
+
+
+def pq_key_package_slots_ready(status: dict | None, *, allow_secondary_dwell: bool = False) -> bool:
     if not isinstance(status, dict) or not status.get("supported"):
         return False
-    if not _is_hex64(status.get("account_pq_key_hash_hex")):
+    account_hash = status.get("account_pq_key_hash_hex")
+    if not _is_hex64(account_hash):
         return False
     slots = status.get("key_package_slots")
     if not isinstance(slots, list):
@@ -332,23 +359,49 @@ def pq_key_package_slots_ready(status: dict | None) -> bool:
     by_suite = {slot.get("ciphersuite"): slot for slot in slots if isinstance(slot, dict)}
     primary = by_suite.get(CLASSICAL_CIPHERSUITE_ID)
     pq = by_suite.get(PQ_CIPHERSUITE_ID)
+    if not (
+        primary
+        and primary.get("primary") is True
+        and primary.get("published") is True
+        and primary.get("account_pq_key_hash_hex") == account_hash
+    ):
+        return False
+    if not (pq and pq.get("primary") is False):
+        return False
+    if pq.get("published") is True:
+        return _is_hex64(pq.get("account_pq_key_hash_hex"))
+    if not allow_secondary_dwell:
+        return False
+    # Upgrading a device in a classical (0x0001) device group intentionally holds its
+    # first 0x0020 KeyPackage for SECONDARY_ADVERTISEMENT_DWELL_SECS (15 min) after
+    # its own device-group leaf advertises 0x0020, so older or lagging siblings do not
+    # flag the derived 0x0020 slot as an unrecognized sign-in.
+    dg = status.get("device_group")
     return bool(
-        primary and primary.get("primary") is True and primary.get("published") is True
-        and pq and pq.get("primary") is False and pq.get("published") is True
+        isinstance(dg, dict)
+        and dg.get("ciphersuite") == CLASSICAL_CIPHERSUITE_ID
+        and dg.get("post_quantum") is False
+        and _own_device_group_leaf_matches_pq_key(status, account_hash)
     )
 
 
-async def wait_pq_key_packages_ready(driver, label: str) -> dict:
+async def wait_pq_key_packages_ready(driver, label: str, *, allow_secondary_dwell: bool = False) -> dict:
     async def read():
         status = await security_status(driver)
-        if pq_key_package_slots_ready(status):
+        if pq_key_package_slots_ready(status, allow_secondary_dwell=allow_secondary_dwell):
             return status
         await driver.call("maintenance", allow=TRANSIENT)
         return await security_status(driver)
 
+    reason = (
+        f"{label} did not publish PQ-ready key packages (or refreshed 0x0001 + device-group leaf during classical 0x0020 dwell)"
+        if allow_secondary_dwell
+        else f"{label} did not publish 0x0001 and 0x0020 key packages with a PQ account key hash"
+    )
     return await observe(
-        read, pq_key_package_slots_ready,
-        f"{label} did not publish 0x0001 and 0x0020 key packages with a PQ account key hash",
+        read,
+        lambda status: pq_key_package_slots_ready(status, allow_secondary_dwell=allow_secondary_dwell),
+        reason,
     )
 
 
@@ -413,10 +466,21 @@ def active_device_slots(devices: list[dict] | None) -> set[str] | None:
 
 
 def assert_device_security_converged(
-    sec_a: dict, sec_b: dict, expected_slots: set[str], expected_group_id: str | None = None
+    sec_a: dict,
+    sec_b: dict,
+    expected_slots: set[str],
+    expected_group_id: str | None = None,
+    *,
+    allow_secondary_dwell: bool = False,
 ) -> dict:
-    require(pq_key_package_slots_ready(sec_a), "device A PQ key packages are not ready")
-    require(pq_key_package_slots_ready(sec_b), "device B PQ key packages are not ready")
+    require(
+        pq_key_package_slots_ready(sec_a, allow_secondary_dwell=allow_secondary_dwell),
+        "device A PQ key packages are not ready",
+    )
+    require(
+        pq_key_package_slots_ready(sec_b, allow_secondary_dwell=allow_secondary_dwell),
+        "device B PQ key packages are not ready",
+    )
     dg_a = sec_a.get("device_group")
     dg_b = sec_b.get("device_group")
     require(isinstance(dg_a, dict) and isinstance(dg_b, dict), "device group missing from security status")
@@ -473,11 +537,28 @@ def assert_device_security_converged(
                     slot.get("account_pq_key_hash_hex") == account_hash,
                     f"{label} KeyPackage slot {slot.get('ciphersuite')} did not carry the converged account PQ key hash",
                 )
+    else:
+        require(
+            leaf_keys_a.get(this_a[0]) == sec_a["account_pq_key_hash_hex"]
+            and leaf_keys_b.get(this_b[0]) == sec_b["account_pq_key_hash_hex"],
+            "classical device group leaves did not carry each upgraded device's verified account PQ key hash",
+        )
+        for label, status in (("device A", sec_a), ("device B", sec_b)):
+            own_hash = status["account_pq_key_hash_hex"]
+            for slot in status["key_package_slots"]:
+                if slot.get("published") is True:
+                    require(
+                        slot.get("account_pq_key_hash_hex") == own_hash,
+                        f"{label} KeyPackage slot {slot.get('ciphersuite')} did not carry its account PQ key hash",
+                    )
     return {
         "device_group_ciphersuite": ciphersuite,
         "device_group_post_quantum": post_quantum,
         "device_group_required_components": dg_a.get("required_app_components", []),
         "pq_key_hashes_match": hashes_match,
+        "pq_secondary_key_packages_published": (
+            _secondary_pq_slot_published(sec_a) and _secondary_pq_slot_published(sec_b)
+        ),
     }
 
 
@@ -686,6 +767,9 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result, 
     peer_root.mkdir(mode=0o700)
     _, account_nsec = _generate_nsec()
     require_pq = mode != "same-version"
+    allow_classical_secondary_dwell = not bool(
+        stable.identity.get("capabilities", {}).get("device_security_status")
+    )
 
     async with AsyncExitStack() as stack:
         relay = await stack.enter_async_context(Relay(relay_bin))
@@ -791,7 +875,9 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result, 
         )
         expected_device_group_id = None
         if caps_a["device_security_status"]:
-            sec_a_mixed = await wait_pq_key_packages_ready(dev_a, "device A")
+            sec_a_mixed = await wait_pq_key_packages_ready(
+                dev_a, "device A", allow_secondary_dwell=allow_classical_secondary_dwell
+            )
             dg_mixed = sec_a_mixed.get("device_group")
             require(isinstance(dg_mixed, dict) and bool(dg_mixed.get("group_id_hex")),
                     "device A lost trusted device group after upgrade")
@@ -829,8 +915,12 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result, 
 
         security_summary = {"supported": False}
         if caps["device_security_status"]:
-            await wait_pq_key_packages_ready(dev_a, "device A")
-            await wait_pq_key_packages_ready(dev_b, "device B")
+            await wait_pq_key_packages_ready(
+                dev_a, "device A", allow_secondary_dwell=allow_classical_secondary_dwell
+            )
+            await wait_pq_key_packages_ready(
+                dev_b, "device B", allow_secondary_dwell=allow_classical_secondary_dwell
+            )
             last_mismatch = "linked devices did not converge on device security status"
 
             async def read_converged_security():
@@ -840,7 +930,11 @@ async def run_linked_device_upgrade(stable, candidate, relay_bin, root, result, 
                     return None
                 try:
                     return assert_device_security_converged(
-                        cur_a, cur_b, initial_slots, expected_device_group_id
+                        cur_a,
+                        cur_b,
+                        initial_slots,
+                        expected_device_group_id,
+                        allow_secondary_dwell=allow_classical_secondary_dwell,
                     )
                 except ScenarioFailure as error:
                     last_mismatch = str(error)
