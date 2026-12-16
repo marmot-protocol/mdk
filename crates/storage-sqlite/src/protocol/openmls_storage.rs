@@ -1,5 +1,6 @@
 mod labels;
 mod provider;
+mod value_codec_v3;
 mod value_store;
 
 use crate::base::connection::CachedSql;

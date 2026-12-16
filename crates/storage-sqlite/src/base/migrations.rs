@@ -513,6 +513,8 @@ mod migration_0260_automatic_fetch_policy;
 mod migration_0261_salted_push_token_fingerprints;
 #[path = "migrations/0262_app_event_content_scrubbed.rs"]
 mod migration_0262_app_event_content_scrubbed;
+#[path = "migrations/0263_openmls_values_v3.rs"]
+mod migration_0263_openmls_values_v3;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1939,6 +1941,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0262_app_event_content_scrubbed",
         suspend_foreign_keys: &[],
         apply: migration_0262_app_event_content_scrubbed::apply,
+    },
+    Migration {
+        version: 263,
+        name: "0263_openmls_values_v3",
+        suspend_foreign_keys: &[],
+        apply: migration_0263_openmls_values_v3::apply,
     },
 ];
 
@@ -5415,6 +5423,40 @@ mod tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn migration_263_gates_v3_openmls_values_against_older_binaries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        run_through(&mut conn, 263).unwrap();
+
+        let pre_v3: Vec<Migration> = MIGRATIONS
+            .iter()
+            .filter(|m| m.version <= 262)
+            .map(|m| Migration {
+                version: m.version,
+                name: m.name,
+                suspend_foreign_keys: m.suspend_foreign_keys,
+                apply: m.apply,
+            })
+            .collect();
+        assert_eq!(pre_v3.last().unwrap().version, 262);
+
+        let before_ledger = applied_migrations_from_connection(&conn);
+        let error = run(&mut conn, &pre_v3)
+            .expect_err("a build ending at migration 262 must refuse a v3 openmls_values database");
+        assert!(
+            matches!(
+                error,
+                StorageError::UnsupportedSchemaVersion {
+                    found: 263,
+                    latest_supported: 262
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(applied_migrations_from_connection(&conn), before_ledger);
     }
 
     fn connection_has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> bool {
