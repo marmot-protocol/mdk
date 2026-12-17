@@ -1387,6 +1387,46 @@ class RcPublishTests(unittest.TestCase):
 
 
 class ArchiveLayoutTests(unittest.TestCase):
+    def test_workspace_partition_gate_counts_ignored_tests_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                set -eu
+                if [[ $1 == metadata ]]; then
+                    echo '{}'
+                    exit
+                fi
+                [[ " $* " == *" --list-type binaries-only "* ]] && { echo '{}'; exit; }
+                [[ " $* " == *" --profile ci "* && " $* " == *" -E all() "* ]] || exit 2
+                ordinary='"a":{"ignored":false,"filter-match":{"status":"matches"}}'
+                ignored='"b":{"ignored":true,"filter-match":{"status":"matches"}}'
+                if [[ " $* " != *" --run-ignored all "* ]]; then
+                    ignored="${ignored/matches/mismatch}"
+                fi
+                tests="$ordinary,$ignored"
+                case " $* " in
+                    *" --partition slice:1/2 "*) tests="$ordinary"
+                        if [[ $CASE == duplicate ]]; then tests+=",$ignored"; fi ;;
+                    *" --partition slice:2/2 "*) tests="$ignored"
+                        if [[ $CASE == missing ]]; then tests=""; fi ;;
+                esac
+                if [[ $CASE == empty ]]; then tests=""; fi
+                printf '{"rust-suites":{"pkg":{"testcases":{%s}}}}' "$tests"
+                """))
+            cargo.chmod(0o755)
+            for case, code, marker in [("valid", 0, ""), ("missing", 1, "-pkg::b"),
+                                       ("duplicate", 1, "+pkg::b"), ("empty", 1, "")]:
+                with self.subTest(case=case):
+                    result = subprocess.run(
+                        ["bash", "scripts/check_ci_partitions.sh", "slice:2", "--workspace",
+                         "--locked", "--profile", "ci", "-E", "all()"],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                        env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"], "CASE": case},
+                    )
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertIn(marker, result.stdout)
+
     def test_partition_boundaries(self):
         for layout, number, expected in [
             ("slice", 1, (0, "slice:1/14")), ("slice", 14, (0, "slice:14/14")),
@@ -1939,6 +1979,14 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
         # Avoid nested concurrency deadlock: `bindings-profile.yml` owns `macos-packaging`.
         self.assertNotIn("concurrency:", verify_bp)
         self.assertIn("group: macos-packaging", bp_workflow)
+        self.assertIn("canary_summary: true", verify_bp)
+        validation = _workflow_job_blocks(".github/workflows/bindings-profile.yml")["candidate-validation"]
+        self.assertIn("if: always() && !inputs.canary_summary", validation)
+        for name in ("identity", "android", "ios", "macos"):
+            job_id = name if name == "identity" else f"{name}-package"
+            self.assertIn(f"{name}_result:\n        value: ${{{{ jobs.{job_id}.outputs.result }}}}", bp_workflow)
+            self.assertIn(f"{name.upper()}_RESULT: ${{{{ needs.verify-bindings-profile.outputs.{name}_result }}}}",
+                          summary_block)
 
     def test_canary_plan_skips_unchanged_master_and_triggers_packaging_only_on_binding_diffs(self):
         script = workflow_step("canary.yml", "Resolve Canary target and packaging trigger")
@@ -2100,6 +2148,10 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 job("Full cross-platform CI (6 shards) / Relay runtime tests (1/2)", "failure"),
                 job("MarmotKit Release Profile / Resolve exact candidate identity", "success"),
                 job("MarmotKit Release Profile / Build Apple candidate input (ios-device)", "success"),
+                job("MarmotKit Release Profile / Validate Android candidate package", "success"),
+                job("MarmotKit Release Profile / Assemble and validate iOS candidate", "success"),
+                job("MarmotKit Release Profile / Assemble and validate macOS candidate", "success"),
+                job("MarmotKit Release Profile / MarmotKit exact-head packaging", "skipped"),
                 job("Record Canary summary", "failure"),
             ]
 
@@ -2191,6 +2243,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 {"message": "bad payload"},
                 [],
                 [job("Plan Canary batch", "failure")],
+                [j for j in packaging_passed_ci_failed_jobs if "iOS candidate" not in j["name"]],
                 [
                     job("Plan Canary batch", "success"),
                     job("Full cross-platform CI (6 shards) / Required CI", "failure"),
@@ -2245,9 +2298,20 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
             ("success", "true", "false", "failure", "skipped", "failure", False),
             ("success", "true", "true", "success", "failure", "failure", False),
             ("failure", "true", "false", "skipped", "skipped", "failure", False),
+            ("success", "true", "true", "success", "cancelled", "failure", False),
+            ("success", "true", "true", "success", "skipped", "failure", False),
+            ("success", "true", "true", "success", "", "failure", False),
+            ("success", "true", "", "success", "skipped", "failure", False),
+            ("success", "", "false", "skipped", "skipped", "failure", False),
         ]
-        for plan_res, should_run, run_bp, ci_res, bp_res, expected_overall, gate_ok in cases:
-            with self.subTest(plan=plan_res, should_run=should_run, run_bp=run_bp, ci=ci_res, bp=bp_res), \
+        packages = dict(IDENTITY_RESULT="success", ANDROID_RESULT="success",
+                        IOS_RESULT="success", MACOS_RESULT="success", CANDIDATE_SHA="a" * 40)
+        cases = [(*case, {}) for case in cases]
+        for field in packages:
+            for value in ("", "b" * 40) if field == "CANDIDATE_SHA" else ("", "failure", "cancelled", "skipped"):
+                cases.append(("success", "true", "true", "success", "success", "failure", False, {field: value}))
+        for plan_res, should_run, run_bp, ci_res, bp_res, expected_overall, gate_ok, overrides in cases:
+            with self.subTest(plan=plan_res, should_run=should_run, run_bp=run_bp, ci=ci_res, bp=bp_res, overrides=overrides), \
                     tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 out = tmp_path / "out"
@@ -2269,12 +2333,17 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                         "RUN_BINDINGS_PROFILE": run_bp,
                         "CI_RESULT": ci_res,
                         "BINDINGS_PROFILE_RESULT": bp_res,
+                        **packages,
+                        **overrides,
                         "RUN_ID": "42",
                         "RUN_URL": "https://github.com/marmot-protocol/mdk/actions/runs/42",
                     },
                 )
                 doc = json.loads((tmp_path / "canary-summary.json").read_text())
                 self.assertEqual(doc["overall"], expected_overall)
+                self.assertEqual(doc["schema_version"], 1)
+                self.assertEqual(doc["jobs"], {"verify_ci": ci_res,
+                                               "verify_bindings_profile": "failure" if overrides else bp_res})
                 gate = subprocess.run(
                     ["bash", "-c", gate_script],
                     capture_output=True,
