@@ -2572,10 +2572,13 @@ impl AppClient {
             }
             if !publisher.dirty.recovery {
                 #[cfg(test)]
-                publisher
+                if publisher
                     .counts
                     .runner_turn_pending
-                    .store(false, Ordering::Release);
+                    .swap(false, Ordering::AcqRel)
+                {
+                    publisher.counts.note(&publisher.counts.runner_turn_skipped);
+                }
                 return false;
             }
             let recovery_inputs = self.recovery_inputs();
@@ -2586,10 +2589,13 @@ impl AppClient {
             {
                 publisher.dirty.recovery = false;
                 #[cfg(test)]
-                publisher
+                if publisher
                     .counts
                     .runner_turn_pending
-                    .store(false, Ordering::Release);
+                    .swap(false, Ordering::AcqRel)
+                {
+                    publisher.counts.note(&publisher.counts.runner_turn_skipped);
+                }
                 false
             } else {
                 true
@@ -4038,6 +4044,27 @@ mod tests {
         assert_eq!(counts.scoped_builds(), scoped_before);
         assert!(Arc::ptr_eq(&initial, &state.borrow()));
 
+        // `publish_pending_read_state` also counts a tagged runner turn when it
+        // fast-skips (either with no mark or with an unchanged recovery mark)
+        // without calling `publish_read_state`, and clears the tag so it cannot
+        // spill into a later publish (mdk#4264).
+        let runner_skipped_before = counts.runner_turn_skipped();
+        let runner_full_before = counts.runner_turn_full();
+        let runner_scoped_before = counts.runner_turn_scoped();
+        ACCOUNT_READS.store(0, AtomicOrdering::Relaxed);
+        client.note_read_state_runner_turn();
+        client.mark_read_state_recovery();
+        trace_all(true);
+        client.publish_pending_read_state();
+        client.note_read_state_runner_turn();
+        client.publish_pending_read_state();
+        trace_all(false);
+        assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(counts.runner_turn_skipped(), runner_skipped_before + 2);
+        assert_eq!(counts.runner_turn_full(), runner_full_before);
+        assert_eq!(counts.runner_turn_scoped(), runner_scoped_before);
+        assert_eq!(counts.skipped(), skipped_before + 1);
+
         // 2. Non-notice write to `account_recovery_epoch_gaps` (arming an active
         // gap): bumps `recovery_notice_write_count`, runs a scoped build with 0
         // account-answer reads and 0 group-entry rebuilds, and keeps the version.
@@ -4058,6 +4085,9 @@ mod tests {
         assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(counts.full_builds(), full_before);
         assert_eq!(counts.scoped_builds(), scoped_before + 1);
+        assert_eq!(counts.runner_turn_skipped(), runner_skipped_before + 2);
+        assert_eq!(counts.runner_turn_scoped(), runner_scoped_before);
+        assert_eq!(counts.runner_turn_full(), runner_full_before);
         assert!(Arc::ptr_eq(&initial, &state.borrow()));
 
         // Subsequent `mark_read_state_recovery` skips again once the new count is held.
