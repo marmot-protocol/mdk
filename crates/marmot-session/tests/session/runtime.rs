@@ -5271,14 +5271,53 @@ async fn legacy_self_update_stays_pending_when_a_retry_reaches_no_relay() {
 
     let relay = TransportEndpoint("wss://group.example".into());
     let adapter = RecordingAdapter::default();
+    struct InvitationRouting {
+        routes: StaticTransportRouting,
+        pending: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TransportRoutingPolicy for InvitationRouting {
+        fn local_inbox_endpoints(&self) -> Vec<TransportEndpoint> {
+            self.routes.local_inbox_endpoints()
+        }
+        fn key_package_endpoints(&self) -> Vec<TransportEndpoint> {
+            TransportRoutingPolicy::key_package_endpoints(&self.routes)
+        }
+        fn group_subscriptions(&self) -> Vec<cgka_traits::TransportGroupSubscription> {
+            self.routes.group_subscriptions()
+        }
+        fn publish_target(
+            &self,
+            message: &TransportMessage,
+        ) -> Result<TransportPublishTarget, TransportRoutingError> {
+            self.routes.publish_target(message)
+        }
+        fn inbox_target(
+            &self,
+            recipient: &MemberId,
+        ) -> Result<TransportPublishTarget, TransportRoutingError> {
+            self.routes.inbox_target(recipient)
+        }
+        fn required_acks(&self, target: &TransportPublishTarget) -> usize {
+            TransportRoutingPolicy::required_acks(&self.routes, target)
+        }
+        fn group_awaits_confirmation(&self, _: &GroupId) -> bool {
+            self.pending.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut runtime = AccountDeviceRuntime::new(
         current_session(database, &key, b"alice"),
         adapter.clone(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![relay.clone()],
-        ),
+        InvitationRouting {
+            routes: StaticTransportRouting::new(vec![]).with_group_route(
+                group_id.clone(),
+                group_id.as_slice().to_vec(),
+                vec![relay.clone()],
+            ),
+            pending: pending.clone(),
+        },
         RecordingKeyPackages::default(),
     )
     .with_maintenance_sources(
@@ -5350,6 +5389,14 @@ async fn legacy_self_update_stays_pending_when_a_retry_reaches_no_relay() {
     );
     let before = adapter.publishes().len();
 
+    pending.store(true, std::sync::atomic::Ordering::Relaxed);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(adapter.publishes().len(), before);
+    assert!(matches!(
+        runtime.epoch_state(&group_id),
+        Some(cgka_traits::EpochState::PendingPublish(_))
+    ));
+    pending.store(false, std::sync::atomic::Ordering::Relaxed);
     let effects = runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
         adapter.publishes().len(),

@@ -158,10 +158,13 @@ async fn pending_message_batch(messages: Vec<String>) -> PendingMessageBatch {
         )
     })
     .await;
-    runtime_bob_boot1
-        .accept_group_invite("bob", &group_id)
-        .await
-        .unwrap();
+    crate::accept_joined_invite(
+        &runtime_bob_boot1,
+        "bob",
+        &group_id,
+        Duration::from_secs(10),
+    )
+    .await;
     runtime_bob_boot1.shutdown().await;
 
     PendingMessageBatch {

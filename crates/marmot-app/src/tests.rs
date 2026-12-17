@@ -21515,6 +21515,12 @@ async fn pending_invite_activates_group_routes_only_after_acceptance() {
     bob.runtime.resume_outbound_fanouts().await.unwrap();
     assert_eq!(relay.published_events.lock().unwrap().len(), published);
 
+    bob.routing.replace_group_routes(&group, Vec::new());
+    assert!(bob.routing.departure_publish_target(msg).is_none());
+    assert!(!bob.runtime.has_pending_outbound_fanouts(&group).unwrap());
+    bob.runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(relay.published_events.lock().unwrap().len(), published);
+
     bob.accept_group_invite(&group).unwrap();
     let routes = bob.routing.group_subscriptions();
     assert_eq!(routes.len(), 1);

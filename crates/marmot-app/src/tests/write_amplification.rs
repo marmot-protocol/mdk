@@ -203,6 +203,8 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
         .operation
         .expect("created");
     let _ = bob.sync().await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
+    let _ = bob.sync().await.unwrap();
     let _ = alice.sync().await.unwrap();
 
     // 1. Send 1 plain chat message (Alice): was 10 commits in Phase 1a (22 pre-1a), now <= 6.
@@ -559,6 +561,7 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
     //    so whichever of `sync()` or `advance_convergence_after_runtime_sync()`
     //    converges the commit hits the trigger deterministically.
     let mut bob = app_b_after_join.client("bob").await.unwrap();
+    bob.accept_group_invite(&group_id).unwrap();
     let _ = bob.sync().await.unwrap();
     alice
         .update_group_profile(&group_id, Some("renamed-after-rollback"), None)

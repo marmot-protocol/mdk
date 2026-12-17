@@ -10924,7 +10924,7 @@ where
         let target = if let Some(fanout) = existing_fanout.as_ref() {
             fanout.target.clone()
         } else {
-            let routed = self.routing.publish_target(&message);
+            let routed = self.admitted_publish_target(&message)?;
             self.note_welcome_route(&message, routed.as_ref().map(|_| ()));
             match routed {
                 Ok(target) => target,
@@ -11028,6 +11028,16 @@ where
                 },
             }
         };
+        if !self.publish_admitted(&target, &message)? {
+            let accepted = accepted_fanout_targets(&fanout);
+            return Ok(PreparedLegacyPublish::Complete(PublishStatus {
+                met_required_acks: accepted >= required_acks.max(1),
+                accepted_by_any_endpoint: accepted > 0,
+                possible_ambiguous_exposure: fanout.possible_exposure,
+                retry_deferred: true,
+                ..PublishStatus::default()
+            }));
+        }
         // Exact signed bytes and the endpoint snapshot are durable before the
         // first network call.
         self.session.put_transport_fanout(&fanout)?;

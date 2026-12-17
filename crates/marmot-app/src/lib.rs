@@ -6804,6 +6804,9 @@ impl MarmotApp {
             if group.reinitialized
                 || disbanded_group_ids.contains(&hex::encode(group_id.as_slice()))
             {
+                if group.departure_routes_only(self, &state.label)? {
+                    pending_group_routes.insert(group_id, Vec::new());
+                }
                 continue;
             }
             if group.departure_routes_only(self, &state.label)? {
@@ -10670,7 +10673,10 @@ impl AppTransportRouting {
         departure_only: bool,
     ) -> bool {
         let mut state = self.write();
-        let routes = if departure_only {
+        // Clearing subscriptions does not grant consent to retry saved targets.
+        let routes = if departure_only
+            || (routes.is_empty() && state.pending_group_routes.contains_key(group_id))
+        {
             if state.pending_group_routes.get(group_id) != Some(&routes) {
                 Arc::make_mut(&mut state.pending_group_routes).insert(group_id.clone(), routes);
             }
