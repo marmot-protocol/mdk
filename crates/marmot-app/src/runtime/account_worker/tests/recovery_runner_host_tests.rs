@@ -1151,7 +1151,13 @@ async fn sends_and_downloads_complete_during_recovery() {
         .create_account("alice")
         .unwrap()
         .label;
-    let config = crate::MarmotAppConfig::white_noise()
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let config = crate::MarmotAppConfig::default()
+        .with_deployment(crate::MarmotDeployment {
+            new_group_media_endpoints: vec![base_url],
+            ..crate::MarmotDeployment::neutral()
+        })
         .with_allow_loopback_relay_endpoints(true)
         .with_allow_loopback_blob_endpoints(true)
         .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged);
@@ -1186,7 +1192,7 @@ async fn sends_and_downloads_complete_during_recovery() {
     for (index, relay) in urls.iter().cycle().take(GROUPS).enumerate() {
         owing.push(create(format!("owing {index}"), relay).await.1);
     }
-    let attachment = attachment::prepare(&client, &healthy).await;
+    let attachment = attachment::prepare(&client, &healthy, listener);
     drop(client);
 
     // Stagger the missing hours so the runner cannot serve the whole relay
@@ -1282,10 +1288,16 @@ async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise()
+        crate::MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![base_url],
+                ..crate::MarmotDeployment::neutral()
+            })
             .with_dev_startup_hydration_batch_delay_ms(30_000)
             .with_allow_loopback_blob_endpoints(true)
             .with_attachment_acquisition_mode(crate::AttachmentAcquisitionMode::HostManaged),
@@ -1304,7 +1316,7 @@ async fn explicit_download_returns_bytes_before_an_unrelated_chat_hydrates() {
         .unwrap()
         .operation
         .unwrap();
-    let photo = attachment::prepare(&setup, &chat).await;
+    let photo = attachment::prepare(&setup, &chat, listener);
     drop(setup);
     relay.block_next_subscribe();
 
