@@ -946,14 +946,14 @@ async fn upload_encrypted_media_falls_back_to_second_blossom_endpoint() {
     );
 }
 
-/// History still uses the account's signer. A refusal, signer timeout or
-/// expired signing deadline must not ask it again at the next server.
+/// Account-signed Blossom paths (public profile images and backups) still use
+/// the account's signer. A refusal, signer timeout, or expired 180-second
+/// signing deadline must surface `ExternalSignerUnanswered` (stopping fallback
+/// on the first refusal) with `SyncErrorClass::Timeout`.
 #[tokio::test(start_paused = true)]
-async fn an_unanswered_signer_stops_history_upload_fallback() {
-    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let servers =
-        [&first, &second].map(|server| format!("http://{}", server.local_addr().unwrap()));
+async fn an_unanswered_signer_fails_account_signed_blossom_auth() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
     let keys = nostr::prelude::Keys::generate();
     let refusals = [
         None,
@@ -963,33 +963,112 @@ async fn an_unanswered_signer_stops_history_upload_fallback() {
             crate::EXTERNAL_SIGNER_UNANSWERED
         )),
     ];
+    let hash_hex = hex::encode([7u8; 32]);
+    let transport = BlossomHttpTransport::new(true);
     for refusal in refusals {
         let never_answered = refusal.is_none();
-        let signer = crate::media::outgoing::tests::StubSigner::new(&keys, refusal);
+
+        let upload_signer = crate::media::outgoing::tests::StubSigner::new(&keys, refusal.clone());
         let started = tokio::time::Instant::now();
-        let error = tokio::time::timeout(
+        let upload_err = tokio::time::timeout(
             Duration::from_secs(400),
-            upload_history_blob(
-                &servers,
-                bytes::Bytes::from_static(b"history"),
-                &hex::encode([7u8; 32]),
-                &signer,
-                &BlossomHttpTransport::new(true),
+            upload_blossom_blob(
+                &server,
+                bytes::Bytes::from_static(b"backup"),
+                &hash_hex,
+                &upload_signer,
+                &transport,
             ),
         )
         .await
         .expect("the signing deadline ends the upload")
         .unwrap_err();
         assert!(
-            matches!(&error, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
-            "{error:?}"
+            matches!(&upload_err, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
+            "{upload_err:?}"
         );
         if never_answered {
             assert_eq!(started.elapsed(), Duration::from_secs(180));
         }
-        assert_eq!(error.sync_error_class(), crate::SyncErrorClass::Timeout);
-        assert_eq!(signer.signs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            upload_err.sync_error_class(),
+            crate::SyncErrorClass::Timeout
+        );
+        assert!(upload_err.stops_server_fallback());
+        assert_eq!(upload_signer.signs.load(Ordering::SeqCst), 1);
+
+        let delete_signer = crate::media::outgoing::tests::StubSigner::new(&keys, refusal);
+        let started = tokio::time::Instant::now();
+        let delete_err = tokio::time::timeout(
+            Duration::from_secs(400),
+            delete_blossom_blob(&server, &hash_hex, &delete_signer, &transport),
+        )
+        .await
+        .expect("the signing deadline ends the delete")
+        .unwrap_err();
+        assert!(
+            matches!(&delete_err, AppError::ExternalSignerUnanswered(account) if *account == keys.public_key().to_hex()),
+            "{delete_err:?}"
+        );
+        if never_answered {
+            assert_eq!(started.elapsed(), Duration::from_secs(180));
+        }
+        assert_eq!(
+            delete_err.sync_error_class(),
+            crate::SyncErrorClass::Timeout
+        );
+        assert!(delete_err.stops_server_fallback());
+        assert_eq!(delete_signer.signs.load(Ordering::SeqCst), 1);
     }
+}
+
+/// History bundle uploads use a fresh ephemeral Blossom key per ciphertext
+/// bundle (reused across fallback servers for the same bundle) and do not stop
+/// server fallback on HTTP auth rejections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_upload_uses_fresh_ephemeral_key_per_bundle_and_falls_back_on_auth_rejection() {
+    let transport = BlossomHttpTransport::new(true);
+
+    let (first_reject, first_reject_seen) =
+        spawn_hashing_upload_response("127.0.0.1", http_status_response(401, "Unauthorized"));
+    let (first_ok, first_ok_seen) =
+        spawn_hashing_upload_response("localhost", http_json_response("{}"));
+    let body_a = bytes::Bytes::from_static(b"history bundle a");
+    let hash_a = hex::encode(Sha256::digest(&body_a));
+    let chosen_a = upload_history_blob(
+        &[first_reject, first_ok.clone()],
+        body_a,
+        &hash_a,
+        &transport,
+    )
+    .await
+    .expect("401 on first server must fall back to the second server");
+    assert_eq!(chosen_a, first_ok);
+    let (_, _, first_reject_key) = first_reject_seen.recv().unwrap();
+    let (_, _, first_ok_key) = first_ok_seen.recv().unwrap();
+    assert_eq!(
+        first_reject_key, first_ok_key,
+        "fallback for one history bundle reuses the same ephemeral upload key"
+    );
+
+    let (second_ok, second_ok_seen) =
+        spawn_hashing_upload_response("127.0.0.1", http_json_response("{}"));
+    let body_b = bytes::Bytes::from_static(b"history bundle b");
+    let hash_b = hex::encode(Sha256::digest(&body_b));
+    let chosen_b = upload_history_blob(
+        std::slice::from_ref(&second_ok),
+        body_b,
+        &hash_b,
+        &transport,
+    )
+    .await
+    .expect("second history bundle upload succeeds");
+    assert_eq!(chosen_b, second_ok);
+    let (_, _, second_key) = second_ok_seen.recv().unwrap();
+    assert_ne!(
+        first_ok_key, second_key,
+        "each history bundle must authenticate with a distinct ephemeral upload key"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
