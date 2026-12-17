@@ -674,27 +674,25 @@ fn encrypted_media_policy_decode_rejects_non_canonical_media_format() {
 }
 
 #[test]
-fn group_avatar_contact_policy_rejects_documentation_ipv6_ranges() {
-    // 2001:db8::/32 is the spec-required documentation range; 3fff::/20 is the
-    // newer RFC 9637 documentation range. These remain valid group state, but
-    // contact policy must refuse them before a client dials.
+fn group_avatar_contact_policy_rejects_reserved_and_documentation_ipv6_ranges() {
     for raw in [
         "https://[2001:db8::1]/a.png",
         "https://[2001:db8:abcd:12::1]/a.png",
+        "https://[3ffe::1]/a.png",
         "https://[3fff::1]/a.png",
         "https://[3fff:0fff::1]/a.png",
+        "https://[3fff:1000::1]/a.png",
     ] {
         assert!(
             validate_and_normalize_group_avatar_url(raw).is_ok(),
             "{raw} must remain valid group state"
         );
-        assert!(
-            reject_unsafe_group_avatar_contact_url(raw).is_err(),
+        assert_eq!(
+            reject_unsafe_group_avatar_contact_url(raw),
+            Err("group avatar URL must not point at a non-routable address".into()),
             "{raw} should be rejected by contact policy"
         );
     }
-    assert!(reject_unsafe_group_avatar_contact_url("https://[3ffe::1]/a.png").is_ok());
-    assert!(reject_unsafe_group_avatar_contact_url("https://[3fff:1000::1]/a.png").is_ok());
     assert!(reject_unsafe_group_avatar_contact_url("https://[2606:4700::1]/a.png").is_ok());
 }
 
@@ -1104,4 +1102,35 @@ fn nostr_welcome_wrap_key_v1_rejects_fips203_out_of_range_and_low_order_points()
     let mut non_canonical = vec![0x64, 0x7a, 0x80, 0x00, 0x04, 0xc0];
     non_canonical.extend(std::iter::repeat_n(0x01, 1216));
     assert!(decode_nostr_welcome_wrap_key_v1(&non_canonical).is_err());
+}
+
+#[test]
+fn encrypted_media_v1_ipv6_validity_is_independent_of_dial_policy() {
+    for (literal, valid) in [
+        ("3ffe::1", true),
+        ("2001:1000::1", true),
+        ("2001:db8::1", false),
+        ("2001:1ff::1", false),
+        ("2002::1", false),
+        ("3fff:fff::1", false),
+        ("::ffff:7f00:1", false),
+        ("fc00::1", false),
+    ] {
+        let url = format!("https://[{literal}]/");
+        let mut allowed = Vec::new();
+        encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
+        let mut endpoints = allowed.clone();
+        encode_var_bytes(url.as_bytes(), &mut endpoints);
+        let bytes =
+            encode_component_vectors(&[ENCRYPTED_MEDIA_FORMAT_V1.as_bytes(), &allowed, &endpoints]);
+        assert_eq!(
+            decode_encrypted_media_policy_v1(&bytes).is_ok(),
+            valid,
+            "{literal}"
+        );
+        assert!(
+            reject_non_public_ip(literal.parse().unwrap(), false).is_err(),
+            "{literal}"
+        );
+    }
 }

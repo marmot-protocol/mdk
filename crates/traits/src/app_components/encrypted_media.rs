@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use super::codec::{decode_var_bytes, encode_component_vectors, encode_var_bytes};
-use super::host_safety::{is_loopback_host, reject_non_routable_ipv4, reject_non_routable_ipv6};
+use super::host_safety::{is_loopback_host, reject_non_routable_ipv4};
 use super::{
     BLOSSOM_LOCATOR_KIND_V1, ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN, ENCRYPTED_MEDIA_FORMAT_V1,
     ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN, ENCRYPTED_MEDIA_MAX_BLOB_ENDPOINTS,
@@ -289,9 +289,12 @@ pub fn validate_and_normalize_blob_endpoint_url(
             Host::Ipv4(addr) => reject_non_routable_ipv4(addr).map_err(|_| {
                 "encrypted media endpoint URL must not point at a non-routable address".to_owned()
             })?,
-            Host::Ipv6(addr) => reject_non_routable_ipv6(addr).map_err(|_| {
-                "encrypted media endpoint URL must not point at a non-routable address".to_owned()
-            })?,
+            Host::Ipv6(addr) if !v1_ipv6_endpoint_allowed(addr) => {
+                return Err(
+                    "encrypted media endpoint URL must not point at a non-routable address".into(),
+                );
+            }
+            Host::Ipv6(_) => {}
         },
         "http" if allow_loopback_http && is_loopback_host(host) => {}
         "http" => {
@@ -368,4 +371,18 @@ fn validate_blob_endpoint_url_is_canonical(base_url: &str) -> Result<(), String>
         return Err("encrypted media endpoint base URL is not normalized".into());
     }
     Ok(())
+}
+
+// V1 commit validity uses the original 2000::/3 exclusions. The current
+// allocation list applies when dialing, never when validating signed state.
+fn v1_ipv6_endpoint_allowed(addr: std::net::Ipv6Addr) -> bool {
+    if let Some(mapped) = addr.to_ipv4_mapped() {
+        return super::host_safety::is_public_ipv4(mapped);
+    }
+    let [first, second, ..] = addr.segments();
+    matches!(first, 0x2000..=0x3fff)
+        && !matches!(
+            (first, second),
+            (0x2001, 0..=0x01ff | 0x0db8) | (0x2002, _) | (0x3fff, 0..=0x0fff)
+        )
 }
