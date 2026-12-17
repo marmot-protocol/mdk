@@ -6668,11 +6668,7 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
     let (_relay, url) = mock_relay().await;
-    let config = || {
-        MarmotAppConfig::white_noise()
-            .with_allow_loopback_blob_endpoints(true)
-            .with_allow_loopback_relay_endpoints(true)
-    };
+    let config = || MarmotAppConfig::default().with_allow_loopback_relay_endpoints(true);
     let alice_app = MarmotApp::with_relay_and_config(alice_dir.path(), url.clone(), config());
     let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), url.clone(), config());
     let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
