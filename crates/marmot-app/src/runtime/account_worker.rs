@@ -2067,9 +2067,20 @@ async fn run_app_runtime_account_worker(
             schedule.wake(schedule::Job::PostJoin);
             schedule.wake(schedule::Job::HistoryDispatch);
             // Device-group passes owe nothing while paused, and on resume
-            // the next run finds what they owe (mdk#3265).
+            // the next run finds what they owe (mdk#3265). Any open-time
+            // automatic KeyPackage preparation deferred while paused also runs
+            // now that maintenance has resumed.
             if !maintenance_paused {
                 client.device_group_work_changed = true;
+                if std::mem::take(&mut client.open_network_maintenance_deferred) {
+                    // Every pre-select step that can write opens a read-state
+                    // unit so published KeyPackage snapshots stay in sync.
+                    client.open_read_state_unit();
+                    crate::client::boxed(|| {
+                        app.finish_client_open_network_maintenance(&mut client)
+                    })
+                    .await;
+                }
             }
             maintenance_due_dirty = true;
         }
@@ -2153,11 +2164,16 @@ async fn run_app_runtime_account_worker(
             // `note_effects_for_read_state`, the rest a recheck.
             Ok(true) => {
                 client.mark_read_state_recheck();
+                // Native admission can open or settle a session obligation.
+                maintenance_due_dirty = true;
                 true
             }
             Ok(false) => false,
             Err(error) => {
                 client.open_read_state_unit();
+                // A failed turn may still have ingested an earlier frame in
+                // the batch and opened or settled a session obligation.
+                maintenance_due_dirty = true;
                 publish_app_runtime_account_error(
                     Emit::Quiescent(&client),
                     &events,
@@ -3604,6 +3620,7 @@ async fn run_app_runtime_account_worker(
                         );
                         // The replacement starts with empty notice queues.
                         publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
+                        let was_maintenance_paused = client.runtime.maintenance_is_paused();
                         drop(client);
                         client = loop {
                             let reconnect_wait = shared.observer.performance().observe(RuntimeOp::WorkerReconnectWait);
@@ -3701,6 +3718,9 @@ async fn run_app_runtime_account_worker(
                             reopen.finish_app(&reopened_result);
                             match reopened_result {
                                 Ok(mut reopened) => {
+                                    if was_maintenance_paused {
+                                        reopened.pause_maintenance();
+                                    }
                                     #[cfg(any(test, feature = "app-performance-telemetry"))]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());

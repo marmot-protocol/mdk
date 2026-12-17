@@ -51,12 +51,11 @@ impl SqliteAppStorage {
         &self,
         records: &[PendingWelcomeDeliveryRecord],
     ) -> StorageResult<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        for record in records {
-            let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
-            tx.execute_cached(
-                "INSERT INTO app_pending_welcome_delivery (
+        self.with_write_tx(|tx| {
+            for record in records {
+                let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
+                tx.execute_cached(
+                    "INSERT INTO app_pending_welcome_delivery (
                     message_id_hex, group_id_hex, recipient_hex, recorded_at, size_class
                  )
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -65,18 +64,18 @@ impl SqliteAppStorage {
                     recipient_hex = excluded.recipient_hex,
                     recorded_at = excluded.recorded_at,
                     size_class = excluded.size_class",
-                params![
-                    record.message_id_hex,
-                    group_id_hex.as_ref(),
-                    record.recipient_hex,
-                    u64_to_i64(record.recorded_at)?,
-                    record.size_class.map(cgka_traits::EventSizeClass::as_str)
-                ],
-            )
-            .storage()?;
-        }
-        tx.commit().storage()?;
-        Ok(())
+                    params![
+                        record.message_id_hex,
+                        group_id_hex.as_ref(),
+                        record.recipient_hex,
+                        u64_to_i64(record.recorded_at)?,
+                        record.size_class.map(cgka_traits::EventSizeClass::as_str)
+                    ],
+                )
+                .storage()?;
+            }
+            Ok(())
+        })
     }
 
     /// Note a failed attempt without changing an existing repair handle's

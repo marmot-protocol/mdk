@@ -1050,14 +1050,7 @@ fn replay_openmls_messages_prevalidated_output_inner<S: StorageProvider>(
     rejected_proposals: Option<&mut Vec<DroppedMessage>>,
     late_enrichment: LateApplicationEnrichment,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
-    use crate::snapshot_guard::SnapshotRollbackGuard;
-    // A probe restores its starting state before its savepoint commits, which
-    // also joins all temporary OpenMLS writes into one durable commit.
-    // Pre-validated own-commit rollforwards inside the replay land within the
-    // window, so they are unwound with everything else. Any late-application
-    // retained-anchor read runs inside the same contained window so no concurrent
-    // canonical advance can replace the authenticated source epoch's anchor.
-    let output = SnapshotRollbackGuard::contained(
+    let output = crate::snapshot_guard::contained_speculative!(
         storage,
         rewinds,
         group_id,
@@ -1082,7 +1075,7 @@ fn replay_openmls_messages_prevalidated_output_inner<S: StorageProvider>(
                 .map_err(ReplayWindowError)?;
             }
             Ok(output)
-        },
+        }
     )
     .map_err(|ReplayWindowError(error)| error)?;
     crate::test_crash_hooks::pause_if_requested("candidate-replay-after-restoration");
@@ -1873,7 +1866,7 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
     // the engine's single-writer model because its contained anchor rewinds
     // cannot nest inside this read transaction.
     let (group, effective_floor, records) = storage
-        .with_transaction(|storage| {
+        .with_read_snapshot(|storage| {
             let group = storage.get_group(group_id)?;
             let effective_floor = effective_retained_anchor_epoch(&group, retained_anchor_epoch);
             if let Some(ids) = admitted_message_ids {
@@ -2194,19 +2187,15 @@ fn canonicalize_stored_openmls_messages_from_retained_anchor<S: StorageProvider>
     group_id: &GroupId,
     work: StoredOpenMlsCanonicalizationWork,
 ) -> Result<CanonicalizationResult, OpenMlsProjectionError> {
-    use crate::snapshot_guard::SnapshotRollbackGuard;
-
     let anchor_snapshot = retained_anchor_snapshot_name(work.replay_start_epoch);
+    let suffix = rewind_probe_snapshot_suffix(group_id, work.replay_start_epoch);
     let mut work = Some(work);
-    let rewound = SnapshotRollbackGuard::with_rewound_anchor(
+    let rewound = crate::snapshot_guard::with_rewound_anchor_speculative!(
         storage,
         rewinds,
         group_id,
         RewindSite::RetainedAnchorPass,
-        &rewind_probe_snapshot_suffix(
-            group_id,
-            work.as_ref().expect("work present").replay_start_epoch,
-        ),
+        &suffix,
         &anchor_snapshot,
         |storage| {
             crate::test_crash_hooks::pause_if_requested("retained-anchor-after-rewind");
@@ -2217,7 +2206,7 @@ fn canonicalize_stored_openmls_messages_from_retained_anchor<S: StorageProvider>
                 work.take().expect("window runs once"),
             )
             .map_err(ReplayWindowError)
-        },
+        }
     )
     .map_err(|ReplayWindowError(error)| error)?;
     match rewound {
@@ -2654,8 +2643,6 @@ pub(crate) fn candidate_branch_peel<S: StorageProvider>(
     profile_policy: ReplayProfilePolicy,
     max_contexts: usize,
 ) -> Result<CandidateBranchPeel, CandidateBranchPeelFailure> {
-    use crate::snapshot_guard::SnapshotRollbackGuard;
-
     let inputs =
         seed_stored_openmls_graph_inputs(storage, rewinds, group_id, retained_anchor_epoch, None)
             .map_err(|error| CandidateBranchPeelFailure::new(error, 0))?;
@@ -2700,7 +2687,7 @@ pub(crate) fn candidate_branch_peel<S: StorageProvider>(
     let anchor_snapshot = retained_anchor_snapshot_name(inputs.replay_start_epoch);
     let suffix = rewind_probe_snapshot_suffix(group_id, inputs.replay_start_epoch);
     let mut replay_probe_count = 0;
-    let rewound = SnapshotRollbackGuard::with_rewound_anchor(
+    let rewound = crate::snapshot_guard::with_rewound_anchor_speculative!(
         storage,
         rewinds,
         group_id,
@@ -2723,7 +2710,7 @@ pub(crate) fn candidate_branch_peel<S: StorageProvider>(
                 |enumeration| enumeration.replay_probe_count,
             );
             contexts.map_err(SweepWindowError::Failure)
-        },
+        }
     )
     .map_err(|error| match error {
         SweepWindowError::Failure(failure) => failure,
@@ -2942,8 +2929,6 @@ fn candidate_path_peel_context<S: StorageProvider>(
     profile_policy: ReplayProfilePolicy,
     budget: &mut ReplayBudget,
 ) -> Result<Option<CandidateBranchPeelContext>, OpenMlsProjectionError> {
-    use crate::snapshot_guard::SnapshotRollbackGuard;
-
     let replay_paths = candidate_paths_with_pending_replay_messages(
         std::slice::from_ref(path),
         pending_proposals,
@@ -2956,7 +2941,7 @@ fn candidate_path_peel_context<S: StorageProvider>(
     // Contained even when no pass or sweep window encloses it: a candidate
     // path can start at the live epoch, and its replay then runs on live
     // state with no outer guard.
-    let captured = SnapshotRollbackGuard::contained(
+    let captured = crate::snapshot_guard::contained_speculative!(
         storage,
         rewinds,
         group_id,
@@ -2971,7 +2956,7 @@ fn candidate_path_peel_context<S: StorageProvider>(
                 profile_policy,
             )
             .map_err(ReplayWindowError)
-        },
+        }
     )
     .map_err(|ReplayWindowError(error)| error)?;
 
@@ -3350,7 +3335,7 @@ fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
     epoch_proposals.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
     budget.consume()?;
     let mut collected = Vec::new();
-    crate::snapshot_guard::SnapshotRollbackGuard::contained(
+    crate::snapshot_guard::contained_speculative!(
         storage,
         rewinds,
         group_id,
@@ -3376,7 +3361,7 @@ fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
                 }
             }
             Ok(())
-        },
+        }
     )
     .map_err(|ReplayWindowError(error)| error)?;
     for dropped in collected {
@@ -5896,6 +5881,21 @@ pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
     let Some(snapshot_name) = snapshot_name else {
         return Ok(None);
     };
+    if storage.supports_readonly_overlay() {
+        let image = match storage.load_group_state_snapshot_readonly(group_id, &snapshot_name) {
+            Ok(Some(image)) => image,
+            Ok(None) => return Ok(None),
+            Err(StorageError::SnapshotMissing(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let provider = EngineOpenMlsProvider::<S>::new(crypto, &image.openmls);
+        let historical_group = load_retained_snapshot_mls_group(provider.storage(), group_id)?
+            .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
+        if historical_group.epoch().as_u64() != epoch.0 {
+            return Ok(None);
+        }
+        return read(&historical_group, &provider);
+    }
     crate::snapshot_guard::SnapshotRollbackGuard::contained(
         storage,
         rewinds,
@@ -5906,6 +5906,23 @@ pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
             read_retained_anchor_group(storage, crypto, group_id, &snapshot_name, epoch, read)
         },
     )
+}
+
+/// Load a retained snapshot's [`MlsGroup`] from a storage handle that already
+/// holds the rewound or isolated read-only snapshot state.
+pub(crate) fn load_retained_snapshot_mls_group<
+    M: openmls_traits::storage::StorageProvider<{ openmls_traits::storage::CURRENT_VERSION }>,
+>(
+    mls: &M,
+    group_id: &GroupId,
+) -> Result<Option<MlsGroup>, EngineError> {
+    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "loads the retained anchor snapshot state inside a contained or read-only window, on purpose"
+    )]
+    MlsGroup::load(mls, &mls_gid)
+        .map_err(|error| EngineError::Backend(format!("load retained anchor: {error:?}")))
 }
 
 fn read_retained_anchor_group<S: StorageProvider, T>(
@@ -5922,13 +5939,7 @@ fn read_retained_anchor_group<S: StorageProvider, T>(
         Err(error) => return Err(error.into()),
     }
     let provider = EngineOpenMlsProvider::<S>::new(crypto, storage.mls_storage());
-    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "loads the retained anchor this contained window rewound to, on purpose"
-    )]
-    let historical_group = MlsGroup::load(provider.storage(), &mls_gid)
-        .map_err(|error| EngineError::Backend(format!("load retained anchor: {error:?}")))?
+    let historical_group = load_retained_snapshot_mls_group(provider.storage(), group_id)?
         .ok_or_else(|| EngineError::UnknownGroup(group_id.clone()))?;
     // An anchor taken before an own commit merged still holds that staged
     // commit; the group itself is at the anchor epoch.

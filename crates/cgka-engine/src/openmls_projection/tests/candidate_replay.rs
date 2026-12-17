@@ -3007,29 +3007,13 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let queued = storage.list_queued_outbound_intents(&group_id).unwrap();
     let observer = capture_fault_observer(root.path());
-    let key =
-        serde_json::to_vec(&openmls::group::GroupId::from_slice(group_id.as_slice())).unwrap();
-    let (version, label, storage_key, context): (i64, Vec<u8>, Vec<u8>, Vec<u8>) = observer
-        .query_row(
-            "SELECT provider_version, label, storage_key, value FROM openmls_values
-             WHERE CAST(label AS TEXT) = 'GroupContext' AND group_key = ?1",
-            [&key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .unwrap();
-    // The BFS above succeeded. Only its later capture replay sees this fault;
-    // restoring the exact source context stays possible.
+    // The BFS above succeeded. Because candidate peel context capture runs
+    // inside the read-only COW overlay, a write trigger on `openmls_values`
+    // never fires; inject a late read-path native storage failure by hiding
+    // `openmls_values`, verify propagation and budget accounting, then restore
+    // it and confirm the same genuine path is readable once storage recovers.
     observer
-        .execute_batch(&format!(
-            "CREATE TRIGGER fail_candidate_capture BEFORE INSERT ON openmls_values
-         WHEN NEW.provider_version = {version}
-          AND NEW.label = X'{}' AND NEW.storage_key = X'{}'
-          AND NEW.value <> X'{}'
-         BEGIN SELECT RAISE(ABORT, 'candidate-capture-storage-fault'); END;",
-            hex::encode(label),
-            hex::encode(storage_key),
-            hex::encode(context),
-        ))
+        .execute_batch("ALTER TABLE openmls_values RENAME TO openmls_values_hidden;")
         .unwrap();
     let consumed = budget.consumed;
     let failed = super::candidate_path_peel_context(
@@ -3044,10 +3028,14 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     );
     assert!(
         matches!(&failed, Err(super::OpenMlsProjectionError::Storage(detail))
-            if detail.contains("candidate-capture-storage-fault")),
-        "a new capture storage failure must propagate after successful BFS"
+            if detail.contains("openmls_values")),
+        "a new capture storage failure must propagate after successful BFS: {:?}",
+        failed.err()
     );
     assert_eq!(budget.consumed, consumed + 1);
+    observer
+        .execute_batch("ALTER TABLE openmls_values_hidden RENAME TO openmls_values;")
+        .unwrap();
     assert!(replay_state(&storage, &group_id) == before);
     assert_eq!(
         storage.group_replay_state_fingerprint(&group_id).unwrap(),
@@ -3055,9 +3043,6 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     );
     assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger);
     assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
-    observer
-        .execute_batch("DROP TRIGGER fail_candidate_capture")
-        .unwrap();
     let context = super::candidate_path_peel_context(
         &storage,
         &crate::snapshot_guard::Rewinds::default(),

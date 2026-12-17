@@ -2278,7 +2278,21 @@ impl<S: StorageProvider> Engine<S> {
             self.ensure_group_live(group_id)?;
         }
         self.pending_group_id(pending)?;
-        self.do_confirm_published_with_fanout(pending, Some(fanout))
+        self.do_confirm_published_with_fanout(pending, Some(fanout), false)
+    }
+
+    /// Confirm MLS and delete an already-settled matching fanout in the same
+    /// backend transaction, avoiding a second commit to retire the row.
+    pub fn confirm_published_fanout_and_retire(
+        &mut self,
+        pending: PendingStateRef,
+        fanout: &mut OutboundFanout,
+    ) -> Result<GroupEvent, EngineError> {
+        if let Some(group_id) = fanout.group_id() {
+            self.ensure_group_live(group_id)?;
+        }
+        self.pending_group_id(pending)?;
+        self.do_confirm_published_with_fanout(pending, Some(fanout), true)
     }
 
     /// Roll back MLS and persist the matching all-failed fanout edge in the
@@ -5220,19 +5234,34 @@ impl<S: StorageProvider> Engine<S> {
             hasher.update(group_id.as_slice());
             hasher.update(record.id.as_slice());
             let digest = hasher.finalize();
-            let processed = crate::snapshot_guard::SnapshotRollbackGuard::contained(
-                self.storage.as_ref(),
-                &self.rewinds,
-                group_id,
-                crate::snapshot_guard::RewindSite::HydrateSelfRemove,
-                &hex::encode(&digest[..8]),
-                |_| {
-                    Ok::<_, cgka_traits::storage::StorageError>(
-                        mls_group.process_message(provider, protocol),
-                    )
-                },
-            )?;
-            let Ok(processed) = processed else {
+            let processed = if self.storage.supports_readonly_overlay() {
+                crate::overlay_storage::OverlayStorage::run_read_only(
+                    self.storage.as_ref(),
+                    |overlay| {
+                        let overlay_provider =
+                            crate::provider::EngineOpenMlsProvider::<
+                                crate::overlay_storage::OverlayStorage<'_, S>,
+                            >::new(&self.crypto, overlay.mls_storage());
+                        Ok::<_, cgka_traits::storage::StorageError>(
+                            mls_group.process_message(&overlay_provider, protocol).ok(),
+                        )
+                    },
+                )?
+            } else {
+                crate::snapshot_guard::SnapshotRollbackGuard::contained(
+                    self.storage.as_ref(),
+                    &self.rewinds,
+                    group_id,
+                    crate::snapshot_guard::RewindSite::HydrateSelfRemove,
+                    &hex::encode(&digest[..8]),
+                    |_| {
+                        Ok::<_, cgka_traits::storage::StorageError>(
+                            mls_group.process_message(provider, protocol).ok(),
+                        )
+                    },
+                )?
+            };
+            let Some(processed) = processed else {
                 continue;
             };
             if let ProcessedMessageContent::ProposalMessage(queued) = processed.into_content()

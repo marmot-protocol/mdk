@@ -45,29 +45,28 @@ impl SqliteAppStorage {
         &self,
         records: &[ReceivedPrivateKeyPackage],
     ) -> StorageResult<usize> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut inserted = 0;
-        for record in records {
-            inserted += tx
-                .execute_cached(
-                    "INSERT OR IGNORE INTO private_key_packages_received
+        self.with_write_tx(|tx| {
+            let mut inserted = 0;
+            for record in records {
+                inserted += tx
+                    .execute_cached(
+                        "INSERT OR IGNORE INTO private_key_packages_received
                          (key_package_ref_hex, issuer_slot_hex, not_before, not_after,
                           key_package, received_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        record.key_package_ref_hex,
-                        record.issuer_slot_hex,
-                        u64_to_i64(record.not_before)?,
-                        u64_to_i64(record.not_after)?,
-                        record.key_package,
-                        u64_to_i64(record.received_at)?
-                    ],
-                )
-                .storage()?;
-        }
-        tx.commit().storage()?;
-        Ok(inserted)
+                        params![
+                            record.key_package_ref_hex,
+                            record.issuer_slot_hex,
+                            u64_to_i64(record.not_before)?,
+                            u64_to_i64(record.not_after)?,
+                            record.key_package,
+                            u64_to_i64(record.received_at)?
+                        ],
+                    )
+                    .storage()?;
+            }
+            Ok(inserted)
+        })
     }
 
     /// Every handed-over KeyPackage this device has not used, by issuer, then
@@ -157,15 +156,17 @@ impl SqliteAppStorage {
             return Ok(None);
         }
         let now_i64 = u64_to_i64(now)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        for (idx, candidate) in candidates.iter().enumerate() {
-            if !execute_take_received_private_key_package_exact(&tx, candidate, now_i64)? {
-                return Ok(Some(idx));
+        self.connection.with_transaction(|| {
+            let mut conn = self.lock()?;
+            let tx = conn.savepoint().storage()?;
+            for (idx, candidate) in candidates.iter().enumerate() {
+                if !execute_take_received_private_key_package_exact(&tx, candidate, now_i64)? {
+                    return Ok(Some(idx));
+                }
             }
-        }
-        tx.commit().storage()?;
-        Ok(None)
+            tx.commit().storage()?;
+            Ok(None)
+        })
     }
 
     /// When the earliest handed-over KeyPackage expires, so maintenance can
@@ -209,24 +210,23 @@ impl SqliteAppStorage {
         &self,
         issuer_slot_hex: &str,
     ) -> StorageResult<usize> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let deleted = tx
-            .execute_cached(
-                "DELETE FROM private_key_packages_received WHERE issuer_slot_hex = ?1",
-                params![issuer_slot_hex],
-            )
-            .storage()?;
-        tx.execute_cached(
-            "DELETE FROM private_key_package_requests
+        self.with_write_tx(|tx| {
+            let deleted = tx
+                .execute_cached(
+                    "DELETE FROM private_key_packages_received WHERE issuer_slot_hex = ?1",
+                    params![issuer_slot_hex],
+                )
+                .storage()?;
+            tx.execute_cached(
+                "DELETE FROM private_key_package_requests
              WHERE issuer_slot_hex = ?1
                 OR (length(issuer_slot_hex) > length(?1)
                     AND substr(issuer_slot_hex, 1, length(?1) + 1) = (?1 || ':'))",
-            params![issuer_slot_hex],
-        )
-        .storage()?;
-        tx.commit().storage()?;
-        Ok(deleted)
+                params![issuer_slot_hex],
+            )
+            .storage()?;
+            Ok(deleted)
+        })
     }
 
     pub fn private_key_package_need(

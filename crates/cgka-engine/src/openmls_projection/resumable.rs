@@ -386,46 +386,56 @@ impl ReplaySource {
     }
 }
 
-/// None means the retained anchor is unavailable. The guard is consumed before
-/// any Pending result escapes; the inner probe may only have restored an anchor.
-fn with_anchor<S: StorageProvider, T>(
-    storage: &S,
-    rewinds: &Rewinds,
-    group: &GroupId,
-    source: &ReplaySource,
-    peel: bool,
-    f: impl FnOnce() -> Result<T, OpenMlsProjectionError>,
-) -> Result<Option<T>, OpenMlsProjectionError> {
-    let epoch = source.graph.replay_start_epoch;
-    if epoch >= source.graph.current_epoch {
-        return f().map(Some);
-    }
-    let site = if peel {
-        RewindSite::CandidateBranchSweep
-    } else {
-        RewindSite::RetainedAnchorPass
-    };
-    let rewound = crate::snapshot_guard::SnapshotRollbackGuard::with_rewound_anchor(
-        storage,
-        rewinds,
-        group,
-        site,
-        &rewind_probe_snapshot_suffix(group, epoch),
-        &retained_anchor_snapshot_name(epoch),
-        |_| {
-            crate::test_crash_hooks::pause_if_requested(if peel {
-                "candidate-peel-slice-rewound"
+/// Run `f` against `source`'s replay start state (rewound to its retained anchor
+/// inside an in-memory COW overlay when supported, or directly on live state
+/// when `replay_start_epoch >= current_epoch`). Returns `Ok(None)` when the
+/// retained anchor is unavailable; live state is never mutated and no pending
+/// result escapes with an open rewind.
+macro_rules! with_anchor_speculative {
+    ($storage:expr, $rewinds:expr, $group:expr, $source:expr, $peel:expr, |$s:ident| $body:expr) => {{
+        let __storage = $storage;
+        let __rewinds = $rewinds;
+        let __group = $group;
+        let __epoch = $source.graph.replay_start_epoch;
+        let __current_epoch = $source.graph.current_epoch;
+        let __peel = $peel;
+        if __epoch >= __current_epoch {
+            let $s = __storage;
+            let __res: Result<_, OpenMlsProjectionError> = (|| $body)();
+            __res.map(Some)
+        } else {
+            let __site = if __peel {
+                RewindSite::CandidateBranchSweep
             } else {
-                "canonical-replay-slice-rewound"
-            });
-            f()
-        },
-    )?;
-    match rewound {
-        Ok(value) => Ok(Some(value)),
-        Err(StorageError::SnapshotMissing(_)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+                RewindSite::RetainedAnchorPass
+            };
+            let __suffix = rewind_probe_snapshot_suffix(__group, __epoch);
+            let __anchor = retained_anchor_snapshot_name(__epoch);
+            let __rewound: Result<Result<_, StorageError>, OpenMlsProjectionError> =
+                crate::snapshot_guard::with_rewound_anchor_speculative!(
+                    __storage,
+                    __rewinds,
+                    __group,
+                    __site,
+                    &__suffix,
+                    &__anchor,
+                    |$s| {
+                        crate::test_crash_hooks::pause_if_requested(if __peel {
+                            "candidate-peel-slice-rewound"
+                        } else {
+                            "canonical-replay-slice-rewound"
+                        });
+                        $body
+                    }
+                );
+            match __rewound {
+                Ok(Ok(value)) => Ok(Some(value)),
+                Ok(Err(StorageError::SnapshotMissing(_))) => Ok(None),
+                Ok(Err(error)) => Err(error.into()),
+                Err(error) => Err(error),
+            }
+        }
+    }};
 }
 
 pub(crate) struct CanonicalReplay {
@@ -582,58 +592,59 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
     };
     let mut state = state;
     state.retained_anchor_epoch = work.source.graph.effective_floor;
-    let result = with_anchor(storage, rewinds, group, &work.source, false, || {
-        if let Some(search) = &mut work.search {
-            if !search.advance(
-                storage,
-                rewinds,
-                group,
-                &work.source.graph.own_commits,
-                work.profile_policy,
-                &mut work.budget,
-                slice,
-            )? {
-                return Ok(false);
-            }
-            let mut paths = work.search.take().expect("completed search").finish();
-            if can_reuse_bfs_materialization(
-                pending_messages_contain_application(&work.source.graph.pending_messages)?,
-                paths.materialized.len(),
-                paths.candidate_paths.len(),
-            ) {
-                work.materialized = std::mem::take(&mut paths.materialized);
-                work.materialized
-                    .sort_by(|a, b| a.branch_id.cmp(&b.branch_id));
-            } else {
-                work.replay_paths = candidate_paths_with_pending_replay_messages(
-                    &paths.candidate_paths,
-                    &work.source.graph.pending_messages,
-                )?;
-            }
-            work.paths = Some(paths);
-        }
-        while work.next_path < work.replay_paths.len() {
-            if !slice.start_probe() {
-                return Ok(false);
-            }
-            work.materialized
-                .extend(materialize_openmls_candidate_paths_budgeted(
+    let result =
+        with_anchor_speculative!(storage, rewinds, group, &work.source, false, |storage| {
+            if let Some(search) = &mut work.search {
+                if !search.advance(
                     storage,
                     rewinds,
                     group,
-                    std::slice::from_ref(&work.replay_paths[work.next_path]),
                     &work.source.graph.own_commits,
-                    &mut work.budget,
                     work.profile_policy,
-                    work.paths
-                        .as_mut()
-                        .map(|paths| &mut paths.invalid_commit_drops),
-                    super::LateApplicationEnrichment::Skip,
-                )?);
-            work.next_path += 1;
-        }
-        Ok(true)
-    });
+                    &mut work.budget,
+                    slice,
+                )? {
+                    return Ok(false);
+                }
+                let mut paths = work.search.take().expect("completed search").finish();
+                if can_reuse_bfs_materialization(
+                    pending_messages_contain_application(&work.source.graph.pending_messages)?,
+                    paths.materialized.len(),
+                    paths.candidate_paths.len(),
+                ) {
+                    work.materialized = std::mem::take(&mut paths.materialized);
+                    work.materialized
+                        .sort_by(|a, b| a.branch_id.cmp(&b.branch_id));
+                } else {
+                    work.replay_paths = candidate_paths_with_pending_replay_messages(
+                        &paths.candidate_paths,
+                        &work.source.graph.pending_messages,
+                    )?;
+                }
+                work.paths = Some(paths);
+            }
+            while work.next_path < work.replay_paths.len() {
+                if !slice.start_probe() {
+                    return Ok(false);
+                }
+                work.materialized
+                    .extend(materialize_openmls_candidate_paths_budgeted(
+                        storage,
+                        rewinds,
+                        group,
+                        std::slice::from_ref(&work.replay_paths[work.next_path]),
+                        &work.source.graph.own_commits,
+                        &mut work.budget,
+                        work.profile_policy,
+                        work.paths
+                            .as_mut()
+                            .map(|paths| &mut paths.invalid_commit_drops),
+                        super::LateApplicationEnrichment::Skip,
+                    )?);
+                work.next_path += 1;
+            }
+            Ok(true)
+        });
     tracing::debug!(
         target: "cgka_engine::replay_slice",
         method = "canonicalize_stored_slice",
@@ -797,7 +808,7 @@ pub(crate) fn candidate_peel_slice<S: StorageProvider>(
             next_path: 0,
         },
     };
-    let result = with_anchor(storage, rewinds, group, &work.source, true, || {
+    let result = with_anchor_speculative!(storage, rewinds, group, &work.source, true, |storage| {
         if let Some(search) = &mut work.search {
             if !search.advance(
                 storage,

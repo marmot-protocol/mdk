@@ -72,6 +72,7 @@ mod suspension_close;
 mod unreachable_group_relays;
 mod user_blocks;
 pub(crate) mod welcome_routes;
+mod write_amplification;
 
 use super::*;
 use async_trait::async_trait;

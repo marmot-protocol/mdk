@@ -33,6 +33,7 @@ use cgka_traits::ingest::{PeeledContent, PeeledMessage};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
     DeferredPeelGeneration, DeferredPeelGenerationStorage, GroupStorage, MessageStorage,
+    StorageProvider,
 };
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
@@ -355,8 +356,8 @@ fn phase1_clean_commit_and_app_send_minimize_snapshots_and_transactions() {
     let bob_apply_commits = bob_tx.take();
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(2));
     assert!(
-        bob_apply_commits <= 5,
-        "clean commit ingest + convergence pass must stay within 5 SQLite write transactions (buffer, freeze, resolve, probe savepoint rollback, apply), got {bob_apply_commits}"
+        bob_apply_commits <= 4,
+        "clean commit ingest + convergence pass must stay within 4 SQLite write transactions (buffer, freeze, resolve, apply — zero probe savepoint rollbacks), got {bob_apply_commits}"
     );
     let bob_apply_snaps = drain_snapshot_audit_log(&bob_obs);
     assert_eq!(
@@ -602,16 +603,27 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         )
         .unwrap();
 
-    // 1. Direct read-only speculative probes (`replay_openmls_messages` and
-    // `canonicalize_stored_openmls_messages` rewinding to epoch-1 anchor) must
-    // write zero `cgka_group_snapshots` rows AND perform zero SQLite commits
-    // (verified via `PRAGMA data_version` on a sibling connection).
+    // 1. Direct read-only speculative probes (`replay_openmls_messages`,
+    // `canonicalize_stored_openmls_messages` rewinding to epoch-1 anchor, and
+    // `measure_inline_invite_welcomes`) run on `OverlayStorage` and must
+    // execute ZERO SQLite writes: unchanged `PRAGMA data_version`, unchanged
+    // `total_changes`, 0 WAL file growth, 0 `WriteBegin`s, unchanged
+    // `mls_write_generation`/`mls_group_write_generation`, and 0 snapshot rows.
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", carol_path.display()));
+    let wal_len = || -> u64 { std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) };
     let data_version = || -> i64 {
         observer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .unwrap()
     };
+    let carol_tx = TxCounter::attach(&carol_storage);
+    carol_tx.take();
     let ver_before_probes = data_version();
+    let changes_before_probes = carol_storage.total_changes_for_test().unwrap();
+    let wal_before_probes = wal_len();
+    let mls_gen_before = carol_storage.mls_write_generation();
+    let group_gen_before = carol_storage.mls_group_write_generation(&group_id);
+
     let _ = replay_openmls_messages(
         &carol_storage,
         &group_id,
@@ -622,6 +634,27 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         ver_before_probes,
         "contained replay probe must perform zero SQLite commits"
     );
+    assert_eq!(
+        carol_storage.total_changes_for_test().unwrap(),
+        changes_before_probes,
+        "contained replay probe must execute zero SQLite DML (total_changes)"
+    );
+    assert_eq!(
+        wal_len(),
+        wal_before_probes,
+        "contained replay probe must cause zero WAL frame growth"
+    );
+    assert_eq!(
+        carol_tx.take(),
+        0,
+        "contained replay probe must acquire zero SQLite write transactions"
+    );
+    assert_eq!(carol_storage.mls_write_generation(), mls_gen_before);
+    assert_eq!(
+        carol_storage.mls_group_write_generation(&group_id),
+        group_gen_before
+    );
+
     let policy = CanonicalizationPolicy::default();
     let canon_result = canonicalize_stored_openmls_messages(
         &carol_storage,
@@ -643,6 +676,27 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
         ver_before_probes,
         "retained-anchor canonicalization probe must perform zero SQLite commits"
     );
+    assert_eq!(
+        carol_storage.total_changes_for_test().unwrap(),
+        changes_before_probes,
+        "retained-anchor canonicalization probe must execute zero SQLite DML (total_changes)"
+    );
+    assert_eq!(
+        wal_len(),
+        wal_before_probes,
+        "retained-anchor canonicalization probe must cause zero WAL frame growth"
+    );
+    assert_eq!(
+        carol_tx.take(),
+        0,
+        "retained-anchor canonicalization probe must acquire zero SQLite write transactions"
+    );
+    assert_eq!(carol_storage.mls_write_generation(), mls_gen_before);
+    assert_eq!(
+        carol_storage.mls_group_write_generation(&group_id),
+        group_gen_before
+    );
+    carol_storage.set_timing_observer(None);
 
     // 2. Full deferred-peel sweeps (branch-probe + past-peel derivation) must
     // also write zero `cgka_group_snapshots` rows (their only commits are
@@ -656,6 +710,79 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
 
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert!(carol.quarantined_groups().is_empty());
+
+    // 3. `measure_inline_invite_welcomes` on Alice's disk-backed store must
+    // also run strictly in RAM with zero SQLite writes, WAL growth, or commits.
+    let alice_path = dir.path().join("alice-measure.sqlite3");
+    let alice_disk_storage =
+        SqliteAccountStorage::open_encrypted(&alice_path, &key).expect("alice disk db");
+    let mut alice_disk = build_client(
+        b"alice-measure",
+        alice_disk_storage.clone(),
+        Box::new(MockPeeler),
+    );
+    let mut dave = build_client(
+        b"dave-measure",
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        Box::new(MockPeeler),
+    );
+    let bob_kp2 = bob.fresh_key_package().unwrap();
+    let (measure_gid, created2) = alice_disk
+        .create_group(CreateGroupRequest {
+            name: "measure-zero".into(),
+            description: String::new(),
+            members: vec![bob_kp2],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .unwrap();
+    let SendResult::GroupCreated { pending: p2, .. } = created2 else {
+        panic!("expected GroupCreated");
+    };
+    alice_disk.confirm_published(p2).unwrap();
+    let dave_kp = dave.fresh_key_package().unwrap();
+
+    let alice_obs = rusqlite::Connection::open(&alice_path).unwrap();
+    open_hardened_sqlcipher(&alice_obs, &key, SqlCipherHardening::live_cache()).unwrap();
+    let alice_wal = std::path::PathBuf::from(format!("{}-wal", alice_path.display()));
+    let alice_tx = TxCounter::attach(&alice_disk_storage);
+    alice_tx.take();
+    let alice_ver_before: i64 = alice_obs
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .unwrap();
+    let alice_changes_before = alice_disk_storage.total_changes_for_test().unwrap();
+    let alice_wal_before = std::fs::metadata(&alice_wal).map(|m| m.len()).unwrap_or(0);
+    let alice_mls_gen_before = alice_disk_storage.mls_write_generation();
+
+    let (measured_welcomes, _) = alice_disk
+        .measure_inline_invite_welcomes(&measure_gid, vec![dave_kp], vec![])
+        .expect("measure_inline_invite_welcomes must succeed in RAM overlay");
+    assert_eq!(measured_welcomes.len(), 1);
+    let alice_ver_after: i64 = alice_obs
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(alice_ver_after, alice_ver_before);
+    assert_eq!(
+        alice_disk_storage.total_changes_for_test().unwrap(),
+        alice_changes_before,
+        "measure_inline_invite_welcomes must execute zero SQLite DML (total_changes)"
+    );
+    assert_eq!(
+        std::fs::metadata(&alice_wal).map(|m| m.len()).unwrap_or(0),
+        alice_wal_before,
+        "measure_inline_invite_welcomes must cause zero WAL frame growth"
+    );
+    assert_eq!(
+        alice_tx.take(),
+        0,
+        "measure_inline_invite_welcomes must acquire zero SQLite write transactions"
+    );
+    assert_eq!(
+        alice_disk_storage.mls_write_generation(),
+        alice_mls_gen_before
+    );
+    alice_disk_storage.set_timing_observer(None);
 }
 
 #[test]

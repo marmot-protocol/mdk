@@ -5324,6 +5324,287 @@ async fn session_maintenance_rereads_its_due_time_after_changes_only() {
     runtime.shutdown().await;
 }
 
+/// Staging and binding an outgoing attachment upload wakes the account
+/// worker's attachment pass immediately so the pass arms its polling cadence
+/// instead of letting the watchdog report `WatchdogMissedWakeAttachmentPass`
+/// while the upload is in flight or awaiting promotion (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "current_thread")]
+async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
+    use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_allow_loopback_blob_endpoints(true)
+            .with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let mut client = app.client("alice").await.expect("open alice");
+    let group = client
+        .create_group("upload wake", &[])
+        .await
+        .expect("create group")
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let gate = Arc::new(UploadGate::default());
+    let (upload_url, _puts, server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.accounts().reconcile().await.expect("alice starts");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let tick = async || {
+        let ticks = count(RuntimeOp::WorkerMaintenance);
+        advance_held_clock(Duration::from_secs(15)).await;
+        timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+            while count(RuntimeOp::WorkerMaintenance) == ticks {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("watchdog tick completed");
+    };
+    // Settle startup passes until two consecutive 15 s ticks run no attachment
+    // pass (so AttachmentPass is resting on its hourly floor).
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenance) == 0
+            || count(RuntimeOp::WorkerAttachmentPass) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup passes completed");
+    let mut quiet = 0;
+    for _ in 0..10 {
+        let before = count(RuntimeOp::WorkerAttachmentPass);
+        tick().await;
+        quiet = if count(RuntimeOp::WorkerAttachmentPass) == before {
+            quiet + 1
+        } else {
+            0
+        };
+        if quiet == 2 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 2, "attachment pass settled onto its hourly floor");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "no missed wake during startup settle"
+    );
+
+    let passes_before_upload = count(RuntimeOp::WorkerAttachmentPass);
+    let entered = gate.entered.notified();
+    let upload_runtime = runtime.clone();
+    let upload_group = group.clone();
+    let upload_task = tokio::spawn(async move {
+        upload_runtime
+            .upload_media(
+                "alice",
+                &upload_group,
+                crate::MediaUploadRequest {
+                    attachments: vec![crate::MediaUploadAttachmentRequest {
+                        file_name: "staged.bin".into(),
+                        media_type: "application/octet-stream".into(),
+                        plaintext: vec![7; 1024],
+                        dim: None,
+                        thumbhash: None,
+                    }],
+                    caption: None,
+                    send: false,
+                    blossom_server: Some(upload_url),
+                    message_tags: Vec::new(),
+                },
+            )
+            .await
+    });
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, entered)
+        .await
+        .expect("upload staged its row and reached the PUT gate");
+
+    // SendStaging::stage must have woken AttachmentPass immediately, before
+    // any watchdog tick fires.
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerAttachmentPass) == passes_before_upload {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("SendStaging::stage woke AttachmentPass without waiting for the watchdog");
+
+    // Advance across a watchdog tick while the upload row is still staged in
+    // flight: AttachmentPass must have armed its 15 s polling cadence and
+    // record zero missed wakes.
+    tick().await;
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "in-flight staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    );
+
+    // Release the upload so SendStaging::bind runs, then tick again while the
+    // bound send=false upload remains staged awaiting promotion or expiry.
+    gate.release.add_permits(1);
+    let uploaded = timeout(ACCOUNT_OPEN_TEST_DEADLINE, upload_task)
+        .await
+        .expect("upload finished")
+        .expect("upload task joined")
+        .expect("upload succeeded");
+    assert_eq!(uploaded.attachments.len(), 1);
+    tick().await;
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeAttachmentPass),
+        0,
+        "bound staged upload must not trigger WatchdogMissedWakeAttachmentPass"
+    );
+
+    server.abort();
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Admitting a live group frame through the native replay path marks session
+/// maintenance due-time dirty so the worker re-reads `maintenance_due()`
+/// without waiting for the 15 s watchdog tick (mdk#2923, mdk#3265).
+#[tokio::test(flavor = "current_thread")]
+async fn native_admission_rereads_session_maintenance_due_without_watchdog() {
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_dir = tempfile::tempdir().expect("alice tempdir");
+    let bob_dir = tempfile::tempdir().expect("bob tempdir");
+    let config = crate::MarmotAppConfig::default().with_device_groups(false);
+    let alice_app =
+        MarmotApp::with_relay_and_config(alice_dir.path(), "wss://relay.example", config.clone())
+            .with_test_relay_client(relay.clone());
+    let bob_app = MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay.clone());
+    alice_app
+        .account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let bob_account = bob_app
+        .account_home()
+        .create_account("bob")
+        .expect("create bob");
+    remember_test_member_inbox(
+        &alice_app,
+        &bob_account.account_id_hex,
+        "wss://relay.example",
+    );
+
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
+    let plane = bob_runtime.shared_services().relay_plane().clone();
+    let mut bob_client = bob_app
+        .client_with_relay_plane("bob", &plane, None)
+        .await
+        .expect("open bob");
+    bob_client.sync().await.expect("bob publishes key package");
+    let mut alice_client = alice_app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .expect("open alice");
+    let group = alice_client
+        .create_group("native due", &[bob_account.account_id_hex.as_str()])
+        .await
+        .expect("alice creates group")
+        .operation
+        .expect("eligible fixture members");
+    let joined = bob_client.sync().await.expect("bob joins group");
+    assert!(
+        joined.joined_groups.contains(&group),
+        "bob joined the shared group before starting runtime"
+    );
+    bob_client
+        .accept_group_invite(&group)
+        .expect("bob accepts group invite");
+    drop(bob_client);
+
+    bob_runtime
+        .accounts()
+        .reconcile()
+        .await
+        .expect("bob worker starts");
+    crate::worker_fences::worker_startup_finished(&bob_runtime, "bob")
+        .await
+        .expect("bob startup finished");
+    let count = |operation| startup_stage_snapshot(&bob_runtime, operation).completed;
+    let reads = || count(RuntimeOp::WorkerMaintenanceNextDue);
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while count(RuntimeOp::WorkerMaintenanceDue) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob startup session maintenance completed");
+    let mut settled = reads();
+    let mut quiet = false;
+    for _ in 0..6 {
+        advance_held_clock(Duration::from_secs(2)).await;
+        if reads() == settled {
+            quiet = true;
+            break;
+        }
+        settled = reads();
+    }
+    assert!(quiet, "bob WorkerMaintenanceNextDue settled before receive");
+
+    // Alice sends a live group message; Bob's worker admits it through the
+    // native replay ingress (`LiveDeliveryOutcome::Skipped` -> `admit_native_turn`).
+    let mut bob_events = bob_runtime.subscribe();
+    let watchdog_before = count(RuntimeOp::WatchdogMaintenanceNextDue);
+    alice_client
+        .send(&group, b"hello through native ingress")
+        .await
+        .expect("alice sends message");
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        loop {
+            match bob_events.recv().await {
+                Ok(MarmotAppEvent::MessageReceived(_)) => {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("bob runtime events closed before native message admission");
+                }
+            }
+        }
+    })
+    .await
+    .expect("bob admitted alice's message via native ingress");
+
+    // Advance just past the 1 s due-read spacing (well short of the 15 s
+    // watchdog tick): native admission must trigger `WorkerMaintenanceNextDue`
+    // without waiting for the watchdog.
+    advance_held_clock(Duration::from_secs(2)).await;
+    timeout(ACCOUNT_OPEN_TEST_DEADLINE, async {
+        while reads() == settled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("native admission triggered WorkerMaintenanceNextDue");
+    assert_eq!(
+        count(RuntimeOp::WatchdogMaintenanceNextDue),
+        watchdog_before,
+        "re-read happened via native admission, not the 15 s watchdog"
+    );
+    assert_eq!(
+        count(RuntimeOp::WatchdogMissedWakeSessionMaintenance),
+        0,
+        "native admission must not miss a session-maintenance wake"
+    );
+
+    drop(alice_client);
+    bob_runtime.shutdown_and_close().await.unwrap();
+}
+
 /// Another account's activity runs none of this account's passes; its own
 /// does (mdk#2923).
 #[tokio::test(start_paused = true)]
@@ -8213,4 +8494,396 @@ async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
         .accounts
         .set_account_tearing_down(&alice.account_id_hex, false);
     runtime.shutdown_and_close().await.unwrap();
+}
+
+pub(crate) async fn trigger_worker_reconnect(runtime: &MarmotAppRuntime, account_id_hex: &str) {
+    let reopens_before = startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed;
+    let mut events = runtime.subscribe();
+    let commands = runtime
+        .accounts
+        .workers
+        .lock()
+        .await
+        .get(account_id_hex)
+        .expect("worker running")
+        .commands
+        .clone();
+    runtime
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::AccountError(error))
+                    if error.account_id_hex == account_id_hex
+                        && error.message.starts_with("runtime receive failed") =>
+                {
+                    break;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before receive failure");
+                }
+            }
+        }
+    })
+    .await
+    .expect("consumer exit triggers reconnect loop");
+
+    let (respond, _rx) = oneshot::channel();
+    let _ = commands.try_send(AccountWorkerCommand::ConnectivityRestored { respond });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while startup_stage_snapshot(runtime, RuntimeOp::WorkerReopen).completed == reopens_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker reopen finished");
+
+    // Send a worker-channel command directly (bypassing published read-state
+    // snapshots) so we only return after the replacement client has completed
+    // hydration, transport preparation, and open-time network maintenance.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (respond, rx) = crate::runtime::ReadReply::unobserved();
+            if commands
+                .send(AccountWorkerCommand::PeriodicMaintenancePolicy { respond })
+                .await
+                .is_err()
+            {
+                panic!("worker command channel closed during reconnect");
+            }
+            if matches!(rx.await, Ok(Ok(_))) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reopened worker serving commands");
+}
+
+/// `pause_maintenance` survives account worker reconnects, and `resume_maintenance`
+/// restores unpaused maintenance across subsequent reconnects (`mdk#2923`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_maintenance_survives_worker_reconnect_and_resumes_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(relay);
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("pause reconnect", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.pause_maintenance("alice").await.unwrap();
+    assert!(
+        runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "maintenance is paused before reconnect"
+    );
+
+    trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+    assert!(
+        runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "pause_maintenance must survive worker reconnect"
+    );
+
+    // Queueing a manual self-update while paused must remain held in Paused
+    // state rather than executing on the reopened client.
+    runtime
+        .schedule_manual_self_update("alice", &group)
+        .await
+        .unwrap();
+    let after_schedule = runtime.maintenance_status("alice", &group).await.unwrap();
+    assert!(after_schedule.paused);
+    assert!(
+        !after_schedule.obligations.is_empty(),
+        "manual self-update obligation stays queued while paused after reconnect"
+    );
+
+    runtime.resume_maintenance("alice").await.unwrap();
+    assert!(
+        !runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "maintenance resumes cleanly"
+    );
+
+    // A later reconnect after resume keeps maintenance unpaused.
+    trigger_worker_reconnect(&runtime, &alice.account_id_hex).await;
+    assert!(
+        !runtime
+            .maintenance_status("alice", &group)
+            .await
+            .unwrap()
+            .paused,
+        "resumed state must stay unpaused across a later reconnect"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// On a paused worker reconnect, `finish_client_open_network_maintenance`
+/// defers fresh automatic KeyPackage preparation (such as a generator upgrade)
+/// until `resume_maintenance`, while leaving already-prepared publication
+/// retries enabled (`mdk#2923`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_reconnect_defers_fresh_key_package_preparation_but_retries_prepared_publications() {
+    use cgka_traits::maintenance::KEY_PACKAGE_GENERATION_REVISION;
+    use cgka_traits::storage::MaintenanceStorage as _;
+
+    // Part A: fresh generator upgrade waits while paused and runs on resume.
+    let alice_dir = tempfile::tempdir().unwrap();
+    let alice = marmot_account::AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let alice_relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_app = MarmotApp::with_relay_and_config(
+        alice_dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(alice_relay);
+    let mut alice_client = alice_app.client("alice").await.unwrap();
+    alice_client
+        .runtime
+        .publish_fresh_key_package()
+        .await
+        .unwrap();
+    drop(alice_client);
+
+    let alice_runtime = MarmotAppRuntime::new(alice_app.clone());
+    alice_runtime.reconcile_accounts().await.unwrap();
+    alice_runtime.pause_maintenance("alice").await.unwrap();
+
+    let alice_storage = alice_app.account_storage("alice").unwrap();
+    let mut lifecycle = alice_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("alice lifecycle");
+    let before_ref = lifecycle.current_key_package_ref.clone();
+    lifecycle.generation_revision = 0;
+    alice_storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
+
+    trigger_worker_reconnect(&alice_runtime, &alice.account_id_hex).await;
+    let during_pause = alice_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("alice lifecycle after paused reconnect");
+    assert_eq!(
+        during_pause.generation_revision, 0,
+        "paused reconnect must not run a fresh generator upgrade"
+    );
+    assert!(
+        during_pause.pending_replacement.is_none(),
+        "paused reconnect must not prepare new private KeyPackage material"
+    );
+    assert_eq!(during_pause.current_key_package_ref, before_ref);
+
+    alice_runtime.resume_maintenance("alice").await.unwrap();
+    // Verify the published runtime snapshot (not just raw storage) reflects the
+    // upgraded KeyPackage, proving deferred resume work opened a read-state unit.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let published = alice_runtime
+                .key_package_maintenance_status("alice")
+                .await
+                .unwrap();
+            if let Some(current) = published
+                && current.generation_revision == KEY_PACKAGE_GENERATION_REVISION
+                && current.current_key_package_ref != before_ref
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred generator upgrade runs and publishes read state after resume_maintenance");
+    alice_runtime.shutdown_and_close().await.unwrap();
+
+    // Part B: an already-prepared pending_replacement still retries directly in
+    // `finish_client_open_network_maintenance` while paused (without ordinary
+    // worker maintenance running).
+    let bob_dir = tempfile::tempdir().unwrap();
+    marmot_account::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let bob_relay = Arc::new(ScriptedPushRelayClient::default());
+    let bob_app = MarmotApp::with_relay_and_config(
+        bob_dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_device_groups(false),
+    )
+    .with_test_relay_client(bob_relay.clone());
+    let mut bob_client = bob_app.client("bob").await.unwrap();
+    bob_client
+        .runtime
+        .publish_fresh_key_package()
+        .await
+        .unwrap();
+    bob_relay.fail_publishes_of_kind(crate::KIND_MARMOT_KEY_PACKAGE);
+    assert!(
+        bob_client
+            .runtime
+            .publish_fresh_key_package()
+            .await
+            .is_err(),
+        "relay failure stages a non-obsolete pending_replacement"
+    );
+    drop(bob_client);
+
+    let bob_storage = bob_app.account_storage("bob").unwrap();
+    let mut bob_lifecycle = bob_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("bob lifecycle");
+    let prepared_ref = bob_lifecycle
+        .pending_replacement
+        .as_ref()
+        .expect("pending_replacement staged before paused open")
+        .key_package_ref
+        .clone();
+    // Clear the prior current KeyPackage so strict-cutover open maintenance
+    // sees a non-current lifecycle and must enter the paused cutover retry
+    // instead of clearing the cutover marker up front.
+    bob_lifecycle.current_key_package = None;
+    bob_lifecycle.current_key_package_ref = None;
+    if let Some(pending) = bob_lifecycle.pending_replacement.as_mut() {
+        for target in &mut pending.targets {
+            target.last_attempt_at = None;
+        }
+    }
+    bob_storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &bob_lifecycle)
+        .unwrap();
+
+    bob_relay.allow_all_publish_kinds();
+    assert!(bob_app.mark_key_package_cutover_replacement_pending("bob"));
+
+    // Drive `finish_client_open_network_maintenance` directly on a paused
+    // client before any account worker is started so ordinary periodic
+    // maintenance cannot mask a missing paused cutover retry.
+    let bob_runtime = MarmotAppRuntime::new(bob_app.clone());
+    let mut paused_bob = open_runtime_local_test_client(&bob_app, &bob_runtime, "bob").await;
+    paused_bob.prepare_transport().await.unwrap();
+    paused_bob.pause_maintenance();
+    bob_app
+        .finish_client_open_network_maintenance(&mut paused_bob)
+        .await;
+
+    let current = bob_storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .expect("bob lifecycle after paused open maintenance");
+    assert!(
+        current.pending_replacement.is_none(),
+        "finish_client_open_network_maintenance must retry already-prepared replacement while paused"
+    );
+    assert_eq!(
+        current.current_key_package_ref.as_deref(),
+        Some(prepared_ref.as_slice()),
+        "paused retry must publish the exact already-prepared KeyPackage"
+    );
+    assert!(
+        !bob_app.key_package_cutover_replacement_pending("bob"),
+        "retrying the already-prepared replacement clears the pending cutover marker"
+    );
+    assert!(
+        paused_bob.runtime.maintenance_is_paused(),
+        "bob remains paused after retrying its already-prepared KeyPackage"
+    );
+    assert!(
+        !paused_bob.open_network_maintenance_deferred,
+        "completing the prepared cutover retry leaves no deferred open-time work"
+    );
+    drop(paused_bob);
+    bob_runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Pausing maintenance defers open-time automatic secondary KeyPackage
+/// preparation (`publish_missing_secondary_key_packages_for_open`), but an
+/// explicit caller such as `DeviceLinkOp::Start`
+/// (`publish_missing_secondary_key_packages`) still publishes missing
+/// secondary KeyPackages while paused (`mdk#2923`, `mdk#4237`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_maintenance_defers_open_secondary_prep_but_allows_explicit_device_link_publish() {
+    use cgka_traits::storage::MaintenanceStorage as _;
+
+    const PQ_SUITE: u16 = 0x0020;
+    let dir = tempfile::tempdir().unwrap();
+    marmot_account::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let pq_app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise()
+            .with_device_groups(false)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay);
+    let pq_runtime = MarmotAppRuntime::new(pq_app.clone());
+    let mut client = open_runtime_local_test_client(&pq_app, &pq_runtime, "alice").await;
+    client.prepare_transport().await.unwrap();
+    // Publish the primary KeyPackage (which advertises both 0x0001 and 0x0020)
+    // without publishing the secondary 0x0020 KeyPackage yet.
+    client.runtime.publish_fresh_key_package().await.unwrap();
+    let storage = pq_app.account_storage("alice").unwrap();
+    assert!(
+        storage.key_package_lifecycle(PQ_SUITE).unwrap().is_none(),
+        "secondary suite has no KeyPackage before open-time or explicit publish"
+    );
+
+    client.pause_maintenance();
+    assert!(
+        client
+            .publish_missing_secondary_key_packages_for_open()
+            .await,
+        "open-time pass must defer unprepared secondary KeyPackage while paused"
+    );
+    assert!(
+        storage.key_package_lifecycle(PQ_SUITE).unwrap().is_none(),
+        "open-time pass must not prepare secondary private material while paused"
+    );
+
+    // Explicit device-link path (`DeviceLinkOp::Start`) calls
+    // `publish_missing_secondary_key_packages` and must not be blocked by pause.
+    client.publish_missing_secondary_key_packages().await;
+    let published = storage
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("explicit publish created secondary KeyPackage lifecycle while paused");
+    assert!(
+        published.authored_event_id.is_some() && published.pending_replacement.is_none(),
+        "explicit publish must complete secondary KeyPackage publication even while paused"
+    );
+    drop(client);
+    pq_runtime.shutdown_and_close().await.unwrap();
 }

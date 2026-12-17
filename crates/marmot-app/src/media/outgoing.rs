@@ -963,6 +963,8 @@ fn release_uploads_blocking(
 /// One send's staging context: the account's database and media store, the
 /// free-disk rule, and where its uploads are recorded.
 pub(crate) struct SendStaging {
+    app: MarmotApp,
+    account: String,
     directory: std::path::PathBuf,
     storage: SqliteAccountStorage,
     media: AccountMediaStore,
@@ -975,7 +977,13 @@ impl SendStaging {
     /// Blocking. Prunes expired uploads first, so the row cap counts live
     /// ones only. Uses already-open storage/media handles so background
     /// staging never reopens storage by label after cache eviction (mdk#3801).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "staging takes pre-opened handles plus app/account for pass wakeups"
+    )]
     pub(crate) fn open_with_handles(
+        app: MarmotApp,
+        account: String,
         storage: SqliteAccountStorage,
         media: AccountMediaStore,
         directory: std::path::PathBuf,
@@ -993,6 +1001,8 @@ impl SendStaging {
         }
         let disk = send_disk_policy_with_fallback(&storage, fallback_policy)?;
         Ok(Self {
+            app,
+            account,
             directory,
             disk,
             storage,
@@ -1015,6 +1025,8 @@ impl SendStaging {
         let fallback_policy =
             crate::runtime::attachment_controls::default_policy(&app.inner.config);
         Self::open_with_handles(
+            app.clone(),
+            account.to_owned(),
             storage,
             media,
             app.account_dir(account),
@@ -1051,6 +1063,13 @@ impl SendStaging {
                 )
             })?;
         uploads.push(token.clone());
+        // Wake the account worker's attachment pass as soon as an upload row
+        // exists so the pass arms its polling cadence instead of waiting for
+        // the watchdog tick (mdk#2923).
+        self.app
+            .inner
+            .presentation_signals
+            .wake_account(&self.account);
         stage(
             &self.media,
             &self.storage.app_storage().attachment_upload_stage(&token),
@@ -1066,6 +1085,10 @@ impl SendStaging {
         self.storage
             .app_storage()
             .bind_attachment_uploads(tokens, &upload_slots(result)?)?;
+        self.app
+            .inner
+            .presentation_signals
+            .wake_account(&self.account);
         Ok(())
     }
 }

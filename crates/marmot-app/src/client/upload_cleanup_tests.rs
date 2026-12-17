@@ -155,8 +155,8 @@ fn fault_connection(app: &MarmotApp) -> rusqlite::Connection {
 /// Holds each PUT after its body arrives: `entered` is notified, and the
 /// reply waits for one `release` permit.
 pub(crate) struct UploadGate {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Semaphore,
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Semaphore,
     authorizations: Option<tokio::sync::mpsc::UnboundedSender<nostr::prelude::PublicKey>>,
 }
 

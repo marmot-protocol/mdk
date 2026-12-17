@@ -70,13 +70,14 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         pending: PendingStateRef,
     ) -> Result<GroupEvent, EngineError> {
-        self.do_confirm_published_with_fanout(pending, None)
+        self.do_confirm_published_with_fanout(pending, None, false)
     }
 
     pub(crate) fn do_confirm_published_with_fanout(
         &mut self,
         pending: PendingStateRef,
         mut fanout: Option<&mut OutboundFanout>,
+        retire_fanout: bool,
     ) -> Result<GroupEvent, EngineError> {
         let confirmed_fanout = fanout
             .as_deref()
@@ -90,6 +91,15 @@ impl<S: StorageProvider> Engine<S> {
                 confirmed.mark_mls_confirmed().map_err(|_| {
                     EngineError::Other("fanout MLS confirmation transition failed".into())
                 })?;
+                if retire_fanout
+                    && (!confirmed.outcome().fanout_complete
+                        || !confirmed.pending_post_confirmation_welcomes().is_empty()
+                        || confirmed.application_message().is_some())
+                {
+                    return Err(EngineError::Other(
+                        "cannot retire an unsettled fanout during publish confirmation".into(),
+                    ));
+                }
                 Ok(confirmed)
             })
             .transpose()?;
@@ -419,7 +429,11 @@ impl<S: StorageProvider> Engine<S> {
                     storage.delete_queued_outbound_intent(intent_id)?;
                 }
                 if let Some(fanout) = confirmed_fanout.as_ref() {
-                    storage.put_outbound_fanout(fanout)?;
+                    if retire_fanout {
+                        storage.delete_outbound_fanout(fanout.message_id())?;
+                    } else {
+                        storage.put_outbound_fanout(fanout)?;
+                    }
                 }
                 // Anchor retention and native membership work can fail too.
                 // Keep them in the merge transaction so retry still sees the

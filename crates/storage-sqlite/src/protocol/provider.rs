@@ -119,6 +119,32 @@ impl StorageProvider for SqliteAccountStorage {
         true
     }
 
+    fn supports_readonly_overlay(&self) -> bool {
+        true
+    }
+
+    fn load_group_state_snapshot_readonly(
+        &self,
+        group_id: &cgka_traits::types::GroupId,
+        name: &str,
+    ) -> StorageResult<Option<cgka_traits::storage::GroupStateImage<Self::Mls>>> {
+        crate::protocol::storage::snapshots::load_group_state_readonly(self, group_id, name)
+            .map(Some)
+    }
+
+    fn load_group_state_checkpoint_readonly(
+        &self,
+        group_id: &cgka_traits::types::GroupId,
+        checkpoint_id: &str,
+    ) -> StorageResult<Option<cgka_traits::storage::GroupCheckpointImage<Self::Mls>>> {
+        crate::protocol::storage::snapshots::load_group_state_checkpoint_readonly(
+            self,
+            group_id,
+            checkpoint_id,
+        )
+        .map(Some)
+    }
+
     fn rollback_group_state_keeping_live_records(
         &self,
         group_id: &cgka_traits::types::GroupId,

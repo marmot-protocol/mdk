@@ -778,6 +778,42 @@ fn account_home_upgrades_public_identity_to_external_signer_identity() {
 }
 
 #[test]
+fn concurrent_external_signer_mutations_report_one_owner() {
+    use marmot_account::ExternalSetupOrigin::{Created, Existing, Promoted};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    for expected in [Created, Promoted] {
+        let id = nostr::prelude::Keys::generate().public_key().to_hex();
+        let before = (expected == Promoted).then(|| home.add_public_account(&id).unwrap());
+        let ready = std::sync::Barrier::new(2);
+        let attempt = || {
+            let observed = home.account(&id).ok();
+            ready.wait();
+            let outcome = home.add_external_signer_account_with_origin(&id).unwrap();
+            (observed, outcome)
+        };
+        let ((first_read, (first, first_origin)), (second_read, (second, second_origin))) =
+            std::thread::scope(|scope| {
+                let other = scope.spawn(attempt);
+                (attempt(), other.join().unwrap())
+            });
+
+        assert_eq!(first_read, before);
+        assert_eq!(second_read, before);
+        assert!(
+            (first_origin, second_origin) == (expected, Existing)
+                || (first_origin, second_origin) == (Existing, expected),
+            "expected one {expected:?} and one adoption, got {first_origin:?} and {second_origin:?}"
+        );
+        let stored = home.account(&id).unwrap();
+        assert!(stored.external_signing);
+        assert_eq!(first, stored);
+        assert_eq!(second, stored);
+    }
+}
+
+#[test]
 fn external_db_key_restore() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemorySecretStore::default());

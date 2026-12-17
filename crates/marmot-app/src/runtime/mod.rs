@@ -17,7 +17,7 @@ use cgka_traits::{GroupId, MemberId, SecretBytes, TransportAdapterError, Transpo
 use futures::stream::{FuturesUnordered, StreamExt};
 use marmot_account::{
     AccountHome, AccountHomeError, AccountSetupKind, AccountSetupPhase, AccountSummary,
-    Nip46Removal,
+    ExternalSetupOrigin, Nip46Removal,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
@@ -521,6 +521,8 @@ pub struct RuntimeSharedServices {
     pub(crate) ordinary_drop_witness: Arc<StdMutex<Option<String>>>,
     #[cfg(test)]
     pub(crate) ordinary_delivery_dropped: Arc<Notify>,
+    #[cfg(test)]
+    pub(crate) after_external_setup_lookup: Arc<StdMutex<Option<ExternalSetupLookupHook>>>,
     local_submission_wakeups: watch::Sender<()>,
     // Private bounded observations and weak per-account gate lookup. This
     // global mutex is never held during storage, engine, or network work.
@@ -564,6 +566,9 @@ pub struct RuntimeSharedServices {
 /// One account's held catch-up: its account id and the rendezvous barrier.
 #[cfg(any(test, feature = "test-policy-overrides"))]
 type AccountCatchUpBarrier = (String, Arc<tokio::sync::Barrier>);
+
+#[cfg(test)]
+type ExternalSetupLookupHook = Box<dyn FnOnce() + Send>;
 
 const MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT: usize = MAX_SEEN_EVENT_IDS;
 
@@ -646,6 +651,8 @@ impl Default for RuntimeSharedServices {
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             ordinary_delivery_dropped: Arc::new(Notify::new()),
+            #[cfg(test)]
+            after_external_setup_lookup: Default::default(),
             attachment_transfer: Arc::new(tokio::sync::Semaphore::new(ATTACHMENT_TRANSFER_LIMIT)),
             attachment_limit_bound: Default::default(),
             local_submission_wakeups: watch::channel(()).0,
@@ -681,6 +688,14 @@ impl Default for RuntimeSharedServices {
 }
 
 impl RuntimeSharedServices {
+    #[cfg(test)]
+    fn run_external_setup_hook(&self) {
+        let hook = self.after_external_setup_lookup.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn report_backup_background_conditions(
         &self,
         wifi: bool,
@@ -757,6 +772,8 @@ impl RuntimeSharedServices {
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             ordinary_delivery_dropped: Arc::new(Notify::new()),
+            #[cfg(test)]
+            after_external_setup_lookup: Default::default(),
             attachment_transfer: Arc::new(tokio::sync::Semaphore::new(ATTACHMENT_TRANSFER_LIMIT)),
             attachment_limit_bound: Default::default(),
             attachment_updates: Default::default(),
@@ -1585,12 +1602,6 @@ enum ExternalSetupSigner {
         session: crate::Nip46Session,
         generation: u64,
     },
-}
-
-enum ExternalSetupOrigin {
-    Created,
-    Promoted,
-    Existing,
 }
 
 struct Nip46Binding {
@@ -9897,42 +9908,31 @@ impl AccountManager {
                     self.shared.lifecycle().ensure_running()?;
                     self.app.ensure_storage_open("NIP-46 adoption")?;
                 }
-                let (existing_account, previous_setup) =
-                    match self.app.account_home().account(&account_id_hex).ok() {
-                        Some(account) => {
-                            refuse_unlinked(&account)?;
-                            self.setup_records()
-                                .require_onboarding_complete(&account.label)?;
-                            let setup = self
-                                .app
-                                .account_home()
-                                .account_setup_state(&account.label)?;
-                            if account.external_signing && !account.local_signing && setup.is_none()
-                            {
-                                return self
-                                    .rebind_external_account(
-                                        account,
-                                        signer_public_key,
-                                        signer,
-                                        request,
-                                    )
-                                    .await;
-                            }
-                            (Some(account), setup)
+                let account_home = self.app.account_home();
+                let previous_setup = match account_home.account(&account_id_hex).ok() {
+                    Some(account) => {
+                        refuse_unlinked(&account)?;
+                        self.setup_records()
+                            .require_onboarding_complete(&account.label)?;
+                        let setup = account_home.account_setup_state(&account.label)?;
+                        if account.external_signing && !account.local_signing && setup.is_none() {
+                            return self
+                                .rebind_external_account(
+                                    account,
+                                    signer_public_key,
+                                    signer,
+                                    request,
+                                )
+                                .await;
                         }
-                        None => (None, None),
-                    };
-                let origin = match existing_account {
-                    None => ExternalSetupOrigin::Created,
-                    Some(account) if !account.external_signing && !account.local_signing => {
-                        ExternalSetupOrigin::Promoted
+                        setup
                     }
-                    Some(_) => ExternalSetupOrigin::Existing,
+                    None => None,
                 };
-                let mut account = self
-                    .app
-                    .account_home()
-                    .add_external_signer_account(&public_key)?;
+                #[cfg(test)]
+                self.shared.run_external_setup_hook();
+                let (mut account, origin) =
+                    account_home.add_external_signer_account_with_origin(&public_key)?;
                 self.app.inner.presentation_signals.catalog_changed();
                 let reactivating_existing = account.signed_out;
                 let mut binding = None;
@@ -11357,7 +11357,7 @@ fn merge_user_profile_update(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Whether a group's membership counts as social proximity for user search.
 ///

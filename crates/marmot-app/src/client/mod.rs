@@ -315,6 +315,8 @@ impl Drop for CancelTransferOnDrop {
 }
 
 pub(crate) struct EncryptedMediaUploadHttp {
+    app: MarmotApp,
+    account_label: String,
     request: crate::media::file_transfer::MediaUploadPayload,
     source_epoch: u64,
     source_epoch_identity: String,
@@ -376,6 +378,8 @@ impl EncryptedMediaUploadHttp {
             self.media.clone(),
             tasks.clone(),
         );
+        let app = self.app.clone();
+        let account_label = self.account_label.clone();
         let storage = self.storage.clone();
         let media = self.media.clone();
         let account_dir = self.account_dir.clone();
@@ -391,6 +395,8 @@ impl EncryptedMediaUploadHttp {
                         return Err(AppError::TransportClosed);
                     }
                     crate::media::outgoing::SendStaging::open_with_handles(
+                        app,
+                        account_label,
                         storage,
                         media,
                         account_dir,
@@ -1241,6 +1247,10 @@ pub struct AppClient {
     /// work for a retry. Each maintenance run takes it before its passes
     /// (mdk#3265).
     pub(crate) device_group_work_changed: bool,
+    /// Open-time automatic KeyPackage preparation was deferred because
+    /// maintenance was paused; re-run `finish_client_open_network_maintenance`
+    /// once maintenance resumes.
+    pub(crate) open_network_maintenance_deferred: bool,
     /// This device's user changed small state (a read position, pin, mute
     /// or archive) since the last maintenance run, which records and sends
     /// it once the account is linked.
@@ -1421,6 +1431,15 @@ pub struct AppClient {
     /// Groups awaiting a deferred settled deleted `app_events` scrub once no
     /// retained batch holds unprojected events for them (SC-083).
     pub(super) pending_settled_scrub_groups: Vec<GroupId>,
+    /// Groups awaiting a post-commit plaintext retention prune (which toggles
+    /// `PRAGMA secure_delete = ON` and checkpoints the WAL outside any
+    /// enclosing SQLite transaction). Failed prunes remain queued for retry.
+    pub(super) pending_retention_prune_groups: Vec<GroupId>,
+    /// Set when `save_state` runs inside an enclosing `with_app_storage_tx`
+    /// with dirty group updates so `stitch_reinit_continuity_after_commit()`
+    /// runs after the outer SQLite transaction releases its lock (preserving
+    /// `prune_commit` → SQLite lock order).
+    pub(super) pending_reinit_stitch_after_commit: bool,
     /// Consecutive failures of the head retained batch. The worker stops
     /// reading deliveries while any batch is retained, so this is how long
     /// the account's receives have been held.
@@ -2053,7 +2072,7 @@ impl AppClient {
         // Like the primary, a secondary KeyPackage already out is sent again,
         // to the current relays: after a relay change an inviter reading only
         // those finds every suite (#3973).
-        self.publish_secondary_key_packages(true).await;
+        let _ = self.publish_secondary_key_packages(true, false).await;
         Ok(primary)
     }
 
@@ -2064,14 +2083,29 @@ impl AppClient {
     /// that cannot go out yet, for example while its announcement is pending,
     /// is left to maintenance.
     pub(crate) async fn publish_missing_secondary_key_packages(&mut self) {
-        self.publish_secondary_key_packages(false).await;
+        let _ = self.publish_secondary_key_packages(false, false).await;
+    }
+
+    /// Open-time variant of [`Self::publish_missing_secondary_key_packages`]:
+    /// while maintenance is paused, retries only already-prepared secondary
+    /// replacements and defers fresh preparation until resume, returning
+    /// whether any secondary suite was deferred.
+    pub(crate) async fn publish_missing_secondary_key_packages_for_open(&mut self) -> bool {
+        self.publish_secondary_key_packages(false, true).await
     }
 
     /// [`Self::publish_missing_secondary_key_packages`], and with
     /// `republish_published` also send each secondary KeyPackage already out
-    /// again, unchanged, to the current publication targets.
-    async fn publish_secondary_key_packages(&mut self, republish_published: bool) {
+    /// again, unchanged, to the current publication targets. When
+    /// `defer_unprepared_when_paused` is true, fresh secondary preparation
+    /// waits for resume while already-prepared publication retries still run.
+    async fn publish_secondary_key_packages(
+        &mut self,
+        republish_published: bool,
+        defer_unprepared_when_paused: bool,
+    ) -> bool {
         use cgka_traits::storage::MaintenanceStorage as _;
+        let mut deferred = false;
         // A pending replacement is resumed as the primary's is, by a fresh
         // publish, which sends its exact bytes.
         let published = |lifecycle: &cgka_traits::KeyPackageLifecycleState| {
@@ -2103,12 +2137,32 @@ impl AppClient {
                     ))
                 });
             let result = match state {
-                Ok(Some(false)) => self
-                    .runtime
-                    .publish_fresh_key_package_for(suite)
-                    .await
-                    .map(drop)
-                    .map_err(AppError::from),
+                Ok(Some(false)) => {
+                    // Open-time automatic maintenance retries only an
+                    // already-prepared, non-obsolete replacement while paused
+                    // and defers fresh preparation until resume. Explicit
+                    // callers such as device linking pass
+                    // `defer_unprepared_when_paused = false`.
+                    if defer_unprepared_when_paused && self.runtime.maintenance_is_paused() {
+                        match self.runtime.publish_prepared_key_package_for(suite).await {
+                            Ok(Some(_)) => Ok(()),
+                            Ok(None) => {
+                                deferred = true;
+                                continue;
+                            }
+                            Err(error) => {
+                                deferred = true;
+                                Err(AppError::from(error))
+                            }
+                        }
+                    } else {
+                        self.runtime
+                            .publish_fresh_key_package_for(suite)
+                            .await
+                            .map(drop)
+                            .map_err(AppError::from)
+                    }
+                }
                 Ok(Some(true)) if republish_published => self
                     .runtime
                     .republish_key_package_for(suite)
@@ -2128,6 +2182,7 @@ impl AppClient {
                 );
             }
         }
+        deferred
     }
 
     /// Replace the KeyPackage of each secondary suite that has one out with a
@@ -7006,8 +7061,8 @@ impl AppClient {
                 )
             });
             if should_project_locally {
-                let projection = (|| {
-                    let update = self.record_local_app_event_projection(
+                let projection = self.with_app_storage_tx(|this| {
+                    let update = this.record_local_app_event_projection(
                         group_id,
                         &sender,
                         &event,
@@ -7015,26 +7070,51 @@ impl AppClient {
                         source_state,
                         published.is_some(),
                     )?;
-                    on_local_projection(update);
-                    if published.is_some()
-                        && matches!(
-                            event.kind,
-                            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE
-                                | cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REMOVE
-                        )
-                    {
-                        self.scrub_deleted_app_events_by_control(group_id, &event.id)?;
+                    // Coalesce any pending account-state checkpoint and
+                    // push-announce bookkeeping with the local send projection
+                    // before retiring the engine fanout below.
+                    this.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    this.note_push_announce_after_send(group_id);
+                    Ok(update)
+                });
+                match projection {
+                    Ok(update) => {
+                        on_local_projection(update);
+                        // Secure deletion toggles `PRAGMA secure_delete = ON`
+                        // and checkpoints the WAL, so it must run outside any
+                        // enclosing SQLite transaction.
+                        let cleanup = (|| {
+                            if published.is_some()
+                                && matches!(
+                                    event.kind,
+                                    cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE
+                                        | cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REMOVE
+                                )
+                            {
+                                self.scrub_deleted_app_events_by_control(group_id, &event.id)?;
+                            }
+                            self.prune_plaintext_retention_for_group(group_id)
+                        })();
+                        if let Err(error) = cleanup {
+                            self.pending_convergence_groups.insert(group_id.clone());
+                            tracing::warn!(
+                                target: "marmot_app::messages",
+                                method = "send_app_event_with_local_projection",
+                                error_kind = error.privacy_safe_kind(),
+                                "accepted application-message projection deferred",
+                            );
+                        }
                     }
-                    self.prune_plaintext_retention_for_group(group_id)
-                })();
-                if let Err(error) = projection {
-                    self.pending_convergence_groups.insert(group_id.clone());
-                    tracing::warn!(
-                        target: "marmot_app::messages",
-                        method = "send_app_event_with_local_projection",
-                        error_kind = error.privacy_safe_kind(),
-                        "accepted application-message projection deferred",
-                    );
+                    Err(error) => {
+                        self.pending_convergence_groups.insert(group_id.clone());
+                        tracing::warn!(
+                            target: "marmot_app::messages",
+                            method = "send_app_event_with_local_projection",
+                            error_kind = error.privacy_safe_kind(),
+                            "accepted application-message projection deferred",
+                        );
+                        self.note_push_announce_after_send(group_id);
+                    }
                 }
             }
             // Finalization skips an already-completed local projection, repairs
@@ -7054,9 +7134,6 @@ impl AppClient {
                 )
                 .await;
                 self.remember_message_notification_sent(group_id, &app_event_id);
-            }
-            if should_project_locally {
-                self.note_push_announce_after_send(group_id);
             }
             #[cfg(test)]
             if !should_project_locally {
@@ -7811,6 +7888,8 @@ impl AppClient {
             crate::runtime::attachment_controls::default_policy(&self.app.inner.config);
         Ok((
             EncryptedMediaUploadHttp {
+                app: self.app.clone(),
+                account_label: self.state.label.clone(),
                 request,
                 source_epoch,
                 source_epoch_identity: hex::encode(source_pin.identity),
@@ -8583,21 +8662,25 @@ impl AppClient {
                             audit_context.clone(),
                         )
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
-                    let group_metadata = self.runtime.group_record(group_id).ok();
-                    let projection =
-                        self.event_group_projection(group_id, group_metadata.as_ref())?;
-                    add_group(
-                        &mut self.state,
-                        group_id,
-                        &projection,
-                        GroupConfirmationProjection::Preserve,
-                    );
-                    self.mark_group_projection_dirty(group_id);
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.observe_recovery_evidence_then_fail_if_publish_failed_and_finish_sync(
+                        &effects,
+                        |this| {
+                            this.record_human_action_succeeded(group_id, &audit_context, &effects);
+                            this.remember_published_reports(&effects);
+                            let group_metadata = this.runtime.group_record(group_id).ok();
+                            let projection =
+                                this.event_group_projection(group_id, group_metadata.as_ref())?;
+                            add_group(
+                                &mut this.state,
+                                group_id,
+                                &projection,
+                                GroupConfirmationProjection::Preserve,
+                            );
+                            this.mark_group_projection_dirty(group_id);
+                            Ok(())
+                        },
+                    )
+                    .await?;
                     Ok(send_summary_from_effects(&effects))
                 }),
                 marmot_observability::success_or_failure,

@@ -2832,6 +2832,7 @@ impl MarmotApp {
             invitation_work_held: false,
             invitations_settled: Vec::new(),
             device_group_work_changed: true,
+            open_network_maintenance_deferred: false,
             small_state_edited: false,
             device_group_retry_at: None,
             runtime: open.runtime,
@@ -2904,6 +2905,8 @@ impl MarmotApp {
             pending_applied_sync_summary: SyncSummary::default(),
             pending_applied_effects: Default::default(),
             pending_settled_scrub_groups: Vec::new(),
+            pending_retention_prune_groups: Vec::new(),
+            pending_reinit_stitch_after_commit: false,
             retained_projection_failures: 0,
             pending_resumed_message_notifications: Default::default(),
             pending_push_leaf_reconciliations: Default::default(),
@@ -3060,6 +3063,8 @@ impl MarmotApp {
         if runtime::onboarding_defers_key_package_maintenance(self, &client.state.label) {
             return;
         }
+        let paused = client.runtime.maintenance_is_paused();
+        let mut deferred = false;
         if client
             .app
             .key_package_cutover_replacement_pending(&client.state.label)
@@ -3080,7 +3085,7 @@ impl MarmotApp {
                 client
                     .app
                     .clear_key_package_cutover_replacement_pending(&client.state.label);
-            } else {
+            } else if !paused {
                 match client.publish_fresh_key_package_announced().await {
                     Ok(_) => tracing::info!(
                         target: "marmot_app::key_packages",
@@ -3094,52 +3099,103 @@ impl MarmotApp {
                         "deferred current key package replacement after strict cutover"
                     ),
                 }
-                if client
-                    .runtime
-                    .key_package_maintenance_status()
-                    .ok()
-                    .flatten()
-                    .and_then(|lifecycle| lifecycle.current_key_package)
-                    .and_then(|key_package| key_package_metadata(&key_package).ok())
-                    .is_some_and(|metadata| {
-                        client
-                            .app
-                            .key_package_metadata_matches_current_support(&metadata)
-                    })
-                {
+            } else {
+                // Retry only an already-prepared, non-obsolete replacement
+                // without authoring a new device-group announcement commit or
+                // staging fresh private material while maintenance is paused.
+                match client.runtime.publish_prepared_key_package().await {
+                    Ok(Some(_)) => tracing::info!(
+                        target: "marmot_app::key_packages",
+                        method = "finish_client_open_network_maintenance",
+                        "retried prepared key package replacement after strict cutover while paused"
+                    ),
+                    Ok(None) => {
+                        deferred = true;
+                    }
+                    Err(marmot_session::AccountError::KeyPackageAnnouncementPending) => {
+                        deferred = true;
+                        tracing::debug!(
+                            target: "marmot_app::key_packages",
+                            method = "finish_client_open_network_maintenance",
+                            "deferred unannounced prepared key package replacement until resume"
+                        );
+                    }
+                    Err(error) => {
+                        let error = AppError::from(error);
+                        tracing::warn!(
+                            target: "marmot_app::key_packages",
+                            method = "finish_client_open_network_maintenance",
+                            error_kind = error.privacy_safe_kind(),
+                            "deferred current key package replacement after strict cutover"
+                        );
+                    }
+                }
+            }
+            if client
+                .runtime
+                .key_package_maintenance_status()
+                .ok()
+                .flatten()
+                .and_then(|lifecycle| lifecycle.current_key_package)
+                .and_then(|key_package| key_package_metadata(&key_package).ok())
+                .is_some_and(|metadata| {
                     client
                         .app
-                        .clear_key_package_cutover_replacement_pending(&client.state.label);
-                }
+                        .key_package_metadata_matches_current_support(&metadata)
+                })
+            {
+                client
+                    .app
+                    .clear_key_package_cutover_replacement_pending(&client.state.label);
+            } else if paused {
+                deferred = true;
             }
         }
         // A generator revision is account-device state, independent of the
         // strict protocol-profile cutover markers, and so is a primary that
         // leaves out a suite the device now operates. Local-only/frozen opens
-        // must not start network maintenance.
+        // must not start network maintenance. Paused opens defer fresh
+        // automatic KeyPackage preparation until maintenance resumes while
+        // still allowing already-prepared publication retries.
         if self.cursor_persistence() == CursorPersistence::Advance {
-            let result = async {
-                if client.runtime.key_package_generation_upgrade_due()?
-                    || client.runtime.primary_key_package_refresh_due_on_open()?
-                {
-                    client.publish_fresh_key_package_announced().await?;
+            if !paused {
+                let result = async {
+                    if client.runtime.key_package_generation_upgrade_due()?
+                        || client.runtime.primary_key_package_refresh_due_on_open()?
+                    {
+                        client.publish_fresh_key_package_announced().await?;
+                    }
+                    Ok::<_, AppError>(())
                 }
-                Ok::<_, AppError>(())
-            }
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(
-                    target: "marmot_app::key_packages",
-                    method = "finish_client_open_network_maintenance",
-                    error_kind = error.privacy_safe_kind(),
-                    "key package generator upgrade remains retryable"
-                );
+                .await;
+                if let Err(error) = result {
+                    tracing::warn!(
+                        target: "marmot_app::key_packages",
+                        method = "finish_client_open_network_maintenance",
+                        error_kind = error.privacy_safe_kind(),
+                        "key package generator upgrade remains retryable"
+                    );
+                }
+            } else if client
+                .runtime
+                .key_package_generation_upgrade_due()
+                .unwrap_or(false)
+                || client
+                    .runtime
+                    .primary_key_package_refresh_due_on_open()
+                    .unwrap_or(false)
+            {
+                deferred = true;
             }
             // The secondary-suite KeyPackages go out with the primary rather
             // than on a later maintenance pass, so the device is reachable in
-            // every suite it operates once its open returns.
-            client.publish_missing_secondary_key_packages().await;
+            // every suite it operates once its open returns. While paused, this
+            // retries only already-prepared secondary replacements.
+            deferred |= client
+                .publish_missing_secondary_key_packages_for_open()
+                .await;
         }
+        client.open_network_maintenance_deferred = deferred;
     }
 
     pub fn status(&self, label: &str) -> Result<AppStatus, AppError> {

@@ -768,6 +768,13 @@ where
     pub(super) fn watch_welcomes(&mut self, ids: impl IntoIterator<Item = cgka_traits::MessageId>) {
         let ids = ids.into_iter().collect::<Vec<_>>();
         self.record_new_welcomes(&ids);
+        self.watch_welcomes_already_recorded(ids);
+    }
+
+    pub(super) fn watch_welcomes_already_recorded(
+        &mut self,
+        ids: impl IntoIterator<Item = cgka_traits::MessageId>,
+    ) {
         for id in ids {
             if !self.watched_welcomes.contains(&id) {
                 self.watched_welcomes.push(id);

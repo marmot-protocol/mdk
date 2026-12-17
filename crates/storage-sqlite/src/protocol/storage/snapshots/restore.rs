@@ -41,6 +41,80 @@ pub(super) fn rollback_group_state(
     rollback_with_scope(store, group_id, name, RestoreScope::GroupState)
 }
 
+/// Load a named snapshot's canonical group state into an isolated, ephemeral
+/// in-memory `SqliteOpenMlsStorage` without mutating `store` or taking a
+/// SQLite write lock.
+pub(super) fn load_group_state_readonly(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+    name: &str,
+) -> StorageResult<
+    cgka_traits::storage::GroupStateImage<crate::protocol::openmls_storage::SqliteOpenMlsStorage>,
+> {
+    #[cfg(any(test, feature = "test-support"))]
+    store.connection.snapshot_restore_fault(group_id, name)?;
+    let snapshot_blob = {
+        let conn = store.lock()?;
+        SensitiveBytes::new(
+            conn.query_row_cached(
+                "SELECT snapshot FROM cgka_group_snapshots
+                 WHERE group_id = ?1 AND name = ?2",
+                params![group_id.as_slice(), name],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .storage()?
+            .ok_or_else(|| StorageError::SnapshotMissing(name.to_string()))?,
+        )
+    };
+    let snapshot = snapshot_format::decode(snapshot_blob.as_slice())?;
+    let openmls = build_ephemeral_openmls_storage(&snapshot.openmls_values)?;
+    Ok(cgka_traits::storage::GroupStateImage {
+        group: snapshot.group,
+        convergence_policy: snapshot.convergence_policy,
+        validated_tree_marker: snapshot.validated_tree_marker,
+        openmls,
+    })
+}
+
+pub(super) fn build_ephemeral_openmls_storage(
+    values: &[OpenMlsValueSnapshot],
+) -> StorageResult<crate::protocol::openmls_storage::SqliteOpenMlsStorage> {
+    let shared = crate::base::connection::SharedConnection::open_ephemeral_in_memory()?;
+    {
+        let mut conn = shared.lock()?;
+        conn.execute_batch(
+            "CREATE TABLE openmls_values (
+                 provider_version INTEGER NOT NULL,
+                 label BLOB NOT NULL,
+                 storage_key BLOB NOT NULL,
+                 group_key BLOB,
+                 value BLOB NOT NULL,
+                 PRIMARY KEY (provider_version, storage_key)
+             );",
+        )
+        .storage()?;
+        let tx = conn.transaction().storage()?;
+        for value in values {
+            tx.execute_cached(
+                "INSERT INTO openmls_values
+                    (provider_version, label, storage_key, group_key, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    openmls_traits::storage::CURRENT_VERSION,
+                    value.label,
+                    value.storage_key,
+                    value.group_key,
+                    value.value.as_slice()
+                ],
+            )
+            .storage()?;
+        }
+        tx.commit().storage()?;
+    }
+    crate::protocol::openmls_storage::SqliteOpenMlsStorage::new(shared)
+}
+
 fn rollback_with_scope(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
