@@ -380,7 +380,22 @@ impl SqliteAppStorage {
         &self,
         ranges: &[(&TransportReconciliationRoute, u64, u64)],
     ) -> StorageResult<Vec<Option<u64>>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
         let conn = self.lock()?;
+        if ranges.len() > 1 {
+            let has_staged: bool = conn
+                .query_row_cached(
+                    "SELECT EXISTS(SELECT 1 FROM account_recovery_staged)",
+                    [],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if !has_staged {
+                return Ok(vec![None; ranges.len()]);
+            }
+        }
         ranges
             .iter()
             .map(|(route, since_seconds, until_seconds)| {

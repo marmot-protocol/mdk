@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,7 +29,7 @@ use tokio::task::JoinHandle;
 use transport_nostr::MarmotRelayPlane;
 use transport_nostr_adapter::compare::CompareRelay;
 use transport_nostr_adapter::sweep::{INTERRUPT_GRACE, RelayCaps, SdkSweepRelay, SweepRelay};
-use transport_nostr_adapter::{NostrRelayEvent, NostrSdkRelayClient};
+use transport_nostr_adapter::{NostrRelayEvent, NostrSdkRelayClient, ReplayFenceTicket};
 use transport_nostr_peeler::NostrTransportEvent;
 
 use super::{
@@ -97,6 +98,52 @@ impl RunnerTurn {
     }
 }
 
+/// Snapshot of the inputs for which [`AccountRunnerHost`] last computed and
+/// pushed `live_fences`. A `begin_turn` skips its trailing full-account
+/// `live_fences()` rescan only when all of these match exactly (same unix
+/// second, no DB write to any fence-feeding table/column, unchanged live
+/// ticket, routing version, connection serial, and route/tail inputs) and the
+/// turn did not invalidate fences or staging on `Admission`. Requiring the
+/// exact same unix second eliminates every clock-dependent edge case (cooldown
+/// expiry, future captures, and growing tail-less `owed_until` horizons) while
+/// still skipping the immediate post-survey `begin_turn`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LastFencedState {
+    ticket: ReplayFenceTicket,
+    routing_version: u64,
+    connection_serial: u64,
+    fence_revision: u64,
+    inputs_hash: u64,
+    computed_at: u64,
+}
+
+fn routes_and_tails_fingerprint(
+    routes: &[super::RunnerRoute],
+    tails: &dyn super::tails::LiveTailRead,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    routes.len().hash(&mut hasher);
+    for route in routes {
+        match &route.route {
+            TransportReconciliationRoute::Group(id) => {
+                0u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            TransportReconciliationRoute::Inbox => 1u8.hash(&mut hasher),
+        }
+        route.group_id.hash(&mut hasher);
+        route.unrecoverable.hash(&mut hasher);
+        route.local_epoch.hash(&mut hasher);
+        route.goal_until.hash(&mut hasher);
+        route.required.len().hash(&mut hasher);
+        for relay in &route.required {
+            relay.hash(&mut hasher);
+            tails.history_end(&route.route, relay).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 /// What one account gives its runner.
 pub(crate) struct AccountRunnerHost {
     turns: mpsc::Sender<RunnerTurn>,
@@ -115,6 +162,8 @@ pub(crate) struct AccountRunnerHost {
     relay_client: Mutex<Option<NostrSdkRelayClient>>,
     /// Maximum failed timed probes a broken unit runs before going quiescent.
     max_broken_probes: u32,
+    /// Last fence-input snapshot pushed via `fence_live_frames`.
+    last_fenced: Arc<Mutex<Option<LastFencedState>>>,
 }
 
 impl AccountRunnerHost {
@@ -192,6 +241,7 @@ impl AccountRunnerHost {
         self.find_relay_client().await;
         let inbox = self.inbox;
         let max_broken_probes = self.max_broken_probes;
+        let last_fenced = Arc::clone(&self.last_fenced);
         let kind = if housekeeping {
             RunnerTurnKind::Debt
         } else {
@@ -208,6 +258,8 @@ impl AccountRunnerHost {
                     return Some(Err(error));
                 }
                 let (tails, live) = client.recovery_runner_live_state(&app, now).await;
+                let routing_version = client.routing.version();
+                let connection_serial = app.connection_serial();
                 let mut routes = match client.recovery_runner_routes_at(now) {
                     Ok(routes) => routes,
                     Err(error) => return Some(Err(error)),
@@ -215,7 +267,7 @@ impl AccountRunnerHost {
                 if inbox.is_none() {
                     routes.retain(|route| route.route != TransportReconciliationRoute::Inbox);
                 }
-                let (result, fences) = {
+                let (result, fences, current_fenced) = {
                     let audit =
                         |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
                     let debt = DebtTurn {
@@ -232,8 +284,22 @@ impl AccountRunnerHost {
                     };
                     let mut admission = Admission::new(&debt);
                     let result = turn(&debt, &mut admission);
-                    let fences = result.is_ok().then(|| admission.live_fences());
-                    (result, fences)
+                    let current = LastFencedState {
+                        ticket: live.ticket,
+                        routing_version,
+                        connection_serial,
+                        fence_revision: app.recovery_fence_revision(),
+                        inputs_hash: routes_and_tails_fingerprint(&routes, &*tails),
+                        computed_at: now,
+                    };
+                    let needs_fences = housekeeping
+                        || admission.fences_or_staged_invalidated()
+                        || *last_fenced
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            != Some(current);
+                    let fences = (result.is_ok() && needs_fences).then(|| admission.live_fences());
+                    (result, fences, current)
                 };
                 if let Some(fences) = fences {
                     let fences = match fences {
@@ -241,6 +307,9 @@ impl AccountRunnerHost {
                         Err(error) => return Some(Err(error)),
                     };
                     client.fence_live_frames(live.ticket, &fences).await;
+                    *last_fenced
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(current_fenced);
                 }
                 Some(result)
             })
@@ -643,6 +712,7 @@ impl AppClient {
             account_id,
             catching_up: self.routing.recovery_runner_catching_up(),
             max_broken_probes: policy.unit.max_broken_probes,
+            last_fenced: Arc::new(Mutex::new(None)),
         };
         let (runner, handle) = RecoveryRunner::waking_on_with_connectivity(
             Arc::new(host),

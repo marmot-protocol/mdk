@@ -1100,7 +1100,7 @@ pub(super) fn settle(
                 turn.now,
             )?;
         }
-        turn.app.settle_recovery_unit_with_pacing(
+        let unit = turn.app.settle_recovery_unit_with_pacing(
             &key.route,
             &key.relay,
             outcome,
@@ -1108,22 +1108,27 @@ pub(super) fn settle(
             route_pacing,
             &policy.unit,
             turn.now,
-        )
+        )?;
+        // The slicing only seeds the next quantum's first request, so a failed
+        // write costs one resize and never changes the settled outcome. Wrap it
+        // in a savepoint so a fault rolls back only the slicing update without
+        // disturbing the settled unit or any enclosing batch transaction.
+        if (report.delta, report.observed_cap) != (plan.delta, plan.observed_cap)
+            && report.delta > 0
+            && report.observed_cap != Some(0)
+            && let Err(error) = turn.app.with_savepoint(|| {
+                turn.app.record_recovery_unit_slicing(
+                    &key.route,
+                    &key.relay,
+                    report.delta,
+                    report.observed_cap,
+                )
+            })
+        {
+            super::log_failure("slicing", error);
+        }
+        Ok(unit)
     })?;
-    // The slicing only seeds the next quantum's first request, so a failed
-    // write costs one resize and never changes the settled outcome.
-    if (report.delta, report.observed_cap) != (plan.delta, plan.observed_cap)
-        && report.delta > 0
-        && report.observed_cap != Some(0)
-        && let Err(error) = turn.app.record_recovery_unit_slicing(
-            &key.route,
-            &key.relay,
-            report.delta,
-            report.observed_cap,
-        )
-    {
-        super::log_failure("slicing", error);
-    }
     Ok((outcome, Some(unit)))
 }
 
