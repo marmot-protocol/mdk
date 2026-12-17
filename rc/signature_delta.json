@@ -521,7 +521,7 @@
     "crates/storage-sqlite/src/base/migrations/0264_binary_group_fanout_records.rs"
   ],
   "target_base_version": "0.24.0",
-  "target_sha": "fb539402371754e689f7c68ce8a9632dc8a1f063",
+  "target_sha": "1a8faa788863f5126be9c54984cfcb9bc1b9d4d4",
   "uniffi": {
     "breaking": [
       "changed UniFFI signature `Marmot::download_media`",
