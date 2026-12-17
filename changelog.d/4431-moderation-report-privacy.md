@@ -1,4 +1,0 @@
-### Security
-
-- External NIP-56 (`kind:1984`) moderation reports no longer emit a `"block"` label distinguishing `"Block and Report"` from plain `"Report"` submissions (both emit `"report"` and share the 10-minute idempotency key), keeping private `block_user` decisions hidden from the moderation operator (`#4431`). Pre-upgrade offline-queued moderation wraps stored in the local outbox are abandoned on retry (and replaced on resubmission) instead of being published after upgrade.
-- Outbound `kind:1984` moderation report rumors and `kind:1159` private group-recovery rumors now randomize `created_at` up to two days into the past via `transport_nostr_peeler::fuzzed_rumor_timestamp` (also shared by `kind:446` push notification triggers), matching the NIP-59 seal and wrap window (`#4431`). Legacy `kind:444` Welcomes keep their un-fuzzed timestamp because receivers compare it against local forget cutoffs (`kind:442` PQ Welcomes already randomize theirs).

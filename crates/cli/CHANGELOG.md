@@ -9,6 +9,27 @@ versioning through the workspace version in the root `Cargo.toml`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.24.0] - 2026-12-17
+
+### Added
+
+- JSON error code `external_signer_unanswered`, with the account id: the account's registered signer did not answer a Blossom upload or delete authorization in time (its three-minute limit passed, or its NIP-46 request timed out), so check the signer and retry the command instead of registering it again. Uploads that waited forever on such a signer now end with it (`#4141`).
+- `wn devices status` shows the device group's id, ciphersuite and required components, the SHA-256 of the account quantum-safe key each device's leaf carries, this device's own key, and each KeyPackage slot, so testers can compare devices after linking (`marmot#562`).
+
+### Changed
+
+- Distinguished `reinitialized` from `disbanded` in group disband status output and treated `AppGroupLifecycleState::Reinitialized` as terminal in group management capabilities (`Part of #3976`).
+- `wn keys maintenance-status` also lists every configured KeyPackage slot, the `0x0020` secondary included, in a new `key_package_slots` JSON field and one plain line per slot; `key_package_maintenance` still holds the primary slot's lifecycle (`marmot#562`).
+
+### Fixed
+
+- Concurrent Unix daemon starts no longer remove each other's live sockets when recovering from a stale socket (`#2426`).
+- Overlapping `wn relays add` and `wn relays remove` commands sent to the same daemon no longer discard each other's edits to an account's relay list.
+
+### Security
+
+- On Unix, `wn` makes existing media and group-image download destinations private before writing and refuses destination file symlinks (#2444).
+
 ## [0.20.0] - 2026-12-01
 
 ### Added
@@ -3451,7 +3472,8 @@ Initial release of the `dm` command-line app, the `dmd` background daemon, and t
 - Local installation docs for `cargo install --path crates/cli --locked --bins`.
 - Homebrew release checklist and namespaced tap packaging path for `marmot-protocol/tap/darkmatter`.
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/marmot-protocol/mdk/compare/v0.20.0...v0.24.0
 [0.20.0]: https://github.com/marmot-protocol/mdk/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/marmot-protocol/mdk/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/marmot-protocol/mdk/compare/v0.17.0...v0.18.0
