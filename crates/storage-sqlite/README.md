@@ -55,6 +55,8 @@ Default connection settings are privacy/durability oriented:
 
 - raw SQLCipher key provided by the caller
 - `journal_mode=WAL`
+- `wal_autocheckpoint=1000` (4 KiB pages: ~3.93 MiB per checkpoint cycle)
+- `journal_size_limit=4194304` (4 MiB; trims post-burst WAL spikes on the next WAL reset commit without truncating steady-state cycles)
 - `synchronous=FULL`
 - `busy_timeout=5000`
 - `foreign_keys=ON`
@@ -94,7 +96,7 @@ Rollbacks may also advance it; repeating an unchanged policy or mute value does 
 revision while holding SQLite's write lock, before commit. Pair it with `connection_serial()` when caching across
 opens. It is not persisted; writes through unwrapped connections or other processes are not observed.
 
-The shared store is unencrypted and owner-only, with WAL, `synchronous=NORMAL`, a 5-second busy timeout, foreign keys
+The shared store is unencrypted and owner-only, with WAL (`wal_autocheckpoint=250`, `journal_size_limit=1048576` — 1 MiB), `synchronous=NORMAL`, a 5-second busy timeout, foreign keys
 ON, `trusted_schema=OFF`, `temp_store=MEMORY`, and terminal close. See the
 [app storage boundaries](../../docs/marmot-architecture/further-context/app-sqlite-storage-boundaries.md).
 

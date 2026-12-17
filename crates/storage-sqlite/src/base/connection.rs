@@ -42,6 +42,21 @@ const BUSY_BACKOFF_BASE: Duration = Duration::from_millis(20);
 /// Upper bound on a single busy-retry backoff sleep.
 const BUSY_BACKOFF_CAP: Duration = Duration::from_millis(250);
 
+/// SQLite's default WAL autocheckpoint threshold, pinned explicitly so account
+/// connections stay independent of build-time overrides. At the 4 KiB page
+/// size, 1,000 frames plus headers is ~3.93 MiB — enough to coalesce hot pages
+/// across several 50-member PQ commits without extra checkpoint `fsync`s
+/// (mdk#4414).
+const DEFAULT_WAL_AUTOCHECKPOINT_PAGES: i64 = 1_000;
+
+/// Upper bound on the retained `-wal` sidecar after a checkpoint reset. Covers
+/// a full [`DEFAULT_WAL_AUTOCHECKPOINT_PAGES`] cycle in place
+/// (`32 + 1000 * 4120 = 4,120,032 <= 4 MiB`), avoiding `ftruncate` and
+/// extent-reallocation churn during steady-state writes while trimming
+/// post-burst or reader-pinned spikes back to 4 MiB on the next commit that
+/// restarts the WAL (mdk#4414).
+pub(crate) const DEFAULT_WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 4 * 1024 * 1024;
+
 /// Android imposes a finite process-wide `mlock` budget (64 KiB on API 34+),
 /// so SQLCipher's enhanced whole-library memory locking is necessarily best
 /// effort there. SQLCipher 4.17 keeps allocation failures below its default
@@ -2445,7 +2460,20 @@ fn apply_operational_pragmas(
     let actual_mode: String = connection
         .query_row(&journal_mode, [], |row| row.get(0))
         .storage()?;
-    Ok(actual_mode.eq_ignore_ascii_case("wal"))
+    let is_wal = actual_mode.eq_ignore_ascii_case("wal");
+    if is_wal {
+        connection
+            .pragma_update(None, "wal_autocheckpoint", DEFAULT_WAL_AUTOCHECKPOINT_PAGES)
+            .storage()?;
+        connection
+            .pragma_update(
+                None,
+                "journal_size_limit",
+                DEFAULT_WAL_JOURNAL_SIZE_LIMIT_BYTES,
+            )
+            .storage()?;
+    }
+    Ok(is_wal)
 }
 
 /// SQLCipher hardening for connections opened *outside* the account-storage
@@ -3705,6 +3733,8 @@ mod tests {
         assert_eq!(pragma_i64(&conn, "trusted_schema"), 0);
         assert_eq!(pragma_i64(&conn, "synchronous"), 2);
         assert_eq!(pragma_string(&conn, "journal_mode"), "wal");
+        assert_eq!(pragma_i64(&conn, "wal_autocheckpoint"), 1_000);
+        assert_eq!(pragma_i64(&conn, "journal_size_limit"), 4 * 1024 * 1024);
         assert_eq!(pragma_string(&conn, "cipher_use_hmac"), "1");
         assert_eq!(pragma_string(&conn, "kdf_iter"), "256000");
         assert_eq!(pragma_string(&conn, "cipher_page_size"), "4096");
