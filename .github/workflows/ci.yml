@@ -356,96 +356,175 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Naming gate (retired legacy tokens)
-        run: ./scripts/check_legacy_naming.sh
-
-      - name: Test hygiene
-        run: |
-          python3 scripts/check_test_hygiene.py
-          python3 -B scripts/test_check_test_hygiene.py
-
-      - name: Lint escape gate
-        run: |
-          python3 scripts/check_lint_escapes.py
-          python3 -B scripts/test_check_lint_escapes.py
-
-      - name: Agent rules gate
-        run: |
-          python3 -B scripts/check_agent_rules.py
-          python3 -B scripts/test_check_agent_rules.py
-          python3 -B -m unittest discover -s scripts/agent_rules -p 'test_*.py'
-
-      - name: Tracing and direct-output source audit
-        run: |
-          ./scripts/check_tracing_audit.sh
-          python3 scripts/test_check_tracing_audit.py
-
-      - name: C binding command-surface parity gate
-        run: python3 scripts/check_c_binding_parity.py
-
-      - name: Generate UniFFI method reference and test the generator
-        run: |
-          python3 scripts/check_binding_docs.py
-          python3 scripts/test_check_binding_docs.py
-
-      - name: Changelog fragments
-        run: |
-          python3 scripts/changelog.py check
-          python3 scripts/test_changelog.py
-
       - name: PR commit trailers contract
         run: python3 scripts/test_check_pr_trailers.py
 
+      # Run independent checks on four workers. Keep related commands serial
+      # (including the API-REFERENCE.md generator and its tests). The tracing
+      # audit writes its own binary under target/tracing-audit.
+      - name: Run static checks
+        id: checks
+        shell: python
+        run: |
+          import os
+          import subprocess
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          directory = Path(os.environ["RUNNER_TEMP"]) / "static"
+          directory.mkdir()
+
+          def check(item):
+              name, commands = item
+              with (directory / name).open("w") as log:
+                  result = subprocess.run(["bash", "-ex", "-c", commands],
+                                          stdout=log, stderr=subprocess.STDOUT)
+              if result.returncode == 0:
+                  (directory / f"{name}.ok").touch()
+
+          checks = {
+              "fmt": 'cargo fmt --all --check',
+              "naming": './scripts/check_legacy_naming.sh',
+              "hygiene": """
+                  python3 scripts/check_test_hygiene.py
+                  python3 -B scripts/test_check_test_hygiene.py
+              """,
+              "lint": """
+                  python3 scripts/check_lint_escapes.py
+                  python3 -B scripts/test_check_lint_escapes.py
+              """,
+              "agents": """
+                  python3 -B scripts/check_agent_rules.py
+                  python3 -B scripts/test_check_agent_rules.py
+                  python3 -B -m unittest discover -s scripts/agent_rules -p 'test_*.py'
+              """,
+              "tracing": """
+                  ./scripts/check_tracing_audit.sh
+                  python3 scripts/test_check_tracing_audit.py
+              """,
+              "parity": 'python3 scripts/check_c_binding_parity.py',
+              "docs": """
+                  python3 scripts/check_binding_docs.py
+                  python3 scripts/test_check_binding_docs.py
+              """,
+              "changelog": """
+                  python3 scripts/changelog.py check
+                  python3 scripts/test_changelog.py
+              """,
+              "bisect": 'python3 scripts/test_bisect_agent.py',
+              "rc": 'python3 scripts/test_rc_release.py',
+              "bindings": """
+                  python3 crates/marmot-uniffi/test-build-phases.py
+                  python3 crates/marmot-uniffi/test-android-artifact.py
+              """,
+              "install": """
+                  python3 scripts/check_install_example_sha256.py
+                  python3 scripts/test_install_example_sha256_gate.py
+              """,
+              "campaign": """
+                  ./scripts/check_campaign_toolchain.sh
+                  ./scripts/tests/test_campaign_toolchain.sh
+              """,
+              "privacy": 'python3 crates/marmot-uniffi/test-apple-privacy.py',
+              "release": 'python3 crates/marmot-uniffi/test-release-profile.py',
+              "public": "python3 -m unittest discover -s scripts/tests -p 'test_app_stack_campaign.py'",
+              "policy": """
+                  ./scripts/check_convergence_constant_ledger.sh
+                  python3 scripts/test_check_cargo_audit_ci.py
+                  python3 scripts/test_classify_ci_changes.py
+                  python3 scripts/test_ci_workflow_policy.py
+                  python3 scripts/test_dependents_nextest.py
+                  python3 scripts/test_scale_tier.py
+                  python3 scripts/test_with_verify_lock.py
+                  python3 scripts/test_flake_report.py
+                  python3 scripts/test_target_size_guard.py
+                  python3 scripts/test_prune_merged_checkouts.py
+              """,
+              "timing": """
+                  python3 scripts/check_test_timing_ratchet.py
+                  python3 scripts/test_check_test_timing_ratchet.py
+              """,
+          }
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              list(pool.map(check, checks.items()))
+
+      # Report every result even after a failure. The Bisect Agent maps these
+      # step names to local reproductions. Missing output fails closed.
+      - name: Check formatting
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/fmt" && test -f "$RUNNER_TEMP/static/fmt.ok"
+
+      - name: Naming gate (retired legacy tokens)
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/naming" && test -f "$RUNNER_TEMP/static/naming.ok"
+
+      - name: Test hygiene
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/hygiene" && test -f "$RUNNER_TEMP/static/hygiene.ok"
+
+      - name: Lint escape gate
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/lint" && test -f "$RUNNER_TEMP/static/lint.ok"
+
+      - name: Agent rules gate
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/agents" && test -f "$RUNNER_TEMP/static/agents.ok"
+
+      - name: Tracing and direct-output source audit
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/tracing" && test -f "$RUNNER_TEMP/static/tracing.ok"
+
+      - name: C binding command-surface parity gate
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/parity" && test -f "$RUNNER_TEMP/static/parity.ok"
+
+      - name: Generate UniFFI method reference and test the generator
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/docs" && test -f "$RUNNER_TEMP/static/docs.ok"
+
+      - name: Changelog fragments
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/changelog" && test -f "$RUNNER_TEMP/static/changelog.ok"
+
       - name: Bisect agent contract
-        run: python3 scripts/test_bisect_agent.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/bisect" && test -f "$RUNNER_TEMP/static/bisect.ok"
 
       - name: SemVer RC and promotion contract
-        run: python3 scripts/test_rc_release.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/rc" && test -f "$RUNNER_TEMP/static/rc.ok"
 
       - name: Binding build phase contracts
-        run: |
-          python3 crates/marmot-uniffi/test-build-phases.py
-          python3 crates/marmot-uniffi/test-android-artifact.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/bindings" && test -f "$RUNNER_TEMP/static/bindings.ok"
 
       - name: Install example SHA-256 gate
-        run: |
-          python3 scripts/check_install_example_sha256.py
-          python3 scripts/test_install_example_sha256_gate.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/install" && test -f "$RUNNER_TEMP/static/install.ok"
 
       - name: Campaign image toolchain gate
-        run: |
-          ./scripts/check_campaign_toolchain.sh
-          ./scripts/tests/test_campaign_toolchain.sh
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/campaign" && test -f "$RUNNER_TEMP/static/campaign.ok"
 
       - name: Apple privacy packaging gate
-        run: python3 crates/marmot-uniffi/test-apple-privacy.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/privacy" && test -f "$RUNNER_TEMP/static/privacy.ok"
 
       - name: MarmotKit release-profile gate
-        run: python3 crates/marmot-uniffi/test-release-profile.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/release" && test -f "$RUNNER_TEMP/static/release.ok"
 
       - name: Public app campaign contract
-        run: python3 -m unittest discover -s scripts/tests -p 'test_app_stack_campaign.py'
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/public" && test -f "$RUNNER_TEMP/static/public.ok"
 
       - name: CI policy and path-classifier gates
-        run: |
-          ./scripts/check_convergence_constant_ledger.sh
-          python3 scripts/test_check_cargo_audit_ci.py
-          python3 scripts/test_classify_ci_changes.py
-          python3 scripts/test_ci_workflow_policy.py
-          python3 scripts/test_dependents_nextest.py
-          python3 scripts/test_scale_tier.py
-          python3 scripts/test_with_verify_lock.py
-          python3 scripts/test_flake_report.py
-          python3 scripts/test_target_size_guard.py
-          python3 scripts/test_prune_merged_checkouts.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/policy" && test -f "$RUNNER_TEMP/static/policy.ok"
 
       - name: Test timing ratchet
-        run: |
-          python3 scripts/check_test_timing_ratchet.py
-          python3 scripts/test_check_test_timing_ratchet.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/timing" && test -f "$RUNNER_TEMP/static/timing.ok"
 
   rust-audit:
     name: Rust audit
@@ -1478,7 +1557,19 @@ jobs:
         # and runs nightly in simulator-nightly.yml with these same flags.
         env:
           RUST_BACKTRACE: "1"
-        run: python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile ci --retries 0 --test-threads 1 --partition count:${{ matrix.partition }}/2 -E 'binary(relay_runtime)'
+        run: |
+          # Six Canaries (49941019821 through 50010580276): offline replay
+          # plus names starting with a took 51% of serial time. Complement
+          # the same predicate so new tests always land on exactly one shard.
+          heavy='test(/^(offline_replay::|a)/)'
+          if [[ ${{ matrix.partition }} == 1 ]]; then
+            heavy="not $heavy"
+          fi
+          python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" \
+            --profile ci --retries 0 --test-threads 1 -E "binary(relay_runtime) & $heavy"
 
       - name: Run held peer-index upgrade lookup
         if: matrix.partition == 1
@@ -1661,12 +1752,12 @@ jobs:
       # critical path while holding fewer of the organization's runner slots.
       matrix:
         include:
-          - lane: offline-history
-            groups: offline-history
+          - lane: offline-history, process
+            groups: offline-history process
           - lane: smoke-1, models
             groups: smoke-1 models
-          - lane: smoke-2, process
-            groups: smoke-2 process
+          - lane: smoke-2
+            groups: smoke-2
 
     steps:
       - name: Check out repository
