@@ -1838,6 +1838,19 @@ async fn the_first_maintenance_pass_settles_a_leftover_wal() {
         "settled"
     );
     assert_eq!(wal(), 0, "the first pass truncated");
+
+    // A later burst above `journal_size_limit` (4 MiB) with no follow-up commit
+    // is truncated even when `startup` is false and nothing else is owed.
+    let burst = vec![0x5au8; 5 * 1024 * 1024];
+    seed_at(&store.app_storage(), legacy_slot(0x72), &burst);
+    assert!(wal() > 4 * 1024 * 1024);
+    assert!(!store.app_storage().wal_truncate_pending());
+    assert!(crate::media::storage_compaction::reclaim(
+        &store.app_storage(),
+        false
+    ));
+    assert_eq!(wal(), 0, "oversized idle WAL truncated");
+    assert!(!store.app_storage().wal_truncate_pending());
     let runtime = app.runtime();
     runtime.shutdown_and_close().await.unwrap();
 }

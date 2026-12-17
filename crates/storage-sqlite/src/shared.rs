@@ -26,6 +26,15 @@ use rusqlite::{
 };
 
 const SHARED_BUSY_TIMEOUT_MS: u64 = 5_000;
+/// Shared-cache WAL autocheckpoint threshold (`32 + 250 * 4120 = ~0.98 MiB` at
+/// 4 KiB pages). `shared.sqlite3` holds small directory and KeyPackage records
+/// under `synchronous = NORMAL`, so checkpointing around 1 MiB avoids lingering
+/// 3–4 MiB WAL files without meaningful sync overhead (mdk#4414).
+const SHARED_WAL_AUTOCHECKPOINT_PAGES: i64 = 250;
+/// Upper bound on `shared.sqlite3-wal` after a checkpoint reset. Covers a full
+/// [`SHARED_WAL_AUTOCHECKPOINT_PAGES`] cycle in place while trimming burst
+/// spikes back to 1 MiB (mdk#4414).
+const SHARED_WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 1024 * 1024;
 
 /// Defensive upper bound on how many public-directory users
 /// [`SqliteSharedStorage::public_directory_users`] materializes at once (#761).
@@ -337,12 +346,22 @@ impl SqliteSharedStorage {
         conn.pragma_update(None, "foreign_keys", true).storage()?;
         conn.pragma_update(None, "trusted_schema", false)
             .storage()?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;",
-        )
-        .storage()?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .storage()?;
+        conn.pragma_update(None, "temp_store", "MEMORY").storage()?;
+        let actual_mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .storage()?;
+        if actual_mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "wal_autocheckpoint", SHARED_WAL_AUTOCHECKPOINT_PAGES)
+                .storage()?;
+            conn.pragma_update(
+                None,
+                "journal_size_limit",
+                SHARED_WAL_JOURNAL_SIZE_LIMIT_BYTES,
+            )
+            .storage()?;
+        }
         crate::base::connection::configure_statement_cache(&conn, 128)?;
         migrations::run_all(&mut conn)?;
         crate::base::text_search::register_search_functions(&conn).storage()?;
@@ -4205,5 +4224,58 @@ mod usage_diagnostics_tests {
             .unwrap();
         assert_eq!(store.usage_diagnostics_settings().unwrap(), declined);
         assert!(store.telemetry_install_id().unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    #[test]
+    fn shared_storage_caps_wal_journal_size_after_burst() {
+        const LIMIT: i64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.sqlite3");
+        let wal_path = dir.path().join("shared.sqlite3-wal");
+        let store = SqliteSharedStorage::open(&path).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let auto: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+                .unwrap();
+            let limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            assert_eq!(auto, 250);
+            assert_eq!(limit, LIMIT);
+            conn.execute_batch(
+                "CREATE TABLE wal_burst(id INTEGER PRIMARY KEY, body BLOB NOT NULL);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+                 INSERT INTO wal_burst(body) SELECT randomblob(4000) FROM n;",
+            )
+            .unwrap();
+        }
+        let burst_len = std::fs::symlink_metadata(&wal_path).unwrap().len();
+        assert!(
+            burst_len > LIMIT as u64,
+            "burst should exceed 1 MiB cap (got {burst_len})"
+        );
+        // Trigger a WAL reset after the PASSIVE autocheckpoint.
+        for _ in 0..2 {
+            store
+                .lock()
+                .unwrap()
+                .execute("INSERT INTO wal_burst(body) VALUES(x'01')", [])
+                .unwrap();
+        }
+        let trimmed_len = std::fs::symlink_metadata(&wal_path).unwrap().len();
+        assert!(
+            trimmed_len <= LIMIT as u64,
+            "shared WAL should shrink to <= {LIMIT} bytes after reset (got {trimmed_len}, burst was {burst_len})"
+        );
     }
 }

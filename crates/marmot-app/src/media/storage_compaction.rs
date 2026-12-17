@@ -84,9 +84,12 @@ fn live_mib_bucket(space: &DatabaseSpace) -> u64 {
 /// the pages leave the file; a no-op before compaction. `startup` (the
 /// first pass of a worker ownership) also truncates once on an incremental
 /// database: a truncate owed when an earlier process ended is not recorded
-/// anywhere. Best effort. Blocking. Returns whether that startup truncate
-/// is settled: tried, or not needed because the database is not
-/// incremental. A failed read leaves it for the next pass.
+/// anywhere. On later passes it also truncates an idle WAL that grew past the
+/// default `journal_size_limit` (4 MiB) without a follow-up commit to trigger
+/// SQLite's reset truncation (mdk#4414), leaving smaller WALs alone. Best
+/// effort. Blocking. Returns whether that startup truncate is settled: tried,
+/// or not needed because the database is not incremental. A failed read leaves
+/// it for the next pass.
 pub(crate) fn reclaim(storage: &SqliteAppStorage, startup: bool) -> bool {
     match storage.database_space() {
         Ok(space) if space.incremental && space.free_pages > 0 => {
@@ -123,6 +126,11 @@ pub(crate) fn reclaim(storage: &SqliteAppStorage, startup: bool) -> bool {
         // A busy or failed truncate is recorded as owed by the storage, so
         // later passes retry it.
         let _ = storage.truncate_wal();
+    } else {
+        // Reclaim an idle WAL left above `journal_size_limit` after a burst
+        // with no subsequent commit; a busy attempt records `wal_truncate_pending`
+        // so the next housekeeping pass retries it (mdk#4414).
+        let _ = storage.truncate_wal_if_oversized();
     }
     true
 }

@@ -460,9 +460,23 @@ pub(crate) async fn spawn_observed_http_response(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 ) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spawn_observed_http_response_on(listener, response)
+}
+
+/// Observe a complete real HTTP request on a pre-bound listener, then hold its
+/// response until released.
+pub(crate) fn spawn_observed_http_response_on(
+    listener: tokio::net::TcpListener,
+    response: Vec<u8>,
+) -> (
+    String,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (seen, request_seen) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
