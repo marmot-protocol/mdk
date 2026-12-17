@@ -2744,7 +2744,7 @@ Ordinary notification updates stay suppressed, while direct mentions of the rece
 
 ### `marmot_set_chat_notification_mode`
 
-Set which messages in a conversation should notify. `mode` is a `MarmotChatNotificationMode` discriminant; out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`. Free with `marmot_chat_notification_settings_free`.
+Set which messages in a conversation should notify. `mode` is a `MarmotChatNotificationMode` discriminant; out-of-range values return `MARMOT_STATUS_INVALID_ARGUMENT`. MDK applies the mode when it builds notification updates, so a `DirectMentionsOnly` conversation yields only direct mentions. Free with `marmot_chat_notification_settings_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotset_chat_notification_mode)
 

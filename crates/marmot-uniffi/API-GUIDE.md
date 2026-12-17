@@ -663,7 +663,7 @@ Clear either a finite or indefinite MDK chat mute.
 **Current.**
 
 Set which messages in one chat should notify: `All` (the default) or `DirectMentionsOnly`. An explicit `All` is kept, so a later ReInit cannot bring back an earlier chat's mode. The mode is independent of the mute: muting, unmuting and mute expiry leave it unchanged, and changing it does not move `updated_at_ms`. It is kept on this device only and follows the chat across a ReInit.
-MDK does not filter by mode. Notification updates still arrive for every message that passes the mute check; in `DirectMentionsOnly`, hosts post only updates with `NotificationUpdateFfi.is_mention = true`. Unread counts are unchanged.
+MDK applies the mode when it builds notification updates, on the live stream and in background wake collection alike. In `DirectMentionsOnly`, only messages that mention this account directly produce an update (`NotificationUpdateFfi.is_mention = true`); plain messages, reactions, agent alerts and group-state notices produce none. A muted chat behaves the same way whatever its mode. Pending invites are not affected, and unread counts are unchanged.
 
 </details>
 

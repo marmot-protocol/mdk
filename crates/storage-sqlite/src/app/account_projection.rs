@@ -472,10 +472,17 @@ impl AccountChatNotificationMode {
         }
     }
 
-    fn from_db(value: i64) -> Self {
+    /// Fails closed: an unknown value (corruption, or a downgrade after a
+    /// newer mode) is a read error, not a silent widening to `All`.
+    fn from_db(value: i64, column: usize) -> rusqlite::Result<Self> {
         match value {
-            1 => Self::DirectMentionsOnly,
-            _ => Self::All,
+            0 => Ok(Self::All),
+            1 => Ok(Self::DirectMentionsOnly),
+            other => Err(rusqlite::Error::FromSqlConversionFailure(
+                column,
+                Type::Integer,
+                format!("unknown chat notification mode {other}").into(),
+            )),
         }
     }
 }
@@ -2907,10 +2914,11 @@ impl SqliteAppStorage {
                             Ok((row.get::<_, Option<i64>>(1)?, row.get::<_, i64>(2)?))
                         })
                         .transpose()?;
-                    let mode = row.get::<_, Option<i64>>(3)?.map_or_else(
-                        AccountChatNotificationMode::default,
-                        AccountChatNotificationMode::from_db,
-                    );
+                    let mode = row
+                        .get::<_, Option<i64>>(3)?
+                        .map(|mode| AccountChatNotificationMode::from_db(mode, 3))
+                        .transpose()?
+                        .unwrap_or_default();
                     Ok((mute, mode))
                 },
             )
@@ -2996,12 +3004,10 @@ impl SqliteAppStorage {
                 // An explicit `All` keeps its row so a later upstream `ReInit`
                 // stitch cannot replace it with a predecessor's mode.
                 conn.execute_cached(
-                    "INSERT INTO chat_notification_modes (group_id_hex, mode, updated_at_ms)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(group_id_hex) DO UPDATE SET
-                        mode = excluded.mode,
-                        updated_at_ms = excluded.updated_at_ms",
-                    params![&head, mode.to_db(), unix_now_ms()],
+                    "INSERT INTO chat_notification_modes (group_id_hex, mode)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(group_id_hex) DO UPDATE SET mode = excluded.mode",
+                    params![&head, mode.to_db()],
                 )
                 .storage()?;
                 head

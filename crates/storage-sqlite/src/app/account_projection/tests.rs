@@ -2650,6 +2650,53 @@ fn chat_notification_mode_explicit_all_survives_a_later_upstream_stitch() {
     );
 }
 
+/// mdk#4318: a mode change moves the notification revision, so a live
+/// resolver drops its cached mode; writing the same mode again does not.
+#[test]
+fn chat_notification_mode_changes_move_the_notification_revision() {
+    let store = store_with_group_aa();
+    let app = store.app_storage();
+    let before = app.notification_revision();
+    app.set_chat_notification_mode("aa", AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    let inserted = app.notification_revision();
+    assert!(inserted > before);
+    app.set_chat_notification_mode("aa", AccountChatNotificationMode::DirectMentionsOnly)
+        .unwrap();
+    assert_eq!(app.notification_revision(), inserted, "same mode is quiet");
+    app.set_chat_notification_mode("aa", AccountChatNotificationMode::All)
+        .unwrap();
+    let updated = app.notification_revision();
+    assert!(updated > inserted);
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM chat_notification_modes", [])
+        .unwrap();
+    assert!(app.notification_revision() > updated);
+}
+
+/// mdk#4318: an unknown stored mode is a read error rather than a silent
+/// widening to `All`.
+#[test]
+fn chat_notification_mode_unknown_value_fails_closed() {
+    let store = store_with_group_aa();
+    let app = store.app_storage();
+    {
+        let conn = store.lock().unwrap();
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             INSERT INTO chat_notification_modes (group_id_hex, mode) VALUES ('aa', 7);
+             PRAGMA ignore_check_constraints = OFF;",
+        )
+        .unwrap();
+    }
+    assert_fails_with(
+        app.chat_notification_settings("aa"),
+        "unknown chat notification mode 7",
+    );
+}
+
 #[test]
 fn push_registration_preserves_created_at_when_token_rotates() {
     let store = memory_app();

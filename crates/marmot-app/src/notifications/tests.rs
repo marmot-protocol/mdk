@@ -3072,6 +3072,149 @@ fn an_answer_a_control_or_a_remark_never_notifies_and_an_item_respects_mute() {
     );
 }
 
+/// `DirectMentionsOnly` lets only a direct mention of this account notify,
+/// a mute does the same under either mode, and one long-lived resolver follows
+/// every toggle without a stale cached mode (mdk#4318).
+#[test]
+fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
+    use crate::ChatNotificationMode::{All, DirectMentionsOnly};
+    use cgka_traits::app_event::{
+        MARMOT_APP_EVENT_KIND_AGENT_ITEM, MARMOT_APP_EVENT_KIND_CHAT,
+        MARMOT_APP_EVENT_KIND_REACTION,
+    };
+
+    let mut chat = AgentNotifications::new();
+    let account = chat.account_id_hex.clone();
+    let other = nostr::prelude::Keys::generate().public_key().to_hex();
+    // A message this account sent, for reactions to target.
+    let own = "d0".repeat(32);
+    let peer = std::mem::replace(&mut chat.agent, account.clone());
+    chat.receive(&own, MARMOT_APP_EVENT_KIND_CHAT, vec![], "mine", 1);
+    chat.agent = peer.clone();
+    let group_state = MarmotAppEvent::GroupEvent(crate::RuntimeGroupEvent {
+        account_id_hex: account.clone(),
+        account_label: chat.account_label.to_owned(),
+        event: group_state_event(
+            cgka_traits::GroupId::new(hex::decode(&chat.group_id_hex).unwrap()),
+            Some(&peer),
+            cgka_traits::engine::GroupStateChange::MemberRemoved {
+                member: member_id_from_hex(&account),
+            },
+        ),
+    });
+    let mention = |who: &str| vec![vec!["p".to_owned(), who.to_owned()]];
+    let mut index = 0u8;
+    let mut receive = |chat: &mut AgentNotifications, kind, tags, content: &str| {
+        index += 1;
+        chat.receive(&format!("{index:02x}").repeat(32), kind, tags, content, 10)
+    };
+    let set_mode = |chat: &AgentNotifications, mode| {
+        chat.app
+            .set_chat_notification_mode(chat.account_label, &chat.group_id_hex, mode)
+            .unwrap();
+    };
+
+    // Under `All` every kind notifies; this also warms the resolver cache.
+    assert!(receive(&mut chat, MARMOT_APP_EVENT_KIND_CHAT, vec![], "plain").is_some());
+    let reaction = vec![vec![EVENT_REF_TAG.to_owned(), own.clone()]];
+    assert!(
+        receive(
+            &mut chat,
+            MARMOT_APP_EVENT_KIND_REACTION,
+            reaction.clone(),
+            "👍"
+        )
+        .is_some()
+    );
+    let alert = agent_item_tags("approval", "waiting", 1);
+    assert!(
+        receive(
+            &mut chat,
+            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+            alert.clone(),
+            "Allow?"
+        )
+        .is_some()
+    );
+    assert!(
+        notification_update_from_event_cached(&chat.app, &mut chat.resolver, &group_state)
+            .unwrap()
+            .is_some()
+    );
+
+    set_mode(&chat, DirectMentionsOnly);
+    for (name, kind, tags, content) in [
+        ("plain message", MARMOT_APP_EVENT_KIND_CHAT, vec![], "plain"),
+        (
+            "reaction",
+            MARMOT_APP_EVENT_KIND_REACTION,
+            reaction.clone(),
+            "👍",
+        ),
+        (
+            "agent alert",
+            MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+            alert.clone(),
+            "Allow?",
+        ),
+        (
+            "another account's mention",
+            MARMOT_APP_EVENT_KIND_CHAT,
+            mention(&other),
+            "hey",
+        ),
+    ] {
+        assert!(receive(&mut chat, kind, tags, content).is_none(), "{name}");
+    }
+    assert_eq!(
+        notification_update_from_event_cached(&chat.app, &mut chat.resolver, &group_state).unwrap(),
+        None,
+        "a group-state notice is never a direct mention"
+    );
+    let update = receive(
+        &mut chat,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        mention(&account),
+        "hey",
+    )
+    .expect("a direct mention notifies");
+    assert!(update.is_mention);
+
+    set_mode(&chat, All);
+    assert!(receive(&mut chat, MARMOT_APP_EVENT_KIND_CHAT, vec![], "plain").is_some());
+
+    // A mute narrows `All` to direct mentions too.
+    chat.app
+        .set_chat_muted(chat.account_label, &chat.group_id_hex, None)
+        .unwrap();
+    assert!(receive(&mut chat, MARMOT_APP_EVENT_KIND_CHAT, vec![], "plain").is_none());
+    assert!(
+        receive(
+            &mut chat,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            mention(&account),
+            "hey"
+        )
+        .is_some()
+    );
+
+    // Clearing the mute keeps the mode.
+    set_mode(&chat, DirectMentionsOnly);
+    chat.app
+        .clear_chat_muted(chat.account_label, &chat.group_id_hex)
+        .unwrap();
+    assert!(receive(&mut chat, MARMOT_APP_EVENT_KIND_CHAT, vec![], "plain").is_none());
+    assert!(
+        receive(
+            &mut chat,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            mention(&account),
+            "hey"
+        )
+        .is_some()
+    );
+}
+
 #[test]
 fn push_platform_from_str_is_lowercase_only() {
     assert!(matches!(

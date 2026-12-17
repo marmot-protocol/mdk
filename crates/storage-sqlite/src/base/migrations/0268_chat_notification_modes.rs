@@ -10,7 +10,6 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
         "CREATE TABLE IF NOT EXISTS chat_notification_modes (
              group_id_hex TEXT PRIMARY KEY NOT NULL,
              mode INTEGER NOT NULL CHECK (mode IN (0, 1)),
-             updated_at_ms INTEGER NOT NULL,
              FOREIGN KEY (group_id_hex) REFERENCES account_groups(group_id_hex) ON DELETE CASCADE
          );",
     )

@@ -1947,8 +1947,8 @@ fn carry_over_conversation_state_tx(
     // 5. Notification mode (mdk#4318): local only, so a mode the successor
     //    already holds wins; otherwise the predecessor's carries over.
     conn.execute_cached(
-        "INSERT INTO chat_notification_modes (group_id_hex, mode, updated_at_ms)
-         SELECT ?2, mode, updated_at_ms FROM chat_notification_modes WHERE group_id_hex = ?1
+        "INSERT INTO chat_notification_modes (group_id_hex, mode)
+         SELECT ?2, mode FROM chat_notification_modes WHERE group_id_hex = ?1
          ON CONFLICT(group_id_hex) DO NOTHING",
         params![pred_hex, succ_hex],
     )
@@ -2388,8 +2388,8 @@ mod tests {
                  INSERT INTO chat_pin_positions(group_id_hex, ordinal) VALUES ('{g1_hex}', 0);
                  INSERT INTO chat_notification_settings(group_id_hex, muted_until_ms, updated_at_ms)
                  VALUES ('{g1_hex}', 99999, 200);
-                 INSERT INTO chat_notification_modes(group_id_hex, mode, updated_at_ms)
-                 VALUES ('{g1_hex}', 1, 200);
+                 INSERT INTO chat_notification_modes(group_id_hex, mode)
+                 VALUES ('{g1_hex}', 1);
                  INSERT INTO conversation_read_state(group_id_hex, last_read_message_id_hex, last_read_timeline_at, initialized_at, updated_at, manually_marked_unread, last_read_order_class, last_read_order_primary, last_read_order_phase, last_read_order_at)
                  VALUES ('{g1_hex}', '{}', 50, 10, 200, 1, 1, 100, 0, 50);
                  INSERT INTO media_files(id, file_key, state, category, byte_len, plaintext_digest, created_at, last_used_at)
