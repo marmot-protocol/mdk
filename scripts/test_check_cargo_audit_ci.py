@@ -141,7 +141,10 @@ class CargoAuditCiPolicyTests(unittest.TestCase):
             validate(fixture, AUDIT_CONFIG)
 
     def test_rejects_altered_or_repeated_warm_exception(self) -> None:
-        guard = "    if: needs.changes.outputs.ci_mode != 'warm'\n"
+        guard = """    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'warm'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
+"""
         workflow = WORKFLOW.read_text(encoding="utf-8")
         for replacement in (guard.replace("warm", "fast"), guard + guard, guard + "      && false\n"):
             with self.subTest(replacement=replacement):
