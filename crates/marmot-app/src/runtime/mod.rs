@@ -2152,7 +2152,6 @@ pub enum MarmotAppEvent {
 impl MarmotAppRuntime {
     pub fn new(app: MarmotApp) -> Self {
         let (events, _) = RuntimeEventSender::channel(RUNTIME_EVENT_CAPACITY);
-        let shared = RuntimeSharedServices::for_app(&app);
         let wake_listener = (app.cursor_persistence() == crate::CursorPersistence::Frozen)
             .then(|| Arc::new(Mutex::new(WakeNotificationListener::new(&events))));
         let shared = RuntimeSharedServices::for_app(&app);
