@@ -21,7 +21,7 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-flate2.workspace = true
+miniz_oxide.workspace = true
 tempfile.workspace = true
 workspace-hack.workspace = true
 
