@@ -4208,20 +4208,44 @@ fn large_file_upload_deadline_allows_progress_at_mobile_upload_rates() {
 /// minute, not the 15 minutes a media file may take.
 #[tokio::test(start_paused = true)]
 async fn a_ratchet_tree_upload_to_a_stalled_endpoint_gives_up_after_a_minute() {
-    let (server, stalled) = spawn_stalled_http_server().await;
+    let (server, request_seen, release, stalled) = spawn_observed_http_response(Vec::new()).await;
     let ciphertext = bytes::Bytes::from_static(b"ratchet tree ciphertext");
     let blob_sha256: [u8; 32] = Sha256::digest(&ciphertext).into();
+    let transport = BlossomHttpTransport::new(true);
     let started = tokio::time::Instant::now();
 
-    let result = super::blossom::upload_ratchet_tree_blob(
+    let upload = super::blossom::upload_ratchet_tree_blob(
         &server,
         ciphertext,
         &blob_sha256,
         &[7; 32],
-        &BlossomHttpTransport::new(true),
-    )
+        &transport,
+    );
+    tokio::pin!(upload);
+    // Keep virtual time frozen while the loopback TCP connect and HTTP request
+    // headers finish so an idle paused runtime cannot auto-advance straight
+    // into `MEDIA_HTTP_CONNECT_TIMEOUT` (5 s) before the endpoint accepts.
+    drive_with_manual_time(async {
+        tokio::select! {
+            biased;
+            result = &mut upload => panic!(
+                "upload ended before the endpoint observed the request: {result:?}"
+            ),
+            seen = request_seen => seen.expect(
+                "stalled endpoint task exited before observing the request"
+            ),
+        }
+    })
     .await;
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "loopback connect and request headers must not advance virtual time"
+    );
+
+    let result = upload.await;
     stalled.abort();
+    drop(release);
 
     assert!(
         matches!(result, Err(AppError::MediaUploadTimedOut)),
