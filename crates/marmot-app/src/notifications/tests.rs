@@ -3215,6 +3215,93 @@ fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
     );
 }
 
+/// A retained predecessor's event follows the mode and mute the setters write
+/// to its `ReInit` head, not the predecessor's own stale rows, and a stitch
+/// alone invalidates a resolver that cached the predecessor's settings.
+#[test]
+fn a_predecessor_event_follows_its_reinit_heads_mode_and_mute() {
+    use crate::ChatNotificationMode::{All, DirectMentionsOnly};
+    use cgka_traits::storage::GroupStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let account = app
+        .account_home()
+        .create_account("alice")
+        .unwrap()
+        .account_id_hex;
+    let sender = "bb".repeat(32);
+    let mut resolver = NotificationResolver::default();
+    let receive = |resolver: &mut NotificationResolver, group: &str, tags: Vec<Vec<String>>| {
+        let mut message = received_chat("hi", tags);
+        message.group_id = cgka_traits::GroupId::new(hex::decode(group).unwrap());
+        let event = MarmotAppEvent::MessageReceived(RuntimeMessageReceived {
+            account_id_hex: account.clone(),
+            account_label: "alice".to_owned(),
+            message,
+        });
+        notification_update_from_event_cached(&app, resolver, &event).unwrap()
+    };
+    let stitch = |old: &str, new: &str| {
+        let storage = app.account_storage("alice").unwrap();
+        storage
+            .record_group_reinit_lineage(&cgka_traits::GroupReInitLineageEdge {
+                predecessor_group_id: cgka_traits::GroupId::new(hex::decode(old).unwrap()),
+                successor_group_id: cgka_traits::GroupId::new(hex::decode(new).unwrap()),
+                old_group_epoch: cgka_traits::EpochId(4),
+                new_ciphersuite: 0x0021,
+                authenticated_at: cgka_traits::transport::Timestamp(20),
+            })
+            .unwrap();
+        assert_eq!(
+            storage
+                .stitch_all_pending_reinit_continuity(20)
+                .unwrap()
+                .len(),
+            1
+        );
+    };
+    let mention = vec![vec!["p".to_owned(), account.clone()]];
+
+    // Predecessor row `All`, head `DirectMentionsOnly`.
+    let (old, new) = ("11".repeat(32), "22".repeat(32));
+    for group in [&old, &new] {
+        seed_group_state_resolver(&app, &mut resolver, "alice", group, Some(&sender), false);
+    }
+    app.set_chat_notification_mode("alice", &old, All).unwrap();
+    app.set_chat_notification_mode("alice", &new, DirectMentionsOnly)
+        .unwrap();
+    assert!(
+        receive(&mut resolver, &old, vec![]).is_some(),
+        "warms the cache"
+    );
+    stitch(&old, &new);
+    assert!(receive(&mut resolver, &old, vec![]).is_none());
+    assert!(receive(&mut resolver, &old, mention.clone()).is_some());
+    let settings = app.chat_notification_settings("alice", &old).unwrap();
+    assert_eq!(
+        (settings.group_id_hex.as_str(), settings.mode),
+        (new.as_str(), DirectMentionsOnly)
+    );
+
+    // Predecessor row `DirectMentionsOnly`, head switched to `All`, then muted
+    // and unmuted through the predecessor id.
+    let (old, new) = ("33".repeat(32), "44".repeat(32));
+    for group in [&old, &new] {
+        seed_group_state_resolver(&app, &mut resolver, "alice", group, Some(&sender), false);
+    }
+    app.set_chat_notification_mode("alice", &old, DirectMentionsOnly)
+        .unwrap();
+    stitch(&old, &new);
+    app.set_chat_notification_mode("alice", &new, All).unwrap();
+    assert!(receive(&mut resolver, &old, vec![]).is_some());
+    app.set_chat_muted("alice", &new, None).unwrap();
+    assert!(receive(&mut resolver, &old, vec![]).is_none());
+    assert!(receive(&mut resolver, &old, mention.clone()).is_some());
+    app.clear_chat_muted("alice", &old).unwrap();
+    assert!(receive(&mut resolver, &old, vec![]).is_some());
+}
+
 #[test]
 fn push_platform_from_str_is_lowercase_only() {
     assert!(matches!(

@@ -2676,6 +2676,34 @@ fn chat_notification_mode_changes_move_the_notification_revision() {
     assert!(app.notification_revision() > updated);
 }
 
+/// A `ReInit` lineage change moves the notification revision, since it changes
+/// which head's mute and mode a predecessor id reads.
+#[test]
+fn reinit_lineage_changes_move_the_notification_revision() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (old, new) = ("11".repeat(32), "22".repeat(32));
+    store.stitch_reinit_chat_for_test(&old, &new);
+    app.set_chat_notification_mode(&new, AccountChatNotificationMode::All)
+        .unwrap();
+    let read = app.chat_notification_settings(&old).unwrap();
+    assert_eq!(
+        (read.group_id_hex.as_str(), read.mode),
+        (new.as_str(), AccountChatNotificationMode::All)
+    );
+    let before = app.notification_revision();
+    store
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM app_group_reinit_continuity", [])
+        .unwrap();
+    assert!(app.notification_revision() > before);
+    assert_eq!(
+        app.chat_notification_settings(&old).unwrap().group_id_hex,
+        old
+    );
+}
+
 /// mdk#4318: an unknown stored mode is a read error rather than a silent
 /// widening to `All`.
 #[test]
