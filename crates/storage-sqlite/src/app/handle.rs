@@ -15,6 +15,7 @@ use std::sync::{
 pub struct SqliteAppStorage {
     pub(crate) connection: SharedConnection,
     pub(crate) notification_revision: Arc<AtomicU64>,
+    pub(crate) recovery_fence_revision: Arc<AtomicU64>,
 }
 
 impl SqliteAppStorage {
@@ -48,12 +49,13 @@ impl SqliteAppStorage {
         self.connection.serial()
     }
 
-    /// SQL-free, connection-local monotonic counter bumped whenever
-    /// [`Self::record_recovery_relay_caps`] rearms a broken unit or clears a
-    /// unit's `saturated_second`. Rollbacks of an enclosing transaction may
-    /// also advance it.
-    pub fn recovery_caps_fence_revision(&self) -> u64 {
-        self.connection.recovery_caps_fence_revision()
+    /// SQL-free, process-local invalidation token for every recovery-ledger
+    /// table/column that feeds `Admission::live_fences()`. File-backed handles
+    /// share it by canonical database path; in-memory handles are independent.
+    /// Rollbacks may also advance it. Pair it with [`Self::connection_serial`]
+    /// when caching across opens.
+    pub fn recovery_fence_revision(&self) -> u64 {
+        self.recovery_fence_revision.load(Ordering::Acquire)
     }
 
     /// Run `f` inside one SQLite write transaction on the shared account

@@ -119,7 +119,17 @@ async fn recovery_runner_batch_settle_uses_one_write_tx_and_preserves_open_attem
             );
         }
 
-        // Phase 3: refunding all 4 open attempts on stop runs in 1 WriteBegin.
+        // Phase 3: refunding all 4 open attempts on a failed outer tx restores
+        // all 4 keys; on an open DB it runs in 1 WriteBegin.
+        let closed = super::account();
+        closed._storage.close().unwrap();
+        open.refund(&closed.app, &test_policy().unit, clock.now());
+        for route in &routes {
+            assert!(
+                open.contains(&unit_key(route, RELAY)),
+                "failed outer refund transaction must retain open attempt keys for retry"
+            );
+        }
         let writes = Arc::new(AtomicUsize::new(0));
         let writes_obs = Arc::clone(&writes);
         account

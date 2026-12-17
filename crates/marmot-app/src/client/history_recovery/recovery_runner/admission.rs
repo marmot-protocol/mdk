@@ -246,7 +246,10 @@ pub(crate) struct Admission<'t> {
     /// The ranges the turn's live counts left unproven, by (route, relay).
     captures: BTreeMap<(&'t TransportReconciliationRoute, &'t str), Vec<RecoveryCoverageRange>>,
     read: BTreeMap<GroupKey, Group>,
-    relays_left: BTreeMap<&'t str, bool>,
+    relays_left: BTreeMap<&'t str, (bool, Option<u64>)>,
+    /// True if any capture loaded in this turn had `until_seconds > turn.now`
+    /// (future-dated event whose owed range can grow as wall clock ticks).
+    has_future_capture: bool,
     /// The ranges each unit keeps fenced, the account's staging, and the
     /// given-up `EpochGap` groups, once read.
     fenced: Option<BTreeMap<UnitKey, Vec<RecoveryCoverageRange>>>,
@@ -286,6 +289,7 @@ impl<'t> Admission<'t> {
             captures,
             read: BTreeMap::new(),
             relays_left: BTreeMap::new(),
+            has_future_capture: false,
             fenced: None,
             staged: None,
             staged_routes: None,
@@ -299,6 +303,7 @@ impl<'t> Admission<'t> {
     pub(super) fn invalidate_debt(&mut self) {
         self.read.clear();
         self.given_up_groups = None;
+        self.has_future_capture = false;
     }
 
     /// Clear cached stored fences and per-group snapshots after writing
@@ -306,6 +311,7 @@ impl<'t> Admission<'t> {
     pub(super) fn invalidate_fences(&mut self) {
         self.fenced = None;
         self.read.clear();
+        self.has_future_capture = false;
         self.fences_or_staged_invalidated = true;
     }
 
@@ -315,6 +321,7 @@ impl<'t> Admission<'t> {
         self.staged = None;
         self.staged_routes = None;
         self.read.clear();
+        self.has_future_capture = false;
         self.fences_or_staged_invalidated = true;
     }
 
@@ -322,6 +329,7 @@ impl<'t> Admission<'t> {
     pub(super) fn invalidate_all(&mut self) {
         self.read.clear();
         self.relays_left.clear();
+        self.has_future_capture = false;
         self.fenced = None;
         self.staged = None;
         self.staged_routes = None;
@@ -332,6 +340,20 @@ impl<'t> Admission<'t> {
     /// Whether a write in this turn invalidated cached fences or staging rows.
     pub(super) fn fences_or_staged_invalidated(&self) -> bool {
         self.fences_or_staged_invalidated
+    }
+
+    /// Earliest unix second at which a time-dependent input to `live_fences()`
+    /// (an active relay cooldown expiring, or a future-dated capture advancing
+    /// past `turn.now`) can change the computed fences without any DB write.
+    pub(super) fn fences_valid_until(&self) -> Option<u64> {
+        self.relays_left
+            .values()
+            .filter_map(|&(_, expiry)| expiry)
+            .chain(
+                self.has_future_capture
+                    .then(|| self.turn.now.saturating_add(1)),
+            )
+            .min()
     }
 
     /// Groups whose durable `EpochGap` recovery has given up (parked or
@@ -704,6 +726,12 @@ impl<'t> Admission<'t> {
                 )
                 .collect();
             let captures = merge(captures);
+            if captures
+                .iter()
+                .any(|capture| capture.until_seconds > turn.now)
+            {
+                self.has_future_capture = true;
+            }
             let (fences, first_owed) = owed(captures.clone(), &debt);
             let member = Member {
                 key,
@@ -889,19 +917,21 @@ impl<'t> Admission<'t> {
     /// Whether the relay's last answer was that it could not be reached, or
     /// it is cooling down: it leaves every frontier.
     fn relay_left(&mut self, relay: &'t str) -> StorageResult<bool> {
-        if let Some(left) = self.relays_left.get(relay) {
-            return Ok(*left);
+        if let Some(&(left, _)) = self.relays_left.get(relay) {
+            return Ok(left);
         }
         let now = self.turn.now;
-        let left = self
-            .turn
-            .app
-            .recovery_relay_health(relay)?
-            .is_some_and(|health| {
-                health.unreachable_streak > 0
-                    || health.cooldown.is_some_and(|(_, until)| until > now)
-            });
-        self.relays_left.insert(relay, left);
+        let (left, expiry) = match self.turn.app.recovery_relay_health(relay)? {
+            Some(health) => {
+                let expiry = health
+                    .cooldown
+                    .and_then(|(_, until)| (until > now).then_some(until));
+                let left = health.unreachable_streak > 0 || expiry.is_some();
+                (left, expiry)
+            }
+            None => (false, None),
+        };
+        self.relays_left.insert(relay, (left, expiry));
         Ok(left)
     }
 }

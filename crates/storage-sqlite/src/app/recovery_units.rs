@@ -2359,7 +2359,6 @@ impl SqliteAppStorage {
             }
             // A second the relay could not prove under other caps may be
             // provable under these.
-            let mut cleared_saturated = 0usize;
             for unit in units_tx(
                 &conn,
                 "WHERE saturated_second IS NOT NULL AND relay = ?1",
@@ -2373,11 +2372,7 @@ impl SqliteAppStorage {
                         params![kind, id, relay],
                     )
                     .storage()?;
-                    cleared_saturated += 1;
                 }
-            }
-            if rearmed > 0 || cleared_saturated > 0 {
-                self.connection.note_recovery_caps_fence_change();
             }
             Ok(rearmed)
         })

@@ -3313,6 +3313,158 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
             .contains(&route),
         "live fence must be restored after caps change clears saturation"
     );
+
+    // Interleaved `uncover_recovery_coverage` (e.g. post-join or loss import)
+    // with unchanged caps and ticket must advance `recovery_fence_revision`,
+    // force a `begin_turn` rescan, and restore the live fence.
+    ledger
+        .record_recovery_coverage(
+            &[storage_sqlite::RecoveryCoverageSlice {
+                route: &route,
+                relay: &relay,
+                since_seconds: owed.since_seconds,
+                until_seconds: now,
+                proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+            }],
+            now,
+        )
+        .unwrap();
+    let host_debt2 = host.clone();
+    let cleared = tokio::spawn(async move {
+        host_debt2
+            .debt_turn(|_, _| Ok(()))
+            .await
+            .expect("debt_turn served")
+            .expect("debt_turn ok");
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    cleared.await.unwrap();
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .is_empty(),
+        "covered capture must release its live fence before uncover"
+    );
+    let rev_before_uncover = ledger.recovery_fence_revision();
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            owed.since_seconds,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    assert!(
+        ledger.recovery_fence_revision() > rev_before_uncover,
+        "uncover_recovery_coverage must advance recovery_fence_revision"
+    );
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
+        .unwrap();
+    FENCE_READS.with(|c| c.set(0));
+    let host_after_uncover = host.clone();
+    let candidate = make_candidate();
+    let after_uncover = tokio::spawn(async move {
+        host_after_uncover
+            .begin_turn(move |turn, admission| {
+                super::super::select::begin_batch(
+                    turn,
+                    admission,
+                    &candidate,
+                    &[],
+                    Some(new_caps),
+                    false,
+                    &policy,
+                    None,
+                )
+            })
+            .await
+            .expect("begin_turn served")
+            .expect("begin_batch ok")
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    let _ = after_uncover.await.unwrap();
+    assert!(
+        FENCE_READS.with(Cell::get) >= 1,
+        "begin_turn after interleaved uncover must rescan account_recovery_unit_fences"
+    );
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .contains(&route),
+        "live fence must be restored after interleaved uncover with unchanged caps and ticket"
+    );
+
+    // Interleaved `settle_recovery_unit` clearing `unreachable_streak` /
+    // cooldown (simulating a concurrent lane's `Advanced` settlement) must
+    // advance `recovery_fence_revision` and trigger a `begin_turn` rescan.
+    let rev_before_unreachable = ledger.recovery_fence_revision();
+    ledger
+        .settle_recovery_unit(
+            &route,
+            &relay,
+            storage_sqlite::RecoveryUnitOutcome::Unreachable,
+            &policy.unit,
+            now,
+        )
+        .unwrap();
+    assert!(ledger.recovery_fence_revision() > rev_before_unreachable);
+    let rev_before_advanced = ledger.recovery_fence_revision();
+    ledger
+        .settle_recovery_unit(
+            &route,
+            &relay,
+            storage_sqlite::RecoveryUnitOutcome::Advanced,
+            &policy.unit,
+            now,
+        )
+        .unwrap();
+    assert!(ledger.recovery_fence_revision() > rev_before_advanced);
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
+        .unwrap();
+    FENCE_READS.with(|c| c.set(0));
+    let host_after_settle = host.clone();
+    let candidate = make_candidate();
+    let after_settle = tokio::spawn(async move {
+        host_after_settle
+            .begin_turn(move |turn, admission| {
+                super::super::select::begin_batch(
+                    turn,
+                    admission,
+                    &candidate,
+                    &[],
+                    Some(new_caps),
+                    false,
+                    &policy,
+                    None,
+                )
+            })
+            .await
+            .expect("begin_turn served")
+            .expect("begin_batch ok")
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    let _ = after_settle.await.unwrap();
+    assert!(
+        FENCE_READS.with(Cell::get) >= 1,
+        "begin_turn after interleaved settlement must rescan account_recovery_unit_fences"
+    );
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
 }
 
 mod rejoin;

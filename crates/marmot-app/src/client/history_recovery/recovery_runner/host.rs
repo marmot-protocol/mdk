@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -99,14 +100,61 @@ impl RunnerTurn {
 
 /// Snapshot of the inputs for which [`AccountRunnerHost`] last computed and
 /// pushed `live_fences`. A `begin_turn` skips its trailing full-account
-/// `live_fences()` rescan when none of these moved and the turn did not
+/// `live_fences()` rescan only when all of these still hold (no DB write to
+/// any fence-feeding table/column, unchanged live ticket, routing version,
+/// connection serial, and route/tail inputs, clock not stepped backward, and
+/// no active relay cooldown / future capture expired) and the turn did not
 /// invalidate fences or staging on `Admission`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LastFencedState {
     ticket: ReplayFenceTicket,
     routing_version: u64,
     connection_serial: u64,
-    caps_fence_revision: u64,
+    fence_revision: u64,
+    inputs_hash: u64,
+    computed_at: u64,
+    valid_until: Option<u64>,
+}
+
+impl LastFencedState {
+    fn still_valid_for(&self, current: &Self) -> bool {
+        self.ticket == current.ticket
+            && self.routing_version == current.routing_version
+            && self.connection_serial == current.connection_serial
+            && self.fence_revision == current.fence_revision
+            && self.inputs_hash == current.inputs_hash
+            && current.computed_at >= self.computed_at
+            && self
+                .valid_until
+                .is_none_or(|until| current.computed_at < until)
+    }
+}
+
+fn routes_and_tails_fingerprint(
+    routes: &[super::RunnerRoute],
+    tails: &dyn super::tails::LiveTailRead,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    routes.len().hash(&mut hasher);
+    for route in routes {
+        match &route.route {
+            TransportReconciliationRoute::Group(id) => {
+                0u8.hash(&mut hasher);
+                id.hash(&mut hasher);
+            }
+            TransportReconciliationRoute::Inbox => 1u8.hash(&mut hasher),
+        }
+        route.group_id.hash(&mut hasher);
+        route.unrecoverable.hash(&mut hasher);
+        route.local_epoch.hash(&mut hasher);
+        route.goal_until.hash(&mut hasher);
+        route.required.len().hash(&mut hasher);
+        for relay in &route.required {
+            relay.hash(&mut hasher);
+            tails.history_end(&route.route, relay).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 /// What one account gives its runner.
@@ -253,16 +301,31 @@ impl AccountRunnerHost {
                         ticket: live.ticket,
                         routing_version,
                         connection_serial,
-                        caps_fence_revision: app.recovery_caps_fence_revision(),
+                        fence_revision: app.recovery_fence_revision(),
+                        inputs_hash: routes_and_tails_fingerprint(&routes, &*tails),
+                        computed_at: now,
+                        valid_until: None,
                     };
                     let needs_fences = housekeeping
                         || admission.fences_or_staged_invalidated()
-                        || *last_fenced
+                        || !last_fenced
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            != Some(current);
-                    let fences = (result.is_ok() && needs_fences).then(|| admission.live_fences());
-                    (result, fences, current)
+                            .is_some_and(|last| last.still_valid_for(&current));
+                    let (fences, valid_until) = if result.is_ok() && needs_fences {
+                        let fences = admission.live_fences();
+                        (Some(fences), admission.fences_valid_until())
+                    } else {
+                        (None, None)
+                    };
+                    (
+                        result,
+                        fences,
+                        LastFencedState {
+                            valid_until,
+                            ..current
+                        },
+                    )
                 };
                 if let Some(fences) = fences {
                     let fences = match fences {

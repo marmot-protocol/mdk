@@ -118,6 +118,7 @@ impl OpenAttempts {
         if open.is_empty() {
             return;
         }
+        let count = open.len();
         let failed = match app.with_transaction(|| {
             let mut failed = 0_usize;
             for (key, kind) in &open {
@@ -140,13 +141,17 @@ impl OpenAttempts {
             Ok(failed) => failed,
             Err(error) => {
                 log_failure("refund_open_attempt", error);
-                open.len()
+                let mut guard = self.lock();
+                for (key, kind) in open {
+                    guard.entry(key).or_insert(kind);
+                }
+                count
             }
         };
         tracing::debug!(
             target: TARGET,
             method = "refund_open_attempts",
-            refunded = open.len() - failed,
+            refunded = count - failed,
             failed,
             "recovery runner stopped with attempts open; refunded them"
         );

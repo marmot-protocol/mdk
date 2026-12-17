@@ -641,22 +641,6 @@ impl SharedConnection {
         self.inner.serial
     }
 
-    /// Monotonic counter bumped whenever `record_recovery_relay_caps` rearms a
-    /// broken unit or clears `saturated_second` on this connection.
-    pub(crate) fn recovery_caps_fence_revision(&self) -> u64 {
-        self.inner
-            .recovery_caps_fence_revision
-            .load(Ordering::Acquire)
-    }
-
-    /// Record that a relay-caps update rearmed a broken unit or cleared a
-    /// unit's `saturated_second`.
-    pub(crate) fn note_recovery_caps_fence_change(&self) {
-        self.inner
-            .recovery_caps_fence_revision
-            .fetch_add(1, Ordering::Release);
-    }
-
     /// See [`CloseableConnection::set_hooks`].
     pub(crate) fn set_hooks(&self, hooks: ConnectionHooks) -> StorageResult<()> {
         self.inner.connection.set_hooks(hooks)
@@ -759,10 +743,6 @@ struct SharedConnectionInner {
     /// `mls_write_generation` / `past_peel_context_generation` avoid querying
     /// `cgka_openmls_write_epoch` when no other connection has committed.
     openmls_foreign_epoch_cache: Mutex<Option<(i64, u64)>>,
-    /// Bumped whenever `record_recovery_relay_caps` rearms a broken unit or
-    /// clears `saturated_second`, so `begin_turn` can skip full-account
-    /// `live_fences()` rescans on no-op caps writes (mdk#4446).
-    recovery_caps_fence_revision: AtomicU64,
     /// A WAL truncate after a compaction or page reclaim found a reader on
     /// another connection and did not finish. Only changed with this
     /// connection locked, by the attempt it describes.
@@ -842,7 +822,6 @@ impl SharedConnection {
                 openmls_global_invalidations: AtomicU64::new(0),
                 openmls_group_writes: Mutex::new(HashMap::new()),
                 openmls_foreign_epoch_cache: Mutex::new(None),
-                recovery_caps_fence_revision: AtomicU64::new(0),
                 wal_truncate_pending: AtomicBool::new(false),
                 serial: NEXT_CONNECTION_SERIAL.fetch_add(1, Ordering::Relaxed),
                 #[cfg(any(test, feature = "test-support"))]
