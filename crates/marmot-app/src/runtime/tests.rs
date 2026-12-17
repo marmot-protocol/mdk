@@ -5333,10 +5333,17 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
     use crate::client::upload_cleanup_tests::{EndpointReplies, UploadGate, gated_upload_endpoint};
     let dir = tempfile::tempdir().expect("tempdir");
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let gate = Arc::new(UploadGate::default());
+    let (upload_url, _puts, server) =
+        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise()
+        crate::MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![upload_url.clone()],
+                ..crate::MarmotDeployment::neutral()
+            })
             .with_allow_loopback_blob_endpoints(true)
             .with_device_groups(false),
     )
@@ -5352,10 +5359,6 @@ async fn staged_upload_wakes_attachment_pass_without_watchdog_missed_wake() {
         .operation
         .expect("eligible fixture members");
     drop(client);
-
-    let gate = Arc::new(UploadGate::default());
-    let (upload_url, _puts, server) =
-        gated_upload_endpoint(Some(gate.clone()), EndpointReplies::default()).await;
 
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.accounts().reconcile().await.expect("alice starts");

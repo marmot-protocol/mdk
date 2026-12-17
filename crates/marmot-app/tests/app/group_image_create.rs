@@ -150,7 +150,12 @@ async fn run_measurement_matrix() {
     AccountHome::open(dir.path())
         .create_account(BENCH_ACCOUNT)
         .unwrap();
-    let config = MarmotAppConfig::white_noise()
+    let config = MarmotAppConfig::default()
+        .with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            group_image_endpoint: Some(blossom.url.clone()),
+            ..marmot_app::MarmotDeployment::neutral()
+        })
         .with_allow_loopback_blob_endpoints(true)
         .with_allow_loopback_relay_endpoints(true)
         .with_open_ranking_provider(None, Vec::new());

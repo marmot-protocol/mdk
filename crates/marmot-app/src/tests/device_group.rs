@@ -39,8 +39,18 @@ pub(super) use removal::{
     commit_removal_decided_elsewhere, converge_device_group, found_chat_without_account_devices,
 };
 
+/// Neutral deployment with a loopback placeholder media endpoint so `create_group`
+/// installs `marmot.encrypted-media.v2` (letting tests call `use_blossom`) without
+/// referencing live White Noise Blossom endpoints.
+pub(super) fn loopback_media_deployment() -> MarmotDeployment {
+    MarmotDeployment {
+        new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+        ..MarmotDeployment::neutral()
+    }
+}
+
 fn device_group_app_at(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
-    device_group_app_on(dir, relay, MarmotDeployment::white_noise())
+    device_group_app_on(dir, relay, loopback_media_deployment())
 }
 
 fn device_group_app_on(
@@ -52,7 +62,7 @@ fn device_group_app_on(
 }
 
 fn device_group_config(deployment: MarmotDeployment) -> MarmotAppConfig {
-    MarmotAppConfig::white_noise()
+    MarmotAppConfig::default()
         .with_deployment(deployment)
         .with_dev_settlement_quiescence_ms(0)
         .with_dev_scheduled_convergence_delay_ms(0)
@@ -139,7 +149,7 @@ pub(super) struct Devices {
 }
 
 pub(super) fn phone_and_laptop() -> impl std::future::Future<Output = Devices> {
-    boxed(|| phone_and_laptop_on(MarmotDeployment::white_noise()))
+    boxed(|| phone_and_laptop_on(loopback_media_deployment()))
 }
 
 /// [`phone_and_laptop`] under `deployment`, on the default suites: the link
@@ -1555,7 +1565,7 @@ async fn an_ordinary_opener_of_a_device_group_root_is_refused() {
     // The laptop's root holds no device group yet: it opens as before.
     ordinary(&_dirs[1]).client("alice").await.unwrap();
 
-    let phone = device_group_app_on(&_dirs[0], fresh.clone(), MarmotDeployment::white_noise())
+    let phone = device_group_app_on(&_dirs[0], fresh.clone(), MarmotDeployment::neutral())
         .client("alice")
         .await
         .unwrap();
@@ -3039,7 +3049,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     let frozen_phone_app = MarmotApp::with_relay_and_config(
         &phone_root,
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_device_groups(true)
@@ -3078,7 +3088,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     let frozen_laptop_app = MarmotApp::with_relay_and_config(
         &laptop_root,
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_device_groups(true)
@@ -3362,7 +3372,7 @@ async fn create_device_group_refuses_unsupported_ciphersuite_without_creating_ro
         laptop: _,
         mut link,
     } = phone_and_laptop_with(
-        device_group_config(MarmotDeployment::white_noise())
+        device_group_config(MarmotDeployment::neutral())
             .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
         DEFAULT_CIPHERSUITE_ID,
     )
@@ -3406,7 +3416,7 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         .unwrap();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let cfg = MarmotAppConfig::white_noise()
+    let cfg = MarmotAppConfig::default()
         .with_dev_settlement_quiescence_ms(0)
         .with_dev_scheduled_convergence_delay_ms(0)
         .with_device_groups(true)
@@ -3696,7 +3706,7 @@ async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery()
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let fetcher = Arc::new(LimitAndCompletionDirectoryFetcher::new(relay.clone()));
-    let cfg = MarmotAppConfig::white_noise()
+    let cfg = MarmotAppConfig::default()
         .with_dev_settlement_quiescence_ms(0)
         .with_dev_scheduled_convergence_delay_ms(0)
         .with_device_groups(true)

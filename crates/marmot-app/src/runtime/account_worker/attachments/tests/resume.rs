@@ -27,7 +27,7 @@ async fn client_at_with_mode(
     if create {
         AccountHome::open(dir).create_account("alice").unwrap();
     }
-    let mut deployment = crate::MarmotDeployment::white_noise();
+    let mut deployment = crate::MarmotDeployment::neutral();
     if let Some((base, _)) = reference
         .locators
         .first()
@@ -43,7 +43,7 @@ async fn client_at_with_mode(
             allow_loopback_blob_endpoints: true,
             attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
             deployment,
-            ..MarmotAppConfig::white_noise()
+            ..MarmotAppConfig::default()
         },
     )
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));

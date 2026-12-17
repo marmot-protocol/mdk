@@ -188,11 +188,16 @@ mod tests {
         }));
         relay.run().await.unwrap();
         let url = relay.url().await.to_string();
+        let (server, upload_task) = upload_sink().await;
         let root = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relays_and_config(
             root.path(),
             vec![url.clone()],
-            marmot_app::MarmotAppConfig::white_noise()
+            marmot_app::MarmotAppConfig::default()
+                .with_deployment(marmot_app::MarmotDeployment {
+                    new_group_media_endpoints: vec![server.clone()],
+                    ..marmot_app::MarmotDeployment::neutral()
+                })
                 .with_allow_loopback_relay_endpoints(true)
                 .with_allow_loopback_blob_endpoints(true)
                 .with_open_ranking_provider(None, Vec::new()),
@@ -221,7 +226,6 @@ mod tests {
             .unwrap()
             .group_id_hex
             .expect("selected members create a group");
-        let (server, upload_task) = upload_sink().await;
         let uploaded = kit
             .upload_media(
                 account.clone(),

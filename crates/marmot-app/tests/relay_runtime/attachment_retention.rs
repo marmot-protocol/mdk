@@ -9,13 +9,18 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
         let home = AccountHome::open(dir.path());
         home.create_account("alice").unwrap();
         let bob_id = home.create_account("bob").unwrap().account_id_hex;
+        let blossom = mock_blossom().await;
         let (_relay, app, url) = mock_app_with(&dir, |config| {
-            config.with_attachment_acquisition_mode(
-                marmot_app::AttachmentAcquisitionMode::HostManaged,
-            )
+            config
+                .with_deployment(marmot_app::MarmotDeployment {
+                    new_group_media_endpoints: vec![blossom.url.clone()],
+                    ..marmot_app::MarmotDeployment::neutral()
+                })
+                .with_attachment_acquisition_mode(
+                    marmot_app::AttachmentAcquisitionMode::HostManaged,
+                )
         })
         .await;
-        let blossom = mock_blossom().await;
         let mut bob = app.client("bob").await.unwrap();
         bob.publish_key_package().await.unwrap();
         let mut alice = app.client("alice").await.unwrap();
@@ -153,7 +158,7 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
         let reopened = MarmotApp::with_relay_and_config(
             dir.path(),
             url,
-            MarmotAppConfig::white_noise()
+            MarmotAppConfig::default()
                 .with_allow_loopback_relay_endpoints(true)
                 .with_allow_loopback_blob_endpoints(true),
         );
@@ -298,7 +303,7 @@ fn outgoing_retained_subprocess_probe() {
     let app = MarmotApp::with_relay_and_config(
         probe["root"].as_str().unwrap(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise(),
+        MarmotAppConfig::default(),
     );
     let runtime = MarmotAppRuntime::new(app);
     let group = GroupId::new(hex::decode(probe["group"].as_str().unwrap()).unwrap());
