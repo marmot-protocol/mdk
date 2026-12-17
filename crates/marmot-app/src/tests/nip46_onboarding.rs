@@ -850,6 +850,47 @@ async fn nip46_onboarding_cancel_and_recover_teardown_session_and_allow_reentry(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nip46_onboarding_preserves_a_racing_public_login() {
+    let peer = BunkerPeer::new().await;
+    let id = peer.user.public_key().to_hex();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(WriteFaultSecretStore {
+        inner: LocalFileSecretStore::new(dir.path()),
+        fail_nip46_writes: AtomicBool::new(false),
+    });
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let relay = Arc::new(OnboardingMockRelay::default());
+    let app = open_onboarding_app(dir.path(), home.clone(), relay.clone());
+    let runtime = app.runtime();
+
+    let ready = peer.ready_session(&app).await;
+    store.fail_nip46_writes.store(true, Ordering::SeqCst);
+    let writer = home.clone();
+    let public_key = id.clone();
+    *runtime
+        .shared_services()
+        .after_external_setup_lookup
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        writer.add_public_account(&public_key).unwrap();
+    }));
+    let result = runtime
+        .begin_nip46_onboarding(ready, onboarding_options())
+        .await;
+    let tracked = home.account(&id).expect("public login owns this account");
+    assert!(!tracked.external_signing && !tracked.local_signing);
+    assert!(home.account_setup_state(&id).unwrap().is_none());
+    assert!(home.account_onboarding(&id).unwrap().is_none());
+    assert!(!app.has_external_signer(&id));
+    assert!(matches!(
+        result,
+        Err(AppError::AccountHome(AccountHomeError::AccountExists(_)))
+    ));
+    runtime.shutdown_and_close().await.unwrap();
+    peer.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_failure() {
     let peer = BunkerPeer::new().await;
     let id = peer.user.public_key().to_hex();

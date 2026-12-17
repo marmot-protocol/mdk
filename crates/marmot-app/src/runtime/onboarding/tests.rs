@@ -515,6 +515,63 @@ async fn onboarding_legacy_import_rejects_before_reactivating_the_identity() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_external_signer_adoption_keeps_the_owner_account() {
+    for tracked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path(), Arc::new(Network::default()));
+        let manager = runtime.accounts();
+        let home = manager.app.account_home();
+        let keys = nostr::prelude::Keys::generate();
+        let id = keys.public_key().to_hex();
+        let before = tracked.then(|| home.add_public_account(&id).unwrap());
+        let signer = BlockingSigner {
+            keys,
+            block: Arc::new(AtomicBool::new(false)),
+            started: Arc::new(Notify::new()),
+        };
+
+        // Without a competing writer, the failed login owns the rollback.
+        assert!(matches!(
+            runtime
+                .login_external_signer(&id, signer.clone(), AccountSetupRequest::default())
+                .await,
+            Err(AppError::MissingDefaultRelays)
+        ));
+        assert_eq!(home.account(&id).ok(), before);
+
+        // A separate account-home write wins after the next login's lookup.
+        let writer = home.clone();
+        let account_id = id.clone();
+        *manager.shared.after_external_setup_lookup.lock().unwrap() = Some(Box::new(move || {
+            let account = writer.add_external_signer_account(&account_id).unwrap();
+            writer
+                .begin_account_setup_with(
+                    &account,
+                    false,
+                    AccountSetupKind::ExternalSigner,
+                    AccountSetupPhase::LocalStateCreated,
+                )
+                .unwrap();
+        }));
+
+        assert!(matches!(
+            runtime
+                .login_external_signer(&id, signer, AccountSetupRequest::default())
+                .await,
+            Err(AppError::MissingDefaultRelays)
+        ));
+        runtime.shutdown_and_close().await.unwrap();
+
+        let reopened = AccountHome::open(dir.path());
+        assert!(reopened.account(&id).unwrap().external_signing);
+        let setup = reopened.account_setup_state(&id).unwrap().unwrap();
+        assert_eq!(setup.account_id_hex, id);
+        assert_eq!(setup.kind, AccountSetupKind::ExternalSigner);
+        assert_eq!(setup.phase, AccountSetupPhase::LocalStateCreated);
+    }
+}
+
 /// An account its device group unlinked comes back only through a wipe and
 /// a new link (D67). Importing its key, logging in, an external-signer login
 /// and both onboarding starts refuse it as unlinked, before anything else:

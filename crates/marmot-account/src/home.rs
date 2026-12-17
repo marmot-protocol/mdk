@@ -197,6 +197,22 @@ pub struct AccountSummary {
     pub unlinked: bool,
 }
 
+enum ExternalWrite<'a> {
+    Login,
+    Onboarding(Option<&'a AccountSummary>),
+}
+
+/// The account record change made by one external-signer setup attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalSetupOrigin {
+    /// The mutation created a new external-signing account record.
+    Created,
+    /// The mutation enabled external signing on a tracked account.
+    Promoted,
+    /// The account already supported external signing and was not changed.
+    Existing,
+}
+
 /// Nonsecret, versioned metadata for an account's remote-signing session.
 /// The communication key is stored separately through [`AccountSecretStore`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1242,6 +1258,34 @@ impl AccountHome {
         &self,
         public_key: &str,
     ) -> AccountHomeResult<AccountSummary> {
+        self.add_external_signer_account_with_origin(public_key)
+            .map(|(account, _)| account)
+    }
+
+    /// Create, promote, or adopt an external signer account. The origin describes
+    /// what this call changed under the account-home mutation lock.
+    pub fn add_external_signer_account_with_origin(
+        &self,
+        public_key: &str,
+    ) -> AccountHomeResult<(AccountSummary, ExternalSetupOrigin)> {
+        self.write_external_signer_account(public_key, ExternalWrite::Login)
+    }
+
+    /// Reject changes to the account since interactive setup checked it.
+    /// Write the journal before publishing the new account record.
+    pub fn prepare_external_signer_for_onboarding(
+        &self,
+        public_key: &str,
+        expected: Option<&AccountSummary>,
+    ) -> AccountHomeResult<(AccountSummary, ExternalSetupOrigin)> {
+        self.write_external_signer_account(public_key, ExternalWrite::Onboarding(expected))
+    }
+
+    fn write_external_signer_account(
+        &self,
+        public_key: &str,
+        mode: ExternalWrite<'_>,
+    ) -> AccountHomeResult<(AccountSummary, ExternalSetupOrigin)> {
         let account_id_hex = Self::account_id_for_public_key(public_key)?;
         let _guard = self
             .mutation_lock
@@ -1250,14 +1294,23 @@ impl AccountHome {
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account_id_hex).exists() {
             let mut account = self.account(&account_id_hex)?;
+            if let ExternalWrite::Onboarding(expected) = mode
+                && expected != Some(&account)
+            {
+                return Err(AccountHomeError::AccountExists(account_id_hex));
+            }
             if account.local_signing {
                 return Err(AccountHomeError::AccountExists(account_id_hex));
             }
-            if !account.external_signing {
-                account.external_signing = true;
-                self.write_account_record(&account)?;
+            if account.external_signing {
+                return Ok((account, ExternalSetupOrigin::Existing));
             }
-            return Ok(account);
+            account.external_signing = true;
+            self.write_account_record(&account)?;
+            return Ok((account, ExternalSetupOrigin::Promoted));
+        }
+        if let ExternalWrite::Onboarding(Some(_)) = mode {
+            return Err(AccountHomeError::UnknownAccount(account_id_hex));
         }
         let account = AccountSummary {
             label: account_id_hex.clone(),
@@ -1267,15 +1320,37 @@ impl AccountHome {
             signed_out: false,
             unlinked: false,
         };
-        self.write_account_record(&account)?;
-        Ok(account)
+        let mut wrote_journal = false;
+        if let ExternalWrite::Onboarding(None) = mode {
+            if let Some(state) = self.raw_account_setup_state(&account.label)? {
+                if state.account_id_hex != account.account_id_hex
+                    || state.kind != AccountSetupKind::InteractiveIdentity
+                    || state.phase != AccountSetupPhase::LocalStateCreated
+                    || state.reused_account_id_credential
+                {
+                    return Err(AccountHomeError::AccountExists(account.label));
+                }
+            } else {
+                self.begin_account_setup_locked(
+                    &account,
+                    false,
+                    AccountSetupKind::InteractiveIdentity,
+                    AccountSetupPhase::LocalStateCreated,
+                )?;
+                wrote_journal = true;
+            }
+        }
+        if let Err(error) = self.write_account_record(&account) {
+            if wrote_journal {
+                fs::remove_file(self.account_setup_state_path(&account.label))?;
+            }
+            return Err(error);
+        }
+        Ok((account, ExternalSetupOrigin::Created))
     }
 
-    /// Undo the `external_signing` promotion that [`Self::add_external_signer_account`]
-    /// applies to a pre-existing public/tracked account, so a failed external-signer
-    /// setup restores that account to its prior tracked state instead of leaving it
-    /// half-configured. A no-op for local accounts, and for accounts that were
-    /// already external (nothing was promoted).
+    /// Restore a promoted account to its prior tracked state. Setup rollback
+    /// must call this only for an attempt that received [`ExternalSetupOrigin::Promoted`].
     pub fn revert_external_signer_upgrade(&self, account_ref: &str) -> AccountHomeResult<()> {
         let _guard = self
             .mutation_lock
