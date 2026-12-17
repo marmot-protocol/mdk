@@ -1,0 +1,17 @@
+{
+  "GroupStateRevalidated": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "epoch": 1,
+    "revalidated_commit_id": [
+      187,
+      187,
+      187,
+      187
+    ]
+  }
+}

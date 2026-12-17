@@ -1,0 +1,51 @@
+{
+  "account_id": [
+    97,
+    108,
+    105,
+    99,
+    101
+  ],
+  "message": {
+    "id": [
+      187,
+      187,
+      187,
+      187
+    ],
+    "payload": [
+      1,
+      2,
+      3
+    ],
+    "timestamp": 1717171717,
+    "causal_deps": [],
+    "source": "nostr",
+    "envelope": {
+      "Welcome": {
+        "recipient": [
+          97,
+          108,
+          105,
+          99,
+          101
+        ]
+      }
+    }
+  },
+  "target": {
+    "Inbox": {
+      "recipient": [
+        97,
+        108,
+        105,
+        99,
+        101
+      ],
+      "endpoints": [
+        "wss://inbox.example"
+      ]
+    }
+  },
+  "required_acks": 1
+}

@@ -1,0 +1,17 @@
+{
+  "TransportObjectResourceRefused": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "message_id": [
+      187,
+      187,
+      187,
+      187
+    ],
+    "resource": "TransportDeferredResidenceBudget"
+  }
+}
