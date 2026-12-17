@@ -472,6 +472,9 @@ jobs:
           umask 077
           mkdir -p target/public-app-catchup-evidence
           git rev-parse HEAD > target/public-app-catchup-evidence/source-commit.txt
+          # The scorecard records this checked-out revision, which can differ
+          # from the workflow-trigger revision in GITHUB_SHA (mdk#4335).
+          echo "MDK_SCORECARD_SOURCE_COMMIT=$(cat target/public-app-catchup-evidence/source-commit.txt)" >> "$GITHUB_ENV"
           rustc --version > target/public-app-catchup-evidence/rust-version.txt
 
       - name: Build public recovery tests with production policy

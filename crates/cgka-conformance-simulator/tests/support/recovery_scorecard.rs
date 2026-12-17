@@ -1069,6 +1069,25 @@ fn print_table(report: &Value) {
     }
 }
 
+/// The checked-out source revision for `workload.source_commit`.
+///
+/// The recovery job resolves the checkout with `git rev-parse HEAD`, writes it
+/// to `source-commit.txt`, and passes that same SHA through
+/// `MDK_SCORECARD_SOURCE_COMMIT`. `GITHUB_SHA` is deliberately not a fallback:
+/// in a reusable workflow it identifies the triggering workflow revision,
+/// which can differ from the checked-out source (mdk#4335). Returns `None`
+/// when the dedicated variable is unset or blank, so the JSON field stays
+/// `null` instead of naming the wrong revision.
+fn scorecard_source_commit_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get("MDK_SCORECARD_SOURCE_COMMIT")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn scorecard_source_commit() -> Option<String> {
+    scorecard_source_commit_from(|name| std::env::var(name).ok())
+}
+
 pub(super) async fn run() {
     // Opt-in tracing for the in-process subject, for example
     // `MDK_SCORECARD_TRACE=marmot_app::relay_plane=warn`. Other participants
@@ -1099,7 +1118,7 @@ pub(super) async fn run() {
             json!("bob in the coordinator process; relay and others in their own processes");
         report["workload"]["relays"] =
             json!("two endpoints of one relay process over one retained store");
-        report["workload"]["source_commit"] = json!(std::env::var("GITHUB_SHA").ok());
+        report["workload"]["source_commit"] = json!(scorecard_source_commit());
         report["workload"]["history_owner"] =
             json!("recovery runner; the adapter has no native backward pager");
         let (before, after) = (
@@ -1202,6 +1221,41 @@ pub(super) async fn run() {
             "the download split must classify every EVENT copy the endpoint sent: {split}"
         );
     }
+}
+
+#[test]
+fn the_scorecard_source_commit_uses_the_checkout_sha_not_the_workflow_sha() {
+    // mdk#4335: in a reusable RC run the caller/workflow revision
+    // (`GITHUB_SHA`) differs from the checked-out source revision. The
+    // scorecard must record the latter (passed through the dedicated
+    // variable by the provenance step), never fall back to `GITHUB_SHA`.
+    let env = [
+        (
+            "MDK_SCORECARD_SOURCE_COMMIT",
+            "bc6c683d972e7d3911340e14bf926d933f1a05bc",
+        ),
+        ("GITHUB_SHA", "3baec818f1279354ac4165f7d089ff12b1876520"),
+    ];
+    let lookup = |name: &str| {
+        env.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_owned())
+    };
+    assert_eq!(
+        scorecard_source_commit_from(lookup),
+        Some("bc6c683d972e7d3911340e14bf926d933f1a05bc".to_owned())
+    );
+
+    // Without the dedicated variable the field stays unset, even when
+    // `GITHUB_SHA` is present.
+    let workflow_only = |name: &str| {
+        (name == "GITHUB_SHA").then(|| "3baec818f1279354ac4165f7d089ff12b1876520".to_owned())
+    };
+    assert_eq!(scorecard_source_commit_from(workflow_only), None);
+
+    // A blank dedicated value is unknown source, not a revision.
+    let blank = |name: &str| (name == "MDK_SCORECARD_SOURCE_COMMIT").then(|| "  ".to_owned());
+    assert_eq!(scorecard_source_commit_from(blank), None);
 }
 
 #[test]
