@@ -2,6 +2,7 @@
 """Check every pairing lemma and thirteen falsifications from twelve model mutations."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import hashlib
 import json
@@ -310,6 +311,8 @@ def main():
     parser.add_argument("--tamarin", default=os.environ.get("TAMARIN", "tamarin-prover"))
     parser.add_argument("--timeout-seconds", type=int, default=900)
     parser.add_argument("--control-timeout-seconds", type=int, default=360)
+    parser.add_argument("--control-jobs", type=int, choices=range(1, 5), default=2,
+                        help="maximum concurrent controls (default: 2, serial: 1)")
     args = parser.parse_args()
     if min(args.timeout_seconds, args.control_timeout_seconds) <= 0:
         parser.error("timeouts must be positive")
@@ -363,23 +366,27 @@ def main():
         ),
     )
     selected_mutations = mutations(source)
+
+    def run_control(control):
+        label, mutant, lemma = control
+        folder = output / label
+        folder.mkdir()
+        variant = folder / "device_pairing_v1.spthy"
+        variant.write_text(mutant)
+        return label, check(
+            args.tamarin,
+            variant,
+            folder,
+            lemma,
+            {lemma: "falsified"},
+            args.control_timeout_seconds,
+        )
+
     if results["baseline"]["passed"]:
-        for label, mutant, lemma in selected_mutations:
-            folder = output / label
-            folder.mkdir()
-            variant = folder / "device_pairing_v1.spthy"
-            variant.write_text(mutant)
-            record(
-                label,
-                check(
-                    args.tamarin,
-                    variant,
-                    folder,
-                    lemma,
-                    {lemma: "falsified"},
-                    args.control_timeout_seconds,
-                ),
-            )
+        # map preserves inventory order even when the provers finish out of order.
+        with ThreadPoolExecutor(max_workers=args.control_jobs) as pool:
+            for label, result in pool.map(run_control, selected_mutations):
+                record(label, result)
     passed = (
         len(results) == 1 + len(selected_mutations)
         and all(result["passed"] for result in results.values())

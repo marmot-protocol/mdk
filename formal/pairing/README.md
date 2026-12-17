@@ -152,7 +152,10 @@ formal CI job. To select only the pairing theory and controls, run
 `python3 formal/pairing/verify_pairing.py --out target/formal-pairing`.
 
 The gate verifies every declared lemma on the baseline theory in one prover run,
-then requires the named falsification for each control below. It keeps
+then requires the named falsification for each control below. Two controls run
+at a time by default. Set `--control-jobs` to 1 for a serial comparison or up
+to 4 on larger hosts. Each budget starts when its worker runs the check.
+The report follows inventory order regardless of completion order. The gate keeps
 the original source untouched and writes synthetic mutant theories, prover
 logs, command/timing/hash receipts and a report in a fresh timestamped output
 directory. Compact named outcomes and hashes are also printed in the job log;
