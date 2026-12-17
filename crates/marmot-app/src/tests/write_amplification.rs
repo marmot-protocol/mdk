@@ -1,7 +1,6 @@
 //! Outer-layer SQLite commit-batching and zero-probe-rollback regression tests (#4414 Phase 1b).
 
 use super::*;
-use nostr_relay_builder::MockRelay;
 #[cfg(feature = "test-policy-overrides")]
 use std::sync::Mutex;
 
@@ -149,7 +148,7 @@ fn detach_traces(client: &AppClient, app: &MarmotApp, label: &str) {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
-    let relay = MockRelay::run().await.expect("relay");
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
     let dir_a = tempfile::tempdir().expect("dir a");
@@ -350,7 +349,7 @@ async fn phase1b_outer_sqlite_commit_budgets_and_zero_probe_rollbacks() {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename() {
-    let relay = MockRelay::run().await.expect("relay");
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
     let dir_a = tempfile::tempdir().expect("dir a");
@@ -616,7 +615,7 @@ async fn batched_projection_rollback_restores_group_mirror_for_join_and_rename()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_dirty_group_save_does_not_deadlock_with_prune_commit_reader() {
-    let relay = MockRelay::run().await.expect("relay");
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir_a = tempfile::tempdir().expect("dir a");
     AccountHome::open(dir_a.path())
@@ -682,7 +681,7 @@ async fn batched_dirty_group_save_does_not_deadlock_with_prune_commit_reader() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_group_batch_with_pq_seed_kind_still_runs_peer_pq_key_scan() {
-    let relay = MockRelay::run().await.expect("relay");
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir_a = tempfile::tempdir().expect("dir a");
     let dir_b = tempfile::tempdir().expect("dir b");

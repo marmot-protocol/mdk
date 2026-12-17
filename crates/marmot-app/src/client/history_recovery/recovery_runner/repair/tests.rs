@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use nostr_relay_builder::prelude::{BoxedFuture, Filter as RelayFilter, PolicyResult, QueryPolicy};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use futures::future::BoxFuture;
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+use nostr_sdk::prelude::{Filter, MachineReadablePrefix};
 use storage_sqlite::{
     RecoveryCoverageProof, RecoveryCoverageRange, RecoveryCoverageSlice, RecoveryStagedSlice,
     RecoveryUnitOutcome, RecoveryUnitState, SqliteAppStorage, TransportReconciliationRoute,
@@ -41,23 +42,26 @@ struct Sweeps {
 impl QueryPolicy for Sweeps {
     fn admit_query<'a>(
         &'a self,
-        query: &'a RelayFilter,
+        query: &'a mut Filter,
         _addr: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
             if query.until.is_none() || query.ids.is_some() {
-                return PolicyResult::Accept;
+                return QueryPolicyResult::Accept;
             }
             if self.refuse_first {
                 if self.held.fetch_add(1, Ordering::SeqCst) > 0 {
-                    return PolicyResult::Accept;
+                    return QueryPolicyResult::Accept;
                 }
                 let released = self.release.notified();
                 tokio::pin!(released);
                 released.as_mut().enable();
                 self.reached.notify_one();
                 released.await;
-                return PolicyResult::Reject("restricted: held for the test".to_owned());
+                return QueryPolicyResult::reject(
+                    MachineReadablePrefix::Error,
+                    "restricted: held for the test",
+                );
             }
             if self.hold {
                 self.held.fetch_add(1, Ordering::SeqCst);
@@ -67,7 +71,7 @@ impl QueryPolicy for Sweeps {
                 self.reached.notify_one();
                 released.await;
             }
-            PolicyResult::Accept
+            QueryPolicyResult::Accept
         })
     }
 }
@@ -83,7 +87,9 @@ async fn client(
     SqliteAppStorage,
     TransportReconciliationRoute,
 ) {
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(sweeps.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(sweeps.clone())
+        .build();
     relay.run().await.unwrap();
     let (dir, client, storage, route) = client_on(relay.url().await.to_string()).await;
     (dir, relay, client, storage, route)
@@ -477,8 +483,7 @@ fn unadmitted(route: &TransportReconciliationRoute, at: u64) -> cgka_traits::Tra
 /// the relay unreachable, and the next serves nothing while it cools down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repair_the_runner_cannot_serve_is_coverage_unproven() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let sockets = RelaySockets::forward(&relay).await;
     let (_dir, mut client, _, _) = client_on(sockets.url.clone()).await;
     sockets.close().await;

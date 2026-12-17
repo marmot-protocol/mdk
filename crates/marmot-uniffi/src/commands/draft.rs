@@ -81,7 +81,7 @@ fn canonical_group_id_hex(value: &str) -> Result<String, MarmotKitError> {
 mod tests {
     use cgka_traits::TransportEndpoint;
     use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
 

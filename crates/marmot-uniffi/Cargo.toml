@@ -44,7 +44,7 @@ marmot-app = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }
 keyring-core.workspace = true
-nostr-relay-builder.workspace = true
+nostr-sdk.workspace = true
 futures.workspace = true
 libc.workspace = true
 tracing-subscriber.workspace = true

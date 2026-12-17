@@ -4,8 +4,9 @@
 
 use cgka_traits::engine::GroupEvent;
 use cgka_traits::storage::MessageStorage;
-use nostr_relay_builder::prelude::{BoxedFuture, Filter as RelayFilter, PolicyResult, QueryPolicy};
-use nostr_relay_builder::{LocalRelay, MockRelay, RelayBuilder};
+use futures::future::BoxFuture;
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
+use nostr_sdk::prelude::Filter;
 use std::sync::Arc;
 use std::time::Duration;
 use storage_sqlite::{
@@ -32,8 +33,8 @@ const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
 
 /// One account on a real relay, its client opened directly.
-async fn direct_client() -> (tempfile::TempDir, MockRelay, crate::MarmotApp, AppClient) {
-    let relay = MockRelay::run().await.unwrap();
+async fn direct_client() -> (tempfile::TempDir, LocalRelay, crate::MarmotApp, AppClient) {
+    let relay = published_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let (dir, app, client) = direct_client_on(url).await;
     (dir, relay, app, client)
@@ -64,9 +65,9 @@ struct HeldSweeps {
 impl QueryPolicy for HeldSweeps {
     fn admit_query<'a>(
         &'a self,
-        query: &'a RelayFilter,
+        query: &'a mut Filter,
         _addr: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
             if query.until.is_some() && query.ids.is_none() {
                 let released = self.release.notified();
@@ -75,7 +76,7 @@ impl QueryPolicy for HeldSweeps {
                 self.reached.notify_one();
                 released.await;
             }
-            PolicyResult::Accept
+            QueryPolicyResult::Accept
         })
     }
 }
@@ -130,7 +131,7 @@ fn passes(client: &AppClient) -> u32 {
 async fn a_refused_inbox_park_stays_quiet_across_recovery_and_reopen() {
     use storage_sqlite::{CopyFloorReason, RecoveryLossCause, RecoveryUnitState};
 
-    let relay = MockRelay::run().await.unwrap();
+    let relay = published_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let endpoint = transport_nostr::canonical_relay(&url);
     let dir = tempfile::tempdir().unwrap();
@@ -1399,7 +1400,9 @@ async fn a_direct_clients_next_event_runs_a_pass_on_delivery_loss() {
 async fn held_client(
     hold: &HeldSweeps,
 ) -> (tempfile::TempDir, LocalRelay, AppClient, SqliteAppStorage) {
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(hold.clone()));
+    let relay = published_relay::app_relay_builder()
+        .query_policy(hold.clone())
+        .build();
     relay.run().await.unwrap();
     let (dir, app, mut client) = direct_client_on(relay.url().await.to_string()).await;
     client
@@ -1697,7 +1700,7 @@ async fn begun_runner(
 /// which takes the breaker's row as written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_runner_turn_records_into_the_accounts_audit() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = published_relay::app_relay().await;
     let dir = tempfile::tempdir().unwrap();
     crate::AccountHome::open(dir.path())
         .create_account("alice")
@@ -2481,8 +2484,7 @@ async fn an_upgraded_accounts_old_loss_converts_before_the_runner_covers_it() {
             .any(|demand| demand.cause == RecoveryCause::QueueLoss)
     };
 
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = published_relay::app_relay().await;
     let dir = tempfile::tempdir().unwrap();
     crate::AccountHome::open(dir.path())
         .create_account("alice")
@@ -2561,8 +2563,7 @@ async fn an_upgraded_accounts_old_loss_converts_before_the_runner_covers_it() {
 /// the account has left, before any visit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_group_is_stalled() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = published_relay::app_relay().await;
     let dir = tempfile::tempdir().unwrap();
     crate::AccountHome::open(dir.path())
         .create_account("alice")
@@ -2830,25 +2831,26 @@ async fn connectivity_restored_wakes_idle_recovery_runner() {
 /// staged rows for retry if the batch-end save fails (mdk#3941).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failure() {
-    use nostr_relay_builder::prelude::{Event as RelayEvent, WritePolicy};
+    use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
+    use nostr_sdk::prelude::Event;
 
     #[derive(Clone, Debug, Default)]
-    struct CaptureWrites(Arc<std::sync::Mutex<Vec<RelayEvent>>>);
+    struct CaptureWrites(Arc<std::sync::Mutex<Vec<Event>>>);
 
     impl WritePolicy for CaptureWrites {
         fn admit_event<'a>(
             &'a self,
-            event: &'a RelayEvent,
+            event: &'a Event,
             _addr: &'a std::net::SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
+        ) -> BoxFuture<'a, WritePolicyResult> {
             self.0.lock().unwrap().push(event.clone());
-            Box::pin(async { PolicyResult::Accept })
+            Box::pin(async { WritePolicyResult::Accept })
         }
     }
 
     let captured = CaptureWrites::default();
     let (_relay, url) = published_relay::relay_publishing_with(
-        RelayBuilder::default().write_policy(captured.clone()),
+        published_relay::app_relay_builder().write_policy(captured.clone()),
         Some(500),
     )
     .await;
@@ -2967,7 +2969,7 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
         .operation
         .expect("eligible fixture members");
     alice.send(&group, b"mixed-after-0").await.unwrap();
-    let raw_events = captured.0.lock().unwrap().clone();
+    let raw_events = std::mem::take(&mut *captured.0.lock().unwrap());
     let AccountRunner {
         runner, mut turns, ..
     } = client.build_recovery_runner().await;
@@ -2978,8 +2980,6 @@ async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failur
         if kind != 445 && kind != 1059 {
             continue;
         }
-        let event: nostr::prelude::Event =
-            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
         if let Some(deliveries) = host.deliveries(&url, event).await {
             mixed_deliveries.extend(deliveries);
         }

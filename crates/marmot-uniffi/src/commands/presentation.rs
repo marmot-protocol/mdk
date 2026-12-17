@@ -54,11 +54,14 @@ mod tests {
     };
     use cgka_traits::TransportEndpoint;
     use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     #[tokio::test]
     async fn presented_peer_and_fallback_survive_native_offline_reopen() {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        relay.run().await.unwrap();
         let relay_url = relay.url().await.to_string();
         let dir = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relays(dir.path(), vec![relay_url.clone()]);

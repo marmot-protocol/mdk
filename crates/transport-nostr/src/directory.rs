@@ -4976,7 +4976,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn signerless_inspection_handles_valid_and_invalid_queries() {
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let fetcher = NostrSdkDirectoryRelayFetcher::standalone();
         let author = nostr::prelude::Keys::generate().public_key().to_hex();

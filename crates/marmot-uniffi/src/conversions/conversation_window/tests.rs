@@ -1,7 +1,7 @@
 use super::*;
 #[tokio::test]
 async fn prepared_cache_keeps_snapshot_metadata_fresh_and_prunes_paged_rows() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     marmot_account::AccountHome::open(dir.path())
         .create_account("alice")

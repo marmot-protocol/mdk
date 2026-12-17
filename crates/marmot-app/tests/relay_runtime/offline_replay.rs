@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Mutex as StdMutex;
 
 use futures::{SinkExt, StreamExt};
-use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions};
+use nostr_memory::MemoryDatabase;
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 
 #[derive(Default)]
@@ -36,18 +37,15 @@ impl OfflineReplayRelay {
     /// clamp. Without one, as some relays and White Noise Android's recovery
     /// qualification fixture do, MDK reads its caps as unknown.
     async fn start(information: bool) -> Self {
-        let upstream = LocalRelay::new(
-            RelayBuilder::default()
-                .database(MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                    events: true,
-                    max_events: Some(8_192),
-                }))
-                .default_filter_limit(100_000)
-                .rate_limit(nostr_relay_builder::builder::RateLimit {
-                    notes_per_minute: 10_000,
-                    ..Default::default()
-                }),
-        );
+        let upstream = LocalRelay::builder()
+            .database(MemoryDatabase::bounded(NonZeroUsize::new(8_192).unwrap()))
+            .max_filter_limit(100_000)
+            .max_event_size(2 * 1024 * 1024)
+            .rate_limit(nostr_sdk::local_relay::RateLimit {
+                notes_per_minute: 10_000,
+                ..Default::default()
+            })
+            .build();
         upstream.run().await.unwrap();
         let upstream_url = upstream.url().await.to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

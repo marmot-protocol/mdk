@@ -7,7 +7,8 @@ use marmot_app::{
     AppError, AppMessageQuery, MarmotApp, MarmotAppConfig, MarmotAppEvent,
     RuntimeTimelineMessagesSubscription, TimelineMessageQuery, TimelinePage,
 };
-use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, RelayBuilder};
+use nostr_memory::MemoryDatabase;
+use std::num::NonZeroUsize;
 
 use crate::limited_relay;
 
@@ -175,10 +176,8 @@ async fn members_share_real_activity_targets_and_reactions_after_reopen() {
 async fn scoped_reactions_after_reopen() {
     storage_sqlite::relax_storage_for_test_process();
     let (_relay, url) = limited_relay::relay_publishing_with(
-        RelayBuilder::default().database(MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(256),
-        })),
+        limited_relay::app_relay_builder()
+            .database(MemoryDatabase::bounded(NonZeroUsize::new(256).unwrap())),
         Some(500),
     )
     .await;

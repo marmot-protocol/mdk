@@ -340,7 +340,7 @@ async fn notification_lag_reaches_the_receive_boundary_and_survives_receiver_rep
 /// backoff, where commands fail with `transport_closed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sdk_account_worker_reopens_after_notification_consumer_exit() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let alice = marmot_account::AccountHome::open(dir.path())
@@ -406,7 +406,7 @@ async fn sdk_account_worker_reopens_after_notification_consumer_exit() {
 /// REQs, and commands keep being served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sdk_account_worker_keeps_serving_through_notification_lag() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let alice = marmot_account::AccountHome::open(dir.path())
@@ -499,7 +499,7 @@ async fn sdk_account_worker_keeps_serving_through_notification_lag() {
 /// account that has one stays bounded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn notification_lag_with_a_legacy_retained_route_stays_bounded() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let alice = marmot_account::AccountHome::open(dir.path())
@@ -579,7 +579,7 @@ async fn notification_lag_with_a_legacy_retained_route_stays_bounded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn liveness_cache_failure() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let app = crate::MarmotApp::with_relay_and_config(
@@ -631,8 +631,8 @@ async fn liveness_cache_failure() {
 async fn late_activation_liveness() {
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
-    let receive = nostr_relay_builder::MockRelay::run().await.unwrap();
-    let writer = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let receive = crate::tests::limited_relay::app_relay().await;
+    let writer = crate::tests::limited_relay::app_relay().await;
     let receive_url = receive.url().await.to_string();
     let writer_url = writer.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
@@ -727,9 +727,9 @@ async fn late_activation_liveness() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn liveness_manual_lifetime() {
-    let receive = nostr_relay_builder::MockRelay::run().await.unwrap();
-    let manual = nostr_relay_builder::MockRelay::run().await.unwrap();
-    let unconfigured = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let receive = crate::tests::limited_relay::app_relay().await;
+    let manual = crate::tests::limited_relay::app_relay().await;
+    let unconfigured = crate::tests::limited_relay::app_relay().await;
     let receive_url = receive.url().await.to_string();
     let manual_url = manual.url().await.to_string();
     let unconfigured_url = unconfigured.url().await.to_string();
@@ -874,8 +874,8 @@ async fn liveness_socket_watch() {
         .unwrap_or_else(|error| panic!("expected {status:?}, last snapshot {rows:?}: {error}"))
     }
 
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
-    // MockRelay's shutdown notification can miss a busy connection handler.
+    let relay = crate::tests::limited_relay::app_relay().await;
+    // LocalRelay's shutdown notification can miss a busy connection handler.
     // Own the TCP streams so this test closes every socket deterministically.
     let upstream = relay.url().await.to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1122,7 +1122,7 @@ async fn relay_health_changed_follows_lists_not_liveness() {
         }
     }
 
-    let receive = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let receive = crate::tests::limited_relay::app_relay().await;
     let receive_url = receive.url().await.to_string();
     // A port nothing listens on: this relay's socket only ever fails.
     let dead_url = {
@@ -1346,7 +1346,7 @@ async fn welcome_and_pairing_publishes_never_send_nip42_auth() {
     use nostr::event::FinalizeEvent as _;
     use nostr::prelude::Event as NostrEvent;
 
-    let public_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let public_relay = crate::tests::limited_relay::app_relay().await;
     let public_url = public_relay.url().await.to_string();
     let auth_reject_relay = RecordingAuthRelay::start(true).await;
     let auth_accept_relay = RecordingAuthRelay::start(false).await;
@@ -1430,6 +1430,10 @@ async fn welcome_and_pairing_publishes_never_send_nip42_auth() {
                 .unwrap();
             let inbox = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::InboxRelays, "")
                 .tags([nostr::prelude::Tag::parse(["relay", &auth_reject_relay.url]).unwrap()])
+                // Bob published his default inbox with his KeyPackage. A tie lets the lower event ID win.
+                .custom_created_at(nostr::prelude::Timestamp::from_secs(
+                    crate::unix_now_seconds() + 1,
+                ))
                 .finalize(keys)
                 .unwrap();
             pub_client.send_event(&nip65).await.unwrap();

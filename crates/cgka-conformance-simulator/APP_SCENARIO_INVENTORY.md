@@ -9,9 +9,9 @@ Use the run artifacts to distinguish selection, preflight, execution and semanti
 journeys, generated app families, report `--adapter app-runtime`, and the app-stack
 campaign use one child process per account-device participant plus a separate relay child.
 Each participant owns its public `MarmotAppRuntime`, four Tokio workers, and its own private
-SQLCipher database root. The relay is the existing `nostr-relay-builder` loopback WebSocket
-relay with retained history and a real socket fault proxy. It is a real local relay service;
-this does not test a public relay operator's admission limits or deployment configuration.
+SQLCipher database root. The SDK's `LocalRelay` retains history and runs on a loopback WebSocket
+behind a socket fault proxy. This setup does not test a public relay operator's admission limits
+or deployment configuration.
 
 The coordinator retains the existing action scheduling, public assertions, exact publication
 correlation, concurrent-call barrier, recovery consent, and fault-evidence checks. Processes

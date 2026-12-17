@@ -143,7 +143,7 @@ struct ClientFixture {
     b: CString,
     relay_url: CString,
     _home: tempfile::TempDir,
-    _relay: nostr_relay_builder::MockRelay,
+    _relay: nostr_sdk::local_relay::MockRelay,
     _relay_runtime: tokio::runtime::Runtime,
 }
 impl ClientFixture {
@@ -154,7 +154,7 @@ impl ClientFixture {
             .build()
             .unwrap();
         let relay = runtime
-            .block_on(nostr_relay_builder::MockRelay::run())
+            .block_on(nostr_sdk::local_relay::MockRelay::run())
             .unwrap();
         let relay_url = CString::new(runtime.block_on(relay.url()).to_string()).unwrap();
         let home = tempfile::tempdir().unwrap();

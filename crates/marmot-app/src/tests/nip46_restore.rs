@@ -208,7 +208,7 @@ async fn nip46_restore_and_signout() {
 }
 
 struct LoginPeer {
-    relay: nostr_relay_builder::LocalRelay,
+    relay: nostr_sdk::local_relay::LocalRelay,
     client: Client,
     task: Option<tokio::task::JoinHandle<()>>,
     url: String,
@@ -225,8 +225,7 @@ struct LoginPeer {
 
 impl LoginPeer {
     async fn new() -> Self {
-        let relay =
-            nostr_relay_builder::LocalRelay::new(nostr_relay_builder::RelayBuilder::default());
+        let relay = nostr_sdk::local_relay::LocalRelay::new();
         relay.run().await.unwrap();
         let url = relay.url().await.to_string();
         let client = transport_nostr_adapter::network_proxy::nostr_builder(Ok(None)).build();

@@ -609,9 +609,10 @@ mod experimental_host {
                     .enable_all()
                     .build()
                     .unwrap();
-                let relay = runtime
-                    .block_on(nostr_relay_builder::MockRelay::run())
-                    .unwrap();
+                let relay = nostr_sdk::local_relay::LocalRelay::builder()
+                    .max_event_size(2 * 1024 * 1024)
+                    .build();
+                runtime.block_on(relay.run()).unwrap();
                 let relay_url = CString::new(runtime.block_on(relay.url()).to_string()).unwrap();
                 let relays = [relay_url.as_ptr()];
                 let roots: [_; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());

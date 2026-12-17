@@ -30,7 +30,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use marmot_account::AccountHome;
 use marmot_app::{MarmotApp, MarmotAppConfig};
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::{
     Client as NostrSdkClient, EventBuilder, FinalizeEvent, Keys, Kind, Tag,
     Timestamp as NostrTimestamp,
@@ -52,8 +52,8 @@ const NEXT_EVENT_DEADLINE: Duration = Duration::from_secs(10);
 /// Deadline for bob's welcome to arrive and the group to become live.
 const JOIN_DEADLINE: Duration = Duration::from_secs(10);
 
-async fn mock_relay() -> (MockRelay, String) {
-    let relay = MockRelay::run().await.unwrap();
+async fn mock_relay() -> (LocalRelay, String) {
+    let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     (relay, url)
 }

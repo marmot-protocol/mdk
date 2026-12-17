@@ -342,14 +342,12 @@ fn timeout_keeps_session_alive() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_session_isolation() {
-    let relay = nostr_relay_builder::LocalRelay::new(
-        nostr_relay_builder::RelayBuilder::default().rate_limit(
-            nostr_relay_builder::builder::RateLimit {
-                notes_per_minute: 10_000,
-                ..Default::default()
-            },
-        ),
-    );
+    let relay = nostr_sdk::local_relay::LocalRelay::builder()
+        .rate_limit(nostr_sdk::local_relay::RateLimit {
+            notes_per_minute: 10_000,
+            ..Default::default()
+        })
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let remote = keys(2);
@@ -561,9 +559,9 @@ async fn live_session_isolation() {
         vec![url.clone()]
     );
     let stale_secret = offer_secret(&ready_offer);
-    let recovered = nostr_relay_builder::LocalRelay::new(
-        nostr_relay_builder::RelayBuilder::default().port(unavailable.local_addr().unwrap().port()),
-    );
+    let recovered = nostr_sdk::local_relay::LocalRelay::builder()
+        .port(unavailable.local_addr().unwrap().port())
+        .build();
     drop(unavailable);
     recovered.run().await.unwrap();
     let recovered_url = recovered.url().await.to_string();

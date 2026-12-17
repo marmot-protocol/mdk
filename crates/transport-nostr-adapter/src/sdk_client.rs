@@ -5448,7 +5448,7 @@ mod tests {
         BestRelaySelection, GossipAllowedRelays, GossipListKind, GossipPublicKeyStatus,
         OutdatedPublicKey,
     };
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
     use nostr_sdk::prelude::{
         DatabaseEventStatus, EventBuilder, FinalizeEvent, Keys, Kind, NostrDatabase, Tag,
     };
@@ -13080,16 +13080,22 @@ mod tests {
     #[derive(Debug)]
     struct RejectAllWrites;
 
-    impl nostr_relay_builder::prelude::WritePolicy for RejectAllWrites {
+    impl nostr_sdk::local_relay::WritePolicy for RejectAllWrites {
         fn admit_event<'a>(
             &'a self,
-            _event: &'a nostr_relay_builder::prelude::Event,
+            _event: &'a nostr::prelude::Event,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr_relay_builder::prelude::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult>
-        {
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = nostr_sdk::local_relay::WritePolicyResult>
+                    + Send
+                    + 'a,
+            >,
+        > {
             Box::pin(async move {
-                nostr_relay_builder::prelude::PolicyResult::Reject(
-                    "injected write rejection".into(),
+                nostr_sdk::local_relay::WritePolicyResult::reject(
+                    nostr::prelude::MachineReadablePrefix::Blocked,
+                    "injected write rejection",
                 )
             })
         }
@@ -13098,12 +13104,12 @@ mod tests {
     #[tokio::test]
     async fn publish_event_nip42_write_relay_authenticates_kind5_key_package_deletion() {
         use crate::KIND_MARMOT_KEY_PACKAGE;
-        use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::LocalRelay;
+        use nostr_sdk::local_relay::LocalRelayBuilderNip42;
 
-        let relay = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-            mode: RelayBuilderNip42Mode::Write,
-        }));
+        let relay = LocalRelay::builder()
+            .nip42(LocalRelayBuilderNip42::write())
+            .build();
         relay.run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let keys = Keys::generate();
@@ -13212,12 +13218,12 @@ mod tests {
     /// signer absence must never classify this client as anonymous.
     #[tokio::test]
     async fn owned_authenticator_publishes_without_adapter_signer() {
-        use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::LocalRelay;
+        use nostr_sdk::local_relay::LocalRelayBuilderNip42;
 
-        let relay = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-            mode: RelayBuilderNip42Mode::Write,
-        }));
+        let relay = LocalRelay::builder()
+            .nip42(LocalRelayBuilderNip42::write())
+            .build();
         relay.run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let keys = Keys::generate();
@@ -13277,11 +13283,11 @@ mod tests {
     #[tokio::test]
     async fn publish_event_reports_per_relay_rejection_categories_with_collapsed_display() {
         use crate::KIND_MARMOT_KEY_PACKAGE;
-        use nostr_relay_builder::{LocalRelay, RelayBuilder};
+        use nostr_sdk::local_relay::LocalRelay;
 
-        let relay_a = LocalRelay::new(RelayBuilder::default().write_policy(RejectAllWrites));
+        let relay_a = LocalRelay::builder().write_policy(RejectAllWrites).build();
         relay_a.run().await.unwrap();
-        let relay_b = LocalRelay::new(RelayBuilder::default().write_policy(RejectAllWrites));
+        let relay_b = LocalRelay::builder().write_policy(RejectAllWrites).build();
         relay_b.run().await.unwrap();
         let endpoint_a = TransportEndpoint(relay_a.url().await.to_string());
         let endpoint_b = TransportEndpoint(relay_b.url().await.to_string());
@@ -13566,24 +13572,18 @@ mod tests {
     async fn relay_on(
         addr: std::net::SocketAddr,
         events: &[Event],
-    ) -> nostr_relay_builder::LocalRelay {
-        use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
-        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(16),
-        });
+    ) -> nostr_sdk::local_relay::LocalRelay {
+        use nostr_memory::MemoryDatabase;
+        use nostr_sdk::prelude::NostrDatabase;
+        let database = MemoryDatabase::bounded(std::num::NonZeroUsize::new(16).unwrap());
         for event in events {
-            database
-                .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-                .await
-                .unwrap();
+            database.save_event(event).await.unwrap();
         }
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default()
-                .addr(addr.ip())
-                .port(addr.port())
-                .database(database),
-        );
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .addr(addr.ip())
+            .port(addr.port())
+            .database(database)
+            .build();
         relay.run().await.unwrap();
         relay
     }

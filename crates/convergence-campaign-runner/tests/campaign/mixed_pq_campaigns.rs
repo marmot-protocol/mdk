@@ -11,7 +11,6 @@ use cgka_conformance_simulator::{
     ScenarioProcessV2, ScenarioRelayV2, ScenarioSpec, ScenarioStep, ScenarioTopologyV2,
     expected_default_app_ciphersuite_id, harness_relay_builder,
 };
-use nostr_relay_builder::LocalRelay;
 
 use crate::node_driver::{
     CLASSICAL_CIPHERSUITE_ID, GROUP_REINIT_COMPONENT_ID, NodeClient, assert_converged_pair,
@@ -196,7 +195,9 @@ async fn rolling_upgrade_reopens_persisted_classical_node_with_pq_without_losing
     fs_private::create_dir_all_private(&bob_root).unwrap();
     fs_private::create_dir_all_private(&log_dir).unwrap();
 
-    let relay = LocalRelay::new(harness_relay_builder().addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let relay = harness_relay_builder()
+        .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let blossom = LoopbackBlossomServer::start().await.unwrap();
@@ -342,7 +343,9 @@ async fn rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor() 
     fs_private::create_dir_all_private(&bob_root).unwrap();
     fs_private::create_dir_all_private(&log_dir).unwrap();
 
-    let relay = LocalRelay::new(harness_relay_builder().addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let relay = harness_relay_builder()
+        .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let blossom = LoopbackBlossomServer::start().await.unwrap();

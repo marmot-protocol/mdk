@@ -308,7 +308,7 @@ mod tests {
     use super::*;
     use marmot_app::MarmotApp;
     use nostr::prelude::ToBech32;
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     fn options(relay_url: String) -> OnboardingOptionsFfi {
         OnboardingOptionsFfi {

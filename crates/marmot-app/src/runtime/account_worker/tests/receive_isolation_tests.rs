@@ -367,7 +367,7 @@ async fn corrupted_openmls_event_in_group_b_does_not_reconnect_or_block_group_a(
 /// live receives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
@@ -424,7 +424,7 @@ async fn transient_live_receive_busy_error_spills_for_retry_without_reconnecting
 
     // Arm a one-shot transient `StorageError::Busy` on Bob's next live inbox
     // (Welcome) delivery BEFORE Alice creates Group B, so the real live Welcome
-    // pushed over MockRelay hits the transient receipt-check failure on Bob's
+    // pushed over LocalRelay hits the transient receipt-check failure on Bob's
     // live receive path (`receive_next_delivery` -> `ingest_live_received_delivery`).
     let mut events = runtime.subscribe();
     *runtime

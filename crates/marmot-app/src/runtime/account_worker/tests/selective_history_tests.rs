@@ -3,10 +3,10 @@
 
 use super::*;
 use futures::{SinkExt, StreamExt};
-use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
-use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, NostrDatabase};
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
@@ -219,23 +219,18 @@ enum LateCommit {
 async fn late_commit_recovery(timing: LateCommit) {
     use cgka_traits::storage::GroupStorage;
     use marmot_account::AccountHome;
-    use nostr_relay_builder::prelude::{EventId as RelayEventId, Filter as RelayFilter};
-    use nostr_sdk::prelude::Timestamp;
+    use nostr_sdk::prelude::{Filter, Timestamp};
 
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-        events: true,
-        max_events: Some(8_192),
-    });
+    let database = Arc::new(MemoryDatabase::bounded(NonZeroUsize::new(8_192).unwrap()));
     // White Noise's relays publish the cap they enforce. On a relay whose
     // page cannot be read, a group whose events share one second holds its
     // live input until the unit gives up (unknown caps never saturate),
     // which this history proof is not about.
-    let backend = LocalRelay::new(
-        RelayBuilder::default()
-            .database(database.clone())
-            .max_filter_limit(500),
-    );
+    let backend = crate::tests::limited_relay::app_relay_builder()
+        .database(database.clone())
+        .max_filter_limit(500)
+        .build();
     backend.run().await.unwrap();
     let proxy = switching_relay(
         backend.url().await.to_string(),
@@ -393,12 +388,8 @@ async fn late_commit_recovery(timing: LateCommit) {
             .custom_created_at(Timestamp::from_secs(base - 20_000 + index))
             .finalize(&outer)
             .unwrap();
-        let json = retained.as_json();
-        retained_bytes += json.as_str().len();
-        database
-            .save_event(&serde_json::from_str(json.as_str()).unwrap())
-            .await
-            .unwrap();
+        retained_bytes += retained.as_json().as_str().len();
+        database.save_event(&retained).await.unwrap();
         storage
             .record_reconciliation_items(std::iter::once((
                 &storage_sqlite::TransportReconciliationRoute::Group(route),
@@ -423,15 +414,9 @@ async fn late_commit_recovery(timing: LateCommit) {
         .finalize(&outer)
         .unwrap();
     if timing == LateCommit::BeforeSweep {
-        database
-            .save_event(&serde_json::from_str(late.as_json().as_str()).unwrap())
-            .await
-            .unwrap();
+        database.save_event(&late).await.unwrap();
     }
-    database
-        .delete(RelayFilter::new().id(RelayEventId::from_byte_array(commit.id.to_bytes())))
-        .await
-        .unwrap();
+    database.delete(Filter::new().id(commit.id)).await.unwrap();
     let mut second_late = if timing == LateCommit::AfterAdvance {
         let second = &published[second_start];
         let late = EventBuilder::new(second.kind, second.content.clone())
@@ -439,10 +424,7 @@ async fn late_commit_recovery(timing: LateCommit) {
             .custom_created_at(Timestamp::from_secs(base + 1))
             .finalize(&outer)
             .unwrap();
-        database
-            .delete(RelayFilter::new().id(RelayEventId::from_byte_array(second.id.to_bytes())))
-            .await
-            .unwrap();
+        database.delete(Filter::new().id(second.id)).await.unwrap();
         Some(late)
     } else {
         None
@@ -454,10 +436,7 @@ async fn late_commit_recovery(timing: LateCommit) {
             .custom_created_at(Timestamp::from_secs(base + 900 + index))
             .finalize(&outer)
             .unwrap();
-        database
-            .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-            .await
-            .unwrap();
+        database.save_event(&event).await.unwrap();
     }
     let mark_before_gap = storage.recovery_coverage_mark().unwrap();
     runtime
@@ -496,10 +475,7 @@ async fn late_commit_recovery(timing: LateCommit) {
                     });
                 if gap && storage.recovery_coverage_mark().unwrap() > mark_before_gap && covered {
                     assert!(protocol_store.get_group(&group).unwrap().epoch.0 < epoch);
-                    database
-                        .save_event(&serde_json::from_str(late.as_json().as_str()).unwrap())
-                        .await
-                        .unwrap();
+                    database.save_event(&late).await.unwrap();
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -539,10 +515,7 @@ async fn late_commit_recovery(timing: LateCommit) {
                 });
                 if partial.is_some_and(|group| group.profile.name == "late commit") && visit_settled
                 {
-                    database
-                        .save_event(&serde_json::from_str(late.as_json().as_str()).unwrap())
-                        .await
-                        .unwrap();
+                    database.save_event(late).await.unwrap();
                     second_late = None;
                 }
             }

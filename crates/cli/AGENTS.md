@@ -8,7 +8,7 @@ user manual (commands, flags, JSON fields) is [`README.md`](README.md); keep it 
 - Keep `wn` product-facing. Do not add smoke-test-only commands here.
 - Keep `wn` and `wnd` on the real account/session/transport path through `marmot-account` and
   `marmot-app`.
-- Use relay-backed test support for local coverage. Prefer `nostr-relay-builder::MockRelay` in crate tests and Docker
+- Use relay-backed test support for local coverage. Prefer `nostr_sdk::local_relay::MockRelay` in crate tests and Docker
   local relays for true CLI/daemon end-to-end checks.
 - Keep Nostr public keys as the CLI identity layer. Do not introduce user-label account selection in product
   commands.

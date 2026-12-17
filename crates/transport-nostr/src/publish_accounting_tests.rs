@@ -53,15 +53,15 @@ fn failure(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_fanout_counts_once() {
-    use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::local_relay::LocalRelayBuilderNip42;
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
-    let public = LocalRelay::new(RelayBuilder::default());
-    let second_public = LocalRelay::new(RelayBuilder::default());
-    let authenticated = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
+    let public = LocalRelay::builder().build();
+    let second_public = LocalRelay::builder().build();
+    let authenticated = LocalRelay::builder()
+        .nip42(LocalRelayBuilderNip42::write())
+        .build();
     public.run().await.unwrap();
     second_public.run().await.unwrap();
     authenticated.run().await.unwrap();

@@ -1,8 +1,9 @@
 //! Real account workers recovering a durably halted copy over NIP-59.
 use super::*;
 use cgka_traits::storage::GroupStorage;
-use nostr_relay_builder::prelude::{BoxedFuture, Event, Kind, PolicyResult, WritePolicy};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use futures::future::BoxFuture;
+use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
+use nostr_sdk::prelude::{Event, Kind, MachineReadablePrefix};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -17,13 +18,16 @@ impl WritePolicy for UnavailableRecoveryInbox {
         &'a self,
         event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
             if self.unavailable.load(Ordering::SeqCst) && event.kind == Kind::GiftWrap {
                 self.refused.fetch_add(1, Ordering::SeqCst);
-                PolicyResult::Reject("recovery inbox temporarily unavailable".into())
+                WritePolicyResult::reject(
+                    MachineReadablePrefix::Blocked,
+                    "recovery inbox temporarily unavailable",
+                )
             } else {
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             }
         })
     }
@@ -49,8 +53,7 @@ async fn wait_for_chat(app: &MarmotApp, account: &str, group: &GroupId, text: &s
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_retry_rearms_halted_job() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let directory = tempfile::tempdir().unwrap();
     let home = AccountHome::open(directory.path());
@@ -155,7 +158,9 @@ async fn app_retry_rearms_halted_job() {
 async fn auto_rejoin_keeps_history() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let unavailable = UnavailableRecoveryInbox::default();
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(unavailable.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .write_policy(unavailable.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();

@@ -13,7 +13,6 @@ use marmot_app::{
     AppPreparedGroupImageUploadState, MAX_GROUP_IMAGE_BYTES, MarmotApp, MarmotAppConfig,
     MarmotAppRuntime,
 };
-use nostr_relay_builder::MockRelay;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const BENCH_ACCOUNT: &str = "bench";
@@ -143,7 +142,7 @@ async fn measure_prepared_group_image_case(
 }
 
 async fn run_measurement_matrix() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let relay_url = relay.url().await.to_string();
     let blossom = spawn_benchmark_blossom_server().await;
     let dir = tempfile::tempdir().unwrap();

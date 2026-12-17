@@ -632,8 +632,8 @@ impl ImageHost {
 
 struct Fixture {
     _directory: tempfile::TempDir,
-    _relay: nostr_relay_builder::LocalRelay,
-    relay_database: nostr_relay_builder::prelude::MemoryDatabase,
+    _relay: nostr_sdk::local_relay::LocalRelay,
+    relay_database: Arc<nostr_memory::MemoryDatabase>,
     app: MarmotApp,
     account_id: String,
     host: ImageHost,
@@ -661,11 +661,8 @@ impl Fixture {
 
     /// Put an event on the fixture relay, as its author publishing it would.
     async fn publish(&self, event: &Event) {
-        use nostr_relay_builder::prelude::NostrDatabase;
-        self.relay_database
-            .save_event(&serde_json::from_str(&event.as_json()).unwrap())
-            .await
-            .unwrap();
+        use nostr_sdk::prelude::NostrDatabase;
+        self.relay_database.save_event(event).await.unwrap();
     }
 
     /// A newer version of the fixture set with `entries` as its emoji.
@@ -712,9 +709,10 @@ impl Fixture {
 }
 
 async fn fixture() -> Fixture {
-    use nostr_relay_builder::prelude::{
-        MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, RelayBuilder,
-    };
+    use nostr_memory::MemoryDatabase;
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::prelude::NostrDatabase;
+    use std::num::NonZeroUsize;
 
     let host = ImageHost::start().await;
     let still = png(32, 32, None);
@@ -788,18 +786,12 @@ async fn fixture() -> Fixture {
             tag(&["a", "not a coordinate"]),
         ],
     );
-    let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-        events: true,
-        max_events: Some(64),
-    });
+    let database = Arc::new(MemoryDatabase::bounded(NonZeroUsize::new(64).unwrap()));
     for event in [&set, &hidden, &list] {
-        database
-            .save_event(&serde_json::from_str(&event.as_json()).unwrap())
-            .await
-            .unwrap();
+        database.save_event(event).await.unwrap();
     }
     let relay_database = database.clone();
-    let relay = nostr_relay_builder::LocalRelay::new(RelayBuilder::default().database(database));
+    let relay = LocalRelay::builder().database(database).build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let set_naddr = Nip19Coordinate::new(
