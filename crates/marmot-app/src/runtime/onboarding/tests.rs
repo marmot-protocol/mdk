@@ -64,6 +64,8 @@ struct Network {
     inbox_route_checking: Notify,
     publish_failures: FixtureMutex<HashMap<String, cgka_traits::TransportEndpointFailure>>,
     zero_acks: AtomicBool,
+    /// Refuse every KeyPackage publish while set.
+    fail_key_package_publish: AtomicBool,
     block_publish: AtomicBool,
     publishing: Notify,
     release_publish: Notify,
@@ -1578,6 +1580,27 @@ impl NostrRelayClient for Network {
                 .all(|e| e.policy == RelayEndpointPolicy::Allowed)
         );
         self.attempts.lock().push(event.clone());
+        if event.kind == transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE
+            && self.fail_key_package_publish.load(Ordering::SeqCst)
+        {
+            return Err(TransportAdapterError::PublishEndpoints(
+                cgka_traits::TransportPublishFailure::with_endpoint_failures(
+                    "publish refused",
+                    endpoints
+                        .iter()
+                        .map(|endpoint| cgka_traits::TransportEndpointFailure {
+                            endpoint: endpoint.clone(),
+                            reason: "send event timed out".into(),
+                            kind: cgka_traits::TransportEndpointFailureKind::PossiblyExposed,
+                            rejection_category: None,
+                            size_class: None,
+                            required_pow_difficulty: None,
+                            pre_send: false,
+                        })
+                        .collect(),
+                ),
+            ));
+        }
         self.published_endpoints.lock().push(
             endpoints
                 .iter()
@@ -14958,4 +14981,1423 @@ fn nip46_error_variants_map_to_expected_onboarding_states() {
             "transport issue for {nip46_error:?}"
         );
     }
+}
+
+/// A NIP-49 backup at a cheap scrypt cost.
+fn test_ncryptsec(
+    keys: &nostr::prelude::Keys,
+    passphrase: &str,
+    security: nostr::nips::nip49::KeySecurity,
+) -> Zeroizing<String> {
+    Zeroizing::new(
+        nostr::nips::nip49::EncryptedSecretKey::new(keys.secret_key(), passphrase, 4, security)
+            .unwrap()
+            .to_bech32()
+            .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_onboarding_matches_nsec_onboarding_without_publication() {
+    let (_plain_dir, plain, _plain_network, keys, id) = fixture().await;
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let encrypted = runtime(directory.path(), network.clone());
+
+    let snapshot = encrypted
+        .account_setup()
+        .begin_encrypted_onboarding(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Unknown),
+            Zeroizing::new("test123".into()),
+            options(),
+        )
+        .await
+        .unwrap();
+
+    let expected = plain
+        .account_setup()
+        .onboarding_snapshot(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.account_id_hex, id);
+    assert!(!snapshot.ready);
+    assert_eq!(snapshot.ready, expected.ready);
+    assert_eq!(snapshot.revision, expected.revision);
+    assert!(snapshot.proposal.is_none());
+    let progress = |s: &OnboardingSnapshot| {
+        s.steps
+            .iter()
+            .map(|step| (step.step, step.status))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(progress(&snapshot), progress(&expected));
+
+    let home = encrypted.accounts().app.account_home();
+    let plain_home = plain.accounts().app.account_home();
+    assert_eq!(home.account(&id).unwrap(), plain_home.account(&id).unwrap());
+    assert_eq!(
+        home.account_setup_state(&id).unwrap(),
+        plain_home.account_setup_state(&id).unwrap()
+    );
+    assert!(network.attempts.lock().is_empty());
+    plain.shutdown_and_close().await.unwrap();
+    encrypted.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_onboarding_wrong_passphrase_creates_no_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = runtime(directory.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+
+    let result = runtime
+        .account_setup()
+        .begin_encrypted_onboarding(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("not-test123".into()),
+            options(),
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(AppError::AccountHome(AccountHomeError::WrongPassphrase))
+    ));
+    assert!(
+        runtime
+            .accounts()
+            .app
+            .account_home()
+            .accounts()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(network.attempts.lock().is_empty());
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_onboarding_marks_new_account_weak_for_weak_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = runtime(directory.path(), Arc::new(Network::default()));
+    let keys = nostr::prelude::Keys::generate();
+
+    let snapshot = runtime
+        .account_setup()
+        .begin_encrypted_onboarding(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            options(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        runtime
+            .accounts()
+            .app
+            .account_home()
+            .key_security_byte(&snapshot.account_id_hex)
+            .unwrap(),
+        0x00
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Covers both ways back into an existing identity: onboarding still pending,
+/// and a signed-out account whose onboarding had finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_onboarding_existing_account_keeps_weakest_key_security() {
+    use nostr::nips::nip49::KeySecurity;
+
+    for signed_out in [false, true] {
+        let (_dir, runtime, network, keys, id) = fixture().await;
+        let manager = runtime.accounts();
+        let home = manager.app.account_home();
+        if signed_out {
+            let mut checkpoint = manager
+                .setup_records()
+                .onboarding_checkpoint(&id)
+                .unwrap()
+                .unwrap();
+            for step in &mut checkpoint.snapshot.steps {
+                step.status = OnboardingStatus::Passed;
+            }
+            checkpoint.snapshot.ready = true;
+            manager
+                .account_setup()
+                .save_onboarding(&mut checkpoint)
+                .unwrap();
+            home.set_account_signed_out(&id, true).unwrap();
+        }
+        assert_ne!(home.key_security_byte(&id).unwrap(), 0x00);
+
+        // The weak backup lowers the byte; later non-weak ones leave it there.
+        for security in [KeySecurity::Weak, KeySecurity::Medium, KeySecurity::Unknown] {
+            let snapshot = runtime
+                .account_setup()
+                .begin_encrypted_onboarding(
+                    test_ncryptsec(&keys, "test123", security),
+                    Zeroizing::new("test123".into()),
+                    options(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(snapshot.account_id_hex, id);
+            assert_eq!(
+                home.key_security_byte(&id).unwrap(),
+                0x00,
+                "after a backup marked {security:?}"
+            );
+        }
+        assert!(!home.account(&id).unwrap().signed_out);
+        assert!(network.attempts.lock().is_empty());
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+/// An account whose setup an older build left ambiguous, so only
+/// consent-gated recovery can finish it.
+fn legacy_incomplete_account(
+    path: &std::path::Path,
+    network: Arc<Network>,
+    keys: &nostr::prelude::Keys,
+) -> (MarmotAppRuntime, String) {
+    // Recovery re-imports the identity, which refuses to continue when it
+    // cannot find the account's relay lists, so serve both.
+    *network.events.lock() = [(10002, "r"), (10050, "relay")]
+        .map(|(kind, tag)| {
+            signed(
+                keys,
+                kind,
+                vec![vec![tag.into(), "wss://default.example".into()]],
+                "",
+                unix_now_seconds() - 1,
+            )
+        })
+        .to_vec();
+    let runtime = runtime(path, network);
+    let app = runtime.accounts().app.clone();
+    let label = app
+        .account_home()
+        .import_nostr_account(&keys.secret_key().to_secret_hex())
+        .unwrap()
+        .label;
+    crate::tests::account_database_from_an_older_build(&app, &label);
+    app.ensure_strict_cutover_replacement_intent_before_session_open(&label)
+        .unwrap();
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    (runtime, label)
+}
+
+fn recovery_request() -> AccountSetupRequest {
+    AccountSetupRequest {
+        default_relays: vec![TransportEndpoint("wss://default.example".into())],
+        bootstrap_relays: vec![TransportEndpoint("wss://default.example".into())],
+        discovery_relays: vec![TransportEndpoint("wss://index.example".into())],
+        publish_missing_relay_lists: true,
+        publish_initial_key_package: true,
+        ..AccountSetupRequest::default()
+    }
+}
+
+/// Control for the encrypted recovery test: the same setup must let the
+/// plain-nsec recovery finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_setup_recovery_succeeds_on_legacy_incomplete_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let keys = nostr::prelude::Keys::generate();
+    let (runtime, label) =
+        legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+
+    runtime
+        .recover_incomplete_account_setup(
+            AccountSetupRequest {
+                import_nsec: Some(Zeroizing::new(keys.secret_key().to_bech32().unwrap())),
+                ..recovery_request()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_leaves_weak_backup_account_weak() {
+    let directory = tempfile::tempdir().unwrap();
+    let keys = nostr::prelude::Keys::generate();
+    let (runtime, label) =
+        legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+    let home = runtime.accounts().app.account_home();
+    assert_ne!(home.key_security_byte(&label).unwrap(), 0x00);
+
+    runtime
+        .recover_incomplete_account_setup_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(home.key_security_byte(&label).unwrap(), 0x00);
+    assert_ne!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_wrong_passphrase_changes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let keys = nostr::prelude::Keys::generate();
+    let (runtime, label) = legacy_incomplete_account(directory.path(), network.clone(), &keys);
+    let home = runtime.accounts().app.account_home();
+    let account = home.account(&label).unwrap();
+    let security = home.key_security_byte(&label).unwrap();
+
+    let result = runtime
+        .recover_incomplete_account_setup_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("not-test123".into()),
+            recovery_request(),
+            true,
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(AppError::AccountHome(AccountHomeError::WrongPassphrase))
+    ));
+    assert_eq!(home.account(&label).unwrap(), account);
+    assert_eq!(home.key_security_byte(&label).unwrap(), security);
+    assert!(home.account_setup_state(&label).unwrap().is_none());
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    assert!(network.attempts.lock().is_empty());
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_is_retryable_after_key_package_publication_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let keys = nostr::prelude::Keys::generate();
+    let (runtime, label) = legacy_incomplete_account(directory.path(), network.clone(), &keys);
+    let home = runtime.accounts().app.account_home();
+    let ncryptsec = test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak);
+    let recover = || {
+        runtime.recover_incomplete_account_setup_encrypted(
+            ncryptsec.clone(),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+            true,
+        )
+    };
+
+    network
+        .fail_key_package_publish
+        .store(true, Ordering::SeqCst);
+    assert!(recover().await.is_err());
+    assert!(
+        network
+            .attempts
+            .lock()
+            .iter()
+            .any(|event| event.kind == transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE),
+        "the failure must come from the KeyPackage publish"
+    );
+    assert!(home.account_setup_state(&label).unwrap().is_some());
+
+    network
+        .fail_key_package_publish
+        .store(false, Ordering::SeqCst);
+    recover().await.unwrap();
+
+    assert_eq!(home.key_security_byte(&label).unwrap(), 0x00);
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::NetworkReady
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// A recovery that stopped after a KeyPackage publication failure, then a
+/// sign-out, must still record a weak backup's marker when it is recovered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_of_signed_out_account_records_weak_backup() {
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let keys = nostr::prelude::Keys::generate();
+    let (runtime, label) = legacy_incomplete_account(directory.path(), network.clone(), &keys);
+    let home = runtime.accounts().app.account_home();
+
+    // The first attempt uses a non-weak backup, so the byte stays non-weak.
+    network
+        .fail_key_package_publish
+        .store(true, Ordering::SeqCst);
+    assert!(
+        runtime
+            .recover_incomplete_account_setup_encrypted(
+                test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Medium),
+                Zeroizing::new("test123".into()),
+                recovery_request(),
+                true,
+            )
+            .await
+            .is_err()
+    );
+    assert!(home.account_setup_state(&label).unwrap().is_some());
+    assert_ne!(home.key_security_byte(&label).unwrap(), 0x00);
+
+    runtime
+        .sign_out(&label, SignOutOptions::default())
+        .await
+        .unwrap();
+    assert!(home.account(&label).unwrap().signed_out);
+
+    network
+        .fail_key_package_publish
+        .store(false, Ordering::SeqCst);
+    runtime
+        .recover_incomplete_account_setup_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(home.key_security_byte(&label).unwrap(), 0x00);
+    assert!(!home.account(&label).unwrap().signed_out);
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::NetworkReady
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Serves the account's relay lists, which an import needs to find.
+fn serve_relay_lists(network: &Network, keys: &nostr::prelude::Keys) {
+    *network.events.lock() = [(10002, "r"), (10050, "relay")]
+        .map(|(kind, tag)| {
+            signed(
+                keys,
+                kind,
+                vec![vec![tag.into(), "wss://default.example".into()]],
+                "",
+                unix_now_seconds() - 1,
+            )
+        })
+        .to_vec();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_encrypted_creates_the_same_account_as_nsec_login() {
+    let keys = nostr::prelude::Keys::generate();
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_network = Arc::new(Network::default());
+    serve_relay_lists(&plain_network, &keys);
+    let plain = runtime(plain_dir.path(), plain_network);
+    let expected = plain
+        .create_or_import_account(AccountSetupRequest {
+            import_nsec: Some(Zeroizing::new(keys.secret_key().to_bech32().unwrap())),
+            ..recovery_request()
+        })
+        .await
+        .unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    serve_relay_lists(&network, &keys);
+    let encrypted = runtime(directory.path(), network);
+    let result = encrypted
+        .login_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Unknown),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result.account.account_id_hex,
+        expected.account.account_id_hex
+    );
+    assert_eq!(result.account, expected.account);
+    assert_eq!(result.readiness, expected.readiness);
+    plain.shutdown_and_close().await.unwrap();
+    encrypted.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_encrypted_marks_only_weak_backups() {
+    use nostr::nips::nip49::KeySecurity;
+
+    for (security, weak) in [
+        (KeySecurity::Weak, true),
+        (KeySecurity::Medium, false),
+        (KeySecurity::Unknown, false),
+    ] {
+        let keys = nostr::prelude::Keys::generate();
+        let directory = tempfile::tempdir().unwrap();
+        let network = Arc::new(Network::default());
+        serve_relay_lists(&network, &keys);
+        let runtime = runtime(directory.path(), network);
+
+        let result = runtime
+            .login_encrypted(
+                test_ncryptsec(&keys, "test123", security),
+                Zeroizing::new("test123".into()),
+                recovery_request(),
+            )
+            .await
+            .unwrap();
+
+        let byte = runtime
+            .accounts()
+            .app
+            .account_home()
+            .key_security_byte(&result.account.label)
+            .unwrap();
+        assert_eq!(byte == 0x00, weak, "backup marked {security:?}");
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_encrypted_wrong_passphrase_leaves_no_account_journal_or_marker() {
+    let keys = nostr::prelude::Keys::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    serve_relay_lists(&network, &keys);
+    let runtime = runtime(directory.path(), network.clone());
+
+    let result = runtime
+        .login_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("not-test123".into()),
+            recovery_request(),
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(AppError::AccountHome(AccountHomeError::WrongPassphrase))
+    ));
+    let home = runtime.accounts().app.account_home();
+    assert!(home.accounts().unwrap().is_empty());
+    let id = AccountHome::account_id_for_secret(&keys.secret_key().to_secret_hex()).unwrap();
+    assert!(matches!(
+        home.account_setup_state(&id),
+        Err(AccountHomeError::UnknownAccount(_))
+    ));
+    assert!(matches!(
+        home.key_security_byte(&id),
+        Err(AccountHomeError::UnknownAccount(_))
+    ));
+    assert!(
+        !home.account_dir(&id).join("key-security.json").exists(),
+        "no key-security marker may be written"
+    );
+    assert!(network.attempts.lock().is_empty());
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_encrypted_on_legacy_incomplete_account_requires_recovery_like_nsec_login() {
+    let keys = nostr::prelude::Keys::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, label) =
+        legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+    let home = runtime.accounts().app.account_home();
+    let account = home.account(&label).unwrap();
+    let security = home.key_security_byte(&label).unwrap();
+
+    let plain = runtime
+        .create_or_import_account(AccountSetupRequest {
+            import_nsec: Some(Zeroizing::new(keys.secret_key().to_bech32().unwrap())),
+            ..recovery_request()
+        })
+        .await;
+    assert!(matches!(plain, Err(AppError::AccountSetupRecoveryRequired)));
+
+    let encrypted = runtime
+        .login_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+        )
+        .await;
+
+    assert!(matches!(
+        encrypted,
+        Err(AppError::AccountSetupRecoveryRequired)
+    ));
+    assert_eq!(home.account(&label).unwrap(), account);
+    assert_eq!(home.key_security_byte(&label).unwrap(), security);
+    assert!(home.account_setup_state(&label).unwrap().is_none());
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_encrypted_resumes_a_setup_interrupted_after_reset() {
+    let keys = nostr::prelude::Keys::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let (runtime, label) = legacy_incomplete_account(directory.path(), network.clone(), &keys);
+    let home = runtime.accounts().app.account_home();
+    let ncryptsec = test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak);
+
+    // Recovery resets the account, then stops at the KeyPackage publication.
+    network
+        .fail_key_package_publish
+        .store(true, Ordering::SeqCst);
+    assert!(
+        runtime
+            .recover_incomplete_account_setup_encrypted(
+                ncryptsec.clone(),
+                Zeroizing::new("test123".into()),
+                recovery_request(),
+                true,
+            )
+            .await
+            .is_err()
+    );
+    assert!(home.account_setup_state(&label).unwrap().is_some());
+
+    network
+        .fail_key_package_publish
+        .store(false, Ordering::SeqCst);
+    let result = runtime
+        .login_encrypted(
+            ncryptsec,
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.account.label, label);
+    assert_eq!(result.readiness, AccountSetupReadiness::NetworkReady);
+    assert!(result.key_package_bytes.is_some());
+    assert_eq!(home.key_security_byte(&label).unwrap(), 0x00);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// An account whose setup stopped at a failed KeyPackage publication and then
+/// lost its journal, as a pre-journal build left it: a durable pending
+/// KeyPackage, no journal. Returns the runtime, label and the pending event.
+async fn account_with_pending_key_package_and_no_journal_inner(
+    path: &std::path::Path,
+    network: Arc<Network>,
+    keys: &nostr::prelude::Keys,
+) -> (MarmotAppRuntime, String, nostr::prelude::Event) {
+    serve_relay_lists(&network, keys);
+    let runtime = runtime(path, network.clone());
+    network
+        .fail_key_package_publish
+        .store(true, Ordering::SeqCst);
+    assert!(
+        runtime
+            .create_or_import_account(AccountSetupRequest {
+                import_nsec: Some(Zeroizing::new(keys.secret_key().to_bech32().unwrap())),
+                ..recovery_request()
+            })
+            .await
+            .is_err()
+    );
+    network
+        .fail_key_package_publish
+        .store(false, Ordering::SeqCst);
+    let app = runtime.accounts().app.clone();
+    let home = app.account_home();
+    let label = home.accounts().unwrap().remove(0).label;
+    let pending = app
+        .account_storage(&label)
+        .unwrap()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap()
+        .pending_replacement
+        .expect("the failed publication leaves its KeyPackage pending")
+        .signed_event
+        .unwrap();
+    home.complete_account_setup(&label).unwrap();
+    assert!(home.account_setup_state(&label).unwrap().is_none());
+    let event = nostr::prelude::Event::from_json(&pending.bytes).unwrap();
+    (runtime, label, event)
+}
+
+/// Boxed, so the shared fixture's frame stays out of every test's future.
+fn account_with_pending_key_package_and_no_journal<'a>(
+    path: &'a std::path::Path,
+    network: Arc<Network>,
+    keys: &'a nostr::prelude::Keys,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = (MarmotAppRuntime, String, nostr::prelude::Event)> + 'a>,
+> {
+    crate::client::boxed(move || {
+        account_with_pending_key_package_and_no_journal_inner(path, network, keys)
+    })
+}
+
+/// The encrypted recovery must publish exactly what the plaintext import
+/// publishes for the same state, whatever else an import publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_adopts_a_pending_key_package_like_nsec_import() {
+    let keys = nostr::prelude::Keys::generate();
+    let published_key_packages = |network: &Network| -> Vec<String> {
+        network
+            .attempts
+            .lock()
+            .iter()
+            .filter(|event| event.kind == transport_nostr_adapter::KIND_MARMOT_KEY_PACKAGE)
+            .map(|event| event.id.clone())
+            .collect()
+    };
+
+    // The plaintext import is the reference for the same state.
+    let plain_directory = tempfile::tempdir().unwrap();
+    let plain_network = Arc::new(Network::default());
+    let (plain, plain_label, plain_original) = account_with_pending_key_package_and_no_journal(
+        plain_directory.path(),
+        plain_network.clone(),
+        &keys,
+    )
+    .await;
+    plain_network.attempts.lock().clear();
+    plain
+        .create_or_import_account(AccountSetupRequest {
+            import_nsec: Some(Zeroizing::new(keys.secret_key().to_bech32().unwrap())),
+            ..recovery_request()
+        })
+        .await
+        .unwrap();
+    let plain_published = published_key_packages(&plain_network);
+    let plain_original_id = plain_original.id.to_hex();
+    assert!(plain_published.contains(&plain_original_id));
+    assert_eq!(
+        plain.account_setup_readiness(&plain_label).unwrap(),
+        AccountSetupReadiness::NetworkReady
+    );
+    plain.shutdown_and_close().await.unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let (runtime, label, original) =
+        account_with_pending_key_package_and_no_journal(directory.path(), network.clone(), &keys)
+            .await;
+    let home = runtime.accounts().app.account_home();
+    let account = home.account(&label).unwrap();
+    let sentinel = home.account_dir(&label).join("not-reset.marker");
+    std::fs::write(&sentinel, b"x").unwrap();
+    network.attempts.lock().clear();
+
+    // Reset refuses this state, so the recovery must not run it.
+    let result = runtime
+        .recover_incomplete_account_setup_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+            true,
+        )
+        .await;
+
+    assert!(
+        !matches!(
+            result,
+            Err(AppError::AccountSetupKeyPackageRecoveryAvailable)
+        ),
+        "{result:?}"
+    );
+    result.unwrap();
+    assert_eq!(home.account(&label).unwrap(), account);
+    assert!(sentinel.exists(), "the account directory must not be reset");
+    assert_eq!(home.key_security_byte(&label).unwrap(), 0x00);
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::NetworkReady
+    );
+    let original_id = original.id.to_hex();
+    let published = published_key_packages(&network);
+    assert!(
+        published.contains(&original_id),
+        "the original pending KeyPackage must have been published"
+    );
+    let extra = |published: &[String], original: &str| {
+        published.iter().filter(|id| *id != original).count()
+    };
+    assert_eq!(
+        extra(&published, &original_id),
+        extra(&plain_published, &plain_original_id),
+        "encrypted published {} KeyPackage(s), plaintext {}; any extra publication must be the same",
+        published.len(),
+        plain_published.len()
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_is_retryable_after_discovery_failure_rolled_the_account_back() {
+    let keys = nostr::prelude::Keys::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let (runtime, _label) = legacy_incomplete_account(directory.path(), network.clone(), &keys);
+    let home = runtime.accounts().app.account_home();
+    let ncryptsec = test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak);
+    let recover = |consent: bool| {
+        runtime.recover_incomplete_account_setup_encrypted(
+            ncryptsec.clone(),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+            consent,
+        )
+    };
+
+    // Discovery fails after the reset, so setup rolls the account back.
+    network.events.lock().clear();
+    assert!(recover(true).await.is_err());
+    assert!(
+        home.accounts().unwrap().is_empty(),
+        "premise: the failed setup left no account"
+    );
+
+    // A rollback removes the account directory and its marker; the retry re-marks it.
+    assert!(
+        !home.account_dir(&keys.public_key().to_hex()).exists(),
+        "the rolled-back import must leave no account directory or marker"
+    );
+
+    // Consent is still required when there is no account to reset.
+    assert!(matches!(
+        recover(false).await,
+        Err(AppError::AccountSetupRecoveryRequired)
+    ));
+
+    serve_relay_lists(&network, &keys);
+    let result = recover(true).await.unwrap();
+    assert_eq!(result.account.account_id_hex, keys.public_key().to_hex());
+    assert_eq!(home.key_security_byte(&result.account.label).unwrap(), 0x00);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_checks_identity_before_resetting() {
+    let keys = nostr::prelude::Keys::generate();
+    let other = nostr::prelude::Keys::generate();
+    let backup = |keys: &nostr::prelude::Keys| {
+        test_ncryptsec(keys, "test123", nostr::nips::nip49::KeySecurity::Weak)
+    };
+
+    // A mismatched identity is refused with nothing reset.
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, label) =
+        legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+    let home = runtime.accounts().app.account_home();
+    let account = home.account(&label).unwrap();
+    let sentinel = home.account_dir(&label).join("not-reset.marker");
+    std::fs::write(&sentinel, b"x").unwrap();
+    let result = runtime
+        .recover_incomplete_account_setup_encrypted(
+            backup(&keys),
+            Zeroizing::new("test123".into()),
+            AccountSetupRequest {
+                identity: Some(other.public_key().to_bech32().unwrap()),
+                ..recovery_request()
+            },
+            true,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(AppError::IdentityKeyMismatch)),
+        "{result:?}"
+    );
+    assert_eq!(home.account(&label).unwrap(), account);
+    assert!(sentinel.exists());
+    assert_eq!(
+        home.load_signing_keys(&label).unwrap().public_key(),
+        keys.public_key()
+    );
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    runtime.shutdown_and_close().await.unwrap();
+
+    // The matching identity, and no identity, keep working.
+    for identity in [Some(keys.public_key().to_bech32().unwrap()), None] {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, label) =
+            legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+        runtime
+            .recover_incomplete_account_setup_encrypted(
+                backup(&keys),
+                Zeroizing::new("test123".into()),
+                AccountSetupRequest {
+                    identity: identity.clone(),
+                    ..recovery_request()
+                },
+                true,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("identity {identity:?}: {error:?}"));
+        assert_ne!(
+            runtime.account_setup_readiness(&label).unwrap(),
+            AccountSetupReadiness::RecoveryRequired
+        );
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+/// An import with neither relay list can only end in `MissingDefaultRelays`.
+/// The recovery must refuse that input before the reset removes the account
+/// directory, so an input error does not cost the caller the original setup.
+/// A bootstrap list alone is enough for the import and must keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_checks_relay_lists_before_resetting() {
+    let keys = nostr::prelude::Keys::generate();
+    let backup = || test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak);
+
+    // Neither list: refused with nothing reset.
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, label) =
+        legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+    let home = runtime.accounts().app.account_home();
+    let account = home.account(&label).unwrap();
+    let sentinel = home.account_dir(&label).join("not-reset.marker");
+    std::fs::write(&sentinel, b"x").unwrap();
+    let result = runtime
+        .recover_incomplete_account_setup_encrypted(
+            backup(),
+            Zeroizing::new("test123".into()),
+            AccountSetupRequest {
+                default_relays: Vec::new(),
+                bootstrap_relays: Vec::new(),
+                ..recovery_request()
+            },
+            true,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(AppError::MissingDefaultRelays)),
+        "{result:?}"
+    );
+    assert_eq!(home.account(&label).unwrap(), account);
+    assert!(sentinel.exists(), "the account directory must not be reset");
+    assert_eq!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    runtime.shutdown_and_close().await.unwrap();
+
+    // A bootstrap list alone still recovers.
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, label) =
+        legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+    runtime
+        .recover_incomplete_account_setup_encrypted(
+            backup(),
+            Zeroizing::new("test123".into()),
+            AccountSetupRequest {
+                default_relays: Vec::new(),
+                ..recovery_request()
+            },
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("bootstrap relays alone: {error:?}"));
+    assert_ne!(
+        runtime.account_setup_readiness(&label).unwrap(),
+        AccountSetupReadiness::RecoveryRequired
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// The import an encrypted recovery ends in must not reopen account storage
+/// while a removal holds `worker_transactions` after it evicted the caches: the
+/// deleted database handle would be cached again under its label and the next
+/// sign-in would reuse it (mdk#3801). The first pending-KeyPackage check takes
+/// the lock itself; this covers the second lookup inside the import, with a
+/// pending replacement and no journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_recovery_import_does_not_repopulate_evicted_cache_during_removal() {
+    let keys = nostr::prelude::Keys::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let (fixture, label, _original) =
+        account_with_pending_key_package_and_no_journal(directory.path(), network.clone(), &keys)
+            .await;
+    // The fixture's runtime keeps a worker that reopens the account storage on
+    // its own. Continue with a runtime that has none, so only the import can.
+    fixture.shutdown_and_close().await.unwrap();
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example");
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let cached = || {
+        app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key(&label)
+    };
+
+    // Simulate `remove_account` holding `worker_transactions` right after
+    // `drop_account_caches` and before the account directory is renamed.
+    let manager = runtime.accounts().clone();
+    let tx_guard = manager.worker_transactions.lock().await;
+    app.drop_account_caches(&label);
+    assert!(!cached());
+
+    let backup = decrypt_account_backup(
+        test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+        Zeroizing::new("test123".into()),
+    )
+    .await
+    .unwrap();
+    let request = AccountSetupRequest {
+        import_nsec: Some(backup.secret_nsec()),
+        ..recovery_request()
+    };
+    let import = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .create_or_import_account_as(
+                    request,
+                    GeneratedIdentity::ResumeOrCreate,
+                    Some(&backup),
+                )
+                .await
+        }
+    });
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !cached(),
+            "the import must not reopen account_storage before acquiring worker_transactions"
+        );
+        assert!(
+            !import.is_finished(),
+            "the import must be parked on worker_transactions while removal holds it"
+        );
+    }
+
+    app.account_home().remove_account(&label).unwrap();
+    drop(tx_guard);
+    // Only the parked window above is asserted. The removal finished first, so
+    // the import has no account to resume; stop it instead of waiting for a
+    // fresh import against an unreachable relay.
+    import.abort();
+    let _ = import.await;
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Older accounts without a journal or pending replacement whose KeyPackage
+/// data still blocks the reset: the encrypted recovery must refuse exactly as
+/// the plaintext one does, and change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_refuses_key_package_data_without_pending_replacement_like_nsec() {
+    #[derive(Clone, Copy, Debug)]
+    enum Leftover {
+        RecordFile,
+        Lifecycle,
+    }
+    for leftover in [Leftover::RecordFile, Leftover::Lifecycle] {
+        let keys = nostr::prelude::Keys::generate();
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, label) =
+            legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+        let app = runtime.accounts().app.clone();
+        let home = app.account_home();
+        let record = app.key_package_record_path(&label);
+        match leftover {
+            Leftover::RecordFile => {
+                std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+                std::fs::write(&record, b"{}").unwrap();
+            }
+            Leftover::Lifecycle => {
+                app.account_storage(&label)
+                    .unwrap()
+                    .put_key_package_lifecycle(
+                        cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                        &cgka_traits::KeyPackageLifecycleState::slot_only("test-slot".into()),
+                    )
+                    .unwrap();
+            }
+        }
+        let snapshot = || {
+            let lifecycle = app
+                .account_storage(&label)
+                .unwrap()
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .unwrap()
+                .map(|lifecycle| {
+                    assert!(lifecycle.pending_replacement.is_none());
+                    lifecycle.stable_slot_id
+                });
+            (
+                home.account(&label).unwrap(),
+                home.load_signing_keys(&label).unwrap().secret_key().clone(),
+                std::fs::read(&record).ok(),
+                lifecycle,
+                home.account_dir(&label).exists(),
+            )
+        };
+        let before = snapshot();
+
+        let plain = runtime
+            .recover_incomplete_account_setup(
+                AccountSetupRequest {
+                    import_nsec: Some(Zeroizing::new(keys.secret_key().to_bech32().unwrap())),
+                    ..recovery_request()
+                },
+                true,
+            )
+            .await;
+        let encrypted = runtime
+            .recover_incomplete_account_setup_encrypted(
+                test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+                Zeroizing::new("test123".into()),
+                recovery_request(),
+                true,
+            )
+            .await;
+
+        assert!(
+            matches!(
+                plain,
+                Err(AppError::AccountSetupKeyPackageRecoveryAvailable)
+            ),
+            "{leftover:?}: reference plaintext result {plain:?}"
+        );
+        assert!(
+            matches!(
+                encrypted,
+                Err(AppError::AccountSetupKeyPackageRecoveryAvailable)
+            ),
+            "{leftover:?}: {encrypted:?}"
+        );
+        assert!(before == snapshot(), "{leftover:?}: state changed");
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+async fn login_weak_encrypted_inner(
+    runtime: &MarmotAppRuntime,
+    keys: &nostr::prelude::Keys,
+    identity: Option<String>,
+) -> Result<AccountSetupResult, AppError> {
+    runtime
+        .login_encrypted(
+            test_ncryptsec(keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            AccountSetupRequest {
+                identity,
+                ..recovery_request()
+            },
+        )
+        .await
+}
+
+/// Boxed, so the shared fixture's frame stays out of every test's future.
+fn login_weak_encrypted<'a>(
+    runtime: &'a MarmotAppRuntime,
+    keys: &'a nostr::prelude::Keys,
+    identity: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AccountSetupResult, AppError>> + 'a>>
+{
+    crate::client::boxed(move || login_weak_encrypted_inner(runtime, keys, identity))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_encrypted_checks_identity_and_creates_nothing_on_mismatch() {
+    let keys = nostr::prelude::Keys::generate();
+    let other = nostr::prelude::Keys::generate();
+    let setup = |dir: &std::path::Path| {
+        let network = Arc::new(Network::default());
+        serve_relay_lists(&network, &keys);
+        (runtime(dir, network.clone()), network)
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, network) = setup(directory.path());
+    let result = login_weak_encrypted(
+        &runtime,
+        &keys,
+        Some(other.public_key().to_bech32().unwrap()),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(AppError::IdentityKeyMismatch)),
+        "{result:?}"
+    );
+    let home = runtime.accounts().app.account_home();
+    let id = keys.public_key().to_hex();
+    assert!(home.accounts().unwrap().is_empty());
+    assert!(!home.account_dir(&id).exists(), "no journal or marker");
+    assert!(network.attempts.lock().is_empty());
+    runtime.shutdown_and_close().await.unwrap();
+
+    for identity in [Some(keys.public_key().to_bech32().unwrap()), None] {
+        let directory = tempfile::tempdir().unwrap();
+        let (runtime, _network) = setup(directory.path());
+        login_weak_encrypted(&runtime, &keys, identity.clone())
+            .await
+            .unwrap_or_else(|error| panic!("identity {identity:?}: {error:?}"));
+        runtime.shutdown_and_close().await.unwrap();
+    }
+}
+
+/// A signed-out legacy account whose KeyPackage data is a slot-only lifecycle
+/// (nothing adoptable): the encrypted recovery must refuse as the plaintext one
+/// does, and write no marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_setup_recovery_of_signed_out_account_without_adoptable_key_package_refuses_like_nsec()
+ {
+    let keys = nostr::prelude::Keys::generate();
+    let directory = tempfile::tempdir().unwrap();
+    let (runtime, label) =
+        legacy_incomplete_account(directory.path(), Arc::new(Network::default()), &keys);
+    let app = runtime.accounts().app.clone();
+    let home = app.account_home();
+    app.account_storage(&label)
+        .unwrap()
+        .put_key_package_lifecycle(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &cgka_traits::KeyPackageLifecycleState::slot_only("test-slot".into()),
+        )
+        .unwrap();
+    home.set_account_signed_out(&label, true).unwrap();
+    assert!(app.key_package_cutover_replacement_pending(&label));
+    let marker = home.account_dir(&label).join("key-security.json");
+    assert!(!marker.exists());
+    let account = home.account(&label).unwrap();
+    let secret = home.load_signing_keys(&label).unwrap().secret_key().clone();
+
+    let plain = runtime
+        .recover_incomplete_account_setup(
+            AccountSetupRequest {
+                import_nsec: Some(Zeroizing::new(keys.secret_key().to_bech32().unwrap())),
+                ..recovery_request()
+            },
+            true,
+        )
+        .await;
+    let encrypted = runtime
+        .recover_incomplete_account_setup_encrypted(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            recovery_request(),
+            true,
+        )
+        .await;
+
+    assert!(
+        matches!(
+            plain,
+            Err(AppError::AccountSetupKeyPackageRecoveryAvailable)
+        ),
+        "reference plaintext result {plain:?}"
+    );
+    assert!(
+        matches!(
+            encrypted,
+            Err(AppError::AccountSetupKeyPackageRecoveryAvailable)
+        ),
+        "{encrypted:?}"
+    );
+    assert_eq!(home.account(&label).unwrap(), account);
+    assert!(home.account(&label).unwrap().signed_out);
+    assert!(!marker.exists(), "no key-security marker may be written");
+    assert!(home.account_dir(&label).exists());
+    assert!(home.load_signing_keys(&label).unwrap().secret_key() == &secret);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Account B stored under a custom label equal to key A's public-key hex must
+/// not be reactivated or marked by a login with A's backup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_encrypted_does_not_reactivate_a_different_signed_out_account_with_a_colliding_label()
+{
+    let key_a = nostr::prelude::Keys::generate();
+    let key_b = nostr::prelude::Keys::generate();
+    let id_a = key_a.public_key().to_hex();
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    serve_relay_lists(&network, &key_a);
+    let first = runtime(directory.path(), network.clone());
+    let home = first.accounts().app.account_home();
+    home.import_account_idempotent(&id_a, &key_b.secret_key().to_secret_hex())
+        .unwrap();
+    home.set_account_signed_out(&id_a, true).unwrap();
+    let before = home.account(&id_a).unwrap();
+    assert_eq!(before.account_id_hex, key_b.public_key().to_hex());
+    let security = home.key_security_byte(&id_a).unwrap();
+    let marker = home.account_dir(&id_a).join("key-security.json");
+    let marker_before = std::fs::read(&marker).ok();
+
+    let result = login_weak_encrypted(&first, &key_a, None).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(home.account(&id_a).unwrap(), before);
+    assert!(home.account(&id_a).unwrap().signed_out);
+    assert_eq!(home.key_security_byte(&id_a).unwrap(), security);
+    assert_eq!(std::fs::read(&marker).ok(), marker_before);
+    first.shutdown_and_close().await.unwrap();
+
+    // The exact match still reactivates and marks.
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    serve_relay_lists(&network, &key_a);
+    let runtime = runtime(directory.path(), network);
+    let home = runtime.accounts().app.account_home();
+    home.import_nostr_account(&key_a.secret_key().to_secret_hex())
+        .unwrap();
+    home.set_account_signed_out(&id_a, true).unwrap();
+    let result = login_weak_encrypted(&runtime, &key_a, None).await.unwrap();
+    assert_eq!(result.account.account_id_hex, id_a);
+    assert!(!home.account(&id_a).unwrap().signed_out);
+    assert_eq!(home.key_security_byte(&id_a).unwrap(), 0x00);
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Account B stored under a custom label equal to key A's public-key hex must
+/// not receive A's weak marker, and A's backup creates no account for A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn begin_encrypted_onboarding_does_not_mark_a_different_account_with_a_colliding_label() {
+    let key_a = nostr::prelude::Keys::generate();
+    let key_b = nostr::prelude::Keys::generate();
+    let id_a = key_a.public_key().to_hex();
+    let weak_backup = || test_ncryptsec(&key_a, "test123", nostr::nips::nip49::KeySecurity::Weak);
+
+    let directory = tempfile::tempdir().unwrap();
+    let first = runtime(directory.path(), Arc::new(Network::default()));
+    let home = first.accounts().app.account_home();
+    home.import_account_idempotent(&id_a, &key_b.secret_key().to_secret_hex())
+        .unwrap();
+    home.set_account_signed_out(&id_a, true).unwrap();
+    let before = home.account(&id_a).unwrap();
+    assert_eq!(before.account_id_hex, key_b.public_key().to_hex());
+    let security = home.key_security_byte(&id_a).unwrap();
+    let marker = home.account_dir(&id_a).join("key-security.json");
+    let marker_before = std::fs::read(&marker).ok();
+    let checkpoint = home.account_onboarding(&id_a).ok();
+
+    let result = first
+        .accounts()
+        .account_setup()
+        .begin_encrypted_onboarding(weak_backup(), Zeroizing::new("test123".into()), options())
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(home.account(&id_a).unwrap(), before);
+    assert!(home.account(&id_a).unwrap().signed_out);
+    assert_eq!(home.key_security_byte(&id_a).unwrap(), security);
+    assert_eq!(std::fs::read(&marker).ok(), marker_before);
+    assert_eq!(home.account_onboarding(&id_a).ok(), checkpoint);
+    assert_eq!(home.accounts().unwrap().len(), 1, "no account for A");
+    first.shutdown_and_close().await.unwrap();
+
+    // Control: A's own account (label = A's hex) with a ready onboarding
+    // checkpoint, signed out, is marked by the same call.
+    let (_dir, second, _network, keys_a, id) = fixture().await;
+    let manager = second.accounts();
+    let home = manager.app.account_home();
+    let mut checkpoint = manager
+        .setup_records()
+        .onboarding_checkpoint(&id)
+        .unwrap()
+        .unwrap();
+    for step in &mut checkpoint.snapshot.steps {
+        step.status = OnboardingStatus::Passed;
+    }
+    checkpoint.snapshot.ready = true;
+    manager
+        .account_setup()
+        .save_onboarding(&mut checkpoint)
+        .unwrap();
+    home.set_account_signed_out(&id, true).unwrap();
+    assert_ne!(home.key_security_byte(&id).unwrap(), 0x00);
+    let snapshot = manager
+        .account_setup()
+        .begin_encrypted_onboarding(
+            test_ncryptsec(&keys_a, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            options(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.account_id_hex, id);
+    assert_eq!(home.key_security_byte(&id).unwrap(), 0x00);
+    second.shutdown_and_close().await.unwrap();
+}
+
+/// When the weak marker cannot be written for an existing signed-out account,
+/// the failed restart must leave no resumable checkpoint that could reactivate
+/// the account without the marker.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_onboarding_marker_failure_leaves_no_restarted_checkpoint_or_active_account() {
+    let (_dir, runtime, _network, keys, id) = fixture().await;
+    let manager = runtime.accounts();
+    let home = manager.app.account_home();
+    let mut checkpoint = manager
+        .setup_records()
+        .onboarding_checkpoint(&id)
+        .unwrap()
+        .unwrap();
+    for step in &mut checkpoint.snapshot.steps {
+        step.status = OnboardingStatus::Passed;
+    }
+    checkpoint.snapshot.ready = true;
+    manager
+        .account_setup()
+        .save_onboarding(&mut checkpoint)
+        .unwrap();
+    home.set_account_signed_out(&id, true).unwrap();
+    let account = home.account(&id).unwrap();
+    let checkpoint = home.account_onboarding(&id).unwrap();
+    // A non-empty directory where the marker file belongs: Unix cannot rename
+    // a file onto it. Windows renames an existing path aside, so the write can
+    // succeed there; hence this test is Unix-only.
+    let obstacle = home.account_dir(&id).join("key-security.json");
+    std::fs::create_dir_all(&obstacle).unwrap();
+    std::fs::write(obstacle.join("keep"), b"x").unwrap();
+
+    let result = manager
+        .account_setup()
+        .begin_encrypted_onboarding(
+            test_ncryptsec(&keys, "test123", nostr::nips::nip49::KeySecurity::Weak),
+            Zeroizing::new("test123".into()),
+            options(),
+        )
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
+    // Stricter form: the failed attempt changed neither the checkpoint nor
+    // the sign-out, so no later run can activate the account unmarked.
+    assert_eq!(home.account_onboarding(&id).unwrap(), checkpoint);
+    assert_eq!(home.account(&id).unwrap(), account);
+    assert!(home.account(&id).unwrap().signed_out);
+    runtime.shutdown_and_close().await.unwrap();
 }

@@ -278,6 +278,15 @@ pub enum MarmotStatus {
     /// path, NUL hosts are refused at parse) and the author hint is
     /// lowercase hex. The uniffi surface is unaffected (mdk#2362).
     ReferenceUnrepresentable = 140,
+    /// The input is not a parseable NIP-49 `ncryptsec` backup. Retrying the
+    /// same input cannot succeed.
+    InvalidEncryptedSecret = 141,
+    /// The passphrase did not decrypt the NIP-49 backup. A wrong passphrase and
+    /// a tampered ciphertext are indistinguishable.
+    WrongPassphrase = 142,
+    /// The backup asks for a scrypt cost above the supported ceiling; it was
+    /// refused before any key derivation. Detail carries only the cost byte.
+    UnsupportedEncryptionCost = 143,
 }
 
 thread_local! {
@@ -371,6 +380,9 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::KeystoreUnavailable { .. } => MarmotStatus::KeystoreUnavailable,
         MarmotKitError::EmptyPassphrase => MarmotStatus::EmptyPassphrase,
         MarmotKitError::EncryptionFailed { .. } => MarmotStatus::EncryptionFailed,
+        MarmotKitError::InvalidEncryptedSecret => MarmotStatus::InvalidEncryptedSecret,
+        MarmotKitError::WrongPassphrase => MarmotStatus::WrongPassphrase,
+        MarmotKitError::UnsupportedEncryptionCost { .. } => MarmotStatus::UnsupportedEncryptionCost,
         MarmotKitError::Io { .. } => MarmotStatus::Io,
         MarmotKitError::InvalidSticker { .. } => MarmotStatus::InvalidSticker,
         MarmotKitError::StickerNotFound => MarmotStatus::StickerNotFound,

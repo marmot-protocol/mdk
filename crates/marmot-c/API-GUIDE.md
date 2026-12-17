@@ -433,6 +433,16 @@ Import an identity and persist its onboarding gate without publishing, configure
 
 Import an identity and persist its onboarding gate without publishing (`flags = 0`, delegating to `marmot_begin_onboarding_with_options`). Free the returned snapshot with `marmot_onboarding_snapshot_free`.
 
+### `marmot_begin_encrypted_onboarding_with_options`
+
+Import the identity behind a NIP-49 `ncryptsec` backup plus `passphrase` and persist its onboarding gate without publishing, configured by the same bitmask `flags` as `marmot_begin_onboarding_with_options`. Unknown flag bits return `MARMOT_STATUS_INVALID_ARGUMENT` after clearing `*out`; a bad backup or passphrase reports the typed status for that failure. Free the returned snapshot with `marmot_onboarding_snapshot_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotbegin_encrypted_onboarding)
+
+### `marmot_begin_encrypted_onboarding`
+
+Import the identity behind a NIP-49 `ncryptsec` backup plus `passphrase` and persist its onboarding gate without publishing (`flags = 0`, delegating to `marmot_begin_encrypted_onboarding_with_options`). Free the returned snapshot with `marmot_onboarding_snapshot_free`.
+
 Snapshot findings include typed context, purpose, outcome, declared capability,
 owned actions and optional observation revision. The snapshot free releases
 those nested arrays and any `created_inbox_list`. See [C diagnostic ownership](README.md#onboarding-relay-repair)
@@ -1576,6 +1586,12 @@ Log in with an existing identity: an `nsec` (private key) for a local-signing ac
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotlogin)
 
+### `marmot_login_encrypted`
+
+Log in with the identity inside a NIP-49 `ncryptsec` backup plus its passphrase. The Rust runtime API rejects a request identity that names another key with `IdentityKeyMismatch` before creating anything; this binding always passes no identity, so callers are unaffected. An ambiguous partial setup returns `MARMOT_STATUS_ACCOUNT_SETUP_RECOVERY_REQUIRED`, handled with `marmot_login_recovering_incomplete_setup_encrypted`. Free with `marmot_account_summary_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotlogin_encrypted)
+
 ### `marmot_local_account_key_packages`
 
 Local-storage KeyPackage inventory with typed durable provenance. Synchronous SQLCipher I/O on the calling thread; keep it off a UI or main thread. Free with `marmot_account_key_package_inventory_entry_list_free`.
@@ -1611,6 +1627,12 @@ Stored media records for the group, capped by `limit` when `has_limit`. Free wit
 Sign in and finish a setup that was interrupted partway. Free with `marmot_account_summary_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotlogin_recovering_incomplete_setup)
+
+### `marmot_login_recovering_incomplete_setup_encrypted`
+
+`marmot_login_recovering_incomplete_setup` for an identity supplied as a NIP-49 `ncryptsec` backup plus `passphrase`. A surviving setup journal or a durable pending KeyPackage replacement resumes instead of resetting; other leftover KeyPackage data, including a signed-out account with only slot-only KeyPackage state, still returns `MARMOT_STATUS_ACCOUNT_SETUP_KEY_PACKAGE_RECOVERY_AVAILABLE` with nothing changed. Free with `marmot_account_summary_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotlogin_recovering_incomplete_setup_encrypted)
 
 ### `marmot_linked_devices`
 

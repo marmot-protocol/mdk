@@ -123,6 +123,29 @@ impl Marmot {
             .await?
             .into())
     }
+    /// Sign in with a NIP-49 `ncryptsec` backup and persist the identity and its
+    /// onboarding gate, the encrypted counterpart of `begin_onboarding`.
+    ///
+    /// It keeps running when the call is cancelled, so an interrupted setup
+    /// still completes or rolls back.
+    #[marmot_uniffi_macros::survives_cancellation]
+    pub async fn begin_encrypted_onboarding(
+        &self,
+        ncryptsec: String,
+        passphrase: String,
+        options: OnboardingOptionsFfi,
+    ) -> Result<OnboardingSnapshotFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .account_setup()
+            .begin_encrypted_onboarding(
+                Zeroizing::new(ncryptsec),
+                Zeroizing::new(passphrase),
+                options.into(),
+            )
+            .await?
+            .into())
+    }
     pub async fn begin_external_signer_onboarding(
         &self,
         public_key: String,

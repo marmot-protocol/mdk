@@ -8286,6 +8286,87 @@ async fn import_waiting_for_removal_stops_when_shutdown_begins() {
     let _ = runtime.shutdown_and_close().await;
 }
 
+/// The encrypted recovery branch that follows
+/// `AccountSetupKeyPackageRecoveryAvailable` must not open `account_storage`
+/// outside `worker_transactions` either: a removal that
+/// already evicted the caches would otherwise have its deleted database handle
+/// cached again (mdk#3801).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_recovery_key_package_check_does_not_repopulate_evicted_cache_during_removal() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(directory.path());
+    let keys = nostr::prelude::Keys::generate();
+    let secret = keys.secret_key().to_secret_hex();
+    let account = home.import_nostr_account(&secret).unwrap();
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example");
+
+    crate::tests::account_database_from_an_older_build(&app, &account.label);
+    app.ensure_strict_cutover_replacement_intent_before_session_open(&account.label)
+        .unwrap();
+    // A slot-only lifecycle without a pending replacement makes the reset
+    // refuse with AccountSetupKeyPackageRecoveryAvailable.
+    app.account_storage(&account.label)
+        .unwrap()
+        .put_key_package_lifecycle(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &cgka_traits::KeyPackageLifecycleState::slot_only("test-slot".into()),
+        )
+        .unwrap();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let nsec = secret.clone();
+
+    // Simulate `remove_account` holding `worker_transactions` right after
+    // `drop_account_caches` and before `account_home().remove_account`.
+    let tx_guard = runtime.accounts.worker_transactions.lock().await;
+    app.drop_account_caches(&account.label);
+    let cached = || {
+        app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key(&account.label)
+    };
+    assert!(!cached());
+
+    // Call the vulnerable check directly: it runs after reset refused and
+    // released its locks, so it must wait for worker_transactions itself.
+    let recovery = tokio::spawn({
+        let manager = runtime.accounts.clone();
+        async move {
+            manager
+                .encrypted_recovery_adopts_pending_key_package(&nsec)
+                .await
+        }
+    });
+    // Give the recovery time to run as far as it can while removal holds
+    // worker_transactions; it either parks on it or finishes early.
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !recovery.is_finished(),
+            "the key-package check must be parked on worker_transactions while removal holds it"
+        );
+        assert!(
+            !cached(),
+            "the encrypted recovery key-package check must not reopen account_storage before acquiring worker_transactions"
+        );
+    }
+
+    home.remove_account(&account.label).unwrap();
+    drop(tx_guard);
+    let result = tokio::time::timeout(Duration::from_secs(5), recovery)
+        .await
+        .expect("recovery finishes after removal releases worker_transactions")
+        .unwrap();
+    // Only the cache is asserted; Ok(false) or an error are both fine here.
+    let _ = result;
+    assert!(
+        !cached(),
+        "account storage cache must remain empty after removal"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 /// Continuous broadcast traffic must not starve block-list refreshes on
 /// `subscribe_timeline_messages` or chat mute expiry on
 /// `subscribe_chat_list` (mdk#3801).
