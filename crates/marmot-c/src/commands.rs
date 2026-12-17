@@ -1263,6 +1263,10 @@ c_cmd! {
     /// wake).
     async fn marmot_catch_up_accounts() -> unit = catch_up_accounts;
 
+    /// Catch up running accounts and write the ID tracked by the opt-in
+    /// notification subscription.
+    async fn marmot_catch_up_accounts_with_id() -> scalar(u64) = catch_up_accounts_with_id;
+
     /// Per-account notification switches. Free with
     /// `marmot_notification_settings_free`.
     sync fn marmot_notification_settings(account_ref: str) -> rec(MarmotNotificationSettings) = notification_settings;

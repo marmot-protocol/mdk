@@ -593,9 +593,15 @@ Only after explicit recipient consent. Free with marmot_group_recovery_status_fr
 
 ### `marmot_catch_up_accounts`
 
-One-time catch-up across every running account (e.g. after a push wake).
+One-time catch-up across every running account, for example after a push wake.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcatch_up_accounts)
+
+### `marmot_catch_up_accounts_with_id`
+
+Catch up every running account and write the monotonic ID to `out`. Match this ID against `MARMOT_NOTIFICATION_SUBSCRIPTION_EVENT_DRAINED_THROUGH` on an opt-in notification subscription.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcatch_up_accounts_with_id)
 
 ### `marmot_clear_push_registration`
 
@@ -1904,7 +1910,13 @@ Per-account notification switches. Free with `marmot_notification_settings_free`
 
 ### `marmot_notifications_subscription_next`
 
-Block until the next item, the timeout, or stream close. `timeout_ms == 0` waits indefinitely. Returns `MARMOT_STATUS_OK` (out set; free with `marmot_notification_update_free`), `MARMOT_STATUS_TIMEOUT`, or `MARMOT_STATUS_CLOSED` (out NULL for both).
+Block until the next local-notification candidate (skipping catch-up drain markers), the timeout, or stream close. `timeout_ms == 0` waits indefinitely. Returns `MARMOT_STATUS_OK` (out set; free with `marmot_notification_update_free`), `MARMOT_STATUS_TIMEOUT`, or `MARMOT_STATUS_CLOSED` (out NULL for both). Do not mix with `marmot_notifications_subscription_next_event` on the same subscription handle.
+
+### `marmot_notifications_subscription_next_event`
+
+Block until the next notification stream event (either a notification candidate or a `DrainedThrough` catch-up marker), the timeout, or stream close. `timeout_ms == 0` waits indefinitely. Returns `MARMOT_STATUS_OK` (out set; free with `marmot_notification_subscription_event_free`), `MARMOT_STATUS_TIMEOUT`, or `MARMOT_STATUS_CLOSED` (out NULL for both). Open with `marmot_subscribe_notification_events` and use this as the only reader. Match the exact ID returned by `marmot_catch_up_accounts_with_id` on the same runtime. Keep a bounded wake timer in case the marker is withheld after incomplete input or failed projection.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#notificationssubscriptionnext_event)
 
 ### `marmot_notifications_subscription_set_callback`
 
@@ -1919,6 +1931,10 @@ Request cancellation of this subscription's callback pump, if any. Non-blocking:
 Free the subscription handle. Requests callback-pump cancellation without waiting (a callback may still be running after this returns — do not free `user_data` on that basis). NULL is a no-op. Free every handle before the client that created it.
 
 ### `marmot_notification_settings_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
+### `marmot_notification_subscription_event_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
 
@@ -2923,9 +2939,15 @@ Subscribe to live materialized timeline updates for a group (`group_id_hex` non-
 
 ### `marmot_subscribe_notifications`
 
-Subscribe to notification updates. Free with `marmot_notifications_subscription_free` (before freeing the client).
+Subscribe to notification candidates. Free with `marmot_notifications_subscription_free` (before freeing the client).
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsubscribe_notifications)
+
+### `marmot_subscribe_notification_events`
+
+Subscribe to ordered notification candidates and catch-up drain markers. Read with `marmot_notifications_subscription_next_event`. Free with `marmot_notifications_subscription_free` (before freeing the client).
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsubscribe_notification_events)
 
 ### `marmot_subscribe_chats`
 

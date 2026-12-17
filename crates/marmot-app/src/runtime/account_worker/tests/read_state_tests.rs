@@ -59,7 +59,7 @@ async fn an_event_follows_the_publish_that_holds_its_write() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(&dir);
     let (mut client, state) = publishing_client(&app).await;
-    let (events, mut received) = broadcast::channel(4);
+    let (events, mut received) = RuntimeEventSender::channel(4);
 
     let echoed = client
         .create_group("echoed", &[])
