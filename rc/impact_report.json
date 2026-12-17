@@ -57,6 +57,7 @@
       "- Durable account-scoped `AutomaticFetchPolicy` (`images`, `videos`, `audio`, `files`, `remote_avatars`, `sender_audience`, `host_policy`) persisted in SQLite with UniFFI and C ABI parity (`automatic_fetch_policy`, `set_automatic_fetch_policy`, `begin_network_class_update`, `set_runtime_network_class`, `trusted_fetch_senders`, `set_trusted_fetch_sender`, `clear_trusted_fetch_senders`).",
       "- Runtime-only `RuntimeNetworkClass` (`Unknown`, `Offline`, `Metered`, `Unmetered`, `Restricted` for OS Lockdown Mode) with race-free single-use generation fencing and cancellation-safe in-flight lease revocation on policy, trust, or network tightening.",
       "- Typed `PolicyBlockReason` (`NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, `Disabled`) on `AttachmentTransferStatus` when `state` is `PolicyBlocked` or `Paused` by automatic fetch policy, and `AvatarAcquisitionState::HeldForPolicy` for policy-held `RemoteImage` avatars across requests, snapshots, and subscriptions.",
+      "- `MarmotAppRuntime::begin_nip46_onboarding`, `Marmot::begin_nip46_onboarding`, and `marmot_begin_nip46_onboarding` adopt a verified `Ready` MDK-owned NIP-46 session into MDK's durable interactive multi-step onboarding flow (`OnboardingSnapshot` / `AccountSetup`) without publishing relay lists or KeyPackages upfront, preserving full restart/suspend restoration (`restore_nip46_sessions` + `nip46_resume`), `cancel_onboarding` / `recover_onboarding` session teardown, and `WaitingForSigner` / `ReconnectSigner` error mapping across all signing steps.",
       "- Extended `0x8014` (`marmot.transport.nostr.welcome-wrap-key.v1`, `MLKEM768-X25519`) wrap-key support to `kind 463` `ReInit` offers and Epoch-1 `ReInit` Welcomes over standard NIP-59 `kind 442` (`delivery_kind = 2`), with automatic fresh offer regeneration upon `0x8014` upgrade while retaining prior unexpired offers, fail-closed `0x8014` anti-downgrade validation on `kind 463` offers and Phase-1 `ReInit` Commits, clean `i`-tagged `kind 444` fallback when a peer offer omits `0x8014`, and atomic `wrap_sk` cleanup across `G_new` install, lapse, abandonment, dismissal, removal, and local forget (#4158).",
       "- Held early-arriving external-ratchet-tree `ReInit` Welcomes cleanly through `ReInitDeferred` in `marmot-app` until Phase-1 settlement completes and wakes pending external-tree fetches (#4158).",
       "- Added KeyPackage-scoped `0x8014` (`marmot.transport.nostr.welcome-wrap-key.v1`, `MLKEM768-X25519`) advertising, validation (FIPS 203 modulus and low-order Curve25519 point checks), `private_key_package_metadata` / `KeyPackageRequirements::validate_private_sibling` for `kind 460` private sibling KeyPackages, local `wrap_sk` OpenMLS persistence and atomic co-deletion with `init_key`, and fail-closed anti-downgrade selection across `cgka-traits`, `storage-sqlite`, `cgka-engine`, `transport-nostr-adapter`, and `nostr-directory` (#4158).",
@@ -70,7 +71,7 @@
       "- `is_post_quantum_ciphersuite`, `is_post_quantum_ciphersuite_id` and `known_secondary_ciphersuite_ids`, read from the one table of suites this build operates, which names suites by OpenMLS variant so a codepoint move follows the OpenMLS pin (#4234).",
       "- `reinit_upgrade_account_proof_transition`: the transition an upgrade should request, `RequireV3Only` when the target is post-quantum and every offer and this device carry a valid `0x8011` proof, `Preserve` otherwise (#4235).",
       "- JSON error code `external_signer_unanswered`, with the account id: the account's registered signer did not answer a Blossom upload or delete authorization in time (its three-minute limit passed, or its NIP-46 request timed out), so check the signer and retry the command instead of registering it again. Uploads that waited forever on such a signer now end with it (`#4141`).",
-      "- `wn devices status` shows the device group's id, ciphersuite and required components, the SHA-256 of the account post-quantum key each device's leaf carries, this device's own key, and each KeyPackage slot, so testers can compare devices after linking (`marmot#562`).",
+      "- `wn devices status` shows the device group's id, ciphersuite and required components, the SHA-256 of the account quantum-safe key each device's leaf carries, this device's own key, and each KeyPackage slot, so testers can compare devices after linking (`marmot#562`).",
       "- Advertised `GROUP_REINIT_COMPONENT_ID` (`0x8010`) in `MarmotApp::supported_app_component_ids()` / KeyPackage capabilities (`Part of #3976`).",
       "- Wired `AppClient::stitch_reinit_continuity_and_sync` across open, sync, and local-effect checkpoints with multi-hop push retirement, rotated push registration queuing, `archived` mirror carry-over, and `Removed` / `SnapshotRefresh` projection updates (`Part of #3976`).",
       "- Added transparent `ReInit` lineage head resolution across `MarmotApp`, `AppClient`, `ReadState`, `MarmotAppRuntime`, `ConversationWindow`, `subscribe_{messages,timeline_messages,chats,group_state}`, drafts, pin/mute/archive/read markers, and origin-hop encrypted media secret lookup, while rejecting stale local submissions targeting retired predecessors (`Part of #3976`).",
@@ -85,17 +86,42 @@
       "- Added `AttachmentVerification`: an attachment's `AttachmentKind` sniffed from its verified bytes (JPEG, PNG, GIF, WebP, HEIC, AVIF, MP4, M4A, MP3, Ogg, WAVE, PDF, plain text, ZIP, APK, executable, unknown), whether it matches the declared type (`AttachmentDeclaredMatch`), what opening it does (`AttachmentOpenClass`: `Media`, `Document`, `Archive`, `RunsCode`) and the `file_name` for any file written from it. Local assets and handoffs carry it; `AttachmentVerification::of_bytes` judges a body in memory (#4223).",
       "- Added `display_file_name`, a sender's file name made safe to show: last path component, no control, bidirectional or invisible characters, at most 128 bytes (#4223).",
       "- `MarmotAppRuntime::device_security_status` returns a `DeviceSecurityStatus` for a device-group security screen: the trusted device group's id, ciphersuite and required app components with the account post-quantum key each roster device's leaf carries (`DeviceGroupSecurity`, `DeviceGroupDeviceKey`), this device's own account post-quantum key, and one `KeyPackageSlotStatus` per configured ciphersuite, primary first. Keys are SHA-256 hashes; the read returns no secret (`marmot#562`).",
+      "- `MarmotAppRuntime::begin_nip46_onboarding(session, options)` adopts a verified `Ready` MDK-owned NIP-46 session into MDK's durable interactive onboarding flow (`OnboardingSnapshot` / `AccountSetup`), enforcing session ownership, `unlinked` and `local_signing` gating, rollback on failure, cold-restart restoration without starting the normal account worker before `snapshot.ready`, and `WaitingForSigner` (`SignerUnavailable` / `SignerRejected`) error mapping across signing steps.",
+      "- `MarmotAppRuntime::device_link_activity` returns published incoming device-link attempts (`DeviceLinkAttempt` and `DeviceLinkAttemptState`) without advancing pairing or invoking the signer. Refresh on `DeviceLinkActivityChanged`.",
+      "- `marmot_app` re-exports the shared reference decoder at the crate root \u2014 `decode_reference`, `DecodedReference`,",
+      "  `ReferenceContext`, `ReferenceDecodeError` and `ReferenceTarget` \u2014 as the surface the UniFFI/C bindings consume",
+      "  (mdk#2362).",
       "- `marmot_send_custom_event_to_members_with_client_token` is the C binding of `send_custom_event_to_members_with_client_token`; free its result with `marmot_local_send_acceptance_free`. Requires the matching header and library (`#3913`).",
       "- `marmot_next_retention_sweep_due` is the C binding of `next_retention_sweep_due`; free its result with `marmot_retention_sweep_due_free`. Requires the matching header and library (`#3986`).",
       "- Added additive C ABI `marmot-push-v2` bindings: `MarmotPushServerKemConfig`, `marmot_push_server_kem_config_free`, `marmot_push_server_kem_config`, `marmot_set_push_server_kem_public_key`, and `marmot_upsert_push_registration_v2`, preserving backwards compatibility for `marmot_upsert_push_registration` (`#4159`).",
       "- Added `marmot_dismiss_reinit_successor_notice` (#4185).",
       "- `marmot_device_security_status` writes an owned `MarmotDeviceSecurityStatus` (nested `MarmotDeviceGroupSecurity`, `MarmotDeviceGroupDeviceKey` and `MarmotKeyPackageSlotStatus`), freed with `marmot_device_security_status_free`. Regenerate `marmot.h` and use the matching library (`marmot#562`).",
+      "- `marmot_begin_nip46_onboarding` mirrors `Marmot::begin_nip46_onboarding` over the C ABI, returning a `MarmotOnboardingSnapshot` freed with `marmot_onboarding_snapshot_free`.",
+      "- Read published incoming device link requests with `marmot_device_link_activity`. Free returned lists with `marmot_device_link_attempt_list_free`. Refresh them on `MARMOT_EVENT_DEVICE_LINK_ACTIVITY_CHANGED`.",
+      "- The C ABI gains `marmot_decode_reference`: a client-free decode of one Nostr reference token for a `MarmotReferenceContext`",
+      "  discriminant (0 Identity, 1 Event, 2 Prose \u2014 the enum is exported in the generated header, so C callers pass its",
+      "  `MARMOT_REFERENCE_CONTEXT_*` constants instead of hard-coding the numbers), writing an owned `MarmotDecodedReference` (typed",
+      "  target plus untrusted relay, author and kind hints) or, for a bounded failure, NULL with a `MarmotReferenceDecodeError` reason",
+      "  while still returning `MARMOT_STATUS_OK` without touching `marmot_last_error_message()` \u2014 a bounded rejection is not a",
+      "  failed call, so it preserves the most recent failure's diagnostic and reports only through the reason. Free the record with",
+      "  the new `marmot_decoded_reference_free` (mdk#2362). A reference",
+      "  that decodes but whose target carries a U+0000 byte \u2014 which a NUL-terminated C string cannot hold unaltered \u2014 returns",
+      "  `MARMOT_STATUS_REFERENCE_UNREPRESENTABLE` (140), sets `*out` to NULL, and leaves `*out_reason` unchanged, instead of",
+      "  silently altering the identifier; the uniffi surface is unaffected. The hints cannot carry a U+0000: relay hints are",
+      "  WHATWG-serialized relay URLs (C0 controls percent-encode in the path, NUL hosts are refused at parse) and the author",
+      "  hint is lowercase hex. Matching headers/libraries required.",
       "- `Marmot::send_custom_event_to_members_with_client_token` exposes durable token-bound custom event sends restricted to an allowed list of member account public keys, settling to `LocalSendStatusFfi::RefusedNewMembers` if an unlisted account is present in the selected encryption epoch right before encryption (`#3913`).",
       "- `Marmot::next_retention_sweep_due` returns `RetentionSweepDueFfi`, whose `due_at_ms` is when `sweep_expired_retention` next has work to do for an account, or `None` when nothing will expire, so a host can schedule its background sweep instead of waking on a fixed timer (`#3986`).",
       "- Added additive UniFFI `marmot-push-v2` bindings: `PushServerKemConfigFfi`, `Marmot::push_server_kem_config`, `Marmot::set_push_server_kem_public_key`, and `Marmot::upsert_push_registration_v2`, while keeping existing `upsert_push_registration` backwards-compatible (`#4159`).",
       "- Added `Marmot::dismiss_reinit_successor_notice` to dismiss that notice (#4185).",
       "- Added `MediaAttachmentReferenceFfi.display_name` (defaults to empty on input, ignored there): the sender's file name made safe to show (#4223).",
       "- `device_security_status` returns a `DeviceSecurityStatusFfi` for a device-group security screen: the trusted device group's id, ciphersuite and required app components, the account post-quantum key each roster device's leaf carries, this device's own key, and each KeyPackage slot (primary first) with whether it is published. Keys are SHA-256 hashes, as `peer_pq_key_alerts` shows them (`marmot#562`).",
+      "- `Marmot::begin_nip46_onboarding(session, options)` exports interactive multi-step onboarding for MDK-owned NIP-46 sessions (`Nip46SessionFfi` -> `OnboardingSnapshotFfi`), checking session ownership and keeping `nip46_login` available for compatibility.",
+      "- Read published incoming device-link activity without starting pairing work or asking an external signer to sign. Refresh it on the new `DeviceLinkActivityChanged` event, which fires before the worker waits on the signer; `DeviceLinkChanged` keeps its timing.",
+      "- `decode_reference(reference, context)` decodes a Nostr reference token (`npub`, `nprofile`, `note`, `nevent` or",
+      "  `naddr`, bare or `nostr:`-wrapped, plus bare hex where the context admits it) into its typed target plus untrusted",
+      "  relay, author and kind hints, failing with bounded `Malformed` / `UnsupportedFamily` / `SecretRejected` reasons and",
+      "  no network I/O (mdk#2362).",
       "- `SqliteAppStorage::rebind_attachment_uploads` rebinds staged outgoing uploads to the descriptors of a re-encryption at a newer epoch, or for the ReInit successor that replaced their group, moving each row's `group_id_hex`, `slot_json` and `source_epoch` together so ownership and promotion still match the sent message (`#2158`, `#4194`).",
       "- `ConversationPresentationPage::original_plaintext` captures retained `app_events.plaintext` for edited chat rows in the same bounded read transaction so prepared conversation mention classification stays aligned with `unread_mention_count` across edits (#3866).",
       "- Added `app/reinit_lineage.rs`, `cross/reinit_lineage.rs`, and lineage-aware continuity across `app/chat_list` (including `small_state.rs`, `pages.rs`, `query.rs`), `app/message_drafts/revisioned.rs`, `app/local_submissions.rs`, and `cross/wipe.rs` (`Part of #3976`).",
@@ -109,7 +135,10 @@
       "- `SqliteAppStorage::earliest_retention_expiry_after` returns the earliest pinned retention expiry after a time, in any group, including groups whose policy is now `0` and groups absent from the chat list. It is one seek of the new index, however much expiring history an account keeps (`#3986`).",
       "- Added `AccountPushServerKemConfig`, `AccountGroupPushTokenV2`, `AccountGroupPushTokenTombstoneV2`, `AccountPushLeafBindingV2`, and `PushV2ReconcileOutcome`, along with `SqliteAppStorage` server KEM config reads and writes (`push_server_kem_config`, `upsert_push_server_kem_config`), v2 registration queueing (`upsert_push_registration_with_kem`, `queue_push_registration_shares`), active token/tombstone projection (`apply_group_push_token_v2`, `apply_group_push_token_v2_tombstone`, `active_group_push_tokens_v2`, `active_group_push_token_tombstones_v2`, `max_own_push_v2_owner_ts`), rollback-horizon leaf reconciliation / rewind reactivation / purge (`reconcile_group_push_v2_leaves`), and ReInit/forget/wipe cleanup (`#4159`, `marmot#460`).",
       "- `SqliteAppStorage::{set_chat_pinned_at_head, delete_message_draft_at_head}`, which also return the `ReInit` head the transaction wrote to (#4181).",
-      "- Registered `LEAF_INSTANCE_COMPONENT_ID` (`0x8013` / `marmot.member.leaf-instance.v1` / `LeafInstanceV1`) in `app_components` and `PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE` (`0xf2e3` / `marmot.feature.push_notifications.v2`), `PushSignedRecordV2`, `encode_push_signed_record_v2`, `push_record_v2_sign_content`, `record_digest_v2`, and `push_v2_have_prefix` in `push_notifications` (`#4159`)."
+      "- `SqliteAppStorage::scrub_settled_deleted_app_events`, `SqliteAppStorage::scrub_deleted_app_events_by_control`, and `ScrubDeletedAppEventsResult` to zero-overwrite and scrub deleted `app_events` rows, dependent `kind: 1009` edits, `message_timeline` / `chat_list_rows` copies, `imported_media_file_keys`, `encrypted_media_epoch_secret_references`, unreferenced media files, and retired media epoch secrets past the convergence rollback horizon or on immediate local delete (#4433).",
+      "- `SqliteAppStorage::secure_prune_read_expired_app_events` and `SqliteAppStorage::secure_prune_read_expired_app_events_with_commit` to prune eligible expired rows while preserving unread expired rows and their `kind IN (7, 1009, 1018)` modifiers (#4433).",
+      "- Registered `LEAF_INSTANCE_COMPONENT_ID` (`0x8013` / `marmot.member.leaf-instance.v1` / `LeafInstanceV1`) in `app_components` and `PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE` (`0xf2e3` / `marmot.feature.push_notifications.v2`), `PushSignedRecordV2`, `encode_push_signed_record_v2`, `push_record_v2_sign_content`, `record_digest_v2`, and `push_v2_have_prefix` in `push_notifications` (`#4159`).",
+      "- Added canonical `(group_id, member_id)`-salted `push_token_fingerprint_v1` / `push_token_fingerprint_v1_str`, account-salted `local_push_token_fingerprint_v1` / `local_push_token_fingerprint_v1_str`, and group-scoped `removal_fallback_push_token_fingerprint_v1_str` in `cgka_traits::push_notifications`."
     ],
     "Breaking changes": [
       "- Added account-database schema migration `0251_app_group_reinit_continuity`, creating the `app_group_reinit_continuity` ledger and `app_group_reinit_detached` local-detach tombstone table, suppressing superseded predecessor rows in `chat_list_rows` (`list_scope = 3`, `list_unread = 0`), marking un-stitched `reinitialized != 0` rows (`list_scope = 2`), and refusing schema downgrade below version 251 (`Part of #3976`).",
@@ -159,6 +188,13 @@
       "- `MarmotAppEvent`, `MarmotEventFfi`, and `MarmotEvent` (`MarmotEvent_Tag`) gain `PendingExternalTreeInvitesChanged` (`#4312`). Exhaustive matches in Rust, Swift, and Kotlin must handle the new variant; in C, `MARMOT_EVENT_PENDING_EXTERNAL_TREE_INVITES_CHANGED` is appended at the end of `MarmotEvent_Tag` so existing tag values do not shift, and consumers must regenerate `marmot.h` and use the matching library.",
       "- `storage-sqlite`: migration `0259_external_tree_invite_consent` adds `awaiting_consent` to `held_ratchet_tree_welcomes` and bumps the account database schema version to 259 (older binaries refuse upgraded databases; schema downgrade is not supported), and `HeldRatchetTreeWelcome` gains `pub awaiting_consent: bool`.",
       "- `cgka-engine`: `RatchetTreeFetchInspection::Ready` gains `unverified_group_name` and `unverified_group_description`.",
+      "- `storage-sqlite` advances account schema version to `264` (`0264_binary_group_fanout_records`) to gate the new binary record envelopes (`MDKGR` v1, `MDKTF` v1, `MDKS` v3, `MDKPQRW` v1). Existing `0.23.0` and `0.24.0-rc.*` databases upgrade transparently on open without rewriting legacy rows, while older `0.24.0-rc.*` binaries capped at schema `263` refuse to open upgraded databases with `UnsupportedSchemaVersion`.",
+      "- **OpenMLS value encoding v3 (`storage-sqlite`)**: added no-op schema migration `0263_openmls_values_v3` so older binaries without the v3 decoder refuse to open upgraded databases cleanly (`StorageError::UnsupportedSchemaVersion`) rather than misreading `[0x00, 0x03]` rows. Downgrading a database after opening it on this release is unsupported; upgrading existing databases is automatic and lazy without rewriting tables (Part of `#4414`).",
+      "- `cgka-engine`: `RatchetTreeFetchInspection::Ready` gained `reinit_predecessor_blob_endpoints`, carrying the predecessor",
+      "  group's authenticated `encrypted-media.v2` `blossom-v1` `default_blob_endpoints` preserved on its settled `ReInit`",
+      "  tombstone (#4432).",
+      "- Added account-database schema migration `0262_app_event_content_scrubbed` (`app_events.content_scrubbed`), advancing the SQLite schema version to 262; older binaries reject upgraded account databases (`StorageError::UnsupportedSchemaVersion`) (#4433).",
+      "- `storage_sqlite::RetentionExpiryScan` gains `prunable_expired_rows: bool` to distinguish groups with eligible read expired rows from groups holding only unread expired rows; callers constructing `RetentionExpiryScan` with a struct literal must set the new field (#4433).",
       "- Added account database migration `0258_peer_pq_key_pin_sets` (`peer_pq_key_pins` keyed by account and key, with `superseded`), advancing the SQLite schema version to 258; older binaries reject upgraded account databases (`StorageError::UnsupportedSchemaVersion`). Each existing pin becomes its account's only pinned key.",
       "- `storage_sqlite::SqliteAppStorage::peer_pq_key_pin` is replaced by `peer_pq_key_pins`, which returns every key pinned for the account.",
       "- `MarmotAttachmentTransferStatus` in the C ABI gains `has_policy_block_reason` and `policy_block_reason` fields (changing the struct layout; rebuild C/Swift callers against the regenerated `marmot.h` and matching library).",
@@ -169,6 +205,7 @@
       "- `RelayTelemetryExporter::export_once_with_app_performance` with `Some(snapshot)` now omits app and runtime histogram OTLP sums (and a non-empty snapshot baseline keeps sums omitted for that collection period) because snapshots only carry rounded millisecond sums. Callers exporting app or runtime histograms directly should switch to `RelayTelemetryExporter::export_once_with_app_performance_recorder` to keep exact sums.",
       "- Extended exhaustive public `cgka-traits` and `marmot-app` types (`EngineError::WelcomeAuthorBlocked`, `PeelerError::{NotAddressedToThisDevice, LegacyWelcomeRejected, Storage}`, `PeeledContent::Welcome::pq_welcome`, `WelcomeMetadata::pq_wrap`, `WelcomeMetadata::key_package_ref`, `KeyPackageMetadata::welcome_wrap_key`, `Group::local_copy_welcome_created_at_is_lower_bound`, `DeferredReInitWelcome::pq_welcome`, and `MarmotAppConfig::welcome_receive_policy`) and `KeyPackageBundleStorage` / `WelcomeWrapKeySource` / `WelcomeAuthorBlockChecker` for post-quantum Welcome wrapping (#4158).",
       "- Removed `wn-agent` (`crates/agent-connector`), `crates/agent-control`, and all host integrations and installers (`integrations/*`, Hermes/OpenClaw plugins, terminal harnesses, and the `wn-agent-v*` release track). Agent integrations have moved to [Marmot Agents](https://github.com/marmot-protocol/marmot-agents); previously published `wn-agent-v*` releases remain archived on MDK's GitHub Releases page for historical reference.",
+      "- Replaced the unsalted `marmot_app::push_token_fingerprint(platform, token_bytes)` helper with `(group_id, member_id_hex)`-salted `push_token_fingerprint(group_id, member_id_hex, platform, token_bytes) -> Result<String, AppError>` and added account-salted `local_push_token_fingerprint(member_id_hex, platform, token_bytes)` for local registration handles. UniFFI and C ABI surfaces are unchanged.",
       "- `cgka_engine::group_authority::GroupAuthorityFacts`: added `reinitialized: bool` reflecting terminal `ReInit` state (`Part of #3976`).",
       "- Removed `complete_reinit_phase2_with_ratchet_tree_mode`. Phase 2 by reference is now staged with `prepare_reinit_phase2_reference` (its encrypted tree blob stored before commit), committed with `commit_prepared_reinit_phase2` once the caller has attached locators, or dropped with `abort_prepared_reinit_phase2`; `measure_reinit_phase2_inline_welcomes` measures the inline Welcomes without committing. A crash between prepare and commit leaves `G_old`'s resumption PSK intact, and the next attempt discards the leftover state (#4191).",
       "- Removed `engine::ciphersuite_preference_rank`; creators now order suites by `ciphersuite_security_rank`, which moved from `reinit::` to the crate root (#4234).",
@@ -184,16 +221,22 @@
       "- Every leaf now advertises `0x8013` (`marmot.member.leaf-instance.v1`) and `0xf2e3` (`marmot.feature.push_notifications.v2`), so existing groups schedule one leaf-refresh SelfUpdate after upgrade and after each Welcome join (`#4159`).",
       "- Added `AppGroupRecord.successor_group_id_hex` and `AppGroupRecord.successor_status` (`AppReInitSuccessorStatus`: `Awaiting`, `NotReceived`, `Dismissed`). A reinitialized group whose successor has not joined names that successor, and reads `NotReceived` once `REINIT_SUCCESSOR_NOTICE_DELAY_SECS` (one day) passes or the successor can no longer arrive, so hosts can show the \"successor group not received\" notice (#4185).",
       "- `MarmotAppRuntime::attachment_local_assets` returns `AttachmentLocalAsset` (`reference`, `byte_count`, `verification`) instead of `RetainedAttachmentAsset`, and `AttachmentHandoff` gains `verification` (#4223).",
+      "- `MarmotAppEvent` gains `DeviceLinkActivityChanged`. Update exhaustive event matches; `DeviceLinkChanged` retains its interactive snapshot timing.",
+      "- Added `AppGroupMlsState.ciphersuite` (`u16`) and `AppGroupMlsState.leaf_count` (`u32`) so callers and conformance harnesses can inspect a group's active MLS ciphersuite and total device leaf count alongside its deduplicated account `member_count`.",
+      "- Changed `push_token_fingerprint` to require `(group_id, member_id_hex, platform, token_bytes)` and return `Result<String, AppError>`, removing the legacy unsalted 2-argument helper; added `local_push_token_fingerprint` for local account registrations.",
       "- Added `mentions_viewer` to `MarmotConversationMessageReferences`, changing its C struct layout and that of enclosing `MarmotConversationMessage` (#3866). Regenerate `marmot.h` and use the matching library.",
       "- Added `reinitialized: bool` to `MarmotAppGroupRecord` and `MARMOT_GROUP_LIFECYCLE_STATE_REINITIALIZED` to `MarmotGroupLifecycleState`, updating C ABI struct layout (`Part of #3976`).",
       "- Appended `MarmotStatus::ExternalSignerUnanswered = 137` (`MARMOT_STATUS_EXTERNAL_SIGNER_UNANSWERED`): the registered signer did not answer a Blossom upload or delete authorization in time. The signer is still registered, so check it and retry later instead of asking the user to register it again. Handle it in switches over `MarmotStatus` (`#4141`).",
       "- Added `successor_group_id_hex`, `has_successor_status` and `successor_status` (`MarmotReInitSuccessorStatus`) to `MarmotAppGroupRecord`, changing its C struct layout and that of the types that embed it (#4185).",
       "- Added `verification` (`MarmotAttachmentVerification`: `kind`, `declared_media_type`, `declared_match`, `open_class`, `file_name`) to `MarmotAttachmentLocalAsset` (nullable), `MarmotAttachmentHandoff` and `MarmotMediaDownloadResult`, and `display_name` to `MarmotMediaAttachmentReference` (output only; ignored and may be NULL on input), changing those structs' layouts. Added the enums `MarmotAttachmentKind`, `MarmotAttachmentDeclaredMatch` and `MarmotAttachmentOpenClass` (#4223).",
+      "- `MarmotEvent` gains the tag `MARMOT_EVENT_DEVICE_LINK_ACTIVITY_CHANGED`, appended after the existing tags so their values are unchanged. Update exhaustive event switches and rebuild clients with the matching header and library.",
+      "- Appended `MarmotStatus::ReferenceUnrepresentable = 140` (`mdk#2362`); exhaustive C switches on `MarmotStatus` must handle it.",
       "- Added `ConversationMessageReferencesFfi.mentions_viewer` (Swift/Kotlin `mentionsViewer`) to expose MDK's authoritative active-account mention classification on prepared conversation rows independently of bounded display references (#3866). Regenerate Swift/Kotlin bindings and pair them with the matching native library.",
       "- Added `AppGroupRecordFfi.reinitialized: bool` and `GroupLifecycleStateFfi::Reinitialized` (`Part of #3976`).",
       "- New `MarmotKitError::ExternalSignerUnanswered { account }`: the registered signer did not answer a Blossom upload or delete authorization in time (its three-minute limit passed, its NIP-46 request timed out, the adapter refused the signature, or the host callback returned `ExternalSignerUnanswered`). The signer is still registered, so check it and retry later instead of asking the user to register it again. Other signing paths report a signer that does not answer as before. Exhaustive matches on `MarmotKitError` must handle the new variant (`#4141`).",
       "- Added `AppGroupRecordFfi.successor_group_id_hex` and `AppGroupRecordFfi.successor_status` (`ReInitSuccessorStatusFfi`: `Awaiting`, `NotReceived`, `Dismissed`) for a reinitialized group whose successor has not joined, so hosts can re-key their own per-chat state and show the \"successor group not received\" notice (#4185).",
       "- Added required `AttachmentLocalAssetFfi.verification`, `AttachmentHandoffFfi.verification` and `MediaDownloadResultFfi.verification` (`AttachmentVerificationFfi`: `kind`, `declared_media_type`, `declared_match`, `open_class`, `file_name`), with the enums `AttachmentKindFfi`, `AttachmentDeclaredMatchFfi` and `AttachmentOpenClassFfi`. Decode and present received attachments by `kind` and name written files from `file_name`, never from the declared type or the sender's name (#4223).",
+      "- `MarmotEventFfi` gains `DeviceLinkActivityChanged { account_id_hex, account_label }`; update exhaustive event switches and regenerate bindings alongside the native library.",
       "- Added migration `0251_app_group_reinit_continuity` (`app_group_reinit_continuity`, `app_group_reinit_detached`, `idx_account_groups_reinitialized`, and `chat_list_rows` continuity triggers with `list_scope = 3` for superseded predecessors) and added `reinitialized: bool` to `StoredAccountGroupState` (`Part of #3976`).",
       "- `SqliteAccountStorage::ensure_hidden_reinit_predecessor_for_import` returns whether it inserted a new link (`StorageResult<bool>`) (`Part of #3976`).",
       "- Added account-database schema migration `0248_group_reinit_lineage`, creating `cgka_group_reinit_lineage`, backfilling existing non-device `ReInit` pairs with durable verified completion evidence (`created_locally` creator admission or matching `accepted_reinit_welcomes` digest + `resumption_psk_erased`) and verified successor OpenMLS `GroupContext` ciphersuites, and implementing `GroupStorage`'s authenticated `ReInit` lineage methods. Older binaries refuse schema version 248; schema downgrade is not supported (`Part of #3976`).",
@@ -201,6 +244,10 @@
       "- Added `lineage_hop_index: u32` (`#[serde(default)]`) to `TimelineMessageRecord` so `canonical_order_key()` preserves hop-shifted chronology across stamped lineage heads (`Part of #3976`).",
       "- Added account-database schema migration `0249_app_event_retention_expiry_index`, a partial index on `app_events(retention_expires_at, group_id_hex)` over rows that carry an expiry. Older binaries refuse schema version 249; schema downgrade is not supported (`#3986`).",
       "- Added account schema migration `0252_push_v2_state` creating `push_server_kem_configs`, `group_push_tokens_v2`, and `group_push_token_tombstones_v2` (schema version 252); older readers refuse upgraded account databases (`#4159`).",
+      "- Account schema migration `0264_binary_group_fanout_records` gates binary `MDKGR` v1, `MDKTF` v1, and `MDKS` v3 writes so older binaries capped at schema `263` refuse upgraded databases with `UnsupportedSchemaVersion` instead of failing JSON decode; existing databases upgrade lazily without rewriting legacy rows.",
+      "- Added no-op schema migration `0263_openmls_values_v3` to gate downgrade refusal (`StorageError::UnsupportedSchemaVersion`) for older binaries that cannot decode `[0x00, 0x03]` `openmls_values` rows. Existing databases upgrade automatically and lazily without rewriting rows (Part of `#4414`).",
+      "- Added account-database schema migration `0262_app_event_content_scrubbed` (`app_events.content_scrubbed`), advancing the SQLite schema version to 262; older binaries reject upgraded account databases (`StorageError::UnsupportedSchemaVersion`) (#4433).",
+      "- `RetentionExpiryScan` gains `prunable_expired_rows: bool`; callers constructing `RetentionExpiryScan` with a struct literal must set the new field (#4433).",
       "- Added account schema migration `0253_held_chat_avatars` (schema version 253): triggers that drop or restore automatic avatar work when a chat starts or stops being held, and a one-time drop of avatar work already queued for held chats. Older readers refuse upgraded account databases.",
       "- `cgka_traits::storage::GroupStorage`: added required protocol-lineage methods `record_group_reinit_lineage`, `reinit_successor`, and `list_group_reinit_lineage`, along with `GroupReInitLineageEdge` (`Part of #3976`).",
       "- `cgka_traits::maintenance`: added serde-defaulted `reinit_auto_upgrade: Option<ReInitAutoUpgrade>` to `GroupMaintenanceState`, plus `ReInitAutoUpgrade`, `ReInitAutoUpgradeStep`, and `ReInitAutoUpgradeRequest`, the durable countdown of an automatic `ReInit` upgrade; downstream struct literals must set the field (`Part of #3976`).",
@@ -209,7 +256,7 @@
       "- Removed `KNOWN_SECONDARY_CIPHERSUITE_IDS`; use `cgka_engine::known_secondary_ciphersuite_ids` (re-exported by `marmot-session`), which follows the suites the build operates plus retired ids (#4234)."
     ],
     "Changed": [
-      "- **Post-quantum on by default (`cgka-engine`, `marmot-app`, every shipped artifact)**: `cgka-engine`'s `pq-ciphersuites-experimental` feature is now a default feature, so the MarmotKit/iOS and Android bindings, the C library, `wn`/`wnd` and `wn-agent` all operate the post-quantum MLS ciphersuite `0x0020` (X-Wing + ML-DSA-44, `draft-ietf-mls-pq-ciphersuites-08` codepoint) next to `0x0001`. `MarmotAppConfig::supported_ciphersuites` now defaults to every suite the build operates (`[0x0001, 0x0020]`) instead of `[0x0001]`. A device therefore publishes a post-quantum KeyPackage next to its classical one, founds a new chat on `0x0020` when every member supports it and on `0x0001` otherwise, upgrades the classical groups it administers once every member supports `0x0020`, and founds a new device group only at `0x0020`. Classical groups and older clients keep working. While native push is registered with a server that has no known `marmot-push-v2` key, the device still founds on `0x0001` and holds upgrades (`#4236`). Set `supported_ciphersuites` to `[0x0001]` to keep a device classical-only (`#3973`).",
+      "- **Post-quantum on by default (`cgka-engine`, `marmot-app`, every shipped artifact)**: `cgka-engine`'s `pq-ciphersuites-experimental` feature is now a default feature, so the MarmotKit/iOS and Android bindings, the C library, and `wn`/`wnd` all operate the post-quantum MLS ciphersuite `0x0020` (X-Wing + ML-DSA-44, `draft-ietf-mls-pq-ciphersuites-08` codepoint) next to `0x0001`. `MarmotAppConfig::supported_ciphersuites` now defaults to every suite the build operates (`[0x0001, 0x0020]`) instead of `[0x0001]`. A device therefore publishes a post-quantum KeyPackage next to its classical one, founds a new chat on `0x0020` when every member supports it and on `0x0001` otherwise, upgrades the classical groups it administers once every member supports `0x0020`, and founds a new device group only at `0x0020`. Classical groups and older clients keep working. While native push is registered with a server that has no known `marmot-push-v2` key, the device still founds on `0x0001` and holds upgrades (`#4236`). Set `supported_ciphersuites` to `[0x0001]` to keep a device classical-only (`#3973`).",
       "- **Post-quantum KeyPackages through upgrade, rotation and linking (`marmot-app`)**: opening an account publishes any missing secondary-suite KeyPackage, and on a device with no linked devices first replaces a KeyPackage that does not advertise `0x0020`, so such a device upgraded to this release offers `0x0020` once its open returns; a device with linked devices offers it from a maintenance pass once its siblings have had 15 minutes to learn the suite, and a device's KeyPackage announcement waits until its device-group tag key is set. `rotate_key_package` now also replaces each secondary-suite KeyPackage already published, since inviters consume the strongest suite's one, and `publish_key_package` sends each one already published again to the current relays, so an inviter reading only the relays set after a relay change still finds every suite. A sibling's own KeyPackage slots in every suite no longer count as returned slots, so the post-quantum one no longer raises a false new-sign-in notice. After a post-quantum link, a classical chat that already holds the new device under its classical signature key no longer gets a duplicate Add; before, the approver retried that failing Add, each time taking another of the device's private KeyPackages, and the chat stayed owed (`#3973`).",
       "- **`ReInit` predecessor lifecycle projection & routing (`marmot-app`)**: Hid stitched superseded predecessors from `MarmotApp::groups()` and `routing_for()`, emitted `Removed` / `SnapshotRefresh` projection updates on stitch, kept exact-hop lookup guards for unjoined terminal projection, and documented the continuity behavior in UniFFI/C READMEs and API guide (`Part of #3976`).",
       "- **Attachments follow `ReInit` continuity (`marmot-app`, `storage-sqlite`)**: Attachment history pages every hop of a stitched chat, newest hop first, under a version and cursor that restart when the chat is stitched again; the account-wide attachment history selects every hop of a selected chat and names entries by the current head. Local asset lookups, handoffs, transfer snapshots, download requests and `download_media` accept the head or any predecessor and reach the hop (and media epoch secret) each attachment was sent in. Storage usage reports a stitched chat once under its head, and removing a chat's attachments covers every hop (`Part of #3976`).",
@@ -229,10 +276,15 @@
       "  - **Device without `0x0020`:** a device asked to link with a post-quantum suite it lacks shows `UpdateThisDevice` instead of `CannotLink { missing: [\"mls_ciphersuite:0x0020\"] }`.",
       "  - **Existing classical device groups** keep linking classical-only devices. They refuse post-quantum sign-ins until they are reset and relinked (marmot#562).",
       "  - **PQ off (the default):** devices without post-quantum enabled found device groups at `0x0001` as before.",
+      "- Encoded `cgka_groups`, `cgka_group_snapshots` / `cgka_group_state_checkpoints` (`MDKS` v3), `cgka_transport_fanout`, and `PqWelcomeRewrapMaterial` (inside `cgka_messages`) using compact version-prefixed binary envelopes (`MDKGR` v1, `MDKTF` v1, `MDKPQRW` v1) instead of JSON decimal byte arrays, cutting encoded record sizes by `~3.3x\u20133.7x` while preserving transparent read compatibility for legacy JSON and `MDKS` v2 records.",
+      "- Compacted genuinely terminal Welcome rows in `cgka_transport_fanout` to metadata-only (and stripped dead `rewrap_material` from settled `cgka_messages` rows) atomically once delivery policy is met, every target is terminal, the Welcome is `Processed`, and no `cgka_outbound_fanout` row still references it, eliminating tens of megabytes of retained Welcome payloads in large PQ groups while preserving crash-recovery, `owed-welcome`, and 24-hour secondary catch-up semantics.",
+      "- **Compact binary and deduplicated OpenMLS storage (`storage-sqlite`)**: new `openmls_values` writes use an additive v3 binary encoding (`0x00 0x03`) that stores byte slices directly instead of integer arrays and deduplicates repeated byte blobs (>= 32 bytes) within each value. On a 50-member post-quantum (`0x0020`) group with five retained past epochs, this shrinks `MessageSecrets` from ~956 KB to ~143 KB (-85%) and `Tree` by ~32%, while continuing to read legacy JSON and v2 (`0x00 0x02`) rows lazily until their next write (Part of `#4414`).",
+      "- Relaxed `ReInit` proposal validation in `cgka-engine` so an active group admin may migrate `0x8004` (`nostr_routing_v1`) relay lists during a `ReInit` while still enforcing admin authorization, `0x8004` relay-list validation, and mandatory `nostr_group_id` rotation (`#4438`).",
       "- Peer post-quantum key pins are now a set of keys per account (marmot#562). First contact pins every key that one KeyPackage selection or one group's leaves show, since a contact's devices each show their own key until they share the account's key. `confirm_peer_pq_key` adds the confirmed key to the set instead of replacing the pin, and a key the contact's devices all moved off to another pinned key is unpinned by itself. A key outside the set still raises an alert and holds invites until the user confirms it. `pinned_pq_key_hash_hex` on an alert is the key most recently pinned.",
       "- Automatic attachment fetches now default to `TrustedServersOnly`, dialing only `MarmotDeployment::new_group_media_endpoints` by hash (and enforcing the same trusted origins on HTTP redirects); sender-chosen `imeta` locators and non-deployment group endpoints are contacted only on explicit user tap (which tries deployment endpoints, then group fallback endpoints, then sender `imeta` locators) or when opted into `AllowSenderLocators`. Automatic fetches whose blob is missing on trusted deployment endpoints while valid untrusted locators exist now stop with `PolicyBlocked(UntrustedHost)` instead of retrying.",
       "- `RemoteImage` peer/member avatars are now gated by `AutomaticFetchPolicy` (auto-fetching only when the host is deployment-trusted \u2014 including across HTTP redirects \u2014 or the owner is in `trusted_fetch_senders` or own account, and reporting `HeldForPolicy` otherwise without disturbing cached refresh schedules), while `EncryptedGroupImage` avatars remain unaffected.",
       "- `set_attachment_automatic_permission` and `begin_attachment_permission_update` are kept as deprecated compatibility shims for host-managed category masks while `sender_audience` and `host_policy` remain enforced on top.",
+      "- External-signer unanswered/unavailable errors during interactive onboarding (including host external signers and NIP-46 sessions) now map to `WaitingForSigner` / `SignerUnavailable` with `ReconnectSigner` and `Retry` actions, and paused KeyPackage `WaitingForSigner` checkpoints with signer error findings no longer keep a background account worker running until retried.",
       "- Enforced strict NIP-59 `kind 1059` unwrapping across incoming gift wraps (including `kind 442`, `kind 444`, and `kind 1159`), rejecting `kind 13` seals with non-empty `tags` or inner rumors carrying a `sig` field as `PeelerError::Malformed` (#4158).",
       "- `forget_group_local` now schedules KeyPackage rotation on the next maintenance pass (without performing network I/O during `forget_group_local` itself) whenever the active `0x8014` wrap key predates a group reset cutoff, so post-forget `kind 442` re-invites to the forgotten group obtain a fresh `0x8014` wrap key while retaining existing wrap keys for concurrent invites to other groups (#4158).",
       "- Replaced the Odin-backed `marmot-markdown` parser and `unsafe` FFI bridge with a pure-Rust (`#![forbid(unsafe_code)]`) implementation with full AST and behavioral parity, removing the Odin compiler build prerequisite from workspace, container, and CI builds.",
@@ -250,14 +302,19 @@
       "- A push registration share is now always a plain self-update; any announce it owes follows as its own message, built by the one announce path, which in groups still mixing `marmot-push-v1` and `marmot-push-v2` sends both a v2 and a v1 part and counts the announce as sent only once both publish (`#4159`).",
       "- `MarmotAppConfig::reinit_auto_upgrade_tiers` defaults to both tiers; the `supported_ciphersuites` gate (#3973) still decides whether anything upgrades, and an automatic upgrade commits Phase 1 only once its Phase 2 can reach every member, inline or through a deployment Blossom endpoint (#4199).",
       "- A new chat on a post-quantum ciphersuite is no longer pinned to `{0x8009}` for push v1, which it cannot use, so it requires `0x8011` when every founding member carries it; the automatic upgrade to a post-quantum suite also requires `0x8011` once every member carries it (#4235).",
+      "- External-signer unanswered/unavailable errors during interactive onboarding (for both NIP-46 and host external signers) now map to `WaitingForSigner` / `SignerUnavailable` with `ReconnectSigner` and `Retry` actions instead of `RetryableFailure`.",
       "- Byte uploads (`marmot_upload_media` and `marmot_upload_media_with_client_token`) allow up to 48 minutes for the outer worker-response wait so epoch-change re-uploads fit within the deadline (`#2158`).",
       "- Byte uploads (`upload_media` and its client-token form) allow up to 48 minutes for the outer worker-response wait so epoch-change re-uploads fit within the deadline (`#2158`).",
       "- Attachment history pages, versions and cursors, account attachment history, retained-asset and descriptor lookups, transfer status and snapshots, explicit/automatic/again download requests, reaction artwork lookups, storage usage by chat, largest retained attachments and chat attachment removal all follow `app_group_reinit_continuity`: callers may name a stitched chat by its head or any predecessor (`Part of #3976`).",
       "- `SqliteAppStorage::groups_with_expiring_app_events` steps through the groups holding an expiry with a few index seeks each, rather than walking every expiring row. A retention sweep, or a next-sweep read while an unread backlog keeps a group deferred, costs the number of such groups, not their rows (`#3986`).",
       "- The retention scan's unread check, which the sweep and the next-sweep read share, looks up each unread row's expiry instead of listing every expired message in the chat. A chat that one unread row holds back no longer costs its whole read history on each check (`#3986`).",
+      "- Added compact version-prefixed binary codecs (`MDKGR` v1 for `cgka_groups` and `MDKS` v3 snapshots, `MDKTF` v1 for `cgka_transport_fanout`) with transparent fallback to legacy JSON and `MDKS` v2 records.",
+      "- Compacted terminal Welcome rows in `cgka_transport_fanout` to metadata-only and stripped dead `rewrap_material` from settled `OutboundWelcome` rows once delivery is complete, unreferenced by `cgka_outbound_fanout`, and `Processed`.",
+      "- Added additive v3 compact binary + per-value byte-blob deduplication encoding (`0x00 0x03`) for `openmls_values` (excluding `KeyPackage` bundles, which remain JSON), eliminating MessagePack `uint`-array bloat and collapsing repeated past-epoch post-quantum member keys in `MessageSecrets` while preserving indefinite reads of legacy JSON and v2 (`0x00 0x02`) rows (Part of `#4414`).",
       "- Chat avatar maintenance, the avatar bootstrap pass and identity avatar maintenance no longer queue automatic acquisition for a held chat: a pending invitation, a chat whose membership ended (declined, left or removed), or a chat whose avatar is a blocked peer's picture. They still bind the selected source, so `request_avatar_target` queues it when the host asks. Accepting an invitation, rejoining or unblocking queues the chat's avatar as for any other chat; a decline, removal or block drops queued work for it. A blocked member's registered identity avatars are held the same way in every chat."
     ],
     "Fixed": [
+      "- Container campaigns no longer report successful cleanup when a participant could not be removed or confirmed absent (#2436).",
       "- **`marmot-app`**: the device that completes a `ReInit`'s Phase 2 now shows the successor chat, and receives its traffic, without reopening (`Part of #3976`).",
       "- **`marmot-session`**: an automatic upgrade's `ReInit` Commit that its publish rolled back keeps the group's countdown instead of dropping it, and a countdown that comes due while its group is held for an epoch gap no longer wakes maintenance every 15 seconds until the hold ends (`Part of #3976`).",
       "- **`ReInit` continuity live state and durability (`marmot-app`, `storage-sqlite`, `cgka-engine`)**: An archive whose caller stops waiting still announces `ArchiveChanged`, and mute updates name the chat's head. A crash right after a stitch no longer loses the head's push-token share or leaves one owed to a replaced hop, and a sync checkpoint with every `ReInit` edge already stitched finds that in one query. A forget whose trailing `ReInit` offer sweep fails no longer reports an error for a wipe that already happened (#4181).",
@@ -294,19 +351,45 @@
       "  - **Both slots:** a link request is refused when the user rejected either the secondary slot it was published in or its primary slot, on this device or on a sibling through the roster. The approver checks at Answer, at Confirm, and again just before the commit, so a rejection that arrives in between stops the link.",
       "  - Stored groups load and reopen as before.",
       "- `marmot-markdown`: stop bare-URL autolink scanning before an unmatched `]` and flatten autolink nodes inside explicit Markdown link labels to text, so spoofed links like `[https://trusted.example](https://evil.example)` and `[www.trusted.example](https://evil.example)` parse as `Inline::Link` and run through `marmot-app`'s link-safety label-mismatch check (#4313).",
+      "- **Large post-quantum groups incur less SQLite write amplification during probes, commits, and sends (`cgka-engine`, `storage-sqlite`, `#4414`)**:",
+      "  - Speculative/read-only probes (`SnapshotRollbackGuard::contained` and `with_rewound_anchor` for replay probes, retained-anchor passes, candidate-branch sweeps, resumable slices, and historical peel context capture) now roll back via SQLite savepoints instead of writing, restoring, and `secure_delete`-zeroing ~1.8 MB rows in `cgka_group_snapshots`, while preserving the guard-snapshot fallback on backends without atomic group savepoints and open-time recovery of legacy stranded snapshots.",
+      "  - `storage-sqlite` skips `INSERT OR REPLACE` in `create_group_state_snapshot` when the newly encoded snapshot is byte-identical to the existing row (eliminating redundant rewrites of unchanged `openmls-retained-anchor-(E-1)` rows while still refreshing immediately whenever proposals, application-message ratchets, or ReInit offers changed during `E-1`), and `cgka-engine` writes `openmls-retained-anchor-E` once inside the enclosing commit/confirm transaction (also fixing pre-projected `SelfRemove` auto-commit anchor epoch alignment).",
+      "  - Commit staging (`Invite`, `RemoveMembers`, `SelfUpdate`, `UpdateGroupData`, `UpdateAppComponents`, `EnableAccountIdentityProofV3`), commit confirmation/application (including transport route indexing), and application message sends now batch their OpenMLS and Marmot persistence writes into minimal SQLite transactions.",
+      "- **Eliminated SQLite write churn on speculative probes and batched outer-layer transactions (`cgka-engine`, `cgka-traits`, `storage-sqlite`, `marmot-session`, `marmot-app`, `#4414`)**:",
+      "  - Added an in-memory copy-on-write `OverlayStorage<'a, S>` in `cgka-engine` backed by read-only snapshot/checkpoint loading (`load_group_state_snapshot_readonly` / `load_group_state_checkpoint_readonly`) inside `with_read_snapshot` (`PRAGMA query_only = ON`). All speculative/read-only probes (`replay_openmls_messages`, retained-anchor canonicalization, candidate-branch peel, resumable slices, historical source validation, past-peel context capture, leaving-gate restore checks, inline invite Welcome measurement, and ReInit Phase-2 measurement) now perform zero SQLite writes, zero `secure_delete` page zeroing, zero WAL frame growth, and leave `MlsGroupCache` warm.",
+      "  - Batched cohesive outer-layer SQLite transactions across `cgka-engine` (commit staging + `cgka_own_commit_intents`, and `confirm_published_fanout_and_retire` for settled commit fanouts), `marmot-session` (pre-marking initial app-message fanout attempts, batching `bind_sealed_welcomes` with Welcome delivery ledger inserts, coalescing simultaneously-ready multi-relay fanout updates, batching `reconcile_own_leaf_group`, and settling met Welcomes in the pass-fanout transaction), and `marmot-app` (coalescing send-intent/post-send projections, read markers, PQ key scans, reconciliation inventory, effect projection, and state checkpoints on `app_storage` while keeping secure-delete WAL checkpoints and network `.await` boundaries outside transactions).",
+      "- Scrub deleted `app_events` rows (`plaintext`, `tags_json` including `imeta` keys/nonces/locators/filenames, `message_timeline` copies, dependent `kind: 1009` edits, `imported_media_file_keys`, `encrypted_media_epoch_secret_references`, and unreferenced media files / retired epoch secrets) under `PRAGMA secure_delete = ON` + WAL checkpoint once convergence rollback eligibility (`max_rewind_commits`) has passed, or immediately on published local user delete, while preserving rollback-horizon withdrawal safety (SC-083) and blocking relay-replay or late-edit resurrection (#4433).",
+      "- Unblock group retention pruning when unread expired messages coexist with older already-read (or own sent / blocked-sender) expired messages: unread rows and their `kind IN (7, 1009, 1018)` modifiers now protect only themselves rather than freezing pruning for the entire group (#4433).",
+      "- Delete `small_state_items` and `invitation_decisions` across the head and any stitched `ReInit` predecessor hops in `forget_group_local_data`, and clear `attachment_body_removals` (preserving `high_water` so hosts trigger one full derivative-cache reconciliation without retaining forgotten group IDs) whenever the forgotten lineage had removal records (#4433).",
       "- A contact of an account signed in on several devices can accept its invites again: confirming each device's key once releases them, where confirming one key used to flag the others, so an invite whose leaves carried two or more keys could never be accepted (marmot#562).",
       "- Peer key alerts for a group this device left, was removed from, or that was disbanded or replaced by a ReInit are dropped, including those left by earlier builds. An account's KeyPackage alerts are dropped once a later selection of its KeyPackages conflicts no more (marmot#562).",
       "- App and runtime performance histograms keep sub-millisecond precision: sums are no longer truncated per sample, samples are bucketed on their full duration, and saturated `sum_ms` snapshots cap at `u64::MAX / 1_000` ms. Sums and percentiles for fast operations rise between builds.",
       "- **Large post-quantum groups no longer stall background recovery on every epoch (`cgka-engine`)**: a device holding messages it cannot read (for example a group's history from before it joined) retries them at each new epoch. Each retry used to re-derive the decryption context of every retained past epoch by rewinding a snapshot of the whole group state, which in a 50-member post-quantum group took seconds per epoch and delayed catch-up behind it. Cached contexts now survive an epoch change for as long as their retained snapshot's stored bytes are unchanged, so a new epoch derives only its own new context.",
+      "- **`marmot-session`**: `AccountDeviceRuntime::schedule_manual_self_update` now promotes an existing open `Periodic` maintenance obligation (such as a background leaf refresh queued after upgrade or reopen) to `Manual` priority and manual contention jitter (capping non-oversized `Jitter` deadlines to the manual window without delaying an already-earlier deadline), instead of leaving explicit manual self-updates waiting behind a 15-minute periodic delay. `PostJoin` obligations and `event_too_large` retry backoffs remain untouched.",
+      "- Starting a chat, creating a group, and inviting members spend less time on stalled relays when another relay already served the records needed to proceed. Unfinished lookups still do not count as proof that a member has no compatible KeyPackage.",
       "- A message sent while catch-up held the account worker now goes out once the commands queued ahead of it have run.",
       "  Before, it waited until the worker's command queue was empty, so a conversation window re-reading after every",
       "  incoming message could hold it back until the incoming traffic stopped.",
       "- `Engine::forget_group_local` and `forget_group_chain_local` treat the `ReInit` offer sweep that follows the committed wipe as best-effort: a failing sweep logs a privacy-safe warning instead of reporting a failed forget that already happened (#4181).",
       "- Abandoning a `ReInit`'s Phase 2 (dismissed, past its deadline, or lapsed) deletes the staged successor's MLS state and condemns its unreleased ratchet-tree blob (#4199).",
+      "- **Eliminated disk-backed guard snapshots on SQLite probes, duplicate post-apply anchor writes, and unbatched engine write transactions (`#4414`)**:",
+      "  - `SnapshotRollbackGuard::contained` and `with_rewound_anchor` now run speculative/read-only probes inside rolled-back SQLite savepoints with zero `cgka_group_snapshots` writes when `StorageProvider::has_atomic_group_savepoints()` is true, keeping the snapshot-guard fallback on non-savepoint backends and full legacy open-time recovery.",
+      "  - Removed duplicate post-savepoint `openmls-retained-anchor-E` writes on commit apply, aligned pre-projected `SelfRemove` auto-commit records to `source_epoch` before snapping the pre-commit anchor, and flushed replayed `ReInit` offers before advancing intermediate epochs.",
+      "  - Batched commit staging, commit confirmation/application (including transport route indexing), and application message sends into minimal SQLite transactions.",
+      "- Concurrent Unix daemon starts no longer remove each other's live sockets when recovering from a stale socket (`#2426`).",
+      "- Overlapping `wn relays add` and `wn relays remove` commands sent to the same daemon no longer discard each other's edits to an account's relay list.",
       "- An upload whose group moves to another epoch or branch while its bodies are on the network is no longer lost after its last byte (`#2158`). The runtime encrypts the staged bodies again at the current epoch, uploads them again under the same server rules and rebinds their staging, up to twice, before replying or sending. `MediaReferenceStaleEpoch` still comes back if the group keeps moving through both re-uploads, if it moves after the upload finishes, or if admission applies a commit still held in convergence (`#4140`). When a ReInit replaced the group mid-upload and this device has joined the successor, the bodies are encrypted again for the successor at its current epoch, and the references, the staging and a `send = true` message move to the successor (`#4194`).",
       "- A failed upload or re-upload no longer marks the host's transfer control cancelled; only a dropped upload (such as worker teardown) does (`#2158`).",
       "- A staged file body now starts streaming only after Blossom resolves the host and signs the request, avoiding blocking-pool self-deadlock with a host signer (`#2158`).",
+      "- A failed setup attempt no longer deletes the account or its local setup files after another attempt starts publishing (`#2433`).",
+      "- An interrupted sign-out no longer signs the account back in automatically (#2439).",
+      "- A message rejected by every relay now shows as failed even when another update published successfully at the same time.",
+      "- Outgoing attachment upload staging (`SendStaging::stage` and `SendStaging::bind`) now wakes the account worker's attachment pass immediately when staging or binding `outgoing_attachment_uploads` rows, eliminating `watchdog_missed_wake_attachment_pass` misses while uploads are in flight or awaiting promotion (`#2923`, `#3265`).",
+      "- The account worker's native-admission path now marks session maintenance due-time dirty when native frames are admitted or produce a sync summary, keeping `SessionMaintenance` aligned with the live-receive path without waiting for the watchdog tick (`#2923`, `#3265`).",
+      "- Account worker reconnects now preserve `pause_maintenance` across client reopen, keeping maintenance paused until the host calls `resume_maintenance` (`#2923`).",
+      "- While maintenance is paused, account open and reconnect defer fresh automatic KeyPackage preparation (strict-cutover replacements without a prepared candidate, generator upgrades, primary refreshes on open, and unprepared secondary suites) until `resume_maintenance`, while keeping already-prepared publication retries enabled without authoring device-group commits (`#2923`).",
       "- The Phase 2 creator projects and subscribes the `ReInit` successor without reopening (`Part of #3976`).",
+      "- On multi-threaded runtimes, other accounts can keep receiving messages while one account waits for SQLite to forget a group locally (#4040).",
       "- After restart, you can send messages and transfer attachments in a ready chat while other chats on the account are opening or recovering history. A send also no longer waits for an unrelated chat to retry a secondary relay that missed an already-published message (#4091).",
       "- Keeping a busy conversation open during catch-up no longer postpones an accepted send until incoming messages stop. Earlier queued changes still take effect before the send.",
       "- Blossom authorization no longer waits forever for an account signer that never answers (`#4141`). After three minutes, longer than the approval windows signers give the user (Amber's 120 seconds, a NIP-46 request's 90), Blossom uploads and deletes fail with `ExternalSignerUnanswered`, so a file upload releases its media permit and staging. A NIP-46 request timeout, or a host adapter refusing the signature, counts as unanswered too, and attachment, history and backup uploads stop at either instead of asking the signer again for the next server.",
@@ -324,6 +407,11 @@
       "- `display_file_name` no longer cuts a long name with no extension to one that reads as having one (`\u2026.command` of `\u2026.command-notes`) (#4263).",
       "- An Ogg stream that is not audio (Theora video) keeps a sender's `.ogg`, `.oga` or `.ogv` name instead of being written as `.bin`, and Ogg Vorbis no longer keeps `.opus`, which only Ogg Opus does (#4263).",
       "- `AttachmentKind::Mp4` is documented as an MP4 or QuickTime container whose tracks are not read, since an audio-only MP4 is `Mp4` too, not as video (#4263).",
+      "- Scrub deleted `app_events` plaintext, `imeta` tags, dependent edits, and media references immediately on published local user delete and eagerly on peers once convergence rollback eligibility (`max_rewind_commits`) passes across inbound syncs, outbound commits, terminal group transitions, and startup reconciliation (#4433).",
+      "- `AppClient::sweep_expired_retention` and `AppClient::next_retention_sweep_due` now prune already-read (and own sent / blocked-sender) expired messages even when newer unread expired messages remain in the same group, deferring only once every remaining expired row is unread (#4433).",
+      "- `MarmotAppRuntime::nip46_resume` now returns an already-restored live NIP-46 session without blocking behind an active foreground onboarding transaction, so hosts can retrieve the session handle mid-signing after a cold restart to inspect and service `auth_url` challenges while still serializing with session adoption and teardown.",
+      "- `AccountSetup::cancel_onboarding` and `AccountSetup::recover_onboarding` now finish active NIP-46 adoptions and erase local NIP-46 session credentials when signing out a NIP-46 account, so a cancelled or recovered sign-in does not leave an active pairing behind or block a subsequent sign-in.",
+      "- `SetupRecords::onboarding_worker_allowed` no longer admits normal account worker startup when `OnboardingStep::KeyPackage` is paused in `WaitingForSigner` with signer error findings (`SignerRejected` / `SignerUnavailable`), stopping any worker for such checkpoints until the user retries.",
       "- Return the saved `RetryableFailure` onboarding snapshot when `publish_onboarding_repair` revokes an approved relay repair preview after declaration validation fails, instead of returning an error after persisting the refusal.",
       "- Live timeline subscriptions keep updates when a receive call times out during a storage read, so new messages can appear without reopening the conversation.",
       "- Live timelines refresh when retention removes messages, including while a receive call is waiting. Pending updates and pagination no longer bring those messages back.",
@@ -339,16 +427,48 @@
       "- `SqliteAppStorage::bind_attachment_uploads` and `rebind_attachment_uploads` run in a savepoint, so a batch with a row that fails moves none of its rows even inside a caller's transaction that goes on to commit (`#2158`).",
       "- In a chat with no read marker, the retention scan no longer counts a blocked sender's expired row as unread. The projection never counted it, so blocking the sender now lets the sweep prune it instead of deferring it until the chat is read (`#3986`).",
       "- Each `ReInit` stitch retires the predecessor's push state and queues the head's push-registration share in its own transaction, so a crash before the app layer's post-stitch pass can neither lose the head's share nor leave one owed to a hop an earlier edge of the same pass made head. `stitch_all_pending_reinit_continuity` finds the edges it may still have work for in one query instead of re-validating every edge at each checkpoint (#4181).",
-      "- `SqliteAppStorage` draft reads and writes (`message_draft`, `selected_message_draft`, `save_message_draft`, `delete_message_draft`, `message_draft_attachment_files`), `set_chat_muted`, `clear_chat_muted` and `read_presented_chat_list` resolve any id of a chat's `ReInit` chain to its head inside their own transaction; `abandon_bound_attachment_uploads` and `list_invite_plans_for_group` cover every hop of the chain (#4181)."
+      "- `SqliteAppStorage` draft reads and writes (`message_draft`, `selected_message_draft`, `save_message_draft`, `delete_message_draft`, `message_draft_attachment_files`), `set_chat_muted`, `clear_chat_muted` and `read_presented_chat_list` resolve any id of a chat's `ReInit` chain to its head inside their own transaction; `abandon_bound_attachment_uploads` and `list_invite_plans_for_group` cover every hop of the chain (#4181).",
+      "- **Skipped byte-identical `cgka_group_snapshots` row rewrites (`#4414`)**: `create_group_snapshot` and `create_group_state_snapshot` now compare the newly encoded snapshot bytes against any existing row for `(group_id, name)` and skip `INSERT OR REPLACE` when unchanged, avoiding redundant `secure_delete` overflow-page zeroing and WAL churn while still refreshing immediately whenever any group record or OpenMLS state byte changes.",
+      "- `forget_group_local_data` now deletes `small_state_items` and `invitation_decisions` across the head and stitched `ReInit` predecessor hops, and clears `attachment_body_removals` (preserving `high_water` so hosts trigger one full derivative-cache reconciliation without retaining forgotten group IDs) whenever the forgotten lineage had removal records (#4433)."
     ],
     "Security": [
+      "- Block outbound connections to reserved IPv6 address ranges, including the former 6bone test network.",
+      "- Changing the analytics destination or operator now pauses usage diagnostics until consent for that scope is restored or renewed (#2451).",
       "- An invitation's ratchet tree is fetched automatically only from the deployment's own Blossom servers",
       "  (`MarmotDeployment::new_group_media_endpoints`). Before, MDK fetched it from whatever host the Welcome named as soon",
       "  as the Welcome arrived, before the user accepted, so anyone who could send an invite learned the recipient's IP",
       "  address and when they were online. An invite whose tree is on any other host is now dropped without contacting it,",
-      "  with the KeyPackage untouched. Re-add and rejoin Welcomes follow the same rule; only a `ReInit` successor of a group",
-      "  the user accepted still uses any host (#4224).",
-      "- MDK no longer fetches a pending invitation's avatar or group image before the user accepts it or the host requests that image, so an inviter's picture server does not learn the invitee's address or activity. The same hold covers chats the account declined, left or was removed from, and direct chats with a blocked peer. Acceptance, rejoining or unblocking restores automatic fetching; `request_avatar_assets` still fetches a held target on demand."
+      "  with the KeyPackage untouched. Re-add and rejoin Welcomes follow the same rule; a `ReInit` successor of an accepted",
+      "  group is further restricted to deployment servers plus the predecessor's authenticated `encrypted-media.v2` endpoints",
+      "  in #4432 (#4224).",
+      "- Ephemeral-key-signed `kind:445` group publishes, `kind:1059` (`kind:446`) push notification triggers, `kind:1059` Welcomes (`kind:442` and `kind:444`), `kind:1059` group-recovery messages, and `kind:1059` device-pairing gift wraps no longer authenticate with the sender's long-term account key via NIP-42 `AUTH` on relay challenge or `auth-required:` rejection (`#4428`). Relays rejecting ephemeral writes with `auth-required:` are reported as typed `AuthRequired` refusals instead of retrying on the signer-bound account publisher, and outbound `kind:1059` writes run on an isolated unauthenticated inbox pool so blocked inbox relays cannot stall group publishes while preserving unlinked-account publish gating.",
+      "- External NIP-56 (`kind:1984`) moderation reports no longer emit a `\"block\"` label distinguishing `\"Block and Report\"` from plain `\"Report\"` submissions (both emit `\"report\"` and share the 10-minute idempotency key), keeping private `block_user` decisions hidden from the moderation operator (`#4431`). Pre-upgrade offline-queued moderation wraps stored in the local outbox are abandoned on retry (and replaced on resubmission) instead of being published after upgrade.",
+      "- Outbound `kind:1984` moderation report rumors and `kind:1159` private group-recovery rumors now randomize `created_at` up to two days into the past via `transport_nostr_peeler::fuzzed_rumor_timestamp` (also shared by `kind:446` push notification triggers), matching the NIP-59 seal and wrap window (`#4431`). Legacy `kind:444` Welcomes keep their un-fuzzed timestamp because receivers compare it against local forget cutoffs (`kind:442` PQ Welcomes already randomize theirs).",
+      "- Automatic pre-verification external ratchet-tree fetches for `ReInit` Welcomes now dial only deployment-trusted",
+      "  Blossom servers (`MarmotDeployment::new_group_media_endpoints`) plus an accepted predecessor group's",
+      "  already-authenticated `encrypted-media.v2` `default_blob_endpoints`, and `ReInit` Phase 2 creators now upload to",
+      "  those same tombstone endpoints first (falling back to the creator's deployment servers if upload fails) so",
+      "  cross-deployment members still migrate automatically without stranding groups whose predecessor server is down.",
+      "  Unknown third-party locators are held for explicit user consent without issuing a zero-click `GET` before",
+      "  `GroupInfo.signer` is verified (#4432).",
+      "- Replaced fixed 6-hour (`21,600` s) sender-side Blossom `HEAD` custody polling over the 30-day retention window with",
+      "  low-frequency checks (a one-time early jittered check in 2\u20138 hours while an invitee remains unjoined, followed by",
+      "  7\u201314 day device-local jittered steady-state checks) that run only while at least one invitee still lacks MLS",
+      "  completion evidence, capped failed-check quick retries per scheduled slot (re-probing only failed locators within",
+      "  the full-check TTL before waiting for the next 7\u201314 day jittered slot), and extended receiver fetch retry backoff to",
+      "  daily long-tail attempts across the 30-day hold window so recipients recover from both early and mid-window blob",
+      "  loss without another Welcome (#4432).",
+      "- Strip EXIF, XMP, IPTC, comment, thumbnail, and trailing container metadata losslessly from outbound JPEG, PNG/APNG, WebP, and GIF images before encryption or upload across profile images, group avatars, chat media uploads (byte, file-backed, and draft), and composer draft staging; only a canonical non-default display `Orientation` (`2..=8`) is retained when needed so rotated photos keep their intended orientation, and malformed supported image containers fail closed. HEIC/AVIF and non-raster chat attachments pass through unchanged (`#4436`).",
+      "- Added randomized jitter windows to automatic protocol echoes and periodic beacons to reduce relay timing correlation (`#4438`): post-Welcome `kind:30443` KeyPackage replacement (`5\u201325 s`), post-join `kind:447` push announces including small groups of 10 or fewer members (`1\u201330 s` small-group floor, scaling with group size above 10), `kind:448`/`kind:449` push repair replies including rank 0 (`2\u201310 s` capped to half a repair slot) and inviter push snapshots (`2\u201320 s`), `kind:463` `ReInit` KeyPackage offers (`5\u201360 s`), `kind:457` device heartbeats (`61\u201375 min`), startup own-slot KeyPackage monitoring (`5\u201345 s`) and periodic sign-in check intervals, linked-device onboarding chat Adds (`1` Add per pass with a `2\u201310 s` cooldown), `kind:1159` group-recovery retry backoff (`\u00b125%` around `[5, 15, 30, 60, 120] s`), and `SelfRemove` auto-commit jitter (`250\u20132,000 ms`).",
+      "- MDK no longer fetches a pending invitation's avatar or group image before the user accepts it or the host requests that image, so an inviter's picture server does not learn the invitee's address or activity. The same hold covers chats the account declined, left or was removed from, and direct chats with a blocked peer. Acceptance, rejoining or unblocking restores automatic fetching; `request_avatar_assets` still fetches a held target on demand.",
+      "- Scoped wire push `token_fingerprint` values per `(group_id, member_id)` (for both `marmot-push-v1` and `marmot-push-v2` updates and removals, `#4430`, `marmot#569`) and local `push_registration.token_fingerprint` values per `member_id`, eliminating cross-group, cross-account, and offline unsalted push-token correlation. Existing accounts re-share their salted fingerprints to active joined groups automatically via SQLite migration `0261`. Same-member duplicate-leaf deduplication applies between leaves sharing the same fingerprint scheme (a stale pre-upgrade leaf left behind by an earlier reinstall will not deduplicate against an upgraded salted leaf until the stale leaf is removed).",
+      "- Randomized inner `kind 446` push notification rumor `created_at` timestamps within the 48-hour NIP-59 past window for both `marmot-push-v1` and `marmot-push-v2` triggers so decrypted triggers do not stamp the exact send second of the companion `kind 445` group message (`#4430`).",
+      "- On Unix, `wn` makes existing media and group-image download destinations private before writing and refuses destination file symlinks (#2444).",
+      "- Encrypted chat attachments use a fresh Blossom upload key per encrypted blob instead of revealing the sender's Nostr account key. A server that rejects the upload key cannot cause the client to send an account-signed request (`#4346`).",
+      "- Losslessly strip EXIF, XMP, IPTC, comment, thumbnail, and trailing container metadata from outbound JPEG, PNG/APNG, WebP, and GIF images across profile images, group avatars, chat media byte/file/draft uploads, and composer draft staging, retaining only a canonical non-default `Orientation` tag (`2..=8`) when present and failing closed on malformed supported image containers. HEIC/AVIF and non-raster chat attachments pass through unchanged (`#4436`).",
+      "- Derived wire `token_fingerprint` per `(group_id, member_id)` on both `marmot-push-v1` and `marmot-push-v2` token shares and kind `449` removals, preventing cross-group and cross-account device correlation while preserving within-group same-member reinstall deduplication (`#4430`, `marmot#569`).",
+      "- Randomized `kind 446` push rumor `created_at` timestamps across the 48-hour NIP-59 past window in `build_notification_gift_wrap` and `build_notification_rumor_v2` (`#4430`).",
+      "- Added migration `0261_salted_push_token_fingerprints` to rewrite legacy unsalted `push_registration.token_fingerprint` values to account-salted local fingerprints and queue re-shares for active non-reinitialized joined groups when native push is enabled."
     ]
   },
   "commits": [
@@ -831,13 +951,333 @@
       "release_impact": null,
       "sha": "85c28171f",
       "subject": "cgka-engine: reuse past-peel contexts whose anchor bytes are unchanged (#4357)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "c13d7936d",
+      "subject": "ci: reject failure-tolerant Rust audit settings (#4345)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "1a51855ca",
+      "subject": "formal(pairing,liveness): verify PQ link profile, kind 478 seed handoff, ReInit continuity, and SEED_HOLD_SECS (#4372)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "eb661d21e",
+      "subject": "simulator,marmot-app,cgka-engine: add loopback Blossom, fix live endpoint leaks, and enforce PQ/ReInit oracles (#4352)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "880446679",
+      "subject": "test(rc-upgrade): add two-peer PQ and linked-device upgrade cases (#4371)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "f1464d64a",
+      "subject": "ci: wire real-relay daemon E2E and expand PQ/ReInit/push-v2 cargo-mutants coverage (#4355)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "b6459ac6a",
+      "subject": "test(simulator): add native PQ 0x0020, 0x8011, 0x8014, multi-device families and vectors (#4359)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "1ebbe72bb",
+      "subject": "fuzz: expand PQ, ReInit, pairing, app-component, and push-v2 coverage (#4353)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "56b89d037",
+      "subject": "convergence-campaign-runner: add mixed classical+PQ and rolling-upgrade container campaigns (#4376)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "06a1dac78",
+      "subject": "fix(formal): run TLC liveness checks with -lncheck final and 600s per-case ceiling (#4380)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "2f5dcebf1",
+      "subject": "formal(pairing): verify baseline lemmas in one prover pass and size budgets for 21-lemma theory (#4379)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "9d836e1c7",
+      "subject": "simulator: add multi-device support and 5 PQ multi-device app journeys (#4377)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "6ef976ad3",
+      "subject": "Add interactive multi-step onboarding for NIP-46 sessions (#4358)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "2dc28dc5d",
+      "subject": "Add the reference-decoding binding to marmot-uniffi (#3911)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "934c64bbb",
+      "subject": "Expose passive device link activity (#3862)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "681f74c33",
+      "subject": "Keep other accounts receiving while one forgets a group (#4328)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "b665afc82",
+      "subject": "Wire PQ nightly campaigns and extended RC upgrade suite (#4409)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "2b5aa4df4",
+      "subject": "ci: add bare-metal and weekly scale and process-kill test tier (#4413)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "020739fee",
+      "subject": "ci: match app catalog catch-up parallelism to 4-vCPU runners (#4412)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "29e259a19",
+      "subject": "Drop 12 Cargo packages and keep schema validation in tests (#4425)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "9cae525b6",
+      "subject": "fix(marmot-session): promote open Periodic obligations on manual self-update (#4426)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "ac9e381a9",
+      "subject": "Make outbound group admission decisions explicit (#4332)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "d517636d2",
+      "subject": "Make ordered replay handoffs explicit (#4333)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "1b7693dd8",
+      "subject": "fix(campaign): verify participant removal after exit 1 (#4347)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "d345d2e98",
+      "subject": "Remove remaining stray wn-agent and integration references (#4442)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "9b9335ba2",
+      "subject": "Split rolling-upgrade PQ container campaign into parallel nightly job (#4443)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "ed45230c1",
+      "subject": "Use quantum-safe wording in user-facing strings (#4441)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "163d66ba4",
+      "subject": "feat(push): salt token_fingerprint per (group_id, member_id) and fuzz kind:446 timestamps (#4445)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "4d461898d",
+      "subject": "Use separate Blossom keys for encrypted attachments (#4356)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "d61c86dcc",
+      "subject": "fix(analytics): require consent for the current diagnostics scope (#4362)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "996097215",
+      "subject": "Keep NIP-42 account authentication off ephemeral publishes (#4448)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "4174ca438",
+      "subject": "fix(app): match publish confirmation to the current message (#4363)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "09d686044",
+      "subject": "fix(app): save sign-out intent before stopping the worker (#4365)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "aab61a9a1",
+      "subject": "fix(cli): hold a daemon socket lease through shutdown (#4366)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "c1f54aa04",
+      "subject": "build: pin development relay images to registry digests (#4368)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "d9e713fdb",
+      "subject": "docs: put subtraction and redesign in the root design rules (#4369)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "f6adcfe79",
+      "subject": "Preserve account setup after publication intent is saved (#4373)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "66e6af352",
+      "subject": "test(rc-upgrade): account for classical device-group 0x0020 dwell on linked-device upgrade (#4447)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "3aca9f93e",
+      "subject": "Scrub deleted app_events, unblock partial retention pruning, and clean wipe tables (#4433) (#4450)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "d0b215278",
+      "subject": "Spell out direct message in the scale-tier step name (#4451)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "6638340f9",
+      "subject": "fix(cli): protect existing download destinations before writing (#4348)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "2d6ae3b4b",
+      "subject": "build: report per-crate Rust line counts in release notes (#4350)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "69b6a3978",
+      "subject": "Restrict ReInit external tree fetch hosts and remove 6-hour custody HEAD beaconing (#4452)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "8750675aa",
+      "subject": "fix(moderation): remove block label and fuzz NIP-59 rumor timestamps (#4453)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "07df1a320",
+      "subject": "Check PR trailers in the classifier checkout (#4408)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "efb087fc9",
+      "subject": "Keep hyphenated Cargo dependencies in the CI cache (#4410)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "d003bcfe3",
+      "subject": "Run TLA+ checks alongside Rust convergence tests (#4454)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "55c1da7e4",
+      "subject": "Skip SDK removal on CI builds with at least 32 GiB free (#4455)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "9d20532d5",
+      "subject": "Align ratchet-tree custody repair with receiver retries and fix ReInit fallback case matching (#4457)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "fbe0dcaf4",
+      "subject": "Eliminate SQLite probe snapshots, redundant anchor writes, and unbatched engine commits (#4414 Phase 1) (#4458)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "4a9236c06",
+      "subject": "Add randomized jitter to automatic protocol echoes and allow admin ReInit relay migration (#4459)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "fdd581087",
+      "subject": "Add v3 compact binary + deduplicating encoding for openmls_values (#4414 Track A) (#4460)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "f748d2c50",
+      "subject": "fix(release): reject test policy overrides in MarmotKit builds (#4367)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "f6d16c05d",
+      "subject": "Build the UniFFI generator without recompiling MarmotKit (#4411)"
+    },
+    {
+      "release_impact": "minor",
+      "sha": "3a91f9351",
+      "subject": "Add binary codecs for groups, transport fanouts, and PQ rewrap material with completed Welcome compaction (#4414 Phase 2b) (#4464)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "31144bceb",
+      "subject": "Skip four checks during Rust cache refreshes on master (#4465)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "fc6e920ec",
+      "subject": "Bound waits for stalled relays during member lookup (#4327)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "2534f499f",
+      "subject": "fix(cli): serialize same-account relay-list edits (#4364)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "3f5e658d9",
+      "subject": "Run two independent TLA+ liveness models at a time (#4461)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "95827c8b9",
+      "subject": "Remove the image crate from MDK builds and tests (#4466)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "b9438f98c",
+      "subject": "Strip EXIF and container metadata from outbound images (#4436) (#4469)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "28a875e4a",
+      "subject": "Preserve pause_maintenance across account worker reconnects (#4382)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "1a1c5e18a",
+      "subject": "Wake attachment pass on upload staging and mark due dirty on native admission (#4338)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "e33d21534",
+      "subject": "Add in-memory COW probe overlay and outer-layer SQLite batching (#4414 Phase 1b) (#4473)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "c37e92249",
+      "subject": "fix(transport): reject reserved IPv6 ranges at the shared dial gate (#4361)"
     }
   ],
   "computed_impact": "minor",
   "impact": "minor",
   "layers": {
     "changelog_fragments": {
-      "fragment_count": 135,
+      "fragment_count": 182,
       "impact": "minor",
       "sections": [
         "Breaking changes",
@@ -849,16 +1289,16 @@
     },
     "commit_trailers": {
       "impact": "minor",
-      "minor_count": 27,
+      "minor_count": 36,
       "missing_count": 44,
-      "patch_count": 15,
-      "total_commits": 96
+      "patch_count": 39,
+      "total_commits": 160
     },
     "mechanical_abi": {
-      "c_additive_count": 63,
+      "c_additive_count": 82,
       "c_breaking_count": 19,
       "impact": "minor",
-      "uniffi_additive_count": 47,
+      "uniffi_additive_count": 56,
       "uniffi_breaking_count": 18
     },
     "storage_migrations": {
@@ -879,18 +1319,22 @@
         "crates/storage-sqlite/src/base/migrations/0257_leaf_pq_key_held.rs",
         "crates/storage-sqlite/src/base/migrations/0258_peer_pq_key_pin_sets.rs",
         "crates/storage-sqlite/src/base/migrations/0259_external_tree_invite_consent.rs",
-        "crates/storage-sqlite/src/base/migrations/0260_automatic_fetch_policy.rs"
+        "crates/storage-sqlite/src/base/migrations/0260_automatic_fetch_policy.rs",
+        "crates/storage-sqlite/src/base/migrations/0261_salted_push_token_fingerprints.rs",
+        "crates/storage-sqlite/src/base/migrations/0262_app_event_content_scrubbed.rs",
+        "crates/storage-sqlite/src/base/migrations/0263_openmls_values_v3.rs",
+        "crates/storage-sqlite/src/base/migrations/0264_binary_group_fanout_records.rs"
       ]
     }
   },
   "schema": 1,
   "target_base_version": "0.24.0",
-  "target_sha": "85c28171fdf7afa8d31d0e202822f8e5447d1e56",
+  "target_sha": "c37e9224934cd1d7e55ad93d464da12dc7e66e89",
   "triggers": [
     "UniFFI breaking ABI changes (18): changed UniFFI signature `Marmot::download_media`, changed UniFFI signature `Marmot::download_profile_image`, changed UniFFI type `AppGroupRecordFfi`, changed UniFFI type `AttachmentHandoffFfi`, changed UniFFI type `AttachmentLocalAssetFfi`",
     "C ABI breaking changes (19): changed C signature `marmot_download_media`, changed C signature `marmot_download_profile_image`, changed C type `MarmotAppGroupRecord`, changed C type `MarmotAttachmentHandoff`, changed C type `MarmotAttachmentLocalAsset`",
-    "SQLite storage migrations (15): migrations.rs, 0242_cache_schema_versions.rs, 0248_group_reinit_lineage.rs, 0249_app_event_retention_expiry_index.rs, 0250_account_groups_reinitialized.rs",
+    "SQLite storage migrations (19): migrations.rs, 0242_cache_schema_versions.rs, 0248_group_reinit_lineage.rs, 0249_app_event_retention_expiry_index.rs, 0250_account_groups_reinitialized.rs",
     "Pending changelog.d fragment contains `### Breaking changes`",
-    "Commit trailer `Release-Impact: minor` (27): b6e27c909 (feat(protocol): persist authenticated ReInit lineage and durable wipe guard (#4164)), 3734d39f9 (feat(marmot-app): tell hosts when the next retention sweep is due (#4149)), 37f31a675 (feat(traits,engine,app): add 0x8013 leaf instance, PushSignedRecordV2, EncryptedTokenV2, and push-v2 codecs (#4162))"
+    "Commit trailer `Release-Impact: minor` (36): b6e27c909 (feat(protocol): persist authenticated ReInit lineage and durable wipe guard (#4164)), 3734d39f9 (feat(marmot-app): tell hosts when the next retention sweep is due (#4149)), 37f31a675 (feat(traits,engine,app): add 0x8013 leaf instance, PushSignedRecordV2, EncryptedTokenV2, and push-v2 codecs (#4162))"
   ]
 }
