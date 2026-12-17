@@ -3105,4 +3105,214 @@ async fn next_second() {
     tokio::time::sleep(Duration::from_millis(u64::from(1_050 - into_second))).await;
 }
 
+/// `AccountRunnerHost::begin_turn` skips its trailing `live_fences()` rescan
+/// when `select::begin_batch` runs with unchanged NIP-11 caps (no-op
+/// `record_recovery_relay_caps`, even though `select.rs` calls
+/// `admission.invalidate_debt()`), and immediately rescans and updates fences
+/// when changed caps clear `saturated_second` (#4446).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_change() {
+    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static FENCE_READS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_fence_reads(event: TraceEvent<'_>) {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        let s = sql.trim_start();
+        if s.starts_with("SELECT") && s.contains("account_recovery_unit_fences") {
+            FENCE_READS.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    let mut fixture = fixture_on(
+        vec!["wss://a.example".into()],
+        None,
+        Some(Duration::from_secs(120)),
+    )
+    .await;
+    let ledger = fixture.storage.app_storage();
+    let route = group_routes(&fixture.client).pop().unwrap();
+    let relay = transport_nostr::canonical_relay("wss://a.example");
+    let _ = debt_turn_fences(&mut fixture.client).await;
+    let now = unix_now_seconds();
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&route),
+            now - 3600,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    let first_owed = ledger
+        .recovery_unit_debt(&route, &relay, now)
+        .unwrap()
+        .first()
+        .expect("route has uncovered debt")
+        .since_seconds;
+    let owed = storage_sqlite::RecoveryCoverageRange {
+        since_seconds: first_owed,
+        until_seconds: now - 60,
+    };
+    ledger
+        .set_recovery_unit_fences(&route, &relay, &[owed])
+        .unwrap();
+    let old_caps = storage_sqlite::RecoveryRelayCaps {
+        max_limit: Some(100),
+        negentropy: false,
+    };
+    ledger
+        .record_recovery_relay_caps(&relay, Some(old_caps), now)
+        .unwrap();
+    let policy = RecoveryRunnerPolicy::default();
+    ledger
+        .begin_recovery_unit_attempt(&route, &relay, Some(old_caps), now)
+        .unwrap();
+    ledger
+        .settle_recovery_unit_saturated(
+            &route,
+            &relay,
+            storage_sqlite::RecoveryUnitOutcome::NoProgress,
+            Some(owed.since_seconds),
+            &policy.unit,
+            now,
+        )
+        .unwrap();
+
+    let AccountRunner {
+        runner, mut turns, ..
+    } = fixture.client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    // First `debt_turn` seeds `last_fenced` on `host` (saturated unit -> unfenced).
+    let host_debt = host.clone();
+    let seeded = tokio::spawn(async move {
+        host_debt
+            .debt_turn(|_, _| Ok(()))
+            .await
+            .expect("debt_turn served")
+            .expect("debt_turn ok");
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    seeded.await.unwrap();
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .is_empty()
+    );
+
+    let make_candidate = || super::super::select::Candidate {
+        key: super::super::UnitKey {
+            route: route.clone(),
+            relay: relay.clone(),
+        },
+        group_id: None,
+        best_effort: false,
+        fetch_until: Some(now),
+        owed_seconds: owed.until_seconds - owed.since_seconds + 1,
+        position: owed.since_seconds,
+        first_until: owed.until_seconds,
+        last_served_at: None,
+        due_at: 0,
+        route_demoted: false,
+        route_due_at: 0,
+        relay_unreachable_streak: 0,
+        relay_cooldown: None,
+        relay_observed_cap: None,
+        blocked: false,
+        recheck: false,
+    };
+
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
+        .unwrap();
+
+    // No-op `begin_turn` with unchanged caps must skip trailing `live_fences()`.
+    FENCE_READS.with(|c| c.set(0));
+    let host_noop = host.clone();
+    let candidate = make_candidate();
+    let same_caps = transport_nostr_adapter::sweep::RelayCaps {
+        max_limit: Some(100),
+        negentropy: false,
+    };
+    let noop = tokio::spawn(async move {
+        host_noop
+            .begin_turn(move |turn, admission| {
+                super::super::select::begin_batch(
+                    turn,
+                    admission,
+                    &candidate,
+                    &[],
+                    Some(same_caps),
+                    false,
+                    &policy,
+                    None,
+                )
+            })
+            .await
+            .expect("begin_turn served")
+            .expect("begin_batch ok")
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    let _ = noop.await.unwrap();
+    assert_eq!(
+        FENCE_READS.with(Cell::get),
+        0,
+        "begin_turn with unchanged caps must not rescan account_recovery_unit_fences"
+    );
+
+    // Changed caps that clear `saturated_second` must rescan and restore the fence.
+    FENCE_READS.with(|c| c.set(0));
+    let host_changed = host.clone();
+    let candidate = make_candidate();
+    let new_caps = transport_nostr_adapter::sweep::RelayCaps {
+        max_limit: Some(500),
+        negentropy: false,
+    };
+    let changed = tokio::spawn(async move {
+        host_changed
+            .begin_turn(move |turn, admission| {
+                super::super::select::begin_batch(
+                    turn,
+                    admission,
+                    &candidate,
+                    &[],
+                    Some(new_caps),
+                    false,
+                    &policy,
+                    None,
+                )
+            })
+            .await
+            .expect("begin_turn served")
+            .expect("begin_batch ok")
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    let _ = changed.await.unwrap();
+    assert!(
+        FENCE_READS.with(Cell::get) >= 1,
+        "begin_turn with caps clearing saturation must rescan account_recovery_unit_fences"
+    );
+    fixture
+        .storage
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .contains(&route),
+        "live fence must be restored after caps change clears saturation"
+    );
+}
+
 mod rejoin;

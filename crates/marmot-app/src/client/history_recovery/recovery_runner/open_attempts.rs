@@ -18,6 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use cgka_traits::storage::StorageResult;
 use storage_sqlite::{RecoveryUnitOutcome, RecoveryUnitPolicy, SqliteAppStorage};
 
 use super::{TARGET, UnitKey, log_failure};
@@ -62,6 +63,32 @@ impl OpenAttempts {
         self.lock().contains_key(key)
     }
 
+    /// Settle one open attempt in storage as `Unanswered` without removing
+    /// `key` from memory yet. Returns `Ok(true)` when `key` was open and the
+    /// storage write succeeded so the caller can call [`Self::settled`] once
+    /// any enclosing transaction commits.
+    pub(super) fn refund_one_storage(
+        &self,
+        key: &UnitKey,
+        app: &SqliteAppStorage,
+        policy: &RecoveryUnitPolicy,
+        now: u64,
+    ) -> StorageResult<bool> {
+        let Some(kind) = self.lock().get(key).copied() else {
+            return Ok(false);
+        };
+        let outcome = RecoveryUnitOutcome::Unanswered;
+        match kind {
+            AttemptKind::Debt => app
+                .settle_recovery_unit(&key.route, &key.relay, outcome, policy, now)
+                .map(drop)?,
+            AttemptKind::Recheck => {
+                app.settle_recovery_recheck(&key.route, &key.relay, outcome, policy, now)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Settle one open attempt as `Unanswered` after a post-begin failure
     /// prevented the quantum from running. Removes `key` only once storage
     /// commits the refund so a failed refund stays tracked for stop cleanup.
@@ -72,22 +99,11 @@ impl OpenAttempts {
         policy: &RecoveryUnitPolicy,
         now: u64,
     ) {
-        let Some(kind) = self.lock().get(key).copied() else {
-            return;
-        };
-        let outcome = RecoveryUnitOutcome::Unanswered;
-        let refunded = match kind {
-            AttemptKind::Debt => app
-                .settle_recovery_unit(&key.route, &key.relay, outcome, policy, now)
-                .map(drop),
-            AttemptKind::Recheck => {
-                app.settle_recovery_recheck(&key.route, &key.relay, outcome, policy, now)
-            }
-        };
-        match refunded {
-            Ok(()) => {
+        match self.refund_one_storage(key, app, policy, now) {
+            Ok(true) => {
                 self.lock().remove(key);
             }
+            Ok(false) => {}
             Err(error) => {
                 log_failure("refund_open_attempt", error);
             }
@@ -102,22 +118,31 @@ impl OpenAttempts {
         if open.is_empty() {
             return;
         }
-        let mut failed = 0_usize;
-        for (key, kind) in &open {
-            let outcome = RecoveryUnitOutcome::Unanswered;
-            let refunded = match kind {
-                AttemptKind::Debt => app
-                    .settle_recovery_unit(&key.route, &key.relay, outcome, policy, now)
-                    .map(drop),
-                AttemptKind::Recheck => {
-                    app.settle_recovery_recheck(&key.route, &key.relay, outcome, policy, now)
+        let failed = match app.with_transaction(|| {
+            let mut failed = 0_usize;
+            for (key, kind) in &open {
+                let outcome = RecoveryUnitOutcome::Unanswered;
+                let refunded = app.with_savepoint(|| match kind {
+                    AttemptKind::Debt => app
+                        .settle_recovery_unit(&key.route, &key.relay, outcome, policy, now)
+                        .map(drop),
+                    AttemptKind::Recheck => {
+                        app.settle_recovery_recheck(&key.route, &key.relay, outcome, policy, now)
+                    }
+                });
+                if let Err(error) = refunded {
+                    failed += 1;
+                    log_failure("refund_open_attempt", error);
                 }
-            };
-            if let Err(error) = refunded {
-                failed += 1;
-                log_failure("refund_open_attempt", error);
             }
-        }
+            Ok::<usize, cgka_traits::storage::StorageError>(failed)
+        }) {
+            Ok(failed) => failed,
+            Err(error) => {
+                log_failure("refund_open_attempt", error);
+                open.len()
+            }
+        };
         tracing::debug!(
             target: TARGET,
             method = "refund_open_attempts",

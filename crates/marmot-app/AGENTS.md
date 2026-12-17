@@ -1137,10 +1137,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   live REQ fence wait for `Advance`), or for an explicit full-history repair (`WakeScope::HeldFramesOnly`, never falling back to `survey.fenced`). The runner reads live counts through its
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
   for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
-  answers `fence_live_frames` with that ticket after every successful `debt_turn` and `begin_turn` (per-lane
-  `begin_batch` and `recheck::begin` use `begin_turn` to skip redundant account-level housekeeping — any route change
-  or rejoin arriving between survey and begin settles on the next survey turn — while still pushing live fences so
-  caps-change rearming and saturation clears never leave an unfenced window).
+  answers `fence_live_frames` with that ticket after every successful `debt_turn`, and after a successful `begin_turn`
+  whenever the fence ticket, routing version, connection serial, or `SqliteAppStorage::recovery_caps_fence_revision`
+  moved since the last push or the turn invalidated fences/staging on `Admission` (per-lane `begin_batch` and
+  `recheck::begin` use `begin_turn` to skip redundant account-level housekeeping and no-op trailing `live_fences()`
+  rescans — any route change or rejoin arriving between survey and begin settles on the next survey turn — while still
+  pushing live fences so caps-change rearming and saturation clears never leave an unfenced window).
   Runner-owned startup completes fallible conversion and `enable_live_fences` before any native input or REQ.
   The adapter fetches no history of its own; ordinary ordered ingress and count facts stay. Worker startup/reconnect and direct seating
   repeat this guard. Failed preparation leaves the runner absent and the existing paced subscription-refresh retry

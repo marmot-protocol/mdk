@@ -8346,3 +8346,5 @@ async fn tail_less_group_does_not_repoll_rolling_windows_across_idle_timers_unre
         "ConnectivityRestored must renew tail-less windows"
     );
 }
+
+mod tx_batching;

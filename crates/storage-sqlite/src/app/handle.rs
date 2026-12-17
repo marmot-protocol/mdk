@@ -48,6 +48,14 @@ impl SqliteAppStorage {
         self.connection.serial()
     }
 
+    /// SQL-free, connection-local monotonic counter bumped whenever
+    /// [`Self::record_recovery_relay_caps`] rearms a broken unit or clears a
+    /// unit's `saturated_second`. Rollbacks of an enclosing transaction may
+    /// also advance it.
+    pub fn recovery_caps_fence_revision(&self) -> u64 {
+        self.connection.recovery_caps_fence_revision()
+    }
+
     /// Run `f` inside one SQLite write transaction on the shared account
     /// connection. Nested calls on the same thread join the outer transaction
     /// so multi-step app writes commit or roll back atomically.
