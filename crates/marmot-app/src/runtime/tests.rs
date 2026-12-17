@@ -8161,6 +8161,131 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
     runtime.shutdown_and_close().await.unwrap();
 }
 
+/// An import must not open `account_storage` before acquiring
+/// `worker_transactions`: its legacy-setup check opens the account database, so
+/// a concurrent removal that has already evicted the caches would have its
+/// deleted database handle cached again before the account directory is renamed
+/// (mdk#3801).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_legacy_check_does_not_repopulate_evicted_cache_during_removal() {
+    use nostr::prelude::ToBech32;
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(directory.path());
+    let keys = nostr::prelude::Keys::generate();
+    let secret = keys.secret_key().to_secret_hex();
+    let account = home.import_nostr_account(&secret).unwrap();
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example");
+
+    crate::tests::account_database_from_an_older_build(&app, &account.label);
+    app.ensure_strict_cutover_replacement_intent_before_session_open(&account.label)
+        .unwrap();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let nsec = keys.secret_key().to_bech32().unwrap();
+
+    // Simulate `remove_account` holding `worker_transactions` right after
+    // `drop_account_caches` and before `account_home().remove_account`.
+    let tx_guard = runtime.accounts.worker_transactions.lock().await;
+    app.drop_account_caches(&account.label);
+    let cached = || {
+        app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key(&account.label)
+    };
+    assert!(!cached());
+
+    let import = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .create_or_import_account(AccountSetupRequest {
+                    import_nsec: Some(Zeroizing::new(nsec)),
+                    ..AccountSetupRequest::default()
+                })
+                .await
+        }
+    });
+    // Give the import time to run as far as it can while removal holds
+    // worker_transactions; it either parks on it or goes on without it.
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !cached(),
+            "the import must not reopen account_storage before acquiring worker_transactions"
+        );
+        assert!(
+            !import.is_finished(),
+            "the import must be parked on worker_transactions while removal holds it"
+        );
+    }
+
+    home.remove_account(&account.label).unwrap();
+    drop(tx_guard);
+    // Only the parked window above is asserted. The removal finished first, so
+    // the import has no account to resume and would go on to a fresh import
+    // against an unreachable relay; stop it instead of waiting for that.
+    import.abort();
+    let _ = import.await;
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// An import that waited for a removal must not carry on once shutdown began
+/// meanwhile: it reports `RuntimeStopping` instead of running its legacy-setup
+/// check, which can write recovery state, and reporting a recovery error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_waiting_for_removal_stops_when_shutdown_begins() {
+    use nostr::prelude::ToBech32;
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(directory.path());
+    let keys = nostr::prelude::Keys::generate();
+    let secret = keys.secret_key().to_secret_hex();
+    let account = home.import_nostr_account(&secret).unwrap();
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example");
+
+    crate::tests::account_database_from_an_older_build(&app, &account.label);
+    app.ensure_strict_cutover_replacement_intent_before_session_open(&account.label)
+        .unwrap();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let nsec = keys.secret_key().to_bech32().unwrap();
+
+    let tx_guard = runtime.accounts.worker_transactions.lock().await;
+    app.drop_account_caches(&account.label);
+    let import = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .create_or_import_account(AccountSetupRequest {
+                    import_nsec: Some(Zeroizing::new(nsec)),
+                    ..AccountSetupRequest::default()
+                })
+                .await
+        }
+    });
+    // Let the import get past its first lifecycle check and park on the lock.
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !import.is_finished(),
+            "the import must be parked on worker_transactions while it is held"
+        );
+    }
+
+    runtime.accounts.shared.lifecycle().begin_shutdown();
+    drop(tx_guard);
+    let result = tokio::time::timeout(Duration::from_secs(10), import)
+        .await
+        .expect("the import finishes once the lock is released")
+        .unwrap();
+    assert!(
+        matches!(result, Err(AppError::RuntimeStopping)),
+        "an import that waited through a shutdown must report RuntimeStopping, got {result:?}"
+    );
+    let _ = runtime.shutdown_and_close().await;
+}
+
 /// Continuous broadcast traffic must not starve block-list refreshes on
 /// `subscribe_timeline_messages` or chat mute expiry on
 /// `subscribe_chat_list` (mdk#3801).
