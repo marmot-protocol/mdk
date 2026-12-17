@@ -74,44 +74,30 @@ pub fn is_public_ipv6(addr: Ipv6Addr) -> bool {
     if let Some(mapped) = addr.to_ipv4_mapped() {
         return is_public_ipv4(mapped);
     }
-    if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() {
-        return false;
+    let [first, second, ..] = addr.segments();
+    // IANA IPv6 Global Unicast Address Space (2025-10-10):
+    // https://www.iana.org/assignments/ipv6-unicast-address-assignments
+    // Adjacent RIR allocations are combined. Unlisted ranges are reserved,
+    // as are returned allocations such as 3ffe::/16. IETF protocol assignments
+    // (2001::/23) and 6to4 (2002::/16) remain outside the dial policy. Some
+    // special-purpose assignments are globally reachable but are not general
+    // public dial targets.
+    match (first, second) {
+        (0x2001, 0x0db8) => false, // RFC 3849 documentation within an APNIC allocation
+        (0x2001, 0x0200..=0x0fff | 0x1200..=0x4dff | 0x5000..=0x5fff | 0x8000..=0xbfff)
+        | (0x2003, 0x0000..=0x3fff)
+        | (0x2400..=0x241f, _)
+        | (0x2600..=0x260f | 0x2630..=0x263f, _)
+        | (0x2610 | 0x2620, 0x0000..=0x01ff)
+        | (0x2800..=0x280f | 0x2a00..=0x2a1f | 0x2c00..=0x2c0f, _) => true,
+        _ => false,
     }
-    let segments = addr.segments();
-    let first = segments[0];
-    let second = segments[1];
-    if (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 {
-        return false;
-    }
-    // Reject the IANA IPv6 special-purpose pool 2001::/23. Individual
-    // allocations include transition, benchmarking, anycast, and identifier
-    // ranges; they are not general public dial targets. The adjacent
-    // 2001:200::/23 RIR allocation remains eligible.
-    if first == 0x2001 && second <= 0x01ff {
-        return false;
-    }
-    // Reject 6to4, which can route to an embedded IPv4 endpoint through
-    // host-local tunnel configuration and bypass IPv4 checks.
-    if first == 0x2002 {
-        return false;
-    }
-    if first == 0x2001 && second == 0x0db8 {
-        return false;
-    }
-    // Documentation 3fff::/20 (RFC 9637). It falls inside global-unicast
-    // 2000::/3, so the terminal rule below would otherwise accept it.
-    if first == 0x3fff && (second & 0xf000) == 0 {
-        return false;
-    }
-    // Only global unicast 2000::/3 is routable today; reject anything else not
-    // already caught above.
-    (first & 0xe000) == 0x2000
 }
 
 /// Reject `addr` unless it is public/global-routable. When `allow_loopback`
 /// is set (an explicit dev/test opt-in, never inferred from resolution), an IP
 /// loopback literal is also accepted. Every other non-public address (private,
-/// link-local, CGNAT, ULA, multicast, unspecified, documentation, IPv6
+/// link-local, CGNAT, ULA, multicast, unspecified, reserved, documentation, IPv6
 /// transition) is always rejected. This is the shared dial-policy gate every
 /// outbound connector runs each resolved address through; see
 /// `docs/marmot-architecture/overview/dial-safety.md`.
