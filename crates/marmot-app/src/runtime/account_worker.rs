@@ -2198,6 +2198,14 @@ async fn run_app_runtime_account_worker(
             #[cfg(any(test, feature = "app-performance-telemetry"))]
             let _turn_unit = unit.time(UnitKind::RunnerTurn);
             let is_debt = turn.kind() == RunnerTurnKind::Debt;
+            // Tag before serving (matching the idle `next_runner_turn` arm) so
+            // a `Debt` turn that already published via `emit` consumes its tag
+            // there instead of being counted as skipped in
+            // `publish_pending_read_state` (mdk#4264).
+            #[cfg(test)]
+            if is_debt {
+                client.note_read_state_runner_turn();
+            }
             crate::client::boxed(|| {
                 serve_runner_turn(
                     turn,
@@ -2210,8 +2218,6 @@ async fn run_app_runtime_account_worker(
             })
             .await;
             if is_debt {
-                #[cfg(test)]
-                client.note_read_state_runner_turn();
                 client.publish_pending_read_state();
             }
         }
