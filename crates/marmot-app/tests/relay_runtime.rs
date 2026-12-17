@@ -592,7 +592,7 @@ async fn mock_app_with(
         dir.path(),
         url.clone(),
         configure(
-            MarmotAppConfig::white_noise()
+            MarmotAppConfig::default()
                 .with_allow_loopback_blob_endpoints(true)
                 .with_allow_loopback_relay_endpoints(true),
         ),
@@ -622,7 +622,7 @@ async fn mock_audit_app(dir: &tempfile::TempDir) -> (TestRelay, MarmotApp, Strin
         dir.path(),
         vec![url.clone()],
         AccountHome::open(dir.path()),
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true),
     )
@@ -2897,7 +2897,7 @@ async fn app_runtime_republish_key_package_resends_exact_current_event() {
     let restarted_app = MarmotApp::with_relay_and_config(
         dir.path(),
         url.clone(),
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true),
     );
@@ -4294,6 +4294,13 @@ async fn tagged_poll_sticker_peer() {
 async fn durable_send_relay(
     dir: &tempfile::TempDir,
 ) -> (TestRelay, BlockNextGroupMessages, MarmotApp, String) {
+    durable_send_relay_with(dir, |config| config).await
+}
+
+async fn durable_send_relay_with(
+    dir: &tempfile::TempDir,
+    configure: impl FnOnce(MarmotAppConfig) -> MarmotAppConfig,
+) -> (TestRelay, BlockNextGroupMessages, MarmotApp, String) {
     storage_sqlite::relax_storage_for_test_process();
     let gate = BlockNextGroupMessages::new();
     let (relay, url) = limited_relay::relay_publishing_with(
@@ -4301,7 +4308,15 @@ async fn durable_send_relay(
         Some(500),
     )
     .await;
-    let app = durable_send_app(dir, url.clone());
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        configure(
+            MarmotAppConfig::default()
+                .with_allow_loopback_relay_endpoints(true)
+                .with_allow_loopback_blob_endpoints(true),
+        ),
+    );
     (relay, gate, app, url)
 }
 
@@ -4309,7 +4324,7 @@ fn durable_send_app(dir: &tempfile::TempDir, url: String) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         dir.path(),
         url,
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_relay_endpoints(true)
             .with_allow_loopback_blob_endpoints(true),
     )
@@ -7227,7 +7242,7 @@ async fn app_runtime_readd_after_remove_resurfaces_removed_member_group() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         url.clone(),
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true),
     );
@@ -7329,7 +7344,7 @@ async fn app_runtime_readd_after_remove_resurfaces_removed_member_group() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         url,
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true),
     );
@@ -8631,7 +8646,7 @@ async fn group_state_subscription_observes_rename_applied_during_interleaved_sen
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         url.clone(),
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true)
             .with_dev_settlement_quiescence_ms(100)
@@ -8747,7 +8762,7 @@ async fn group_state_subscription_observes_rename_applied_during_failed_send() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         url.clone(),
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true)
             .with_dev_settlement_quiescence_ms(100)
@@ -9511,7 +9526,7 @@ async fn pending_leave_request_survives_a_cold_launch() {
     let reopened = MarmotApp::with_relay_and_config(
         dir.path(),
         url,
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_allow_loopback_blob_endpoints(true)
             .with_allow_loopback_relay_endpoints(true),
     );
@@ -10179,7 +10194,14 @@ async fn relay_app_runtime_projects_typed_reactions_and_deletes() {
     home.create_account("alice").unwrap();
     home.create_account("bob").unwrap();
 
-    let (_relay, app, _url) = mock_app(&dir).await;
+    let blossom = mock_blossom().await;
+    let (_relay, app, _url) = mock_app_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -10239,7 +10261,6 @@ async fn relay_app_runtime_projects_typed_reactions_and_deletes() {
 
     // Use real upload provenance: the projection must preserve the uploaded
     // descriptors without putting their device-local identity on the wire.
-    let blossom = mock_blossom().await;
     let uploaded = bob
         .upload_media(
             &group_id,
@@ -10368,8 +10389,14 @@ async fn new_groups_omit_the_retired_agent_text_stream_component() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn download_media_refuses_a_blocked_senders_message() {
     let dir = tempfile::tempdir().unwrap();
-    let (_relay, _gate, app, url) = durable_send_relay(&dir).await;
     let blossom = mock_blossom().await;
+    let (_relay, _gate, app, url) = durable_send_relay_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
     let runtime = MarmotAppRuntime::new(app.clone());
     let setup = AccountSetupRequest {
         default_relays: vec![endpoint(&url)],
@@ -10528,8 +10555,14 @@ async fn download_profile_image_refuses_a_blocked_accounts_picture() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tagged_upload_and_text_reach_peer() {
     let dir = tempfile::tempdir().unwrap();
-    let (_relay, gate, app, url) = durable_send_relay(&dir).await;
     let blossom = mock_blossom().await;
+    let (_relay, gate, app, url) = durable_send_relay_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
     let runtime = MarmotAppRuntime::new(app.clone());
     let setup = AccountSetupRequest {
         default_relays: vec![endpoint(&url)],
@@ -10813,8 +10846,14 @@ async fn encrypted_media_upload_sends_ciphertext_and_download_decrypts_plaintext
     home.create_account("alice").unwrap();
     home.create_account("bob").unwrap();
 
-    let (_relay, app, _url) = mock_app(&dir).await;
     let blossom = mock_blossom().await;
+    let (_relay, app, _url) = mock_app_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -11066,8 +11105,14 @@ async fn retained_media_rehydrates_a_retired_current_epoch_before_the_group_adva
     home.create_account("alice").unwrap();
     home.create_account("bob").unwrap();
 
-    let (_relay, app, _url) = mock_app(&dir).await;
     let blossom = mock_blossom().await;
+    let (_relay, app, _url) = mock_app_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -11495,7 +11540,10 @@ async fn encrypted_media_endpoint_updates_are_full_replacement_and_admin_only() 
     home.create_account("alice").unwrap();
     home.create_account("bob").unwrap();
 
-    let (_relay, app, _url) = mock_app(&dir).await;
+    let (_relay, app, _url) = mock_app_with(&dir, |_| {
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true)
+    })
+    .await;
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -11649,8 +11697,14 @@ async fn upload_media_errors_when_policy_has_no_blossom_endpoint() {
     home.create_account("alice").unwrap();
     home.create_account("bob").unwrap();
 
-    let (_relay, app, _url) = mock_app(&dir).await;
     let blossom = mock_blossom().await;
+    let (_relay, app, _url) = mock_app_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
 
@@ -19350,7 +19404,14 @@ async fn moderation_report_wraps_reach_only_the_reports_relay_and_leave_group_re
     let home = AccountHome::open(dir.path());
     let alice_id = home.create_account("alice").unwrap().account_id_hex;
     let bob_id = home.create_account("bob").unwrap().account_id_hex;
-    let (_relay, app, url) = mock_app(&dir).await;
+    let (_relay, app, url) = mock_app_with(&dir, |config| {
+        config.with_deployment(marmot_app::MarmotDeployment {
+            moderation_label_namespace: marmot_app::MarmotDeployment::white_noise()
+                .moderation_label_namespace,
+            ..marmot_app::MarmotDeployment::neutral()
+        })
+    })
+    .await;
     let (_reports_relay, reports_url) = mock_relay().await;
     let moderation = Keys::generate();
     app.set_moderation_report_config(Some(ModerationReportConfig {

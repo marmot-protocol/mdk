@@ -95,7 +95,7 @@ async fn an_unlinked_account_runs_no_idle_maintenance() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = device_group_app_on(&dir, relay, MarmotDeployment::white_noise());
+    let app = device_group_app_on(&dir, relay, MarmotDeployment::neutral());
     assert!(app.device_groups_enabled());
     let runtime = MarmotAppRuntime::new(app);
     let runs = idle_maintenance_runs(&runtime).await;
@@ -144,7 +144,7 @@ fn a_settled_linked_account_runs_no_idle_maintenance() {
         .build()
         .unwrap();
     let runs = idle.block_on(async {
-        let phone_app = device_group_app_on(&dirs[0], relay, MarmotDeployment::white_noise());
+        let phone_app = device_group_app_on(&dirs[0], relay, MarmotDeployment::neutral());
         let runtime = MarmotAppRuntime::new(phone_app);
         let runs = idle_maintenance_runs(&runtime).await;
         runtime.shutdown().await;
@@ -181,7 +181,7 @@ async fn a_linked_accounts_heartbeat_goes_out_when_it_is_due() {
     let phone_app = device_group_app_with(
         &_dirs[0],
         relay,
-        device_group_config(MarmotDeployment::white_noise())
+        device_group_config(MarmotDeployment::neutral())
             .with_dev_maintenance_timing(marmot_session::MaintenanceTiming::immediate()),
     );
     let runtime = MarmotAppRuntime::new(phone_app.clone());

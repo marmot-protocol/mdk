@@ -502,7 +502,7 @@ fn pre_upgrade_staged_prepared_group_image_is_sanitized_and_reencrypted_on_resum
             MarmotApp::with_relay_and_config(
                 dir.path(),
                 "wss://relay.example",
-                MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+                MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
             )
             .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
         };
@@ -3459,7 +3459,11 @@ async fn media_send_branch_pin_body(before_send: bool, upload_and_send: bool, re
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
+            .with_deployment(MarmotDeployment {
+                new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                ..MarmotDeployment::neutral()
+            })
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_allow_loopback_blob_endpoints(true),
@@ -25649,7 +25653,11 @@ async fn check_received_media_source_epoch_secret(carried_secret: bool) {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
+            .with_deployment(MarmotDeployment {
+                new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                ..MarmotDeployment::neutral()
+            })
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_allow_loopback_blob_endpoints(true),

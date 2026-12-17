@@ -2399,8 +2399,7 @@ async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_o
 
     fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         Box::pin(async {
-            let mut devices =
-                boxed(|| pq_phone_and_laptop_on(MarmotDeployment::white_noise())).await;
+            let mut devices = boxed(|| pq_phone_and_laptop_on(loopback_media_deployment())).await;
             devices
                 .laptop
                 .dev_record_confirmed_device_link(devices.link.clone())

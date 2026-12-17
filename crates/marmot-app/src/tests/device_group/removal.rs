@@ -2518,7 +2518,7 @@ async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_r
     let laptop_pq_app = MarmotApp::with_relay_and_config(
         _dirs[1].path(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_device_groups(true)

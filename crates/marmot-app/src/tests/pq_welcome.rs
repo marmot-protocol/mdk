@@ -397,7 +397,7 @@ fn app_with_shared_plane(
     let mut app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_deployment(deployment)
             .with_dev_settlement_quiescence_ms(0)
             .with_device_groups(true)
@@ -761,7 +761,7 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
         &alice_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
     alice_app
@@ -999,7 +999,7 @@ async fn pq_welcome_442_inline_and_external_tree_round_trip_zero_signer_calls_an
         &synth_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
     let mut synth_ids = Vec::new();
@@ -1103,7 +1103,7 @@ async fn pq_welcome_receive_policy_transitional_vs_strict_pq_only() {
         &alice_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -1114,7 +1114,7 @@ async fn pq_welcome_receive_policy_transitional_vs_strict_pq_only() {
         &strict_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::StrictPqOnly,
     );
 
@@ -1125,7 +1125,7 @@ async fn pq_welcome_receive_policy_transitional_vs_strict_pq_only() {
         &trans_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -1322,7 +1322,7 @@ async fn pq_welcome_442_blocked_author_rejected_post_mls_preserving_key_package(
         &alice_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -1333,7 +1333,7 @@ async fn pq_welcome_442_blocked_author_rejected_post_mls_preserving_key_package(
         &bob_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -1445,7 +1445,7 @@ async fn pq_welcome_442_identity_free_held_sub_bound_isolates_sender_identified_
         &alice_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -1810,7 +1810,7 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
         &alice_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -1822,7 +1822,7 @@ async fn forget_group_local_rotates_0x8014_key_package_so_post_forget_kind_442_r
         &bob_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -2096,7 +2096,7 @@ async fn pq_welcome_readd_system_row_uses_join_time_while_preserving_lower_bound
         &alice_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -2108,7 +2108,7 @@ async fn pq_welcome_readd_system_row_uses_join_time_while_preserving_lower_bound
         &bob_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::Transitional,
     );
 
@@ -2459,7 +2459,7 @@ async fn reinit_offer_forget_group_local_workerless_and_strict_pq_policy_for_del
         &bob_dir,
         relay.clone(),
         fetcher.clone(),
-        MarmotDeployment::white_noise(),
+        MarmotDeployment::neutral(),
         WelcomeReceivePolicy::StrictPqOnly,
     );
 
@@ -2844,7 +2844,7 @@ async fn pq_reinit_end_to_end_kind_442_inline_external_deferred_and_fallback() {
         let bob_keys = bob_home.load_signing_keys("bob").unwrap();
         let bob_id = bob_acc.account_id_hex.clone();
         let bob_member = MemberId::new(hex::decode(&bob_id).unwrap());
-        let bob_cfg = MarmotAppConfig::white_noise()
+        let bob_cfg = MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_allow_loopback_blob_endpoints(true)
             .with_welcome_receive_policy(WelcomeReceivePolicy::StrictPqOnly)

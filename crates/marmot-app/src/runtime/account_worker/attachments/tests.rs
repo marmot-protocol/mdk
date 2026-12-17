@@ -244,7 +244,7 @@ async fn offline_fixture_with(
         "wss://relay.example",
         MarmotAppConfig {
             attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
-            ..MarmotAppConfig::white_noise()
+            ..MarmotAppConfig::default()
         },
     )
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
@@ -3580,7 +3580,12 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
         let app = MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
-            crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+            crate::MarmotAppConfig::default()
+                .with_deployment(crate::MarmotDeployment {
+                    new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                    ..crate::MarmotDeployment::neutral()
+                })
+                .with_allow_loopback_relay_endpoints(true),
         )
         .with_test_relay_client(relay);
         let mut client = app.client("alice").await.unwrap();
@@ -3798,7 +3803,12 @@ async fn upload_staging_cancellation_after_reservation_releases_before_scope_end
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+        crate::MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_allow_loopback_blob_endpoints(true),
     )
     .with_test_relay_client(relay);
     let mut client = app.client("alice").await.unwrap();
@@ -4267,10 +4277,15 @@ async fn native_automatic_parks_blocked_demand_and_untrusted_host_stops_retries(
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let mut config = crate::MarmotAppConfig::white_noise();
-    config.allow_loopback_blob_endpoints = true;
-    config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::NativeAutomatic;
-    config.deployment.new_group_media_endpoints = vec!["http://127.0.0.1:9".into()];
+    let config = crate::MarmotAppConfig {
+        allow_loopback_blob_endpoints: true,
+        attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+        deployment: crate::MarmotDeployment {
+            new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+            ..crate::MarmotDeployment::neutral()
+        },
+        ..crate::MarmotAppConfig::default()
+    };
     let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
     let runtime = app.runtime();
     let client = app.client("alice").await.unwrap();
@@ -4419,10 +4434,15 @@ async fn trusted_only_parked_backlog_does_not_busy_loop_or_starve_trusted_sender
     let alice = AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let mut config = crate::MarmotAppConfig::white_noise();
-    config.allow_loopback_blob_endpoints = true;
-    config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::NativeAutomatic;
-    config.deployment.new_group_media_endpoints = vec!["http://127.0.0.1:9".into()];
+    let config = crate::MarmotAppConfig {
+        allow_loopback_blob_endpoints: true,
+        attachment_acquisition_mode: crate::AttachmentAcquisitionMode::NativeAutomatic,
+        deployment: crate::MarmotDeployment {
+            new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+            ..crate::MarmotDeployment::neutral()
+        },
+        ..crate::MarmotAppConfig::default()
+    };
     let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config);
     let runtime = app.runtime();
     let client = app.client("alice").await.unwrap();

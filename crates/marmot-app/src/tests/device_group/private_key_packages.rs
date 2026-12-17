@@ -3617,7 +3617,7 @@ async fn pq_tagging_devices() -> (Devices, GroupId) {
         .unwrap();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let cfg = MarmotAppConfig::white_noise()
+    let cfg = MarmotAppConfig::default()
         .with_dev_settlement_quiescence_ms(0)
         .with_dev_scheduled_convergence_delay_ms(0)
         .with_device_groups(true)
@@ -4061,7 +4061,7 @@ async fn classical_sibling_rejects_pq_kind459_v2_and_mixed_or_pq_kind460_hand_of
 
             let relay = Arc::new(ScriptedPushRelayClient::default());
             let phone_config = |suites: &[u16]| {
-                MarmotAppConfig::white_noise()
+                MarmotAppConfig::default()
                     .with_dev_settlement_quiescence_ms(0)
                     .with_dev_scheduled_convergence_delay_ms(0)
                     .with_device_groups(true)
