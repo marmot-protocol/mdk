@@ -3187,26 +3187,6 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
     } = fixture.client.build_recovery_runner().await;
     let host = runner.host.clone();
 
-    // First `debt_turn` seeds `last_fenced` on `host` (saturated unit -> unfenced).
-    let host_debt = host.clone();
-    let seeded = tokio::spawn(async move {
-        host_debt
-            .debt_turn(|_, _| Ok(()))
-            .await
-            .expect("debt_turn served")
-            .expect("debt_turn ok");
-    });
-    turns.recv().await.unwrap().serve(&mut fixture.client).await;
-    seeded.await.unwrap();
-    assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
-            .await
-            .held
-            .is_empty()
-    );
-
     let make_candidate = || super::super::select::Candidate {
         key: super::super::UnitKey {
             route: route.clone(),
@@ -3229,43 +3209,68 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
         recheck: false,
     };
 
-    fixture
-        .storage
-        .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
-        .unwrap();
-
-    // No-op `begin_turn` with unchanged caps must skip trailing `live_fences()`.
-    FENCE_READS.with(|c| c.set(0));
-    let host_noop = host.clone();
-    let candidate = make_candidate();
+    // Align to a fresh wall-clock second (retrying if the pair happens to
+    // straddle a tick under load) so `debt_turn` and `begin_turn` share the
+    // same unix second and the no-op skip is deterministic.
     let same_caps = transport_nostr_adapter::sweep::RelayCaps {
         max_limit: Some(100),
         negentropy: false,
     };
-    let noop = tokio::spawn(async move {
-        host_noop
-            .begin_turn(move |turn, admission| {
-                super::super::select::begin_batch(
-                    turn,
-                    admission,
-                    &candidate,
-                    &[],
-                    Some(same_caps),
-                    false,
-                    &policy,
-                    None,
-                )
-            })
-            .await
-            .expect("begin_turn served")
-            .expect("begin_batch ok")
-    });
-    turns.recv().await.unwrap().serve(&mut fixture.client).await;
-    let _ = noop.await.unwrap();
-    assert_eq!(
-        FENCE_READS.with(Cell::get),
-        0,
-        "begin_turn with unchanged caps must not rescan account_recovery_unit_fences"
+    let mut noop_verified = false;
+    for _ in 0..3 {
+        next_second().await;
+        let sec_before = unix_now_seconds();
+        let host_debt = host.clone();
+        let seeded = tokio::spawn(async move {
+            host_debt
+                .debt_turn(|_, _| Ok(()))
+                .await
+                .expect("debt_turn served")
+                .expect("debt_turn ok");
+        });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        seeded.await.unwrap();
+        fixture
+            .storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_fence_reads))
+            .unwrap();
+        FENCE_READS.with(|c| c.set(0));
+        let host_noop = host.clone();
+        let candidate = make_candidate();
+        let noop = tokio::spawn(async move {
+            host_noop
+                .begin_turn(move |turn, admission| {
+                    super::super::select::begin_batch(
+                        turn,
+                        admission,
+                        &candidate,
+                        &[],
+                        Some(same_caps),
+                        false,
+                        &policy,
+                        None,
+                    )
+                })
+                .await
+                .expect("begin_turn served")
+                .expect("begin_batch ok")
+        });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        let _ = noop.await.unwrap();
+        let sec_after = unix_now_seconds();
+        if sec_before == sec_after {
+            assert_eq!(
+                FENCE_READS.with(Cell::get),
+                0,
+                "same-second begin_turn with unchanged caps must not rescan account_recovery_unit_fences"
+            );
+            noop_verified = true;
+            break;
+        }
+    }
+    assert!(
+        noop_verified,
+        "debt_turn and begin_turn should complete within the same wall-clock second"
     );
 
     // Changed caps that clear `saturated_second` must rescan and restore the fence.
@@ -3465,6 +3470,188 @@ async fn a_begin_turn_skips_live_fences_rescan_on_noop_caps_and_rescans_on_chang
         .storage
         .trace_queries_for_test(TraceEventCodes::empty(), None)
         .unwrap();
+}
+
+/// Regression for #4446 review round 2: when a group has two required relays —
+/// A with old capture debt that left the frontier (`NoProgress`), and B
+/// `Active`, `Unreachable`, fully covered through second `T` with no standing
+/// tail — B's empty debt keeps `serves = true` at `T` (so A does not fence).
+/// At `T + 1`, B's clock-capped `owed_until` grows by 1 second, stranding the
+/// group with zero DB writes or ticket changes. Requiring exact-second match in
+/// `LastFencedState` ensures `begin_turn` at `T + 1` rescans and restores A's
+/// live fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_begin_turn_rescans_at_next_second_when_tailless_sibling_debt_grows() {
+    use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
+
+    let mut fixture = fixture_on(
+        vec!["wss://a.example".into(), "wss://b.example".into()],
+        None,
+        Some(Duration::from_secs(120)),
+    )
+    .await;
+    let ledger = fixture.storage.app_storage();
+    let route = group_routes(&fixture.client).pop().unwrap();
+    let relay_a = transport_nostr::canonical_relay("wss://a.example");
+    let relay_b = transport_nostr::canonical_relay("wss://b.example");
+    // Close relay B's group REQ so relay B has no standing live tail (its
+    // `owed_until` is capped by `turn.now` and grows from `T` to `T + 1`).
+    let mut b_subs: Vec<(String, String)> = Vec::new();
+    {
+        let observation = fixture.client.adapter.replay_admission().await;
+        for source in observation
+            .sources()
+            .filter(|source| source.group_routes().next().is_some())
+        {
+            let id = source.id().to_owned();
+            for ep in source.endpoints() {
+                if transport_nostr::canonical_relay(ep.endpoint().as_str()) == relay_b {
+                    b_subs.push((ep.endpoint().as_str().to_owned(), id.clone()));
+                }
+            }
+        }
+    }
+    assert!(!b_subs.is_empty(), "fixture must subscribe to relay B");
+    for (endpoint, id) in b_subs {
+        fixture
+            .relay
+            .close_subscription(&cgka_traits::TransportEndpoint(endpoint), &id, "closed")
+            .await;
+    }
+    let _ = debt_turn_fences(&mut fixture.client).await;
+    let policy = RecoveryRunnerPolicy::default();
+
+    let AccountRunner {
+        runner, mut turns, ..
+    } = fixture.client.build_recovery_runner().await;
+    let host = runner.host.clone();
+
+    let mut seeded_unfenced = false;
+    for _ in 0..3 {
+        next_second().await;
+        let t = unix_now_seconds();
+        let floor = t - 3600;
+        ledger
+            .widen_recovery_coverage_goals(
+                std::slice::from_ref(&route),
+                floor,
+                storage_sqlite::CopyFloorReason::Clamp,
+            )
+            .unwrap();
+        let capture = storage_sqlite::RecoveryCoverageRange {
+            since_seconds: t - 600,
+            until_seconds: t - 300,
+        };
+        ledger
+            .set_recovery_unit_fences(&route, &relay_a, &[capture])
+            .unwrap();
+        // Relay A: left frontier (`NoProgress`), still `pursued` (Active, not saturated).
+        ledger
+            .settle_recovery_unit(
+                &route,
+                &relay_a,
+                storage_sqlite::RecoveryUnitOutcome::NoProgress,
+                &policy.unit,
+                t,
+            )
+            .unwrap();
+        // Relay B: `Active`, `Unreachable` (left frontier), fully covered from
+        // its actual goal floor through `t` with no standing tail -> `serves = true`
+        // at `t`, `serves = false` at `t + 1`.
+        let b_first_owed = ledger
+            .recovery_unit_debt(&route, &relay_b, t)
+            .unwrap()
+            .first()
+            .map_or(floor, |range| range.since_seconds);
+        ledger
+            .record_recovery_coverage(
+                &[storage_sqlite::RecoveryCoverageSlice {
+                    route: &route,
+                    relay: &relay_b,
+                    since_seconds: b_first_owed.min(floor),
+                    until_seconds: t,
+                    proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+                }],
+                t,
+            )
+            .unwrap();
+        assert!(
+            ledger
+                .recovery_unit_debt(&route, &relay_b, t)
+                .unwrap()
+                .is_empty(),
+            "relay B must have zero debt through second T"
+        );
+        ledger
+            .settle_recovery_unit(
+                &route,
+                &relay_b,
+                storage_sqlite::RecoveryUnitOutcome::Unreachable,
+                &policy.unit,
+                t,
+            )
+            .unwrap();
+
+        let host_debt = host.clone();
+        let route_check = route.clone();
+        let relay_b_check = relay_b.clone();
+        let seeded = tokio::spawn(async move {
+            host_debt
+                .debt_turn(move |turn, _| Ok(turn.tails.history_end(&route_check, &relay_b_check)))
+                .await
+                .expect("debt_turn served")
+                .expect("debt_turn ok")
+        });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        let b_tail = seeded.await.unwrap();
+        assert_eq!(
+            b_tail, None,
+            "relay B must have no standing live tail after closing its group REQ"
+        );
+        if unix_now_seconds() == t {
+            assert!(
+                fixture
+                    .client
+                    .recovery_runner_live_counts()
+                    .await
+                    .held
+                    .is_empty(),
+                "at second T, covered tail-less sibling B must prevent stranding A's fence"
+            );
+            seeded_unfenced = true;
+            break;
+        }
+    }
+    assert!(
+        seeded_unfenced,
+        "setup and debt_turn should complete inside second T"
+    );
+
+    // Advance to T + 1 with zero DB writes, ticket changes, or caps changes.
+    let rev_before = ledger.recovery_fence_revision();
+    next_second().await;
+    assert_eq!(ledger.recovery_fence_revision(), rev_before);
+
+    let host_begin = host.clone();
+    let begun = tokio::spawn(async move {
+        host_begin
+            .begin_turn(|_, _| Ok(()))
+            .await
+            .expect("begin_turn served")
+            .expect("begin_turn ok");
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    begun.await.unwrap();
+
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .contains(&route),
+        "at second T + 1, unchanged-input begin_turn must rescan and restore A's fence once B owes T + 1"
+    );
 }
 
 mod rejoin;

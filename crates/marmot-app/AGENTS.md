@@ -1138,9 +1138,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
   for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
   answers `fence_live_frames` with that ticket after every successful `debt_turn`, and after a successful `begin_turn`
-  whenever the fence ticket, routing version, connection serial, `SqliteAppStorage::recovery_fence_revision`, or
-  route/tail fingerprint moved since the last push, the clock stepped backward or reached an active cooldown / future
-  capture expiry, or the turn invalidated fences/staging on `Admission` (per-lane `begin_batch` and
+  whenever the unix second, fence ticket, routing version, connection serial, `SqliteAppStorage::recovery_fence_revision`,
+  or route/tail fingerprint moved since the last push, or the turn invalidated fences/staging on `Admission` (per-lane `begin_batch` and
   `recheck::begin` use `begin_turn` to skip redundant account-level housekeeping and no-op trailing `live_fences()`
   rescans — any route change or rejoin arriving between survey and begin settles on the next survey turn — while still
   pushing live fences so caps-change rearming and saturation clears never leave an unfenced window).
