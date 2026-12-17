@@ -585,7 +585,7 @@ async fn download_without_engine_and_retain(
         MarmotAppConfig {
             attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
             allow_loopback_blob_endpoints: true,
-            ..MarmotAppConfig::white_noise()
+            ..MarmotAppConfig::default()
         },
     )
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
@@ -1082,6 +1082,8 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
         use cgka_traits::engine::SendIntent;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
         let dir = tempfile::tempdir().unwrap();
         AccountHome::open(dir.path())
             .create_account("alice")
@@ -1092,7 +1094,11 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
             MarmotAppConfig {
                 attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
                 allow_loopback_blob_endpoints: true,
-                ..MarmotAppConfig::white_noise()
+                deployment: crate::MarmotDeployment {
+                    new_group_media_endpoints: vec![base_url.clone()],
+                    ..crate::MarmotDeployment::neutral()
+                },
+                ..MarmotAppConfig::default()
             },
         )
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
@@ -1133,8 +1139,6 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
                 b"anchored bytes",
                 secret.as_ref(),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
         reference.source_epoch = source_epoch.0;
         reference.locators = vec![crate::MediaLocator {
             kind: "blossom-v1".into(),
@@ -3071,7 +3075,7 @@ impl HeldBacklog {
             MarmotAppConfig {
                 attachment_acquisition: Some(crate::AttachmentAcquisitionPolicy::default()),
                 allow_loopback_blob_endpoints: true,
-                ..MarmotAppConfig::white_noise()
+                ..MarmotAppConfig::default()
             },
         )
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));

@@ -1,6 +1,6 @@
 use crate::media::attachment_resume::test_free_space;
 use crate::media::tests::{
-    attachment_worker_fixture_with_secret, http_ok_response, spawn_observed_http_response,
+    attachment_worker_fixture_with_secret, http_ok_response, spawn_observed_http_response_on,
 };
 use crate::{AppClient, AttachmentLocalTarget, AttachmentTransferState, MarmotAppRuntime};
 use cgka_traits::GroupId;
@@ -25,14 +25,18 @@ impl Drop for Attachment {
 }
 
 /// Seed the received message's projection. Its body exists only at the HTTP endpoint.
-pub(super) async fn prepare(client: &AppClient, group: &GroupId) -> Attachment {
+pub(super) fn prepare(
+    client: &AppClient,
+    group: &GroupId,
+    listener: tokio::net::TcpListener,
+) -> Attachment {
     let (epoch, secret) = client
         .runtime
         .exporter_secret_with_epoch(group, GROUP_ENCRYPTED_MEDIA_EXPORTER_CACHE_KEY, 32)
         .unwrap();
     let (mut reference, ciphertext) = attachment_worker_fixture_with_secret(BODY, secret.as_ref());
     let (url, requested, release, server) =
-        spawn_observed_http_response(http_ok_response(&ciphertext)).await;
+        spawn_observed_http_response_on(listener, http_ok_response(&ciphertext));
     release.send(()).unwrap();
     reference.source_epoch = epoch.0;
     reference.locators.push(crate::MediaLocator {
