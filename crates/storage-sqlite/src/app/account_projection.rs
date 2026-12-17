@@ -2699,6 +2699,9 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Read a chat's mute and mode by any id of its `ReInit` chain. Both come
+    /// from the chain's head, where the setters write, and `group_id_hex` in
+    /// the result is that head.
     pub fn chat_notification_settings(
         &self,
         group_id_hex: &str,
@@ -2712,28 +2715,44 @@ impl SqliteAppStorage {
         now_ms: i64,
     ) -> StorageResult<AccountChatNotificationSettings> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        // One statement, so the mute and the mode come from one snapshot.
-        let (row, mode) = self
+        // One statement, so the `ReInit` head, the mute and the mode come from
+        // one snapshot. The setters write to the head of the chat's lineage, so
+        // a predecessor id reads the head's rows too.
+        let (head, row, mode) = self
             .lock()?
             .query_row_cached(
-                "SELECT mute.group_id_hex IS NOT NULL, mute.muted_until_ms, mute.updated_at_ms,
+                "WITH RECURSIVE walk(g) AS (
+                     SELECT ?1
+                     UNION SELECT c.successor_group_id_hex
+                     FROM app_group_reinit_continuity AS c
+                     JOIN walk ON c.predecessor_group_id_hex = walk.g
+                 )
+                 SELECT chat.id, mute.group_id_hex IS NOT NULL, mute.muted_until_ms,
+                        mute.updated_at_ms,
                         (SELECT mode FROM chat_notification_modes WHERE group_id_hex = chat.id)
-                 FROM (SELECT ?1 AS id) AS chat
+                 FROM (SELECT coalesce(
+                     (SELECT g FROM walk WHERE NOT EXISTS (
+                         SELECT 1 FROM app_group_reinit_continuity AS next
+                         WHERE next.predecessor_group_id_hex = walk.g
+                     ) LIMIT 1),
+                     ?1
+                 ) AS id) AS chat
                  LEFT JOIN chat_notification_settings AS mute ON mute.group_id_hex = chat.id",
                 params![group_id_hex.as_ref()],
                 |row| {
+                    let head = row.get::<_, String>(0)?;
                     let mute = row
-                        .get::<_, bool>(0)?
+                        .get::<_, bool>(1)?
                         .then(|| -> rusqlite::Result<_> {
-                            Ok((row.get::<_, Option<i64>>(1)?, row.get::<_, i64>(2)?))
+                            Ok((row.get::<_, Option<i64>>(2)?, row.get::<_, i64>(3)?))
                         })
                         .transpose()?;
                     let mode = row
-                        .get::<_, Option<i64>>(3)?
-                        .map(|mode| AccountChatNotificationMode::from_db(mode, 3))
+                        .get::<_, Option<i64>>(4)?
+                        .map(|mode| AccountChatNotificationMode::from_db(mode, 4))
                         .transpose()?
                         .unwrap_or_default();
-                    Ok((mute, mode))
+                    Ok((head, mute, mode))
                 },
             )
             .storage()?;
@@ -2742,7 +2761,7 @@ impl SqliteAppStorage {
         let row_exists = row.is_some();
         let (muted_until_ms, updated_at_ms) = row.unwrap_or((Some(0), 0));
         Ok(AccountChatNotificationSettings {
-            group_id_hex: group_id_hex.into_owned(),
+            group_id_hex: head,
             muted: chat_mute_is_effective(row_exists, muted_until_ms, now_ms),
             muted_until_ms,
             updated_at_ms,
