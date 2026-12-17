@@ -314,6 +314,7 @@
       "- Chat avatar maintenance, the avatar bootstrap pass and identity avatar maintenance no longer queue automatic acquisition for a held chat: a pending invitation, a chat whose membership ended (declined, left or removed), or a chat whose avatar is a blocked peer's picture. They still bind the selected source, so `request_avatar_target` queues it when the host asks. Accepting an invitation, rejoining or unblocking queues the chat's avatar as for any other chat; a decline, removal or block drops queued work for it. A blocked member's registered identity avatars are held the same way in every chat."
     ],
     "Fixed": [
+      "- A failed external-signer sign-in no longer deletes or downgrades an account created or upgraded by another attempt (#2432).",
       "- Container campaigns no longer report successful cleanup when a participant could not be removed or confirmed absent (#2436).",
       "- **`marmot-app`**: the device that completes a `ReInit`'s Phase 2 now shows the successor chat, and receives its traffic, without reopening (`Part of #3976`).",
       "- **`marmot-session`**: an automatic upgrade's `ReInit` Commit that its publish rolled back keeps the group's countdown instead of dropping it, and a countdown that comes due while its group is held for an epoch gap no longer wakes maintenance every 15 seconds until the hold ends (`Part of #3976`).",
@@ -1271,13 +1272,23 @@
       "release_impact": "patch",
       "sha": "c37e92249",
       "subject": "fix(transport): reject reserved IPv6 ranges at the shared dial gate (#4361)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "944ff57e2",
+      "subject": "test(marmot-app): clear unrelated push repair ask in push_announce tests (#4477)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "fb5394023",
+      "subject": "fix(app): preserve adopted accounts on external-signer login failure (#4374)"
     }
   ],
   "computed_impact": "minor",
   "impact": "minor",
   "layers": {
     "changelog_fragments": {
-      "fragment_count": 182,
+      "fragment_count": 183,
       "impact": "minor",
       "sections": [
         "Breaking changes",
@@ -1291,8 +1302,8 @@
       "impact": "minor",
       "minor_count": 36,
       "missing_count": 44,
-      "patch_count": 39,
-      "total_commits": 160
+      "patch_count": 40,
+      "total_commits": 162
     },
     "mechanical_abi": {
       "c_additive_count": 82,
@@ -1329,7 +1340,7 @@
   },
   "schema": 1,
   "target_base_version": "0.24.0",
-  "target_sha": "c37e9224934cd1d7e55ad93d464da12dc7e66e89",
+  "target_sha": "fb539402371754e689f7c68ce8a9632dc8a1f063",
   "triggers": [
     "UniFFI breaking ABI changes (18): changed UniFFI signature `Marmot::download_media`, changed UniFFI signature `Marmot::download_profile_image`, changed UniFFI type `AppGroupRecordFfi`, changed UniFFI type `AttachmentHandoffFfi`, changed UniFFI type `AttachmentLocalAssetFfi`",
     "C ABI breaking changes (19): changed C signature `marmot_download_media`, changed C signature `marmot_download_profile_image`, changed C type `MarmotAppGroupRecord`, changed C type `MarmotAttachmentHandoff`, changed C type `MarmotAttachmentLocalAsset`",

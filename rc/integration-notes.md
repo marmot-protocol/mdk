@@ -1,9 +1,9 @@
-# MDK 0.23.0 → 0.24.0-rc.3 Integration Guide
+# MDK 0.23.0 → 0.24.0-rc.4 Integration Guide
 
 ## Scope and provenance
 
 - **Baseline:** `v0.23.0` (`64d29df981a28d20c9280ecf49edb779ec225d73`)
-- **Target:** `0.24.0-rc.3` (`c37e9224934cd1d7e55ad93d464da12dc7e66e89`)
+- **Target:** `0.24.0-rc.4` (`fb539402371754e689f7c68ce8a9632dc8a1f063`)
 - **Classified SemVer impact:** `minor`
 
 ## Impact triggers
@@ -355,6 +355,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 
 ### Fixed
 
+- A failed external-signer sign-in no longer deletes or downgrades an account created or upgraded by another attempt (#2432).
 - Container campaigns no longer report successful cleanup when a participant could not be removed or confirmed absent (#2436).
 - **`marmot-app`**: the device that completes a `ReInit`'s Phase 2 now shows the successor chat, and receives its traffic, without reopening (`Part of #3976`).
 - **`marmot-session`**: an automatic upgrade's `ReInit` Commit that its publish rolled back keeps the group's countdown instead of dropping it, and a countdown that comes due while its group is held for an epoch gap no longer wakes maintenance every 15 seconds until the hold ends (`Part of #3976`).
@@ -515,7 +516,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ## Binding surface delta
 
 - **Baseline:** `v0.23.0` (`64d29df981a28d20c9280ecf49edb779ec225d73`)
-- **Target:** `c37e9224934cd1d7e55ad93d464da12dc7e66e89` (classified `minor`, target `0.24.0`)
+- **Target:** `fb539402371754e689f7c68ce8a9632dc8a1f063` (classified `minor`, target `0.24.0`)
 
 ## UniFFI (`marmot-uniffi`)
 
