@@ -24,9 +24,10 @@
 //! A history longer than [`MAX_INLINE_BUNDLES`], or with an event too large
 //! for one, goes through Blossom instead (D77): its newest
 //! [`MAX_BLOSSOM_BUNDLES`] bundles of up to 8 MiB, older ones left out, each
-//! uploaded as one blob to the first of the chat's Blossom endpoints that
-//! takes it. The upload runs off the account worker ([`HistoryUpload`]); its
-//! deliveries are sent once every blob is uploaded, each naming its server.
+//! uploaded as one blob with a fresh ephemeral upload key to the first of the
+//! chat's Blossom endpoints that takes it. The upload runs off the account
+//! worker ([`HistoryUpload`]); its deliveries are sent once every blob is
+//! uploaded, each naming its server.
 //! A failed upload or send waits and tries again, uploading afresh, until the
 //! history is a week old. A chat with no Blossom endpoint gets no such
 //! history. Blobs are never deleted, as attachment blobs are not.
@@ -53,7 +54,6 @@ use storage_sqlite::{
     DeviceGroupRecord, HISTORY_DELIVERY_RETENTION_SECS, OwedHistoryDelivery, ParkedBundle,
     ParkedHistoryDelivery, SqliteAccountStorage,
 };
-use transport_nostr_peeler::MarmotNostrSigner;
 use zeroize::Zeroizing;
 
 use super::AppClient;
@@ -125,7 +125,6 @@ pub(crate) struct HistoryUpload {
     storage: SqliteAccountStorage,
     chat: GroupId,
     servers: Vec<String>,
-    signer: Arc<dyn MarmotNostrSigner>,
     transport: BlossomHttpTransport,
     allow_loopback_http: bool,
 }
@@ -211,7 +210,6 @@ impl HistoryUpload {
                     &self.servers,
                     Bytes::from(sealed.ciphertext),
                     &hex::encode(sealed.ciphertext_sha256),
-                    self.signer.as_ref(),
                     &self.transport,
                 )
                 .await?;
@@ -719,28 +717,12 @@ impl AppClient {
                     continue;
                 }
             };
-            // A signer that is not available yet, such as an external one not
-            // registered again since launch, backs off as a failed upload does.
-            let signer = self
-                .app
-                .account_home()
-                .account(&self.state.label)
-                .map_err(AppError::from)
-                .and_then(|summary| self.app.account_signer_for_summary(&summary));
-            let signer = match signer {
-                Ok(signer) => signer,
-                Err(error) => {
-                    defer_unprepared(&owed, error)?;
-                    continue;
-                }
-            };
             return Ok(Some(HistoryUpload {
                 source,
                 owed,
                 storage: account,
                 chat,
                 servers,
-                signer: signer.as_nostr_signer(),
                 transport: self.blossom_http_transport.clone(),
                 allow_loopback_http: self.app.allow_loopback_blob_endpoints(),
             }));
