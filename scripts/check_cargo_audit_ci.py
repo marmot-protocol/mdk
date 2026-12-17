@@ -119,7 +119,11 @@ def validate(workflow_path: Path, audit_config_path: Path) -> None:
     workflow = workflow_path.read_text(encoding="utf-8")
     job = _job_block(workflow, "rust-audit")
     job = re.sub(
-        r"(?m)^    if: needs\.changes\.outputs\.ci_mode != 'warm'\n(?=    \S)",
+        r"(?m)^" + re.escape(
+            "    if: >-\n"
+            "      (success() && (needs.changes.outputs.ci_mode != 'warm'))\n"
+            "      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)\n"
+        ) + r"(?=    \S)",
         "",
         job,
         count=1,

@@ -50,6 +50,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Validate Canary checkout
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid source SHA" >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse 'HEAD^{commit}')" != "$SOURCE_SHA" ]]; then
+            echo "checkout mismatch for $SOURCE_SHA" >&2
+            exit 1
+          fi
+
       - name: Resolve Canary target and packaging trigger
         id: plan
         env:
@@ -195,6 +209,7 @@ jobs:
     with:
       source_sha: ${{ needs.plan.outputs.source_sha }}
       rust_test_shards: 6
+      canary_partitions: '[1,2,3,4,5,6]'
 
   # Serialization is owned by `bindings-profile.yml`'s top-level
   # `concurrency: group: macos-packaging`; do not acquire the same group here

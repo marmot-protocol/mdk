@@ -209,6 +209,33 @@ class SignaturePolicyTests(unittest.TestCase):
                         self.assertTrue(gated(job), f"{path.name}:{job} can run before signatures")
                         self.assertNotRegex(body, r"(?m)^    if:.*(?:always|failure|cancelled)\(")
 
+    def test_only_canary_bypasses_startup_and_still_requires_builds(self):
+        jobs = _workflow_job_blocks(".github/workflows/ci.yml")
+        for job in ("signatures", "changes"):
+            self.assertIn("    if: github.event_name == 'pull_request' || !inputs.canary_partitions\n", jobs[job])
+        for name, body in jobs.items():
+            if name in ("signatures", "changes", "archive-layout-experiment", "required-ci"):
+                continue
+            with self.subTest(job=name):
+                needs = re.search(r"^    needs: (.*)$", body, re.M)[1].strip("[]").split(", ")
+                self.assertIn("changes", needs)
+                build = "".join(f" && needs.{job}.result == 'success'" for job in needs if job != "changes")
+                guard = re.search(r"^    if: >-\n((?:      .*\n)+)", body, re.M)[1].splitlines()
+                self.assertRegex(guard[0], r"^      \(success\(\) && \(.+\)\)$")
+                self.assertEqual(guard[1:], [
+                    "      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions"
+                    + build + ")"
+                ])
+        self.assertIn("fromJSON(needs.changes.outputs.rust_test_partitions || inputs.canary_partitions)",
+                      jobs["rust-test"])
+
+    def test_canary_limits_short_matrices_and_keeps_workspace_parallel(self):
+        jobs = _workflow_job_blocks(".github/workflows/ci.yml")
+        self.assertNotIn("max-parallel:", jobs["rust-test"])
+        for job, limit, size in (("cli-e2e", 1, 2), ("relay-runtime", 1, 2), ("conformance", 2, 3)):
+            with self.subTest(job=job):
+                self.assertIn(f"max-parallel: ${{{{ inputs.canary_partitions && {limit} || {size} }}}}", jobs[job])
+
     def test_comment_workflow_only_executes_trusted_default_branch_code(self):
         comment = (ROOT / ".github/workflows/pr-signature-comment.yml").read_text()
         self.assertIn("  pull_request_target:", comment)
@@ -360,6 +387,54 @@ class MergeGatePolicyTests(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_canary_checkout_matches_source(self):
+        script = workflow_step("canary.yml", "Validate Canary checkout")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        for sha, error in [("invalid", "invalid source SHA"), ("0" * 40, "checkout mismatch"), (head, None)]:
+            with self.subTest(sha=sha):
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                    env={**os.environ, "SOURCE_SHA": sha})
+                self.assertEqual(result.returncode == 0, error is None, result.stderr)
+                if error:
+                    self.assertIn(error, result.stderr)
+
+    def test_required_ci_accepts_only_the_two_planned_canary_skips(self):
+        script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
+        jobs = _workflow_job_blocks(".github/workflows/ci.yml")
+        required = re.findall(r"^      - ([a-z0-9-]+)$", jobs["required-ci"], re.M)
+        self.assertEqual(set(required), set(jobs) - {"archive-layout-experiment", "required-ci"})
+        needs = {job: {"result": "success"} for job in required}
+        for job in ("signatures", "changes"):
+            needs[job] = {"result": "skipped"}
+        for event, planned, overrides, expected in [
+            ("schedule", "true", {}, True),
+            ("workflow_dispatch", "true", {}, True),
+            ("workflow_dispatch", "false", {}, False),
+            ("schedule", "true", {"rust-test": {"result": "skipped"}}, False),
+            ("schedule", "true", {"signatures": {"result": "cancelled"}}, False),
+            ("schedule", "true", {"changes": {"result": "failure"}}, False),
+        ]:
+            with self.subTest(event=event, planned=planned, overrides=overrides):
+                result = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10,
+                    env={**os.environ, "EVENT_NAME": event, "CI_MODE": "full", "CANARY": planned,
+                         "CANARY_SHARDS": "6", "CANARY_PARTITIONS": "[1,2,3,4,5,6]",
+                         "NEEDS": json.dumps({**needs, **overrides})})
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+        for count, slices in [
+            ("14", "[1,2,3,4,5,6]"),
+            ("7", "[1,2,3,4,5,6,7]"),
+            ("6", "[1,2,3,4,5]"),
+            ("6", "[1,2,3,4,5,5]"),
+            ("6", "invalid"),
+        ]:
+            with self.subTest(count=count, slices=slices):
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "EVENT_NAME": "schedule", "CI_MODE": "full", "CANARY": "true",
+                         "CANARY_SHARDS": count, "CANARY_PARTITIONS": slices, "NEEDS": json.dumps(needs)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Canary requires six shards", result.stderr)
+
     def test_required_ci_enforces_fast_team_gate_and_full_external_gate(self):
         script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
         passed = {
@@ -385,6 +460,7 @@ class MergeGatePolicyTests(unittest.TestCase):
         failed = {**passed, "rust-test": {"result": "failure"}}
         cancelled = {**passed, "rust-test": {"result": "cancelled"}}
         for event, mode, is_team, apple_opt_in, needs, expected in [
+            ("pull_request", "full", "false", "false", {**passed, "signatures": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", skipped, True),
             ("pull_request", "fast", "true", "true", apple_passed, True),
             ("pull_request", "fast", "true", "true", skipped, False),
@@ -415,6 +491,7 @@ class MergeGatePolicyTests(unittest.TestCase):
                         **os.environ,
                         "EVENT_NAME": event,
                         "CI_MODE": mode,
+                        "CANARY": "false",
                         "IS_TEAM_PR": is_team,
                         "APPLE_OPT_IN": apple_opt_in,
                         "TREE_STATE": "green",
@@ -586,13 +663,13 @@ class MergeGatePolicyTests(unittest.TestCase):
                 self.assertIn("needs.changes.outputs.ci_mode != 'fast'", blocks[job])
         for job in ("rust-format", "rust-audit"):
             with self.subTest(job=job):
-                self.assertIn("    needs: changes\n    if: needs.changes.outputs.ci_mode != 'warm'\n", blocks[job])
-        self.assertIn("    if: needs.changes.outputs.ci_mode == 'full'\n", blocks["tla-liveness"])
+                self.assertIn("needs.changes.outputs.ci_mode != 'warm'", blocks[job])
+        self.assertIn("needs.changes.outputs.ci_mode == 'full'", blocks["tla-liveness"])
         for job, mode in (("ios-account-clippy", "!= 'fast'"), ("marmotkit-native-host", "== 'full'")):
             with self.subTest(job=job):
                 self.assertIn(
-                    "needs.changes.outputs.apple_opt_in == 'true'\n"
-                    f"      || (needs.changes.outputs.ci_mode {mode} && needs.changes.outputs.run_ios == 'true')\n",
+                    "needs.changes.outputs.apple_opt_in == 'true' "
+                    f"|| (needs.changes.outputs.ci_mode {mode} && needs.changes.outputs.run_ios == 'true')",
                     blocks[job],
                 )
 
@@ -1944,6 +2021,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("concurrency:\n  group: canary\n  cancel-in-progress: false\n", workflow)
         self.assertIn("uses: ./.github/workflows/ci.yml", workflow)
         self.assertIn("rust_test_shards: 6", workflow)
+        self.assertIn("canary_partitions: '[1,2,3,4,5,6]'", workflow)
         self.assertIn("uses: ./.github/workflows/bindings-profile.yml", workflow)
 
         # `verify-ci` must cover the full permission union requested by `ci.yml`
