@@ -150,6 +150,7 @@ impl ProductFamily {
                 "schedule",
                 "mute",
                 "unmute",
+                "set_mode",
                 "local_enable",
                 "local_disable",
                 "native_enable",

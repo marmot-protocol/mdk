@@ -278,11 +278,11 @@ mod live_notifications {
         runtime.shutdown().await;
     }
 
-    /// mdk#4318: the runtime stores a chat's notification mode apart from its
-    /// mute. Hosts read it and decide with `is_mention`; collection is
-    /// unchanged, so a mentions-only chat still yields its other messages.
+    /// mdk#4318: the live notification stream follows the chat's mode with no
+    /// stale cached value. `DirectMentionsOnly` and a mute each pass only a
+    /// direct mention, and the mode is stored apart from the mute.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn notification_mode_is_stored_apart_from_mute() {
+    async fn live_notification_mode_filters_and_follows_toggles() {
         use crate::ChatNotificationMode::{All, DirectMentionsOnly};
         let (_root, app, account, group) = fixture();
         let group_hex = hex::encode(group.as_slice());
@@ -294,6 +294,13 @@ mod live_notifications {
             .unwrap();
         let runtime = app.runtime();
         let mut subscription = runtime.subscribe_notifications().unwrap();
+        let mention = |id| {
+            let mut event = message(&account, &group, id);
+            if let MarmotAppEvent::MessageReceived(event) = &mut event {
+                event.message.tags = vec![vec!["p".into(), account.account_id_hex.clone()]];
+            }
+            event
+        };
 
         assert_eq!(
             runtime
@@ -302,26 +309,52 @@ mod live_notifications {
                 .mode,
             All
         );
-        let set = runtime
-            .set_chat_notification_mode("alice", &group_hex, DirectMentionsOnly)
-            .unwrap();
-        assert_eq!((set.mode, set.muted), (DirectMentionsOnly, false));
+        // Under `All` a plain message notifies, which also warms the cache.
         runtime.events.send(message(&account, &group, 1)).unwrap();
         let update = next(&mut subscription).await;
         assert_eq!(update.preview_text.as_deref(), Some("Message 1"));
         assert!(!update.is_mention);
 
-        let muted = runtime.set_chat_muted("alice", &group_hex, None).unwrap();
-        assert_eq!((muted.mode, muted.muted), (DirectMentionsOnly, true));
-        let all = runtime
-            .set_chat_notification_mode("alice", &group_hex, All)
-            .unwrap();
-        assert_eq!((all.mode, all.muted), (All, true));
-        runtime
+        let set = runtime
             .set_chat_notification_mode("alice", &group_hex, DirectMentionsOnly)
             .unwrap();
+        assert_eq!((set.mode, set.muted), (DirectMentionsOnly, false));
+        runtime.events.send(message(&account, &group, 2)).unwrap();
+        runtime.events.send(mention(3)).unwrap();
+        let update = next(&mut subscription).await;
+        assert_eq!(update.preview_text.as_deref(), Some("Message 3"));
+        assert!(update.is_mention);
+
+        runtime
+            .set_chat_notification_mode("alice", &group_hex, All)
+            .unwrap();
+        runtime.events.send(message(&account, &group, 4)).unwrap();
+        assert_eq!(
+            next(&mut subscription).await.preview_text.as_deref(),
+            Some("Message 4")
+        );
+
+        let muted = runtime.set_chat_muted("alice", &group_hex, None).unwrap();
+        assert_eq!((muted.mode, muted.muted), (All, true));
+        runtime.events.send(message(&account, &group, 5)).unwrap();
+        runtime.events.send(mention(6)).unwrap();
+        assert_eq!(
+            next(&mut subscription).await.preview_text.as_deref(),
+            Some("Message 6")
+        );
+
+        let set = runtime
+            .set_chat_notification_mode("alice", &group_hex, DirectMentionsOnly)
+            .unwrap();
+        assert_eq!((set.mode, set.muted), (DirectMentionsOnly, true));
         let unmuted = runtime.clear_chat_muted("alice", &group_hex).unwrap();
         assert_eq!((unmuted.mode, unmuted.muted), (DirectMentionsOnly, false));
+        runtime.events.send(message(&account, &group, 7)).unwrap();
+        runtime.events.send(mention(8)).unwrap();
+        assert_eq!(
+            next(&mut subscription).await.preview_text.as_deref(),
+            Some("Message 8")
+        );
 
         assert!(matches!(
             runtime.set_chat_notification_mode("alice", &"ab".repeat(16), All),

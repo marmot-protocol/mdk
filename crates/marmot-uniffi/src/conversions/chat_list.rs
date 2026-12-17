@@ -326,8 +326,7 @@ impl From<ChatPinState> for ChatPinStateFfi {
 }
 
 /// Which messages in a chat should notify (mdk#4318). Independent of the
-/// mute. MDK stores the choice; hosts decide whether to post with
-/// `is_mention`.
+/// mute. MDK applies it when it builds notification updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ChatNotificationModeFfi {
     /// Every message may notify. The default.

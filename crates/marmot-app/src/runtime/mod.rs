@@ -4674,10 +4674,18 @@ impl MarmotAppRuntime {
         group_id_hex: &str,
         mode: ChatNotificationMode,
     ) -> Result<ChatNotificationSettings, AppError> {
-        let account = self.accounts.resolve(account_ref)?;
-        self.accounts
-            .app
-            .set_chat_notification_mode(&account.label, group_id_hex, mode)
+        let observed = self.shared.observer.product().observed(
+            crate::ProductFamily::Notification,
+            "set_mode",
+            crate::ProductUnit::Action,
+        );
+        let work = || -> Result<ChatNotificationSettings, AppError> {
+            let account = self.accounts.resolve(account_ref)?;
+            self.accounts
+                .app
+                .set_chat_notification_mode(&account.label, group_id_hex, mode)
+        };
+        observed.run(work, marmot_observability::success_or_failure)
     }
 
     pub async fn set_native_push_enabled(
