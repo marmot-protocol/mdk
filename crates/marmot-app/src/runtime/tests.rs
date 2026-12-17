@@ -1263,10 +1263,13 @@ mod live_notifications {
         runtime.shutdown().await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn collect_notifications_after_wake_includes_delivery_after_catch_up() {
         let (_root, app, account, _group) = catch_up_fixture();
         let runtime = app.runtime();
+        // Finish worker startup before measuring the wake's delivery window.
+        runtime.catch_up_accounts().await.unwrap();
+        tokio::time::pause();
         let mut subscription = runtime.subscribe_notification_events().unwrap();
         let group_id = GroupId::new(vec![0x42; 16]);
 
@@ -1278,7 +1281,6 @@ mod live_notifications {
                 crate::NotificationSubscriptionEvent::DrainedThrough { .. }
             ));
             // Live relay delivery can follow the completed catch-up inside the wake budget.
-            sleep(Duration::from_millis(50)).await;
             runtime
                 .events
                 .send(MarmotAppEvent::GroupJoined {

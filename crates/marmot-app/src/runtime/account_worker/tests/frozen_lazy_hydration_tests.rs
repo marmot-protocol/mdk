@@ -564,22 +564,21 @@ async fn frozen_cancelled_wake_leaves_drained_messages_to_the_next_wake() {
     fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
     deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text).await;
 
-    let stall = frozen_runtime.stall_wake_projection_for_test();
     let runtime_for_wake = frozen_runtime.clone();
     let cancelled = tokio::spawn(async move {
         runtime_for_wake
-            .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+            .collect_notifications_after_wake(30_000, NotificationWakeSource::ApnsNse)
             .await
     });
-    // Pause deterministically once the wake has drained the held event into
-    // `pending` and before projection clears `pending`.
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        stall.wait_until_entered(),
-    )
+    // The wake listener is now the channel's only receiver, so once nothing
+    // is queued the wake has taken the message's event.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !frozen_runtime.events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .expect("the wake drains the held event and reaches projection");
-    assert!(frozen_runtime.events.is_empty());
+    .expect("the wake drains the held event");
     cancelled.abort();
     assert!(cancelled.await.unwrap_err().is_cancelled());
 

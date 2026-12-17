@@ -1918,9 +1918,11 @@ Block until the next notification stream event (either a notification candidate 
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#notificationssubscriptionnext_event)
 
+A marker covers candidates produced by its catch-up pass. A later transport-overflow recovery can still deliver more candidates.
+
 ### `marmot_notifications_subscription_set_callback`
 
-Install a callback pump for this subscription. `callback` runs on a runtime worker thread with a borrowed item pointer (valid only during the call; do not store or free it) and a final NULL item on close. `callback` and `user_data` access must be thread-safe. Fails if a callback is already installed.
+Install a callback pump for this subscription. `callback` runs on a runtime worker thread with a borrowed item pointer (valid only during the call; do not store or free it) and a final NULL item on close. `callback` and `user_data` access must be thread-safe. Fails if a callback is already installed. The callback receives notification candidates only and skips catch-up drain markers.
 
 ### `marmot_notifications_subscription_clear_callback`
 
@@ -2945,7 +2947,7 @@ Subscribe to notification candidates. Free with `marmot_notifications_subscripti
 
 ### `marmot_subscribe_notification_events`
 
-Subscribe to ordered notification candidates and catch-up drain markers. Read with `marmot_notifications_subscription_next_event`. Free with `marmot_notifications_subscription_free` (before freeing the client).
+Subscribe to ordered notification candidates and catch-up drain markers. Read with `marmot_notifications_subscription_next_event`. `marmot_notifications_subscription_next` and `marmot_notifications_subscription_set_callback` skip drain markers. Free with `marmot_notifications_subscription_free` (before freeing the client).
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotsubscribe_notification_events)
 

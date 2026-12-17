@@ -203,32 +203,6 @@ pub struct MarmotAppRuntime {
     shutdown_test_hook: Arc<StdMutex<Option<ShutdownTestHook>>>,
     #[cfg(test)]
     shutdown_grace_wait_for_test: Arc<StdMutex<Duration>>,
-    #[cfg(test)]
-    wake_projection_test_hook: Arc<StdMutex<Option<WakeProjectionTestHook>>>,
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-struct WakeProjectionTestHook {
-    entered: Arc<Semaphore>,
-    release: Arc<Semaphore>,
-}
-
-#[cfg(test)]
-pub(crate) struct WakeProjectionTestStall {
-    entered: Arc<Semaphore>,
-    _release: Arc<Semaphore>,
-}
-
-#[cfg(test)]
-impl WakeProjectionTestStall {
-    pub(crate) async fn wait_until_entered(&self) {
-        self.entered
-            .acquire()
-            .await
-            .expect("wake projection test hook semaphore must stay open")
-            .forget();
-    }
 }
 
 #[cfg(test)]
@@ -324,10 +298,16 @@ impl RuntimeEventSender {
         &self,
         event: MarmotAppEvent,
     ) -> Result<usize, broadcast::error::SendError<()>> {
-        let notification_readers = self
-            .notification_events
-            .send(NotificationInput::Event(Box::new(event.clone())))
-            .unwrap_or_default();
+        // Skip the clone when nobody has opted in. A subscriber registers
+        // under the catch-up sequence lock before any pass it can certify
+        // begins, so every event from such a pass sees the new receiver.
+        let notification_readers = if self.notification_events.receiver_count() == 0 {
+            0
+        } else {
+            self.notification_events
+                .send(NotificationInput::Event(Box::new(event.clone())))
+                .unwrap_or_default()
+        };
         match self.events.send(event) {
             Ok(readers) => Ok(readers + notification_readers),
             Err(_) if notification_readers > 0 => Ok(notification_readers),
@@ -2171,8 +2151,6 @@ impl MarmotAppRuntime {
             shutdown_grace_wait_for_test: Arc::new(StdMutex::new(
                 APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT,
             )),
-            #[cfg(test)]
-            wake_projection_test_hook: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -2506,14 +2484,7 @@ impl MarmotAppRuntime {
                     // Catch-up failed, but events already published into this
                     // receiver must still be projected so a partial ingest is not
                     // discarded as an empty failure.
-                    let notifications = listener
-                        .collect(
-                            &self.accounts.app,
-                            Duration::ZERO,
-                            #[cfg(test)]
-                            &self.wake_projection_test_hook,
-                        )
-                        .await;
+                    let notifications = listener.collect(&self.accounts.app, Duration::ZERO).await;
                     if notifications.is_empty() {
                         return BackgroundNotificationCollection {
                             status: NotificationCollectionStatus::Failed,
@@ -2532,14 +2503,7 @@ impl MarmotAppRuntime {
                     // receiver must still be projected. A background wake often
                     // exhausts its budget on cold sockets after messages have
                     // already landed.
-                    let notifications = listener
-                        .collect(
-                            &self.accounts.app,
-                            Duration::ZERO,
-                            #[cfg(test)]
-                            &self.wake_projection_test_hook,
-                        )
-                        .await;
+                    let notifications = listener.collect(&self.accounts.app, Duration::ZERO).await;
                     let timed_out = notifications.is_empty();
                     return BackgroundNotificationCollection {
                         status: if timed_out {
@@ -2555,14 +2519,7 @@ impl MarmotAppRuntime {
 
             // A live delivery can arrive after this catch-up pass. Keep receiving
             // throughout the wake budget because the triggering event is unknown.
-            let notifications = listener
-                .collect(
-                    &self.accounts.app,
-                    remaining,
-                    #[cfg(test)]
-                    &self.wake_projection_test_hook,
-                )
-                .await;
+            let notifications = listener.collect(&self.accounts.app, remaining).await;
             BackgroundNotificationCollection {
                 status: if notifications.is_empty() {
                     NotificationCollectionStatus::NoData
@@ -7929,26 +7886,6 @@ impl MarmotAppRuntime {
     pub(crate) fn generated_setup_fenced_for_test(&self, account_id: &str) -> bool {
         self.setup.generated_setup_fenced_for_test(account_id)
     }
-
-    /// Install a one-shot stall right between draining wake events and
-    /// projecting them, so cancellation tests can abort deterministically
-    /// without relying on wall-clock sleeps.
-    #[cfg(test)]
-    pub(crate) fn stall_wake_projection_for_test(&self) -> WakeProjectionTestStall {
-        let entered = Arc::new(Semaphore::new(0));
-        let release = Arc::new(Semaphore::new(0));
-        *self
-            .wake_projection_test_hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WakeProjectionTestHook {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        });
-        WakeProjectionTestStall {
-            entered,
-            _release: release,
-        }
-    }
 }
 
 /// Aggregate result of one [`MarmotAppRuntime::catch_up_accounts_reporting`]
@@ -11431,24 +11368,8 @@ impl WakeNotificationListener {
         }
     }
 
-    async fn collect(
-        &mut self,
-        app: &MarmotApp,
-        wait: Duration,
-        #[cfg(test)] wake_projection_test_hook: &Arc<StdMutex<Option<WakeProjectionTestHook>>>,
-    ) -> Vec<NotificationUpdate> {
+    async fn collect(&mut self, app: &MarmotApp, wait: Duration) -> Vec<NotificationUpdate> {
         drain_wake_notification_events(&mut self.events, &mut self.pending, wait).await;
-        #[cfg(test)]
-        {
-            let hook = wake_projection_test_hook
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(hook) = hook {
-                hook.entered.add_permits(1);
-                let _ = hook.release.acquire().await;
-            }
-        }
         let mut notifications = project_wake_notification_events(
             app.clone(),
             self.pending.clone(),

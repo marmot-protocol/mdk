@@ -871,14 +871,18 @@ async fn notification_binding_methods_are_public_and_validate_missing_accounts()
     );
 
     let collected = kit
-        .collect_notifications_after_wake(10_000, NotificationWakeSourceFfi::ManualCatchUp)
+        .collect_notifications_after_wake(1, NotificationWakeSourceFfi::ManualCatchUp)
         .await
         .expect("empty wake collection should be valid");
     assert!(collected.notifications.is_empty());
+    let _candidate_subscription = kit
+        .subscribe_notifications()
+        .await
+        .expect("empty candidate-only notification subscription should be valid");
     let subscription = kit
         .subscribe_notification_events()
         .await
-        .expect("empty notification subscription should be valid");
+        .expect("empty ordered notification subscription should be valid");
     let catch_up_id_1 = kit
         .catch_up_accounts_with_id()
         .await

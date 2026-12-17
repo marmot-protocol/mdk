@@ -401,6 +401,10 @@ pub struct NotificationUpdate {
 /// by catch-up on the same runtime. A marker can be withheld if the
 /// subscription missed part of the pass or projection failed. Keep a bounded
 /// wake timer for cases where the matching marker does not arrive.
+///
+/// The marker can arrive while transport overflow recovery is still pending.
+/// It covers the candidates that pass produced; a delivery recovered later
+/// can still produce a notification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NotificationSubscriptionEvent {
     Notification(Box<NotificationUpdate>),

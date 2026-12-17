@@ -2975,11 +2975,13 @@ impl MarmotAppRuntime {
                         // this lag may have lost a candidate (`GroupJoined` or
                         // rows past the 64-row cap) that storage recovery
                         // cannot rebuild, so its marker must be withheld.
-                        let (completed_before_lag, started_before_lag) =
-                            catch_up_sequence.lag_watermarks();
-                        uncertain_through = uncertain_through.max(completed_before_lag);
-                        uncertain_started_through =
-                            uncertain_started_through.max(started_before_lag);
+                        if include_drain_markers {
+                            let (completed_before_lag, started_before_lag) =
+                                catch_up_sequence.lag_watermarks();
+                            uncertain_through = uncertain_through.max(completed_before_lag);
+                            uncertain_started_through =
+                                uncertain_started_through.max(started_before_lag);
+                        }
                         // Lost events may have invalidated any cached value.
                         resolver = notifications::NotificationResolver::default();
                         match recover_and_emit_notifications(

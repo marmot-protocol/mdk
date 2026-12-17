@@ -3114,6 +3114,8 @@ Wait for the next local-notification candidate, skipping catch-up drain markers;
 
 Open with `Marmot::subscribe_notification_events` and use one `next_event` loop. The subscription delivers resolved notification candidates before their `DrainedThrough` marker. Complete your wake wait only when the marker's `catch_up_id` matches the ID returned by your `catch_up_accounts_with_id` call on the same runtime. If the subscription missed part of a worker drain because it attached late, its event buffer overflowed, or notification projection failed, the runtime withholds markers for every catch-up pass that used that drain. After overflow it attempts to recover at most 64 recent messages per account from storage. Group invitations cannot be replayed this way. Keep a bounded wake timer for cases where the exact marker does not arrive. `None` means the stream ended.
 
+A marker covers candidates produced by its catch-up pass. A later transport-overflow recovery can still deliver more candidates.
+
 ### `UserSearchSubscription::next_update`
 
 **Current.**

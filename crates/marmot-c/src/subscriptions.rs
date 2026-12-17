@@ -597,6 +597,9 @@ pub unsafe extern "C" fn marmot_subscribe_notifications(
 }
 
 /// Subscribe to notification candidates and catch-up drain markers in order.
+/// Read with `marmot_notifications_subscription_next_event`;
+/// `marmot_notifications_subscription_next` and
+/// `marmot_notifications_subscription_set_callback` skip drain markers.
 /// Free with `marmot_notifications_subscription_free` (before freeing the client).
 ///
 /// # Safety
