@@ -2384,16 +2384,8 @@ impl AccountSetup<'_> {
             Err(error) => return Err(error.into()),
         };
 
-        let origin = match &existing {
-            None => ExternalSetupOrigin::Created,
-            Some(account) if !account.external_signing => ExternalSetupOrigin::Promoted,
-            Some(_) => ExternalSetupOrigin::Existing,
-        };
-        let account_label = existing
-            .as_ref()
-            .map(|account| account.label.clone())
-            .unwrap_or_else(|| id.clone());
-        let was_signed_out = existing.as_ref().is_some_and(|account| account.signed_out);
+        #[cfg(test)]
+        self.shared().run_external_setup_hook();
         let previous_onboarding = match &existing {
             Some(account) => self
                 .app()
@@ -2401,50 +2393,19 @@ impl AccountSetup<'_> {
                 .account_onboarding(&account.label)?,
             None => None,
         };
-        let mut account_created = false;
-        let mut promoted = false;
+        let (account, origin) = self
+            .app()
+            .account_home()
+            .prepare_external_signer_for_onboarding(&id, existing.as_ref())?;
+        let account_label = account.label.clone();
+        let was_signed_out = account.signed_out;
         let mut onboarding_mutated = false;
         let mut cleared_signed_out = false;
         let mut binding: Option<Nip46Binding> = None;
 
         let setup = async {
-            let (account, snapshot) = match existing {
-                Some(account) => {
-                    let had_checkpoint = previous_onboarding.is_some();
-                    let snapshot = self.initialize_onboarding(&account, options)?;
-                    if !had_checkpoint || was_signed_out {
-                        onboarding_mutated = true;
-                    }
-                    let account = self.app().account_home().add_external_signer_account(&id)?;
-                    if matches!(origin, ExternalSetupOrigin::Promoted) {
-                        promoted = true;
-                    }
-                    (account, snapshot)
-                }
-                None => {
-                    // Record ownership of this setup before making the external
-                    // account visible, just as the nsec and host-signer paths do.
-                    let pending = AccountSummary {
-                        label: id.clone(),
-                        account_id_hex: id.clone(),
-                        local_signing: false,
-                        external_signing: true,
-                        signed_out: false,
-                        unlinked: false,
-                    };
-                    self.app().account_home().begin_account_setup_with(
-                        &pending,
-                        false,
-                        AccountSetupKind::InteractiveIdentity,
-                        AccountSetupPhase::LocalStateCreated,
-                    )?;
-                    let account = self.app().account_home().add_external_signer_account(&id)?;
-                    account_created = true;
-                    let snapshot = self.initialize_onboarding(&account, options)?;
-                    onboarding_mutated = true;
-                    (account, snapshot)
-                }
-            };
+            let snapshot = self.initialize_onboarding(&account, options)?;
+            onboarding_mutated = was_signed_out;
 
             let accounts = self.manager.clone();
             let label = account.label.clone();
@@ -2514,7 +2475,7 @@ impl AccountSetup<'_> {
                     );
                 }
                 match origin {
-                    ExternalSetupOrigin::Created if account_created => {
+                    ExternalSetupOrigin::Created => {
                         self.state.account_removed(&id);
                         self.app().inner.presentation_signals.catalog_changed();
                         if let Some(rollback) = rollback_err {
@@ -2527,9 +2488,8 @@ impl AccountSetup<'_> {
                             .manager
                             .rollback_account_after_setup_failure(&account_label, error);
                     }
-                    ExternalSetupOrigin::Created => {}
-                    ExternalSetupOrigin::Promoted | ExternalSetupOrigin::Existing => {
-                        if promoted {
+                    ExternalSetupOrigin::Existing | ExternalSetupOrigin::Promoted => {
+                        if origin == ExternalSetupOrigin::Promoted {
                             record_err(
                                 self.app()
                                     .account_home()
@@ -2537,7 +2497,7 @@ impl AccountSetup<'_> {
                                     .map_err(AppError::from),
                             );
                         }
-                        if onboarding_mutated && was_signed_out {
+                        if onboarding_mutated {
                             record_err(
                                 self.app()
                                     .account_home()
