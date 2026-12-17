@@ -2,6 +2,21 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.24.0 - 2026-12-17
+
+### Breaking changes
+
+- `cgka_traits::storage::GroupStorage`: added required protocol-lineage methods `record_group_reinit_lineage`, `reinit_successor`, and `list_group_reinit_lineage`, along with `GroupReInitLineageEdge` (`Part of #3976`).
+- `cgka_traits::maintenance`: added serde-defaulted `reinit_auto_upgrade: Option<ReInitAutoUpgrade>` to `GroupMaintenanceState`, plus `ReInitAutoUpgrade`, `ReInitAutoUpgradeStep`, and `ReInitAutoUpgradeRequest`, the durable countdown of an automatic `ReInit` upgrade; downstream struct literals must set the field (`Part of #3976`).
+- Added `reinit_welcome_verified: bool` (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`) to `cgka_traits::group::GroupReInitLineage` so downstream callers can distinguish authenticated `ReInit` / linked-sibling Welcomes from subsequent ordinary `Delivery` re-invites (`Part of #3976`).
+- `ReInitAutoUpgrade` has a new `undeliverable: Option<ReInitPhase2Undeliverable>` field, the reason its last due Commit was held because Phase 2 could not reach every member; struct literals must set it (#4199).
+- Removed `KNOWN_SECONDARY_CIPHERSUITE_IDS`; use `cgka_engine::known_secondary_ciphersuite_ids` (re-exported by `marmot-session`), which follows the suites the build operates plus retired ids (#4234).
+
+### Added
+
+- Registered `LEAF_INSTANCE_COMPONENT_ID` (`0x8013` / `marmot.member.leaf-instance.v1` / `LeafInstanceV1`) in `app_components` and `PUSH_NOTIFICATIONS_V2_EXTENSION_TYPE` (`0xf2e3` / `marmot.feature.push_notifications.v2`), `PushSignedRecordV2`, `encode_push_signed_record_v2`, `push_record_v2_sign_content`, `record_digest_v2`, and `push_v2_have_prefix` in `push_notifications` (`#4159`).
+- Added canonical `(group_id, member_id)`-salted `push_token_fingerprint_v1` / `push_token_fingerprint_v1_str`, account-salted `local_push_token_fingerprint_v1` / `local_push_token_fingerprint_v1_str`, and group-scoped `removal_fallback_push_token_fingerprint_v1_str` in `cgka_traits::push_notifications`.
+
 ## 0.23.0 - 2026-12-09
 
 ### Breaking changes
