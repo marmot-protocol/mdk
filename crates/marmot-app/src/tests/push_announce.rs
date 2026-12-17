@@ -751,6 +751,9 @@ async fn only_a_published_announce_counts() {
     let group_hex = fx.group_hex();
     finish_post_join_fetch(&fx.bob, &fx.group);
     fx.bob.can_fetch().await;
+    // Bob owes a repair reply to Alice's first announce, which named only her
+    // own record; this test is about announces.
+    *fx.bob.client.push_repairs = Default::default();
     end_join_windows(&mut fx.bob);
     let unannounced = |device: &Device| {
         let state = gossip_state(device, &group_hex);
@@ -804,6 +807,9 @@ async fn an_announce_the_outbox_publishes_later_counts() {
     let group_hex = fx.group_hex();
     finish_post_join_fetch(&fx.bob, &group);
     fx.bob.can_fetch().await;
+    // Bob owes a repair reply to Alice's first announce, which named only her
+    // own record; this test is about announces.
+    *fx.bob.client.push_repairs = Default::default();
     end_join_windows(&mut fx.bob);
 
     let from = gossip_sent(&fx.bob);
