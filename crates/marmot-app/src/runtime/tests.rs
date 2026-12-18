@@ -1263,6 +1263,7 @@ mod live_notifications {
         runtime.shutdown().await;
     }
 
+    // Single-thread runtime is required for tokio::time::pause().
     #[tokio::test]
     async fn collect_notifications_after_wake_includes_delivery_after_catch_up() {
         let (_root, app, account, _group) = catch_up_fixture();
