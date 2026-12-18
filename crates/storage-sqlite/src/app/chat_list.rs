@@ -952,6 +952,27 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Synchronize one chat-list row while reusing its stored unread membership
+    /// whenever the canonical head is ready, clean across its lineage chain,
+    /// and aligned with `conversation_read_state`; falls back to a full unread
+    /// rebuild otherwise (mdk#4517).
+    pub fn sync_chat_list_row(
+        &self,
+        local_account_id_hex: &str,
+        group_id_hex: &str,
+        mention_classifier: &MentionClassifier<'_>,
+    ) -> StorageResult<Option<ChatListRow>> {
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            sync_chat_list_row_tx(
+                &conn,
+                local_account_id_hex,
+                group_id_hex,
+                mention_classifier,
+            )
+        })
+    }
+
     /// Refresh one chat-list row after a timeline projection changed only the
     /// supplied message ids. Unread membership is reconciled incrementally;
     /// older databases and incomplete projections fall back to a full rebuild.
@@ -1033,10 +1054,9 @@ impl SqliteAppStorage {
         group_id_hex: &str,
         mention_classifier: &MentionClassifier<'_>,
     ) -> StorageResult<Option<ChatListRow>> {
-        self.connection.with_transaction(|| {
-            // `with_transaction` is intentionally nestable on the owning
-            // thread, so the projection helper participates in this outer
-            // transaction and cannot commit before the chat-list row exists.
+        self.connection.with_savepoint(|| {
+            // `with_savepoint` keeps the projection delta and chat-list refresh
+            // atomic even when called inside an enclosing outer transaction.
             self.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
                 state,
                 max_seen_events,
@@ -1051,6 +1071,73 @@ impl SqliteAppStorage {
                 group_id_hex,
                 mention_classifier,
             )
+        })
+    }
+
+    /// Persist an exact account-projection delta and refresh only the chat-list
+    /// rows for groups touched by `state.groups` in the same transaction.
+    ///
+    /// When `state.groups` is empty (transport cursor, seen-events, or
+    /// application-event acknowledgement checkpoints), `chat_list_rows` is not
+    /// touched at all (mdk#4517).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the projection delta and dirty chat-list row inputs commit in one transaction"
+    )]
+    pub fn save_account_projection_delta_and_refresh_dirty_chat_list_rows(
+        &self,
+        state: &StoredAccountState,
+        max_seen_events: usize,
+        max_future_skew_secs: u64,
+        frontiers_to_clear: &[(String, u64)],
+        application_event_ids_to_ack: &[cgka_traits::MessageId],
+        local_account_id_hex: &str,
+        mention_classifier: &MentionClassifier<'_>,
+    ) -> StorageResult<()> {
+        self.connection.with_savepoint(|| {
+            self.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
+                state,
+                max_seen_events,
+                max_future_skew_secs,
+                frontiers_to_clear,
+                application_event_ids_to_ack,
+            )?;
+            if state.groups.is_empty() {
+                return Ok(());
+            }
+            let conn = self.lock()?;
+            let mut refreshed_groups = HashSet::with_capacity(state.groups.len());
+            for group in &state.groups {
+                let group_hex = canonical_group_id_hex(&group.group_id_hex);
+                let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
+                    &conn,
+                    group_hex.as_ref(),
+                )?;
+                if refreshed_groups.insert(head_hex.clone()) {
+                    materialize_chat_list_row_for_canonical_group_tx(
+                        &conn,
+                        local_account_id_hex,
+                        &head_hex,
+                        mention_classifier,
+                        true,
+                    )?;
+                }
+                // If `group` is a superseded ReInit predecessor, also materialize
+                // its own suppressed row so `chat_list_rows(group)` stays in sync
+                // with `account_groups(group)` and clears `chat_presentation_row_work`.
+                if group_hex.as_ref() != head_hex
+                    && refreshed_groups.insert(group_hex.as_ref().to_owned())
+                {
+                    materialize_chat_list_row_for_canonical_group_tx(
+                        &conn,
+                        local_account_id_hex,
+                        group_hex.as_ref(),
+                        mention_classifier,
+                        false,
+                    )?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1331,6 +1418,192 @@ pub(crate) fn rebuild_all_chat_list_rows_tx(
     Ok(())
 }
 
+pub(crate) fn all_chain_hops_have_account_group_tx(
+    tx: &Connection,
+    chain: &[String],
+) -> StorageResult<bool> {
+    if chain.is_empty() {
+        return Ok(false);
+    }
+    if chain.len() == 1 {
+        return projection_has_rows_tx(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
+            params![&chain[0]],
+        );
+    }
+    let placeholders = in_placeholders(chain.len());
+    let present_count: i64 = tx
+        .prepare_cached(&format!(
+            "SELECT COUNT(*) FROM account_groups WHERE group_id_hex IN ({placeholders})"
+        ))
+        .storage()?
+        .query_row(
+            rusqlite::params_from_iter(chain.iter().map(String::as_str)),
+            |row| row.get(0),
+        )
+        .storage()?;
+    Ok(usize::try_from(present_count).ok() == Some(chain.len()))
+}
+
+/// SQLite's `message_timeline` dirty triggers only record dirty markers for
+/// hops present in `account_groups`. When a write modifies `message_timeline`
+/// on a hop absent from `account_groups`, clear the resolved lineage head's
+/// unread readiness so `conversation_open`, `sync_chat_list_row`, and
+/// incremental refreshes cannot trust stale unread state (mdk#4517).
+pub(crate) fn invalidate_unprojected_hop_head_unread_readiness_tx(
+    tx: &Connection,
+    group_id_hex: &str,
+) -> StorageResult<()> {
+    if projection_has_rows_tx(
+        tx,
+        "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
+        params![group_id_hex],
+    )? {
+        return Ok(());
+    }
+    let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(tx, group_id_hex)?;
+    if head_hex != group_id_hex {
+        let deleted = tx
+            .execute_cached(
+                "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+                params![&head_hex],
+            )
+            .storage()?;
+        if deleted > 0 {
+            crate::app::account_projection::bump_chat_list_write_epoch_tx(tx)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn invalidate_chain_head_unread_readiness_if_unprojected_tx(
+    tx: &Connection,
+    chain: &[String],
+    head_hex: &str,
+) -> StorageResult<()> {
+    if chain.len() <= 1 || all_chain_hops_have_account_group_tx(tx, chain)? {
+        return Ok(());
+    }
+    let deleted = tx
+        .execute_cached(
+            "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+            params![head_hex],
+        )
+        .storage()?;
+    if deleted > 0 {
+        crate::app::account_projection::bump_chat_list_write_epoch_tx(tx)?;
+    }
+    Ok(())
+}
+
+/// Write-only chat-list row materialization for a resolved canonical group ID.
+///
+/// When `reuse_ready_unread` is true, a non-superseded group that still holds a
+/// ready, clean unread projection (`chat_list_unread_ready_groups` is cleared
+/// by `save_account_projection` whenever `kind = 1210` group-system eligibility
+/// flips) and an up-to-date read cursor reuses its stored unread summary
+/// instead of deleting and rebuilding `chat_list_unread_messages` (mdk#4517).
+fn materialize_chat_list_row_for_canonical_group_tx(
+    tx: &Connection,
+    local_account_id_hex: &str,
+    canonical_group_hex: &str,
+    mention_classifier: &MentionClassifier<'_>,
+    reuse_ready_unread: bool,
+) -> StorageResult<bool> {
+    let Some(group) = account_group_tx(tx, canonical_group_hex)? else {
+        tx.execute_cached(
+            "DELETE FROM chat_list_rows WHERE group_id_hex = ?1",
+            params![canonical_group_hex],
+        )
+        .storage()?;
+        return Ok(false);
+    };
+    if reuse_ready_unread
+        && !crate::app::reinit_lineage::is_superseded_reinit_predecessor_tx(
+            tx,
+            &group.group_id_hex,
+        )?
+        && projection_has_rows_tx(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1)",
+            params![&group.group_id_hex],
+        )?
+    {
+        let chain =
+            crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, &group.group_id_hex)?;
+        // Timeline insert/update/delete triggers only record dirty markers in
+        // `chat_list_unread_dirty_messages` for hops that exist in
+        // `account_groups`. Skip unread reuse whenever any hop in the stitched
+        // chain lacks an `account_groups` row so messages recorded on that hop
+        // cannot appear in the preview while leaving `unread_count` stale.
+        let all_hops_have_account_group =
+            chain.len() <= 1 || all_chain_hops_have_account_group_tx(tx, &chain)?;
+        let has_dirty_unread = if !all_hops_have_account_group {
+            true
+        } else if chain.len() <= 1 {
+            projection_has_rows_tx(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1)",
+                params![&group.group_id_hex],
+            )?
+        } else {
+            let placeholders = in_placeholders(chain.len());
+            tx.prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM chat_list_unread_dirty_messages WHERE group_id_hex IN ({placeholders}))"
+            ))
+            .storage()?
+            .query_row(
+                rusqlite::params_from_iter(chain.iter().map(String::as_str)),
+                |row| row.get::<_, i64>(0),
+            )
+            .storage()?
+                != 0
+        };
+        if !has_dirty_unread
+            && let Some(stored_unread) = tx
+                .query_row_cached(
+                    "SELECT row.unread_count, row.unread_mention_count, row.first_unread_message_id_hex
+                     FROM chat_list_rows AS row
+                     LEFT JOIN conversation_read_state AS read_state
+                       ON read_state.group_id_hex = row.group_id_hex
+                     WHERE row.group_id_hex = ?1
+                       AND (
+                           (
+                               read_state.group_id_hex IS NULL
+                               AND row.last_read_message_id_hex IS NULL
+                               AND row.last_read_timeline_at IS NULL
+                               AND row.manually_marked_unread = 0
+                           )
+                           OR (
+                               read_state.group_id_hex IS NOT NULL
+                               AND row.last_read_message_id_hex IS read_state.last_read_message_id_hex
+                               AND row.last_read_timeline_at IS read_state.last_read_timeline_at
+                               AND row.manually_marked_unread IS read_state.manually_marked_unread
+                               AND row.updated_at >= read_state.updated_at
+                           )
+                       )",
+                    params![&group.group_id_hex],
+                    |row| {
+                        Ok(UnreadSummary {
+                            count: row.get::<_, i64>(0)?.try_into().unwrap_or_default(),
+                            mention_count: row.get::<_, i64>(1)?.try_into().unwrap_or_default(),
+                            first_message_id: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+                .storage()?
+        {
+            let read_state = read_state_tx(tx, &group.group_id_hex)?;
+            write_chat_list_row_for_group_tx(tx, &group, stored_unread, read_state.as_ref())?;
+            return Ok(true);
+        }
+    }
+    rebuild_chat_list_row_for_group_tx(tx, local_account_id_hex, group, mention_classifier)?;
+    Ok(true)
+}
+
 fn refresh_chat_list_row_tx(
     tx: &Connection,
     local_account_id_hex: &str,
@@ -1340,15 +1613,36 @@ fn refresh_chat_list_row_tx(
     let group_id_hex = canonical_group_id_hex(group_id_hex);
     let head_hex =
         crate::app::reinit_lineage::resolve_reinit_head_hex_tx(tx, group_id_hex.as_ref())?;
-    let Some(group) = account_group_tx(tx, &head_hex)? else {
-        tx.execute_cached(
-            "DELETE FROM chat_list_rows WHERE group_id_hex = ?1",
-            params![&head_hex],
-        )
-        .storage()?;
+    if !materialize_chat_list_row_for_canonical_group_tx(
+        tx,
+        local_account_id_hex,
+        &head_hex,
+        mention_classifier,
+        false,
+    )? {
         return Ok(None);
-    };
-    rebuild_chat_list_row_for_group_tx(tx, local_account_id_hex, group, mention_classifier)?;
+    }
+    chat_list_row_tx(tx, &head_hex)
+}
+
+fn sync_chat_list_row_tx(
+    tx: &Connection,
+    local_account_id_hex: &str,
+    group_id_hex: &str,
+    mention_classifier: &MentionClassifier<'_>,
+) -> StorageResult<Option<ChatListRow>> {
+    let group_id_hex = canonical_group_id_hex(group_id_hex);
+    let head_hex =
+        crate::app::reinit_lineage::resolve_reinit_head_hex_tx(tx, group_id_hex.as_ref())?;
+    if !materialize_chat_list_row_for_canonical_group_tx(
+        tx,
+        local_account_id_hex,
+        &head_hex,
+        mention_classifier,
+        true,
+    )? {
+        return Ok(None);
+    }
     chat_list_row_tx(tx, &head_hex)
 }
 
@@ -1374,6 +1668,7 @@ fn refresh_chat_list_row_for_messages_tx(
         return Ok(None);
     };
     if message_ids_hex.is_empty()
+        || (chain.len() > 1 && !all_chain_hops_have_account_group_tx(tx, &chain)?)
         || !dirty_unread_messages_are_covered_chain_tx(tx, &chain, message_ids_hex)?
         || !projection_has_rows_tx(
             tx,
@@ -1444,17 +1739,35 @@ const CHAT_LIST_GROUP_ACTIVITY_TYPES: [&str; 5] = [
     GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
 ];
 
+/// Single source of truth for whether an `account_groups` row is eligible for
+/// `kind = 1210` group-system activity rows in chat-list previews and unreads:
+/// named chats or chats with `member_count != 2` (unnamed 2-member DMs stay
+/// excluded).
+pub(crate) fn group_system_activity_eligible_sql(table_alias: &str) -> String {
+    debug_assert!(!table_alias.is_empty());
+    format!(
+        "(trim({table_alias}.profile_name) != '' OR \
+          ({table_alias}.member_count IS NOT NULL AND \
+           {table_alias}.member_count != 2))"
+    )
+}
+
 /// SQL predicate for activity that should behave like a chat message in the
 /// chat list. Kind-1210 also carries metadata changes; #822 intentionally
 /// promotes only membership/admin rows, leaving unrelated system events alone.
 /// A kind-1111 row is a thread message exactly when the projection gave it a
 /// parent; other kind-1111 events stay custom events.
 pub(crate) fn chat_list_activity_filter_sql(column_prefix: &str) -> String {
+    debug_assert!(
+        !column_prefix.is_empty(),
+        "chat_list_activity_filter_sql requires a qualified table prefix to keep the account_groups subquery correlated"
+    );
     let group_activity_tags = CHAT_LIST_GROUP_ACTIVITY_TYPES
         .iter()
         .map(|system_type| format!(r#"'[["{GROUP_SYSTEM_TYPE_TAG}","{system_type}"]]'"#))
         .collect::<Vec<_>>()
         .join(", ");
+    let eligible = group_system_activity_eligible_sql("activity_group");
     format!(
         "({column_prefix}kind IN ({MARMOT_APP_EVENT_KIND_CHAT}, {MARMOT_APP_EVENT_KIND_POLL}) OR \
          ({column_prefix}kind = {NIP22_COMMENT_KIND} AND \
@@ -1463,14 +1776,22 @@ pub(crate) fn chat_list_activity_filter_sql(column_prefix: &str) -> String {
           {column_prefix}tags_json IN ({group_activity_tags}) AND \
           EXISTS (SELECT 1 FROM account_groups AS activity_group \
                   WHERE activity_group.group_id_hex = {column_prefix}group_id_hex \
-                    AND (trim(activity_group.profile_name) != '' OR \
-                         (activity_group.member_count IS NOT NULL AND \
-                          activity_group.member_count != 2)))))"
+                    AND {eligible})))"
     )
 }
 
 fn accepted_activity_order_sql(group_id_expression: &str) -> String {
+    accepted_activity_order_above_sql(group_id_expression, None)
+}
+
+fn accepted_activity_order_above_sql(
+    group_id_expression: &str,
+    min_insert_order_expression: Option<&str>,
+) -> String {
     let accepted_activity_filter = chat_list_activity_filter_sql("accepted.");
+    let min_insert_order_clause = min_insert_order_expression
+        .map(|expr| format!("\n           AND accepted_source.insert_order > {expr}"))
+        .unwrap_or_default();
     // Walk newest insertions first; the first eligible row is the high water.
     // CROSS JOIN keeps the ordered source index outside the timeline lookup.
     // A row imported from a sibling's history is older history, not new
@@ -1479,7 +1800,7 @@ fn accepted_activity_order_sql(group_id_expression: &str) -> String {
         "SELECT accepted_source.insert_order
          FROM app_events AS accepted_source INDEXED BY idx_app_events_accepted_insert_order
          CROSS JOIN message_timeline AS accepted
-         WHERE accepted_source.group_id_hex = {group_id_expression}
+         WHERE accepted_source.group_id_hex = {group_id_expression}{min_insert_order_clause}
            AND (accepted_source.direction != 'sent' OR accepted_source.source_message_id_hex IS NOT NULL)
            AND accepted.group_id_hex = accepted_source.group_id_hex
            AND accepted.message_id_hex = accepted_source.message_id_hex
@@ -1524,9 +1845,23 @@ pub(crate) fn chat_list_preview_eligibility_sql(
     group_id_expression: &str,
 ) -> String {
     let accepted_high_water = accepted_activity_insert_order_high_water_sql(group_id_expression);
+    chat_list_preview_eligibility_for_high_water_sql(
+        column_prefix,
+        group_id_expression,
+        &accepted_high_water,
+    )
+}
+
+fn chat_list_preview_eligibility_for_high_water_sql(
+    column_prefix: &str,
+    group_id_expression: &str,
+    accepted_high_water: &str,
+) -> String {
     let activity_filter = chat_list_activity_filter_sql("candidate.");
+    let pending_activity_filter = chat_list_activity_filter_sql("pending.");
     let preview_order = chat_list_preview_order_desc("candidate.");
     let preview_class = preview_rank_sql("candidate.");
+    let pending_class = preview_rank_sql("pending.");
     format!(
         "{column_prefix}rowid IN (
             SELECT COALESCE((
@@ -1548,7 +1883,13 @@ pub(crate) fn chat_list_preview_eligibility_sql(
                 WHERE source.group_id_hex = {group_id_expression}
                   AND source.message_id_hex = newest.message_id_hex
                   AND source.insert_order >= {accepted_high_water}
-            ), (
+            ), CASE WHEN EXISTS (
+                SELECT 1
+                FROM message_timeline AS pending INDEXED BY idx_message_timeline_chat_preview
+                WHERE pending.group_id_hex = {group_id_expression}
+                  AND ({pending_class}) = 2
+                  AND {pending_activity_filter}
+            ) THEN (
                 SELECT candidate.rowid
                 FROM app_events AS source INDEXED BY idx_app_events_group_insert_order
                 CROSS JOIN message_timeline AS candidate
@@ -1563,7 +1904,7 @@ pub(crate) fn chat_list_preview_eligibility_sql(
                   AND {activity_filter}
                 ORDER BY {preview_order}
                 LIMIT 1
-            ))
+            ) END)
             UNION ALL
             SELECT rowid FROM (
                 SELECT candidate.rowid
@@ -2222,37 +2563,156 @@ pub(crate) fn refresh_existing_chat_list_row_tx(
         )
         .storage()?;
     if has_chat_list_row && let Some(group) = account_group_tx(tx, head_hex)? {
-        let (count_i64, mention_i64): (i64, i64) = tx
-            .query_row_cached(
-                "SELECT COUNT(*), COALESCE(SUM(mentions_local), 0)
-                 FROM chat_list_unread_messages
-                 WHERE group_id_hex = ?1",
-                params![head_hex],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .storage()?;
-        let first_message_id: Option<String> = tx
-            .query_row_cached(
-                "SELECT message_id_hex
-                 FROM chat_list_unread_messages
-                 WHERE group_id_hex = ?1
-                 ORDER BY timeline_order_class, timeline_order_primary,
-                          timeline_order_phase, timeline_order_at, message_id_hex
-                 LIMIT 1",
-                params![head_hex],
-                |row| row.get(0),
-            )
-            .optional()
-            .storage()?;
-        let unread = UnreadSummary {
-            count: i64_to_u64(count_i64)?,
-            mention_count: i64_to_u64(mention_i64)?,
-            first_message_id,
-        };
+        let unread = unread_summary_from_table_tx(tx, head_hex)?;
         let read_state = read_state_tx(tx, head_hex)?;
         write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
     }
     Ok(())
+}
+
+/// Reconcile a stitched head's `chat_list_unread_messages` (for any head
+/// present in `account_groups`, even before `chat_list_rows` is materialized)
+/// and refresh its existing `chat_list_rows` entry inside a ReInit stitch
+/// transaction after `conversation_read_state` has been re-anchored (mdk#4517).
+///
+/// When `can_reuse_carried_unread` is true (both hops had ready, clean unread
+/// state, every hop in the chain exists in `account_groups`, hop offsets do not
+/// saturate, no timeline reprojection ran, the `conversation_read_state` merge
+/// cannot widen either side's unread scope, and the read marker was not
+/// repositioned unexpectedly), this reuses the carried
+/// `chat_list_unread_messages` rows in `O(|unread|)` — pruning any rows at or
+/// before the re-anchored canonical read cursor — instead of scanning the
+/// predecessor's message history. Otherwise it rebuilds the merged head's
+/// unread membership from `message_timeline` across the chain using
+/// `rebuild_unread_membership_tx`.
+///
+/// Preserves or marks `head_hex` in `chat_list_unread_ready_groups` when every
+/// hop in the chain exists in `account_groups` and `head_hex` has a
+/// materialized `chat_list_rows` entry; clears readiness otherwise.
+pub(crate) fn refresh_stitched_head_chat_list_row_tx(
+    tx: &Connection,
+    head_hex: &str,
+    can_reuse_carried_unread: bool,
+    all_hops_have_account_group: bool,
+    local_account_id_hex: &str,
+    mention_classifier: &MentionClassifier<'_>,
+) -> StorageResult<()> {
+    let head_hex = canonical_group_id_hex(head_hex);
+    let head_hex = head_hex.as_ref();
+    let Some(group) = account_group_tx(tx, head_hex)? else {
+        return Ok(());
+    };
+    let read_state = read_state_tx(tx, head_hex)?;
+    let unread = match read_state.as_ref() {
+        None => {
+            tx.execute_cached(
+                "DELETE FROM chat_list_unread_messages WHERE group_id_hex = ?1",
+                params![head_hex],
+            )
+            .storage()?;
+            if all_hops_have_account_group {
+                let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, head_hex)?;
+                clear_dirty_messages_tx(tx, head_hex, &chain)?;
+            }
+            UnreadSummary {
+                count: 0,
+                mention_count: 0,
+                first_message_id: None,
+            }
+        }
+        Some(state)
+            if can_reuse_carried_unread
+                && (state.canonical_order_key().is_some()
+                    || state.last_read_timeline_at.is_none()) =>
+        {
+            if let Some((class, primary, phase, at, id)) = state.canonical_order_key() {
+                tx.execute_cached(
+                    "DELETE FROM chat_list_unread_messages
+                     WHERE group_id_hex = ?1
+                       AND (timeline_order_class, timeline_order_primary,
+                            timeline_order_phase, timeline_order_at, message_id_hex)
+                           <= (?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        head_hex,
+                        i64::from(class),
+                        u64_to_i64(primary)?,
+                        i64::from(phase),
+                        u64_to_i64(at)?,
+                        id,
+                    ],
+                )
+                .storage()?;
+            }
+            unread_summary_from_table_tx(tx, head_hex)?
+        }
+        Some(state) => {
+            let unread = rebuild_unread_membership_tx(
+                tx,
+                local_account_id_hex,
+                head_hex,
+                Some(state),
+                mention_classifier,
+            )?;
+            let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, head_hex)?;
+            clear_dirty_messages_tx(tx, head_hex, &chain)?;
+            unread
+        }
+    };
+    let has_chat_list_row: bool = tx
+        .query_row_cached(
+            "SELECT EXISTS(SELECT 1 FROM chat_list_rows WHERE group_id_hex = ?1)",
+            params![head_hex],
+            |row| row.get(0),
+        )
+        .storage()?;
+    if has_chat_list_row {
+        write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
+    }
+    if all_hops_have_account_group && has_chat_list_row {
+        tx.execute_cached(
+            "INSERT INTO chat_list_unread_ready_groups (group_id_hex) VALUES (?1)
+             ON CONFLICT(group_id_hex) DO NOTHING",
+            params![head_hex],
+        )
+        .storage()?;
+    } else {
+        tx.execute_cached(
+            "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+            params![head_hex],
+        )
+        .storage()?;
+    }
+    Ok(())
+}
+
+fn unread_summary_from_table_tx(tx: &Connection, head_hex: &str) -> StorageResult<UnreadSummary> {
+    let (count_i64, mention_i64): (i64, i64) = tx
+        .query_row_cached(
+            "SELECT COUNT(*), COALESCE(SUM(mentions_local), 0)
+             FROM chat_list_unread_messages
+             WHERE group_id_hex = ?1",
+            params![head_hex],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .storage()?;
+    let first_message_id: Option<String> = tx
+        .query_row_cached(
+            "SELECT message_id_hex
+             FROM chat_list_unread_messages
+             WHERE group_id_hex = ?1
+             ORDER BY timeline_order_class, timeline_order_primary,
+                      timeline_order_phase, timeline_order_at, message_id_hex
+             LIMIT 1",
+            params![head_hex],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    Ok(UnreadSummary {
+        count: i64_to_u64(count_i64)?,
+        mention_count: i64_to_u64(mention_i64)?,
+        first_message_id,
+    })
 }
 
 pub(crate) fn chain_retained_activity_sort_at_tx(
@@ -2295,48 +2755,45 @@ pub(crate) fn chain_accepted_activity_insert_order_high_water_tx(
     if chain.is_empty() {
         return Ok(0);
     }
-    let placeholders = in_placeholders(chain.len());
-    let anchor_max: i64 = tx
-        .prepare_cached(&format!(
-            "SELECT COALESCE(MAX(accepted_activity_insert_order), 0)
-             FROM chat_activity_anchors
-             WHERE group_id_hex IN ({placeholders})"
-        ))
-        .storage()?
-        .query_row(
-            rusqlite::params_from_iter(chain.iter().map(String::as_str)),
-            |row| row.get(0),
-        )
-        .storage()?;
-    let accepted_activity_filter = chat_list_activity_filter_sql("accepted.");
-    let accepted_max: i64 = tx
-        .prepare_cached(&format!(
-            "SELECT COALESCE(MAX(accepted_source.insert_order), 0)
-             FROM app_events AS accepted_source
-             JOIN message_timeline AS accepted
-               ON accepted.group_id_hex = accepted_source.group_id_hex
-              AND accepted.message_id_hex = accepted_source.message_id_hex
-             WHERE accepted_source.group_id_hex IN ({placeholders})
-               AND (accepted_source.direction != 'sent' OR accepted_source.source_message_id_hex IS NOT NULL)
-               AND {accepted_activity_filter}
-               AND accepted.invalidation_status IS NULL
-               AND NOT (
-                   accepted.direction = 'sent'
-                   AND accepted.source_message_id_hex IS NULL
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM app_event_imports AS imported
-                   WHERE imported.group_id_hex = accepted_source.group_id_hex
-                     AND imported.message_id_hex = accepted_source.message_id_hex
-               )"
-        ))
-        .storage()?
-        .query_row(
-            rusqlite::params_from_iter(chain.iter().map(String::as_str)),
-            |row| row.get(0),
-        )
-        .storage()?;
-    Ok(anchor_max.max(accepted_max))
+    let mut high_water: i64 = 0;
+    // Walk newest hop first so an accepted row (or anchor) in a newer hop raises
+    // `high_water` before older hops are inspected; any hop whose highest
+    // `app_events.insert_order` is already `<= high_water` (including large
+    // imported-only predecessors) skips the filtered scan via a single
+    // `idx_app_events_group_insert_order` seek.
+    for hop in chain.iter().rev() {
+        if let Some(anchor) = tx
+            .query_row_cached(
+                "SELECT accepted_activity_insert_order
+                 FROM chat_activity_anchors
+                 WHERE group_id_hex = ?1",
+                params![hop],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .storage()?
+        {
+            high_water = high_water.max(anchor);
+        }
+        let max_hop_insert_order: Option<i64> = tx
+            .query_row_cached(
+                "SELECT MAX(insert_order)
+                 FROM app_events
+                 WHERE group_id_hex = ?1",
+                params![hop],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?
+            .flatten();
+        if max_hop_insert_order.is_some_and(|max_order| max_order > high_water)
+            && let Some(accepted) =
+                latest_accepted_activity_insert_order_above_tx(tx, hop, high_water)?
+        {
+            high_water = high_water.max(accepted);
+        }
+    }
+    Ok(high_water)
 }
 
 fn write_chat_list_row_for_group_tx(
@@ -2377,23 +2834,14 @@ fn write_chat_list_row_for_group_tx(
     {
         (
             None,
-            if chain.len() <= 1 {
-                latest_accepted_activity_insert_order_tx(tx, &group.group_id_hex)?.unwrap_or(0)
-            } else {
-                chain_accepted_activity_insert_order_high_water_tx(tx, &chain)?
-            },
-            chain_retained_activity_sort_at_tx(tx, &chain)?,
-        )
-    } else if chain.len() <= 1 {
-        (
-            latest_chat_list_activity_tx(tx, &group.group_id_hex)?,
-            latest_accepted_activity_insert_order_tx(tx, &group.group_id_hex)?.unwrap_or(0),
+            chain_accepted_activity_insert_order_high_water_tx(tx, &chain)?,
             chain_retained_activity_sort_at_tx(tx, &chain)?,
         )
     } else {
+        let high_water = chain_accepted_activity_insert_order_high_water_tx(tx, &chain)?;
         (
-            latest_chat_list_activity_in_chain_tx(tx, &chain)?,
-            chain_accepted_activity_insert_order_high_water_tx(tx, &chain)?,
+            latest_chat_list_activity_in_chain_with_high_water_tx(tx, &chain, high_water)?,
+            high_water,
             chain_retained_activity_sort_at_tx(tx, &chain)?,
         )
     };
@@ -2861,7 +3309,7 @@ fn unread_membership_for_message_in_hop_tx(
         return Ok(None);
     };
     let hop_offset = i64::from(hop_class_offset(hop_idx));
-    let activity_filter = chat_list_activity_filter_sql("");
+    let activity_filter = chat_list_activity_filter_sql("message_timeline.");
     let sql = format!(
         "SELECT {ORIGINAL_PLAINTEXT_SQL}, tags_json, kind, timeline_order_class,
                 timeline_order_primary, timeline_order_phase, timeline_order_at
@@ -2882,8 +3330,9 @@ fn unread_membership_for_message_in_hop_tx(
         let tags_json: String = row.get(1)?;
         let kind = row.get::<_, i64>(2)? as u64;
         let tags = crate::tags_from_json(tags_json).unwrap_or_default();
+        let mentions_local = is_chat_text(kind) && mention_classifier(&plaintext, &tags);
         Ok(UnreadMembership {
-            mentions_local: is_chat_text(kind) && mention_classifier(&plaintext, &tags),
+            mentions_local,
             order_class: hop_offset + row.get::<_, i64>(3)?,
             order_primary: row.get(4)?,
             order_phase: row.get(5)?,
@@ -2920,7 +3369,7 @@ fn rebuild_unread_membership_tx(
               timeline_order_phase ASC,
               timeline_order_at ASC,
               message_id_hex ASC";
-    let activity_filter = chat_list_activity_filter_sql("");
+    let activity_filter = chat_list_activity_filter_sql("message_timeline.");
     let mut count: u64 = 0;
     let mut mention_count: u64 = 0;
     let mut first_message_id: Option<String> = None;
@@ -3080,7 +3529,7 @@ fn unread_protected_app_event_predicate_with_state(
                 return Ok(None);
             };
             params.extend(own_cursor_params);
-            let activity_filter = chat_list_activity_filter_sql("");
+            let activity_filter = chat_list_activity_filter_sql("message_timeline.");
             let own_clause = format!(
                 "EXISTS (
                     SELECT 1 FROM message_timeline
@@ -3248,7 +3697,7 @@ fn retention_expiry_scan_tx(
             if let Some((cursor_sql, cursor_params)) =
                 unread_cursor_clause_for_hop(hop_read_state(Some(read_state), hop_idx), 4)?
             {
-                let activity_filter = chat_list_activity_filter_sql("");
+                let activity_filter = chat_list_activity_filter_sql("message_timeline.");
                 let sql = format!(
                     "SELECT EXISTS(SELECT 1 FROM message_timeline
                       WHERE group_id_hex = ?1
@@ -3467,13 +3916,16 @@ fn latest_message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LatestCh
     })
 }
 
-fn latest_chat_list_activity_tx(
+fn latest_chat_list_activity_for_hop_with_high_water_tx(
     tx: &Connection,
     group_id_hex: &str,
-) -> StorageResult<Option<LatestChatListMessage>> {
+    high_water: i64,
+) -> StorageResult<Option<(i64, LatestChatListMessage)>> {
     let activity_filter = chat_list_activity_filter_sql("preview.");
     let preview_order = chat_list_preview_order_desc("preview.");
-    let preview_eligibility = chat_list_preview_eligibility_sql("preview.", "?1");
+    let preview_rank = preview_rank_sql("preview.");
+    let preview_eligibility =
+        chat_list_preview_eligibility_for_high_water_sql("preview.", "?1", "?2");
     let sql = format!(
         "SELECT preview.message_id_hex, preview.sender, preview.plaintext,
                 preview.kind, preview.tags_json, preview.timeline_at, preview.deleted,
@@ -3482,7 +3934,8 @@ fn latest_chat_list_activity_tx(
                 preview.timeline_order_class, preview.timeline_order_primary,
                 preview.timeline_order_phase, preview.timeline_order_at, preview.deletion_source,
                 source.retention_seconds, source.retention_expires_at,
-                preview.recipient_confirmed
+                preview.recipient_confirmed,
+                ({preview_rank}) AS preview_rank
          FROM message_timeline AS preview NOT INDEXED
          LEFT JOIN app_events AS source
            ON source.group_id_hex = preview.group_id_hex
@@ -3499,9 +3952,12 @@ fn latest_chat_list_activity_tx(
          ORDER BY {preview_order}
          LIMIT 1"
     );
-    tx.query_row_cached(&sql, params![group_id_hex], latest_message_from_row)
-        .optional()
-        .storage()
+    tx.query_row_cached(&sql, params![group_id_hex, high_water], |row| {
+        let rank: i64 = row.get(19)?;
+        Ok((rank, latest_message_from_row(row)?))
+    })
+    .optional()
+    .storage()
 }
 
 pub(crate) fn latest_chat_list_activity_in_chain_tx(
@@ -3511,92 +3967,65 @@ pub(crate) fn latest_chat_list_activity_in_chain_tx(
     if chain.is_empty() {
         return Ok(None);
     }
-    if chain.len() == 1 {
-        return latest_chat_list_activity_tx(tx, &chain[0]);
-    }
     let high_water = chain_accepted_activity_insert_order_high_water_tx(tx, chain)?;
-    let activity_filter = chat_list_activity_filter_sql("preview.");
-    let placeholders = in_placeholders(chain.len());
-    let mut params = Vec::<rusqlite::types::Value>::with_capacity(chain.len() * 3 + 2);
-    let hop_case = crate::app::reinit_lineage::hop_order_class_expr(
-        chain,
-        "preview",
-        "timeline_order_class",
-        &mut params,
-    );
-    for hop_g in chain {
-        params.push(rusqlite::types::Value::Text(hop_g.clone()));
-    }
-    // First bind feeds WHERE stale-pending-send exclusion; second feeds rank_sql.
-    params.push(rusqlite::types::Value::Integer(high_water));
-    params.push(rusqlite::types::Value::Integer(high_water));
-    let rank_sql = "CASE
-            WHEN preview.direction = 'sent'
-             AND (preview.invalidation_status = 'local_publish_failed'
-                  OR preview.recipient_confirmed = 1) THEN 0
-            WHEN preview.direction = 'sent'
-             AND preview.source_message_id_hex IS NULL
-             AND preview.invalidation_status IS NULL
-             AND COALESCE(source.insert_order, 0) >= ? THEN 2
-            ELSE 1
-         END";
-    let order_hop_case = crate::app::reinit_lineage::hop_order_class_expr(
-        chain,
-        "preview",
-        "timeline_order_class",
-        &mut params,
-    );
-    let sql = format!(
-        "SELECT preview.message_id_hex, preview.sender, preview.plaintext,
-                preview.kind, preview.tags_json, preview.timeline_at, preview.deleted,
-                preview.media_json, preview.direction,
-                preview.source_message_id_hex, preview.invalidation_status,
-                {hop_case} AS effective_order_class, preview.timeline_order_primary,
-                preview.timeline_order_phase, preview.timeline_order_at, preview.deletion_source,
-                source.retention_seconds, source.retention_expires_at,
-                preview.recipient_confirmed
-         FROM message_timeline AS preview
-         LEFT JOIN app_events AS source
-           ON source.group_id_hex = preview.group_id_hex
-          AND source.message_id_hex = preview.message_id_hex
-         WHERE preview.group_id_hex IN ({placeholders})
-           AND {activity_filter}
-           AND NOT (
-               preview.direction = 'sent'
-               AND preview.source_message_id_hex IS NULL
-               AND preview.invalidation_status IS NULL
-               AND preview.recipient_confirmed = 0
-               AND (source.insert_order IS NULL OR source.insert_order < ?)
-           )
-           AND (
-               preview.invalidation_status IS NULL
-               OR (
-                   preview.direction = 'sent'
-                   AND preview.invalidation_status = 'local_publish_failed'
-               )
-           )
-         ORDER BY ({rank_sql}) DESC,
-                  ({order_hop_case}) DESC,
-                  preview.timeline_order_primary DESC,
-                  preview.timeline_order_phase DESC,
-                  preview.timeline_order_at DESC,
-                  preview.message_id_hex DESC
-         LIMIT 1"
-    );
-    tx.prepare_cached(&sql)
-        .storage()?
-        .query_row(rusqlite::params_from_iter(params), latest_message_from_row)
-        .optional()
-        .storage()
+    latest_chat_list_activity_in_chain_with_high_water_tx(tx, chain, high_water)
 }
 
-fn latest_accepted_activity_insert_order_tx(
+fn latest_chat_list_activity_in_chain_with_high_water_tx(
+    tx: &Connection,
+    chain: &[String],
+    high_water: i64,
+) -> StorageResult<Option<LatestChatListMessage>> {
+    if chain.is_empty() {
+        return Ok(None);
+    }
+    if chain.len() == 1 {
+        return Ok(latest_chat_list_activity_for_hop_with_high_water_tx(
+            tx, &chain[0], high_water,
+        )?
+        .map(|(_, msg)| msg));
+    }
+    let mut best: Option<(i64, LatestChatListMessage)> = None;
+    for (hop_idx, hop_g) in chain.iter().enumerate() {
+        let Some((rank, mut candidate)) =
+            latest_chat_list_activity_for_hop_with_high_water_tx(tx, hop_g, high_water)?
+        else {
+            continue;
+        };
+        let hop_offset = hop_class_offset(hop_idx);
+        candidate.canonical_order_prefix.0 = candidate
+            .canonical_order_prefix
+            .0
+            .saturating_add(hop_offset);
+        let replaces = match &best {
+            None => true,
+            Some((best_rank, best_msg)) => {
+                (
+                    rank,
+                    candidate.canonical_order_prefix,
+                    candidate.preview.message_id_hex.as_str(),
+                ) > (
+                    *best_rank,
+                    best_msg.canonical_order_prefix,
+                    best_msg.preview.message_id_hex.as_str(),
+                )
+            }
+        };
+        if replaces {
+            best = Some((rank, candidate));
+        }
+    }
+    Ok(best.map(|(_, msg)| msg))
+}
+
+fn latest_accepted_activity_insert_order_above_tx(
     tx: &Connection,
     group_id_hex: &str,
+    min_insert_order: i64,
 ) -> StorageResult<Option<i64>> {
     tx.query_row_cached(
-        &accepted_activity_order_sql("?1"),
-        params![group_id_hex],
+        &accepted_activity_order_above_sql("?1", Some("?2")),
+        params![group_id_hex, min_insert_order],
         |row| row.get(0),
     )
     .optional()
@@ -3624,7 +4053,7 @@ fn timeline_message_for_read_marker_in_chain_tx(
     chain: &[String],
     message_id_hex: &str,
 ) -> StorageResult<Option<(usize, TimelineReadMarker)>> {
-    let activity_filter = chat_list_activity_filter_sql("");
+    let activity_filter = chat_list_activity_filter_sql("message_timeline.");
     if chain.len() <= 1 {
         let Some(group_id_hex) = chain.first() else {
             return Ok(None);

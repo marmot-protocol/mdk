@@ -3248,3 +3248,72 @@ mod pq_e2e {
         );
     }
 }
+
+/// Stitching a ReInit lineage edge updates the predecessor and stitched head in
+/// place without invalidating the whole account's warmed chat-list projection,
+/// so the very next `chat_list` read does not run `refresh_chat_list_rows`
+/// across unrelated chats (mdk#4517).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinit_stitch_keeps_warmed_chat_list_projection_without_full_account_rebuild() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let g1 = client
+        .create_group("Predecessor Chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G1");
+    let g2 = client
+        .create_group("Successor Chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G2");
+    let unrelated = client
+        .create_group("Unrelated Chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("unrelated");
+    let g1_hex = hex_of(&g1);
+    let g2_hex = hex_of(&g2);
+    let unrelated_hex = hex_of(&unrelated);
+
+    // Warm the chat-list projection before the ReInit stitch.
+    let before = app.chat_list("alice", true).unwrap();
+    assert_eq!(before.len(), 3);
+
+    let full_rebuild_ran = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&full_rebuild_ran);
+    crate::CHAT_LIST_REFRESH_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            flag.store(true, Ordering::SeqCst);
+        }));
+    });
+
+    let storage = app.account_storage("alice").unwrap();
+    record_reinit(&storage, &g1, &g2, 0x0021);
+    let updates = client.stitch_reinit_continuity_and_sync().unwrap();
+    assert!(!updates.is_empty());
+
+    let after = app.chat_list("alice", true).unwrap();
+    // Clear the hook if it was never invoked.
+    crate::CHAT_LIST_REFRESH_HOOK.with(|hook| {
+        *hook.borrow_mut() = None;
+    });
+    assert!(
+        !full_rebuild_ran.load(Ordering::SeqCst),
+        "first chat_list read after ReInit stitch must not trigger a full-account chat-list rebuild"
+    );
+    let visible: Vec<&str> = after.iter().map(|row| row.group_id_hex.as_str()).collect();
+    assert!(!visible.contains(&g1_hex.as_str()));
+    assert!(visible.contains(&g2_hex.as_str()));
+    assert!(visible.contains(&unrelated_hex.as_str()));
+}

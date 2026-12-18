@@ -52,7 +52,7 @@ struct AppStorageTxSnapshot {
     pending_runtime_group_subscription_refresh: bool,
     saved_transport_timestamp: Option<u64>,
     pending_seen_event_count: usize,
-    observed_commit_version: Option<i64>,
+    observed_commit_version: Option<u64>,
     pending_member_add_push_shares: HashSet<GroupId>,
     pending_own_add_push_snapshots: std::collections::HashMap<GroupId, u64>,
 }
@@ -1220,14 +1220,20 @@ impl AppClient {
     }
 
     /// Tell every reader that caches a chat's `ReInit` chain that some
-    /// chain changed.
+    /// chain changed without throwing away the account's warmed chat-list
+    /// projection: both stitch (`stitch_reinit_continuity_and_sync`) and
+    /// history-import linking (`import_account_app_events`) already suppress
+    /// superseded predecessors and refresh stitched heads in place (mdk#4517).
     pub(crate) fn note_reinit_lineage_changed(&mut self) {
         self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
         self.app
             .inner
             .reinit_lineage_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.app.invalidate_chat_list_projection(&self.state.label);
+        self.app
+            .inner
+            .presentation_signals
+            .wake_account(&self.state.label);
     }
 
     /// Ensure the deterministic kind-1210 `group_reinitialized` system divider
@@ -1355,8 +1361,15 @@ impl AppClient {
         let storage = self.account_storage()?;
         let stitched_at = i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
         let policy = self.app.timeline_read_policy(&self.state.label);
+        let local_account_id_hex = hex::encode(self.adapter.account_id().as_slice());
+        let mention_classifier =
+            crate::MarmotApp::chat_list_mention_classifier(&local_account_id_hex);
         let stitched = policy.commit_timeline_change(|| {
-            let result = storage.stitch_all_pending_reinit_continuity(stitched_at);
+            let result = storage.stitch_all_pending_reinit_continuity(
+                stitched_at,
+                &local_account_id_hex,
+                &mention_classifier,
+            );
             if !matches!(&result, Ok(stitched) if stitched.is_empty()) {
                 policy
                     .revision
@@ -1415,60 +1428,71 @@ impl AppClient {
             return Ok(Vec::new());
         }
 
-        while let Some(edge) = self.pending_stitch_reinit_system_rows.first().cloned() {
-            if let Some(update) = self.ensure_stitched_reinit_system_row(&edge)? {
-                self.pending_stitch_projection_updates.push(update);
-            }
-            self.pending_stitch_reinit_system_rows.remove(0);
-        }
-
-        while let Some(hop_hex) = self.pending_stitch_retire_hops.first().cloned() {
-            let hop_bytes = hex::decode(&hop_hex)?;
-            self.retire_reinitialized_group_push_and_state(&GroupId::new(hop_bytes))?;
-            self.pending_stitch_retire_hops.remove(0);
-        }
-
-        let mut synced_heads = HashSet::new();
-        while let Some(queued_head) = self.pending_stitch_head_syncs.first().cloned() {
-            let head_hex = app_storage.resolve_reinit_lineage_head_hex_rw(&queued_head)?;
-            if queued_head != head_hex {
-                let intermediate_bytes = hex::decode(&queued_head)?;
-                self.retire_reinitialized_group_push_and_state(&GroupId::new(intermediate_bytes))?;
-            }
-            if synced_heads.insert(head_hex.clone()) {
-                // Carry-over can archive or unarchive the head (a winning versioned
-                // predecessor item), so mirror the stored value in either direction;
-                // a stale mirror would overwrite the winner on the next save.
-                if let Some(stored_head) = app_storage.account_groups(Some(&head_hex))?.pop()
-                    && let Some(head_group) = self.state.groups.get_hex_mut(&head_hex)
-                    && stored_head.archived != head_group.archived
-                {
-                    head_group.archived = stored_head.archived;
-                    if let Ok(head_bytes) = hex::decode(&head_hex) {
-                        self.mark_group_projection_dirty(&GroupId::new(head_bytes));
-                    }
+        let finish_post_stitch = (|| -> Result<Vec<AppProjectionUpdate>, AppError> {
+            while let Some(edge) = self.pending_stitch_reinit_system_rows.first().cloned() {
+                if let Some(update) = self.ensure_stitched_reinit_system_row(&edge)? {
+                    self.pending_stitch_projection_updates.push(update);
                 }
-                self.push_registration_share_queued |=
-                    self.app.queue_current_push_registration_share_for_group(
-                        &self.state.label,
-                        &head_hex,
-                    )?;
-                let chat_list_row = self
-                    .app
-                    .refresh_chat_list_row(&self.state.label, &head_hex)?;
-                self.pending_stitch_projection_updates
-                    .push(AppProjectionUpdate {
-                        group_id_hex: head_hex,
-                        timeline_messages: Vec::new(),
-                        timeline_changes: Vec::new(),
-                        chat_list_row,
-                        chat_list_trigger: ChatListUpdateTrigger::SnapshotRefresh,
-                    });
+                self.pending_stitch_reinit_system_rows.remove(0);
             }
-            self.pending_stitch_head_syncs.remove(0);
-        }
 
-        Ok(std::mem::take(&mut self.pending_stitch_projection_updates))
+            while let Some(hop_hex) = self.pending_stitch_retire_hops.first().cloned() {
+                let hop_bytes = hex::decode(&hop_hex)?;
+                self.retire_reinitialized_group_push_and_state(&GroupId::new(hop_bytes))?;
+                self.pending_stitch_retire_hops.remove(0);
+            }
+
+            let mut synced_heads = HashSet::new();
+            while let Some(queued_head) = self.pending_stitch_head_syncs.first().cloned() {
+                let head_hex = app_storage.resolve_reinit_lineage_head_hex_rw(&queued_head)?;
+                if queued_head != head_hex {
+                    let intermediate_bytes = hex::decode(&queued_head)?;
+                    self.retire_reinitialized_group_push_and_state(&GroupId::new(
+                        intermediate_bytes,
+                    ))?;
+                }
+                if synced_heads.insert(head_hex.clone()) {
+                    // Carry-over can archive or unarchive the head (a winning versioned
+                    // predecessor item), so mirror the stored value in either direction;
+                    // a stale mirror would overwrite the winner on the next save.
+                    if let Some(stored_head) = app_storage.account_groups(Some(&head_hex))?.pop()
+                        && let Some(head_group) = self.state.groups.get_hex_mut(&head_hex)
+                        && stored_head.archived != head_group.archived
+                    {
+                        head_group.archived = stored_head.archived;
+                        if let Ok(head_bytes) = hex::decode(&head_hex) {
+                            self.mark_group_projection_dirty(&GroupId::new(head_bytes));
+                        }
+                    }
+                    self.push_registration_share_queued |=
+                        self.app.queue_current_push_registration_share_for_group(
+                            &self.state.label,
+                            &head_hex,
+                        )?;
+                    let chat_list_row =
+                        self.app.sync_chat_list_row(&self.state.label, &head_hex)?;
+                    self.pending_stitch_projection_updates
+                        .push(AppProjectionUpdate {
+                            group_id_hex: head_hex,
+                            timeline_messages: Vec::new(),
+                            timeline_changes: Vec::new(),
+                            chat_list_row,
+                            chat_list_trigger: ChatListUpdateTrigger::SnapshotRefresh,
+                        });
+                }
+                self.pending_stitch_head_syncs.remove(0);
+            }
+
+            Ok(std::mem::take(&mut self.pending_stitch_projection_updates))
+        })();
+        if finish_post_stitch.is_err() {
+            // A stitch edge already committed in SQLite, but post-stitch head
+            // sync did not finish (an unmaterialized head may remain missing
+            // from `chat_list_rows`). Invalidate the warmed projection so the
+            // next read reconciles instead of hiding the head.
+            self.app.invalidate_chat_list_projection(&self.state.label);
+        }
+        finish_post_stitch
     }
 
     /// Build the full [`EventGroupProjection`] for one group: one batched
@@ -2522,7 +2546,9 @@ mod deleted_event_scrub_tests {
                 authenticated_at: Timestamp(150),
             })
             .unwrap();
-        storage.stitch_all_pending_reinit_continuity(160).unwrap();
+        storage
+            .stitch_all_pending_reinit_continuity(160, "", &|_, _| false)
+            .unwrap();
 
         let peer = "bb".repeat(32);
         let app_storage = storage.app_storage();

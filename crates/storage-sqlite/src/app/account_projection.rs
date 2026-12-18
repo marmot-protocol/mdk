@@ -80,6 +80,13 @@ pub(crate) struct SecureDeleteCheckpointFinish<T> {
     pub(crate) erasure_pending: bool,
 }
 
+/// Record one chat-list input write for operations that rebuild or repair
+/// `TableClass::Cache` tables directly without modifying a triggered durable
+/// source table (mdk#4517).
+pub(crate) fn bump_chat_list_write_epoch_tx(conn: &Connection) -> StorageResult<()> {
+    crate::cross::group_writes::note_chat_list_input_write_tx(conn)
+}
+
 /// Whether a stored per-chat mute row is effective at `now_ms`.
 ///
 /// Missing rows are unmuted, `NULL` means an indefinite mute, and finite
@@ -878,6 +885,25 @@ impl SqliteAppStorage {
             .storage()
     }
 
+    /// Count of committed writes by *other* `SqliteAccountStorage` connections
+    /// (same-process or independent MDK processes) to the app-projection /
+    /// chat-list input tables, excluding this connection's own writes (even
+    /// across rollbacks and savepoints).
+    ///
+    /// Protocol-only commits on sibling connections (such as the engine's
+    /// connection writing `cgka_*` / `openmls_*` tables) move `PRAGMA
+    /// data_version` without moving this epoch, while any foreign app write
+    /// opened through `SqliteAccountStorage` (another runtime, engine-side app
+    /// wipe, or independent MDK process) advances the durable
+    /// `app_chat_list_write_epoch` even alongside concurrent local or
+    /// protocol-only commits. Uninstrumented raw SQLite writers are not
+    /// supported concurrent writers (and panic under test unless declared);
+    /// `check_unexplained_commits` provides the same `PRAGMA data_version`
+    /// fallback used by `group_writes` (mdk#4517).
+    pub fn foreign_app_write_epoch(&self) -> Option<u64> {
+        self.group_writes.foreign_chat_list_writes(&self.connection)
+    }
+
     /// How many `media_files` and `attachment_partial` rows this connection
     /// has deleted since it opened: a delete can leave a file only the media
     /// sweep removes. A read of a TEMP row, no transaction (mdk#2923).
@@ -1078,7 +1104,7 @@ impl SqliteAppStorage {
     ) -> StorageResult<()> {
         let now = unix_now_seconds();
         let now_i64 = i64::try_from(now).unwrap_or(i64::MAX);
-        self.connection.with_transaction(|| {
+        self.connection.with_savepoint(|| {
             let conn = self.lock()?;
             for (group_id_hex, expected_frontier) in frontiers_to_clear {
                 let group_id_hex = canonical_group_id_hex(group_id_hex);
@@ -1222,17 +1248,26 @@ impl SqliteAppStorage {
                 .filter(|(group_id_hex, _)| !locally_deleted_group_ids.contains(group_id_hex.as_ref()))
             {
                 let group_id_hex = group_id_hex.as_ref();
-                // The stored row's Welcome, or `None` when the group has no row.
-                let stored_welcome = conn
-                    .query_row_cached(
-                        "SELECT via_welcome_message_id_hex FROM account_groups
-                         WHERE group_id_hex = ?1",
-                        params![group_id_hex],
-                        |row| row.get::<_, Option<String>>(0),
-                    )
+                // The stored row's Welcome and `kind = 1210` group-system
+                // eligibility, or `None` when the group has no row.
+                let eligible_expr =
+                    crate::app::chat_list::group_system_activity_eligible_sql("ag");
+                let stored_row_sql = format!(
+                    "SELECT ag.via_welcome_message_id_hex, {eligible_expr}
+                     FROM account_groups AS ag
+                     WHERE ag.group_id_hex = ?1"
+                );
+                let stored_row = conn
+                    .query_row_cached(&stored_row_sql, params![group_id_hex], |row| {
+                        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)? != 0))
+                    })
                     .optional()
                     .storage()?;
-                let group_was_new = stored_welcome.is_none();
+                let group_was_new = stored_row.is_none();
+                let old_group_system_eligible = stored_row.as_ref().map(|(_, eligible)| *eligible);
+                let stored_welcome = stored_row.map(|(welcome, _)| welcome);
+                let stored_member_count =
+                    group.member_count.and_then(|count| i64::try_from(count).ok());
                 let nostr_routing_last_epoch =
                     i64::try_from(group.nostr_routing_last_epoch).unwrap_or(i64::MAX);
                 let prior_nostr_routes_json = serde_json::to_string(&group.prior_nostr_routes)
@@ -1302,11 +1337,34 @@ impl SqliteAppStorage {
                         prior_nostr_routes_json,
                         now_i64,
                         now_i64,
-                        group.member_count.and_then(|count| i64::try_from(count).ok()),
+                        stored_member_count,
                         bool_i64(group.reinitialized),
                     ],
                 )
                 .storage()?;
+
+                // Invalidate the resolved head's unread readiness whenever a
+                // group is new or its `kind = 1210` group-system eligibility
+                // (re-evaluated with the shared SQL predicate) flipped, so
+                // neither delta unread reuse nor `chat_list_projection_complete_tx`
+                // can retain stale unread membership across any writer (mdk#4517).
+                let new_group_system_eligible = conn
+                    .query_row_cached(&stored_row_sql, params![group_id_hex], |row| {
+                        Ok(row.get::<_, i64>(1)? != 0)
+                    })
+                    .optional()
+                    .storage()?;
+                if old_group_system_eligible != new_group_system_eligible {
+                    let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
+                        &conn,
+                        group_id_hex,
+                    )?;
+                    conn.execute_cached(
+                        "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+                        params![&head_hex],
+                    )
+                    .storage()?;
+                }
 
                 if group_was_new && !group.reinitialized {
                     queue_push_registration_share_on_join_tx(&conn, group_id_hex)?;

@@ -2810,7 +2810,7 @@ fn a_reinit_stitch_queues_the_heads_push_share_with_the_edge() {
 
     assert_eq!(
         storage
-            .stitch_all_pending_reinit_continuity(30)
+            .stitch_all_pending_reinit_continuity(30, "", &|_, _| false)
             .unwrap()
             .len(),
         2
@@ -5659,7 +5659,9 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
             authenticated_at: cgka_traits::Timestamp(150),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
+        .unwrap();
 
     let visible_head = app
         .visible_app_messages(messages_in(g2_hex.clone()))
@@ -5722,7 +5724,9 @@ fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved
             authenticated_at: cgka_traits::Timestamp(150),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
+        .unwrap();
 
     // Keyed lookup sees G1 while full-account projection hides superseded stub.
     assert!(app.account_groups(Some(&g1_hex)).unwrap().len() == 1);

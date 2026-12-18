@@ -725,7 +725,9 @@ fn saving_with_stale_predecessor_revision_after_reinit_carry_over_returns_confli
             authenticated_at: Timestamp(30),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(40).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(40, "", &|_, _| false)
+        .unwrap();
 
     assert!(matches!(
         app.save_message_draft_if_revision(&stale_g1_rev, "stale", None, &[]),

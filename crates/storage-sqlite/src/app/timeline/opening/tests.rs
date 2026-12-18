@@ -1028,7 +1028,9 @@ fn stitched_storage(g1: &str, g2: &str, epoch: u64) -> SqliteAccountStorage {
             authenticated_at: Timestamp(150),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(200, "", &|_, _| false)
+        .unwrap();
     store
 }
 

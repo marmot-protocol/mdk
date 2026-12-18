@@ -326,14 +326,13 @@ fn chat_order(conn: &Connection) -> Vec<(String, i64, i64)> {
     .unwrap()
 }
 
-/// A database whose chat list is at the current version keeps every chat's
-/// place: the upgrade moves the anchors and adopts the tables. One built at an
-/// older version is rebuilt at its first open, as its first chat-list read
-/// rebuilt it before (v0.17.0's thread reply then counts as activity), and
-/// ends at the current version.
+/// A database whose chat list matches a registered version adopts its tables
+/// without a rebuild; upgrading a version-5 database to the current chat-list
+/// cache version rebuilds the cache while preserving every chat's place and
+/// activity timestamp.
 #[test]
 fn an_existing_database_keeps_its_chat_order_through_the_upgrade() {
-    let mut adopted = 0;
+    let mut adopted_v5 = 0;
     for (release, fixture) in FIXTURES {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(fixture).unwrap();
@@ -347,10 +346,33 @@ fn an_existing_database_keeps_its_chat_order_through_the_upgrade() {
                 |row| row.get(0),
             )
             .unwrap();
+        if built_at == 5 {
+            // Verify the version-5 adoption path still avoids rebuilding when
+            // the registered version matches.
+            let adopt_conn = Connection::open_in_memory().unwrap();
+            adopt_conn.execute_batch(fixture).unwrap();
+            let adopt_store = migrate(adopt_conn);
+            let version_five = CacheSchema {
+                version: 5,
+                ..CHAT_LIST
+            };
+            install(&adopt_store.app_storage(), &[version_five], &context()).unwrap();
+            assert_eq!(
+                chat_order(&adopt_store.lock().unwrap()),
+                before,
+                "{release} v5 adoption"
+            );
+            adopted_v5 += 1;
+        }
         let store = open(conn);
-        if built_at == CHAT_LIST.version {
-            assert_eq!(chat_order(&store.lock().unwrap()), before, "{release}");
-            adopted += 1;
+        if built_at == 5 {
+            let before_order: Vec<(String, i64)> =
+                before.iter().map(|(g, at, _)| (g.clone(), *at)).collect();
+            let after_order: Vec<(String, i64)> = chat_order(&store.lock().unwrap())
+                .into_iter()
+                .map(|(g, at, _)| (g, at))
+                .collect();
+            assert_eq!(after_order, before_order, "{release}");
         }
         assert_eq!(
             installed_version(&store, CHAT_LIST.name),
@@ -358,7 +380,7 @@ fn an_existing_database_keeps_its_chat_order_through_the_upgrade() {
             "{release}"
         );
     }
-    assert!(adopted > 0, "no fixture holds a current chat list");
+    assert!(adopted_v5 > 0, "no fixture holds a version-5 chat list");
 }
 
 fn stitched_chat(
@@ -395,7 +417,9 @@ fn stitched_chat(
             authenticated_at: Timestamp(15),
         })
         .unwrap();
-    store.stitch_all_pending_reinit_continuity(20).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(20, "aa", &no_mentions)
+        .unwrap();
     (store, g1, g2)
 }
 
@@ -825,5 +849,146 @@ fn install_caches_cleans_premature_unstitched_reinit_dividers_once() {
         )
         .is_empty(),
         "recorded marker must skip cleanup on subsequent opens"
+    );
+}
+
+#[test]
+fn upgrading_chat_list_v5_to_v6_clears_phantom_group_system_unreads() {
+    use cgka_traits::app_event::{
+        GROUP_SYSTEM_TYPE_ADMIN_ADDED, GROUP_SYSTEM_TYPE_TAG, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+    };
+    use cgka_traits::group::GroupReInitLineageEdge;
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::transport::Timestamp;
+    use cgka_traits::types::{EpochId, GroupId};
+
+    let store = fresh();
+    let app = store.app_storage();
+    let direct_chat = "31".repeat(16);
+    let named = "32".repeat(16);
+    let p1 = "33".repeat(16);
+    let p2 = "34".repeat(16);
+    let sys_tags = vec![vec![
+        GROUP_SYSTEM_TYPE_TAG.to_owned(),
+        GROUP_SYSTEM_TYPE_ADMIN_ADDED.to_owned(),
+    ]];
+
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO account_groups(group_id_hex, endpoint, profile_name, member_count, self_membership, updated_at) VALUES
+                ('{direct_chat}', '', '', 2, 'member', 100),
+                ('{named}', '', 'Team', 2, 'member', 100),
+                ('{p1}', '', '', 2, 'member', 100),
+                ('{p2}', '', 'Migrated', 2, 'member', 100);
+             INSERT INTO chat_list_rows(group_id_hex, list_scope, updated_at) VALUES
+                ('{direct_chat}', 0, 100),
+                ('{named}', 0, 100),
+                ('{p1}', 0, 100),
+                ('{p2}', 0, 100);
+             INSERT INTO conversation_read_state(group_id_hex, initialized_at, updated_at) VALUES
+                ('{direct_chat}', 1, 1),
+                ('{named}', 1, 1),
+                ('{p2}', 1, 1);"
+        ))
+        .unwrap();
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: GroupId::new(hex::decode(&p1).unwrap()),
+            successor_group_id: GroupId::new(hex::decode(&p2).unwrap()),
+            old_group_epoch: EpochId(2),
+            new_ciphersuite: 0x0021,
+            authenticated_at: Timestamp(15),
+        })
+        .unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(20, "aa", &no_mentions)
+        .unwrap();
+
+    for ev in [
+        StoredAppEvent {
+            sender: "bob".to_owned(),
+            ..event(
+                &direct_chat,
+                "sys-direct",
+                MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+                50,
+                "bob added admin",
+                sys_tags.clone(),
+            )
+        },
+        StoredAppEvent {
+            sender: "bob".to_owned(),
+            ..event(
+                &named,
+                "sys-named",
+                MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+                60,
+                "bob added admin",
+                sys_tags.clone(),
+            )
+        },
+        StoredAppEvent {
+            sender: "bob".to_owned(),
+            ..event(
+                &p1,
+                "sys-p1",
+                MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
+                70,
+                "bob added admin",
+                sys_tags,
+            )
+        },
+        StoredAppEvent {
+            sender: "bob".to_owned(),
+            ..event(&p2, "chat-p2", CHAT, 80, "hello", Vec::new())
+        },
+    ] {
+        app.record_app_event(&ev).unwrap();
+    }
+    app.refresh_chat_list_rows("aa", &no_mentions).unwrap();
+
+    // Simulate a pre-fix database at `chat_list` v5 holding phantom unread rows
+    // produced by the old uncorrelated `account_groups` subquery.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE cache_schema_versions SET version = 5 WHERE cache = 'chat_list';
+             INSERT OR REPLACE INTO chat_list_unread_messages(
+                 group_id_hex, message_id_hex, mentions_local,
+                 timeline_order_class, timeline_order_primary, timeline_order_phase, timeline_order_at
+             ) VALUES
+                ('{direct_chat}', 'sys-direct', 0, 1, 3, 1, 50),
+                ('{p2}', 'sys-p1', 0, 1, 3, 1, 70);
+             UPDATE chat_list_rows
+             SET unread_count = 1, first_unread_message_id_hex = 'sys-direct'
+             WHERE group_id_hex = '{direct_chat}';
+             UPDATE chat_list_rows
+             SET unread_count = 2, first_unread_message_id_hex = 'sys-p1'
+             WHERE group_id_hex = '{p2}';"
+        ))
+        .unwrap();
+
+    app.install_caches(&context()).unwrap();
+    assert_eq!(installed_version(&store, CHAT_LIST.name), Some(6));
+
+    let direct_row = app.chat_list_row(&direct_chat).unwrap().unwrap();
+    assert_eq!(direct_row.unread_count, 0);
+    assert_eq!(direct_row.first_unread_message_id_hex, None);
+
+    let p2_row = app.chat_list_row(&p2).unwrap().unwrap();
+    assert_eq!(p2_row.unread_count, 1);
+    assert_eq!(
+        p2_row.first_unread_message_id_hex.as_deref(),
+        Some("chat-p2")
+    );
+
+    let named_row = app.chat_list_row(&named).unwrap().unwrap();
+    assert_eq!(named_row.unread_count, 1);
+    assert_eq!(
+        named_row.first_unread_message_id_hex.as_deref(),
+        Some("sys-named")
     );
 }

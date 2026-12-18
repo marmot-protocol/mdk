@@ -383,7 +383,9 @@ fn replay_query_work() {
             .unwrap();
         assert_eq!(remaining, count + 4);
 
-        measured(&store, "local deletion frontier", 450, || {
+        // Writing the deletion frontier also runs the once-per-transaction
+        // `app_chat_list_write_epoch` TEMP trigger (mdk#4517).
+        measured(&store, "local deletion frontier", 520, || {
             store.delete_local_group_data("cc").unwrap();
         });
         let frontier = store

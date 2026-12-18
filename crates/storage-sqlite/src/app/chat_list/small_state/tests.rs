@@ -754,7 +754,9 @@ fn reinit_lineage_excludes_superseded_hops_shifts_read_positions_and_remaps_inco
     let app = store.app_storage();
 
     record_lineage(&store, &g1, &g2, 4, 100);
-    store.stitch_all_pending_reinit_continuity(120).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(120, "", &|_, _| false)
+        .unwrap();
 
     deliver(&app, &g1, 1, 2, 100);
     deliver(&app, &g2, 2, 1, 200);
@@ -846,7 +848,9 @@ fn reinit_archived_pin_drops_pin_position_clears_observed_for_unarchive_and_noti
     save_groups(&store, &[(&g1, false), (&g2, true)]);
 
     record_lineage(&store, &g1, &g2, 1, 300);
-    store.stitch_all_pending_reinit_continuity(310).unwrap();
+    store
+        .stitch_all_pending_reinit_continuity(310, "", &|_, _| false)
+        .unwrap();
 
     // Archived head has no chat_pin_positions row and clears `observed` so winning Pin(true) waits
     // unobserved until unarchived without triggering a spurious Pin(false) broadcast.
@@ -917,7 +921,9 @@ fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_ac
         assert_eq!(g2_settings.muted_until_ms, None);
 
         record_lineage(&store, &g1, &g2, 3, 300);
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
+        store
+            .stitch_all_pending_reinit_continuity(310, "", &|_, _| false)
+            .unwrap();
 
         let head_settings = app.chat_notification_settings(&g2).unwrap();
         assert!(head_settings.muted);
@@ -959,7 +965,9 @@ fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_ac
         assert!(!app.chat_notification_settings(&g2).unwrap().muted);
 
         record_lineage(&store, &g1, &g2, 3, 300);
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
+        store
+            .stitch_all_pending_reinit_continuity(310, "", &|_, _| false)
+            .unwrap();
 
         assert!(!app.chat_notification_settings(&g2).unwrap().muted);
         let next = sync(&store, &[], &rule);
@@ -994,7 +1002,9 @@ fn reinit_conflicting_small_state_mute_and_pin_preserve_higher_version_winner_ac
         assert_eq!(pins(&store), vec![g2.clone()]);
 
         record_lineage(&store, &g1, &g2, 3, 300);
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
+        store
+            .stitch_all_pending_reinit_continuity(310, "", &|_, _| false)
+            .unwrap();
 
         assert!(pins(&store).is_empty());
         let next = sync(&store, &[], &rule);
@@ -1013,7 +1023,9 @@ fn reinit_predecessor_read_exports_and_syncs_across_two_stitched_stores_and_supe
     let g2 = "32".repeat(32);
     let stitch = |store: &SqliteAccountStorage| {
         record_lineage(store, &g1, &g2, 5, 300);
-        store.stitch_all_pending_reinit_continuity(310).unwrap();
+        store
+            .stitch_all_pending_reinit_continuity(310, "", &|_, _| false)
+            .unwrap();
     };
     let seed_messages = |store: &SqliteAccountStorage| {
         let app = store.app_storage();
