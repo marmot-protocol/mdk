@@ -6,8 +6,8 @@ forensic logging. Read this if you produce, validate, or analyze Marmot audit fi
 
 ## What this crate does
 
-- Owns the versioned JSONL schemas under [`schema/`](schema/) (v1–v5; new sessions record v5, historical v4 files remain
-  readable) and the Rust event kind catalog.
+- Owns the v5 JSONL schema under [`schema/`](schema/) (`audit-log-event.v5.schema.json`) and the Rust event kind
+  catalog.
 - Provides privacy-safe `JsonlRecorder` and `NoopRecorder` implementations. There is no full-data mode: rows carry
   hashed or truncated identifiers, digests, lengths, counts, and typed outcomes only.
 - Provides `SharedRecorder`, the cloneable handle through which the engine, the account runtime and the app record
@@ -31,8 +31,7 @@ implementation inventory.
 ## Opt-in v5 recording
 
 The `v5` module provides checked lifecycle, app, Welcome, and operational events, their strict schema
-(`schema/audit-log-event.v5.schema.json`), and contract fixtures. New opt-in app sessions write v5 JSONL into separate
-files; historical v4 files and their legacy upload contract remain separate.
+(`schema/audit-log-event.v5.schema.json`), and contract fixtures. Opt-in app sessions write v5 JSONL only.
 
 - `recording_session_started` identifies a writer session.
 - `recording_session_stopped` is present only after an observed graceful runtime shutdown. Disabling recording writes no

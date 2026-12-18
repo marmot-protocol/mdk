@@ -13,8 +13,6 @@
 //! search stay un-promoted so they can never become live per-author
 //! subscriptions (mdk#418).
 //!
-//! The synchronous [`MarmotApp::search_user_directory`] remains the offline
-//! path over already-cached follow edges; this module is the live one.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};

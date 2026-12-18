@@ -440,52 +440,6 @@ async fn strict_canary(family: &str, case_index: u64) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "real sockets and SQLCipher; run explicitly in release mode"]
-async fn public_send_leave_strict_canary() {
-    strict_canary(FAMILIES[0], 0).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "real sockets and SQLCipher; run explicitly in release mode"]
-async fn public_membership_reentry_strict_canary() {
-    strict_canary(FAMILIES[1], 0).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "real sockets and SQLCipher; run explicitly in release mode"]
-async fn public_offline_recovery_strict_canary() {
-    strict_canary(FAMILIES[2], 0).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "real sockets and SQLCipher; run explicitly in release mode"]
-async fn public_admin_handoff_strict_canary() {
-    strict_canary(PUBLIC_APP_ADMIN_HANDOFF_FAMILY, 0).await;
-    strict_canary(PUBLIC_APP_ADMIN_HANDOFF_FAMILY, 2).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "real sockets and SQLCipher; run explicitly in release mode"]
-async fn public_repeated_admin_handoff_strict_canary() {
-    // A second grant/revoke cycle must not reuse stale authorization from the
-    // first. Exercise both restart variants through the same strict app oracle.
-    strict_canary(PUBLIC_APP_ADMIN_HANDOFF_FAMILY, 1).await;
-    strict_canary(PUBLIC_APP_ADMIN_HANDOFF_FAMILY, 3).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "real sockets and SQLCipher; run explicitly in release mode"]
-async fn public_admin_churn_strict_canary() {
-    strict_canary(PUBLIC_APP_ADMIN_CHURN_FAMILY, 0).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "real sockets and SQLCipher; run explicitly in release mode"]
-async fn public_late_join_strict_canary() {
-    strict_canary(PUBLIC_APP_LATE_JOIN_FAMILY, 0).await;
-}
-
 #[test]
 fn public_backlog_catalog_pins_volume_membership_and_recovery_restart() {
     for index in 0..6 {
@@ -550,12 +504,6 @@ fn public_backlog_catalog_pins_volume_membership_and_recovery_restart() {
             ));
         }
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "64-message SQLCipher and real-relay recovery canary"]
-async fn public_backlog_recovery_strict_canary() {
-    strict_canary(PUBLIC_APP_BACKLOG_RECOVERY_FAMILY, 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

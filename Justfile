@@ -354,10 +354,6 @@ convergence-verification-ci:
 convergence-lane-policy:
     cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^lane_policy::/)'
 
-convergence-failure-corpus:
-    cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^failure_corpus::/)'
-    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^semantic_reduction::/)'
-
 # Run each post-fix regression through an independent exact selector. Nextest
 # exits nonzero when a selector matches no tests, so renames and deletions fail
 # closed instead of silently reporting a zero-test success.
@@ -372,7 +368,8 @@ focused-convergence-regressions:
 
 # Capability-level entry points used by the scheduled workflows. PR checks
 # remain split into separately named steps for useful failure attribution.
-convergence-nightly-lane: convergence-lane-policy convergence-failure-corpus simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
+convergence-nightly-lane: convergence-lane-policy simulator-full simulator-fast-maintenance simulator-pq-auto-upgrade adversarial-reliability-ci convergence-verification-ci
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^semantic_reduction::/)'
     cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked
     cargo nextest run -p convergence-campaign-runner --locked
 
@@ -653,8 +650,7 @@ campaign-toolchain-gate:
 test-convergence-policy-pin:
     bash scripts/test_convergence_policy_pin.sh
 
-# Check that `cgka-engine` still compiles cleanly without default features
-# (classical-only build with `pq-ciphersuites-experimental` disabled).
+# Check that `cgka-engine` still compiles cleanly without optional features.
 check-engine-no-default-features:
     cargo check -p cgka-engine --no-default-features --all-targets --locked
 

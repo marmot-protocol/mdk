@@ -197,11 +197,7 @@ def check_manifests(root: Path) -> list[str]:
         ),
         *_manifest_problems(
             root, "crates/marmot-markdown", ("dependencies", "build-dependencies"), "markdown-deps",
-            lambda dep: None if dep == "marmot-markdown-ast" else "is outside the parser's allowlist",
-        ),
-        *_manifest_problems(
-            root, "crates/marmot-markdown-ast", ("dependencies", "build-dependencies"), "markdown-deps",
-            lambda dep: None if dep == "serde" else "is outside the AST's allowlist",
+            lambda dep: None if dep == "serde" else "is outside the parser's allowlist",
         ),
     ]
 

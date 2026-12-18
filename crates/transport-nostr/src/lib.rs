@@ -26,9 +26,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{timeout, timeout_at};
 use transport_nostr_adapter::NotificationUpdate;
 use transport_nostr_adapter::{
-    AccountSubscriptionEose, AccountSubscriptionInput, NostrAcquisitionCancellation,
-    NostrAcquisitionError, NostrAcquisitionRequest, NostrAcquisitionResult,
-    NostrEventPublishRequest, NostrNotificationLoss, NostrNotificationLossBounds,
+    AccountSubscriptionEose, AccountSubscriptionInput, NostrEventPublishRequest,
+    NostrNotificationLoss, NostrNotificationLossBounds, NostrNotificationLossError,
     NostrNotificationLossFloor, NostrPublishBatch, NostrPublishOutcome, NostrRelayClient,
     NostrRelayNotificationSource, NostrSdkNotification, NostrSdkRelayClient, NostrSdkRelayHealth,
     NostrSubscribeReport, NostrSubscription, NostrTransportAdapter, RelayConnection,
@@ -364,26 +363,22 @@ impl NostrRelayClient for ManagedSdkPublishClient {
             .await
     }
 
-    async fn acquire_history(
-        &self,
-        request: NostrAcquisitionRequest,
-        cancellation: NostrAcquisitionCancellation,
-    ) -> Result<NostrAcquisitionResult, NostrAcquisitionError> {
-        self.inner.acquire_history(request, cancellation).await
-    }
-
     fn notification_loss(
         &self,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
         self.inner.notification_loss()
     }
 
     async fn notification_loss_for_account(
         &self,
         account_id: &MemberId,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
         self.inner.notification_loss_for_account(account_id).await
     }
 
@@ -406,30 +401,6 @@ impl NostrRelayClient for ManagedSdkPublishClient {
         subscription: NostrSubscription,
     ) -> Result<(), TransportAdapterError> {
         self.inner.unsubscribe(subscription).await
-    }
-
-    fn supports_scoped_subscriptions(&self) -> bool {
-        self.inner.supports_scoped_subscriptions()
-    }
-
-    async fn subscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        subscription_id: String,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner
-            .subscribe_scoped(subscription, subscription_id)
-            .await
-    }
-
-    async fn unsubscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        subscription_id: String,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner
-            .unsubscribe_scoped(subscription, subscription_id)
-            .await
     }
 
     async fn unsubscribe_account(
@@ -1495,36 +1466,6 @@ impl AccountDeliveryOverflowState {
         Self::snapshot(&state)
     }
 
-    fn start_recovery(&self, durable_marker_token: u64) -> AccountDeliveryOverflow {
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A durable marker can outlive the process-local route that detected
-        // it. Recreate a synthetic pending generation on reopen so completion
-        // still has a compare-and-clear guard against new local overflow.
-        if !state.pending {
-            state.generation = state.generation.saturating_add(1);
-            state.pending = true;
-            Self::reset_dropped(&mut state);
-            // The resolved generation's lags must not charge this one's floor.
-            Self::reset_notification_loss(&mut state);
-            state.queue_depth = 0;
-            state.started_at = Some(Instant::now());
-            // This path exists only because the durable database marker was
-            // loaded after a restart; the process-local generation is already
-            // covered before its first recovery subscription is issued.
-            state.marker_token = durable_marker_token;
-            state.marker_adopted = true;
-            state.marker_durable = true;
-            state.marker_closed = false;
-        }
-        state.recovery_in_progress = true;
-        state.recovery_started_at = Some(Instant::now());
-        RelayNotificationForwarderHealth::increment(&self.metrics.recovery_attempts, 1);
-        Self::snapshot(&state)
-    }
-
     fn restore_recovery_guard(&self, durable_marker_token: u64) {
         let mut state = self
             .inner
@@ -1584,55 +1525,12 @@ impl AccountDeliveryOverflowState {
         None
     }
 
-    /// Clear the generation the account owner retired as "history may be
-    /// incomplete", under the same exact-generation guard as `finish_recovery`.
-    /// It is not a recovery success: no success is counted, and an attempt
-    /// still in flight records its own failure when it ends. Returns true when
-    /// no generation is pending any more.
-    fn retire_recovery(&self, observed: Option<AccountDeliveryOverflow>) -> bool {
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !state.pending {
-            return true;
-        }
-        if !observed.is_some_and(|observed| Self::settles(&state, &observed)) {
-            return false;
-        }
-        state.pending = false;
-        state.marker_durable = false;
-        state.marker_closed = false;
-        state.started_at = None;
-        true
-    }
-
     fn pending_generation(&self) -> Option<AccountDeliveryOverflow> {
         let state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.pending.then(|| Self::snapshot(&state))
-    }
-
-    fn record_recovery_success(&self, elapsed_ms: u64) {
-        RelayNotificationForwarderHealth::increment(&self.metrics.recovery_successes, 1);
-        RelayNotificationForwarderHealth::increment(&self.metrics.recovery_elapsed_ms, elapsed_ms);
-    }
-
-    fn fail_recovery(&self) {
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.recovery_in_progress = false;
-        let elapsed_ms = state
-            .recovery_started_at
-            .take()
-            .map(|started| started.elapsed().as_millis() as u64)
-            .unwrap_or_default();
-        RelayNotificationForwarderHealth::increment(&self.metrics.recovery_failures, 1);
-        RelayNotificationForwarderHealth::increment(&self.metrics.recovery_elapsed_ms, elapsed_ms);
     }
 
     fn blocks_ordinary_eose(&self) -> bool {
@@ -2117,29 +2015,6 @@ impl MarmotRelayPlane {
         self.inner
             .relay_safety
             .sanitize_endpoints(endpoints, context)
-    }
-
-    /// Check the production relay dial policy before a history request may
-    /// register an endpoint absent from this account's current SDK pool.
-    pub async fn acquire_history(
-        &self,
-        request: NostrAcquisitionRequest,
-        cancellation: NostrAcquisitionCancellation,
-    ) -> Result<NostrAcquisitionResult, NostrAcquisitionError> {
-        request.validate()?;
-        let checked = self
-            .inner
-            .relay_safety
-            .sanitize_endpoints(request.endpoints.clone(), "history acquisition")
-            .map_err(|_| NostrAcquisitionError::InvalidRequest)?;
-        if checked.len() != request.endpoints.len() {
-            return Err(NostrAcquisitionError::InvalidRequest);
-        }
-        self.inner
-            .transport
-            .adapter
-            .acquire_history(request, cancellation)
-            .await
     }
 
     /// Classify caller-owned relay URLs under the exact policy used at every
@@ -4579,91 +4454,6 @@ impl MarmotRelayPlaneAccountAdapter {
             .await
     }
 
-    /// Install a group's post-join maintenance REQ, floored at `since` so a
-    /// notification lag while it is live stays bounded. `None` requests the
-    /// group's full history.
-    #[doc(hidden)]
-    pub async fn install_group_maintenance_subscription(
-        &self,
-        group: TransportGroupSubscription,
-        recovery_attempt: u64,
-        since: Option<Timestamp>,
-    ) -> Result<String, TransportAdapterError> {
-        let sync = self
-            .relay_plane
-            .inner
-            .relay_safety
-            .sanitize_group_sync(TransportGroupSync {
-                account_id: self.account_id.clone(),
-                group_subscriptions: vec![group],
-                since: None,
-            })
-            .map_err(TransportAdapterError::Subscription)?;
-        let group = sync.group_subscriptions.into_iter().next().ok_or_else(|| {
-            TransportAdapterError::Subscription(
-                "maintenance group subscription was empty".to_owned(),
-            )
-        })?;
-        self.relay_plane
-            .inner
-            .transport
-            .adapter
-            .install_group_maintenance_recovery_subscription(
-                &self.account_id,
-                &group,
-                recovery_attempt,
-                since,
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn group_maintenance_any_eose(&self, subscription_id: &str) -> Option<bool> {
-        self.relay_plane
-            .inner
-            .transport
-            .adapter
-            .subscription_any_eose(subscription_id)
-            .await
-    }
-
-    /// Whether everything the post-join maintenance session delivered so far
-    /// has been ingested. See [`NostrTransportAdapter::subscription_placed`].
-    #[doc(hidden)]
-    pub async fn group_maintenance_placed(&self, subscription_id: &str) -> Option<bool> {
-        self.relay_plane
-            .inner
-            .transport
-            .adapter
-            .subscription_placed(subscription_id)
-            .await
-    }
-
-    /// Operational capability identity only; SDK presence proves neither
-    /// endpoint availability nor exhaustive historical coverage.
-    #[doc(hidden)]
-    pub fn recovery_comparison_capability_key(&self) -> &'static [u8] {
-        if self.relay_plane.inner.transport.sdk_relay_client.is_some() {
-            b"sdk-bounded-comparison-v1"
-        } else {
-            b"no-sdk-reconciliation-v1"
-        }
-    }
-
-    #[doc(hidden)]
-    pub async fn group_maintenance_endpoint_eose(
-        &self,
-        subscription_id: &str,
-        endpoint: &TransportEndpoint,
-    ) -> Option<bool> {
-        self.relay_plane
-            .inner
-            .transport
-            .adapter
-            .subscription_endpoint_eose(subscription_id, endpoint)
-            .await
-    }
-
     /// End-of-stored-events progress across this account activation's frozen
     /// endpoint coverage snapshot.
     ///
@@ -5082,16 +4872,6 @@ impl MarmotRelayPlaneAccountAdapter {
             .notification_losses
     }
 
-    /// Begin (or resume after process restart) the recovery job required by a
-    /// durable account-delivery loss marker.
-    #[doc(hidden)]
-    pub fn start_delivery_overflow_recovery(
-        &self,
-        durable_marker_token: u64,
-    ) -> AccountDeliveryOverflow {
-        self.delivery_overflow.start_recovery(durable_marker_token)
-    }
-
     /// Resolve only the exact overflow prefix the replay started against. A
     /// newer omitted delivery keeps the generation pending and forces another
     /// unfloored attempt.
@@ -5109,41 +4889,10 @@ impl MarmotRelayPlaneAccountAdapter {
             .restore_recovery_guard(durable_marker_token);
     }
 
-    #[doc(hidden)]
-    pub fn record_delivery_overflow_recovery_success(&self, elapsed_ms: u64) {
-        self.delivery_overflow.record_recovery_success(elapsed_ms);
-    }
-
     /// The pending loss generation, including one a recovery attempt holds.
     #[doc(hidden)]
     pub fn pending_delivery_overflow_generation(&self) -> Option<AccountDeliveryOverflow> {
         self.delivery_overflow.pending_generation()
-    }
-
-    /// Release the cursor fence for loss the account owner retired, only if
-    /// `observed` is still exactly the pending generation. Never counts a
-    /// recovery success. Returns true when no plane loss remains pending.
-    #[doc(hidden)]
-    pub fn retire_delivery_overflow(&self, observed: Option<AccountDeliveryOverflow>) -> bool {
-        self.delivery_overflow.retire_recovery(observed)
-    }
-
-    #[doc(hidden)]
-    pub fn fail_delivery_overflow_recovery(&self) {
-        self.delivery_overflow.fail_recovery();
-    }
-
-    #[doc(hidden)]
-    pub async fn remove_group_maintenance_subscription(
-        &self,
-        subscription_id: &str,
-    ) -> Result<(), TransportAdapterError> {
-        self.relay_plane
-            .inner
-            .transport
-            .adapter
-            .remove_group_maintenance_recovery_subscription(&self.account_id, subscription_id)
-            .await
     }
 }
 

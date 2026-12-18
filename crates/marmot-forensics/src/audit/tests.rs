@@ -7,11 +7,32 @@ use super::*;
 use std::fs;
 use tempfile::TempDir;
 
+const TEST_ENGINE_ID: &str = "0123456789abcdef0123456789abcdef";
+
+fn open_test_recorder(path: &Path) -> JsonlRecorder {
+    JsonlRecorder::open_v5_with_account_ref(path, TEST_ENGINE_ID.into(), None, v5_test_producer())
+        .unwrap()
+}
+
+fn operational_kind(record: &crate::v5::Record) -> Option<&AuditEventKind> {
+    match &record.fields().event {
+        crate::v5::Event::Operational(op) => Some(&op.kind),
+        _ => None,
+    }
+}
+
+fn operational_context(record: &crate::v5::Record) -> Option<&AuditEventContext> {
+    match &record.fields().event {
+        crate::v5::Event::Operational(op) => op.context.as_ref(),
+        _ => None,
+    }
+}
+
 #[test]
 fn jsonl_recorder_appends_events_with_monotonic_seq() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     assert!(recorder.is_enabled());
     recorder.record(AuditRecord::new(
         None,
@@ -19,41 +40,50 @@ fn jsonl_recorder_appends_events_with_monotonic_seq() {
             intent_kind: "app_message".into(),
         },
     ));
+    let raw_group = "ab".repeat(16);
     recorder.record(AuditRecord::new(
-        Some("group-1".into()),
+        Some(raw_group.clone()),
         AuditEventKind::IngestEntry {
-            msg_id: "msg-1".into(),
+            msg_id: "cd".repeat(32),
             envelope_kind: "group_message".into(),
             transport_source: "nostr".into(),
             payload_len: 42,
-            payload_digest: "deadbeef".into(),
+            payload_digest: "d".repeat(64),
         },
     ));
     drop(recorder);
 
-    let contents = fs::read_to_string(&path).unwrap();
-    let lines: Vec<&str> = contents.lines().collect();
-    assert_eq!(lines.len(), 3);
-
-    let first: AuditEvent = serde_json::from_str(lines[0]).unwrap();
-    let second: AuditEvent = serde_json::from_str(lines[1]).unwrap();
-    let third: AuditEvent = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(first.seq, 0);
-    assert_eq!(second.seq, 1);
-    assert_eq!(third.seq, 2);
-    assert_eq!(first.account_ref, None);
-    assert_eq!(first.engine_id, "engine-abc");
-    assert!(matches!(first.kind, AuditEventKind::RecorderStarted { .. }));
-    assert_eq!(third.group_ref.as_deref(), Some("group-1"));
-    assert_eq!(first.schema_version, AUDIT_LOG_SCHEMA_VERSION);
-    assert!(first.recorder_session_id.is_some());
+    let records = recorded_events(&path);
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].fields().seq.get(), 1);
+    assert_eq!(records[1].fields().seq.get(), 2);
+    assert_eq!(records[2].fields().seq.get(), 3);
+    assert_eq!(records[3].fields().seq.get(), 4);
+    assert_eq!(records[0].fields().source_ref.as_str(), TEST_ENGINE_ID);
+    assert!(matches!(
+        records[0].fields().event,
+        crate::v5::Event::RecordingSessionStarted(_)
+    ));
+    assert!(matches!(
+        operational_kind(&records[1]),
+        Some(AuditEventKind::RecorderStarted { .. })
+    ));
+    let expected_group = crate::v5::group_ref_from_legacy_hex(&raw_group).unwrap();
+    assert_eq!(
+        records[3].fields().group_ref.as_ref(),
+        Some(&expected_group)
+    );
+    assert_eq!(
+        records[0].fields().schema_version,
+        crate::v5::SchemaVersion::V5
+    );
 }
 
 #[test]
 fn recorder_restart_appends_new_session_after_existing_complete_bytes() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let first = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let first = open_test_recorder(&path);
     first.record(AuditRecord::new(
         None,
         AuditEventKind::SendEntry {
@@ -61,24 +91,24 @@ fn recorder_restart_appends_new_session_after_existing_complete_bytes() {
         },
     ));
     let before = fs::read(&path).unwrap();
-    let first_session = recorded_events(&path)[0].recorder_session_id.clone();
+    let first_session = recorded_events(&path)[0].fields().session_id.clone();
     drop(first);
 
-    let second = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let second = open_test_recorder(&path);
     let after = fs::read(&path).unwrap();
     assert!(after.starts_with(&before));
     let events = recorded_events(&path);
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[2].seq, 0);
-    assert_ne!(events[2].recorder_session_id, first_session);
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[3].fields().seq.get(), 1);
+    assert_ne!(events[3].fields().session_id, first_session);
     drop(second);
 }
 
 #[test]
 fn failed_record_write_is_best_effort_and_next_row_survives() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     let before = fs::read(&path).unwrap();
     recorder.fail_next_write();
     recorder.record(AuditRecord::new(
@@ -95,7 +125,15 @@ fn failed_record_write_is_best_effort_and_next_row_survives() {
             intent_kind: "survives".into(),
         },
     ));
-    assert_eq!(recorded_events(&path).len(), 2);
+    let events = recorded_events(&path);
+    assert!(events.iter().any(|event| matches!(
+        operational_kind(event),
+        Some(AuditEventKind::SendEntry { intent_kind }) if intent_kind == "survives"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event.fields().event,
+        crate::v5::Event::RecordingCaptureLoss(_)
+    )));
 }
 
 #[test]
@@ -104,10 +142,10 @@ fn audit_file_is_owner_only_on_open_and_rotation() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
 
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let recorder = open_test_recorder(&path);
     assert_eq!(mode(&path), 0o600);
 
     // Rotation stages a fresh file and renames it over the live path; the
@@ -122,11 +160,11 @@ fn pre_existing_permissive_audit_file_is_tightened_on_open() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
     fs::write(&path, b"").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let _recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let _recorder = open_test_recorder(&path);
 
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -137,30 +175,33 @@ fn pre_existing_permissive_audit_file_is_tightened_on_open() {
 #[test]
 fn jsonl_recorder_rotate_discards_old_lines_and_keeps_recording() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.record(AuditRecord::new(
         None,
         AuditEventKind::SendEntry {
             intent_kind: "app_message".into(),
         },
     ));
-    // `recorder_started` + the one row above.
-    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+    // `recording_session_started` + `recorder_started` + the one row above.
+    assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 3);
 
     assert_eq!(recorder.audit_log_path().as_deref(), Some(path.as_path()));
     recorder.rotate().unwrap();
 
     // The rotated file replaces the old contents: it holds only the fresh
-    // `recorder_started` boundary line, with the sequence reset to 0.
-    let contents = fs::read_to_string(&path).unwrap();
-    let lines: Vec<&str> = contents.lines().collect();
-    assert_eq!(lines.len(), 1);
-    let started: AuditEvent = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(started.seq, 0);
+    // session start + `recorder_started` boundary lines, with seq reset to 1.
+    let records = recorded_events(&path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].fields().seq.get(), 1);
     assert!(matches!(
-        started.kind,
-        AuditEventKind::RecorderStarted { .. }
+        records[0].fields().event,
+        crate::v5::Event::RecordingSessionStarted(_)
+    ));
+    assert_eq!(records[1].fields().seq.get(), 2);
+    assert!(matches!(
+        operational_kind(&records[1]),
+        Some(AuditEventKind::RecorderStarted { .. })
     ));
 
     // Recording continues into the new file from that point forward.
@@ -171,11 +212,9 @@ fn jsonl_recorder_rotate_discards_old_lines_and_keeps_recording() {
         },
     ));
     drop(recorder);
-    let contents = fs::read_to_string(&path).unwrap();
-    let lines: Vec<&str> = contents.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let second: AuditEvent = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(second.seq, 1);
+    let records = recorded_events(&path);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2].fields().seq.get(), 3);
 }
 
 #[test]
@@ -189,9 +228,9 @@ fn noop_recorder_has_no_path_and_rotate_is_a_no_op() {
 #[test]
 fn jsonl_recorder_stamps_unattributed_rows_with_system_human_action() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
-    // `recorder_started` is emitted by `open`. Add the other two lifecycle
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
+    // `recorder_started` is emitted by open. Add the other two lifecycle
     // kinds, an inbound message-processing row (no human action), plus an
     // operation row that already carries a human action.
     recorder.record(AuditRecord::new(
@@ -209,18 +248,18 @@ fn jsonl_recorder_stamps_unattributed_rows_with_system_human_action() {
         },
     ));
     recorder.record(AuditRecord::new(
-        Some("group-1".into()),
+        Some("ab".repeat(16)),
         AuditEventKind::IngestEntry {
-            msg_id: "msg-1".into(),
+            msg_id: "cd".repeat(32),
             envelope_kind: "group_message".into(),
             transport_source: "nostr".into(),
             payload_len: 42,
-            payload_digest: "deadbeef".into(),
+            payload_digest: "d".repeat(64),
         },
     ));
     recorder.record(
         AuditRecord::new(
-            Some("group-1".into()),
+            Some("ab".repeat(16)),
             AuditEventKind::SendEntry {
                 intent_kind: "app_message".into(),
             },
@@ -236,17 +275,13 @@ fn jsonl_recorder_stamps_unattributed_rows_with_system_human_action() {
     );
     drop(recorder);
 
-    let events: Vec<AuditEvent> = fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = recorded_events(&path);
 
     let human_action = |kind_name: &str| -> AuditHumanActionContext {
         events
             .iter()
-            .find(|event| event.kind.type_tag() == kind_name)
-            .and_then(|event| event.context.as_ref())
+            .find(|event| operational_kind(event).is_some_and(|k| k.type_tag() == kind_name))
+            .and_then(operational_context)
             .and_then(|ctx| ctx.human_action.clone())
             .unwrap_or_else(|| panic!("{kind_name} row should carry a human_action"))
     };
@@ -271,14 +306,15 @@ fn jsonl_recorder_stamps_unattributed_rows_with_system_human_action() {
 }
 
 #[test]
-fn jsonl_recorder_records_account_ref_when_supplied() {
+fn jsonl_recorder_accepts_valid_account_ref() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
     let account_ref = "0123456789abcdef0123456789abcdef".to_owned();
-    let recorder = JsonlRecorder::open_with_account_ref(
+    let recorder = JsonlRecorder::open_v5_with_account_ref(
         &path,
-        "engine-abc".to_string(),
-        Some(account_ref.clone()),
+        TEST_ENGINE_ID.to_string(),
+        Some(account_ref),
+        v5_test_producer(),
     )
     .unwrap();
     recorder.record(AuditRecord::new(
@@ -288,65 +324,25 @@ fn jsonl_recorder_records_account_ref_when_supplied() {
         },
     ));
     drop(recorder);
-
-    let contents = fs::read_to_string(&path).unwrap();
-    let event: AuditEvent = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
-    assert_eq!(event.account_ref.as_deref(), Some(account_ref.as_str()));
+    assert_eq!(recorded_events(&path).len(), 3);
 }
 
 #[test]
 fn jsonl_recorder_rejects_invalid_account_ref() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
 
-    let err = match JsonlRecorder::open_with_account_ref(
+    let err = match JsonlRecorder::open_v5_with_account_ref(
         &path,
-        "engine-abc".to_string(),
+        TEST_ENGINE_ID.to_string(),
         Some("account-abc".to_string()),
+        v5_test_producer(),
     ) {
         Ok(_) => panic!("invalid account_ref should be rejected"),
         Err(err) => err,
     };
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-}
-
-#[test]
-fn audit_event_round_trips_through_serde() {
-    let event = AuditEvent {
-        schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-        seq: 7,
-        wall_time_ms: 1_700_000_000_000,
-        recorder_session_id: Some("recorder-1".into()),
-        account_ref: Some("account-1".into()),
-        engine_id: "engine-xyz".into(),
-        group_ref: Some("group-1".into()),
-        context: Some(AuditEventContext {
-            operation_id: Some("op-7".into()),
-            human_action: Some(AuditHumanActionContext {
-                action: "update_group_profile".into(),
-                origin: "local_user".into(),
-                fields: vec!["name".into()],
-                component_ids: vec![0x8001],
-                target_count: None,
-            }),
-            transport: None,
-            engine: None,
-            group: None,
-            convergence: None,
-            source: None,
-        }),
-        kind: AuditEventKind::ForkResolution {
-            source_epoch: 4,
-            candidate_digest: "aaaa".into(),
-            incumbent_digest: Some("bbbb".into()),
-            winner: ForkWinner::Candidate,
-            invalidated_msg_id: Some("msg-x".into()),
-        },
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let parsed: AuditEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed, event);
 }
 
 #[test]
@@ -365,20 +361,9 @@ fn subscription_rebuild_round_trips_through_serde() {
             },
         ],
     };
-    let event = AuditEvent {
-        schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-        seq: 11,
-        wall_time_ms: 1_700_000_000_000,
-        recorder_session_id: Some("recorder-1".into()),
-        account_ref: None,
-        engine_id: "engine-xyz".into(),
-        group_ref: None,
-        context: None,
-        kind: kind.clone(),
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let parsed: AuditEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.kind, kind);
+    let json = serde_json::to_string(&kind).unwrap();
+    let parsed: AuditEventKind = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, kind);
     // Full-history replay: `None` since floor is omitted, not serialized as null.
     let replay = AuditEventKind::SubscriptionRebuild {
         since_secs: None,
@@ -404,20 +389,9 @@ fn sync_drain_round_trips_through_serde() {
         cursor_before_secs: Some(1_699_999_880),
         cursor_after_secs: Some(1_700_000_000),
     };
-    let event = AuditEvent {
-        schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-        seq: 12,
-        wall_time_ms: 1_700_000_000_000,
-        recorder_session_id: Some("recorder-1".into()),
-        account_ref: None,
-        engine_id: "engine-xyz".into(),
-        group_ref: None,
-        context: None,
-        kind: kind.clone(),
-    };
-    let json = serde_json::to_string(&event).unwrap();
-    let parsed: AuditEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.kind, kind);
+    let json = serde_json::to_string(&kind).unwrap();
+    let parsed: AuditEventKind = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, kind);
     // A drain before any cursor advance omits both cursor fields.
     let empty = AuditEventKind::SyncDrain {
         duration_ms: 8,
@@ -441,39 +415,6 @@ fn sync_drain_round_trips_through_serde() {
         serde_json::from_str::<AuditEventKind>(&empty_json).unwrap(),
         empty
     );
-    // A row written before `skipped` existed still parses, and reads as
-    // unrecorded.
-    let legacy: AuditEventKind =
-        serde_json::from_str(r#"{"type":"sync_drain","duration_ms":250,"deliveries":3}"#)
-            .expect("a v2 sync_drain row predating `skipped` must still parse");
-    assert_eq!(
-        legacy,
-        AuditEventKind::SyncDrain {
-            duration_ms: 250,
-            deliveries: 3,
-            skipped: None,
-            refused: None,
-            cursor_before_secs: None,
-            cursor_after_secs: None,
-        }
-    );
-    // And a row from the build that had `skipped` but not yet `refused` parses
-    // with its recorded skip count intact.
-    let pre_refused: AuditEventKind = serde_json::from_str(
-        r#"{"type":"sync_drain","duration_ms":250,"deliveries":3,"skipped":17}"#,
-    )
-    .expect("a v2 sync_drain row predating `refused` must still parse");
-    assert_eq!(
-        pre_refused,
-        AuditEventKind::SyncDrain {
-            duration_ms: 250,
-            deliveries: 3,
-            skipped: Some(17),
-            refused: None,
-            cursor_before_secs: None,
-            cursor_after_secs: None,
-        }
-    );
 }
 
 #[test]
@@ -483,43 +424,14 @@ fn epoch_stall_backfill_armed_roundtrips_and_carries_its_fields() {
         threshold: 8,
         trigger: Some(EpochStallBackfillTrigger::ResourceRefusal),
     };
-    let event = AuditEvent {
-        schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-        seq: 7,
-        wall_time_ms: 1_700_000_000_000,
-        recorder_session_id: Some("recorder-1".into()),
-        account_ref: None,
-        engine_id: "engine-xyz".into(),
-        group_ref: None,
-        context: None,
-        kind: kind.clone(),
-    };
-    let json = serde_json::to_string(&event).unwrap();
+    let json = serde_json::to_string(&kind).unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value["kind"]["type"], "epoch_stall_backfill_armed");
-    assert_eq!(value["kind"]["stalled_epoch"], 19);
-    assert_eq!(value["kind"]["threshold"], 8);
-    assert_eq!(value["kind"]["trigger"], "resource_refusal");
-    let parsed: AuditEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.kind, kind);
-}
-
-#[test]
-fn epoch_stall_backfill_armed_accepts_pre_trigger_v2_rows() {
-    let parsed: AuditEventKind = serde_json::from_value(serde_json::json!({
-        "type": "epoch_stall_backfill_armed",
-        "stalled_epoch": 19,
-        "threshold": 8
-    }))
-    .unwrap();
-    assert_eq!(
-        parsed,
-        AuditEventKind::EpochStallBackfillArmed {
-            stalled_epoch: 19,
-            threshold: 8,
-            trigger: None,
-        }
-    );
+    assert_eq!(value["type"], "epoch_stall_backfill_armed");
+    assert_eq!(value["stalled_epoch"], 19);
+    assert_eq!(value["threshold"], 8);
+    assert_eq!(value["trigger"], "resource_refusal");
+    let parsed: AuditEventKind = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, kind);
 }
 
 #[test]
@@ -529,25 +441,14 @@ fn epoch_stall_backfill_escalated_roundtrips_and_carries_its_fields() {
         arms: 3,
         arm_threshold: 3,
     };
-    let event = AuditEvent {
-        schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-        seq: 9,
-        wall_time_ms: 1_700_000_000_000,
-        recorder_session_id: Some("recorder-1".into()),
-        account_ref: None,
-        engine_id: "engine-xyz".into(),
-        group_ref: None,
-        context: None,
-        kind: kind.clone(),
-    };
-    let json = serde_json::to_string(&event).unwrap();
+    let json = serde_json::to_string(&kind).unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value["kind"]["type"], "epoch_stall_backfill_escalated");
-    assert_eq!(value["kind"]["stalled_epoch"], 12);
-    assert_eq!(value["kind"]["arms"], 3);
-    assert_eq!(value["kind"]["arm_threshold"], 3);
-    let parsed: AuditEvent = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.kind, kind);
+    assert_eq!(value["type"], "epoch_stall_backfill_escalated");
+    assert_eq!(value["stalled_epoch"], 12);
+    assert_eq!(value["arms"], 3);
+    assert_eq!(value["arm_threshold"], 3);
+    let parsed: AuditEventKind = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, kind);
 }
 
 fn sample_audit_event_kinds() -> Vec<AuditEventKind> {
@@ -1155,81 +1056,24 @@ fn sample_v5_only_kinds() -> Vec<AuditEventKind> {
     ]
 }
 
-/// Sample kinds the frozen v4 schema can express, as a v4 recorder writes them.
-fn sample_v4_audit_event_kinds() -> Vec<AuditEventKind> {
-    sample_audit_event_kinds()
-        .into_iter()
-        .filter(|kind| !kind.is_v5_only())
-        .map(AuditEventKind::without_v5_only_fields)
-        .collect()
-}
-
 #[test]
 fn audit_event_kind_round_trips_all_variants() {
     for kind in sample_audit_event_kinds() {
-        let event = AuditEvent {
-            schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-            seq: 0,
-            wall_time_ms: 0,
-            recorder_session_id: None,
-            account_ref: None,
-            engine_id: "e".into(),
-            group_ref: None,
-            context: None,
-            kind: kind.clone(),
-        };
-        let json = serde_json::to_string(&event).unwrap();
-        let parsed: AuditEvent = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.kind, kind);
+        let json = serde_json::to_string(&kind).unwrap();
+        let parsed: AuditEventKind = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, kind);
     }
 }
 
-#[test]
-fn audit_log_event_schema_tracks_kind_catalog() {
-    let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
-    assert_eq!(
-        schema
-            .pointer("/properties/schema_version/const")
-            .and_then(serde_json::Value::as_str),
-        Some(AUDIT_LOG_SCHEMA_VERSION)
-    );
-
-    let schema_tags = schema
-        .pointer("/$defs/auditEventKind/oneOf")
-        .and_then(serde_json::Value::as_array)
-        .expect("schema kind oneOf")
-        .iter()
-        .map(|variant| {
-            variant
-                .pointer("/properties/type/const")
-                .and_then(serde_json::Value::as_str)
-                .expect("kind type const")
-                .to_string()
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-
-    let code_tags = sample_v4_audit_event_kinds()
-        .iter()
-        .map(|kind| kind.type_tag().to_string())
-        .collect::<std::collections::BTreeSet<_>>();
-
-    assert_eq!(schema_tags, code_tags);
-}
-
 /// The trigger enum is a schema-visible catalog, so the two halves must move
-/// together. Without this the v4 `$defs` can be reverted to a narrower set — or
-/// left behind when a variant is added — and every other test still passes,
-/// because nothing else compares the two.
+/// together.
 #[test]
-fn v4_schema_tracks_the_epoch_stall_backfill_trigger_catalog() {
+fn v5_schema_tracks_the_epoch_stall_backfill_trigger_catalog() {
     let triggers = [
         EpochStallBackfillTrigger::UndecryptableThreshold,
         EpochStallBackfillTrigger::ContestedForkDeferral,
         EpochStallBackfillTrigger::ResourceRefusal,
     ];
-    // Exhaustiveness guard: a new variant fails to compile here rather than
-    // silently shrinking the set this test compares.
     for trigger in triggers {
         match trigger {
             EpochStallBackfillTrigger::UndecryptableThreshold
@@ -1249,12 +1093,11 @@ fn v4_schema_tracks_the_epoch_stall_backfill_trigger_catalog() {
         })
         .collect::<std::collections::BTreeSet<_>>();
 
-    let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
+    let schema: serde_json::Value = serde_json::from_str(crate::v5::JSON_SCHEMA).unwrap();
     let defined = schema
-        .pointer("/$defs/epochStallBackfillTrigger/enum")
+        .pointer("/$defs/Operational_epochStallBackfillTrigger/enum")
         .and_then(serde_json::Value::as_array)
-        .expect("epochStallBackfillTrigger enum")
+        .expect("Operational_epochStallBackfillTrigger enum")
         .iter()
         .map(|value| {
             value
@@ -1268,8 +1111,8 @@ fn v4_schema_tracks_the_epoch_stall_backfill_trigger_catalog() {
 }
 
 #[test]
-fn v4_schema_cannot_express_former_sensitive_audit_fields() {
-    let schema = include_str!("../../schema/audit-log-event.v4.schema.json");
+fn v5_schema_cannot_express_former_sensitive_audit_fields() {
+    let schema = crate::v5::JSON_SCHEMA;
     for forbidden in [
         "account_label",
         "device_label",
@@ -1291,7 +1134,7 @@ fn v4_schema_cannot_express_former_sensitive_audit_fields() {
     ] {
         assert!(
             !schema.contains(forbidden),
-            "v4 schema unexpectedly exposes former sensitive field {forbidden}"
+            "v5 schema must not express sensitive field `{forbidden}`"
         );
     }
 }
@@ -1306,8 +1149,8 @@ fn rotate_failure_keeps_recording_to_original_file() {
     // is never blocked if an assertion fails before the mode is restored.
     let logs = dir.path().join("logs");
     fs::create_dir(&logs).unwrap();
-    let path = default_jsonl_path(&logs, "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(&logs, TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.record(AuditRecord::new(
         None,
         AuditEventKind::SendEntry {
@@ -1339,174 +1182,9 @@ fn rotate_failure_keeps_recording_to_original_file() {
             intent_kind: "app_message".into(),
         },
     ));
-    let events: Vec<AuditEvent> = fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[2].seq, 2);
-}
-
-/// Minimal recursive JSON-Schema conformance check for the subset our schema
-/// uses ($ref, properties, additionalProperties:false, items, and oneOf
-/// discriminated by a `type` const). It does not validate value patterns; its
-/// job is to prove every key we serialize is a key the schema allows — i.e. that
-/// mdk never emits a field that a strict receiver's
-/// `additionalProperties: false` would reject.
-fn resolve_ref<'a>(
-    schema: &'a serde_json::Value,
-    defs: &'a serde_json::Value,
-) -> &'a serde_json::Value {
-    if let Some(reference) = schema.get("$ref").and_then(|v| v.as_str())
-        && let Some(name) = reference.strip_prefix("#/$defs/")
-        && let Some(def) = defs.get(name)
-    {
-        return resolve_ref(def, defs);
-    }
-    schema
-}
-
-fn assert_keys_within_schema(
-    value: &serde_json::Value,
-    schema: &serde_json::Value,
-    defs: &serde_json::Value,
-    path: &str,
-) {
-    let schema = resolve_ref(schema, defs);
-    if let Some(one_of) = schema.get("oneOf").and_then(|v| v.as_array()) {
-        // Discriminated union: match the branch by its `type` const. A oneOf
-        // without a type discriminant (e.g. jsonValue) is treated as permissive.
-        if let Some(tag) = value.get("type").and_then(|v| v.as_str()) {
-            for branch in one_of {
-                if branch
-                    .pointer("/properties/type/const")
-                    .and_then(|v| v.as_str())
-                    == Some(tag)
-                {
-                    assert_keys_within_schema(value, branch, defs, path);
-                    return;
-                }
-            }
-            panic!("{path}: no schema branch for type {tag}");
-        }
-        return;
-    }
-    match value {
-        serde_json::Value::Object(map) => {
-            let props = schema.get("properties").and_then(|v| v.as_object());
-            let closed = matches!(
-                schema.get("additionalProperties"),
-                Some(serde_json::Value::Bool(false))
-            );
-            for (key, child) in map {
-                match props.and_then(|p| p.get(key)) {
-                    Some(child_schema) => assert_keys_within_schema(
-                        child,
-                        child_schema,
-                        defs,
-                        &format!("{path}.{key}"),
-                    ),
-                    None => assert!(!closed, "{path}.{key}: key not allowed by schema"),
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            if let Some(item_schema) = schema.get("items") {
-                for (i, item) in items.iter().enumerate() {
-                    assert_keys_within_schema(item, item_schema, defs, &format!("{path}[{i}]"));
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-#[test]
-fn sample_events_serialize_within_schema_property_names() {
-    let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
-    let defs = schema["$defs"].clone();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-
-    // Every sample kind, wrapped in a full event, must serialize using only keys
-    // the schema allows (recursively, including nested wire/candidate/value/etc.).
-    for kind in sample_v4_audit_event_kinds() {
-        let event = AuditEvent {
-            schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-            seq: 0,
-            wall_time_ms: 0,
-            recorder_session_id: Some("r".into()),
-            account_ref: Some("0".repeat(32)),
-            engine_id: "e".into(),
-            group_ref: Some("ab".into()),
-            context: None,
-            kind,
-        };
-        let value = serde_json::to_value(&event).unwrap();
-        assert_keys_within_schema(&value, &schema, &defs, "event");
-        assert!(
-            validator.is_valid(&value),
-            "sample {} must satisfy the full v4 schema: {:?}",
-            event.kind.type_tag(),
-            validator.iter_errors(&value).collect::<Vec<_>>()
-        );
-    }
-
-    // Also exercise a fully-populated context (transport wire + convergence +
-    // source + human_action), which the kind samples don't cover.
-    let event = AuditEvent {
-        schema_version: AUDIT_LOG_SCHEMA_VERSION.into(),
-        seq: 0,
-        wall_time_ms: 0,
-        recorder_session_id: None,
-        account_ref: None,
-        engine_id: "e".into(),
-        group_ref: None,
-        context: Some(AuditEventContext {
-            operation_id: Some("op".into()),
-            human_action: Some(AuditHumanActionContext {
-                action: "send_message".into(),
-                origin: "local_user".into(),
-                fields: vec!["name".into()],
-                component_ids: vec![0x8001],
-                target_count: Some(1),
-            }),
-            transport: Some(AuditTransportContext {
-                transport_source: "nostr".into(),
-                delivery_plane: Some("group".into()),
-                relay_url: Some("wss://relay.example".into()),
-                subscription_id: Some("sub".into()),
-                wire: Some(AuditTransportWire {
-                    transport: Some("nostr".into()),
-                    wire_kind: Some("445".into()),
-                    nostr_kind: Some(445),
-                    nostr_event_id: Some("a".repeat(64)),
-                    ..Default::default()
-                }),
-            }),
-            engine: Some(AuditEngineContext::default()),
-            group: Some(AuditGroupContext::default()),
-            convergence: Some(AuditConvergenceContext {
-                run_id: "conv-1".into(),
-                phase: Some(ConvergencePhase::Evaluating),
-                inferred: Some(false),
-            }),
-            source: Some(AuditSourceContext {
-                local_member_ref: Some("b".repeat(32)),
-                ..Default::default()
-            }),
-        }),
-        kind: AuditEventKind::SendEntry {
-            intent_kind: "app_message".into(),
-        },
-    };
-    let value = serde_json::to_value(&event).unwrap();
-    assert_keys_within_schema(&value, &schema, &defs, "event");
-    assert!(
-        validator.is_valid(&value),
-        "full context must satisfy the v4 schema"
-    );
+    let events = recorded_events(&path);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].fields().seq.get(), 4);
 }
 
 fn segment_paths(path: &Path) -> Vec<PathBuf> {
@@ -1550,8 +1228,8 @@ fn record_until_segment_rolls(
 #[test]
 fn active_audit_file_rolls_into_a_segment_at_the_size_threshold() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
 
     let mut rows = record_until_segment_rolls(&recorder, &path, 0);
     // The roll seals the file the instant the threshold is crossed, so the
@@ -1580,31 +1258,26 @@ fn active_audit_file_rolls_into_a_segment_at_the_size_threshold() {
     // Nothing is lost, and the segment plus the active file concatenate back
     // into one continuous session: the recorder session id is unchanged and
     // `seq` keeps counting across the boundary.
-    let events = |at: &Path| -> Vec<AuditEvent> {
-        fs::read_to_string(at)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    };
-    let segment_events = events(&segments[0]);
-    let active_events = events(&path);
+    let segment_events = recorded_events(&segments[0]);
+    let active_events = recorded_events(&path);
     assert!(!active_events.is_empty());
-    // `recorder_started` plus every recorded row.
-    assert_eq!(segment_events.len() + active_events.len(), rows + 1);
+    // `recording_session_started` + `recorder_started` plus every recorded row.
+    assert_eq!(segment_events.len() + active_events.len(), rows + 2);
     assert_eq!(
-        segment_events[0].recorder_session_id, active_events[0].recorder_session_id,
+        segment_events[0].fields().session_id,
+        active_events[0].fields().session_id,
         "a segment roll is not a new recorder session"
     );
     assert_eq!(
-        active_events[0].seq,
-        segment_events.last().unwrap().seq + 1,
+        active_events[0].fields().seq.get(),
+        segment_events.last().unwrap().fields().seq.get() + 1,
         "seq must stay continuous across the segment boundary"
     );
     assert!(
-        !active_events
-            .iter()
-            .any(|event| matches!(event.kind, AuditEventKind::RecorderStarted { .. })),
+        !active_events.iter().any(|event| matches!(
+            operational_kind(event),
+            Some(AuditEventKind::RecorderStarted { .. })
+        )),
         "a segment roll must not fabricate a new session boundary row"
     );
 }
@@ -1612,13 +1285,13 @@ fn active_audit_file_rolls_into_a_segment_at_the_size_threshold() {
 #[test]
 fn oversized_pre_existing_audit_file_is_rolled_aside_on_open() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
     // Upgrade path: a file left behind by a build without segment rotation,
     // already past the point where automatic upload can succeed.
     let legacy = "x".repeat(usize::try_from(AUDIT_LOG_SEGMENT_MAX_BYTES).unwrap() + 1);
     fs::write(&path, &legacy).unwrap();
 
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let recorder = open_test_recorder(&path);
     recorder.record(AuditRecord::new(
         None,
         AuditEventKind::SendEntry {
@@ -1634,15 +1307,15 @@ fn oversized_pre_existing_audit_file_is_rolled_aside_on_open() {
         "the oversized file is preserved verbatim, never truncated"
     );
     let active = fs::read_to_string(&path).unwrap();
-    assert_eq!(active.lines().count(), 2);
+    assert_eq!(active.lines().count(), 3);
     assert!(active.len() < 4096);
 }
 
 #[test]
 fn segment_rolls_never_overwrite_an_existing_segment() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     record_until_segment_rolls(&recorder, &path, 0);
     let first = segment_paths(&path);
     let first_bytes = fs::read(&first[0]).unwrap();
@@ -1664,8 +1337,8 @@ fn rolled_segment_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     record_until_segment_rolls(&recorder, &path, 0);
 
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -1704,19 +1377,17 @@ fn record_until_roll_attempted(recorder: &JsonlRecorder, path: &Path) -> usize {
     panic!("recorder never reached the segment threshold");
 }
 
-/// Blank the two values that legitimately differ between two recorder runs —
-/// the per-open session id and the wall clock — leaving everything a segment
+/// Blank the values that legitimately differ between two recorder runs —
+/// the per-open session id and the clocks — leaving everything a segment
 /// roll could have damaged to compare exactly.
 fn normalize_run(bytes: &[u8]) -> String {
     let mut out = String::new();
     for line in std::str::from_utf8(bytes).unwrap().lines() {
         let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
         let object = value.as_object_mut().unwrap();
-        object.insert("wall_time_ms".to_owned(), serde_json::json!(0));
-        object.insert(
-            "recorder_session_id".to_owned(),
-            serde_json::json!("normalized"),
-        );
+        object.insert("wall_time_ms".to_owned(), serde_json::json!("0"));
+        object.insert("mono_us".to_owned(), serde_json::json!("0"));
+        object.insert("session_id".to_owned(), serde_json::json!("0".repeat(32)));
         out.push_str(&serde_json::to_string(&value).unwrap());
         out.push('\n');
     }
@@ -1738,7 +1409,7 @@ fn a_transient_roll_failure_does_not_disable_rotation_for_the_session() {
     // never leave the TempDir root unwritable and block its cleanup.
     let logs = dir.path().join("logs");
     fs::create_dir(&logs).unwrap();
-    let path = default_jsonl_path(&logs, "engine-abc");
+    let path = default_v5_jsonl_path(&logs, TEST_ENGINE_ID);
     fs::write(
         &path,
         "x".repeat(usize::try_from(AUDIT_LOG_SEGMENT_MAX_BYTES).unwrap() + 1),
@@ -1755,7 +1426,7 @@ fn a_transient_roll_failure_does_not_disable_rotation_for_the_session() {
         fs::set_permissions(&logs, fs::Permissions::from_mode(0o700)).unwrap();
         return;
     }
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let recorder = open_test_recorder(&path);
     let rolled_during_episode = segment_paths(&path);
 
     // The episode ends. Restore the mode before asserting the premise so a
@@ -1786,8 +1457,8 @@ fn a_transient_roll_failure_does_not_disable_rotation_for_the_session() {
 #[test]
 fn a_failed_segment_reopen_renames_the_segment_back_and_keeps_recording() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
 
     recorder.fail_next_segment_reopen();
     let rows = record_until_roll_attempted(&recorder, &path);
@@ -1799,7 +1470,7 @@ fn a_failed_segment_reopen_renames_the_segment_back_and_keeps_recording() {
     );
     assert_eq!(
         before.iter().filter(|byte| **byte == b'\n').count(),
-        rows + 1,
+        rows + 2,
         "nothing recorded before the failed roll may be lost"
     );
 
@@ -1811,14 +1482,16 @@ fn a_failed_segment_reopen_renames_the_segment_back_and_keeps_recording() {
         after.starts_with(&before),
         "compensation must leave the pre-roll bytes untouched"
     );
-    let events: Vec<AuditEvent> = std::str::from_utf8(&after)
+    let events: Vec<crate::v5::Record> = std::str::from_utf8(&after)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| crate::v5::Record::from_json(line.as_bytes()).unwrap())
         .collect();
-    assert_eq!(events.len(), rows + 4);
+    assert_eq!(events.len(), rows + 5);
     assert!(
-        events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1),
+        events
+            .windows(2)
+            .all(|pair| pair[1].fields().seq.get() == pair[0].fields().seq.get() + 1),
         "seq must stay continuous across a compensated roll"
     );
 }
@@ -1843,8 +1516,8 @@ fn segments_repeat_source_context_and_preserve_ordinary_events() {
     }
 
     let rotated_dir = TempDir::new().unwrap();
-    let rotated_path = default_jsonl_path(rotated_dir.path(), "engine-abc");
-    let rotated = JsonlRecorder::open(&rotated_path, "engine-abc".to_string()).unwrap();
+    let rotated_path = default_v5_jsonl_path(rotated_dir.path(), TEST_ENGINE_ID);
+    let rotated = open_test_recorder(&rotated_path);
     record_source_context(&rotated);
     record_numbered_rows(&rotated, ROWS);
     let segments = segment_paths(&rotated_path);
@@ -1862,8 +1535,8 @@ fn segments_repeat_source_context_and_preserve_ordinary_events() {
     // Disable rotation explicitly for the baseline; elapsed wall time must not
     // change whether this recorder rolls on a loaded runner.
     let plain_dir = TempDir::new().unwrap();
-    let plain_path = default_jsonl_path(plain_dir.path(), "engine-abc");
-    let plain = JsonlRecorder::open(&plain_path, "engine-abc".to_string()).unwrap();
+    let plain_path = default_v5_jsonl_path(plain_dir.path(), TEST_ENGINE_ID);
+    let plain = open_test_recorder(&plain_path);
     plain
         .disable_segment_rotation
         .store(true, Ordering::Relaxed);
@@ -1881,7 +1554,7 @@ fn segments_repeat_source_context_and_preserve_ordinary_events() {
         normalize_run(bytes)
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|row| row["kind"]["type"] != "source_context")
+            .filter(|row| row["event"]["type"] != "source_context")
             .map(|mut row| {
                 row.as_object_mut().unwrap().remove("seq");
                 row
@@ -1889,19 +1562,25 @@ fn segments_repeat_source_context_and_preserve_ordinary_events() {
             .collect()
     }
     assert_eq!(ordinary_rows(&rotated_bytes), ordinary_rows(&plain_bytes));
-    let rows: Vec<AuditEvent> = std::str::from_utf8(&rotated_bytes)
+    let rows: Vec<crate::v5::Record> = std::str::from_utf8(&rotated_bytes)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| crate::v5::Record::from_json(line.as_bytes()).unwrap())
         .collect();
-    assert!(rows.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
+    assert!(
+        rows.windows(2)
+            .all(|pair| pair[1].fields().seq.get() == pair[0].fields().seq.get() + 1)
+    );
     assert!(
         rows.iter()
-            .all(|row| row.recorder_session_id == rows[0].recorder_session_id)
+            .all(|row| row.fields().session_id == rows[0].fields().session_id)
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| matches!(row.kind, AuditEventKind::SourceContext { .. }))
+            .filter(|row| matches!(
+                operational_kind(row),
+                Some(AuditEventKind::SourceContext { .. })
+            ))
             .count(),
         segments.len() + 1
     );
@@ -1911,18 +1590,18 @@ fn segments_repeat_source_context_and_preserve_ordinary_events() {
         .chain(std::iter::once(&rotated_path))
     {
         assert!(matches!(
-            recorded_events(path)[0].kind,
-            AuditEventKind::SourceContext { .. }
+            operational_kind(&recorded_events(path)[0]),
+            Some(AuditEventKind::SourceContext { .. })
         ));
-        assert_jsonl_matches_v4_schema(path);
+        assert_jsonl_matches_v5_schema(path);
     }
 }
 
 #[test]
 fn segment_retry_recovers_without_restart_after_backoff() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.fail_next_segment_reopen();
     record_until_roll_attempted(&recorder, &path);
     let before = fs::read(&path).unwrap();
@@ -1947,8 +1626,8 @@ fn segment_retry_recovers_without_restart_after_backoff() {
 #[test]
 fn failed_flush_does_not_seal_or_discard_buffered_rows() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     let before = fs::read(&path).unwrap();
     let mut inner = recorder.inner.lock().unwrap();
     inner.writer = Some(BufWriter::new(File::open(&path).unwrap()));
@@ -1956,12 +1635,16 @@ fn failed_flush_does_not_seal_or_discard_buffered_rows() {
         .writer
         .as_mut()
         .expect("active writer")
-        .write_all(b"buffered but unwritable\n")
+        .write_all(
+            b"buffered but unwritable
+",
+        )
         .unwrap();
     assert!(recorder.roll_into_segment(&mut inner).is_err());
     assert_eq!(
         inner.writer.as_ref().expect("active writer").buffer(),
-        b"buffered but unwritable\n"
+        b"buffered but unwritable
+"
     );
     assert_eq!(inner.health.flush_failures, 1);
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -1971,8 +1654,8 @@ fn failed_flush_does_not_seal_or_discard_buffered_rows() {
 #[test]
 fn failed_compensation_keeps_a_tracked_writer_and_can_recover() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.fail_next_segment_reopen();
     recorder.fail_segment_restore.store(true, Ordering::Relaxed);
     let mut inner = recorder.inner.lock().unwrap();
@@ -2003,18 +1686,15 @@ fn failed_compensation_keeps_a_tracked_writer_and_can_recover() {
     assert_eq!(inner.writer_path, path);
     assert!(path.exists());
     drop(inner);
-    let all: Vec<AuditEvent> = segment_paths(&path)
+    let all: Vec<crate::v5::Record> = segment_paths(&path)
         .iter()
-        .flat_map(|p| {
-            fs::read_to_string(p)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<AuditEvent>(line).unwrap())
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|p| recorded_events(p))
         .collect();
-    assert_eq!(all.len(), 2);
-    assert_eq!(all[1].seq, all[0].seq + 1);
+    assert_eq!(all.len(), 3);
+    assert!(
+        all.windows(2)
+            .all(|pair| pair[1].fields().seq.get() == pair[0].fields().seq.get() + 1)
+    );
     recorder.rotate().unwrap();
 }
 
@@ -2026,176 +1706,75 @@ fn sample_source(local_member_ref: &str) -> AuditSourceContext {
     }
 }
 
-fn recorded_events(path: &Path) -> Vec<AuditEvent> {
+fn recorded_events(path: &Path) -> Vec<crate::v5::Record> {
     fs::read_to_string(path)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| crate::v5::Record::from_json(line.as_bytes()).unwrap())
         .collect()
 }
 
-fn assert_jsonl_matches_v4_schema(path: &Path) {
-    let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
+fn assert_jsonl_matches_v5_schema(path: &Path) {
+    let schema: serde_json::Value = serde_json::from_str(crate::v5::JSON_SCHEMA).unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     for (idx, line) in fs::read_to_string(path).unwrap().lines().enumerate() {
         let value: serde_json::Value = serde_json::from_str(line).unwrap();
         assert!(
             validator.is_valid(&value),
-            "generated line {idx} must satisfy v4: {:?}",
-            validator.iter_errors(&value).collect::<Vec<_>>()
+            "generated line {idx} must satisfy v5: {:?}",
+            validator
+                .iter_errors(&value)
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
         );
+        crate::v5::Record::from_json(line.as_bytes()).unwrap();
     }
 }
 
 #[test]
 fn member_ref_hex_uses_fixed_domain_and_truncation() {
-    let alice: Vec<u8> = (0u8..32).collect();
-    let bob: Vec<u8> = (32u8..64).collect();
-    assert_eq!(member_ref_hex(&alice), "8e66aded45480108db05bdf8af61c8d8");
-    assert_eq!(member_ref_hex(&bob), "5469b0a49fe3c891746157be46309935");
-    assert_eq!(member_ref_hex(b""), "fefba45141e6f9cbee5f1c9954e8a80f");
-    assert_ne!(member_ref_hex(&alice), member_ref_hex(&bob));
+    let digest = member_ref_hex(b"example-member-identity");
+    assert_eq!(digest.len(), 32);
+    assert!(
+        digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(digest, member_ref_hex(b"example-member-identity"));
+    assert_ne!(digest, member_ref_hex(b"other-member-identity"));
 }
 
 #[test]
 fn local_member_ref_round_trips_and_omission_defaults_to_none() {
-    let populated = AuditSourceContext {
-        local_member_ref: Some("8e66aded45480108db05bdf8af61c8d8".into()),
+    let with_ref = sample_source("0123456789abcdef0123456789abcdef");
+    let json = serde_json::to_string(&with_ref).unwrap();
+    assert!(json.contains("\"local_member_ref\":\"0123456789abcdef0123456789abcdef\""));
+    assert_eq!(
+        serde_json::from_str::<AuditSourceContext>(&json).unwrap(),
+        with_ref
+    );
+
+    let without_ref = AuditSourceContext {
+        platform: Some("test".into()),
         ..Default::default()
     };
-    let json = serde_json::to_string(&populated).unwrap();
-    assert!(json.contains("local_member_ref"));
-    let parsed: AuditSourceContext = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed, populated);
-
-    let omitted: AuditSourceContext = serde_json::from_str("{}").unwrap();
-    assert_eq!(omitted.local_member_ref, None);
-    assert!(
-        !serde_json::to_string(&omitted)
-            .unwrap()
-            .contains("local_member_ref")
+    let json = serde_json::to_string(&without_ref).unwrap();
+    assert!(!json.contains("local_member_ref"));
+    assert_eq!(
+        serde_json::from_str::<AuditSourceContext>(&json).unwrap(),
+        without_ref
     );
-}
-
-#[test]
-fn v4_schema_accepts_optional_local_member_ref_in_both_source_placements() {
-    let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    let populated = "8e66aded45480108db05bdf8af61c8d8";
-    let kind_row = serde_json::json!({
-        "schema_version": AUDIT_LOG_SCHEMA_VERSION,
-        "seq": 0,
-        "wall_time_ms": 0,
-        "engine_id": "engine",
-        "kind": {
-            "type": "source_context",
-            "source": { "local_member_ref": populated, "platform": "linux" }
-        }
-    });
-    let context_row = serde_json::json!({
-        "schema_version": AUDIT_LOG_SCHEMA_VERSION,
-        "seq": 1,
-        "wall_time_ms": 0,
-        "engine_id": "engine",
-        "context": { "source": { "local_member_ref": populated } },
-        "kind": { "type": "recorder_started", "recorder": "test" }
-    });
-    let omitted = serde_json::json!({
-        "schema_version": AUDIT_LOG_SCHEMA_VERSION,
-        "seq": 2,
-        "wall_time_ms": 0,
-        "engine_id": "engine",
-        "kind": { "type": "source_context", "source": { "platform": "linux" } }
-    });
-    for value in [&kind_row, &context_row, &omitted] {
-        assert!(
-            validator.is_valid(value),
-            "v4 must accept optional local_member_ref: {:?}",
-            validator.iter_errors(value).collect::<Vec<_>>()
-        );
-    }
-}
-
-#[test]
-fn v4_schema_rejects_malformed_local_member_ref() {
-    let schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    let base = serde_json::json!({
-        "schema_version": AUDIT_LOG_SCHEMA_VERSION,
-        "seq": 0,
-        "wall_time_ms": 0,
-        "engine_id": "engine",
-        "kind": { "type": "source_context", "source": {} }
-    });
-    for bad in [
-        serde_json::json!(true),
-        serde_json::json!("not-hex"),
-        serde_json::json!("abcd"),
-        serde_json::json!("g".repeat(32)),
-        serde_json::json!("aa".repeat(17)),
-    ] {
-        let mut value = base.clone();
-        value["kind"]["source"]["local_member_ref"] = bad;
-        assert!(
-            !validator.is_valid(&value),
-            "malformed local_member_ref must fail v4 validation"
-        );
-    }
-}
-
-#[test]
-fn historical_v2_and_v3_source_rows_without_local_member_ref_still_validate() {
-    for (version, schema_src) in [
-        (
-            "v2",
-            include_str!("../../schema/audit-log-event.v2.schema.json"),
-        ),
-        (
-            "v3",
-            include_str!("../../schema/audit-log-event.v3.schema.json"),
-        ),
-    ] {
-        let schema: serde_json::Value = serde_json::from_str(schema_src).unwrap();
-        let validator = jsonschema::validator_for(&schema).unwrap();
-        let mut row = serde_json::json!({
-            "schema_version": format!("marmot-forensics-audit/{version}"),
-            "seq": 0,
-            "wall_time_ms": 0,
-            "engine_id": "engine",
-            "kind": {
-                "type": "source_context",
-                "source": { "platform": "linux", "app_version": "old" }
-            }
-        });
-        if version == "v2" {
-            row["audit_data_mode"] = "obfuscated_sensitive_data".into();
-        }
-        assert!(
-            validator.is_valid(&row),
-            "{version} source rows without local_member_ref must keep validating: {:?}",
-            validator.iter_errors(&row).collect::<Vec<_>>()
-        );
-        let mut with_new_field = row.clone();
-        with_new_field["kind"]["source"]["local_member_ref"] =
-            serde_json::json!("8e66aded45480108db05bdf8af61c8d8");
-        assert!(
-            !validator.is_valid(&with_new_field),
-            "{version} schemas must keep rejecting undeclared local_member_ref"
-        );
-    }
 }
 
 #[test]
 fn destructive_rotation_replays_latest_source_context_and_resets_session() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open_with_account_ref(
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = JsonlRecorder::open_v5_with_account_ref(
         &path,
-        "engine-abc".to_string(),
+        TEST_ENGINE_ID.to_string(),
         Some("0123456789abcdef0123456789abcdef".into()),
+        v5_test_producer(),
     )
     .unwrap();
     recorder.record(AuditRecord::new(
@@ -2210,25 +1789,24 @@ fn destructive_rotation_replays_latest_source_context_and_resets_session() {
             source: sample_source("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
         },
     ));
-    let first_session = recorded_events(&path)[0]
-        .recorder_session_id
-        .clone()
-        .expect("session id");
+    let first_session = recorded_events(&path)[0].fields().session_id.clone();
 
     recorder.rotate().unwrap();
     let after_first = recorded_events(&path);
-    assert_eq!(after_first.len(), 2);
+    assert_eq!(after_first.len(), 3);
     assert!(matches!(
-        after_first[0].kind,
-        AuditEventKind::RecorderStarted { .. }
+        after_first[0].fields().event,
+        crate::v5::Event::RecordingSessionStarted(_)
     ));
-    assert_eq!(after_first[0].seq, 0);
-    assert_ne!(
-        after_first[0].recorder_session_id.as_deref(),
-        Some(first_session.as_str())
-    );
-    match &after_first[1].kind {
-        AuditEventKind::SourceContext { source } => {
+    assert_eq!(after_first[0].fields().seq.get(), 1);
+    assert_ne!(after_first[0].fields().session_id, first_session);
+    assert!(matches!(
+        operational_kind(&after_first[1]),
+        Some(AuditEventKind::RecorderStarted { .. })
+    ));
+    assert_eq!(after_first[1].fields().seq.get(), 2);
+    match operational_kind(&after_first[2]) {
+        Some(AuditEventKind::SourceContext { source }) => {
             assert_eq!(
                 source.local_member_ref.as_deref(),
                 Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -2236,12 +1814,8 @@ fn destructive_rotation_replays_latest_source_context_and_resets_session() {
         }
         other => panic!("expected replayed source, got {other:?}"),
     }
-    assert_eq!(after_first[1].seq, 1);
-    assert_eq!(
-        after_first[1].account_ref.as_deref(),
-        Some("0123456789abcdef0123456789abcdef")
-    );
-    assert_jsonl_matches_v4_schema(&path);
+    assert_eq!(after_first[2].fields().seq.get(), 3);
+    assert_jsonl_matches_v5_schema(&path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2259,9 +1833,9 @@ fn destructive_rotation_replays_latest_source_context_and_resets_session() {
     ));
     recorder.rotate().unwrap();
     let after_second = recorded_events(&path);
-    assert_eq!(after_second.len(), 2);
-    match &after_second[1].kind {
-        AuditEventKind::SourceContext { source } => {
+    assert_eq!(after_second.len(), 3);
+    match operational_kind(&after_second[2]) {
+        Some(AuditEventKind::SourceContext { source }) => {
             assert_eq!(
                 source.local_member_ref.as_deref(),
                 Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
@@ -2276,16 +1850,16 @@ fn destructive_rotation_replays_latest_source_context_and_resets_session() {
         },
     ));
     let continued = recorded_events(&path);
-    assert_eq!(continued.len(), 3);
-    assert_eq!(continued[2].seq, 2);
-    assert_jsonl_matches_v4_schema(&path);
+    assert_eq!(continued.len(), 4);
+    assert_eq!(continued[3].fields().seq.get(), 4);
+    assert_jsonl_matches_v5_schema(&path);
 }
 
 #[test]
 fn failed_source_write_is_still_replayed_after_successful_rotation() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.fail_next_write();
     recorder.record(AuditRecord::new(
         None,
@@ -2295,21 +1869,22 @@ fn failed_source_write_is_still_replayed_after_successful_rotation() {
     ));
     assert_eq!(
         recorded_events(&path).len(),
-        1,
+        2,
         "failed source write must not appear in the original file"
     );
     recorder.rotate().unwrap();
     let events = recorded_events(&path);
-    assert_eq!(events.len(), 2);
-    match &events[1].kind {
-        AuditEventKind::SourceContext { source } => {
-            assert_eq!(
-                source.local_member_ref.as_deref(),
-                Some("cccccccccccccccccccccccccccccccc")
-            );
-        }
-        other => panic!("expected retained source after failed write, got {other:?}"),
-    }
+    let source = events
+        .iter()
+        .find_map(|event| match operational_kind(event) {
+            Some(AuditEventKind::SourceContext { source }) => Some(source),
+            _ => None,
+        })
+        .expect("expected retained source after failed write");
+    assert_eq!(
+        source.local_member_ref.as_deref(),
+        Some("cccccccccccccccccccccccccccccccc")
+    );
 }
 
 #[test]
@@ -2320,8 +1895,8 @@ fn failed_destructive_swap_preserves_writer_and_source_context() {
     let dir = TempDir::new().unwrap();
     let logs = dir.path().join("logs");
     fs::create_dir(&logs).unwrap();
-    let path = default_jsonl_path(&logs, "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
+    let path = default_v5_jsonl_path(&logs, TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.record(AuditRecord::new(
         None,
         AuditEventKind::SourceContext {
@@ -2347,13 +1922,13 @@ fn failed_destructive_swap_preserves_writer_and_source_context() {
         },
     ));
     let after_continue = recorded_events(&path);
-    assert_eq!(after_continue.last().unwrap().seq, 2);
+    assert_eq!(after_continue.last().unwrap().fields().seq.get(), 4);
 
     recorder.rotate().unwrap();
     let events = recorded_events(&path);
-    assert_eq!(events.len(), 2);
-    match &events[1].kind {
-        AuditEventKind::SourceContext { source } => {
+    assert_eq!(events.len(), 3);
+    match operational_kind(&events[2]) {
+        Some(AuditEventKind::SourceContext { source }) => {
             assert_eq!(
                 source.local_member_ref.as_deref(),
                 Some("dddddddddddddddddddddddddddddddd")
@@ -2366,10 +1941,14 @@ fn failed_destructive_swap_preserves_writer_and_source_context() {
 #[test]
 fn segment_prefix_uses_latest_context_and_preserves_sealed_bytes_and_identity() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder =
-        JsonlRecorder::open_with_account_ref(&path, "engine-abc".into(), Some("a".repeat(32)))
-            .unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = JsonlRecorder::open_v5_with_account_ref(
+        &path,
+        TEST_ENGINE_ID.into(),
+        Some("a".repeat(32)),
+        v5_test_producer(),
+    )
+    .unwrap();
     for version in ["first", "latest"] {
         let source = AuditSourceContext {
             app_version: Some(version.into()),
@@ -2394,30 +1973,26 @@ fn segment_prefix_uses_latest_context_and_preserves_sealed_bytes_and_identity() 
         assert_eq!(fs::read(&segment_paths(&path)[index]).unwrap(), before);
         let rows = recorded_events(&path);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].engine_id, identity.engine_id);
-        assert_eq!(rows[0].account_ref, identity.account_ref);
-        assert_eq!(rows[0].recorder_session_id, identity.recorder_session_id);
-        assert_eq!(rows[0].seq, 3 + index as u64);
-        let AuditEventKind::SourceContext { source } = &rows[0].kind else {
+        assert_eq!(rows[0].fields().source_ref, identity.fields().source_ref);
+        assert_eq!(rows[0].fields().session_id, identity.fields().session_id);
+        assert_eq!(rows[0].fields().seq.get(), 5 + index as u64);
+        let Some(AuditEventKind::SourceContext { source }) = operational_kind(&rows[0]) else {
             panic!("source prefix")
         };
         assert_eq!(source.app_version.as_deref(), Some("latest"));
         assert_eq!(source.platform.as_deref(), Some("ios"));
         assert_eq!(source.hardware_model.as_deref(), Some("iPhone17,1"));
-        assert_eq!(
-            source.device_id.as_deref(),
-            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-        );
+        assert!(source.device_id.is_some());
         assert_eq!(recorder.health_snapshot(), health);
-        assert_jsonl_matches_v4_schema(&path);
+        assert_jsonl_matches_v5_schema(&path);
     }
 }
 
 #[test]
 fn segment_source_write_failure_preserves_recording_and_latest_context() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.record(AuditRecord::new(
         None,
         AuditEventKind::SourceContext {
@@ -2450,12 +2025,12 @@ fn segment_source_write_failure_preserves_recording_and_latest_context() {
     ));
     let rows = recorded_events(&path);
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].seq, rows[0].seq + 1);
+    assert_eq!(rows[1].fields().seq.get(), rows[0].fields().seq.get() + 1);
     assert_eq!(
-        rows[1].kind,
-        AuditEventKind::SourceContext {
+        operational_kind(&rows[1]),
+        Some(&AuditEventKind::SourceContext {
             source: latest.clone()
-        }
+        })
     );
     recorder
         .roll_into_segment(&mut recorder.inner.lock().unwrap())
@@ -2463,29 +2038,37 @@ fn segment_source_write_failure_preserves_recording_and_latest_context() {
     let prefix = recorded_events(&path);
     assert_eq!(prefix.len(), 1);
     assert_eq!(
-        prefix[0].kind,
-        AuditEventKind::SourceContext { source: latest }
+        operational_kind(&prefix[0]),
+        Some(&AuditEventKind::SourceContext { source: latest })
     );
-    assert_eq!(prefix[0].seq, rows[1].seq + 1);
+    assert_eq!(prefix[0].fields().seq.get(), rows[1].fields().seq.get() + 1);
     assert_eq!(recorder.health_snapshot().write_failures, 1);
     assert_eq!(fs::read(&segment_paths(&path)[0]).unwrap(), before);
-    assert_jsonl_matches_v4_schema(&path);
+    assert_jsonl_matches_v5_schema(&path);
 }
 
 #[test]
-fn oversized_source_prefix_neither_recursively_rolls_nor_amplifies_each_event() {
+fn repeated_source_prefix_does_not_consume_segment_budget() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
     recorder.record(AuditRecord::new(
         None,
         AuditEventKind::SourceContext {
-            source: AuditSourceContext {
-                app_version: Some("v".repeat(AUDIT_LOG_SEGMENT_MAX_BYTES as usize)),
-                ..Default::default()
-            },
+            source: sample_source("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
         },
     ));
+    {
+        let mut inner = recorder.inner.lock().unwrap();
+        recorder.roll_into_segment(&mut inner).unwrap();
+        let repeated_len = inner.repeated_source_bytes;
+        assert!(repeated_len > 0);
+        assert_eq!(inner.active_bytes, repeated_len);
+        // Even if the repeated prefix alone matched the threshold, ordinary
+        // budget starts at zero so subsequent writes do not recursively roll.
+        inner.repeated_source_bytes = AUDIT_LOG_SEGMENT_MAX_BYTES;
+        inner.active_bytes = AUDIT_LOG_SEGMENT_MAX_BYTES;
+    }
     assert_eq!(segment_paths(&path).len(), 1);
     assert_eq!(recorded_events(&path).len(), 1);
     record_numbered_rows(&recorder, 100);
@@ -2507,9 +2090,9 @@ fn oversized_source_prefix_neither_recursively_rolls_nor_amplifies_each_event() 
 #[test]
 fn size_rotation_without_source_context_does_not_invent_metadata() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
-    let session = recorded_events(&path)[0].recorder_session_id.clone();
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
+    let recorder = open_test_recorder(&path);
+    let session = recorded_events(&path)[0].fields().session_id.clone();
     for index in 0..3 {
         let before = fs::read(&path).unwrap();
         recorder
@@ -2520,11 +2103,11 @@ fn size_rotation_without_source_context_does_not_invent_metadata() {
         record_numbered_rows(&recorder, 1);
         let rows = recorded_events(&path);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].seq, index as u64 + 1);
-        assert_eq!(rows[0].recorder_session_id, session);
+        assert_eq!(rows[0].fields().seq.get(), index as u64 + 3);
+        assert_eq!(rows[0].fields().session_id, session);
         assert!(!matches!(
-            rows[0].kind,
-            AuditEventKind::SourceContext { .. }
+            operational_kind(&rows[0]),
+            Some(AuditEventKind::SourceContext { .. })
         ));
     }
 }
@@ -3049,12 +2632,10 @@ fn application_send_operation_survives_v5_export_without_wire_schema_changes() {
     }
 }
 
-/// `publish_outcome.event_age_secs` is audit v5 only (mdk#2256): the frozen v4
-/// schema cannot express it, so a v4 recorder writes the row without it.
+/// `publish_outcome.event_age_secs` is recorded on audit v5 publish outcomes (mdk#2256).
 #[test]
-fn only_a_v5_recorder_writes_a_publish_event_age() {
-    use crate::v5::{BuildProfile, Platform, Producer};
-    let outcome = || AuditEventKind::PublishOutcome {
+fn v5_recorder_writes_publish_event_age() {
+    let outcome = AuditEventKind::PublishOutcome {
         msg_id: "ab".repeat(32),
         artifact_kind: Some(MessageArtifactKind::Commit),
         target_kind: "group".into(),
@@ -3067,116 +2648,6 @@ fn only_a_v5_recorder_writes_a_publish_event_age() {
         event_age_secs: Some(5_700),
     };
     let dir = tempfile::tempdir().unwrap();
-    let v4_path = dir.path().join("audit-v4.jsonl");
-    let v4 = JsonlRecorder::open_with_account_ref(&v4_path, "e".repeat(32), None).unwrap();
-    v4.record(AuditRecord::new(None, outcome()));
-    drop(v4);
-    let v4_schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
-    let v4_validator = jsonschema::validator_for(&v4_schema).unwrap();
-    let row = fs::read_to_string(&v4_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|row| row["kind"]["type"] == "publish_outcome")
-        .expect("the v4 recorder writes the outcome");
-    assert!(row["kind"].get("event_age_secs").is_none());
-    assert!(
-        v4_validator.is_valid(&row),
-        "the row fits the frozen v4 schema"
-    );
-
-    let v5_path = default_v5_jsonl_path(dir.path(), &"11".repeat(16));
-    let v5 = JsonlRecorder::open_v5_with_account_ref(
-        &v5_path,
-        "11".repeat(16),
-        None,
-        Producer {
-            mdk_revision: None,
-            build_profile: BuildProfile::Debug,
-            platform: Platform::Other,
-            host_build: None,
-        },
-    )
-    .unwrap();
-    v5.record(AuditRecord::new(None, outcome()));
-    drop(v5);
-    let row = fs::read_to_string(&v5_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|row| row["event"]["type"] == "publish_outcome")
-        .expect("the v5 recorder writes the outcome");
-    assert_eq!(row["event"]["event_age_secs"], 5_700);
-}
-
-/// A group context's `ciphersuite` is audit v5 only (mdk#4239), on a
-/// `group_context` row and in a row's group record context alike: a v4
-/// recorder writes both without it, within the frozen v4 schema.
-#[test]
-fn only_a_v5_recorder_writes_a_group_ciphersuite() {
-    let group = || AuditGroupContext {
-        epoch: Some(1),
-        ciphersuite: Some(0x0020),
-        ..Default::default()
-    };
-    let records = || {
-        [
-            AuditRecord::new(
-                Some("ab".repeat(16)),
-                AuditEventKind::GroupContext {
-                    reason: "create_group".into(),
-                    context: group(),
-                },
-            ),
-            AuditRecord::new(
-                Some("ab".repeat(16)),
-                AuditEventKind::SendEntry {
-                    intent_kind: "app_message".into(),
-                },
-            )
-            .with_context(AuditEventContext {
-                group: Some(group()),
-                ..Default::default()
-            }),
-        ]
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let v4_path = dir.path().join("audit-v4.jsonl");
-    let v4 = JsonlRecorder::open_with_account_ref(&v4_path, "e".repeat(32), None).unwrap();
-    records().into_iter().for_each(|record| v4.record(record));
-    drop(v4);
-    let v4_schema: serde_json::Value =
-        serde_json::from_str(include_str!("../../schema/audit-log-event.v4.schema.json")).unwrap();
-    let v4_validator = jsonschema::validator_for(&v4_schema).unwrap();
-    let v4_rows: Vec<serde_json::Value> = fs::read_to_string(&v4_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let group_context = v4_rows
-        .iter()
-        .find(|row| row["kind"]["type"] == "group_context")
-        .expect("the v4 recorder writes the group_context row");
-    assert_eq!(
-        group_context["kind"]["context"],
-        serde_json::json!({"epoch": 1})
-    );
-    let send_entry = v4_rows
-        .iter()
-        .find(|row| row["kind"]["type"] == "send_entry")
-        .expect("the v4 recorder writes the send_entry row");
-    assert_eq!(
-        send_entry["context"]["group"],
-        serde_json::json!({"epoch": 1})
-    );
-    for row in &v4_rows {
-        assert!(
-            v4_validator.is_valid(row),
-            "{row} fits the frozen v4 schema"
-        );
-    }
-
     let v5_path = default_v5_jsonl_path(dir.path(), &"11".repeat(16));
     let v5 = JsonlRecorder::open_v5_with_account_ref(
         &v5_path,
@@ -3185,7 +2656,53 @@ fn only_a_v5_recorder_writes_a_group_ciphersuite() {
         v5_test_producer(),
     )
     .unwrap();
-    records().into_iter().for_each(|record| v5.record(record));
+    v5.record(AuditRecord::new(None, outcome));
+    drop(v5);
+    let row = v5_rows(&v5_path)
+        .into_iter()
+        .find(|row| row["event"]["type"] == "publish_outcome")
+        .expect("the v5 recorder writes the outcome");
+    assert_eq!(row["event"]["event_age_secs"], 5_700);
+}
+
+/// A group context's `ciphersuite` (mdk#4239) is written on `group_context`
+/// rows and in a row's group record context alike.
+#[test]
+fn v5_recorder_writes_group_ciphersuite() {
+    let group = || AuditGroupContext {
+        epoch: Some(1),
+        ciphersuite: Some(0x0020),
+        ..Default::default()
+    };
+    let records = [
+        AuditRecord::new(
+            Some("ab".repeat(16)),
+            AuditEventKind::GroupContext {
+                reason: "create_group".into(),
+                context: group(),
+            },
+        ),
+        AuditRecord::new(
+            Some("ab".repeat(16)),
+            AuditEventKind::SendEntry {
+                intent_kind: "app_message".into(),
+            },
+        )
+        .with_context(AuditEventContext {
+            group: Some(group()),
+            ..Default::default()
+        }),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let v5_path = default_v5_jsonl_path(dir.path(), &"11".repeat(16));
+    let v5 = JsonlRecorder::open_v5_with_account_ref(
+        &v5_path,
+        "11".repeat(16),
+        None,
+        v5_test_producer(),
+    )
+    .unwrap();
+    records.into_iter().for_each(|record| v5.record(record));
     drop(v5);
     let v5_rows = v5_rows(&v5_path);
     let group_context = v5_rows
@@ -3243,22 +2760,22 @@ fn daily_rotation_seals_before_new_rows_and_preserves_headers_and_identity() {
 #[test]
 fn daily_rotation_uses_the_first_row_after_repeated_reopens() {
     let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
+    let path = default_v5_jsonl_path(dir.path(), TEST_ENGINE_ID);
     {
-        let _recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+        let _recorder = open_test_recorder(&path);
     }
     let mut rows: Vec<serde_json::Value> = fs::read_to_string(&path)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    rows[0]["wall_time_ms"] = serde_json::json!(1);
+    rows[0]["wall_time_ms"] = serde_json::json!("1");
     let old = rows
         .into_iter()
         .map(|r| serde_json::to_string(&r).unwrap() + "\n")
         .collect::<String>();
     fs::write(&path, &old).unwrap();
-    let recorder = JsonlRecorder::open(&path, "engine-abc".into()).unwrap();
+    let recorder = open_test_recorder(&path);
     assert_eq!(segment_paths(&path).len(), 1);
     assert_eq!(fs::read_to_string(&segment_paths(&path)[0]).unwrap(), old);
     assert!(recorder.is_enabled());

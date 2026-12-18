@@ -203,7 +203,7 @@ fn build_client_with_recorder(
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
-    let recorder = marmot_forensics::JsonlRecorder::open(&audit_path, hex::encode(id)).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, &hex::encode(id));
     let engine = EngineBuilder::new(storage.clone())
         .legacy_compatibility_profile()
         .identity(pad32(id))
@@ -216,23 +216,19 @@ fn build_client_with_recorder(
     (engine, storage, audit_dir, audit_path)
 }
 
-fn audit_events(path: &std::path::Path) -> Vec<marmot_forensics::AuditEvent> {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+fn audit_events(path: &std::path::Path) -> Vec<crate::support::OperationalAuditRow> {
+    crate::support::read_operational_audit_rows(path)
 }
 
 /// The epoch the forensic trail reports for a message's transition into
 /// `new_state`, which is where the engine was when it handled the message —
 /// never the message's own claimed epoch.
 fn reported_epoch_for_state(
-    events: &[marmot_forensics::AuditEvent],
+    events: &[crate::support::OperationalAuditRow],
     msg_id: &MessageId,
     new_state: &str,
 ) -> Option<u64> {
-    let wanted = hex::encode(msg_id.as_slice());
+    let wanted = crate::support::v5_msg_ref(msg_id);
     events.iter().rev().find_map(|event| match &event.kind {
         marmot_forensics::AuditEventKind::MessageStateChanged {
             msg_id,
@@ -2837,7 +2833,7 @@ fn restarted_committer_without_source_anchor_halts_through_convergence() {
                 reason,
                 epoch,
                 ..
-            } if *msg_id == hex::encode(competing_id.as_slice()) && reason == "persist" => {
+            } if *msg_id == crate::support::v5_msg_ref(&competing_id) && reason == "persist" => {
                 Some(*epoch)
             }
             _ => None,
@@ -2924,7 +2920,7 @@ fn restarted_device_with_recorder(
 ) {
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
-    let recorder = marmot_forensics::JsonlRecorder::open(&audit_path, tag.to_string()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, tag);
     let mut engine = EngineBuilder::new(f.local_storage.clone())
         .legacy_compatibility_profile()
         .identity(pad32(&f.local_seed))
@@ -3027,11 +3023,7 @@ fn assert_forged_rival_never_halts_at_ingest(
     // Drop the engine so the JsonlRecorder flushes on Drop, then pin the
     // forensic trail.
     drop(local);
-    let events: Vec<marmot_forensics::AuditEvent> = std::fs::read_to_string(audit_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = crate::support::read_operational_audit_rows(audit_path);
     assert!(
         events.iter().all(|event| !matches!(
             &event.kind,

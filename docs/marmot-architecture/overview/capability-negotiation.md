@@ -111,5 +111,4 @@ available only when each of them advertises it. Nothing caches members' capabili
 
 ## See also
 
-- Deep reference: [`../further-context/capability-negotiation.md`](../further-context/capability-negotiation.md)
 - The principles doc this implements: [`../../required-features.md`](../../required-features.md)

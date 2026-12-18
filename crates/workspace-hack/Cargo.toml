@@ -60,14 +60,12 @@ k256 = { version = "0.14", default-features = false, features = ["ecdh", "schnor
 libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["default-no-std"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
-ml-dsa = { version = "0.1", features = ["zeroize"] }
 module-lattice = { version = "0.2", default-features = false, features = ["alloc", "ctutils", "zeroize"] }
 nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["nip46", "nip49", "nip59", "os-rng", "std"] }
 num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1" }
 openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 openmls_memory_storage = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
 p256 = { version = "0.14", features = ["ecdh"] }
 p384 = { version = "0.14", features = ["ecdh"] }

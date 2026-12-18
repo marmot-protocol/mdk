@@ -198,9 +198,6 @@ pub enum ProposalRejectionCategory {
 /// Why an inbound message was not processed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StaleReason {
-    /// The engine has already seen this `MessageId`. Coordinator dedup.
-    #[deprecated(note = "use IngestOutcome::Ignored { category: Duplicate }")]
-    AlreadySeen,
     /// The engine is already at or past the message's epoch. Commonly hit
     /// when a commit arrives after a welcome that already advanced the
     /// recipient.
@@ -208,16 +205,6 @@ pub enum StaleReason {
         current: EpochId,
         msg_epoch: EpochId,
     },
-    /// Input addressed to another member, or whose signed transport routing
-    /// metadata conflicts with the envelope presented to the engine.
-    #[deprecated(note = "use IngestOutcome::Ignored { category: WrongRecipient }")]
-    NotForThisClient,
-    /// No local group matches this message's routing.
-    #[deprecated(note = "use IngestOutcome::Ignored { category: UnknownGroup }")]
-    UnknownGroup,
-    /// The message is our own commit echoed back by the transport.
-    #[deprecated(note = "use IngestOutcome::Ignored { category: OwnEcho }")]
-    OwnEcho,
     /// The message predates this account-device's membership and can never
     /// decrypt on this local copy.
     PreMembership,
@@ -240,28 +227,6 @@ pub enum StaleReason {
     LosingBranch,
     /// Authenticated input is invalid against the selected candidate state.
     InvalidAgainstCanonicalState,
-    /// The local retained canonical state records our own removal from this
-    /// group, so later group input can never be processed here. Terminal for
-    /// the group on this client. Processing input that classifies as
-    /// `SelfEvicted` also performs "realizing removal" when not already done:
-    /// emit a self-removed state notification and mark the local group copy
-    /// removed (spec `protocol-core/member-departure.md`, registered as the
-    /// `SelfEvicted` outcome in `foundation/errors.md`). Only authenticated
-    /// evidence (the local MLS state records the eviction) maps here — a bare
-    /// decrypt failure is a missing-history/repair condition, never
-    /// `SelfEvicted`.
-    #[deprecated(note = "use IngestOutcome::LocalState { state: Removed }")]
-    SelfEvicted,
-    /// The group is under hydration quarantine: it failed session-open
-    /// validation and is frozen until explicit repair. The message was not
-    /// applied and no group state changed, but the raw input is retained
-    /// durably and replays automatically once
-    /// `retry_hydrate_quarantined_group` (or an authenticated re-join
-    /// welcome) clears the quarantine. Terminal for the message until then.
-    /// The application can read the quarantine reason from
-    /// `quarantined_groups()`.
-    #[deprecated(note = "use IngestOutcome::LocalState { state: Quarantined }")]
-    Quarantined,
 }
 
 /// Decrypted inbound message ready for engine processing.

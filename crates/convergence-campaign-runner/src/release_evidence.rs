@@ -297,12 +297,7 @@ pub fn assemble_release_evidence(
         read_json(&process_report_path, "evidence_process_report")?;
     validate_cross_route_public_process_report(&selected.scenario, &process_report)
         .map_err(|error| RunnerError::validation("evidence_public_oracle", error))?;
-    let DistributedBackendV1::Container(container) = &manifest.backend else {
-        return Err(RunnerError::validation(
-            "evidence_backend",
-            "release evidence assembly requires a container campaign",
-        ));
-    };
+    let DistributedBackendV1::Container(container) = &manifest.backend;
     let participant_image_ids = manifest
         .participants
         .iter()

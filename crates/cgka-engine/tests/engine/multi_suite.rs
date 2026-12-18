@@ -1,5 +1,5 @@
-//! Integration tests for `#3974` Phase A2: multi-suite `cgka-engine` and the
-//! non-default `pq-ciphersuites-experimental` Cargo feature.
+//! Integration tests for `#3974` Phase A2: multi-suite `cgka-engine` and
+//! post-quantum (`0x0020`) ciphersuite support.
 
 #![expect(
     clippy::disallowed_methods,
@@ -166,21 +166,6 @@ fn default_engine_stays_strictly_lazy_on_0x0001() {
             .is_none(),
         "default Engine must not persist PQ kind-450 proofs"
     );
-
-    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
-    {
-        let rejected = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-            .identity(valid_identity(b"pq-feature-gated"))
-            .account_identity_proof_signer(support::proof_signer(b"pq-feature-gated"))
-            .peeler(Box::new(MockPeeler))
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-            .build();
-        assert!(matches!(
-            rejected,
-            Err(EngineError::UnsupportedCiphersuite { got, required })
-                if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
-        ));
-    }
 }
 
 #[test]
@@ -484,7 +469,6 @@ fn multi_suite_hooks_list_lifecycles_retire_with_known_ref_and_read_leaf_ciphers
     );
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 mod pq {
     use super::*;
     use std::path::Path;
@@ -1730,7 +1714,7 @@ mod pq {
             &[DEFAULT_CIPHERSUITE, PQ_SUITE]
         );
 
-        // Even with pq-ciphersuites-experimental compiled in, off-spec non-0x0001 classical
+        // Even with post-quantum 0x0020 compiled in, off-spec non-0x0001 classical
         // suites like 0x0003 remain rejected.
         let off_spec_classical = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
         let err = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())

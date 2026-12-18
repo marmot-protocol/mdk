@@ -479,10 +479,6 @@ fn snapshot_encrypted_payload() {
 }
 
 #[test]
-#[expect(
-    deprecated,
-    reason = "pins the wire shape of the deprecated outcomes old peers still emit"
-)]
 fn snapshot_ingest_outcomes() {
     assert_json_fixture!("processed", IngestOutcome::Processed);
     assert_json_fixture!(
@@ -493,36 +489,12 @@ fn snapshot_ingest_outcomes() {
         }
     );
     assert_json_fixture!(
-        "stale_already_seen",
-        IngestOutcome::Stale {
-            reason: StaleReason::AlreadySeen
-        }
-    );
-    assert_json_fixture!(
         "stale_already_at_epoch",
         IngestOutcome::Stale {
             reason: StaleReason::AlreadyAtEpoch {
                 current: EpochId(2),
                 msg_epoch: EpochId(1),
             }
-        }
-    );
-    assert_json_fixture!(
-        "stale_not_for_this_client",
-        IngestOutcome::Stale {
-            reason: StaleReason::NotForThisClient
-        }
-    );
-    assert_json_fixture!(
-        "stale_unknown_group",
-        IngestOutcome::Stale {
-            reason: StaleReason::UnknownGroup
-        }
-    );
-    assert_json_fixture!(
-        "stale_own_echo",
-        IngestOutcome::Stale {
-            reason: StaleReason::OwnEcho
         }
     );
     assert_json_fixture!(
@@ -594,18 +566,6 @@ fn snapshot_ingest_outcomes() {
         "stale_invalid_against_canonical_state",
         IngestOutcome::Stale {
             reason: StaleReason::InvalidAgainstCanonicalState
-        }
-    );
-    assert_json_fixture!(
-        "stale_self_evicted",
-        IngestOutcome::Stale {
-            reason: StaleReason::SelfEvicted
-        }
-    );
-    assert_json_fixture!(
-        "stale_quarantined",
-        IngestOutcome::Stale {
-            reason: StaleReason::Quarantined
         }
     );
     assert_json_fixture!(

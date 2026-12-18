@@ -145,7 +145,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{AuditEvent, AuditEventKind, JsonlRecorder};
+    use crate::{AuditEventKind, JsonlRecorder};
 
     struct DropFlag {
         dropped: Arc<AtomicBool>,
@@ -238,9 +238,15 @@ mod tests {
     #[test]
     fn clones_record_into_one_session_and_one_sequence() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit-shared.jsonl");
+        let path = dir.path().join("audit-shared-v5.jsonl");
         let shared = SharedRecorder::new(Box::new(
-            JsonlRecorder::open(&path, "shared".into()).unwrap(),
+            JsonlRecorder::open_v5_with_account_ref(
+                &path,
+                "0123456789abcdef0123456789abcdef".into(),
+                None,
+                producer(),
+            )
+            .unwrap(),
         ));
         let engine = shared.clone();
         let app = shared.clone();
@@ -250,16 +256,19 @@ mod tests {
         }
         drop((engine, app, shared));
 
-        let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
+        let records: Vec<crate::v5::Record> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| crate::v5::Record::from_json(line.as_bytes()).unwrap())
             .collect();
-        let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
-        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
-        let sessions: std::collections::BTreeSet<_> = events
+        let seqs: Vec<u64> = records
             .iter()
-            .map(|event| event.recorder_session_id.clone())
+            .map(|record| record.fields().seq.get())
+            .collect();
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+        let sessions: std::collections::BTreeSet<_> = records
+            .iter()
+            .map(|record| record.fields().session_id.as_str().to_owned())
             .collect();
         assert_eq!(sessions.len(), 1);
     }

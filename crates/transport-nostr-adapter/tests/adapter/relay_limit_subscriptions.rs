@@ -117,7 +117,34 @@ impl Fixture {
         let adapter = NostrTransportAdapter::new(Arc::new(sdk.clone()));
         let forwarder = match notifications {
             FixtureNotifications::Forwarded => {
-                Some(sdk.spawn_notification_forwarder(adapter.clone()))
+                let mut stream = sdk.notifications();
+                let fwd_sdk = sdk.clone();
+                let fwd_adapter = adapter.clone();
+                Some(tokio::spawn(async move {
+                    while let Some(update) = stream.next().await {
+                        let transport_nostr_adapter::NotificationUpdate::Notification(notification) =
+                            update
+                        else {
+                            break;
+                        };
+                        if matches!(
+                            notification,
+                            transport_nostr_adapter::NostrSdkNotification::Shutdown
+                        ) {
+                            break;
+                        }
+                        if transport_nostr_adapter::dispatch_sdk_replay(
+                            notification,
+                            &fwd_adapter,
+                            None,
+                            &|reason: &str| fwd_sdk.subscription_refusal(reason),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                }))
             }
             FixtureNotifications::Manual => None,
         };

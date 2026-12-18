@@ -181,18 +181,6 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     ),
     # Convergence gates and simulator doctests (TLA+ step intentionally unmapped: needs Java/TLC)
     "Validate convergence execution-lane policy": ("just", "convergence-lane-policy"),
-    "Validate convergence failure-corpus lifecycle": (
-        "cargo",
-        "nextest",
-        "run",
-        "-p",
-        "convergence-campaign-runner",
-        "--test",
-        "campaign",
-        "--locked",
-        "-E",
-        "test(/^failure_corpus::/)",
-    ),
     "Run focused convergence regressions": ("just", "focused-convergence-regressions"),
     "Run simulator doctests": ("cargo", "test", "-p", "cgka-conformance-simulator", "--doc", "--locked"),
     # Tamarin proofs (pure-Python verifier tests only; Tamarin/Maude proof steps omitted)

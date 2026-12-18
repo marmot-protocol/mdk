@@ -16,12 +16,10 @@ use nostr::nips::nip59::GiftWrapBuilder;
 use nostr::prelude::{FinalizeEvent, FinalizeUnsignedEvent, Kind, RelayUrl};
 use tokio::sync::{Barrier, Notify};
 use transport_nostr_adapter::{
-    GROUP_BATCH_ROUTES, GroupBatchRoute, NostrAcquisitionCancellation, NostrAcquisitionError,
-    NostrAcquisitionRequest, NostrAcquisitionResult, NostrNotificationLossFloor,
-    NostrPublishOutcome, NostrRelayClient, NostrRelayEvent, NostrSubscription,
-    NostrTransportAdapter, RelayExportConsent, RelayIndex, SUBSCRIPTION_REFUSAL_REPORT_LIMIT,
-    SubscriptionRefusal, SubscriptionRefusalDisposition, SubscriptionRefusalReport,
-    SubscriptionRouteKind,
+    GROUP_BATCH_ROUTES, GroupBatchRoute, NostrNotificationLossFloor, NostrPublishOutcome,
+    NostrRelayClient, NostrRelayEvent, NostrSubscription, NostrTransportAdapter,
+    RelayExportConsent, RelayIndex, SUBSCRIPTION_REFUSAL_REPORT_LIMIT, SubscriptionRefusal,
+    SubscriptionRefusalDisposition, SubscriptionRefusalReport, SubscriptionRouteKind,
 };
 use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, NostrTransportEvent};
 
@@ -232,11 +230,6 @@ impl NostrRelayClient for StoredReplayRelayClient {
                 transport_group_id,
                 endpoints,
                 ..
-            }
-            | NostrSubscription::GroupMaintenance {
-                transport_group_id,
-                endpoints,
-                ..
             } => (vec![transport_group_id.clone()], endpoints),
             NostrSubscription::GroupBatch {
                 routes, endpoints, ..
@@ -331,9 +324,7 @@ impl NostrRelayClient for PartialFailureRelayClient {
         if self.fail_group_subscribes.load(Ordering::SeqCst)
             && matches!(
                 subscription,
-                NostrSubscription::Group { .. }
-                    | NostrSubscription::GroupBatch { .. }
-                    | NostrSubscription::GroupMaintenance { .. }
+                NostrSubscription::Group { .. } | NostrSubscription::GroupBatch { .. }
             )
         {
             return Err(cgka_traits::TransportAdapterError::Subscription(
@@ -370,12 +361,6 @@ impl NostrRelayClient for PartialFailureRelayClient {
 
 #[derive(Default)]
 struct FakeRelayClient {
-    scoped: Mutex<Vec<(String, NostrSubscription)>>,
-    scoped_removed: Mutex<Vec<String>>,
-    fail_scoped_remove: AtomicBool,
-    /// History acquisitions asked of the relay client. The adapter itself
-    /// asks for none; the recovery runner owns history acquisition.
-    acquisitions: Mutex<Vec<NostrAcquisitionRequest>>,
     subscriptions: Mutex<Vec<transport_nostr_adapter::NostrSubscription>>,
     unsubscribed: Mutex<Vec<transport_nostr_adapter::NostrSubscription>>,
     unsubscribed_accounts: Mutex<Vec<MemberId>>,
@@ -394,15 +379,6 @@ impl FakeRelayClient {
 
 #[async_trait]
 impl NostrRelayClient for FakeRelayClient {
-    async fn acquire_history(
-        &self,
-        request: NostrAcquisitionRequest,
-        _cancellation: NostrAcquisitionCancellation,
-    ) -> Result<NostrAcquisitionResult, NostrAcquisitionError> {
-        self.acquisitions.lock().unwrap().push(request);
-        Err(NostrAcquisitionError::Unsupported)
-    }
-
     async fn publish_event_for_account(
         &self,
         _account_id: &MemberId,
@@ -411,35 +387,6 @@ impl NostrRelayClient for FakeRelayClient {
         required_acks: usize,
     ) -> Result<NostrPublishOutcome, cgka_traits::TransportAdapterError> {
         self.publish_event(endpoints, event, required_acks).await
-    }
-
-    fn supports_scoped_subscriptions(&self) -> bool {
-        true
-    }
-    async fn subscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        id: String,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        self.subscriptions
-            .lock()
-            .unwrap()
-            .push(subscription.clone());
-        self.scoped.lock().unwrap().push((id, subscription));
-        Ok(())
-    }
-    async fn unsubscribe_scoped(
-        &self,
-        _subscription: NostrSubscription,
-        id: String,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        if self.fail_scoped_remove.swap(false, Ordering::SeqCst) {
-            return Err(cgka_traits::TransportAdapterError::Subscription(
-                "injected teardown failure".into(),
-            ));
-        }
-        self.scoped_removed.lock().unwrap().push(id);
-        Ok(())
     }
 
     async fn subscribe(
@@ -879,58 +826,6 @@ async fn group_replay_fans_out() {
     assert_eq!(second.message.timestamp, Timestamp(1_700_000_010));
     assert_eq!(first.received_at, second.received_at);
     assert_ne!(first.received_at, first.message.timestamp);
-}
-
-#[tokio::test(start_paused = true)]
-async fn reconciled_group_event_routes_only_to_the_compared_account() {
-    let relay = Arc::new(FakeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay);
-    let alice = MemberId::new(vec![0xA1; 32]);
-    let bob = MemberId::new(vec![0xB2; 32]);
-    let group_id = cgka_traits::GroupId::new(vec![0xC3; 32]);
-    let transport_group_id = vec![0xD4; 32];
-    let endpoint = TransportEndpoint("wss://group.example".into());
-    let subscription = TransportGroupSubscription {
-        group_id: group_id.clone(),
-        transport_group_id: transport_group_id.clone(),
-        endpoints: vec![endpoint.clone()],
-        retained_since: None,
-    };
-
-    for account_id in [alice, bob.clone()] {
-        adapter
-            .activate_account(TransportAccountActivation {
-                account_id,
-                inbox_endpoints: vec![TransportEndpoint("wss://inbox.example".into())],
-                group_subscriptions: vec![subscription.clone()],
-                since: None,
-            })
-            .await
-            .expect("account activation succeeds");
-    }
-
-    let delivered = adapter
-        .handle_reconciled_event(
-            &bob,
-            NostrRelayEvent {
-                endpoint,
-                subscription_id: None,
-                event: group_event("reconciled", &transport_group_id),
-            },
-        )
-        .await
-        .expect("reconciled event handled");
-
-    assert_eq!(delivered, 1);
-    let delivery = adapter.receive().await.unwrap().unwrap();
-    assert_eq!(delivery.account_id, bob);
-    assert_eq!(delivery.group_id_hint, Some(group_id));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), adapter.receive())
-            .await
-            .is_err(),
-        "another account sharing the route must not receive this account's reconciliation replay"
-    );
 }
 
 #[tokio::test]
@@ -1962,9 +1857,6 @@ async fn unsigned_and_tampered_group_events_fail_before_ingest() {
         for result in [
             adapter.handle_relay_event(copy.clone()).await,
             adapter
-                .handle_reconciled_event(&account, copy.clone())
-                .await,
-            adapter
                 .handle_group_relay_copy(copy.clone(), Some(&account))
                 .await,
         ] {
@@ -2198,9 +2090,7 @@ async fn restart_with_retained_route_backfills_and_routes_delayed_old_event() {
         .flat_map(|subscription| match subscription {
             NostrSubscription::Group { since, .. } => vec![*since],
             NostrSubscription::GroupBatch { routes, since, .. } => vec![*since; routes.len()],
-            NostrSubscription::AccountInbox { .. } | NostrSubscription::GroupMaintenance { .. } => {
-                Vec::new()
-            }
+            NostrSubscription::AccountInbox { .. } => Vec::new(),
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -2347,9 +2237,7 @@ fn issued_group_floors(relay: &FakeRelayClient) -> Vec<(u8, Option<Timestamp>)> 
                 .iter()
                 .map(|route| (route.transport_group_id[0], since))
                 .collect(),
-            NostrSubscription::AccountInbox { .. } | NostrSubscription::GroupMaintenance { .. } => {
-                Vec::new()
-            }
+            NostrSubscription::AccountInbox { .. } => Vec::new(),
         })
         .collect()
 }
@@ -4719,10 +4607,6 @@ async fn source_change_wakes_owner() {
         before,
         "membership changes wake the owner with a new source generation"
     );
-    assert!(
-        relay.acquisitions.lock().unwrap().is_empty(),
-        "a source change launches no IO of the adapter's own"
-    );
     let status = adapter.take_replay_status(&account).await;
     assert!(status.sources().all(|source| !source.admitted()));
     assert!(
@@ -5056,7 +4940,6 @@ fn subscription_since(subscription: &NostrSubscription) -> Option<Timestamp> {
         NostrSubscription::AccountInbox { since, .. }
         | NostrSubscription::Group { since, .. }
         | NostrSubscription::GroupBatch { since, .. } => *since,
-        NostrSubscription::GroupMaintenance { .. } => None,
     }
 }
 
@@ -5180,10 +5063,6 @@ async fn cancelled_epoch_keeps_owner_fence() {
     drop(metadata);
     drop(after);
 
-    assert!(
-        relay.acquisitions.lock().unwrap().is_empty(),
-        "receiver fencing cannot launch IO"
-    );
     assert!(
         adapter
             .take_replay_status(&account)
@@ -5338,79 +5217,6 @@ async fn overflow_keeps_live_order() {
     );
 }
 
-#[tokio::test]
-async fn overlapping_replay_keeps_copy() {
-    for finish_old in [false, true] {
-        let relay = Arc::new(FakeRelayClient::default());
-        let adapter = NostrTransportAdapter::new(relay.clone());
-        let account = MemberId::new(vec![0x93; 32]);
-        let group = sync_fixture_group(0x94);
-        adapter
-            .activate_account(TransportAccountActivation {
-                account_id: account.clone(),
-                inbox_endpoints: vec![],
-                group_subscriptions: vec![group.clone()],
-                since: Some(Timestamp(1_700_000_500)),
-            })
-            .await
-            .unwrap();
-        let live = issued_group_id(&relay.take_issued_subscriptions(), &group.group_id);
-        adapter
-            .handle_relay_eose(group.endpoints[0].clone(), live)
-            .await;
-        let first = adapter
-            .install_group_maintenance_recovery_subscription(
-                &account,
-                &group,
-                1,
-                Some(Timestamp(1_700_000_000)),
-            )
-            .await
-            .unwrap();
-        let second = adapter
-            .install_group_maintenance_recovery_subscription(
-                &account,
-                &group,
-                2,
-                Some(Timestamp(1_700_000_000)),
-            )
-            .await
-            .unwrap();
-        let event = group_event_at("both requests hold this ciphertext", &group, 1_700_000_100);
-        route_group_copy(&adapter, &group, &first, &event).await;
-        route_group_copy(&adapter, &group, &second, &event).await;
-        if finish_old {
-            adapter
-                .handle_relay_eose(group.endpoints[0].clone(), first.clone())
-                .await;
-        }
-        adapter
-            .remove_group_maintenance_recovery_subscription(&account, &first)
-            .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-                .await
-                .is_err()
-        );
-        adapter
-            .handle_relay_eose(group.endpoints[0].clone(), second.clone())
-            .await;
-        assert_group_delivery(&adapter, &account, &event).await;
-        wait_replay_eose(&adapter, &second).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(25), adapter.receive())
-                .await
-                .is_err()
-        );
-        let status = adapter.take_replay_status(&account).await;
-        assert!(
-            status.loss.is_none(),
-            "retiring one source loses no bytes while the other retains its copy"
-        );
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn oversized_replay_is_withheld() {
     // Keep every relay below a full page, so incomplete paging cannot mask
@@ -5543,581 +5349,6 @@ async fn observe_copy(adapter: &NostrTransportAdapter, copy: &NostrRelayEvent) {
             copy.event.created_at,
         )
         .await;
-}
-
-#[tokio::test]
-async fn maintenance_replays_on_join() {
-    let relay = Arc::new(StoredReplayRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    relay.attach(&adapter);
-    let account_id = MemberId::new(vec![1; 32]);
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![TransportEndpoint("wss://group.example".into())],
-        retained_since: None,
-    };
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account_id.clone(),
-            inbox_endpoints: vec![],
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    adapter
-        .install_group_maintenance_subscription(&account_id, &group)
-        .await
-        .unwrap();
-    assert_eq!(relay.replayed_deliveries.load(Ordering::SeqCst), 1);
-    let delivery = adapter.receive().await.unwrap().unwrap();
-    assert_eq!(delivery.account_id, account_id);
-    assert_eq!(delivery.group_id_hint, Some(group.group_id.clone()));
-    // An ordinary rebuild must retain the independent maintenance route.
-    adapter
-        .sync_account_groups(TransportGroupSync {
-            account_id: account_id.clone(),
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    let event = NostrRelayEvent {
-        endpoint: group.endpoints[0].clone(),
-        subscription_id: None,
-        event: group_event("31", &group.transport_group_id),
-    };
-    assert_eq!(adapter.handle_relay_event(event.clone()).await.unwrap(), 1);
-    adapter
-        .remove_group_maintenance_subscription(NostrSubscription::GroupMaintenance {
-            account_id,
-            group_id: group.group_id,
-            transport_group_id: group.transport_group_id,
-            endpoints: group.endpoints,
-            since: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(adapter.handle_relay_event(event).await.unwrap(), 0);
-}
-
-#[tokio::test]
-async fn maintenance_failure_cleans_up() {
-    let relay = Arc::new(PartialFailureRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    let account_id = MemberId::new(vec![1; 32]);
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![TransportEndpoint("wss://group.example".into())],
-        retained_since: None,
-    };
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account_id.clone(),
-            inbox_endpoints: vec![],
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    relay.fail_group_subscribes.store(true, Ordering::SeqCst);
-    assert!(
-        adapter
-            .install_group_maintenance_subscription(&account_id, &group)
-            .await
-            .is_err()
-    );
-    let subscription_id = NostrSubscription::GroupMaintenance {
-        account_id: account_id.clone(),
-        group_id: group.group_id.clone(),
-        transport_group_id: group.transport_group_id.clone(),
-        endpoints: group.endpoints.clone(),
-        since: None,
-    }
-    .subscription_id();
-    let event = NostrRelayEvent {
-        endpoint: group.endpoints[0].clone(),
-        subscription_id: Some(subscription_id.clone()),
-        event: group_event("31", &group.transport_group_id),
-    };
-    assert_eq!(adapter.handle_relay_event(event.clone()).await.unwrap(), 0);
-    relay.fail_group_subscribes.store(false, Ordering::SeqCst);
-    adapter
-        .install_group_maintenance_subscription(&account_id, &group)
-        .await
-        .unwrap();
-    observe_copy(&adapter, &event).await;
-    assert_eq!(adapter.handle_relay_event(event.clone()).await.unwrap(), 1);
-    assert_no_delivery(&adapter).await;
-    adapter
-        .handle_relay_eose(group.endpoints[0].clone(), subscription_id.clone())
-        .await;
-    assert_group_delivery(&adapter, &account_id, &event.event).await;
-    for group_subscriptions in [Some(vec![]), None] {
-        adapter
-            .install_group_maintenance_subscription(&account_id, &group)
-            .await
-            .unwrap();
-        adapter
-            .handle_relay_eose(group.endpoints[0].clone(), subscription_id.clone())
-            .await;
-        assert_eq!(
-            adapter.subscription_synced(&subscription_id).await,
-            Some(true)
-        );
-        if let Some(group_subscriptions) = group_subscriptions {
-            adapter
-                .activate_account(TransportAccountActivation {
-                    account_id: account_id.clone(),
-                    inbox_endpoints: vec![],
-                    group_subscriptions,
-                    since: None,
-                })
-                .await
-                .unwrap();
-        } else {
-            adapter.deactivate_account(&account_id).await.unwrap();
-        }
-        assert_eq!(adapter.subscription_synced(&subscription_id).await, None);
-        assert_eq!(adapter.subscription_any_eose(&subscription_id).await, None);
-    }
-    assert_eq!(adapter.handle_relay_event(event).await.unwrap(), 0);
-}
-
-#[tokio::test]
-async fn maintenance_cancel_cleans_up() {
-    let relay = Arc::new(BlockingSubscribeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    let account_id = MemberId::new(vec![1; 32]);
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![TransportEndpoint("wss://group.example".into())],
-        retained_since: None,
-    };
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account_id.clone(),
-            inbox_endpoints: vec![],
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    relay.block_subscribes.store(true, Ordering::SeqCst);
-    let pending = tokio::spawn({
-        let adapter = adapter.clone();
-        let account = account_id.clone();
-        let group = group.clone();
-        async move {
-            adapter
-                .install_group_maintenance_subscription(&account, &group)
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(5), relay.started.notified())
-        .await
-        .unwrap();
-    pending.abort();
-    assert!(pending.await.unwrap_err().is_cancelled());
-    relay.block_subscribes.store(false, Ordering::SeqCst);
-    // Acquiring the lifecycle lock also waits for cancellation cleanup.
-    adapter
-        .sync_account_groups(TransportGroupSync {
-            account_id,
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        adapter
-            .handle_relay_event(NostrRelayEvent {
-                endpoint: group.endpoints[0].clone(),
-                subscription_id: None,
-                event: group_event("31", &group.transport_group_id),
-            })
-            .await
-            .unwrap(),
-        0
-    );
-}
-
-#[tokio::test]
-async fn maintenance_teardown_retries() {
-    let relay = Arc::new(FlakyUnsubscribeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    let account_id = MemberId::new(vec![1; 32]);
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![TransportEndpoint("wss://group.example".into())],
-        retained_since: None,
-    };
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account_id.clone(),
-            inbox_endpoints: vec![],
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    let subscription = NostrSubscription::GroupMaintenance {
-        account_id: account_id.clone(),
-        group_id: group.group_id.clone(),
-        transport_group_id: group.transport_group_id.clone(),
-        endpoints: group.endpoints.clone(),
-        since: None,
-    };
-    // A plain retry drains the teardown; reinstalling first must preserve it.
-    for reinstall in [None, Some(&group)] {
-        let id = adapter
-            .install_group_maintenance_subscription(&account_id, &group)
-            .await
-            .unwrap();
-        relay.fail_next_unsubscribes.store(1, Ordering::SeqCst);
-        assert!(
-            adapter
-                .remove_group_maintenance_subscription(subscription.clone())
-                .await
-                .is_err()
-        );
-        assert_eq!(adapter.subscription_synced(&id).await, None);
-        assert_eq!(adapter.subscription_any_eose(&id).await, None);
-        assert_eq!(adapter.metrics().await.unsubscribe_retries_pending, 1);
-        let event = NostrRelayEvent {
-            endpoint: group.endpoints[0].clone(),
-            subscription_id: None,
-            event: group_event("31", &group.transport_group_id),
-        };
-        assert_eq!(adapter.handle_relay_event(event.clone()).await.unwrap(), 0);
-        if let Some(group) = reinstall {
-            adapter
-                .install_group_maintenance_subscription(&account_id, group)
-                .await
-                .unwrap();
-        }
-        adapter
-            .sync_account_groups(TransportGroupSync {
-                account_id: account_id.clone(),
-                group_subscriptions: vec![],
-                since: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(adapter.metrics().await.unsubscribe_retries_pending, 0);
-        assert_eq!(
-            relay.unsubscribed.lock().unwrap().as_slice(),
-            std::slice::from_ref(&subscription)
-        );
-        assert_eq!(
-            adapter.handle_relay_event(event).await.unwrap(),
-            usize::from(reinstall.is_some())
-        );
-    }
-}
-
-#[tokio::test]
-async fn recovery_maintenance_fences_late_eose_and_retries_exact_teardown() {
-    let relay = Arc::new(FakeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    let account = MemberId::new(vec![1; 32]);
-    let first = TransportEndpoint("wss://first.example".into());
-    let second = TransportEndpoint("wss://second.example".into());
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![first.clone(), second.clone()],
-        retained_since: None,
-    };
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account.clone(),
-            inbox_endpoints: vec![],
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    let old = adapter
-        .install_group_maintenance_recovery_subscription(&account, &group, 1, None)
-        .await
-        .unwrap();
-    assert_eq!(relay.scoped.lock().unwrap()[0].0, old);
-    adapter.handle_relay_eose(first.clone(), old.clone()).await;
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&old, &first).await,
-        Some(true)
-    );
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&old, &second).await,
-        Some(false)
-    );
-    assert_eq!(
-        adapter
-            .subscription_endpoint_eose(&old, &TransportEndpoint("wss://unknown.example".into()))
-            .await,
-        None
-    );
-    relay.fail_scoped_remove.store(true, Ordering::SeqCst);
-    assert!(
-        adapter
-            .remove_group_maintenance_recovery_subscription(&account, &old)
-            .await
-            .is_err()
-    );
-    assert_eq!(adapter.metrics().await.unsubscribe_retries_pending, 1);
-    let fresh = adapter
-        .install_group_maintenance_recovery_subscription(&account, &group, 2, None)
-        .await
-        .unwrap();
-    assert_ne!(fresh, old);
-    adapter.handle_relay_eose(second.clone(), old.clone()).await;
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&fresh, &second).await,
-        Some(false)
-    );
-    adapter
-        .sync_account_groups(TransportGroupSync {
-            account_id: account.clone(),
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(adapter.metrics().await.unsubscribe_retries_pending, 0);
-    assert_eq!(*relay.scoped_removed.lock().unwrap(), vec![old]);
-    adapter
-        .handle_relay_eose(second.clone(), fresh.clone())
-        .await;
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&fresh, &second).await,
-        Some(true)
-    );
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&fresh, &first).await,
-        Some(false)
-    );
-    assert!(
-        adapter
-            .remove_group_maintenance_recovery_subscription(&MemberId::new(vec![9; 32]), &fresh)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&fresh, &second).await,
-        Some(true)
-    );
-    adapter
-        .remove_group_maintenance_recovery_subscription(&account, &fresh)
-        .await
-        .unwrap();
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&fresh, &second).await,
-        None
-    );
-}
-
-#[tokio::test]
-async fn recovery_maintenance_req_carries_the_callers_history_floor() {
-    let relay = Arc::new(FakeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    let account = MemberId::new(vec![1; 32]);
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![TransportEndpoint("wss://group.example".into())],
-        retained_since: None,
-    };
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account.clone(),
-            inbox_endpoints: vec![],
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    relay.take_issued_subscriptions();
-
-    let floor = Some(Timestamp(1_700_000_000));
-    let id = adapter
-        .install_group_maintenance_recovery_subscription(&account, &group, 1, floor)
-        .await
-        .unwrap();
-    let scoped = relay.scoped.lock().unwrap().clone();
-    assert_eq!(scoped.len(), 1);
-    assert_eq!(scoped[0].0, id);
-    assert!(
-        matches!(
-            &scoped[0].1,
-            NostrSubscription::GroupMaintenance { since, .. } if *since == floor
-        ),
-        "the maintenance REQ is floored where the caller anchored it"
-    );
-
-    // The floor never reaches the id: the same session keeps its id.
-    let base = NostrSubscription::GroupMaintenance {
-        account_id: account.clone(),
-        group_id: group.group_id.clone(),
-        transport_group_id: group.transport_group_id.clone(),
-        endpoints: group.endpoints.clone(),
-        since: None,
-    };
-    assert_eq!(
-        NostrSubscription::GroupMaintenance {
-            account_id: account.clone(),
-            group_id: group.group_id.clone(),
-            transport_group_id: group.transport_group_id.clone(),
-            endpoints: group.endpoints.clone(),
-            since: floor,
-        }
-        .subscription_id(),
-        base.subscription_id()
-    );
-
-    // The legacy install keeps its full-history request.
-    adapter
-        .install_group_maintenance_subscription(&account, &group)
-        .await
-        .unwrap();
-    assert!(matches!(
-        relay.take_issued_subscriptions().last(),
-        Some(NostrSubscription::GroupMaintenance { since: None, .. })
-    ));
-}
-
-#[tokio::test]
-async fn unsupported_recovery_maintenance_never_stages_or_queues_teardown() {
-    let relay = Arc::new(ConcurrentSubscribeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    let account = MemberId::new(vec![1; 32]);
-    adapter
-        .activate_account(TransportAccountActivation {
-            account_id: account.clone(),
-            inbox_endpoints: vec![],
-            group_subscriptions: vec![],
-            since: None,
-        })
-        .await
-        .unwrap();
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-        retained_since: None,
-    };
-    let before = relay.started.load(Ordering::SeqCst);
-    for attempt in 1..=3 {
-        assert!(
-            adapter
-                .install_group_maintenance_recovery_subscription(&account, &group, attempt, None)
-                .await
-                .is_err()
-        );
-    }
-    assert_eq!(relay.started.load(Ordering::SeqCst), before);
-    assert_eq!(adapter.metrics().await.unsubscribe_retries_pending, 0);
-}
-
-#[tokio::test]
-async fn recovery_maintenance_never_reopens_a_consumed_attempt() {
-    let relay = Arc::new(FakeRelayClient::default());
-    let adapter = NostrTransportAdapter::new(relay.clone());
-    let account = MemberId::new(vec![1; 32]);
-    let endpoint = TransportEndpoint("wss://relay.example".into());
-    let group = TransportGroupSubscription {
-        group_id: cgka_traits::GroupId::new(vec![2; 16]),
-        transport_group_id: vec![3; 32],
-        endpoints: vec![endpoint.clone()],
-        retained_since: None,
-    };
-    let activation = TransportAccountActivation {
-        account_id: account.clone(),
-        inbox_endpoints: vec![],
-        group_subscriptions: vec![],
-        since: None,
-    };
-    adapter.activate_account(activation.clone()).await.unwrap();
-    let id = adapter
-        .install_group_maintenance_recovery_subscription(&account, &group, 7, None)
-        .await
-        .unwrap();
-    assert!(id.starts_with("marmot:maintenance-recovery:"));
-    assert!(id.len() <= 64);
-    adapter
-        .handle_relay_eose(endpoint.clone(), id.clone())
-        .await;
-    assert_eq!(
-        adapter
-            .install_group_maintenance_recovery_subscription(&account, &group, 7, None)
-            .await
-            .unwrap(),
-        id
-    );
-    assert_eq!(
-        relay.scoped.lock().unwrap().len(),
-        1,
-        "live join must not issue another REQ"
-    );
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&id, &endpoint).await,
-        Some(true)
-    );
-    relay.fail_scoped_remove.store(true, Ordering::SeqCst);
-    assert!(
-        adapter
-            .remove_group_maintenance_recovery_subscription(&account, &id)
-            .await
-            .is_err()
-    );
-    assert!(
-        adapter
-            .install_group_maintenance_recovery_subscription(&account, &group, 7, None)
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        adapter.metrics().await.unsubscribe_retries_pending,
-        1,
-        "failed reuse must preserve exact CLOSE intent"
-    );
-    adapter
-        .handle_relay_eose(endpoint.clone(), id.clone())
-        .await;
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&id, &endpoint).await,
-        None
-    );
-    adapter
-        .remove_group_maintenance_recovery_subscription(&account, &id)
-        .await
-        .unwrap();
-    assert!(
-        adapter
-            .install_group_maintenance_recovery_subscription(&account, &group, 7, None)
-            .await
-            .is_err()
-    );
-    adapter.activate_account(activation).await.unwrap();
-    assert!(
-        adapter
-            .install_group_maintenance_recovery_subscription(&account, &group, 6, None)
-            .await
-            .is_err()
-    );
-    let fresh = adapter
-        .install_group_maintenance_recovery_subscription(&account, &group, 8, None)
-        .await
-        .unwrap();
-    adapter.handle_relay_eose(endpoint.clone(), id).await;
-    assert_eq!(
-        adapter.subscription_endpoint_eose(&fresh, &endpoint).await,
-        Some(false)
-    );
 }
 
 fn refusal(
@@ -7103,16 +6334,6 @@ async fn local_publish_joins_native_history_and_fans_out_once_per_account_route(
     ));
 }
 
-async fn wait_replay_eose(adapter: &NostrTransportAdapter, id: &str) {
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while adapter.subscription_synced(id).await != Some(true) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the group's replay finishes releasing");
-}
-
 async fn replay_loss(
     adapter: &NostrTransportAdapter,
     account: &MemberId,
@@ -7362,10 +6583,6 @@ async fn forced_replay_holds_history() {
                 transport_nostr_adapter::ReplayRestart::ReceiverLoss
             )
             .await
-    );
-    assert!(
-        relay.acquisitions.lock().unwrap().is_empty(),
-        "metadata does not grant IO"
     );
     let mut loss = None;
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -7697,94 +6914,6 @@ async fn partial_peer_expires() {
     route_group_copy(&adapter, &group, &id, &later).await;
     assert_group_delivery(&adapter, &account, &later).await;
     assert_replay_idle(&adapter, &account).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn wider_source_survives_failure() {
-    for retire_complete in [false, true] {
-        let relay = Arc::new(FakeRelayClient::default());
-        let adapter = NostrTransportAdapter::new(relay.clone());
-        let account = MemberId::new(vec![0xB5; 32]);
-        let group = sync_fixture_group(0xB6);
-        let floor = 1_700_000_000;
-        adapter
-            .activate_account(TransportAccountActivation {
-                account_id: account.clone(),
-                inbox_endpoints: vec![],
-                group_subscriptions: vec![group.clone()],
-                since: Some(Timestamp(floor + 1_000)),
-            })
-            .await
-            .unwrap();
-        let live_id = group_subscription_id(&adapter, &account, &group).await;
-        adapter
-            .handle_relay_eose(group.endpoints[0].clone(), live_id.clone())
-            .await;
-        let wide = adapter
-            .install_group_maintenance_recovery_subscription(
-                &account,
-                &group,
-                1,
-                Some(Timestamp(floor)),
-            )
-            .await
-            .unwrap();
-        let narrow = adapter
-            .install_group_maintenance_recovery_subscription(
-                &account,
-                &group,
-                2,
-                Some(Timestamp(floor + 500)),
-            )
-            .await
-            .unwrap();
-        let older = group_event_at(
-            "only the healthy wider request owns this",
-            &group,
-            floor + 100,
-        );
-        let shared = group_event_at("both requests own this copy", &group, floor + 600);
-        let failed = group_event_at(
-            "only the failed narrow source owns this",
-            &group,
-            floor + 700,
-        );
-        route_group_copy(&adapter, &group, &wide, &shared).await;
-        route_group_copy(&adapter, &group, &wide, &older).await;
-        route_group_copy(&adapter, &group, &narrow, &failed).await;
-        route_group_copy(&adapter, &group, &narrow, &shared).await;
-        adapter
-            .handle_relay_eose(group.endpoints[0].clone(), wide.clone())
-            .await;
-        if retire_complete {
-            adapter
-                .remove_group_maintenance_recovery_subscription(&account, &wide)
-                .await
-                .unwrap();
-        }
-        let live = group_event_at("live survives narrow-source failure", &group, floor + 2_000);
-        route_group_copy(&adapter, &group, &live_id, &live).await;
-        assert!(adapter.take_replay_status(&account).await.pending);
-        assert_no_delivery(&adapter).await;
-        adapter
-            .handle_relay_closed(
-                group.endpoints[0].clone(),
-                narrow.clone(),
-                refusal(None, SubscriptionRefusalDisposition::Dropped),
-            )
-            .await;
-        assert_eq!(
-            replay_loss(&adapter, &account).await,
-            NostrNotificationLossFloor::Since(floor + 500),
-            "the narrower loss floor is safe only because the older healthy claims survive"
-        );
-        for event in [&older, &shared, &live] {
-            assert_group_delivery(&adapter, &account, event).await;
-        }
-        assert_eq!(adapter.subscription_synced(&narrow).await, Some(false));
-        assert_no_delivery(&adapter).await;
-        assert_replay_idle(&adapter, &account).await;
-    }
 }
 
 /// A replay that delivered a full page may have been clamped by the relay.

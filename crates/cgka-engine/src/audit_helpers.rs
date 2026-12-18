@@ -94,17 +94,9 @@ pub(crate) fn ingest_outcome_kind_str(outcome: &IngestOutcome) -> &'static str {
     }
 }
 
-#[expect(
-    deprecated,
-    reason = "maps every StaleReason variant, deprecated ones included, to its audit string"
-)]
 pub(crate) fn stale_reason_str(reason: &StaleReason) -> &'static str {
     match reason {
-        StaleReason::AlreadySeen => "already_seen",
         StaleReason::AlreadyAtEpoch { .. } => "already_at_epoch",
-        StaleReason::NotForThisClient => "not_for_this_client",
-        StaleReason::UnknownGroup => "unknown_group",
-        StaleReason::OwnEcho => "own_echo",
         StaleReason::PreMembership => "pre_membership",
         StaleReason::PredatesLocalCopy => "predates_local_copy",
         StaleReason::BeyondAnchor => "beyond_anchor",
@@ -112,8 +104,6 @@ pub(crate) fn stale_reason_str(reason: &StaleReason) -> &'static str {
         StaleReason::BeyondAppRetention => "beyond_app_retention",
         StaleReason::LosingBranch => "losing_branch",
         StaleReason::InvalidAgainstCanonicalState => "invalid_against_canonical_state",
-        StaleReason::SelfEvicted => "self_evicted",
-        StaleReason::Quarantined => "quarantined",
     }
 }
 
@@ -872,7 +862,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_state_change_kind_strings_match_v4_schema() {
+    fn group_state_change_kind_strings_match_v5_schema() {
         let member = MemberId::new(vec![0; 32]);
         let changes = [
             GroupStateChange::MemberAdded {
@@ -957,14 +947,12 @@ mod tests {
             .map(group_state_change_kind_str)
             .collect::<BTreeSet<_>>();
 
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../marmot-forensics/schema/audit-log-event.v4.schema.json"
-        ))
-        .expect("v4 schema parses");
+        let schema: serde_json::Value =
+            serde_json::from_str(marmot_forensics::v5::JSON_SCHEMA).expect("v5 schema parses");
         let defined = schema
-            .pointer("/$defs/groupStateChangeKind/enum")
+            .pointer("/$defs/Operational_groupStateChangeKind/enum")
             .and_then(serde_json::Value::as_array)
-            .expect("groupStateChangeKind enum")
+            .expect("Operational_groupStateChangeKind enum")
             .iter()
             .map(|value| value.as_str().expect("change kind string"))
             .collect::<BTreeSet<_>>();
@@ -987,9 +975,10 @@ mod tests {
 
     #[test]
     fn removal_and_leave_subjects_join_source_local_member_ref() {
+        use marmot_forensics::v5::{BuildProfile, Event, Platform, Producer, Record};
         use marmot_forensics::{
             AuditEventKind, AuditRecord, AuditSourceContext, ForensicRecorder, JsonlRecorder,
-            default_jsonl_path,
+            default_v5_jsonl_path,
         };
         use tempfile::TempDir;
 
@@ -1003,8 +992,20 @@ mod tests {
         assert_ne!(producer_ref, other_ref);
 
         let dir = TempDir::new().unwrap();
-        let path = default_jsonl_path(dir.path(), "engine-join");
-        let recorder = JsonlRecorder::open(&path, "engine-join".into()).unwrap();
+        let engine_id = "11".repeat(16);
+        let path = default_v5_jsonl_path(dir.path(), &engine_id);
+        let recorder = JsonlRecorder::open_v5_with_account_ref(
+            &path,
+            engine_id,
+            None,
+            Producer {
+                mdk_revision: None,
+                build_profile: BuildProfile::Debug,
+                platform: Platform::Other,
+                host_build: None,
+            },
+        )
+        .unwrap();
         recorder.record(AuditRecord::new(
             None,
             AuditEventKind::SourceContext {
@@ -1047,21 +1048,31 @@ mod tests {
         ));
         drop(recorder);
 
-        let events: Vec<marmot_forensics::AuditEvent> = std::fs::read_to_string(&path)
+        let events: Vec<AuditEventKind> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .filter_map(|line| {
+                match Record::from_json(line.as_bytes())
+                    .unwrap()
+                    .fields()
+                    .event
+                    .clone()
+                {
+                    Event::Operational(op) => Some(op.kind),
+                    _ => None,
+                }
+            })
             .collect();
         let source = events
             .iter()
-            .find_map(|event| match &event.kind {
+            .find_map(|kind| match kind {
                 AuditEventKind::SourceContext { source } => source.local_member_ref.clone(),
                 _ => None,
             })
             .expect("source local_member_ref");
         let membership: Vec<_> = events
             .iter()
-            .filter_map(|event| match &event.kind {
+            .filter_map(|kind| match kind {
                 AuditEventKind::GroupStateChanged {
                     change_kind,
                     membership_change_source,

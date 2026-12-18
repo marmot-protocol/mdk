@@ -296,7 +296,7 @@ mod tests {
         drop(owner);
         let app = open_app(root.path()).unwrap();
         assert!(!file.exists());
-        // A new v4 recorder remains live and untouched by a rejected second open.
+        // A new v5 recorder remains live and untouched by a rejected second open.
         app.account_home().create_account("bob").unwrap();
         let recorder = app.build_audit_recorder("bob", true);
         let path = recorder.audit_log_path().unwrap();

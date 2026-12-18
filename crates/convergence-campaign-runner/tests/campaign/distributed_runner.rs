@@ -1,16 +1,12 @@
-use std::collections::BTreeSet;
-
 use cgka_conformance_simulator::{
     GeneratedScenarioCase, GeneratedScenarioInputV1, GeneratedSubjectKind, ScenarioInputFormatV1,
-    ScenarioSpec, ScenarioStep, canonical_scenario_ir_sha256,
-    cross_route_app_runtime_recovery_public_scenario,
+    ScenarioSpec, canonical_scenario_ir_sha256, cross_route_app_runtime_recovery_public_scenario,
 };
 use convergence_campaign_runner::{
     ContainerBackendV1, DistributedBackendV1, DistributedCampaignManifestV1, DistributedFaultV1,
     DistributedParticipantV1, FaultPeerV1, OciRuntimeV1, ParticipantCiphersuiteModeV1,
-    ScenarioArtifactV1, ScheduledFaultV1, VirtualMachineBackendV1, VirtualMachineCapabilityV1,
-    build_execution_plan, container_node_launch, load_manifest, run_manifest,
-    validate_scenario_bytes, verify_manifest_inputs,
+    ScenarioArtifactV1, ScheduledFaultV1, build_execution_plan, container_node_launch,
+    load_manifest, validate_scenario_bytes, verify_manifest_inputs,
 };
 use sha2::Digest;
 
@@ -394,9 +390,7 @@ fn distributed_manifest_selects_a_generated_input_and_pins_its_canonical_ir() {
 fn container_manifest_selects_the_shared_four_party_cross_route_ir() {
     let (_root, mut manifest) = container_manifest();
     manifest.faults.clear();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.enable_retained_relay_control = true;
     let scenario = cross_route_app_runtime_recovery_public_scenario();
     let bytes = serde_json::to_vec_pretty(&scenario).unwrap();
@@ -441,69 +435,6 @@ fn container_manifest_selects_the_shared_four_party_cross_route_ir() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn vm_run_materializes_the_selected_generated_input_as_canonical_ir() {
-    let (_root, mut manifest) = container_manifest();
-    let scenario = ScenarioSpec {
-        name: "saved-vm-input".into(),
-        spec_version: "2".into(),
-        clients: vec!["alice".into(), "bob".into()],
-        topology: Default::default(),
-        steps: vec![ScenarioStep::Barrier {
-            name: "slow-disk".into(),
-        }],
-    };
-    let input = GeneratedScenarioInputV1::new(GeneratedScenarioCase {
-        family_name: "saved-vm/v1".into(),
-        generator_version: "3".into(),
-        seed: 91,
-        case_index: 4,
-        workload_profile: None,
-        subject: GeneratedSubjectKind::Engine,
-        scenario: scenario.clone(),
-        expected_outcomes: Vec::new(),
-    });
-    let bytes = serde_json::to_vec_pretty(&input).unwrap();
-    fs_private::write_private(&manifest.scenario.path, &bytes).unwrap();
-    let resolved = cgka_conformance_simulator::resolve_scenario_input_bytes(&bytes).unwrap();
-    manifest.scenario.sha256 = hex::encode(sha2::Sha256::digest(&bytes));
-    manifest.scenario.canonical_ir_sha256 = Some(resolved.provenance.canonical_ir_sha256.clone());
-    for participant in &mut manifest.participants {
-        participant.container_image = None;
-    }
-    manifest.faults = vec![ScheduledFaultV1 {
-        at_barrier: "slow-disk".into(),
-        action: DistributedFaultV1::SlowBlockDevice {
-            participant: "alice".into(),
-            latency_ms: 10,
-        },
-    }];
-    manifest.backend = DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-        driver_contract_version: "1".into(),
-        driver: "test".into(),
-        driver_args: vec!["-f".into(), "{scenario}".into()],
-        cleanup_args: vec!["-f".into(), "{manifest}".into()],
-        timeout_seconds: 5,
-        cleanup_timeout_seconds: 5,
-        capabilities: BTreeSet::from([VirtualMachineCapabilityV1::BlockDeviceLatency]),
-    });
-
-    let receipt = run_manifest(&manifest).await.unwrap();
-    assert!(receipt.completed, "{receipt:#?}");
-    let canonical_path = manifest.output_dir.join("canonical-scenario.json");
-    let materialized: ScenarioSpec =
-        serde_json::from_slice(&std::fs::read(canonical_path).unwrap()).unwrap();
-    assert_eq!(materialized, scenario);
-    let normalized: DistributedCampaignManifestV1 = serde_json::from_slice(
-        &std::fs::read(manifest.output_dir.join("normalized-manifest.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        normalized.scenario.canonical_ir_sha256,
-        Some(resolved.provenance.canonical_ir_sha256)
-    );
-}
-
 #[test]
 fn uppercase_yaml_extension_uses_the_yaml_parser() {
     let (root, manifest) = container_manifest();
@@ -535,9 +466,7 @@ fn manifest_rejects_empty_output_and_participant_image_override() {
 fn container_namespace_rejects_docker_name_separators_and_edge_punctuation() {
     let (_root, mut manifest) = container_manifest();
     for invalid in ["campaign:one", "-campaign", "campaign-"] {
-        let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-            unreachable!();
-        };
+        let DistributedBackendV1::Container(container) = &mut manifest.backend;
         container.namespace = invalid.into();
         assert_eq!(
             manifest.validate().unwrap_err().code,
@@ -549,9 +478,7 @@ fn container_namespace_rejects_docker_name_separators_and_edge_punctuation() {
 #[test]
 fn cleartext_isolated_relay_requires_manifest_level_operator_approval() {
     let (_root, mut manifest) = container_manifest();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.allow_cleartext_isolated_relay = false;
     assert_eq!(
         manifest.validate().unwrap_err().code,
@@ -562,9 +489,7 @@ fn cleartext_isolated_relay_requires_manifest_level_operator_approval() {
 #[test]
 fn retained_relay_control_requires_the_repo_owned_relay_command() {
     let (_root, mut manifest) = container_manifest();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.enable_retained_relay_control = true;
     container.relay_command = vec!["third-party-relay".into()];
     assert_eq!(
@@ -592,9 +517,7 @@ fn container_backend_rejects_vacuous_participant_partitions() {
 #[test]
 fn mutable_container_images_require_an_explicit_local_opt_out() {
     let (_root, mut manifest) = container_manifest();
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.allow_mutable_image_references = false;
     assert_eq!(
         manifest.validate().unwrap_err().code,
@@ -602,9 +525,7 @@ fn mutable_container_images_require_an_explicit_local_opt_out() {
     );
 
     let digest = "ab".repeat(32);
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.default_participant_image = format!("marmot-conformance@sha256:{digest}");
     container.relay_image = format!("marmot-conformance@sha256:{digest}");
     for participant in &mut manifest.participants {
@@ -613,9 +534,7 @@ fn mutable_container_images_require_an_explicit_local_opt_out() {
     manifest.validate().unwrap();
 
     let local_image_id = format!("sha256:{digest}");
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.default_participant_image = local_image_id.clone();
     container.relay_image = local_image_id.clone();
     for participant in &mut manifest.participants {
@@ -672,32 +591,6 @@ fn faults_sharing_a_barrier_keep_distinct_compensation_boundaries() {
 }
 
 #[cfg(unix)]
-#[test]
-fn vm_plan_rejects_non_utf8_argv_paths() {
-    use std::os::unix::ffi::OsStringExt;
-
-    let (_root, mut manifest) = container_manifest();
-    manifest.faults = vec![ScheduledFaultV1 {
-        at_barrier: "slow-disk".into(),
-        action: DistributedFaultV1::SlowBlockDevice {
-            participant: "alice".into(),
-            latency_ms: 50,
-        },
-    }];
-    manifest.backend = DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-        driver_contract_version: "1".into(),
-        driver: "/tmp/driver".into(),
-        driver_args: vec!["{scenario}".into()],
-        cleanup_args: vec!["cleanup".into(), "{manifest}".into()],
-        timeout_seconds: 7_200,
-        cleanup_timeout_seconds: 300,
-        capabilities: BTreeSet::from([VirtualMachineCapabilityV1::BlockDeviceLatency]),
-    });
-    manifest.output_dir = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff]));
-    let error = build_execution_plan(&manifest).unwrap_err();
-    assert_eq!(error.code, "non_utf8_path");
-}
-
 #[test]
 fn mixed_builds_select_an_exact_image_per_participant() {
     let (_root, manifest) = container_manifest();
@@ -767,203 +660,11 @@ fn database_contention_requires_whole_second_duration() {
 }
 
 #[test]
-fn slow_block_devices_require_a_capable_vm_backend() {
-    let (_root, mut manifest) = container_manifest();
-    manifest.faults = vec![ScheduledFaultV1 {
-        at_barrier: "slow-disk".into(),
-        action: DistributedFaultV1::SlowBlockDevice {
-            participant: "alice".into(),
-            latency_ms: 50,
-        },
-    }];
-    let error = manifest.validate().unwrap_err();
-    assert_eq!(error.code, "vm_required_for_block_latency");
-
-    manifest.backend = DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-        driver_contract_version: "1".into(),
-        driver: "/usr/local/bin/cgka-vm-campaign".into(),
-        driver_args: vec![
-            "campaign".into(),
-            "--scenario".into(),
-            "{scenario}".into(),
-            "--participants".into(),
-            "{participant_count}".into(),
-            "--output".into(),
-            "{output_dir}".into(),
-        ],
-        cleanup_args: vec![
-            "cleanup".into(),
-            "--manifest".into(),
-            "{manifest}".into(),
-            "--output".into(),
-            "{output_dir}".into(),
-        ],
-        timeout_seconds: 7_200,
-        cleanup_timeout_seconds: 300,
-        capabilities: BTreeSet::from([VirtualMachineCapabilityV1::BlockDeviceLatency]),
-    });
-    manifest.validate().unwrap();
-    let plan = build_execution_plan(&manifest).unwrap();
-    assert_eq!(plan.backend, "virtual_machine");
-    assert!(plan.vm_driver.as_ref().unwrap().args.contains(&"2".into()));
-    assert!(
-        plan.vm_driver
-            .as_ref()
-            .unwrap()
-            .args
-            .iter()
-            .any(|argument| { argument.ends_with("canonical-scenario.json") })
-    );
-    assert_eq!(plan.cleanup.len(), 1);
-    assert_eq!(plan.cleanup[0].purpose, "cleanup_external_vm_campaign");
-    assert!(
-        plan.cleanup[0]
-            .args
-            .iter()
-            .any(|argument| argument.ends_with("normalized-manifest.json"))
-    );
-}
-
-#[test]
-fn vm_faults_require_each_backend_capability_they_use() {
-    let (_root, mut manifest) = container_manifest();
-    manifest.faults = vec![
-        ScheduledFaultV1 {
-            at_barrier: "network".into(),
-            action: DistributedFaultV1::NetworkReset {
-                participant: "alice".into(),
-            },
-        },
-        ScheduledFaultV1 {
-            at_barrier: "filesystem".into(),
-            action: DistributedFaultV1::FillDisk {
-                participant: "alice".into(),
-                bytes: 1024,
-            },
-        },
-        ScheduledFaultV1 {
-            at_barrier: "host".into(),
-            action: DistributedFaultV1::CrashParticipantHost {
-                participant: "bob".into(),
-            },
-        },
-    ];
-    let required = BTreeSet::from([
-        VirtualMachineCapabilityV1::KernelNetworkIsolation,
-        VirtualMachineCapabilityV1::FilesystemFaults,
-        VirtualMachineCapabilityV1::HostIsolation,
-    ]);
-    assert_eq!(manifest.required_vm_capabilities(), required);
-    manifest.backend = DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-        driver_contract_version: "1".into(),
-        driver: "/tmp/driver".into(),
-        driver_args: Vec::new(),
-        cleanup_args: vec!["cleanup".into(), "{manifest}".into()],
-        timeout_seconds: 7_200,
-        cleanup_timeout_seconds: 300,
-        capabilities: BTreeSet::from([VirtualMachineCapabilityV1::HostIsolation]),
-    });
-    assert_eq!(
-        manifest.validate().unwrap_err().code,
-        "missing_vm_capability"
-    );
-    let DistributedBackendV1::VirtualMachine(vm) = &mut manifest.backend else {
-        unreachable!();
-    };
-    vm.capabilities = required;
-    manifest.validate().unwrap();
-}
-
-#[test]
-fn vm_backend_is_rejected_when_containers_can_represent_the_campaign() {
-    let (_root, mut manifest) = container_manifest();
-    manifest.faults.clear();
-    manifest.backend = DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-        driver_contract_version: "1".into(),
-        driver: "/tmp/driver".into(),
-        driver_args: Vec::new(),
-        cleanup_args: vec!["cleanup".into(), "{manifest}".into()],
-        timeout_seconds: 7_200,
-        cleanup_timeout_seconds: 300,
-        capabilities: BTreeSet::from([VirtualMachineCapabilityV1::HostIsolation]),
-    });
-    let error = manifest.validate().unwrap_err();
-    assert_eq!(error.code, "unnecessary_vm_backend");
-}
-
-#[test]
-fn vm_backend_requires_a_campaign_scale_timeout() {
-    let (_root, mut manifest) = container_manifest();
-    manifest.faults = vec![ScheduledFaultV1 {
-        at_barrier: "slow-disk".into(),
-        action: DistributedFaultV1::SlowBlockDevice {
-            participant: "alice".into(),
-            latency_ms: 50,
-        },
-    }];
-    manifest.backend = DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-        driver_contract_version: "1".into(),
-        driver: "/tmp/driver".into(),
-        driver_args: Vec::new(),
-        cleanup_args: vec!["cleanup".into(), "{manifest}".into()],
-        timeout_seconds: 0,
-        cleanup_timeout_seconds: 300,
-        capabilities: BTreeSet::from([VirtualMachineCapabilityV1::BlockDeviceLatency]),
-    });
-    let error = manifest.validate().unwrap_err();
-    assert_eq!(error.code, "vm_timeout");
-}
-
-#[test]
-fn vm_backend_requires_the_versioned_cleanup_contract() {
-    let (_root, mut manifest) = container_manifest();
-    manifest.faults = vec![ScheduledFaultV1 {
-        at_barrier: "slow-disk".into(),
-        action: DistributedFaultV1::SlowBlockDevice {
-            participant: "alice".into(),
-            latency_ms: 50,
-        },
-    }];
-    manifest.backend = DistributedBackendV1::VirtualMachine(VirtualMachineBackendV1 {
-        driver_contract_version: "0".into(),
-        driver: "/tmp/driver".into(),
-        driver_args: Vec::new(),
-        cleanup_args: vec!["cleanup".into()],
-        timeout_seconds: 7_200,
-        cleanup_timeout_seconds: 300,
-        capabilities: BTreeSet::from([VirtualMachineCapabilityV1::BlockDeviceLatency]),
-    });
-    assert_eq!(
-        manifest.validate().unwrap_err().code,
-        "vm_driver_contract_version"
-    );
-
-    {
-        let DistributedBackendV1::VirtualMachine(vm) = &mut manifest.backend else {
-            unreachable!();
-        };
-        vm.driver_contract_version = "1".into();
-        vm.cleanup_args.clear();
-    }
-    assert_eq!(manifest.validate().unwrap_err().code, "vm_cleanup_contract");
-    {
-        let DistributedBackendV1::VirtualMachine(vm) = &mut manifest.backend else {
-            unreachable!();
-        };
-        vm.cleanup_args.push("cleanup".into());
-        vm.cleanup_timeout_seconds = 0;
-    }
-    assert_eq!(manifest.validate().unwrap_err().code, "vm_cleanup_contract");
-}
-
-#[test]
 fn classical_only_participant_and_blossom_sidecar_wire_expected_container_argv() {
     let (_root, mut manifest) = container_manifest();
     manifest.faults.clear();
     manifest.participants[1].ciphersuite_mode = ParticipantCiphersuiteModeV1::ClassicalOnly;
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.enable_blossom_sidecar = true;
 
     let plan = build_execution_plan(&manifest).unwrap();
@@ -1006,9 +707,7 @@ fn classical_only_participant_and_blossom_sidecar_wire_expected_container_argv()
     let roundtrip: DistributedCampaignManifestV1 = serde_json::from_str(&serialized).unwrap();
     assert_eq!(roundtrip, manifest);
 
-    let DistributedBackendV1::Container(container) = &mut manifest.backend else {
-        unreachable!();
-    };
+    let DistributedBackendV1::Container(container) = &mut manifest.backend;
     container.relay_command = vec!["third-party-relay".into()];
     assert_eq!(
         manifest.validate().unwrap_err().code,

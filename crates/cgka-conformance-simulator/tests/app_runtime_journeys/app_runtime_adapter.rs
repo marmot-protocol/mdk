@@ -893,3 +893,52 @@ async fn pq_external_ratchet_tree_welcome_uses_loopback_blossom_and_recovers_fro
 
     subject.shutdown().await.expect("harness shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subject_set_client_online_settles_startup_catch_up() {
+    use cgka_conformance_simulator::ConvergenceSubject;
+
+    let clients = vec!["alice".to_owned()];
+    let mut subject = AppRuntimeHarness::new(&clients).await.unwrap();
+    subject.select_scenario_group("main", true).unwrap();
+    subject
+        .create_group(cgka_conformance_simulator::SubjectCreateGroup {
+            action_id: "create",
+            creator: "alice",
+            name: "catch-up-settle",
+            invitees: &[],
+            required_features: &[],
+            initial_admins: &["alice".into()],
+            pending: "create",
+        })
+        .await
+        .unwrap();
+    async fn catch_up_attempts(subject: &mut AppRuntimeHarness, clients: &[String]) -> u64 {
+        subject.observations(clients).await.unwrap()[0]
+            .local
+            .catch_up_attempts
+    }
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+
+    // Direct `set_online` and `ConvergenceSubject::restart` keep cold-reopen
+    // semantics (local readiness without waiting on startup catch-up).
+    subject.set_online("alice", false).await.unwrap();
+    subject.set_online("alice", true).await.unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+    ConvergenceSubject::restart(&mut subject, "alice").unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+
+    // Scenario-level `ReconnectClient` (`set_client_online(..., true)`)
+    // settles startup catch-up before returning; going offline does not.
+    ConvergenceSubject::set_client_online(&mut subject, "alice", false).unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 0);
+    ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 1);
+
+    // `ReconnectClient` on an already-online participant reopens a fresh
+    // runtime and settles that runtime's startup catch-up too.
+    ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+    assert_eq!(catch_up_attempts(&mut subject, &clients).await, 2);
+
+    subject.shutdown().await.unwrap();
+}

@@ -22,7 +22,7 @@ for reconnect/backoff and relay status mechanics.
 | Path | Owns |
 | --- | --- |
 | `src/lib.rs` | Adapter implementation, relay-client boundary, routing state, lifecycle metrics. |
-| `src/acquisition.rs` | Owned bounded acquisition and receiver-scoped loss evidence types. |
+| `src/notification_loss.rs` | Receiver-scoped notification-loss and delivery-route evidence types. |
 | `src/publish_accounting.rs` | Shared logical publish counters and the cancellation guard used by direct and account publish paths. |
 | `src/key_package.rs` | Marmot kind `30443` KeyPackage event building/publishing (`NostrKeyPackagePublication`, `NostrKeyPackagePublisher`). |
 | `src/pairing.rs` | Device-pairing messages as rumors gift-wrapped to the account's own key. |
@@ -36,7 +36,6 @@ for reconnect/backoff and relay status mechanics.
 | `src/network_proxy.rs` | Optional `sdk`-gated SOCKS5 proxy and direct-relay dial policy for `NostrSdkRelayClient` and `NativeRelayTransport`. |
 | `src/tls.rs` | Optional `sdk`-gated explicit `rustls` + `ring` + `libcrux-ml-kem` provider and `ClientConfig` builders offering `X25519MLKEM768` (`0x11EC`, RFC 10024) first with 1-RTT `X25519` fallback. |
 | `tests/adapter/inbound_routing.rs` | Public behavior tests for group delivery, welcome delivery, group sync, and publish. |
-| `tests/adapter/acquisition_contract.rs` | Request validation and optional-boundary shape tests. |
 | `tests/adapter/publish_accounting.rs` | Direct-adapter publish admission, classification, and cancellation tests, with or without `sdk`. |
 | `tests/adapter/time_sliced_sweep.rs` | `sdk`-gated sweep over the wire through `limit_relay.rs`: 500 clamp including raw500/validated499 with1,200valid events (#2885), NIP-77 saturated second, an inconclusive second (a listed id withheld, a malformed NEG-MSG, or repeated id-fetch events that cut a one-id reply; retried and never saturated), resume, rate-limited CLOSED, NIP-67 hints (the proxy's wok mode): `more` splits, `finish` changes nothing, `auth` leaves the slice owed, and a slice retried after authentication proves nothing (a scripted auth-gated relay with an unpublished cap); replies cut mid-stream (the proxy's stall) report every byte read, a comparison's fetch included. |
 | `tests/adapter/relay_limit_subscriptions.rs` | `sdk`-gated subscription behavior against `tests/support/limit_relay.rs`, a proxy enforcing strfry 1.1.3's per-connection limits (REQ and NEG caps, filter shape, 500 limit clamp). |
@@ -145,7 +144,7 @@ for reconnect/backoff and relay status mechanics.
   process-monotonic and survive queued frontend work. Receiver loss abandons the source's open streams without
   starting IO: they end incomplete, their discarded bodies retain a loss floor, and the recovery runner alone
   refetches the window. Real SDK/frontend gaps enter the existing plane loss fence. Empty waiting never fabricates
-  discarded-input evidence. Only recorded transport REQ payloads enter the frontier; acquisition replies stay with their
+  discarded-input evidence. Only recorded transport REQ payloads enter the frontier; finite-request replies stay with their
   collectors.
 - `NostrSdkRelayClient::relay_connections` publishes each monitored relay's latest connection generation from the
   same `Connected` branch that opens its replay boundary, so it never moves on AUTH alone. It is a wake signal for
@@ -259,9 +258,9 @@ for reconnect/backoff and relay status mechanics.
   without a third REQ. A misread `finish` would skip history while a misread `more` only costs requests. The
   collector takes hints from nostr-sdk's typed EOSE (`RelayMessage::EndOfStoredEvents { hints }`). Do not add a
   hint-based `SliceProof`.
-- Every `SdkSweepRelay` REQ and every `acquire_history` request is a finite request (`src/finite_req.rs`), which
+- Every `SdkSweepRelay` REQ and every `read_back` request is a finite request (`src/finite_req.rs`), which
   `NostrSdkRelayClient::from_builder` installs under the builder's transport; a client built with `new` cannot make
-  one: its sweep relays read as unreachable and `acquire_history` returns `Unsupported`. A finite request's id starts with `ID_PREFIX`, which no SDK or adapter id does. Its REQ goes out through
+  one: its sweep relays read as unreachable and `finite_requests()` returns `None`. A finite request's id starts with `ID_PREFIX`, which no SDK or adapter id does. Its REQ goes out through
   `Relay::send_msg`, so the SDK never registers or resends it, and binds to the connection that sends it. The wrapper
   takes every EVENT, EOSE and CLOSED frame under a finite id off the connection, whether or not its request is still
   registered: a relay keeps answering until it reads the CLOSE, and those frames must never reach the SDK. It never

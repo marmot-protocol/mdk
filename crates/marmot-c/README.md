@@ -705,13 +705,6 @@ a post-commit journal cleanup error does not revoke the ready account.
 Completed-account rebinds do not reopen setup, including when adoption fails.
 An unavailable signer can still stop the account's worker.
 
-The loopback example exercises the C ABI with real NIP-44 websocket traffic,
-distinct user/bunker/client keys, mixed accounts, approvals and logout:
-
-```sh
-cargo run --release -p marmot-c --example nip46_smoke
-```
-
 ## Linked devices
 
 See the [shared linked-device guidance](../marmot-uniffi/README.md#linked-devices) for invitation decisions,

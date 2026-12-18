@@ -8195,11 +8195,7 @@ mod tests {
             classical,
         ]);
 
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         assert_eq!(ordered, vec![pq_128, classical]);
-
-        #[cfg(not(feature = "pq-ciphersuites-experimental"))]
-        assert_eq!(ordered, vec![classical]);
 
         assert_eq!(
             preferred_ciphersuite_ids(&[unsupported_classical]),

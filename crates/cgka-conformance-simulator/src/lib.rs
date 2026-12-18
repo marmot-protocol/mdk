@@ -51,14 +51,12 @@ mod policy_sweep;
 pub mod process_orchestrator;
 mod quiescence;
 pub mod reference_convergence;
-mod reference_subject;
 mod relay_control;
 pub mod report;
 mod retained_relay;
 pub mod route_assurance;
 pub mod scenario;
 mod scenario_assertions;
-mod scenario_authoring;
 mod scenario_faults;
 mod scenario_input;
 mod scenario_input_ledger;
@@ -171,7 +169,6 @@ pub use quiescence::{
     QuiescenceObservation, QuiescenceOutboundPolicy, QuiescencePolicy, QuiescenceStatus,
     QuiescenceTransportPolicy, QuiescenceWatchdog, drive_subject_to_quiescence,
 };
-pub use reference_subject::ReferenceModelSubject;
 pub use relay_control::harness_relay_builder;
 pub use relay_fault_proxy::{PRODUCTION_RELAY_INFORMATION, asks_for_information};
 pub use report::{
@@ -197,10 +194,6 @@ pub use scenario::{
 pub use scenario_assertions::{
     ScenarioAssertionObservationV2, ScenarioAssertionV2, ScenarioComparison,
     ScenarioPredicateObservationV2, ScenarioPredicateV2, ScenarioResourceMetric, resource_value,
-};
-pub use scenario_authoring::{
-    MAX_EXPANDED_SCENARIO_ACTIONS, SCENARIO_AUTHORING_VERSION, ScenarioAuthoringSpec, ScenarioFlow,
-    ScenarioParallelLane, compile_authoring_scenario, compile_authoring_yaml,
 };
 pub use scenario_faults::{
     ScenarioMessageSelectorV2, ScenarioStorageFaultKind, ScenarioStorageFaultV2,

@@ -3,10 +3,8 @@
 //! divergence guard explaining Config A retention, and the strict classical
 //! (`0x0001`-only) engine gate (#3972, #3973 Option A).
 //!
-//! Note: `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites`
-//! across workspace `[dev-dependencies]` test builds. Shipped production
-//! builds (`cgka-engine`'s `pq-ciphersuites-experimental` default, #4310) enable
-//! the PQ ciphersuite alongside `0x0001` on the RustCrypto provider; the
+//! Note: `cgka-engine` enables `draft-ietf-mls-pq-ciphersuites` unconditionally
+//! alongside `0x0001` on the RustCrypto provider; the
 //! separate `openmls_libcrux_crypto` provider stays test-only. The
 //! classical-only engine in this file is one engine configuration, not the
 //! shipped app: see the app's default group creation test
@@ -534,36 +532,6 @@ fn classical_only_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         .unwrap();
     assert_eq!(mls_group.ciphersuite(), DEFAULT_CIPHERSUITE);
     assert_eq!(engine.supported_ciphersuites(), &[DEFAULT_CIPHERSUITE]);
-    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
-    for pq_suite in PQ_CIPHERSUITES {
-        let rejected = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-            .identity(valid_identity(b"pq-gate-reject"))
-            .account_identity_proof_signer(support::proof_signer(b"pq-gate-reject"))
-            .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
-            .ciphersuite(pq_suite)
-            .build();
-        assert!(
-            matches!(
-                rejected,
-                Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(pq_suite)
-            ),
-            "EngineBuilder must reject PQ ciphersuite {pq_suite:?} when pq-ciphersuites-experimental is off"
-        );
-        let rejected_multi =
-            EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-                .identity(valid_identity(b"pq-gate-reject"))
-                .account_identity_proof_signer(support::proof_signer(b"pq-gate-reject"))
-                .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
-                .supported_ciphersuites([DEFAULT_CIPHERSUITE, pq_suite])
-                .build();
-        assert!(
-            matches!(
-                rejected_multi,
-                Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(pq_suite)
-            ),
-            "EngineBuilder::supported_ciphersuites must reject {pq_suite:?} when pq-ciphersuites-experimental is off"
-        );
-    }
 
     assert_eq!(
         mls_group

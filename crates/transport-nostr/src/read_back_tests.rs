@@ -18,7 +18,7 @@ use transport_nostr_peeler::NostrTransportEvent;
 
 use super::read_back::{READ_BACK_REQS_PER_RELAY_HOUR, READ_BACK_WAIT, ReadBackBudget, answer_of};
 use super::*;
-use transport_nostr_adapter::{NostrAcquisitionEnd, NostrAcquisitionEndpoint};
+use transport_nostr_adapter::{FiniteEnd, FiniteReply};
 
 use TransportReadBack::{Found, NoAnswer, NotFound};
 
@@ -215,27 +215,31 @@ async fn only_the_exact_event_reads_back_found() {
 #[test]
 fn only_a_verified_copy_counts_as_found() {
     let commit = group_event("pending commit");
-    let exact = NostrTransportEvent::from_nostr_event(&commit).unwrap();
-    let mut altered = exact.clone();
+    let mut altered = commit.clone();
     altered.content = "an altered commit".into();
-    let mut forged = exact.clone();
-    forged.sig = NostrTransportEvent::from_nostr_event(&group_event("another commit"))
-        .unwrap()
-        .sig;
+    let mut forged = commit.clone();
+    forged.sig = group_event("another commit").sig;
     let answer = |events| {
         answer_of(
-            &NostrAcquisitionEndpoint {
-                endpoint: TransportEndpoint("wss://read-back-check.example".into()),
-                session_generation: None,
+            &FiniteReply {
                 events,
-                end: NostrAcquisitionEnd::RequestPolicySatisfied,
-                stats: Default::default(),
+                raw_items: 1,
+                retried: false,
+                received_items: 1,
+                duplicates: 0,
+                event_bytes: 0,
+                kept_event_bytes: 0,
+                fetched_bytes: 0,
+                more: false,
+                auth: false,
+                req_sent: true,
+                end: FiniteEnd::Eose,
             },
             commit.id,
         )
     };
 
-    assert_eq!(answer(vec![exact]), Found);
+    assert_eq!(answer(vec![commit.clone()]), Found);
     assert_eq!(answer(vec![altered]), NotFound);
     assert_eq!(answer(vec![forged]), NotFound);
 }

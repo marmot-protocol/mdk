@@ -722,14 +722,6 @@ impl RelaySyncTelemetry {
             .map(subscription_is_synced)
     }
 
-    /// Whether any relay for `subscription_id` has reached EOSE.
-    pub fn subscription_any_eose(&self, subscription_id: &str) -> Option<bool> {
-        self.subscriptions
-            .get(subscription_id)
-            .or_else(|| self.staged.subscriptions.get(subscription_id))
-            .map(|subscription| subscription.relays.values().any(|relay| relay.eose_seen))
-    }
-
     pub(crate) fn subscription_endpoint_eose(
         &self,
         subscription_id: &str,
@@ -1272,7 +1264,6 @@ mod tests {
         telem.stage_subscription_start("sub", &[A], 100);
 
         assert_eq!(telem.subscription_synced("sub"), Some(true));
-        assert_eq!(telem.subscription_any_eose("sub"), Some(true));
         assert_eq!(telem.snapshot().synced_subscriptions, 1);
     }
 
@@ -1287,11 +1278,9 @@ mod tests {
         telem.record_eose("sub", A, 120);
 
         assert_eq!(telem.subscription_synced("sub"), Some(false));
-        assert_eq!(telem.subscription_any_eose("sub"), Some(false));
         telem.rollback_staged_subscription_starts();
 
         assert_eq!(telem.subscription_synced("sub"), Some(true));
-        assert_eq!(telem.subscription_any_eose("sub"), Some(true));
         let snapshot = telem.snapshot();
         assert_eq!(snapshot.first_event.sample_count(), 1);
         assert_eq!(snapshot.first_event.sum_ms, 110);

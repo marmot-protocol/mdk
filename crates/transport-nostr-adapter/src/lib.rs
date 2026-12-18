@@ -28,6 +28,7 @@ use nostr::prelude::RelayUrl;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, RwLock, mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use transport_nostr_peeler::{
     KIND_MARMOT_GROUP_MESSAGE, KIND_NIP59_GIFT_WRAP, NOSTR_SOURCE, NostrPeelerError,
     NostrTransportEvent,
@@ -68,10 +69,10 @@ fn inbound_wire_metadata(
     }
 }
 
-mod acquisition;
 pub mod compare;
 #[cfg(feature = "sdk")]
 mod finite_req;
+mod notification_loss;
 /// Finite history requests whose replies never reach nostr-sdk's reader, for
 /// SDK clients the relay plane builds itself.
 #[cfg(feature = "sdk")]
@@ -98,17 +99,14 @@ mod telemetry;
 #[doc(hidden)]
 pub mod tls;
 
-pub use acquisition::{
-    DeliveryRoute, MAX_DELIVERY_LOSS_ROUTES, NostrAcquisitionCancellation, NostrAcquisitionEnd,
-    NostrAcquisitionEndpoint, NostrAcquisitionError, NostrAcquisitionLimits,
-    NostrAcquisitionRequest, NostrAcquisitionResult, NostrAcquisitionScope, NostrAcquisitionStats,
-    NostrNotificationLoss, NostrNotificationLossBounds, NostrNotificationLossFloor,
-    NostrNotificationLossScope,
-};
 pub use key_package::{
     CLIENT_NAME_MAX_BYTES, CLIENT_TAG, KIND_MARMOT_KEY_PACKAGE, NostrKeyPackagePublication,
     NostrKeyPackagePublisher, is_valid_client_name, key_package_client_name,
     key_package_event_deletion_event, key_package_slot_deletion_event,
+};
+pub use notification_loss::{
+    DeliveryRoute, MAX_DELIVERY_LOSS_ROUTES, NostrNotificationLoss, NostrNotificationLossBounds,
+    NostrNotificationLossError, NostrNotificationLossFloor, NostrNotificationLossScope,
 };
 pub use relay_list::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_NIP65_RELAY_LIST, NostrAccountRelayListKind,
@@ -256,21 +254,6 @@ pub enum NostrSubscription {
         attempt: SubscriptionAttempt,
         batch: u32,
     },
-    /// Temporary history subscription used only by post-join maintenance.
-    ///
-    /// Its distinct id keeps it independent from the normal incremental group
-    /// subscription even though both route the same authenticated MLS events.
-    /// `since` is the caller's floor for the group history the joining member
-    /// must see: the Welcome that installed its copy, less a clock-skew
-    /// allowance. `None` asks for the group's full history. Like every other
-    /// kind, the id never carries `since`.
-    GroupMaintenance {
-        account_id: MemberId,
-        group_id: GroupId,
-        transport_group_id: Vec<u8>,
-        endpoints: Vec<TransportEndpoint>,
-        since: Option<Timestamp>,
-    },
 }
 
 impl NostrSubscription {
@@ -324,24 +307,6 @@ impl NostrSubscription {
                     &attempt.to_be_bytes(),
                 ],
             ),
-            Self::GroupMaintenance {
-                account_id,
-                group_id,
-                transport_group_id,
-                endpoints,
-                ..
-            } => {
-                let h_tag = hex::encode(transport_group_id);
-                compact_subscription_id(
-                    "group-maintenance",
-                    &[
-                        account_id.as_slice(),
-                        group_id.as_slice(),
-                        h_tag.as_bytes(),
-                        endpoint_set_digest(endpoints).as_bytes(),
-                    ],
-                )
-            }
         }
     }
 
@@ -350,8 +315,7 @@ impl NostrSubscription {
         match self {
             Self::AccountInbox { endpoints, .. }
             | Self::Group { endpoints, .. }
-            | Self::GroupBatch { endpoints, .. }
-            | Self::GroupMaintenance { endpoints, .. } => endpoints,
+            | Self::GroupBatch { endpoints, .. } => endpoints,
         }
     }
 
@@ -362,7 +326,6 @@ impl NostrSubscription {
             Self::AccountInbox { attempt, .. }
             | Self::Group { attempt, .. }
             | Self::GroupBatch { attempt, .. } => *attempt,
-            Self::GroupMaintenance { .. } => SubscriptionAttempt::INITIAL,
         }
     }
 
@@ -371,13 +334,11 @@ impl NostrSubscription {
         matches!(self, Self::Group { .. } | Self::GroupBatch { .. })
     }
 
-    /// Whether this REQ asks for group `group_id`'s events: its own route or
-    /// maintenance REQ, or a batch carrying one of its routes.
+    /// Whether this REQ asks for group `group_id`'s events: its own route
+    /// REQ, or a batch carrying one of its routes.
     pub fn carries_group(&self, group_id: &GroupId) -> bool {
         match self {
-            Self::Group { group_id: own, .. } | Self::GroupMaintenance { group_id: own, .. } => {
-                own == group_id
-            }
+            Self::Group { group_id: own, .. } => own == group_id,
             Self::GroupBatch { routes, .. } => {
                 routes.iter().any(|route| &route.group_id == group_id)
             }
@@ -393,9 +354,6 @@ impl NostrSubscription {
             Self::AccountInbox { .. } => Some(vec![DeliveryRoute::Inbox]),
             Self::Group {
                 transport_group_id, ..
-            }
-            | Self::GroupMaintenance {
-                transport_group_id, ..
             } => group(transport_group_id).map(|route| vec![route]),
             Self::GroupBatch { routes, .. } => routes
                 .iter()
@@ -409,8 +367,7 @@ impl NostrSubscription {
         match self {
             Self::AccountInbox { account_id, .. }
             | Self::Group { account_id, .. }
-            | Self::GroupBatch { account_id, .. }
-            | Self::GroupMaintenance { account_id, .. } => account_id,
+            | Self::GroupBatch { account_id, .. } => account_id,
         }
     }
 
@@ -446,18 +403,6 @@ impl NostrSubscription {
                 attempt: *attempt,
                 batch: *batch,
             },
-            Self::GroupMaintenance {
-                account_id,
-                group_id,
-                transport_group_id,
-                endpoints,
-                ..
-            } => NostrSubscriptionRouteKey::GroupMaintenance {
-                account_id: account_id.clone(),
-                group_id: group_id.clone(),
-                transport_group_id: transport_group_id.clone(),
-                endpoints: normalized_endpoints(endpoints),
-            },
         }
     }
 }
@@ -480,12 +425,6 @@ enum NostrSubscriptionRouteKey {
         account_id: MemberId,
         attempt: SubscriptionAttempt,
         batch: u32,
-    },
-    GroupMaintenance {
-        account_id: MemberId,
-        group_id: GroupId,
-        transport_group_id: Vec<u8>,
-        endpoints: Vec<TransportEndpoint>,
     },
 }
 
@@ -969,27 +908,17 @@ pub trait NostrRelayClient: Send + Sync {
         false
     }
 
-    /// Optional bounded, request-scoped history operation. Implementations must
-    /// validate the complete owned request before issuing any network work and
-    /// return one terminal outcome for every requested endpoint. Cancellation
-    /// closes only this request's subscriptions, never live interests.
-    async fn acquire_history(
-        &self,
-        _request: NostrAcquisitionRequest,
-        _cancellation: NostrAcquisitionCancellation,
-    ) -> Result<NostrAcquisitionResult, NostrAcquisitionError> {
-        Err(NostrAcquisitionError::Unsupported)
-    }
-
     /// Independent, cumulative control signal for notification-channel loss.
     /// A watch receiver coalesces updates, so skipped counts must be cumulative
     /// within the reported receiver scope. The current SDK backend explicitly
     /// lacks this capability until its production migration.
     fn notification_loss(
         &self,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
-        Err(NostrAcquisitionError::Unsupported)
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
+        Err(NostrNotificationLossError::Unsupported)
     }
 
     /// Select one account receiver when a client owns several immutable
@@ -998,8 +927,10 @@ pub trait NostrRelayClient: Send + Sync {
     async fn notification_loss_for_account(
         &self,
         _account_id: &MemberId,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
         self.notification_loss()
     }
 
@@ -1026,35 +957,6 @@ pub trait NostrRelayClient: Send + Sync {
         &self,
         subscription: NostrSubscription,
     ) -> Result<(), TransportAdapterError>;
-
-    /// Whether this client preserves caller-supplied wire ids for both scoped
-    /// subscribe and teardown. Checked before staging any recovery session.
-    fn supports_scoped_subscriptions(&self) -> bool {
-        false
-    }
-
-    /// Subscribe under an owner-fenced wire id. Older injected clients fail
-    /// closed instead of silently issuing an unfenced maintenance request.
-    async fn subscribe_scoped(
-        &self,
-        _subscription: NostrSubscription,
-        _subscription_id: String,
-    ) -> Result<(), TransportAdapterError> {
-        Err(TransportAdapterError::Subscription(
-            "scoped subscription unsupported".to_owned(),
-        ))
-    }
-
-    /// Remove the exact wire id supplied to `subscribe_scoped`.
-    async fn unsubscribe_scoped(
-        &self,
-        _subscription: NostrSubscription,
-        _subscription_id: String,
-    ) -> Result<(), TransportAdapterError> {
-        Err(TransportAdapterError::Subscription(
-            "scoped subscription unsupported".to_owned(),
-        ))
-    }
 
     /// Tear down every subscription this client holds for an account.
     ///
@@ -1321,33 +1223,23 @@ impl NostrTransportAdapter {
         }
     }
 
-    /// Request owned, bounded transport evidence without borrowing adapter
-    /// routing state across the network wait. Admission and completion remain
-    /// with the account worker and recovery owner.
-    pub async fn acquire_history(
-        &self,
-        request: NostrAcquisitionRequest,
-        cancellation: NostrAcquisitionCancellation,
-    ) -> Result<NostrAcquisitionResult, NostrAcquisitionError> {
-        request.validate()?;
-        self.relay_client
-            .acquire_history(request, cancellation)
-            .await
-    }
-
     /// Observe receiver-scoped loss independently of the event-delivery queue.
     pub fn notification_loss(
         &self,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
         self.relay_client.notification_loss()
     }
 
     pub async fn notification_loss_for_account(
         &self,
         account_id: &MemberId,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
         self.relay_client
             .notification_loss_for_account(account_id)
             .await
@@ -1368,8 +1260,7 @@ impl NostrTransportAdapter {
                 .values()
                 .map(|account| account.groups.len())
                 .sum();
-            metrics.unsubscribe_retries_pending =
-                state.pending_unsubscribes.len() + state.pending_scoped_unsubscribes.len();
+            metrics.unsubscribe_retries_pending = state.pending_unsubscribes.len();
             metrics
         };
         let publish = self.publish_accounting.snapshot();
@@ -1618,25 +1509,6 @@ impl NostrTransportAdapter {
                 }
             }
         }
-        if only_ids.is_none() {
-            let scoped = self.state.read().await.pending_scoped_unsubscribes.clone();
-            for (id, subscription) in scoped {
-                match self
-                    .relay_client
-                    .unsubscribe_scoped(subscription, id.clone())
-                    .await
-                {
-                    Ok(()) => {
-                        let mut state = self.state.write().await;
-                        if state.pending_scoped_unsubscribes.remove(&id).is_some() {
-                            state.record_confirmed_unsubscribes(1);
-                            confirmed += 1;
-                        }
-                    }
-                    Err(_) => failed_count += 1,
-                }
-            }
-        }
         (confirmed, failed_count)
     }
 
@@ -1676,34 +1548,6 @@ impl NostrTransportAdapter {
             }
         }
         state.sync.subscription_synced(subscription_id)
-    }
-
-    /// Whether at least one relay has returned EOSE for a live subscription.
-    pub async fn subscription_any_eose(&self, subscription_id: &str) -> Option<bool> {
-        let state = self.state.read().await;
-        for coverage in state.account_replay_coverage.values() {
-            if let Some(relays) = coverage.subscriptions.get(subscription_id) {
-                return Some(
-                    relays.values().any(|replay| *replay == RelayReplay::Eose)
-                        && coverage.request_admitted(subscription_id, None),
-                );
-            }
-        }
-        state.sync.subscription_any_eose(subscription_id)
-    }
-
-    /// Whether everything a live group subscription has delivered so far has
-    /// left the adapter: each of its groups is ready, and holds nothing
-    /// buffered, queued natively, pinned or in the outbox. Under a registered
-    /// [`ReplayIngress`], whose frames are acknowledged only after ingest, that
-    /// means ingested. Unknown or retired subscriptions return `None`.
-    pub async fn subscription_placed(&self, subscription_id: &str) -> Option<bool> {
-        let state = self.state.read().await;
-        state
-            .account_replay_coverage
-            .values()
-            .find(|coverage| coverage.subscriptions.contains_key(subscription_id))
-            .map(|coverage| coverage.request_groups_placed(subscription_id, false))
     }
 
     /// Session-bound EOSE for one caller-supplied endpoint. Unknown or retired
@@ -2164,7 +2008,6 @@ impl NostrTransportAdapter {
                         && !routes.retry_repacks
                         && routes.reissue_routes.is_empty()
                         && state.pending_unsubscribes.is_empty()
-                        && state.pending_scoped_unsubscribes.is_empty()
                     {
                         return Ok(());
                     }
@@ -2500,230 +2343,6 @@ impl NostrTransportAdapter {
         }
     }
 
-    /// Install the temporary, full-history subscription used by the post-join
-    /// maintenance gate. The caller owns its eventual removal.
-    pub async fn install_group_maintenance_subscription(
-        &self,
-        account_id: &MemberId,
-        group: &TransportGroupSubscription,
-    ) -> Result<String, TransportAdapterError> {
-        self.install_maintenance_subscription(account_id, group, None, None)
-            .await
-    }
-
-    /// Install a maintenance session fenced by the recovery owner's durable
-    /// attempt. Reusing a live token joins that session. Once removed or failed,
-    /// a strictly greater token is required, including across account activation.
-    ///
-    /// `since` floors the history it requests, and with it the notification
-    /// loss a lag can charge while it is live. `None` requests the group's full
-    /// history and leaves that loss unbounded.
-    pub async fn install_group_maintenance_recovery_subscription(
-        &self,
-        account_id: &MemberId,
-        group: &TransportGroupSubscription,
-        attempt: u64,
-        since: Option<Timestamp>,
-    ) -> Result<String, TransportAdapterError> {
-        self.install_maintenance_subscription(account_id, group, Some(attempt), since)
-            .await
-    }
-
-    async fn install_maintenance_subscription(
-        &self,
-        account_id: &MemberId,
-        group: &TransportGroupSubscription,
-        attempt: Option<u64>,
-        since: Option<Timestamp>,
-    ) -> Result<String, TransportAdapterError> {
-        if attempt.is_some() && !self.relay_client.supports_scoped_subscriptions() {
-            return Err(TransportAdapterError::Subscription(
-                "scoped subscription unsupported".into(),
-            ));
-        }
-        let subscription_guard = self.lock_subscriptions().await;
-        let subscription = NostrSubscription::GroupMaintenance {
-            account_id: account_id.clone(),
-            group_id: group.group_id.clone(),
-            transport_group_id: group.transport_group_id.clone(),
-            endpoints: group.endpoints.clone(),
-            since,
-        };
-        let subscription_id = match attempt {
-            Some(attempt) => compact_subscription_id(
-                "maintenance-recovery",
-                &[
-                    subscription.subscription_id().as_bytes(),
-                    &attempt.to_be_bytes(),
-                ],
-            ),
-            None => subscription.subscription_id(),
-        };
-        let now_ms = self.now_ms();
-        {
-            let mut state = self.state.write().await;
-            if !state.accounts.contains_key(account_id) {
-                return Err(TransportAdapterError::AccountNotActive(account_id.clone()));
-            }
-            if state.maintenance_routes.contains_key(&subscription_id) {
-                return Ok(subscription_id);
-            }
-            if let Some(attempt) = attempt {
-                let key = (account_id.clone(), group.group_id.clone());
-                if state
-                    .maintenance_attempt_high_water
-                    .get(&key)
-                    .is_some_and(|high| attempt <= *high)
-                {
-                    return Err(TransportAdapterError::Subscription(
-                        "maintenance recovery attempt was already consumed".into(),
-                    ));
-                }
-                // Burn before I/O. Cancellation and even a confirmed CLOSE can
-                // leave late notifications, so removal never resets this fence.
-                state.maintenance_attempt_high_water.insert(key, attempt);
-            }
-            // A history REQ can synchronously replay messages. Routing must
-            // exist before SDK deduplication consumes their first delivery.
-            state
-                .maintenance_routes
-                .insert(subscription_id.clone(), subscription.clone());
-            state.rebuild_transport_group_index();
-            state.record_scoped_subscription_start(&subscription, &subscription_id, now_ms);
-            state.stage_replay_subscription(account_id, &subscription, subscription_id.clone());
-        }
-
-        let (complete, abandoned) = oneshot::channel();
-        let cleanup_state = self.state.clone();
-
-        let cleanup_subscription = subscription.clone();
-        let cleanup_id = subscription_id.clone();
-        tokio::spawn(async move {
-            let _subscription_guard = subscription_guard;
-            if abandoned.await.is_err() {
-                let mut state = cleanup_state.write().await;
-                state.maintenance_routes.remove(&cleanup_id);
-                state.sync.forget_subscription(&cleanup_id);
-                if let Some(coverage) = state
-                    .account_replay_coverage
-                    .get_mut(cleanup_subscription.account_id())
-                {
-                    coverage.remove_subscription(&cleanup_id);
-                }
-                if attempt.is_some() {
-                    state
-                        .pending_scoped_unsubscribes
-                        .insert(cleanup_id, cleanup_subscription);
-                }
-                state.rebuild_transport_group_index();
-                drop(state);
-            }
-        });
-        let result = if attempt.is_some() {
-            self.relay_client
-                .subscribe_scoped(subscription.clone(), subscription_id.clone())
-                .await
-        } else {
-            self.relay_client.subscribe(subscription.clone()).await
-        };
-        if let Err(error) = result {
-            let mut state = self.state.write().await;
-            state.maintenance_routes.remove(&subscription_id);
-            state.sync.forget_subscription(&subscription_id);
-            if let Some(coverage) = state.account_replay_coverage.get_mut(account_id) {
-                coverage.remove_subscription(&subscription_id);
-            }
-            if attempt.is_some() {
-                state
-                    .pending_scoped_unsubscribes
-                    .insert(subscription_id.clone(), subscription);
-            }
-            state.rebuild_transport_group_index();
-            let _ = complete.send(());
-            drop(state);
-
-            return Err(error);
-        }
-        let _ = complete.send(());
-        Ok(subscription_id)
-    }
-
-    /// Remove a temporary post-join maintenance subscription.
-    pub async fn remove_group_maintenance_subscription(
-        &self,
-        subscription: NostrSubscription,
-    ) -> Result<(), TransportAdapterError> {
-        let _subscription_guard = self.lock_subscriptions().await;
-        let subscription_id = subscription.subscription_id();
-        {
-            let mut state = self.state.write().await;
-            state.maintenance_routes.remove(&subscription_id);
-            state.forget_subscription_starts(std::slice::from_ref(&subscription));
-            if let Some(coverage) = state
-                .account_replay_coverage
-                .get_mut(subscription.account_id())
-            {
-                coverage.remove_subscription(&subscription_id);
-            }
-            state.rebuild_transport_group_index();
-            // Keep teardown intent through relay errors and caller cancellation.
-            state.queue_pending_unsubscribes(vec![subscription.clone()]);
-        }
-        self.relay_client.unsubscribe(subscription).await?;
-        self.state
-            .write()
-            .await
-            .remove_pending_unsubscribe_by_id(&subscription_id);
-
-        Ok(())
-    }
-
-    /// Remove an exact maintenance session, retaining teardown intent on
-    /// cancellation or relay error. Unknown/already removed ids are idempotent.
-    pub async fn remove_group_maintenance_recovery_subscription(
-        &self,
-        account_id: &MemberId,
-        subscription_id: &str,
-    ) -> Result<(), TransportAdapterError> {
-        let _guard = self.lock_subscriptions().await;
-        let subscription = {
-            let mut state = self.state.write().await;
-            let subscription = state
-                .maintenance_routes
-                .get(subscription_id)
-                .or_else(|| state.pending_scoped_unsubscribes.get(subscription_id))
-                .cloned();
-            let Some(subscription) = subscription else {
-                return Ok(());
-            };
-            if subscription.account_id() != account_id {
-                return Err(TransportAdapterError::Subscription(
-                    "maintenance account mismatch".into(),
-                ));
-            }
-            state.maintenance_routes.remove(subscription_id);
-            state.sync.forget_subscription(subscription_id);
-            if let Some(coverage) = state.account_replay_coverage.get_mut(account_id) {
-                coverage.remove_subscription(subscription_id);
-            }
-            state.rebuild_transport_group_index();
-            state
-                .pending_scoped_unsubscribes
-                .insert(subscription_id.to_owned(), subscription.clone());
-            subscription
-        };
-        self.relay_client
-            .unsubscribe_scoped(subscription, subscription_id.to_owned())
-            .await?;
-        self.state
-            .write()
-            .await
-            .pending_scoped_unsubscribes
-            .remove(subscription_id);
-
-        Ok(())
-    }
-
     /// Resolve opaque relay indices to relay endpoints for the opt-in export
     /// label boundary.
     ///
@@ -2751,19 +2370,6 @@ impl NostrTransportAdapter {
         relay_event: NostrRelayEvent,
     ) -> Result<usize, TransportAdapterError> {
         self.handle_relay_event_scoped(relay_event, None, RelayCopy::Deduplicated)
-            .await
-    }
-
-    /// Route a reconciliation result only to the account whose exact set was
-    /// compared. The SDK database is shared across local accounts, so relying
-    /// on its global duplicate suppression would otherwise let one account's
-    /// cached copy mask another account's missing delivery.
-    pub async fn handle_reconciled_event(
-        &self,
-        account_id: &MemberId,
-        relay_event: NostrRelayEvent,
-    ) -> Result<usize, TransportAdapterError> {
-        self.handle_relay_event_scoped(relay_event, Some(account_id), RelayCopy::Deduplicated)
             .await
     }
 
@@ -3245,7 +2851,7 @@ struct ReplaySupervisor {
     state: std::sync::Weak<RwLock<AdapterState>>,
     delivery_tx: mpsc::Sender<TransportDelivery>,
     account_id: MemberId,
-    cancellation: NostrAcquisitionCancellation,
+    cancellation: CancellationToken,
     wake: Arc<Notify>,
 }
 
@@ -3799,7 +3405,6 @@ struct AccountReplayCoverage {
     windows: HashMap<String, ReplayWindow>,
     /// Stored events each relay sent for each REQ before its EOSE.
     stored: HashMap<String, HashMap<RelayIndex, StoredReply>>,
-    maintenance: HashSet<String>,
     groups: HashMap<GroupId, GroupReplay>,
     /// Issued membership keeps certification and restart scans request-local.
     request_groups: HashMap<String, HashSet<GroupId>>,
@@ -3822,7 +3427,7 @@ struct AccountReplayCoverage {
     source_serial: u64,
     wake: Arc<tokio::sync::Notify>,
     flushing: bool,
-    cancellation: NostrAcquisitionCancellation,
+    cancellation: CancellationToken,
     loss: Option<(MemberId, Arc<ReplayLosses>)>,
     /// The account owner fences groups' live frames (see `replay_fence`);
     /// until it does, no count arms a fence.
@@ -4126,11 +3731,6 @@ impl ReplayWindow {
         let (scope, since) = match subscription {
             NostrSubscription::AccountInbox { since, .. } => (ReplayScope::Inbox, since),
             NostrSubscription::Group {
-                transport_group_id,
-                since,
-                ..
-            }
-            | NostrSubscription::GroupMaintenance {
                 transport_group_id,
                 since,
                 ..
@@ -4526,11 +4126,6 @@ impl AccountReplayCoverage {
                 group_id,
                 transport_group_id,
                 ..
-            }
-            | NostrSubscription::GroupMaintenance {
-                group_id,
-                transport_group_id,
-                ..
             } => {
                 self.add_group_route(&id, group_id, transport_group_id);
             }
@@ -4540,9 +4135,6 @@ impl AccountReplayCoverage {
                 }
             }
             NostrSubscription::AccountInbox { .. } => {}
-        }
-        if matches!(subscription, NostrSubscription::GroupMaintenance { .. }) {
-            self.maintenance.insert(id.clone());
         }
         let window = ReplayWindow::for_subscription(subscription);
         let since = window.as_ref().map_or(0, |window| window.since);
@@ -4621,13 +4213,8 @@ impl AccountReplayCoverage {
                 .collect(),
         );
         self.stored.entry(id.clone()).or_default();
-        let native = !self.maintenance.contains(&id);
         self.subscriptions.insert(id, relays);
-        if native {
-            self.change_sources();
-        } else {
-            self.wake_replay();
-        }
+        self.change_sources();
     }
 
     fn delivery_owner(
@@ -5198,10 +4785,9 @@ impl AccountReplayCoverage {
         for group in self.groups.values_mut() {
             group.routes.remove(id);
         }
-        let native = self.subscriptions.remove(id).is_some() && !self.maintenance.contains(id);
+        let native = self.subscriptions.remove(id).is_some();
         self.windows.remove(id);
         self.stored.remove(id);
-        self.maintenance.remove(id);
         self.endpoint_deadlines.remove(id);
         self.request_groups.remove(id);
         self.groups.retain(|_, group| {
@@ -5235,7 +4821,7 @@ impl AccountReplayCoverage {
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
-        let native = requests.iter().any(|id| !self.maintenance.contains(id));
+        let native = !requests.is_empty();
         for request in requests {
             match restart {
                 ReplayRestart::ReceiverLoss => {
@@ -5469,13 +5055,10 @@ impl AccountReplayCoverage {
 
     fn snapshot_with(&self, ended: impl Fn(RelayReplay) -> bool) -> AccountSubscriptionEose {
         let mut progress = AccountSubscriptionEose {
-            subscriptions: self.subscriptions.len() - self.maintenance.len(),
+            subscriptions: self.subscriptions.len(),
             ..AccountSubscriptionEose::default()
         };
         for (id, relays) in &self.subscriptions {
-            if self.maintenance.contains(id) {
-                continue;
-            }
             let eose = relays
                 .iter()
                 .filter(|(relay, replay)| {
@@ -5698,11 +5281,7 @@ impl AccountReplayCoverage {
             self.abandon_stream(&group_id, &owner, ReplayAbandon::Interrupted);
         }
         self.settle_replayed();
-        if self.maintenance.contains(id) {
-            self.wake_replay();
-        } else {
-            self.change_sources();
-        }
+        self.change_sources();
     }
 
     fn replay_mut(&mut self, id: &str, relay: RelayIndex) -> Option<&mut RelayReplay> {
@@ -5881,9 +5460,6 @@ struct AdapterState {
     /// the ids its predecessor is still using. Bounded by the number of distinct
     /// accounts activated in this process.
     activation_attempt_high_water: HashMap<MemberId, SubscriptionAttempt>,
-    // Lifetime fence, one scalar per account/group that used recovery maintenance.
-    // Do not clear on route removal or deactivation: old EOSE can still arrive.
-    maintenance_attempt_high_water: HashMap<(MemberId, GroupId), u64>,
     /// Accounts whose owner fences their groups' live frames. Survives
     /// account replacement, so an activation's first counts arm fences.
     replay_fencing: HashSet<MemberId>,
@@ -5896,7 +5472,6 @@ struct AdapterState {
     /// sync may append only missing pre-REQ routes while a subscribe batch is in
     /// flight; both success and failure rebuild the index before returning.
     by_transport_group: HashMap<Vec<u8>, Vec<GroupRouteEntry>>,
-    maintenance_routes: HashMap<String, NostrSubscription>,
     /// Owning account of each group REQ a sync has sent but not yet committed
     /// to `accounts`, so a relay's `CLOSED` inside the subscribe window still
     /// finds a live REQ. Cleared on commit and rollback.
@@ -5906,7 +5481,6 @@ struct AdapterState {
     /// removal; these are relay-side cleanups only, drained on later
     /// `sync_account_groups` calls (never a reason to fail a sync).
     pending_unsubscribes: Vec<NostrSubscription>,
-    pending_scoped_unsubscribes: HashMap<String, NostrSubscription>,
     metrics: NostrAdapterMetrics,
     relay_index: RelayIndexRegistry,
     telemetry: RelayDeliveryTelemetry,
@@ -5938,11 +5512,6 @@ impl AdapterState {
             }
         }
         self.by_transport_group = index;
-        let maintenance = std::mem::take(&mut self.maintenance_routes);
-        for subscription in maintenance.values() {
-            self.stage_group_routes(std::slice::from_ref(subscription));
-        }
-        self.maintenance_routes = maintenance;
     }
 
     /// Add the endpoint coverage needed by new group REQs without replacing
@@ -5951,20 +5520,13 @@ impl AdapterState {
     /// window. A later index rebuild commits or discards these entries.
     fn stage_group_routes(&mut self, subscriptions: &[NostrSubscription]) {
         for subscription in subscriptions {
-            let (NostrSubscription::Group {
+            let NostrSubscription::Group {
                 account_id,
                 group_id,
                 transport_group_id,
                 endpoints,
                 ..
-            }
-            | NostrSubscription::GroupMaintenance {
-                account_id,
-                group_id,
-                transport_group_id,
-                endpoints,
-                ..
-            }) = subscription
+            } = subscription
             else {
                 continue;
             };
@@ -6011,7 +5573,6 @@ impl AdapterState {
         // the high-water map is what survives their removal.
         self.activation_attempt_high_water
             .insert(activation.account_id.clone(), attempt);
-        self.forget_maintenance_routes(&activation.account_id);
         self.accounts.insert(
             activation.account_id,
             AccountRoutes {
@@ -6206,12 +5767,8 @@ impl AdapterState {
     /// teardown cannot tear down a just-re-established subscription.
     fn prune_live_pending_unsubscribes(&mut self) {
         let live_route_keys = self.live_group_route_keys();
-        self.pending_unsubscribes.retain(|subscription| {
-            !live_route_keys.contains(&subscription.route_key())
-                && !self
-                    .maintenance_routes
-                    .contains_key(&subscription.subscription_id())
-        });
+        self.pending_unsubscribes
+            .retain(|subscription| !live_route_keys.contains(&subscription.route_key()));
     }
 
     fn remove_pending_unsubscribe_by_id(&mut self, subscription_id: &str) -> bool {
@@ -6243,8 +5800,6 @@ impl AdapterState {
     /// Drop queued per-subscription unsubscribes for an account whose relay
     /// state is being torn down wholesale via `unsubscribe_account`.
     fn clear_pending_unsubscribes_for_account(&mut self, account_id: &MemberId) {
-        self.pending_scoped_unsubscribes
-            .retain(|_, subscription| subscription.account_id() != account_id);
         self.pending_unsubscribes
             .retain(|subscription| subscription.account_id() != account_id);
     }
@@ -6275,19 +5830,8 @@ impl AdapterState {
         self.accounts.get(account_id).map(|routes| routes.attempt)
     }
 
-    fn forget_maintenance_routes(&mut self, account_id: &MemberId) {
-        self.maintenance_routes.retain(|id, subscription| {
-            if subscription.account_id() != account_id {
-                return true;
-            }
-            self.sync.forget_subscription(id);
-            false
-        });
-    }
-
     fn deactivate(&mut self, account_id: &MemberId, removed_count: usize) {
         self.accounts.remove(account_id);
-        self.forget_maintenance_routes(account_id);
         self.account_replay_coverage.remove(account_id);
         for ((account, _), watermark) in &mut self.replay_epochs {
             if account.as_ref() == Some(account_id) {
@@ -6334,27 +5878,15 @@ impl AdapterState {
         self.telemetry.record_sighting(message_id, relay, now_ms);
     }
 
-    fn record_scoped_subscription_start(
-        &mut self,
-        subscription: &NostrSubscription,
-        id: &str,
-        now_ms: u64,
-    ) {
-        let relays = subscription
-            .endpoints()
-            .iter()
-            .map(|endpoint| self.relay_index.index_for(endpoint))
-            .collect::<Vec<_>>();
-        self.sync.record_subscription_start(id, &relays, now_ms);
-    }
-
     fn record_subscription_starts(&mut self, subscriptions: &[NostrSubscription], now_ms: u64) {
         for subscription in subscriptions {
-            self.record_scoped_subscription_start(
-                subscription,
-                &subscription.subscription_id(),
-                now_ms,
-            );
+            let relays = subscription
+                .endpoints()
+                .iter()
+                .map(|endpoint| self.relay_index.index_for(endpoint))
+                .collect::<Vec<_>>();
+            self.sync
+                .record_subscription_start(&subscription.subscription_id(), &relays, now_ms);
         }
     }
 
@@ -6407,11 +5939,6 @@ impl AdapterState {
                 ReplayWindow::for_subscription(subscription).map_or(0, |window| window.since);
             let routes = match subscription {
                 NostrSubscription::Group {
-                    group_id,
-                    transport_group_id,
-                    ..
-                }
-                | NostrSubscription::GroupMaintenance {
                     group_id,
                     transport_group_id,
                     ..
@@ -6598,12 +6125,6 @@ impl AdapterState {
         &self,
         subscription_id: &str,
     ) -> Option<(MemberId, SubscriptionRouteKind)> {
-        if let Some(subscription) = self.maintenance_routes.get(subscription_id) {
-            return Some((
-                subscription.account_id().clone(),
-                SubscriptionRouteKind::Maintenance,
-            ));
-        }
         if let Some(account_id) = self.staged_group_subscriptions.get(subscription_id) {
             return Some((account_id.clone(), SubscriptionRouteKind::Group));
         }

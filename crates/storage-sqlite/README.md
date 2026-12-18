@@ -362,8 +362,7 @@ durable acquisition intent; selected presentation and source demand commit toget
 
 `account_recovery.rs` and `account_recovery/` hold the account-private delivery-loss handoff,
 epoch-gap demand coordination, and history-notice dismissal state that the Gen-3 recovery runner
-serves. The app-side runner supplies validated facts and owns execution policy. Design:
-[account recovery](../../docs/marmot-architecture/further-context/account-recovery.md); ownership history: the
+serves. The app-side runner supplies validated facts and owns execution policy. Ownership history: the
 [#1946 ownership design](https://github.com/marmot-protocol/mdk/blob/9489bb091/docs/marmot-architecture/further-context/account-recovery-ownership.md).
 
 - **Loss evidence (`account_recovery/loss.rs`).** The overflow marker task, the notification-lag writer and a

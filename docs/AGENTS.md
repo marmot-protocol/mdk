@@ -19,8 +19,6 @@ implementation checklist.
 - `integration/` - versioned client integration guides (`<version>.md`), `README.md` index, and `TEMPLATE.md`.
 - `release/` - concise per-version release notes plus `wn-homebrew.md` (Homebrew tap checklist).
 - `external-signer-accounts.md` - accounts whose Nostr key is held by a host external signer.
-- `explorations-of-multi-device.md` - exploratory, non-normative multi-device notes.
-- `learnings.md` - historical log kept for archaeology only; do not treat as current contract.
 
 ## Editing rules
 

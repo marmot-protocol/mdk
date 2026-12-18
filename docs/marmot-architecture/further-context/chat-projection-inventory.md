@@ -25,10 +25,6 @@ A complete response does not require one physical table, one SQL statement, or a
 Persist expensive derived state where it buys predictable reads; preserve the domain records and queries that support
 other Marmot applications. Remove competing presentation ownership only after its replacement and consumers are known.
 
-For current remaining draft, delivery and lifecycle gaps and release evidence, see
-the [2026-09-19 chat-row contract audit](chat-row-contract-audit.md). The original
-complete-row contract is broader than the selected identity/navigation work.
-
 ## 1. Existing persistent data and projections
 
 The principal account-device database is `session.sqlite`. The tables below are related layers, not interchangeable
@@ -222,10 +218,6 @@ exact schema/state model and migration should be reassessed against the complete
 fixed constraints for that design. PR #1683 was subsequently closed in favor of #1742; its implementation is not part of the source baseline.
 
 ## 7. Remaining engineering decisions
-
-The [C1 reference draft](chat-screen-contract-draft.md) maps field ownership and broader consistency requirements.
-The [first implementation plan](chat-presentation-first-slice.md) now resolves the C1 gate for the initial C2/C3 slice
-in #1517, attached as the first implementation child of #1742. Later detailed decisions remain with their children.
 
 The product discussion in section 9 supersedes the initial design-question list. The concise plan and proposed child
 boundaries are maintained in [#1742](https://github.com/marmot-protocol/mdk/issues/1742). Remaining decisions are:

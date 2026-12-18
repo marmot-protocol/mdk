@@ -69,19 +69,6 @@ async fn connected_searcher_ignores_another_accounts_stale_follows() {
             .collect::<Vec<_>>(),
         vec![followed.clone()]
     );
-    let offline = app
-        .directory()
-        .search_user_directory(crate::UserDirectorySearch {
-            searcher_account_id_hex: searcher.account_id_hex.clone(),
-            query: "needle".into(),
-            radius_start: 1,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-    assert_eq!(offline.len(), 1);
-    assert_eq!(offline[0].account_id_hex, followed);
-    assert!(offline[0].is_followed_by_searcher);
     let mut stream = app
         .directory()
         .search_users(crate::UserSearchParams {

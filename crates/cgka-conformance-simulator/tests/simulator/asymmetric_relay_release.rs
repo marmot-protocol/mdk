@@ -36,8 +36,6 @@ const PAST_EPOCHS: usize = 5;
 /// The sender ratchet's out-of-order tolerance: a message opens only while
 /// fewer than this many later generations from its sender were decrypted.
 const OUT_OF_ORDER_TOLERANCE: usize = 100;
-/// The sender ratchet's maximum forward distance.
-const MAX_FORWARD_DISTANCE: usize = 1_000;
 
 fn pad32(name: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; 32];
@@ -201,18 +199,6 @@ impl Release {
     }
 }
 
-/// Bob's message only B holds, then `commits` of alice's commits on A, each
-/// followed by one of bob's messages.
-async fn old_app_message(commits: usize) -> Release {
-    let mut group = Group::new("old-app").await;
-    group.bob_says("late", true).await;
-    for i in 0..commits {
-        group.alice_commits(false).await;
-        group.bob_says(&format!("after-{i}"), false).await;
-    }
-    group.release_on_a_then_b().await
-}
-
 /// A run of `run` messages from bob that only B holds, followed by `after` of
 /// his messages on A, all in one epoch.
 async fn sender_run(run: usize, after: usize) -> Release {
@@ -223,20 +209,6 @@ async fn sender_run(run: usize, after: usize) -> Release {
     for i in 0..after {
         group.bob_says(&format!("next-{i}"), false).await;
     }
-    group.release_on_a_then_b().await
-}
-
-/// Alice's commit only B holds, then `rounds` of one of bob's messages and
-/// one of alice's commits on A, then bob's `tail`: carol climbs `rounds`
-/// epochs once the gap fills.
-async fn missing_commit_chain(rounds: usize) -> Release {
-    let mut group = Group::new("missing-chain").await;
-    group.alice_commits(true).await;
-    for i in 0..rounds {
-        group.bob_says(&format!("after-{i}"), false).await;
-        group.alice_commits(false).await;
-    }
-    group.bob_says("tail", false).await;
     group.release_on_a_then_b().await
 }
 
@@ -386,151 +358,4 @@ async fn fork_at_the_rewind_horizon_resolves_the_same_after_release() {
     assert!(online_agree);
     assert!(r.agrees_with_alice, "{r:?}");
     assert!(r.received("tail"));
-}
-
-#[tokio::test]
-#[ignore = "sweep: run with --ignored --nocapture"]
-async fn sweep_old_app_message_epochs() {
-    for commits in 0..=8 {
-        let r = old_app_message(commits).await;
-        eprintln!("old-app commits={commits} absorbed={}", r.received("late"));
-        assert_eq!(r.received("late"), commits <= PAST_EPOCHS, "{r:?}");
-        assert!(r.agrees_with_alice);
-    }
-}
-
-#[tokio::test]
-#[ignore = "sweep: run with --ignored --nocapture"]
-async fn sweep_sender_runs() {
-    for (run, after) in [
-        (1, 0),
-        (1, 50),
-        (1, 99),
-        (1, 100),
-        (1, 150),
-        (10, 90),
-        (10, 95),
-        (50, 60),
-        (101, 0),
-        (150, 1),
-    ] {
-        let r = sender_run(run, after).await;
-        let absorbed = r.received_all("late", run);
-        eprintln!("sender-run run={run} after={after} absorbed={absorbed}/{run}");
-        // With nothing after it the run arrives in order; otherwise late-i is
-        // `run - 1 - i + after` generations behind bob's last message.
-        let expected = if after == 0 {
-            run
-        } else {
-            (0..run)
-                .filter(|i| run - 1 - i + after < OUT_OF_ORDER_TOLERANCE)
-                .count()
-        };
-        assert_eq!(absorbed, expected);
-        assert_eq!(r.received_all("next", after), after);
-    }
-}
-
-#[tokio::test]
-#[ignore = "sweep: run with --ignored --nocapture"]
-async fn sweep_forward_jump() {
-    for run in [
-        MAX_FORWARD_DISTANCE - 1,
-        MAX_FORWARD_DISTANCE,
-        MAX_FORWARD_DISTANCE + 1,
-    ] {
-        let r = sender_run(run, 1).await;
-        let absorbed = r.received_all("late", run);
-        eprintln!(
-            "forward-jump run={run} next_received={} absorbed={absorbed}/{run}",
-            r.received("next-0")
-        );
-        // Past the forward distance bob's A message cannot be opened, so the
-        // late run arrives in order and opens whole.
-        let jumps = run <= MAX_FORWARD_DISTANCE;
-        assert_eq!(r.received("next-0"), jumps);
-        let expected = if jumps {
-            OUT_OF_ORDER_TOLERANCE - 1
-        } else {
-            run
-        };
-        assert_eq!(absorbed, expected);
-    }
-}
-
-#[tokio::test]
-#[ignore = "sweep: run with --ignored --nocapture"]
-async fn sweep_missing_commit_chain() {
-    // An event sealed d epochs above the gap opens only for d <= 31: each
-    // epoch climbed charges every still-unreadable row one of its 32 live
-    // retry contexts.
-    for rounds in [8, 30, 31, 32] {
-        let r = missing_commit_chain(rounds).await;
-        eprintln!(
-            "missing-chain rounds={rounds} received={}/{rounds} tail={} agrees={} deferred_on_a={}",
-            r.received_all("after", rounds),
-            r.received("tail"),
-            r.agrees_with_alice,
-            r.deferred_on_a
-        );
-        assert_eq!(r.epoch_before_late, 1);
-        assert_eq!(r.deferred_on_a, 2 * rounds + 1);
-        assert_eq!(r.received("tail"), rounds <= 30, "{r:?}");
-        assert_eq!(r.received_all("after", rounds), rounds.min(31));
-    }
-}
-
-#[cfg(feature = "test-policy-overrides")]
-#[tokio::test]
-#[ignore = "sweep: run with --ignored --nocapture"]
-async fn sweep_missing_commit_deferral_cap() {
-    const ROWS: usize = 16;
-    for after in [ROWS - 1, ROWS, ROWS + 1, 2 * ROWS] {
-        let mut group = Group::new("missing-commit-cap").await;
-        group
-            .carol
-            .set_deferred_peel_limits_for_tests(ROWS, 16 * 1024 * 1024, 64 * 1024 * 1024);
-        group.alice_commits(true).await;
-        for i in 0..after {
-            group.bob_says(&format!("after-{i}"), false).await;
-        }
-        let r = group.release_on_a_then_b().await;
-        let received = r.received_all("after", after);
-        eprintln!("missing-commit rows={ROWS} after={after} received={received}/{after}");
-        // Rows past the cap are refused, not stored; only a refetch returns them.
-        assert_eq!(received, after.min(ROWS));
-    }
-}
-
-#[tokio::test]
-#[ignore = "sweep: run with --ignored --nocapture"]
-async fn sweep_rival_commit() {
-    for b_holds_alices in [true, false] {
-        for rounds in [0, 1, 4, 5, 6, 8] {
-            let r = rival_commit(b_holds_alices, rounds).await;
-            eprintln!(
-                "rival b_holds_alices={b_holds_alices} rounds={rounds} agrees={} before_late={}",
-                r.agrees_with_alice, r.epoch_before_late
-            );
-            assert!(r.agrees_with_alice, "{r:?}");
-            assert_eq!(r.received_all("after", rounds), rounds);
-            assert!(r.received("tail"));
-        }
-    }
-}
-
-#[tokio::test]
-#[ignore = "sweep: run with --ignored --nocapture"]
-async fn sweep_deep_fork() {
-    for depth in 1..=7 {
-        let (r, online_agree) = deep_fork(depth).await;
-        eprintln!(
-            "deep-fork alice_depth={depth} online_agree={online_agree} carol_agrees_with_alice={}",
-            r.agrees_with_alice
-        );
-        // Past the horizon alice keeps her branch; carol, who saw the same
-        // order, does too.
-        assert_eq!(online_agree, depth <= PAST_EPOCHS);
-        assert!(r.agrees_with_alice, "{r:?}");
-    }
 }

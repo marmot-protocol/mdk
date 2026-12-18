@@ -12,10 +12,6 @@ bounded list windows and M3's independent attention through additive UniFFI and 
 APIs. Swift and Kotlin are generated from the same Rust declarations. This adds
 no schema, second projection store, or release version bump.
 
-For current remaining draft, delivery and lifecycle gaps and release evidence, see
-the [2026-09-19 chat-row contract audit](chat-row-contract-audit.md). The original
-complete-row contract is broader than the selected identity/navigation work.
-
 ## Host flow
 
 1. Open `openChatListWindow(accountRef, view, initialRows)` for one account and one

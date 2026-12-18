@@ -39,10 +39,9 @@ const SHARED_WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 1024 * 1024;
 /// Defensive upper bound on how many public-directory users
 /// [`SqliteSharedStorage::public_directory_users`] materializes at once (#761).
 /// The public directory is populated from network data, so without a cap a
-/// hostile or simply large cache could be loaded unboundedly into memory. Set
-/// well above the app-layer directory-search reachability
-/// (`USER_DIRECTORY_SEARCH_MAX_VISITED` == 8192) so it never truncates a
-/// realistic result set; a warn fires if it is ever hit.
+/// hostile or simply large cache could be loaded unboundedly into memory. This
+/// cap bounds full-directory materialization without truncating a realistic
+/// directory cache; a warn fires if it is ever hit.
 const PUBLIC_DIRECTORY_USERS_MAX: usize = 10_000;
 
 type SearchProfile = (PublicDirectoryProfileRecord, Option<u64>, u8);

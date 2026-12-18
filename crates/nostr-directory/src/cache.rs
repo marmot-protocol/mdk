@@ -389,6 +389,7 @@ impl DirectoryCache {
     /// has expired. It is a parameter rather than read from the clock here so
     /// one traversal resolves a whole layer against a single instant, and so
     /// expiry is directly testable.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn search_record(
         &self,
         account_id_hex: &str,

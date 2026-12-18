@@ -1137,9 +1137,8 @@ impl ConvergenceSubject for RetainedRelaySubject {
 mod tests {
     use super::*;
     use crate::{
-        EngineHarnessSubject, ReferenceModelSubject, ScenarioAccountV2, ScenarioDeviceV2,
-        ScenarioProcessV2, ScenarioSpec, ScenarioStep, TraceExpectation,
-        run_scenario_report_with_subject,
+        ScenarioAccountV2, ScenarioDeviceV2, ScenarioProcessV2, ScenarioSpec, ScenarioStep,
+        TraceExpectation, run_scenario_report_with_subject,
     };
 
     #[test]
@@ -1615,94 +1614,6 @@ mod tests {
         assert!(report.relay_sync_observations.iter().any(|observation| {
             observation.completeness == RelayHistoryCompletenessClaimV2::RelevantSetEqualityVerified
         }));
-    }
-
-    #[tokio::test]
-    async fn one_compiled_scenario_runs_unchanged_on_all_initial_adapters() {
-        let scenario = ScenarioSpec {
-            name: "scenario-ir/all-initial-adapters".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into(), "bob".into()],
-            topology: single_relay_topology(),
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".into(),
-                    name: "common".into(),
-                    invitees: vec!["bob".into()],
-                    required_features: vec![],
-                    initial_admins: Some(vec!["alice".into()]),
-                    pending: "create".into(),
-                },
-                ScenarioStep::accept_publication("alice", "create"),
-                ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::SendAppMessage {
-                    sender: "alice".into(),
-                    payload: "hello".into(),
-                },
-                ScenarioStep::AcknowledgeOutbound {
-                    client: "alice".into(),
-                    publication: None,
-                    selection: Default::default(),
-                    outcome: SubjectOutboundOutcome::Accepted,
-                },
-                ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".into()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["alice".into(), "bob".into()],
-                },
-            ],
-        };
-        let mut reference = ReferenceModelSubject::new(&scenario.clients).unwrap();
-        let reference_report =
-            run_scenario_report_with_subject(&scenario, None, vec![], &mut reference)
-                .await
-                .unwrap();
-        let mut engine = EngineHarnessSubject::new(
-            &scenario.clients,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let engine_report = run_scenario_report_with_subject(&scenario, None, vec![], &mut engine)
-            .await
-            .unwrap();
-        let mut retained = RetainedRelaySubject::new(
-            &scenario.clients,
-            &scenario.topology,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .unwrap();
-        let retained_report =
-            run_scenario_report_with_subject(&scenario, None, vec![], &mut retained)
-                .await
-                .unwrap();
-        let semantic = |report: &crate::ScenarioReport| {
-            report
-                .observed_trace
-                .as_ref()
-                .unwrap()
-                .observations
-                .iter()
-                .map(|observation| {
-                    (
-                        observation.client.clone(),
-                        observation.epoch,
-                        observation.member_count,
-                        observation.group_name.clone(),
-                        observation.group_description.clone(),
-                        observation.received_payloads.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(semantic(&reference_report), semantic(&engine_report));
-        assert_eq!(semantic(&engine_report), semantic(&retained_report));
     }
 
     #[tokio::test]

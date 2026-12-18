@@ -1,7 +1,7 @@
 //! CommonMark and Nostr-aware Markdown parser in pure safe Rust.
 //!
 //! Produces an owned, serde-friendly AST (`Document`, `Block`, `Inline`) with
-//! zero `unsafe` code and minimal dependencies (`marmot-markdown-ast` / `serde`).
+//! zero `unsafe` code and minimal dependencies (`serde` only).
 //!
 //! ## Architecture
 //!
@@ -34,7 +34,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use marmot_markdown_ast as ast;
+pub mod ast;
 
 mod block;
 mod details;
