@@ -2635,6 +2635,11 @@ enum HopReadCursor<'a> {
     Direct(&'a ConversationReadState),
 }
 
+/// The projection and retention sweep share this unread predicate (mdk#2425).
+/// Placeholders start at `first_param`. Canonical markers compare the five-column
+/// key only in the marker's hop. Legacy markers compare `(timeline_at, message_id_hex)`.
+/// Without a marker, the projection counts rows newer than `initialized_at`.
+/// `None` means no row in this hop can be unread.
 fn unread_cursor_clause_for_hop(
     cursor: HopReadCursor<'_>,
     first_param: usize,
@@ -2667,7 +2672,29 @@ fn unread_cursor_clause_for_hop(
                 rusqlite::types::Value::Text(id.to_owned()),
             ],
         ))),
-        HopReadCursor::Direct(state) => Ok(Some(unread_cursor_clause(state, first_param)?)),
+        HopReadCursor::Direct(state) => {
+            if let Some(last_read_at) = state.last_read_timeline_at {
+                let marker_id = state.last_read_message_id_hex.as_deref().unwrap_or("");
+                Ok(Some((
+                    format!(
+                        "(timeline_at > ?{0} OR (timeline_at = ?{0} AND message_id_hex > ?{1}))",
+                        first_param,
+                        first_param + 1
+                    ),
+                    vec![
+                        rusqlite::types::Value::Integer(u64_to_i64(last_read_at)?),
+                        rusqlite::types::Value::Text(marker_id.to_owned()),
+                    ],
+                )))
+            } else {
+                Ok(Some((
+                    format!("timeline_at > ?{first_param}"),
+                    vec![rusqlite::types::Value::Integer(u64_to_i64(
+                        state.initialized_at,
+                    )?)],
+                )))
+            }
+        }
     }
 }
 
@@ -2831,60 +2858,6 @@ const NOT_IMPORTED_SQL: &str = "NOT EXISTS (SELECT 1 FROM app_event_imports AS i
 /// unread (marmot-agents D-122). `marmot_agent_thread_words` is the Rust rule
 /// that also keeps them silent, so the two cannot drift.
 const NOT_AGENT_THREAD_WORDS_SQL: &str = "NOT marmot_agent_thread_words(kind, tags_json, sender)";
-
-/// WHERE clause + parameters selecting rows that sort after a conversation's
-/// read cursor: the single definition of "unread" shared by the projection
-/// and the retention sweep (mdk#2425). Placeholders are numbered from
-/// `first_param`. Canonical order-key markers compare the five-column
-/// accepted-history key; legacy markers without one fall back to the
-/// `(timeline_at, message_id_hex)` pair; a marker-less state counts rows
-/// newer than its first-open initialization stamp.
-fn unread_cursor_clause(
-    read_state: &ConversationReadState,
-    first_param: usize,
-) -> StorageResult<(String, Vec<rusqlite::types::Value>)> {
-    if let Some((class, primary, phase, at, id)) = read_state.canonical_order_key() {
-        Ok((
-            format!(
-                "(timeline_order_class, timeline_order_primary,
-                  timeline_order_phase, timeline_order_at, message_id_hex)
-                    > (?{}, ?{}, ?{}, ?{}, ?{})",
-                first_param,
-                first_param + 1,
-                first_param + 2,
-                first_param + 3,
-                first_param + 4
-            ),
-            vec![
-                rusqlite::types::Value::Integer(i64::from(class)),
-                rusqlite::types::Value::Integer(u64_to_i64(primary)?),
-                rusqlite::types::Value::Integer(i64::from(phase)),
-                rusqlite::types::Value::Integer(u64_to_i64(at)?),
-                rusqlite::types::Value::Text(id.to_owned()),
-            ],
-        ))
-    } else if let Some(last_read_at) = read_state.last_read_timeline_at {
-        let marker_id = read_state.last_read_message_id_hex.as_deref().unwrap_or("");
-        Ok((
-            format!(
-                "(timeline_at > ?{0} OR (timeline_at = ?{0} AND message_id_hex > ?{1}))",
-                first_param,
-                first_param + 1
-            ),
-            vec![
-                rusqlite::types::Value::Integer(u64_to_i64(last_read_at)?),
-                rusqlite::types::Value::Text(marker_id.to_owned()),
-            ],
-        ))
-    } else {
-        Ok((
-            format!("timeline_at > ?{first_param}"),
-            vec![rusqlite::types::Value::Integer(u64_to_i64(
-                read_state.initialized_at,
-            )?)],
-        ))
-    }
-}
 
 fn unread_membership_for_message_in_hop_tx(
     tx: &Connection,
@@ -3239,7 +3212,7 @@ fn unread_protected_app_event_predicate_with_state(
 }
 
 /// Read-side facts for the marmot-app retention sweep (mdk#2425). The unread
-/// leg reuses [`unread_cursor_clause`] under the projection's exact row
+/// leg reuses [`unread_cursor_clause_for_hop`] under the projection's exact row
 /// universe, so the sweep cannot classify a row as read that the projection
 /// counts as unread.
 fn retention_expiry_scan_tx(
