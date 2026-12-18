@@ -145,6 +145,8 @@ says how to pick the class. A `Cache` table also needs its cache in `src/app/cac
   `docs/marmot-architecture/overview/local-artifact-safety.md#encrypted-media-files`.
 - Retained-anchor policy is engine/group policy. SQLite stores snapshots and policy bytes; the engine decides when to
   prune.
+- For any account/session migration change, including the runner or registry in `src/base/migrations.rs`, rebuild
+  the fresh database baseline as described in `src/base/migrations/AGENTS.md`.
 - Follow `docs/marmot-architecture/storage-format-v2.md`: numbered schema migrations gate database compatibility;
   independently decoded blobs carry artifact-local versions; new `cgka_messages` writes use normalized format 2;
   legacy format-1 rows remain readable and promote atomically on mutation.
