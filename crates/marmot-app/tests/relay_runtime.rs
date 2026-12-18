@@ -1436,52 +1436,20 @@ fn device_key_package_slots(primary_hex: &str) -> Vec<String> {
     ]
 }
 
+#[path = "support/external_account_signer.rs"]
+mod external_account_signer;
+
 #[derive(Clone, Debug)]
-// Mirrors `src/tests.rs::TestExternalAccountSigner`; keep both shims aligned
-// when the `NostrSigner` or account-identity-proof signer traits change.
 struct TestExternalAccountSigner {
     keys: nostr::prelude::Keys,
 }
 
-impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
+impl TestExternalAccountSigner {
+    fn signing_keys(&self) -> &Keys {
+        &self.keys
     }
-    fn sign_event(
-        &self,
-        unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned)
-    }
-    fn nip04_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
-    }
-    fn nip04_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
-    }
-    fn nip44_encrypt<'a>(
+
+    fn encrypt_nip44<'a>(
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         content: &'a str,
@@ -1490,48 +1458,6 @@ impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
         Result<String, transport_nostr_peeler::MarmotSignerError>,
     > {
         transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
-    }
-    fn nip44_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExternalAccountSigner {
-    fn sign_account_identity_proof(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-    ) -> Result<[u8; 64], String> {
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
-    for TestExternalAccountSigner
-{
-    fn sign_account_identity_proof_v3(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
-    ) -> Result<[u8; 64], String> {
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
     }
 }
 
