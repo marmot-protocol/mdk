@@ -579,10 +579,23 @@ uniffi-projections-smoke language="swift":
 uniffi-reference-smoke language="swift":
     ./crates/marmot-uniffi/reference-smoke.sh {{quote(language)}}
 
+# Generate C wrappers for inspection without compiling the C crate.
+c-generate:
+    python3 scripts/check_c_binding_parity.py --print-dir
+
 # Keep the C ABI covering the same marmot-uniffi command surface Swift and
 # Kotlin get; deliberate omissions live in the script's allowlist.
 c-parity-gate:
     python3 scripts/check_c_binding_parity.py
+    cargo test --locked -p marmot-c-bindgen
+    python3 -B -m unittest discover -s scripts -p 'test_*c_binding*.py'
+    python3 scripts/test_generated_c_records.py
+    python3 scripts/c_binding_inventory.py
+
+# During a mechanical C migration, reject any diff from the pre-migration ABI.
+c-migration-check base: c-parity-gate binding-docs-gate
+    git diff --exit-code {{quote(base)}} -- crates/marmot-c/abi.json
+    cargo test --locked -p marmot-c --features alloc-audit
 
 # Generate both complete API references and test the generator.
 binding-docs-gate: c-header

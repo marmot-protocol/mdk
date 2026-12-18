@@ -20,9 +20,10 @@ default = []
 # Test-only accounting of every FFI allocation/free pair; used by the
 # roundtrip tests to prove deep-free completeness. Never enable in release
 # artifacts.
-alloc-audit = []
+alloc-audit = ["marmot-ffi-runtime/alloc-audit"]
 
 [dependencies]
+marmot-ffi-runtime.workspace = true
 marmot-uniffi.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
 transport-nostr-adapter = { workspace = true, features = ["sdk"] }

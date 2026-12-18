@@ -25,6 +25,8 @@ members = [
     "crates/marmot-uniffi/bindgen",
     "crates/marmot-uniffi-macros",
     "crates/marmot-c",
+    "crates/marmot-c-bindgen",
+    "crates/marmot-ffi-runtime",
     "crates/cli",
     "crates/workspace-hack",
     "fuzz",
@@ -170,6 +172,7 @@ marmot-account = { path = "crates/marmot-account" }
 marmot-pairing = { path = "crates/marmot-pairing" }
 marmot-observability = { path = "crates/marmot-observability" }
 marmot-app = { path = "crates/marmot-app" }
+marmot-ffi-runtime = { path = "crates/marmot-ffi-runtime" }
 marmot-uniffi = { path = "crates/marmot-uniffi" }
 marmot-uniffi-macros = { path = "crates/marmot-uniffi-macros" }
 # Generated feature unification (`just workspace-hack`, .config/hakari.toml).
