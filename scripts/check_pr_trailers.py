@@ -82,7 +82,7 @@ def is_allowed_metadata_path(rel_path: str) -> bool:
         rel_path in EXACT_METADATA_PATHS
         or bool(VECTOR_PATH_RE.fullmatch(rel_path))
         or bool(CHANGELOG_PATH_RE.fullmatch(rel_path))
-        or bool(FRAGMENT_PATH.fullmatch(rel_path))
+        or bool(FRAGMENT_PATH.search(rel_path))
         or bool(RELEASE_DOC_RE.fullmatch(rel_path))
     )
 GITHUB_SQUASH_SEPARATOR = "---------"

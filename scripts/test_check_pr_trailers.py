@@ -553,5 +553,12 @@ class PrTrailerTests(unittest.TestCase):
             tmp.cleanup()
 
 
+    def test_is_allowed_metadata_path_accepts_nested_changelog_fragments(self) -> None:
+        self.assertTrue(trailers.is_allowed_metadata_path("changelog.d/a.md"))
+        self.assertTrue(trailers.is_allowed_metadata_path("crates/traits/changelog.d/nested.md"))
+        self.assertFalse(trailers.is_allowed_metadata_path("crates/traits/changelog.d/sub/nested.md"))
+        self.assertFalse(trailers.is_allowed_metadata_path("crates/traits/src/lib.rs"))
+
+
 if __name__ == "__main__":
     unittest.main()

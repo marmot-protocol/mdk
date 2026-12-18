@@ -72,7 +72,7 @@ jobs:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           if [[ -z "${RELEASE_TOKEN:-}" ]]; then
-            echo "error: live Stable promotion requires secrets.RELEASE_TOKEN (for ruleset-protected formal tags and triggering Required CI on the sync PR)" >&2
+            echo "error: live Stable promotion requires secrets.RELEASE_TOKEN (with workflow scope, for ruleset-protected formal tags, creating release refs across workflow diffs, and triggering Required CI on the sync PR)" >&2
             exit 1
           fi
 

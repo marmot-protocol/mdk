@@ -625,6 +625,9 @@ class PromoteReleaseTests(unittest.TestCase):
             _init_synthetic_repo(repo)
             (repo / "changelog.d").mkdir()
             (repo / "changelog.d/fix.md").write_text("### Fixed\n\n- A fix.\n", encoding="utf-8")
+            (repo / "crates/app/changelog.d").mkdir(parents=True)
+            (repo / "crates/app/CHANGELOG.md").write_text("# Changelog\n\n## 0.19.0 - 2026-11-01\n\n- Init.\n", encoding="utf-8")
+            (repo / "crates/app/changelog.d/nested.md").write_text("### Fixed\n\n- Nested fix.\n", encoding="utf-8")
             _git(repo, "add", ".")
             _git(repo, "commit", "-m", "Add fix\n\nRelease-Impact: patch\n")
             rc_source_sha = _git(repo, "rev-parse", "HEAD")
@@ -664,6 +667,7 @@ class PromoteReleaseTests(unittest.TestCase):
                 self.assertEqual(mock_commit.call_args.args[0].token, "gh-actions-token")
                 self.assertEqual(mock_commit.call_args.kwargs["ref_gh"].token, "ref-pat-token")
             self.assertIn(("release-pat-token", "POST", "repos/o/r/pulls"), calls)
+            self.assertFalse((repo / "crates/app/changelog.d/nested.md").exists())
 
     def test_c_enum_underlying_type_and_callback_signature_changes_are_detected(self):
         old_header = """
