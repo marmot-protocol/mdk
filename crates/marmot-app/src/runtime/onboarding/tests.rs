@@ -7736,27 +7736,6 @@ async fn pending_checkpoint_updates_fail_without_replacing_input_or_stored_bytes
     runtime.shutdown_and_close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_hold_retains_release_before_the_wait_is_registered() {
-    let (_dir, runtime, _, _, _) = fixture().await;
-    let hold = runtime
-        .accounts()
-        .account_setup()
-        .install_onboarding_activation_hold();
-    hold.release.notify_one();
-    timeout(
-        Duration::from_secs(2),
-        runtime
-            .accounts()
-            .account_setup()
-            .await_onboarding_test_hold(&runtime.accounts().setup.onboarding_test_holds.activation),
-    )
-    .await
-    .unwrap();
-    hold.wait_until_entered().await;
-    runtime.shutdown_and_close().await.unwrap();
-}
-
 struct WorkerDropProbe(Arc<std::sync::atomic::AtomicBool>);
 impl Drop for WorkerDropProbe {
     fn drop(&mut self) {

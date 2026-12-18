@@ -387,8 +387,11 @@ fn conversation_profile_only_commit_invalidates_historical_author_and_refreshes(
     assert_eq!(after.identities[&id].display_name, "New name");
     assert!(after.header == before.header);
     assert!(after.messages == before.messages);
-    assert!(format!("{after:?}").contains("identities"));
-    assert!(!format!("{after:?}").contains(&id));
+    let debug = format!("{after:?}");
+    assert_eq!(
+        debug,
+        "ConversationWindowPresentation { messages: 1, identities: 2, .. }"
+    );
 }
 
 #[test]
