@@ -31,22 +31,17 @@ use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory, PeeledContent, 
 use cgka_traits::message::{MessageRecord, MessageState};
 use cgka_traits::peeler::TransportPeeler;
 use cgka_traits::storage::{
-    AccountDeviceHistoryKey, AccountDeviceHistoryKeyStorage, AccountDeviceSignerBinding,
-    AccountDeviceSignerStorage, CapabilityStorage, ChangeNotDelivered, ChangeOrigin,
-    CommittedMembers, CommittedRoster, CommittedRosterStorage, CommittedRosterWrite,
-    ConvergencePassStorage, ConvergencePolicyStorage, DeviceGroupWelcomeExpectation,
-    DeviceGroupWelcomeStorage, DisbandCandidate, DisbandCandidateStorage, DisbandRequest,
+    ChangeNotDelivered, ChangeOrigin, CommittedMembers, CommittedRosterStorage,
+    ConvergencePassStorage, DisbandCandidate, DisbandCandidateStorage, DisbandRequest,
     DisbandRequestStorage, DisbandTombstoneStorage, GroupStateCheckpointRef, GroupStorage,
-    KeyPackageBundleStorage, LeaveRequest, LeaveRequestStorage, MemberValidationCacheStorage,
-    MessageStorage, OpenMlsContentFilter, OutboundFanoutStorage, OutboundIntentStorage,
-    QueuedOutboundIntent, RosterRevision, StorageError, StorageProvider, StorageResult,
-    StoredKeyPackageBundle, WelcomeStorage,
+    KeyPackageBundleStorage, LeaveRequest, LeaveRequestStorage, MessageStorage,
+    OpenMlsContentFilter, OutboundIntentStorage, QueuedOutboundIntent, StorageError,
+    StorageProvider, StorageResult, StoredKeyPackageBundle,
 };
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
 use cgka_traits::types::{Backend, EpochId, GroupId, MemberId, MessageId};
-use cgka_traits::welcome::PendingWelcome;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,26 +52,8 @@ mod application_receive_retry;
 #[path = "record_write_atomicity/convergence_pass_retry.rs"]
 mod convergence_pass_retry;
 use crate::support;
-use support::proof_signer;
 use support::raw_inbox::{join_raw, seal_and_bind};
-
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    use sha2::{Digest, Sha256};
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
+use support::{hash_id, pad32, proof_signer, signed_builder};
 
 /// Hex form of a group message's content-derived dedup id, for comparing
 /// against canonicalization-result message ids. Under the pass-through
@@ -84,14 +61,6 @@ fn pad32(name: &[u8]) -> Vec<u8> {
 fn content_hex(msg: &TransportMessage) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(&msg.payload))
-}
-
-fn hash_id(bytes: &[u8]) -> MessageId {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    MessageId::new(h.finish().to_be_bytes().to_vec())
 }
 
 struct MockPeeler;
@@ -397,39 +366,58 @@ struct FaultStorage {
     message_list_fault: LeaveWriteFault,
 }
 
-impl CommittedRosterStorage for FaultStorage {
-    fn committed_roster(&self, group_id: &GroupId) -> StorageResult<Option<CommittedRoster>> {
-        self.inner.committed_roster(group_id)
+impl FaultStorage {
+    fn new(inner: SqliteAccountStorage) -> Self {
+        Self::with_leave_fault(inner, LeaveWriteFault::default())
     }
-    fn committed_roster_revision(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<RosterRevision>> {
-        self.inner.committed_roster_revision(group_id)
+
+    fn in_memory() -> Self {
+        Self::new(SqliteAccountStorage::in_memory_for_test().unwrap())
     }
-    fn put_committed_roster(
-        &self,
-        group_id: &GroupId,
-        members: &CommittedMembers,
-    ) -> StorageResult<CommittedRosterWrite> {
-        self.inner.put_committed_roster(group_id, members)
+
+    fn with_leave_fault(inner: SqliteAccountStorage, leave_write_fault: LeaveWriteFault) -> Self {
+        Self {
+            inner,
+            fault: PutGroupFault::default(),
+            leave_write_fault,
+            intent_write_fault: LeaveWriteFault::default(),
+            failed_state_fault: FailedStateWriteFault::default(),
+            release_fault: LeaveWriteFault::default(),
+            preparation_delay: PreparationDelay::default(),
+            deferred_usage_read_fault: DeferredUsageReadFault::default(),
+            retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
+            apply_snapshots: ApplySnapshotCounter::default(),
+            termination_fault: LeaveWriteFault::default(),
+            post_commit_disband_read_fault: LeaveWriteFault::default(),
+            deferred_release_read_fault: DeferredReleaseReadFault::default(),
+            message_list_fault: LeaveWriteFault::default(),
+        }
+    }
+
+    fn selfremove_client(self, id: &[u8]) -> (cgka_engine::Engine<Self>, SqliteAccountStorage) {
+        let handle = self.inner.clone();
+        let engine = selfremove_builder(id, self)
+            .peeler(Box::new(MockPeeler))
+            .build()
+            .unwrap();
+        (engine, handle)
     }
 }
 
+fn selfremove_builder<S: StorageProvider>(id: &[u8], storage: S) -> EngineBuilder<S> {
+    signed_builder(storage, id)
+        .legacy_compatibility_profile()
+        .feature_registry(selfremove_registry())
+}
+
+include!("../support/sqlite_forward.rs");
+
 impl GroupStorage for FaultStorage {
-    fn invitation_admission(
-        &self,
-        id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::group::InvitationAdmission>> {
-        self.inner.invitation_admission(id)
+    forward_group_records!();
+    forward_sqlite! {
+        fn list_group_records(&self) -> StorageResult<Vec<Group>>;
     }
-    fn put_invitation_admission(
-        &self,
-        id: &GroupId,
-        admission: Option<&cgka_traits::group::InvitationAdmission>,
-    ) -> StorageResult<()> {
-        self.inner.put_invitation_admission(id, admission)
-    }
+
     fn put_group_with_roster(
         &self,
         group: &Group,
@@ -440,12 +428,14 @@ impl GroupStorage for FaultStorage {
         }
         self.inner.put_group_with_roster(group, committed)
     }
+
     fn put_group_keeping_roster(&self, group: &Group) -> StorageResult<()> {
         if self.fault.should_fail() {
             return Err(StorageError::Busy("injected put_group failure".into()));
         }
         self.inner.put_group_keeping_roster(group)
     }
+
     fn get_group(&self, id: &GroupId) -> StorageResult<Group> {
         if self.deferred_release_read_fault.should_fail() {
             return Err(StorageError::Busy(
@@ -453,32 +443,6 @@ impl GroupStorage for FaultStorage {
             ));
         }
         self.inner.get_group(id)
-    }
-    fn delete_group(&self, id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_group(id)
-    }
-    fn list_groups(&self) -> StorageResult<Vec<GroupId>> {
-        self.inner.list_groups()
-    }
-    fn list_group_records(&self) -> StorageResult<Vec<Group>> {
-        self.inner.list_group_records()
-    }
-    fn record_group_reinit_lineage(
-        &self,
-        edge: &cgka_traits::group::GroupReInitLineageEdge,
-    ) -> StorageResult<()> {
-        self.inner.record_group_reinit_lineage(edge)
-    }
-    fn reinit_successor(
-        &self,
-        predecessor_group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
-        self.inner.reinit_successor(predecessor_group_id)
-    }
-    fn list_group_reinit_lineage(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
-        self.inner.list_group_reinit_lineage()
     }
 }
 
@@ -493,6 +457,15 @@ struct PreparationDelay {
 }
 
 impl MessageStorage for FaultStorage {
+    forward_message_records!();
+    forward_sqlite! {
+        fn put_pending_application_event(
+            &self,
+            event: &cgka_traits::engine::GroupEvent,
+        ) -> StorageResult<()>;
+        fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()>;
+    }
+
     fn list_deferred_message_metadata(
         &self,
         group_id: &GroupId,
@@ -548,6 +521,7 @@ impl MessageStorage for FaultStorage {
         }
         self.list_messages_in_states(group_id, states, at_or_after_epoch)
     }
+
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
         if self.leave_write_fault.should_fail() {
             return Err(StorageError::Busy(
@@ -556,15 +530,14 @@ impl MessageStorage for FaultStorage {
         }
         self.inner.put_message(record)
     }
-    fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord> {
-        self.inner.get_message(id)
-    }
+
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
         if self.release_fault.should_fail() {
             return Err(StorageError::Busy("injected release/delete failure".into()));
         }
         self.inner.delete_message(id)
     }
+
     fn update_message_state(&self, id: &MessageId, new_state: MessageState) -> StorageResult<()> {
         if self.failed_state_fault.should_fail(new_state) {
             return Err(StorageError::Busy(
@@ -573,6 +546,7 @@ impl MessageStorage for FaultStorage {
         }
         self.inner.update_message_state(id, new_state)
     }
+
     fn list_messages(
         &self,
         group_id: &GroupId,
@@ -583,92 +557,27 @@ impl MessageStorage for FaultStorage {
         }
         self.inner.list_messages(group_id, at_or_after_epoch)
     }
-    fn put_pending_application_event(
-        &self,
-        event: &cgka_traits::engine::GroupEvent,
-    ) -> StorageResult<()> {
-        self.inner.put_pending_application_event(event)
-    }
-    fn list_pending_application_events(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::engine::GroupEvent>> {
-        self.inner.list_pending_application_events()
-    }
-    fn pending_application_authority_batch(
-        &self,
-        after: Option<&MessageId>,
-        limit: usize,
-    ) -> StorageResult<Vec<cgka_traits::app_event::PendingAppMessageAuthority>> {
-        self.inner.pending_application_authority_batch(after, limit)
-    }
 
-    fn delete_pending_application_events(&self, ids: &[MessageId]) -> StorageResult<()> {
-        self.inner.delete_pending_application_events(ids)
-    }
-    fn put_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.put_ingress_dedup_marker(id)
-    }
-    fn has_ingress_dedup_marker(&self, id: &MessageId) -> StorageResult<bool> {
-        self.inner.has_ingress_dedup_marker(id)
-    }
-    fn put_processed_transport_id(
-        &self,
-        group_id: &GroupId,
-        transport_id: &MessageId,
-    ) -> StorageResult<()> {
-        self.inner
-            .put_processed_transport_id(group_id, transport_id)
-    }
-    fn has_processed_transport_id(&self, transport_id: &MessageId) -> StorageResult<bool> {
-        self.inner.has_processed_transport_id(transport_id)
-    }
     fn create_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.apply_snapshots.note(name);
         self.inner.create_group_snapshot(group_id, name)
     }
-    fn list_group_snapshots(&self, group_id: &GroupId) -> StorageResult<Vec<String>> {
-        self.inner.list_group_snapshots(group_id)
-    }
+
     fn rollback_group_to_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
         self.retained_anchor_rewinds.note(name);
         self.inner.rollback_group_to_snapshot(group_id, name)
     }
-    fn release_group_snapshot(&self, group_id: &GroupId, name: &str) -> StorageResult<()> {
-        self.inner.release_group_snapshot(group_id, name)
-    }
-    fn create_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint: &GroupStateCheckpointRef,
-    ) -> StorageResult<()> {
-        self.inner
-            .create_group_state_checkpoint(group_id, checkpoint)
-    }
-    fn restore_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint_id: &str,
-    ) -> StorageResult<()> {
-        self.inner
-            .restore_group_state_checkpoint(group_id, checkpoint_id)
-    }
-    fn list_group_state_checkpoints(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<GroupStateCheckpointRef>> {
-        self.inner.list_group_state_checkpoints(group_id)
-    }
-    fn release_group_state_checkpoint(
-        &self,
-        group_id: &GroupId,
-        checkpoint_id: &str,
-    ) -> StorageResult<()> {
-        self.inner
-            .release_group_state_checkpoint(group_id, checkpoint_id)
-    }
 }
 
 impl OutboundIntentStorage for FaultStorage {
+    forward_intent_records!();
+    forward_sqlite! {
+        fn list_queued_outbound_intents(
+            &self,
+            group_id: &GroupId,
+        ) -> StorageResult<Vec<QueuedOutboundIntent>>;
+    }
+
     fn put_queued_outbound_intent(&self, record: &QueuedOutboundIntent) -> StorageResult<()> {
         if self.intent_write_fault.should_fail() {
             return Err(StorageError::Busy(
@@ -677,12 +586,7 @@ impl OutboundIntentStorage for FaultStorage {
         }
         self.inner.put_queued_outbound_intent(record)
     }
-    fn list_queued_outbound_intents(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<QueuedOutboundIntent>> {
-        self.inner.list_queued_outbound_intents(group_id)
-    }
+
     fn delete_queued_outbound_intent(&self, id: &MessageId) -> StorageResult<()> {
         if self.termination_fault.should_fail() {
             return Err(StorageError::Busy(
@@ -691,6 +595,7 @@ impl OutboundIntentStorage for FaultStorage {
         }
         self.inner.delete_queued_outbound_intent(id)
     }
+
     fn put_own_commit_intent(
         &self,
         record: &cgka_traits::storage::OwnCommitIntent,
@@ -702,18 +607,7 @@ impl OutboundIntentStorage for FaultStorage {
         }
         self.inner.put_own_commit_intent(record)
     }
-    fn own_commit_intent(
-        &self,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<cgka_traits::storage::OwnCommitIntent>> {
-        self.inner.own_commit_intent(commit_id)
-    }
-    fn list_own_commit_intents(
-        &self,
-        group_id: Option<&GroupId>,
-    ) -> StorageResult<Vec<cgka_traits::storage::OwnCommitIntent>> {
-        self.inner.list_own_commit_intents(group_id)
-    }
+
     fn delete_own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<()> {
         if self.intent_write_fault.should_fail() {
             return Err(StorageError::Busy(
@@ -722,6 +616,7 @@ impl OutboundIntentStorage for FaultStorage {
         }
         self.inner.delete_own_commit_intent(commit_id)
     }
+
     fn put_change_not_delivered(
         &self,
         record: &cgka_traits::storage::ChangeNotDelivered,
@@ -733,43 +628,13 @@ impl OutboundIntentStorage for FaultStorage {
         }
         self.inner.put_change_not_delivered(record)
     }
-    fn changes_not_delivered(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<cgka_traits::storage::ChangeNotDelivered>> {
-        self.inner.changes_not_delivered(group_id)
-    }
-    fn delete_change_not_delivered(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<bool> {
-        self.inner.delete_change_not_delivered(group_id, commit_id)
-    }
-}
-
-impl OutboundFanoutStorage for FaultStorage {
-    fn put_outbound_fanout(&self, fanout: &OutboundFanout) -> StorageResult<()> {
-        self.inner.put_outbound_fanout(fanout)
-    }
-    fn outbound_fanout(&self, id: &MessageId) -> StorageResult<Option<OutboundFanout>> {
-        self.inner.outbound_fanout(id)
-    }
-    fn list_outbound_fanouts(&self) -> StorageResult<Vec<OutboundFanout>> {
-        self.inner.list_outbound_fanouts()
-    }
-    fn list_outbound_fanouts_for_group(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Vec<OutboundFanout>> {
-        self.inner.list_outbound_fanouts_for_group(group_id)
-    }
-    fn delete_outbound_fanout(&self, id: &MessageId) -> StorageResult<()> {
-        self.inner.delete_outbound_fanout(id)
-    }
 }
 
 impl LeaveRequestStorage for FaultStorage {
+    forward_sqlite! {
+        fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>>;
+    }
+
     fn put_leave_request(&self, request: &LeaveRequest) -> StorageResult<()> {
         if self.leave_write_fault.should_fail() {
             return Err(StorageError::Busy(
@@ -778,9 +643,7 @@ impl LeaveRequestStorage for FaultStorage {
         }
         self.inner.put_leave_request(request)
     }
-    fn leave_request(&self, group_id: &GroupId) -> StorageResult<Option<LeaveRequest>> {
-        self.inner.leave_request(group_id)
-    }
+
     fn clear_leave_request(&self, group_id: &GroupId) -> StorageResult<()> {
         if self.termination_fault.should_fail() {
             return Err(StorageError::Busy(
@@ -792,28 +655,16 @@ impl LeaveRequestStorage for FaultStorage {
 }
 
 impl DisbandRequestStorage for FaultStorage {
-    fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()> {
-        self.inner.put_disband_request(request)
-    }
-    fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>> {
-        self.inner.disband_request(group_id)
-    }
-    fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.clear_disband_request(group_id)
+    forward_sqlite! {
+        fn put_disband_request(&self, request: &DisbandRequest) -> StorageResult<()>;
+        fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>>;
+        fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()>;
     }
 }
 
 impl DisbandCandidateStorage for FaultStorage {
-    fn put_disband_candidate(&self, candidate: &DisbandCandidate) -> StorageResult<()> {
-        self.inner.put_disband_candidate(candidate)
-    }
-    fn disband_candidate(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<DisbandCandidate>> {
-        self.inner.disband_candidate(group_id, commit_id)
-    }
+    forward_disband_candidates!();
+
     fn list_disband_candidates(&self, group_id: &GroupId) -> StorageResult<Vec<DisbandCandidate>> {
         self.preparation_delay
             .disband_candidate_reads
@@ -828,464 +679,35 @@ impl DisbandCandidateStorage for FaultStorage {
         }
         self.inner.list_disband_candidates(group_id)
     }
-    fn clear_disband_candidates(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.clear_disband_candidates(group_id)
-    }
 }
 
 impl DisbandTombstoneStorage for FaultStorage {
-    fn put_disband_tombstone(
-        &self,
-        group_id: &GroupId,
-        tombstone: &cgka_traits::DisbandTombstone,
-    ) -> StorageResult<()> {
-        self.inner.put_disband_tombstone(group_id, tombstone)
-    }
-    fn disband_tombstone(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::DisbandTombstone>> {
-        self.inner.disband_tombstone(group_id)
-    }
-    fn list_disband_tombstones(
-        &self,
-    ) -> StorageResult<Vec<(GroupId, cgka_traits::DisbandTombstone)>> {
-        self.inner.list_disband_tombstones()
-    }
-
-    fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.mark_disband_tombstone_announced(group_id)
-    }
-}
-
-impl WelcomeStorage for FaultStorage {
-    fn put_welcome(&self, welcome: &PendingWelcome) -> StorageResult<()> {
-        self.inner.put_welcome(welcome)
-    }
-    fn take_welcome(&self, id: &MessageId) -> StorageResult<PendingWelcome> {
-        self.inner.take_welcome(id)
-    }
-    fn list_welcomes(&self) -> StorageResult<Vec<PendingWelcome>> {
-        self.inner.list_welcomes()
-    }
-}
-
-impl CapabilityStorage for FaultStorage {
-    fn register_feature(&self, feature: Feature, req: CapabilityRequirement) -> StorageResult<()> {
-        self.inner.register_feature(feature, req)
-    }
-    fn feature_requirement(
-        &self,
-        feature: &Feature,
-    ) -> StorageResult<Option<CapabilityRequirement>> {
-        self.inner.feature_requirement(feature)
-    }
-}
-
-impl ConvergencePolicyStorage for FaultStorage {
-    fn put_convergence_policy(&self, group_id: &GroupId, policy: &[u8]) -> StorageResult<()> {
-        self.inner.put_convergence_policy(group_id, policy)
-    }
-    fn convergence_policy(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.convergence_policy(group_id)
-    }
-}
-
-impl MemberValidationCacheStorage for FaultStorage {
-    fn put_validated_tree_marker(&self, group_id: &GroupId, marker: &[u8]) -> StorageResult<()> {
-        self.inner.put_validated_tree_marker(group_id, marker)
-    }
-    fn validated_tree_marker(&self, group_id: &GroupId) -> StorageResult<Option<Vec<u8>>> {
-        self.inner.validated_tree_marker(group_id)
-    }
-}
-
-impl AccountDeviceSignerStorage for FaultStorage {
-    fn put_account_device_signer(&self, binding: &AccountDeviceSignerBinding) -> StorageResult<()> {
-        self.inner.put_account_device_signer(binding)
-    }
-    fn account_device_signer(
-        &self,
-        marmot_identity: &MemberId,
-    ) -> StorageResult<Option<AccountDeviceSignerBinding>> {
-        self.inner.account_device_signer(marmot_identity)
-    }
-}
-
-impl AccountDeviceHistoryKeyStorage for FaultStorage {
-    fn put_account_device_history_key_if_absent(
-        &self,
-        key: &AccountDeviceHistoryKey,
-    ) -> StorageResult<AccountDeviceHistoryKey> {
-        self.inner.put_account_device_history_key_if_absent(key)
-    }
-    fn account_device_history_key(
-        &self,
-        marmot_identity: &MemberId,
-        ciphersuite: u16,
-    ) -> StorageResult<Option<AccountDeviceHistoryKey>> {
-        self.inner
-            .account_device_history_key(marmot_identity, ciphersuite)
-    }
-}
-
-impl DeviceGroupWelcomeStorage for FaultStorage {
-    fn put_device_group_welcome_expectation(
-        &self,
-        expectation: &DeviceGroupWelcomeExpectation,
-    ) -> StorageResult<()> {
-        self.inner.put_device_group_welcome_expectation(expectation)
-    }
-    fn device_group_welcome_expectation(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<DeviceGroupWelcomeExpectation>> {
-        self.inner.device_group_welcome_expectation(group_id)
-    }
-    fn device_group_welcome_expectations(
-        &self,
-    ) -> StorageResult<Vec<DeviceGroupWelcomeExpectation>> {
-        self.inner.device_group_welcome_expectations()
-    }
-    fn delete_device_group_welcome_expectation(&self, group_id: &GroupId) -> StorageResult<bool> {
-        self.inner.delete_device_group_welcome_expectation(group_id)
+    forward_disband_tombstones!();
+    forward_sqlite! {
+        fn disband_tombstone(
+            &self,
+            group_id: &GroupId,
+        ) -> StorageResult<Option<cgka_traits::DisbandTombstone>>;
+        fn mark_disband_tombstone_announced(&self, group_id: &GroupId) -> StorageResult<()>;
     }
 }
 
 impl KeyPackageBundleStorage for FaultStorage {
-    fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>> {
-        self.inner.stored_key_package_bundles()
-    }
-
-    fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
-        self.inner.delete_stored_key_package_bundle(storage_key)
-    }
-
-    fn put_welcome_wrap_key(
-        &self,
-        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
-    ) -> StorageResult<()> {
-        self.inner.put_welcome_wrap_key(key)
-    }
-
-    fn welcome_wrap_key(
-        &self,
-        key_package_ref: &[u8],
-    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
-        self.inner.welcome_wrap_key(key_package_ref)
-    }
-
-    fn list_welcome_wrap_keys(
-        &self,
-    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
-        self.inner.list_welcome_wrap_keys()
-    }
-
-    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
-        self.inner.delete_welcome_wrap_key(key_package_ref)
-    }
-}
-
-impl ConvergencePassStorage for FaultStorage {
-    fn convergence_pass(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::DurableConvergencePass>> {
-        self.inner.convergence_pass(group_id)
-    }
-
-    fn put_convergence_pass(
-        &self,
-        pass: &cgka_traits::DurableConvergencePass,
-    ) -> StorageResult<()> {
-        self.inner.put_convergence_pass(pass)
-    }
-
-    fn list_convergence_passes(&self) -> StorageResult<Vec<cgka_traits::DurableConvergencePass>> {
-        self.inner.list_convergence_passes()
-    }
-
-    fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_convergence_pass(group_id)
-    }
-}
-
-impl cgka_traits::storage::DeferredPeelGenerationStorage for FaultStorage {
-    fn deferred_peel_generation(
-        &self,
-        group_id: &GroupId,
-    ) -> StorageResult<Option<cgka_traits::storage::DeferredPeelGeneration>> {
-        self.inner.deferred_peel_generation(group_id)
-    }
-
-    fn put_deferred_peel_generation(
-        &self,
-        generation: &cgka_traits::storage::DeferredPeelGeneration,
-    ) -> StorageResult<()> {
-        self.inner.put_deferred_peel_generation(generation)
-    }
-
-    fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()> {
-        self.inner.delete_deferred_peel_generation(group_id)
-    }
-}
-
-impl cgka_traits::storage::RatchetTreeCustodyStorage for FaultStorage {
-    fn put_outbound_ratchet_tree_blob(
-        &self,
-        blob: &cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob,
-    ) -> StorageResult<()> {
-        self.inner.put_outbound_ratchet_tree_blob(blob)
-    }
-    fn get_outbound_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner.get_outbound_ratchet_tree_blob(blob_sha256)
-    }
-    fn find_outbound_ratchet_tree_blob_by_commit(
-        &self,
-        group_id: &GroupId,
-        commit_id: &MessageId,
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner
-            .find_outbound_ratchet_tree_blob_by_commit(group_id, commit_id)
-    }
-    fn list_outbound_ratchet_tree_blobs(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
-        self.inner.list_outbound_ratchet_tree_blobs(group_id, state)
-    }
-    fn list_outbound_ratchet_tree_blob_metadata(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobMetadata>>
-    {
-        self.inner
-            .list_outbound_ratchet_tree_blob_metadata(group_id, state)
-    }
-    fn record_ratchet_tree_blob_attempted_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        attempted_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-    ) -> StorageResult<()> {
-        self.inner
-            .record_ratchet_tree_blob_attempted_locators(blob_sha256, attempted_locators)
-    }
-    fn attach_ratchet_tree_blob_locators(
-        &self,
-        blob_sha256: &[u8; 32],
-        locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-        uploaded_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .attach_ratchet_tree_blob_locators(blob_sha256, locators, uploaded_at)
-    }
-    fn release_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-        released_at: u64,
-        available_until: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .release_ratchet_tree_blob(blob_sha256, released_at, available_until)
-    }
-    fn record_ratchet_tree_blob_verification(
-        &self,
-        blob_sha256: &[u8; 32],
-        verified_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)
-    }
-    fn schedule_ratchet_tree_blob_retry(
-        &self,
-        blob_sha256: &[u8; 32],
-        repair_attempts: u32,
-        next_retry_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .schedule_ratchet_tree_blob_retry(blob_sha256, repair_attempts, next_retry_at)
-    }
-    fn condemn_ratchet_tree_blob(
-        &self,
-        blob_sha256: &[u8; 32],
-        reason: &str,
-        cancel_active_custody: bool,
-        now: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .condemn_ratchet_tree_blob(blob_sha256, reason, cancel_active_custody, now)
-    }
-    fn update_ratchet_tree_blob_delete_progress(
-        &self,
-        blob_sha256: &[u8; 32],
-        remaining_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
-        delete_attempts: u32,
-        next_retry_at: Option<u64>,
-    ) -> StorageResult<()> {
-        self.inner.update_ratchet_tree_blob_delete_progress(
-            blob_sha256,
-            remaining_locators,
-            delete_attempts,
-            next_retry_at,
-        )
-    }
-    fn delete_outbound_ratchet_tree_blob(&self, blob_sha256: &[u8; 32]) -> StorageResult<()> {
-        self.inner.delete_outbound_ratchet_tree_blob(blob_sha256)
-    }
-    fn put_ratchet_tree_invite_custody(
-        &self,
-        records: &[cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord],
-    ) -> StorageResult<()> {
-        self.inner.put_ratchet_tree_invite_custody(records)
-    }
-    fn get_ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
-    {
-        self.inner.get_ratchet_tree_invite_custody(custody_id)
-    }
-    fn list_ratchet_tree_invite_custody(
-        &self,
-        group_id: Option<&GroupId>,
-        state: Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState>,
-    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
-    {
-        self.inner.list_ratchet_tree_invite_custody(group_id, state)
-    }
-    fn update_ratchet_tree_invite_custody_state(
-        &self,
-        custody_id: &str,
-        state: cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState,
-        observed_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .update_ratchet_tree_invite_custody_state(custody_id, state, observed_at)
-    }
-    fn dismiss_expired_ratchet_tree_invite_custody(
-        &self,
-        custody_id: &str,
-        observed_at: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .dismiss_expired_ratchet_tree_invite_custody(custody_id, observed_at)
-    }
-    fn condemn_group_ratchet_tree_blobs(
-        &self,
-        group_id: &GroupId,
-        reason: &str,
-        now: u64,
-    ) -> StorageResult<()> {
-        self.inner
-            .condemn_group_ratchet_tree_blobs(group_id, reason, now)
+    forward_key_package_keys!();
+    forward_sqlite! {
+        fn stored_key_package_bundles(&self) -> StorageResult<Vec<StoredKeyPackageBundle>>;
     }
 }
 
 impl StorageProvider for FaultStorage {
     type Mls = <SqliteAccountStorage as StorageProvider>::Mls;
 
-    fn mls_storage(&self) -> &Self::Mls {
-        self.inner.mls_storage()
-    }
+    forward_provider!();
+    forward_provider!(transactions);
 
     fn past_peel_context_generation(&self) -> Option<u64> {
         self.inner.past_peel_context_generation()
     }
-
-    fn pending_ref_high_water(&self) -> StorageResult<u64> {
-        self.inner.pending_ref_high_water()
-    }
-
-    fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
-    where
-        Self: Sized,
-        E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        // Drive the real SQLite BEGIN/COMMIT on the inner connection, but run
-        // the closure against the wrapper so its (delegating, fault-injecting)
-        // writes join the same transaction and roll back together.
-        self.inner.with_transaction(|_inner| f(self))
-    }
-
-    fn with_group_savepoint<T, E, F>(
-        &self,
-        group_id: &GroupId,
-        fallback_snapshot: &str,
-        f: F,
-    ) -> Result<T, E>
-    where
-        Self: Sized,
-        E: From<StorageError>,
-        F: FnOnce(&Self) -> Result<T, E>,
-    {
-        // Same delegation as `with_transaction`: the real savepoint, with the
-        // wrapper's fault-injecting writes inside it.
-        self.inner
-            .with_group_savepoint(group_id, fallback_snapshot, |_inner| f(self))
-    }
-
-    fn has_atomic_group_savepoints(&self) -> bool {
-        self.inner.has_atomic_group_savepoints()
-    }
-
-    fn backend(&self) -> Backend {
-        self.inner.backend()
-    }
-}
-
-/// Returns the engine plus a storage handle sharing the same underlying
-/// connection, so the test can read durable state out-of-band.
-fn build_fault_selfremove_client(
-    id: &[u8],
-    fault: PutGroupFault,
-) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
-    build_counted_fault_selfremove_client(id, fault, ApplySnapshotCounter::default(), None)
-}
-
-/// [`build_fault_selfremove_client`] that also reports full pre-apply
-/// snapshots to `apply_snapshots`.
-fn build_counted_fault_selfremove_client(
-    id: &[u8],
-    fault: PutGroupFault,
-    apply_snapshots: ApplySnapshotCounter,
-    clock: Option<Arc<dyn cgka_engine::ConvergenceClock>>,
-) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
-    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let handle = inner.clone();
-    let builder = EngineBuilder::new(FaultStorage {
-        inner,
-        fault,
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots,
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(id))
-    .account_identity_proof_signer(proof_signer(id))
-    .feature_registry(selfremove_registry())
-    .peeler(Box::new(MockPeeler));
-    let engine = match clock {
-        Some(clock) => builder.convergence_clock(clock),
-        None => builder,
-    }
-    .build()
-    .unwrap();
-    (engine, handle)
 }
 
 /// Mirrors `message_processor::MAX_RETAINED_ROWS_PER_REMOVED_GROUP`.
@@ -1353,20 +775,10 @@ fn next_routed_commit(
 /// the ring exists to hold.
 #[test]
 fn a_failed_ring_insert_rolls_back_the_room_it_made() {
-    let insert_fault = LeaveWriteFault::default();
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"ring-insert-alice"))
-        .account_identity_proof_signer(proof_signer(b"ring-insert-alice"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    let (mut bob, bob_handle) = build_release_fault_client(
-        b"ring-insert-bob",
-        LeaveWriteFault::default(),
-        insert_fault.clone(),
-    );
+    let mut alice = build_selfremove_client(b"ring-insert-alice");
+    let faults = FaultStorage::in_memory();
+    let insert_fault = faults.leave_write_fault.clone();
+    let (mut bob, bob_handle) = faults.selfremove_client(b"ring-insert-bob");
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
@@ -1443,11 +855,7 @@ fn a_failed_ring_insert_rolls_back_the_room_it_made() {
 
     // Reopen over the same storage: durable state is the only witness left.
     drop(bob);
-    let mut reopened = EngineBuilder::new(bob_handle.clone())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"ring-insert-bob"))
-        .account_identity_proof_signer(proof_signer(b"ring-insert-bob"))
-        .feature_registry(selfremove_registry())
+    let mut reopened = selfremove_builder(b"ring-insert-bob", bob_handle.clone())
         .peeler(Box::new(MockPeeler))
         .build()
         .unwrap();
@@ -1486,20 +894,10 @@ fn a_failed_ring_insert_rolls_back_the_room_it_made() {
 /// `Removed`. Once the journal accepts again, eviction and retention resume.
 #[test]
 fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
-    let release_fault = LeaveWriteFault::default();
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .legacy_compatibility_profile()
-        .identity(pad32(b"ring-evict-alice"))
-        .account_identity_proof_signer(proof_signer(b"ring-evict-alice"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    let (mut bob, bob_handle) = build_release_fault_client(
-        b"ring-evict-bob",
-        release_fault.clone(),
-        LeaveWriteFault::default(),
-    );
+    let mut alice = build_selfremove_client(b"ring-evict-alice");
+    let faults = FaultStorage::in_memory();
+    let release_fault = faults.release_fault.clone();
+    let (mut bob, bob_handle) = faults.selfremove_client(b"ring-evict-bob");
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
@@ -1713,41 +1111,6 @@ fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
     assert_eq!(raw_rows(&bob_handle), REMOVED_RING_BOUND);
 }
 
-/// Engine whose retained-row RELEASE (the `delete_message` the `MessageStorage`
-/// default `release_message_for_replay` calls) can be faulted.
-fn build_release_fault_client(
-    id: &[u8],
-    release_fault: LeaveWriteFault,
-    insert_fault: LeaveWriteFault,
-) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
-    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let handle = inner.clone();
-    let engine = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: insert_fault,
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault,
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(id))
-    .account_identity_proof_signer(proof_signer(id))
-    .feature_registry(selfremove_registry())
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
-    (engine, handle)
-}
-
 fn build_leave_write_fault_client(
     identity: &[u8],
     leave_write_fault: LeaveWriteFault,
@@ -1755,26 +1118,10 @@ fn build_leave_write_fault_client(
 ) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
     let handle = inner.clone();
-    let engine = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault,
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(identity))
-    .account_identity_proof_signer(proof_signer(identity))
-    .feature_registry(selfremove_registry())
+    let engine = selfremove_builder(
+        identity,
+        FaultStorage::with_leave_fault(inner, leave_write_fault),
+    )
     .peeler(peeler)
     .build()
     .expect("build fault-injecting engine");
@@ -1785,11 +1132,7 @@ fn build_selfremove_client_on_storage(
     identity: &[u8],
     storage: SqliteAccountStorage,
 ) -> cgka_engine::Engine<SqliteAccountStorage> {
-    EngineBuilder::new(storage)
-        .legacy_compatibility_profile()
-        .identity(pad32(identity))
-        .account_identity_proof_signer(proof_signer(identity))
-        .feature_registry(selfremove_registry())
+    selfremove_builder(identity, storage)
         .peeler(Box::new(MockPeeler))
         .build()
         .expect("build engine")
@@ -1800,6 +1143,29 @@ fn build_selfremove_client(identity: &[u8]) -> cgka_engine::Engine<SqliteAccount
         identity,
         SqliteAccountStorage::in_memory_for_test().unwrap(),
     )
+}
+
+fn native_client(
+    identity: &[u8],
+    storage: SqliteAccountStorage,
+) -> cgka_engine::Engine<SqliteAccountStorage> {
+    signed_builder(storage, identity)
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap()
+}
+
+fn replay_clients(
+    clock: &cgka_engine::ManualConvergenceClock,
+) -> impl Fn(&[u8], SqliteAccountStorage) -> cgka_engine::Engine<SqliteAccountStorage> {
+    move |identity, storage| {
+        signed_builder(storage, identity)
+            .feature_registry(selfremove_registry())
+            .peeler(Box::new(MockPeeler))
+            .convergence_clock(Arc::new(clock.clone()))
+            .build()
+            .unwrap()
+    }
 }
 
 fn setup_leave_fault_case(
@@ -1932,9 +1298,9 @@ fn leave_persistence_skips_duplicate_content_marker_write() {
 #[test]
 fn welcome_record_failure_restores_key_package_for_retry() {
     let mut alice = build_selfremove_client(b"alice-welcome-atomic");
-    let fault = PutGroupFault::default();
-    let (mut bob, bob_storage) =
-        build_fault_selfremove_client(b"bob-welcome-atomic", fault.clone());
+    let faults = FaultStorage::in_memory();
+    let fault = faults.fault.clone();
+    let (mut bob, bob_storage) = faults.selfremove_client(b"bob-welcome-atomic");
 
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
@@ -1989,14 +1355,15 @@ fn welcome_record_failure_restores_key_package_for_retry() {
 /// keeps the original departure scheduled for an automatic retry (#3185).
 #[test]
 fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
-    let fault = PutGroupFault::default();
+    let faults = FaultStorage::in_memory();
+    let fault = faults.fault.clone();
+    let handle = faults.inner.clone();
     let clock = cgka_engine::ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
-    let (mut alice, handle) = build_counted_fault_selfremove_client(
-        b"alice-aca",
-        fault.clone(),
-        ApplySnapshotCounter::default(),
-        Some(Arc::new(clock.clone())),
-    );
+    let mut alice = selfremove_builder(b"alice-aca", faults)
+        .peeler(Box::new(MockPeeler))
+        .convergence_clock(Arc::new(clock.clone()))
+        .build()
+        .unwrap();
     let mut bob = build_selfremove_client(b"bob-aca");
     let mut carol = build_selfremove_client(b"carol-aca");
     let bob_member_id = bob.self_id();
@@ -2143,22 +1510,15 @@ struct ConcurrentInviteFork {
 }
 
 fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
-    let alice_fault = PutGroupFault::default();
-    let bob_fault = PutGroupFault::default();
-    let alice_snapshots = ApplySnapshotCounter::default();
-    let bob_snapshots = ApplySnapshotCounter::default();
-    let (mut alice, alice_handle) = build_counted_fault_selfremove_client(
-        format!("alice-{label}").as_bytes(),
-        alice_fault.clone(),
-        alice_snapshots.clone(),
-        None,
-    );
-    let (mut bob, bob_handle) = build_counted_fault_selfremove_client(
-        format!("bob-{label}").as_bytes(),
-        bob_fault.clone(),
-        bob_snapshots.clone(),
-        None,
-    );
+    let alice_storage = FaultStorage::in_memory();
+    let alice_fault = alice_storage.fault.clone();
+    let alice_snapshots = alice_storage.apply_snapshots.clone();
+    let (mut alice, alice_handle) =
+        alice_storage.selfremove_client(format!("alice-{label}").as_bytes());
+    let bob_storage = FaultStorage::in_memory();
+    let bob_fault = bob_storage.fault.clone();
+    let bob_snapshots = bob_storage.apply_snapshots.clone();
+    let (mut bob, bob_handle) = bob_storage.selfremove_client(format!("bob-{label}").as_bytes());
     let mut david = build_selfremove_client(format!("david-{label}").as_bytes());
     let mut eve = build_selfremove_client(format!("eve-{label}").as_bytes());
 
@@ -2458,7 +1818,7 @@ fn sqlite_reorg_side(
 /// `rollback_group_state_keeping_live_records`, so its retained anchor rolls
 /// back as a full image.
 fn generic_reorg_side(id: &[u8]) -> (cgka_engine::Engine<FaultStorage>, SqliteAccountStorage) {
-    build_fault_selfremove_client(id, PutGroupFault::default())
+    FaultStorage::in_memory().selfremove_client(id)
 }
 
 /// Replace the retained anchor of `epoch` with a full snapshot, the shape
@@ -2656,22 +2016,7 @@ fn generic_rewind_puts_back_complete_pending_application_output() {
     assert!(pending_before.iter().any(|event| event == &expected_output));
     drop(bob);
 
-    let generic = FaultStorage {
-        inner: handle.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    };
+    let generic = FaultStorage::new(handle.clone());
     generic
         .rollback_group_state_keeping_live_records(&group_id, snapshot)
         .unwrap();
@@ -2973,8 +2318,9 @@ fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
 /// a projected record that no caller can confirm or roll back (mdk#824).
 #[test]
 fn update_group_data_record_write_failure_leaves_group_stable() {
-    let fault = PutGroupFault::default();
-    let (mut alice, handle) = build_fault_selfremove_client(b"alice-ugd", fault.clone());
+    let faults = FaultStorage::in_memory();
+    let fault = faults.fault.clone();
+    let (mut alice, handle) = faults.selfremove_client(b"alice-ugd");
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -3072,30 +2418,14 @@ fn slow_preparation_case(
     Vec<MessageId>,
     PreparationDelay,
 ) {
-    let delay = PreparationDelay::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: delay.clone(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"slow-preparation"))
-    .account_identity_proof_signer(proof_signer(b"slow-preparation"))
-    .peeler(Box::new(OpaquePeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::new(storage.clone());
+    let delay = faults.preparation_delay.clone();
+    let mut bob = signed_builder(faults, b"slow-preparation")
+        .legacy_compatibility_profile()
+        .peeler(Box::new(OpaquePeeler))
+        .build()
+        .unwrap();
     let (group_id, created) = bob
         .create_group(CreateGroupRequest {
             name: "slow preparation".into(),
@@ -3147,31 +2477,14 @@ fn past_peel_backlog_case(
     Vec<MessageId>,
     RetainedAnchorRewindCounter,
 ) {
-    let rewinds = RetainedAnchorRewindCounter::default();
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let handle = storage.clone();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner: storage,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: rewinds.clone(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"past-peel-backlog"))
-    .account_identity_proof_signer(proof_signer(b"past-peel-backlog"))
-    .peeler(Box::new(OpaquePeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::in_memory();
+    let handle = faults.inner.clone();
+    let rewinds = faults.retained_anchor_rewinds.clone();
+    let mut bob = signed_builder(faults, b"past-peel-backlog")
+        .legacy_compatibility_profile()
+        .peeler(Box::new(OpaquePeeler))
+        .build()
+        .unwrap();
     let (group_id, created) = bob
         .create_group(CreateGroupRequest {
             name: "past peel backlog".into(),
@@ -3360,32 +2673,14 @@ fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
     use cgka_traits::message::StoredMessagePayload;
 
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let scan_fault = DeferredUsageReadFault::default();
-    let build = || {
-        EngineBuilder::new(FaultStorage {
-            inner: storage.clone(),
-            fault: PutGroupFault::default(),
-            leave_write_fault: LeaveWriteFault::default(),
-            intent_write_fault: LeaveWriteFault::default(),
-            failed_state_fault: FailedStateWriteFault::default(),
-            release_fault: LeaveWriteFault::default(),
-            preparation_delay: PreparationDelay::default(),
-            deferred_usage_read_fault: scan_fault.clone(),
-            retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-            apply_snapshots: ApplySnapshotCounter::default(),
-            termination_fault: LeaveWriteFault::default(),
-            post_commit_disband_read_fault: LeaveWriteFault::default(),
-            deferred_release_read_fault: DeferredReleaseReadFault::default(),
-            message_list_fault: LeaveWriteFault::default(),
-        })
-        .legacy_compatibility_profile()
-        .identity(pad32(b"partial-account-scan"))
-        .account_identity_proof_signer(proof_signer(b"partial-account-scan"))
-        .peeler(Box::new(OpaquePeeler))
-        .build()
-        .unwrap()
+    let build = |faults| {
+        signed_builder(faults, b"partial-account-scan")
+            .legacy_compatibility_profile()
+            .peeler(Box::new(OpaquePeeler))
+            .build()
+            .unwrap()
     };
-    let mut engine = build();
+    let mut engine = build(FaultStorage::new(storage.clone()));
     let mut retained = Vec::new();
     for index in 0..2 {
         let (group_id, created) = engine
@@ -3419,7 +2714,9 @@ fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
         retained.push(storage.get_message(&message.id).unwrap());
     }
     drop(engine);
-    let mut rebuilt = build();
+    let faults = FaultStorage::new(storage.clone());
+    let scan_fault = faults.deferred_usage_read_fault.clone();
+    let mut rebuilt = build(faults);
     rebuilt.hydrate_all_stored_groups().unwrap();
     // The backend's returned order only places the fault; its arm requires a
     // completed nonempty read first and makes no generic listing-order promise.
@@ -3646,36 +2943,20 @@ fn queued_output_preserves_background_recovery_allowance() {
     }
 }
 
-fn setup_own_intent_fault_case(
-    fault: LeaveWriteFault,
-) -> (
+fn setup_own_intent_fault_case() -> (
     cgka_engine::Engine<FaultStorage>,
     SqliteAccountStorage,
     GroupId,
+    LeaveWriteFault,
 ) {
-    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: fault,
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"own-intent-fault"))
-    .account_identity_proof_signer(proof_signer(b"own-intent-fault"))
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::in_memory();
+    let storage = faults.inner.clone();
+    let fault = faults.intent_write_fault.clone();
+    let mut engine = signed_builder(faults, b"own-intent-fault")
+        .legacy_compatibility_profile()
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
     let (group_id, result) = engine
         .create_group(CreateGroupRequest {
             name: "intent retention".into(),
@@ -3690,13 +2971,12 @@ fn setup_own_intent_fault_case(
         panic!("create")
     };
     engine.confirm_published(pending).unwrap();
-    (engine, storage, group_id)
+    (engine, storage, group_id, fault)
 }
 
 #[test]
 fn own_intent_record_failure_releases_the_unreturned_pending_commit() {
-    let fault = LeaveWriteFault::default();
-    let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone());
+    let (mut engine, storage, group_id, fault) = setup_own_intent_fault_case();
     let epoch = engine.epoch(&group_id).unwrap();
     let intent = SendIntent::UpdateGroupData {
         group_id: group_id.clone(),
@@ -3730,8 +3010,7 @@ fn own_intent_record_failure_releases_the_unreturned_pending_commit() {
 /// refusal announced, and the next drain prepares it.
 #[test]
 fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
-    let fault = LeaveWriteFault::default();
-    let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone());
+    let (mut engine, storage, group_id, fault) = setup_own_intent_fault_case();
     storage
         .put_queued_outbound_intent(&QueuedOutboundIntent {
             id: MessageId::new(b"queued-held-edit".to_vec()),
@@ -3795,30 +3074,14 @@ fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
 fn a_too_large_queued_intent_is_retired_with_its_rollback() {
     use cgka_traits::{EpochState, EventSizeClass, OversizedArtifact};
 
-    let termination_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"too-large-retirement"))
-    .account_identity_proof_signer(proof_signer(b"too-large-retirement"))
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::new(storage.clone());
+    let termination_fault = faults.termination_fault.clone();
+    let mut engine = signed_builder(faults, b"too-large-retirement")
+        .legacy_compatibility_profile()
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
     let (group_id, created) = engine
         .create_group(CreateGroupRequest {
             name: "too large".into(),
@@ -3986,30 +3249,14 @@ fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() 
     };
 
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let group_write_fault = PutGroupFault::default();
-    let termination_fault = LeaveWriteFault::default();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: group_write_fault.clone(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"undelivered-retirement"))
-    .account_identity_proof_signer(proof_signer(b"undelivered-retirement"))
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::new(storage.clone());
+    let group_write_fault = faults.fault.clone();
+    let termination_fault = faults.termination_fault.clone();
+    let mut engine = signed_builder(faults, b"undelivered-retirement")
+        .legacy_compatibility_profile()
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
     let (group_id, created) = engine
         .create_group(CreateGroupRequest {
             name: "undelivered".into(),
@@ -4328,10 +3575,8 @@ fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
     ] {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let build = || {
-            EngineBuilder::new(storage.clone())
+            signed_builder(storage.clone(), b"queued-name-restart")
                 .legacy_compatibility_profile()
-                .identity(pad32(b"queued-name-restart"))
-                .account_identity_proof_signer(proof_signer(b"queued-name-restart"))
                 .peeler(Box::new(MockPeeler))
                 .build()
                 .unwrap()
@@ -4548,30 +3793,14 @@ fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::group::ProtocolProfile;
 
-    let termination_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .identity(pad32(b"no-change-retirement"))
-    .account_identity_proof_signer(proof_signer(b"no-change-retirement"))
-    .protocol_profile(ProtocolProfile::Current)
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::new(storage.clone());
+    let termination_fault = faults.termination_fault.clone();
+    let mut engine = signed_builder(faults, b"no-change-retirement")
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
     let (group_id, _) = engine
         .create_group(CreateGroupRequest {
             name: "no change".into(),
@@ -4643,8 +3872,7 @@ fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
 #[test]
 fn superseded_own_intent_transfer_is_atomic_on_each_storage_failure() {
     for fail_on_write in 1..=2 {
-        let fault = LeaveWriteFault::default();
-        let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone());
+        let (mut engine, storage, group_id, fault) = setup_own_intent_fault_case();
         // Persist an independently evidenced superseded edit against the current
         // baseline. This targets the recovery transfer, not branch selection.
         let commit_id = MessageId::new(vec![42; 32]);
@@ -4813,38 +4041,19 @@ fn unseal_retirement_welcome(message: &TransportMessage, carrier_time: bool) -> 
 fn assert_deferred_retirement(case: DeferredRetirementCase) {
     let retryable_write_failure = matches!(case, DeferredRetirementCase::RetryableWrite);
     let expiring = matches!(case, DeferredRetirementCase::ExpiredRelease { .. });
-    let deferred_release_read_fault = DeferredReleaseReadFault::default();
-    let failed_state_fault = FailedStateWriteFault::default();
     let backend_unavailable = Arc::new(AtomicBool::new(false));
     let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
-    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let handle = inner.clone();
-    let mut carol = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: failed_state_fault.clone(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: deferred_release_read_fault.clone(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"carol-retire-atomic"))
-    .account_identity_proof_signer(proof_signer(b"carol-retire-atomic"))
-    .feature_registry(selfremove_registry())
-    .convergence_clock(Arc::new(clock.clone()))
-    .peeler(Box::new(MarkerOpaquePeeler {
-        backend_unavailable: backend_unavailable.clone(),
-    }))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::in_memory();
+    let handle = faults.inner.clone();
+    let failed_state_fault = faults.failed_state_fault.clone();
+    let deferred_release_read_fault = faults.deferred_release_read_fault.clone();
+    let mut carol = selfremove_builder(b"carol-retire-atomic", faults)
+        .convergence_clock(Arc::new(clock.clone()))
+        .peeler(Box::new(MarkerOpaquePeeler {
+            backend_unavailable: backend_unavailable.clone(),
+        }))
+        .build()
+        .unwrap();
     carol
         .set_convergence_policy(cgka_engine::canonicalization::CanonicalizationPolicy {
             settlement_quiescence_ms: 0,
@@ -5172,32 +4381,9 @@ fn assert_deferred_retirement(case: DeferredRetirementCase) {
 #[test]
 fn eviction_realization_retries_all_cleanup_before_announcing_termination() {
     for (queued_count, fault_write) in [(1, 1), (1, 2), (0, 1)] {
-        let termination_fault = LeaveWriteFault::default();
-        let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let handle = inner.clone();
-        let mut bob = EngineBuilder::new(FaultStorage {
-            inner,
-            fault: PutGroupFault::default(),
-            leave_write_fault: LeaveWriteFault::default(),
-            intent_write_fault: LeaveWriteFault::default(),
-            failed_state_fault: FailedStateWriteFault::default(),
-            release_fault: LeaveWriteFault::default(),
-            preparation_delay: PreparationDelay::default(),
-            deferred_usage_read_fault: DeferredUsageReadFault::default(),
-            retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-            apply_snapshots: ApplySnapshotCounter::default(),
-            termination_fault: termination_fault.clone(),
-            post_commit_disband_read_fault: LeaveWriteFault::default(),
-            deferred_release_read_fault: DeferredReleaseReadFault::default(),
-            message_list_fault: LeaveWriteFault::default(),
-        })
-        .legacy_compatibility_profile()
-        .identity(pad32(b"eviction-atomic-bob"))
-        .account_identity_proof_signer(proof_signer(b"eviction-atomic-bob"))
-        .feature_registry(selfremove_registry())
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+        let faults = FaultStorage::in_memory();
+        let termination_fault = faults.termination_fault.clone();
+        let (mut bob, handle) = faults.selfremove_client(b"eviction-atomic-bob");
         let mut alice = build_selfremove_client(b"eviction-atomic-alice");
         let bob_kp = bob.fresh_key_package().unwrap();
         let (group_id, created) = alice
@@ -5338,33 +4524,10 @@ fn convergence_membership_events_survive_post_commit_disband_read_failure() {
 }
 
 fn assert_convergence_membership_fault(queued_count: usize, fault_write: usize, post_commit: bool) {
-    let termination_fault = LeaveWriteFault::default();
-    let post_commit_disband_read_fault = LeaveWriteFault::default();
-    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let handle = inner.clone();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: post_commit_disband_read_fault.clone(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .legacy_compatibility_profile()
-    .identity(pad32(b"eviction-atomic-bob"))
-    .account_identity_proof_signer(proof_signer(b"eviction-atomic-bob"))
-    .feature_registry(selfremove_registry())
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::in_memory();
+    let termination_fault = faults.termination_fault.clone();
+    let post_commit_disband_read_fault = faults.post_commit_disband_read_fault.clone();
+    let (mut bob, handle) = faults.selfremove_client(b"eviction-atomic-bob");
     let mut alice = build_selfremove_client(b"eviction-atomic-alice");
     let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
@@ -5519,39 +4682,23 @@ fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
     use cgka_traits::group::ProtocolProfile;
 
     let clock = ManualConvergenceClock::new(0, 10_000);
-    let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
-        .identity(pad32(b"alice-disband-cleanup"))
-        .account_identity_proof_signer(proof_signer(b"alice-disband-cleanup"))
-        .protocol_profile(ProtocolProfile::Current)
-        .convergence_clock(Arc::new(clock.clone()))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
-    let termination_fault = LeaveWriteFault::default();
-    let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let handle = inner.clone();
-    let mut bob = EngineBuilder::new(FaultStorage {
-        inner,
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: termination_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .identity(pad32(b"bob-disband-cleanup"))
-    .account_identity_proof_signer(proof_signer(b"bob-disband-cleanup"))
+    let mut alice = signed_builder(
+        SqliteAccountStorage::in_memory_for_test().unwrap(),
+        b"alice-disband-cleanup",
+    )
     .protocol_profile(ProtocolProfile::Current)
+    .convergence_clock(Arc::new(clock.clone()))
     .peeler(Box::new(MockPeeler))
     .build()
     .unwrap();
+    let faults = FaultStorage::in_memory();
+    let handle = faults.inner.clone();
+    let termination_fault = faults.termination_fault.clone();
+    let mut bob = signed_builder(faults, b"bob-disband-cleanup")
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "before rename".into(),
@@ -5690,19 +4837,11 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     let database = directory.path().join("late-welcome-anchor.sqlite");
     let key = storage_sqlite::SqlCipherKey::raw([0x97; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .peeler(Box::new(MockPeeler))
-            .build()
-            .unwrap()
-    };
-    let mut alice = build(
+    let mut alice = native_client(
         b"late-anchor-alice",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
     );
-    let mut bob = build(b"late-anchor-bob", storage.clone());
+    let mut bob = native_client(b"late-anchor-bob", storage.clone());
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "late anchor join".into(),
@@ -5807,7 +4946,7 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     observer
         .execute_batch("DROP TRIGGER fail_joined_anchor")
         .unwrap();
-    let mut reopened = build(b"late-anchor-bob", storage.clone());
+    let mut reopened = native_client(b"late-anchor-bob", storage.clone());
     assert_eq!(join_raw(&mut reopened, welcome.clone()).unwrap(), group_id);
     assert_eq!(
         reopened.epoch(&group_id).unwrap(),
@@ -5826,7 +4965,7 @@ fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     storage.close().unwrap();
     drop(storage);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let mut restarted = build(b"late-anchor-bob", storage.clone());
+    let mut restarted = native_client(b"late-anchor-bob", storage.clone());
     restarted.hydrate_all_stored_groups().unwrap();
     assert_eq!(restarted.live_group_ids().unwrap(), vec![group_id.clone()]);
     assert_eq!(
@@ -5864,22 +5003,14 @@ fn late_member_projection_failure(invite: bool) {
         open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
         connection
     };
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .peeler(Box::new(MockPeeler))
-            .build()
-            .unwrap()
-    };
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let mut alice = build(b"ordinary-invite-rollback-alice", storage.clone());
-    let mut bob = build(
+    let mut alice = native_client(b"ordinary-invite-rollback-alice", storage.clone());
+    let mut bob = native_client(
         b"ordinary-invite-rollback-bob",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
     );
     let mut carol = invite.then(|| {
-        build(
+        native_client(
             b"ordinary-invite-rollback-carol",
             SqliteAccountStorage::in_memory_for_test().unwrap(),
         )
@@ -5984,7 +5115,7 @@ fn late_member_projection_failure(invite: bool) {
     observer
         .execute_batch("DROP TRIGGER fail_ordinary_invite_projection")
         .unwrap();
-    let mut alice = build(b"ordinary-invite-rollback-alice", storage);
+    let mut alice = native_client(b"ordinary-invite-rollback-alice", storage);
     alice.hydrate_all_stored_groups().unwrap();
     let retry = alice.send(intent).unwrap();
     let SendResult::GroupEvolution {
@@ -6043,16 +5174,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
         .join("native-replay-storage-failure.sqlite");
     let key = SqlCipherKey::raw([0x81; 32]);
     let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
-            .convergence_clock(Arc::new(clock.clone()))
-            .build()
-            .unwrap()
-    };
+    let build = replay_clients(&clock);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     let mut carol = build(b"native-replay-carol", storage.clone());
     let mut alice = build(
@@ -6218,16 +5340,7 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
         .join("native-proposal-storage-failure.sqlite");
     let key = SqlCipherKey::raw([0x82; 32]);
     let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
-            .convergence_clock(Arc::new(clock.clone()))
-            .build()
-            .unwrap()
-    };
+    let build = replay_clients(&clock);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     let mut carol = build(b"native-proposal-carol", storage.clone());
     let mut alice = build(
@@ -6433,16 +5546,7 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
         .join("native-private-storage-failure.sqlite");
     let key = SqlCipherKey::raw([0x83; 32]);
     let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
-    let build = |identity: &[u8], storage| {
-        EngineBuilder::new(storage)
-            .identity(pad32(identity))
-            .account_identity_proof_signer(proof_signer(identity))
-            .feature_registry(selfremove_registry())
-            .peeler(Box::new(MockPeeler))
-            .convergence_clock(Arc::new(clock.clone()))
-            .build()
-            .unwrap()
-    };
+    let build = replay_clients(&clock);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     let mut carol = build(b"native-private-carol", storage.clone());
     let mut alice = build(
@@ -6702,31 +5806,15 @@ fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::storage::LeaveBlockReason;
 
-    let leave_write_fault = LeaveWriteFault::default();
-    let message_list_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: leave_write_fault.clone(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: LeaveWriteFault::default(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: message_list_fault.clone(),
-    })
-    .identity(pad32(b"blocked-leave-faults"))
-    .account_identity_proof_signer(proof_signer(b"blocked-leave-faults"))
-    .protocol_profile(ProtocolProfile::Current)
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::new(storage.clone());
+    let leave_write_fault = faults.leave_write_fault.clone();
+    let message_list_fault = faults.message_list_fault.clone();
+    let mut engine = signed_builder(faults, b"blocked-leave-faults")
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
     let (group_id, _) = engine
         .create_group(CreateGroupRequest {
             name: "last admin".into(),
@@ -6801,30 +5889,14 @@ fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::storage::LeaveBlockReason;
 
-    let queue_delete_fault = LeaveWriteFault::default();
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = EngineBuilder::new(FaultStorage {
-        inner: storage.clone(),
-        fault: PutGroupFault::default(),
-        leave_write_fault: LeaveWriteFault::default(),
-        intent_write_fault: LeaveWriteFault::default(),
-        failed_state_fault: FailedStateWriteFault::default(),
-        release_fault: LeaveWriteFault::default(),
-        preparation_delay: PreparationDelay::default(),
-        deferred_usage_read_fault: DeferredUsageReadFault::default(),
-        retained_anchor_rewinds: RetainedAnchorRewindCounter::default(),
-        apply_snapshots: ApplySnapshotCounter::default(),
-        termination_fault: queue_delete_fault.clone(),
-        post_commit_disband_read_fault: LeaveWriteFault::default(),
-        deferred_release_read_fault: DeferredReleaseReadFault::default(),
-        message_list_fault: LeaveWriteFault::default(),
-    })
-    .identity(pad32(b"queued-admin-leave"))
-    .account_identity_proof_signer(proof_signer(b"queued-admin-leave"))
-    .protocol_profile(ProtocolProfile::Current)
-    .peeler(Box::new(MockPeeler))
-    .build()
-    .unwrap();
+    let faults = FaultStorage::new(storage.clone());
+    let queue_delete_fault = faults.termination_fault.clone();
+    let mut engine = signed_builder(faults, b"queued-admin-leave")
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
     let (group_id, _) = engine
         .create_group(CreateGroupRequest {
             name: "last admin".into(),
