@@ -12,10 +12,9 @@ import g6_bindings_cli as rules
 C_LIB = """
 use crate::ffi_guard;
 
-c_enum! {
-    /// Mode.
-    MarmotMode from ModeFfi { A, B, }
-}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub enum MarmotMode { A, B }
 
 pub struct MarmotInput {
     pub automatic: u8,
@@ -99,6 +98,16 @@ class G6RulesTest(unittest.TestCase):
     def test_clean_tree_passes(self):
         self.assertEqual(rules.check(self.tree()), [])
 
+    def test_cargo_output_checks_input_layouts_in_the_crate(self):
+        root = self.tree({"crates/marmot-c/src/lib.rs": "pub struct MarmotInput { pub automatic: bool, }"})
+        out = root / "out"
+        out.mkdir()
+        (out / "generated.rs").write_text(
+            '#[unsafe(no_mangle)] pub extern "C" fn marmot_read(input: *const MarmotInput) { read(input) }'
+        )
+        problems = rules.check_c_exports(root, out)
+        self.assertEqual({p.split("[")[-1] for p in problems}, {"c-ffi-guard]", "c-abi-integer-inputs]"})
+
     def test_unguarded_export(self):
         lib = C_LIB + '\n#[unsafe(no_mangle)]\npub extern "C" fn marmot_bad() -> u32 {\n    compute()\n}\n'
         problems = self.assert_rule({"crates/marmot-c/src/lib.rs": lib}, "c-ffi-guard")
@@ -114,7 +123,7 @@ class G6RulesTest(unittest.TestCase):
         self.assertEqual(len(self.assert_rule({"crates/marmot-c/src/lib.rs": lib}, "c-abi-integer-inputs")), 2)
         mirror = C_LIB.replace(
             "pub struct MarmotInput {\n    pub automatic: u8,\n    pub mode: u32,\n}",
-            "c_mirror! {\n    MarmotInput from InputFfi {\n        opt_copy has_limit/limit: u64,\n    }\n}",
+            "#[repr(C)] pub struct MarmotInput { pub has_limit: bool, pub limit: u64 }",
         )
         self.assert_rule({"crates/marmot-c/src/lib.rs": mirror}, "c-abi-integer-inputs")
 

@@ -1,10 +1,14 @@
-use super::*;
+use crate::nip46::*;
+use crate::{MarmotClient, MarmotStatus};
 use futures::StreamExt;
+use marmot_uniffi::Nip46SessionFfi;
 use nostr::nips::{nip44, nip46::NostrConnectUri};
 use nostr::prelude::*;
 use nostr_sdk::prelude::ClientNotification;
 use serde_json::{Value, json};
+use std::ffi::c_char;
 use std::sync::Mutex;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use transport_nostr_adapter::network_proxy as process_proxy;
 
@@ -400,6 +404,18 @@ fn nip46_owner_and_review() {
         MarmotStatus::InvalidArgument
     );
     assert!(summary.is_null());
+    assert_eq!(
+        crate::status::take_last_error().as_deref(),
+        Some("NIP-46 session belongs to another client")
+    );
+    assert_eq!(
+        unsafe { marmot_nip46_register(other.0, std::ptr::null(), session.0) },
+        MarmotStatus::InvalidArgument
+    );
+    assert_eq!(
+        unsafe { marmot_nip46_register(client.0, std::ptr::null(), session.0) },
+        MarmotStatus::NullPointer
+    );
     let mut onboarding = std::ptr::dangling_mut();
     assert_eq!(
         unsafe {
@@ -510,9 +526,11 @@ fn nip46_owner_and_review() {
 #[cfg(feature = "alloc-audit")]
 #[test]
 fn nip46_status_deep_free() {
+    use marmot_uniffi::{Nip46StateFfi, Nip46StatusFfi};
+
     let _audit = crate::memory::audit::test_lock();
     let before = crate::memory::audit::live_allocations();
-    let auth = memory::boxed(MarmotNip46Status::from(Nip46StatusFfi {
+    let auth = crate::memory::boxed(MarmotNip46Status::from(Nip46StatusFfi {
         state: Nip46StateFfi::Approval,
         last_error: None,
         auth_url: Some("https://signer.example/approve".into()),

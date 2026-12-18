@@ -3236,6 +3236,7 @@ dependencies = [
  "futures",
  "keyring-core",
  "marmot-app",
+ "marmot-ffi-runtime",
  "marmot-uniffi",
  "nostr 0.45.7",
  "nostr-sdk",
@@ -3245,6 +3246,28 @@ dependencies = [
  "tokio",
  "transport-nostr-adapter",
  "url",
+ "workspace-hack",
+ "zeroize",
+]
+
+[[package]]
+name = "marmot-c-bindgen"
+version = "0.25.0-dev"
+dependencies = [
+ "anyhow",
+ "camino",
+ "heck",
+ "proc-macro2",
+ "syn 2.0.117",
+ "uniffi_bindgen",
+ "workspace-hack",
+]
+
+[[package]]
+name = "marmot-ffi-runtime"
+version = "0.25.0-dev"
+dependencies = [
+ "tokio",
  "workspace-hack",
  "zeroize",
 ]
@@ -6887,6 +6910,7 @@ dependencies = [
  "tracing-core",
  "typenum",
  "uniffi",
+ "uniffi_bindgen",
  "url",
  "x25519-dalek",
  "zerocopy",

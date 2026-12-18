@@ -46,8 +46,12 @@ class ClassifyCiChangesTests(unittest.TestCase):
             (["--all"], storage, True),
             (["--c-precheck"], ".cargo/config", True),
             (["--c-precheck"], "crates/marmot-c/src/commands.rs", True),
+            (["--c-precheck"], "crates/marmot-c-bindgen/src/main.rs", True),
+            (["--c-precheck"], "crates/marmot-ffi-runtime/src/memory.rs", True),
             (["--c-precheck"], "crates/marmot-uniffi/API-GUIDE.md", True),
             (["--c-precheck"], "scripts/check_binding_docs.py", True),
+            (["--c-precheck"], "scripts/agent_rules/g6_bindings_cli.py", True),
+            (["--c-precheck"], "scripts/test_generated_c_records.py", True),
         ):
             with self.subTest(flags=flags, path=path):
                 result = subprocess.run(

@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$toolchain" --profile minimal
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt
           rustup default "$toolchain"
           rustc --version
           cargo --version

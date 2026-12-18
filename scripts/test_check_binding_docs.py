@@ -3,9 +3,10 @@
 from pathlib import Path
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 from check_binding_docs import (
-    Export, c_exports_in, release_problems, render, uniffi_exports_in,
+    Export, _check_c_bundle, c_exports_in, release_problems, render, uniffi_exports_in,
 )
 
 
@@ -33,13 +34,14 @@ class BindingDocsTests(unittest.TestCase):
             render("### `Marmot::start`\n\n## Unrelated\n\nSome text.\n", "rust", self.expected)
 
     def test_rejects_generated_docs(self) -> None:
-        guide = self.text + "\n```rust\npub fn begin(&self)\n```\n"
-        for text in (guide, self.text + "\n[Source](src/lib.rs#L8)\n"):
-            with self.assertRaisesRegex(ValueError, "generated signature or source link in guide"):
-                render(text, "rust", self.expected)
+        error = "generated signature or source link in guide"
+        for extra in ("```rust\npub fn begin(&self)\n```", "[Source](src/lib.rs#L8)", "[Source](src/lib.rs)"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, error):
+                render(f"{self.text}\n{extra}\n", "rust", self.expected)
         c = {"marmot_start": Export("MarmotStatus marmot_start(void);", "include/marmot.h#L1")}
-        with self.assertRaisesRegex(ValueError, "generated signature or source link in guide"):
-            render("### `marmot_start`\n\nStart runtime.\n\n```c\nint marmot_begin(void);\n```\n", "c", c)
+        for extra in ("```c\nint marmot_begin(void);\n```", "[Header contract](include/marmot.h)"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, error):
+                render(f"### `marmot_start`\n\nStart runtime.\n\n{extra}\n", "c", c)
         example = self.text + "\n```rust\nlet outcome = marmot.start().await;\n```\n"
         self.assertIn(example.split("\n\n", 1)[1], render(example, "rust", self.expected))
 
@@ -69,14 +71,26 @@ class BindingDocsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported UniFFI export shape"):
             uniffi_exports_in("#[uniffi::export] export_macro!();", "lib.rs")
 
-    def test_source_shift_updates_reference_without_editing_guide(self) -> None:
-        source = "#[uniffi::export]\nimpl Marmot {\n    pub fn get(&self) -> bool { true }\n}\n"
-        guide = "### `Marmot::get`\n\nRead the current value.\n"
-        old = render(guide, "rust", uniffi_exports_in(source, "lib.rs"))
-        new = render(guide, "rust", uniffi_exports_in("// comment\n" + source, "lib.rs"))
-        self.assertIn("[Source](src/lib.rs#L3)", old)
-        self.assertEqual(new, old.replace("#L3", "#L4"))
-        self.assertIn("\n\nRead the current value.\n", new)
+    def test_inserting_method_preserves_existing_reference_bytes(self) -> None:
+        def reference(language: str, prefix: str, *methods: str) -> str:
+            guide = "".join(f"### `{prefix}{name}`\n\nCall {name}.\n\n" for name in methods)
+            if language == "rust":
+                body = "".join(f"    pub fn {name}(&self) {{}}\n" for name in methods)
+                source = "#[uniffi::export]\nimpl Marmot {\n" + body + "}\n"
+                exports = uniffi_exports_in(source, "commands/runtime.rs")
+            else:
+                exports = c_exports_in("".join(f"MarmotStatus marmot_{name}(void);\n" for name in methods))
+            return render(guide, language, exports)
+
+        for language, prefix, signature, link in (
+            ("rust", "Marmot::", "pub fn reset(&self)", "[Source](src/commands/runtime.rs)"),
+            ("c", "marmot_", "MarmotStatus marmot_reset(void);", "[Header contract](include/marmot.h)"),
+        ):
+            with self.subTest(language=language):
+                original = reference(language, prefix, "start", "stop")
+                expanded = reference(language, prefix, "reset", "start", "stop")
+                added = f"### `{prefix}reset`\n\n```{language}\n{signature}\n```\n\n{link}\n\nCall reset.\n\n"
+                self.assertEqual(expanded, added + original)
 
     def test_unsupported_export_and_unrecognized_methods_fail(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported UniFFI export shape"):
@@ -84,11 +98,33 @@ class BindingDocsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no exported methods"):
             uniffi_exports_in("#[uniffi::export]\nimpl Marmot { methods!(); }", "lib.rs")
 
-    def test_c_reference_links_to_declaration_after_multiline_comment(self) -> None:
+    def test_c_reference_after_multiline_comment(self) -> None:
         source = "/* intro\n * doc */\nMarmotStatus marmot_start(\n  const struct MarmotClient *client);\n"
         text = render("### `marmot_start`\n\nStart runtime.\n", "c", c_exports_in(source))
         self.assertIn("```c\nMarmotStatus marmot_start( const struct MarmotClient *client);\n```", text)
-        self.assertIn("[Header contract](include/marmot.h#L3)", text)
+
+    def test_bundle_links_to_packaged_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "marmot-c-linux-x86_64-1.0.0.zip"
+            root = "marmot-c-1.0.0"
+            c = "references/marmot-c/API-REFERENCE.md"
+            rust = "references/marmot-uniffi/API-REFERENCE.md"
+            header = "MarmotStatus marmot_start(void);\n"
+
+            def bundle(target: str) -> None:
+                with ZipFile(path, "w") as archive:
+                    archive.writestr(f"{root}/README.md", f"[C]({c}) [UniFFI]({rust})")
+                    archive.writestr(f"{root}/{rust}", render(self.text, "rust", self.expected))
+                    archive.writestr(f"{root}/include/marmot.h", header)
+                    archive.writestr(f"{root}/{c}", "[Guide](../../README.md)\n\n### `marmot_start`\n\n"
+                                     f"[Header contract]({target})\n")
+
+            bundle("../../include/marmot.h")
+            _check_c_bundle(path)
+            for target in ("include/marmot.h", "../../include/marmot.h#L1", "../../include/marmot.h#marmot_start"):
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, "invalid header link for marmot_start"):
+                    bundle(target)
+                    _check_c_bundle(path)
 
 
 class ReleaseDocsTests(unittest.TestCase):

@@ -1,0 +1,20 @@
+[package]
+name = "marmot-c-bindgen"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+camino = "1"
+heck = "0.5"
+proc-macro2.workspace = true
+syn.workspace = true
+uniffi_bindgen = { version = "=0.29.4", default-features = false }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+
+[lints]
+workspace = true
