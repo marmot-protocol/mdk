@@ -27,13 +27,7 @@ fn rival_update_where(
     wins: impl Fn(&TransportMessage) -> bool,
 ) -> TransportMessage {
     for _ in 0..64 {
-        let (commit, pending) = evolution(
-            rival
-                .send(SendIntent::SelfUpdate {
-                    group_id: group_id.clone(),
-                })
-                .unwrap(),
-        );
+        let (commit, pending) = stage_self_update(rival, group_id);
         let commit = route(commit, group_id);
         if wins(&commit) {
             rival.confirm_published(pending).unwrap();
@@ -42,18 +36,6 @@ fn rival_update_where(
         rival.publish_failed(pending).unwrap();
     }
     panic!("a branch-id order holds with probability 1/2 per commit");
-}
-
-fn own_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
-    let (commit, pending) = evolution(
-        engine
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .unwrap(),
-    );
-    engine.confirm_published(pending).unwrap();
-    route(commit, group_id)
 }
 
 fn settle(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
@@ -87,33 +69,20 @@ fn phantom_tie(passive_members: usize) -> PhantomTie {
     } else {
         (b"phantom-2", b"phantom-1")
     };
-    let (mut x, x_storage) = build_client(x_name);
-    let (mut rival, _) = build_client(rival_name);
+    let (mut x, x_storage) = client_and_storage(x_name);
+    let mut rival = client(rival_name);
     let mut members = vec![rival.fresh_key_package().unwrap()];
     for index in 0..passive_members {
-        let (mut passive, _) = build_client(format!("phantom-passive-{index}").as_bytes());
+        let mut passive = client(format!("phantom-passive-{index}").as_bytes());
         members.push(passive.fresh_key_package().unwrap());
     }
-    let (group_id, create) = x
-        .create_group(CreateGroupRequest {
-            name: "phantom own commit".into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![rival.self_id()],
-        })
-        .unwrap();
-    let SendResult::GroupCreated { pending, welcomes } = create else {
-        panic!("expected GroupCreated");
-    };
-    let welcomes = seal_and_bind(&mut x, &welcomes);
-    x.confirm_published(pending).unwrap();
+    let (group_id, welcomes) =
+        publish_group(&mut x, "phantom own commit", members, vec![rival.self_id()]);
     join_raw(&mut rival, welcome_for(&welcomes, rival_name)).unwrap();
 
     // A and B fork from epoch 1. B wins, and A is parked with its stamp.
-    let a = alice_rename_commit(&mut x, &group_id, "a");
-    let b = alice_rename_commit(&mut rival, &group_id, "b");
+    let a = confirmed_rename(&mut x, &group_id, "a");
+    let b = confirmed_rename(&mut rival, &group_id, "b");
     x.ingest(b.clone()).unwrap();
     settle(&mut x, &group_id);
     assert_message_state(&x_storage, &b, MessageState::Processed);
@@ -125,7 +94,7 @@ fn phantom_tie(passive_members: usize) -> PhantomTie {
     // X's own C is built on B; the rival follows with D. Before the fix, the
     // pass for D saw [A, C, D] beside [B, C, D]. Make the real branch win
     // that tie so A stays parked.
-    let c = own_update(&mut x, &group_id);
+    let c = self_update(&mut x, &group_id);
     rival.ingest(c.clone()).unwrap();
     settle(&mut rival, &group_id);
     let d = rival_update_where(&mut rival, &group_id, |d| {
@@ -140,7 +109,7 @@ fn phantom_tie(passive_members: usize) -> PhantomTie {
 
     // X's own F follows the remote D, and the rival's G follows F. Applying
     // the phantom must replay the own F after the remote D.
-    let f = own_update(&mut x, &group_id);
+    let f = self_update(&mut x, &group_id);
     rival.ingest(f.clone()).unwrap();
     settle(&mut rival, &group_id);
     let g = rival_update_where(&mut rival, &group_id, |g| {
@@ -230,7 +199,7 @@ fn phantom_tie_first_message_measurement() {
             group_id,
             ..
         } = phantom_tie(width);
-        let message = send_app(&mut rival, &group_id, b"after the tie".to_vec());
+        let message = send_app(&mut rival, &group_id, b"after the tie");
         let _ = x.ingest(message);
         x.drain_events();
         let started = std::time::Instant::now();
