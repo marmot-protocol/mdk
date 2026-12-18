@@ -2,6 +2,36 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.24.0 - 2026-12-17
+
+### Breaking changes
+
+- `cgka_engine::group_authority::GroupAuthorityFacts`: added `reinitialized: bool` reflecting terminal `ReInit` state (`Part of #3976`).
+- Removed `complete_reinit_phase2_with_ratchet_tree_mode`. Phase 2 by reference is now staged with `prepare_reinit_phase2_reference` (its encrypted tree blob stored before commit), committed with `commit_prepared_reinit_phase2` once the caller has attached locators, or dropped with `abort_prepared_reinit_phase2`; `measure_reinit_phase2_inline_welcomes` measures the inline Welcomes without committing. A crash between prepare and commit leaves `G_old`'s resumption PSK intact, and the next attempt discards the leftover state (#4191).
+- Removed `engine::ciphersuite_preference_rank`; creators now order suites by `ciphersuite_security_rank`, which moved from `reinit::` to the crate root (#4234).
+- Builds with `pq-ciphersuites-experimental` no longer accept `0x0021` or `0x0022` as configured ciphersuites: `validate_configured_ciphersuite` and `EngineBuilder` reject them with `UnsupportedCiphersuite` until they are supported end to end. Only `0x0001` and `0x0020` can be configured (#4234).
+- `measure_reinit_phase2_before_commit` takes the `ReInitAccountProofTransition` the Commit will use, so it measures the Commit `prepare_reinit_commit_with_account_proof_transition` stages (#4235).
+
+### Added
+
+- Added `Engine::forget_group_chain_local` to capture pending publish references and routes across an entire stitched `ReInit` lineage chain before executing a single storage wipe (`Part of #3976`).
+- Recorded authenticated `cgka_group_reinit_lineage` edges in `cgka-engine` strictly upon OpenMLS-verified `ReInit` + resumption PSK + `0x8010` for non-device groups (`!0x800e`), and enforced durable `reinit_successor` anti-rollback checks across hydration, `create_group`, and `do_join_welcome` even after terminal local wipe (`Part of #3976`).
+- `Engine::reinit_phase2_owed_group_ids` lists the settled `ReInit` predecessors whose Phase 2 this device still owes as primary creator; an empty automatic-upgrade countdown no longer keeps a maintenance row alive (`Part of #3976`).
+- Implemented `marmot.member.leaf-instance.v1` (`0x8013`) lifecycle management, `0xf2e3` (`marmot.feature.push_notifications.v2`) leaf capability advertisement + self-update extension refresh (`leaf_advertisement`), non-requireability enforcement in `GroupContext` / `RequiredCapabilities`, and canonical ratchet-tree `PushSignedRecordV2` `SignWithLabel` / `VerifyWithLabel` (`"MarmotPushRecordV2"`) in `push_v2` (`#4159`).
+- Added `CanonicalPushLeafV2`, `GroupPushV2Context`, and `Engine::group_push_v2_context` (with `group_push_v2_context_from_mls_group`) exposing the canonical ratchet tree's `0x8013` leaf instances, `0xf2e3` capability flags, `signature_key` SHA-256 digests, `0x8011` / PQ anti-downgrade flags, and rollback horizon (`max_rewind_commits`) (`#4159`, `marmot#460`).
+- `measure_reinit_phase2_before_commit` measures the Phase 2 Welcomes a `ReInit` would send, inline and with the ratchet tree by reference, before its Phase 1 Commit and without writing anything (#4199).
+- `is_post_quantum_ciphersuite`, `is_post_quantum_ciphersuite_id` and `known_secondary_ciphersuite_ids`, read from the one table of suites this build operates, which names suites by OpenMLS variant so a codepoint move follows the OpenMLS pin (#4234).
+- `reinit_upgrade_account_proof_transition`: the transition an upgrade should request, `RequireV3Only` when the target is post-quantum and every offer and this device carry a valid `0x8011` proof, `Preserve` otherwise (#4235).
+
+### Fixed
+
+- `Engine::forget_group_local` and `forget_group_chain_local` treat the `ReInit` offer sweep that follows the committed wipe as best-effort: a failing sweep logs a privacy-safe warning instead of reporting a failed forget that already happened (#4181).
+- Abandoning a `ReInit`'s Phase 2 (dismissed, past its deadline, or lapsed) deletes the staged successor's MLS state and condemns its unreleased ratchet-tree blob (#4199).
+- **Eliminated disk-backed guard snapshots on SQLite probes, duplicate post-apply anchor writes, and unbatched engine write transactions (`#4414`)**:
+  - `SnapshotRollbackGuard::contained` and `with_rewound_anchor` now run speculative/read-only probes inside rolled-back SQLite savepoints with zero `cgka_group_snapshots` writes when `StorageProvider::has_atomic_group_savepoints()` is true, keeping the snapshot-guard fallback on non-savepoint backends and full legacy open-time recovery.
+  - Removed duplicate post-savepoint `openmls-retained-anchor-E` writes on commit apply, aligned pre-projected `SelfRemove` auto-commit records to `source_epoch` before snapping the pre-commit anchor, and flushed replayed `ReInit` offers before advancing intermediate epochs.
+  - Batched commit staging, commit confirmation/application (including transport route indexing), and application message sends into minimal SQLite transactions.
+
 ## 0.23.0 - 2026-12-09
 
 ### Breaking changes

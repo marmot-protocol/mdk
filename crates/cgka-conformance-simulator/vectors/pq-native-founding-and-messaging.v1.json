@@ -1,7 +1,7 @@
 {
   "scenario_name": "pq-native-founding-and-messaging/v1",
   "vector_version": "1",
-  "conformance_version": "0.24.0-dev",
+  "conformance_version": "0.25.0-dev",
   "seed": null,
   "application_profile": {
     "name": "current",
