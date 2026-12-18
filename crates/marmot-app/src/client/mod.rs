@@ -5389,26 +5389,10 @@ impl AppClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(group, _), _| group != group_hex);
-            self.pending_group_projection_updates.remove(group_hex);
-            self.pending_local_group_deletion_frontier_clears
-                .remove(group_hex);
+            self.clear_pending_group_projection(group_hex);
             self.encrypted_media_not_required_epochs.remove(group_hex);
         }
-        self.pending_projection_updates
-            .retain(|update| !chain_hex.contains(&update.group_id_hex));
-        self.pending_stitch_projection_updates
-            .retain(|update| !chain_hex.contains(&update.group_id_hex));
-        self.pending_stitch_retire_hops
-            .retain(|hop| !chain_hex.contains(hop));
-        self.pending_stitch_head_syncs
-            .retain(|hop| !chain_hex.contains(hop));
-        if changed {
-            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
-            self.app
-                .inner
-                .reinit_lineage_generation
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
+        self.clear_pending_chain_projections(&chain_hex, changed);
         self.pending_welcome_delivery_events
             .retain(|event| !chain_hex.contains(&event.group_id_hex));
         self.app
@@ -5523,25 +5507,9 @@ impl AppClient {
                         self.forget_pending_effect_projections(&hop);
                     }
                     for hop_hex in &chain_hex {
-                        self.pending_group_projection_updates.remove(hop_hex);
-                        self.pending_local_group_deletion_frontier_clears
-                            .remove(hop_hex);
+                        self.clear_pending_group_projection(hop_hex);
                     }
-                    self.pending_projection_updates
-                        .retain(|update| !chain_hex.contains(&update.group_id_hex));
-                    self.pending_stitch_projection_updates
-                        .retain(|update| !chain_hex.contains(&update.group_id_hex));
-                    self.pending_stitch_retire_hops
-                        .retain(|hop| !chain_hex.contains(hop));
-                    self.pending_stitch_head_syncs
-                        .retain(|hop| !chain_hex.contains(hop));
-                    if result {
-                        self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
-                        self.app
-                            .inner
-                            .reinit_lineage_generation
-                            .fetch_add(1, std::sync::atomic::Ordering::Release);
-                    }
+                    self.clear_pending_chain_projections(&chain_hex, result);
                     if was_live {
                         // The wipe has committed. Route restoration is a best-effort
                         // post-success step: a transient adapter failure must not report
@@ -5573,6 +5541,30 @@ impl AppClient {
                 marmot_observability::success_or_failure,
             )
             .await
+    }
+
+    fn clear_pending_group_projection(&mut self, group_hex: &str) {
+        self.pending_group_projection_updates.remove(group_hex);
+        self.pending_local_group_deletion_frontier_clears
+            .remove(group_hex);
+    }
+
+    fn clear_pending_chain_projections(&mut self, chain_hex: &HashSet<String>, changed: bool) {
+        self.pending_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_projection_updates
+            .retain(|update| !chain_hex.contains(&update.group_id_hex));
+        self.pending_stitch_retire_hops
+            .retain(|hop| !chain_hex.contains(hop));
+        self.pending_stitch_head_syncs
+            .retain(|hop| !chain_hex.contains(hop));
+        if changed {
+            self.reinit_lineage_revision = self.reinit_lineage_revision.wrapping_add(1);
+            self.app
+                .inner
+                .reinit_lineage_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     async fn restore_local_group_after_failed_delete(
@@ -6110,18 +6102,26 @@ impl AppClient {
 
         self.sync_runtime_groups_for_send("update_admin_policy", Some(group_id))
             .await?;
-        self.send_admin_policy_component(group_id, component, audit_context, wake_targets)
-            .await
+        let wake_snapshot = self.snapshot_group_push_tokens_for_members(group_id, wake_targets);
+        let effects = self
+            .send_app_component_update(group_id, component, audit_context)
+            .await?;
+        self.refresh_and_save_group(group_id)?;
+        self.publish_targeted_group_state_wake_best_effort(
+            group_id,
+            wake_snapshot,
+            &effects.events,
+        )
+        .await;
+        Ok(send_summary_from_effects(&effects))
     }
 
-    async fn send_admin_policy_component(
+    async fn send_app_component_update(
         &mut self,
         group_id: &GroupId,
-        component: cgka_traits::app_components::AppComponentData,
+        component: AppComponentData,
         audit_context: AuditEventContext,
-        wake_targets: &[String],
-    ) -> Result<SendSummary, AppError> {
-        let wake_snapshot = self.snapshot_group_push_tokens_for_members(group_id, wake_targets);
+    ) -> Result<marmot_session::AccountDeviceEffects, AppError> {
         let effects = self
             .runtime
             .send_host_change_with_audit_context(
@@ -6136,15 +6136,12 @@ impl AppClient {
             .await?;
         self.record_human_action_succeeded(group_id, &audit_context, &effects);
         self.remember_published_reports(&effects);
+        Ok(effects)
+    }
+
+    fn refresh_and_save_group(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-        self.publish_targeted_group_state_wake_best_effort(
-            group_id,
-            wake_snapshot,
-            &effects.events,
-        )
-        .await;
-        Ok(send_summary_from_effects(&effects))
+        self.save_state_with_pending_local_group_deletion_frontier_clears()
     }
 
     /// Read opaque application-owned group state. Absent and empty differ.
@@ -6195,22 +6192,11 @@ impl AppClient {
             vec![component_id],
             None,
         );
+        let component = AppComponentData { component_id, data };
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![AppComponentData { component_id, data }],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -6243,19 +6229,8 @@ impl AppClient {
                     self.sync_runtime_groups_for_send("update_message_retention", Some(group_id))
                         .await?;
                     let effects = self
-                        .runtime
-                        .send_host_change_with_audit_context(
-                            SendIntent::UpdateAppComponents {
-                                group_id: group_id.clone(),
-                                updates: vec![component],
-                            },
-                            audit_context.clone(),
-                        )
+                        .send_app_component_update(group_id, component, audit_context)
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
                     self.refresh_group(group_id);
                     self.prune_plaintext_retention_for_group(group_id)?;
                     self.save_state_with_pending_local_group_deletion_frontier_clears()?;
@@ -6321,21 +6296,9 @@ impl AppClient {
         self.sync_runtime_groups_for_send("replace_encrypted_media_blob_endpoints", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![component],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -6368,21 +6331,9 @@ impl AppClient {
         self.sync_runtime_groups_for_send("update_group_avatar_url", Some(group_id))
             .await?;
         let effects = self
-            .runtime
-            .send_host_change_with_audit_context(
-                SendIntent::UpdateAppComponents {
-                    group_id: group_id.clone(),
-                    updates: vec![component],
-                },
-                audit_context.clone(),
-            )
+            .send_app_component_update(group_id, component, audit_context)
             .await?;
-        self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-            .await?;
-        self.record_human_action_succeeded(group_id, &audit_context, &effects);
-        self.remember_published_reports(&effects);
-        self.refresh_group(group_id);
-        self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        self.refresh_and_save_group(group_id)?;
         Ok(send_summary_from_effects(&effects))
     }
 
@@ -8468,26 +8419,15 @@ impl AppClient {
                     };
                     let component = AppGroupImageComponent::new(input);
                     let data = hex::decode(&component.data_hex)?;
+                    let update = AppComponentData {
+                        component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+                        data,
+                    };
                     let effects = self
-                        .runtime
-                        .send_host_change_with_audit_context(
-                            SendIntent::UpdateAppComponents {
-                                group_id: group_id.clone(),
-                                updates: vec![AppComponentData {
-                                    component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
-                                    data,
-                                }],
-                            },
-                            audit_context.clone(),
-                        )
+                        .send_app_component_update(group_id, update, audit_context)
                         .await?;
-                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                        .await?;
-                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
-                    self.remember_published_reports(&effects);
                     let summary = send_summary_from_effects(&effects);
-                    self.refresh_group(group_id);
-                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.refresh_and_save_group(group_id)?;
                     Ok(summary)
                 }),
                 marmot_observability::success_or_failure,
