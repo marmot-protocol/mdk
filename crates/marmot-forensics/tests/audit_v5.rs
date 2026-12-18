@@ -377,10 +377,20 @@ fn forbidden_success_combinations_are_rejected_by_both_layers() {
         ("local_replay", "/event/endpoint_ref", json!("e".repeat(64))),
         ("unwrapped", "/event/rumor_event_ref", Value::Null),
         ("unwrap_rejected", "/event/reason", json!("unwrap_failed")),
+        (
+            "unwrap_rejected",
+            "/event/key_package_event_ref",
+            json!("f".repeat(64)),
+        ),
         ("unwrap_failed", "/event/reason", json!("invalid_signature")),
         (
             "unwrap_failed",
             "/event/rumor_event_ref",
+            json!("f".repeat(64)),
+        ),
+        (
+            "unwrap_failed",
+            "/event/key_package_event_ref",
             json!("f".repeat(64)),
         ),
         (
