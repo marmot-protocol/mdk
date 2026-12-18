@@ -185,6 +185,7 @@ impl ProductFamily {
                 "catch_up",
                 "ambiguous",
                 "failed",
+                "audit_expiry",
             ],
             Self::Storage => &[
                 "open",

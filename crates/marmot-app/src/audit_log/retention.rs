@@ -5,13 +5,17 @@ use crate::runtime::RuntimeLifecycle;
 use crate::{AppError, MarmotApp};
 use marmot_forensics::ForensicRecorder;
 use marmot_forensics::local_delivery::{DeliveryCursorView, SourceDelivery};
+use marmot_observability::{
+    AuditExpiryOutcome, DiagnosticsPermit, MaintenanceHealth, MaintenanceHealthState,
+    ProductRecorder, permit_valid,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use storage_sqlite::StoredAuditLogRetention;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -24,6 +28,8 @@ pub const AUDIT_LOG_DEFAULT_MAX_BYTES_PER_ACCOUNT: u64 = 256 * 1024 * 1024;
 pub const AUDIT_LOG_MIN_MAX_BYTES_PER_ACCOUNT: u64 = 16 * 1024 * 1024;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const AUDIT_RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const AUDIT_EXPIRY_STALL_AGE: Duration = AUDIT_RETENTION_SWEEP_INTERVAL.saturating_mul(2);
+const AUDIT_EXPIRY_CLOCK_TOLERANCE: Duration = Duration::from_secs(5);
 /// Recording activity and delivery passes request budget checks; a replay
 /// storm seals several segments a minute. Run at most one per this spacing.
 const AUDIT_BUDGET_CHECK_SPACING: Duration = Duration::from_secs(30);
@@ -123,7 +129,8 @@ pub(crate) fn cleanup_expired_audit_logs(app: &MarmotApp) {
         &app.inner.root,
         cutoff_ms(now, DAY),
         || false,
-        |path| {
+        |candidate| {
+            let path = candidate.path;
             let cutoff = policy().unwrap_or_default().cutoff_ms(now);
             failed += usize::from(
                 marmot_forensics::NoopRecorder
@@ -220,6 +227,7 @@ impl AuditRetentionWorker {
             let mut tick = tokio::time::interval(period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await; // Exclusive open just swept; don't scan twice at launch.
+            let mut expiry = AuditExpiryTracker::default();
             loop {
                 let ticked = tokio::select! { biased;
                     _ = stopping.changed() => break,
@@ -239,33 +247,55 @@ impl AuditRetentionWorker {
                 .flatten();
                 if sweep {
                     let root = app.inner.root.clone();
-                    let cutoff = policy.unwrap_or_default().cutoff_ms(SystemTime::now());
-                    let scan =
-                        move |stopped: &dyn Fn() -> bool,
-                              candidate: &mut dyn FnMut(PathBuf) -> bool| {
-                            scan_root(&root, cutoff, stopped, candidate)
-                        };
-                    let retire = Retire::Expire;
-                    if !retire_scanned(&app, &lifecycle, &mut stopping, retire, cutoff, scan).await
-                    {
+                    let now = SystemTime::now();
+                    let cutoff = policy.unwrap_or_default().cutoff_ms(now);
+                    let observation = expiry.begin(&app.inner.product_analytics);
+                    let Some(scan) = retire_scanned(
+                        &app,
+                        &lifecycle,
+                        &mut stopping,
+                        observation,
+                        move |stopped, candidate| scan_root(&root, cutoff, stopped, candidate),
+                        move |app, path| app.retire_audit_file(path, Retire::Expire, cutoff),
+                    )
+                    .await
+                    else {
                         return;
-                    }
+                    };
+                    let finished = SystemTime::now();
+                    expiry.finish(
+                        scan,
+                        finished,
+                        Instant::now(),
+                        policy.filter(|_| finished >= now).map(|p| p.max_age_days),
+                        cutoff,
+                    );
                 }
                 if let Some(policy) = policy {
                     let root = app.inner.root.clone();
-                    let scan =
-                        move |stopped: &dyn Fn() -> bool,
-                              candidate: &mut dyn FnMut(PathBuf) -> bool| {
+                    if retire_scanned(
+                        &app,
+                        &lifecycle,
+                        &mut stopping,
+                        None,
+                        move |stopped, candidate| {
                             scan_budgets(
                                 &root,
                                 || Some(policy.max_bytes_per_account),
                                 stopped,
-                                candidate,
-                            )
-                        };
-                    let retire = Retire::Evict;
-                    if !retire_scanned(&app, &lifecycle, &mut stopping, retire, u64::MAX, scan)
-                        .await
+                                |path| {
+                                    candidate(AuditCandidate {
+                                        path,
+                                        modified_ms: None,
+                                    })
+                                },
+                            );
+                            ExpiryScan::default()
+                        },
+                        |app, path| app.retire_audit_file(path, Retire::Evict, u64::MAX),
+                    )
+                    .await
+                    .is_none()
                     {
                         return;
                     }
@@ -286,49 +316,312 @@ impl AuditRetentionWorker {
     }
 }
 
-/// Retire each candidate one metadata scan yields, one file at a time.
-/// Returns false when the worker must stop.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct DueSegment {
+    modified_ms: u64,
+    path: PathBuf,
+}
+
+struct AuditCandidate {
+    path: PathBuf,
+    // Only sealed segments participate in age health.
+    modified_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct ExpiryScan {
+    future_sealed: bool,
+    failures: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Retired,
+    Unchanged,
+    Deferred,
+}
+
+#[derive(Default)]
+struct AuditExpiryTracker {
+    grant: Option<DiagnosticsPermit>,
+    previous: Option<ExpiryBaseline>,
+}
+
+#[derive(Clone, Copy)]
+struct EligibilityWindow {
+    cutoff: u64,
+    mono: Instant,
+}
+
+impl EligibilityWindow {
+    fn age(self, modified_ms: u64, mono: Instant) -> Duration {
+        // Time before the deadline cannot count, even if a later sleep
+        // advances the wall clock while this segment waits behind another.
+        let until_due = modified_ms.saturating_add(1).saturating_sub(self.cutoff);
+        mono.saturating_duration_since(self.mono)
+            .saturating_sub(Duration::from_millis(until_due))
+    }
+}
+
+struct ExpiryBaseline {
+    oldest: Option<DueSegment>,
+    wall: SystemTime,
+    mono: Instant,
+    policy_days: u32,
+    cutoff: u64,
+    window: Option<EligibilityWindow>,
+    oldest_age_floor: Duration,
+    observed_oldest: Duration,
+}
+
+struct ExpiryObservation {
+    permit: DiagnosticsPermit,
+    telemetry: ProductRecorder,
+    completed: u64,
+    remaining: u64,
+    oldest: Option<DueSegment>,
+    deferred: bool,
+    failed: bool,
+}
+
+impl AuditExpiryTracker {
+    fn begin(&mut self, telemetry: &ProductRecorder) -> Option<ExpiryObservation> {
+        let permit = telemetry.collection_permit()?;
+        if !self.grant.as_ref().is_some_and(permit_valid) {
+            self.previous = None;
+        }
+        self.grant = Some(permit.clone());
+        Some(ExpiryObservation {
+            permit,
+            telemetry: telemetry.clone(),
+            completed: 0,
+            remaining: 0,
+            oldest: None,
+            deferred: false,
+            failed: false,
+        })
+    }
+
+    fn finish(
+        &mut self,
+        (scan, observation): (ExpiryScan, Option<ExpiryObservation>),
+        wall: SystemTime,
+        mono: Instant,
+        policy_days: Option<u32>,
+        cutoff: u64,
+    ) {
+        let Some(observation) = observation.filter(|o| permit_valid(&o.permit)) else {
+            self.previous = None;
+            return;
+        };
+        let previous = self.previous.take();
+        let mut age = None;
+        let mut observed_oldest = Duration::ZERO;
+        let mut completion_progress = observation.completed > 0;
+        let mut oldest_advanced = false;
+        let failure = scan.failures > 0 || observation.failed;
+        if let Some(policy_days) = policy_days.filter(|_| scan.failures == 0) {
+            let mut window = EligibilityWindow { cutoff, mono };
+            let comparable = previous.as_ref().and_then(|before| {
+                let wall_elapsed = wall.duration_since(before.wall).ok()?;
+                let elapsed = mono.checked_duration_since(before.mono)?;
+                (policy_days == before.policy_days
+                    && cutoff >= before.cutoff
+                    // Sleep can pause the monotonic clock. Only awake time counts.
+                    && elapsed <= wall_elapsed.saturating_add(AUDIT_EXPIRY_CLOCK_TOLERANCE)
+                    && elapsed <= AUDIT_EXPIRY_STALL_AGE)
+                    .then_some((before, elapsed))
+            });
+            if let Some((before, elapsed)) = comparable
+                && let Some(oldest) = observation.oldest.as_ref()
+            {
+                let same_oldest = before.oldest.as_ref() == Some(oldest);
+                if let Some(previous) = before.oldest.as_ref() {
+                    let moved_forward = oldest > previous;
+                    completion_progress &= moved_forward;
+                    oldest_advanced = moved_forward && !observation.deferred;
+                }
+                if same_oldest || oldest_advanced {
+                    window = before.window.unwrap_or(window);
+                }
+                if same_oldest {
+                    observed_oldest = before.observed_oldest.saturating_add(elapsed);
+                    age = Some(before.oldest_age_floor.saturating_add(elapsed));
+                } else if before.window.is_some() && before.cutoff <= oldest.modified_ms {
+                    age = Some(
+                        EligibilityWindow {
+                            cutoff: before.cutoff,
+                            mono: before.mono,
+                        }
+                        .age(oldest.modified_ms, mono),
+                    );
+                } else if oldest_advanced && before.window.is_some() {
+                    age = Some(window.age(oldest.modified_ms, mono).max(elapsed));
+                }
+            }
+            self.previous = Some(ExpiryBaseline {
+                // A held successor's release time before the next sweep is unknown.
+                window: (!observation.deferred
+                    && (observation.oldest.is_some() || scan.future_sealed))
+                    .then_some(window),
+                oldest: observation.oldest,
+                wall,
+                mono,
+                policy_days,
+                cutoff,
+                oldest_age_floor: age.unwrap_or_default(),
+                observed_oldest,
+            });
+        }
+        let state = if observed_oldest >= AUDIT_EXPIRY_STALL_AGE {
+            if failure {
+                MaintenanceHealthState::StalledWithFailure
+            } else {
+                MaintenanceHealthState::Stalled
+            }
+        } else if failure {
+            MaintenanceHealthState::Failure
+        } else if policy_days.is_none() {
+            MaintenanceHealthState::Unknown
+        } else if oldest_advanced || completion_progress {
+            MaintenanceHealthState::Advancing
+        } else if age.is_some() {
+            MaintenanceHealthState::Due
+        } else if observation.remaining > 0 {
+            MaintenanceHealthState::Unknown
+        } else if scan.future_sealed || observation.deferred {
+            MaintenanceHealthState::Deferred
+        } else {
+            MaintenanceHealthState::Empty
+        };
+        observation.telemetry.record_audit_expiry_health(
+            &observation.permit,
+            MaintenanceHealth {
+                state,
+                oldest_due_age: age,
+                remaining_due: observation.remaining,
+                completed: observation.completed,
+            },
+        );
+    }
+}
+
+impl ExpiryObservation {
+    fn record(
+        &mut self,
+        path: PathBuf,
+        modified_ms: u64,
+        outcome: &Result<Retirement, AppError>,
+        duration: Duration,
+    ) {
+        let attempt = match outcome {
+            Ok(Retirement::Retired) => {
+                self.completed = self.completed.saturating_add(1);
+                AuditExpiryOutcome::Success
+            }
+            Ok(Retirement::Deferred) => {
+                self.deferred = true;
+                AuditExpiryOutcome::Deferred
+            }
+            Ok(Retirement::Unchanged) | Err(_) => {
+                self.remaining = self.remaining.saturating_add(1);
+                let segment = DueSegment { modified_ms, path };
+                if self.oldest.as_ref().is_none_or(|oldest| segment < *oldest) {
+                    self.oldest = Some(segment);
+                }
+                if outcome.is_err() {
+                    self.failed = true;
+                    AuditExpiryOutcome::Failure
+                } else {
+                    AuditExpiryOutcome::Success
+                }
+            }
+        };
+        self.telemetry
+            .record_audit_expiry_attempt(&self.permit, duration, attempt);
+    }
+}
+
+fn retention_stopped(app: &MarmotApp, lifecycle: &RuntimeLifecycle) -> bool {
+    lifecycle.is_stopping() || app.inner.storage_closed.load(Ordering::Acquire)
+}
+
+/// Retire each candidate the metadata scan yields, one file at a time.
+/// Returns `None` when the worker must stop.
 async fn retire_scanned(
     app: &MarmotApp,
     lifecycle: &RuntimeLifecycle,
     stopping: &mut watch::Receiver<bool>,
-    retire: Retire,
-    cutoff: u64,
-    scan: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(PathBuf) -> bool) + Send + 'static,
-) -> bool {
+    mut observation: Option<ExpiryObservation>,
+    scan: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(AuditCandidate) -> bool) -> ExpiryScan
+    + Send
+    + 'static,
+    retire: impl Fn(&MarmotApp, &Path) -> Result<Retirement, AppError> + Clone + Send + 'static,
+) -> Option<(ExpiryScan, Option<ExpiryObservation>)> {
     let (sender, mut candidates) = mpsc::channel(1);
+    let mut lost_candidates = 0;
     let scanner_lifecycle = lifecycle.clone();
     // The scanner holds no app, recorder, database or storage guard.
     let scanner = tokio::task::spawn_blocking(move || {
-        scan(&|| scanner_lifecycle.is_stopping(), &mut |path| {
-            sender.blocking_send(path).is_ok()
-        });
+        scan(&|| scanner_lifecycle.is_stopping(), &mut |candidate| {
+            sender.blocking_send(candidate).is_ok()
+        })
     });
     loop {
-        let path = tokio::select! { biased;
-            _ = stopping.changed() => return false,
-            path = candidates.recv() => match path { Some(path) => path, None => break },
+        let candidate = tokio::select! { biased;
+            _ = stopping.changed() => return None,
+            candidate = candidates.recv() => match candidate { Some(candidate) => candidate, None => break },
         };
-        if lifecycle.is_stopping() || app.inner.storage_closed.load(Ordering::Acquire) {
-            return false;
+        if retention_stopped(app, lifecycle) {
+            return None;
         }
         let candidate_app = app.clone();
         let candidate_lifecycle = lifecycle.clone();
-        // This is only a metadata check, a cursor update and one unlink.
-        // Shutdown can never wait for payload copying or a directory walk.
+        let retire = retire.clone();
+        let time_attempt = observation.is_some() && candidate.modified_ms.is_some();
+        // Time the local retirement inside the blocking task, excluding pool admission.
         let result = crate::blocking_app_task(move || {
-            if candidate_lifecycle.is_stopping() {
-                return Ok(false);
+            if retention_stopped(&candidate_app, &candidate_lifecycle) {
+                return Ok(None);
             }
-            candidate_app.retire_audit_file(&path, retire, cutoff)
+            let started = time_attempt.then(Instant::now);
+            let result = retire(&candidate_app, &candidate.path);
+            Ok(Some((
+                candidate,
+                result,
+                started.map(|start| start.elapsed()),
+            )))
         })
         .await;
-        report_failures(usize::from(result.is_err()));
+        if retention_stopped(app, lifecycle) {
+            return None;
+        }
+        match result {
+            Ok(None) => return None,
+            Ok(Some((candidate, result, duration))) => {
+                report_failures(usize::from(result.is_err()));
+                if let (Some(observation), Some(modified_ms), Some(duration)) =
+                    (&mut observation, candidate.modified_ms, duration)
+                {
+                    observation.record(candidate.path, modified_ms, &result, duration);
+                }
+            }
+            Err(_) => {
+                report_failures(1);
+                lost_candidates += 1;
+            }
+        }
     }
-    if scanner.await.is_err() {
+    let mut scan = scanner.await.unwrap_or_else(|_| {
         report_failures(1);
-    }
-    true
+        ExpiryScan {
+            failures: 1,
+            ..ExpiryScan::default()
+        }
+    });
+    scan.failures += lost_candidates;
+    // The scanner can see the shutdown latch before the watch notification.
+    (!retention_stopped(app, lifecycle)).then_some((scan, observation))
 }
 
 /// How retention removes one file.
@@ -378,6 +671,7 @@ impl MarmotApp {
             .unwrap_or_default()
             .cutoff_ms(SystemTime::now());
         self.retire_audit_file(path, Retire::Expire, cutoff)
+            .map(|retirement| retirement == Retirement::Retired)
     }
 
     /// Retire one file last modified before `cutoff` (milliseconds since the
@@ -387,19 +681,26 @@ impl MarmotApp {
         path: &Path,
         retire: Retire,
         cutoff: u64,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Retirement, AppError> {
         let _storage = self.begin_storage_open("audit retention")?;
         let Some(account) = path.parent() else {
-            return Ok(false);
+            return Ok(Retirement::Deferred);
         };
         let Some(container) = account.parent() else {
-            return Ok(false);
+            return Ok(Retirement::Deferred);
         };
-        if !fs::symlink_metadata(container)?.is_dir()
-            || !fs::symlink_metadata(account)?.is_dir()
-            || !is_expired(path, cutoff)?
-        {
-            return Ok(false);
+        for directory in [container, account] {
+            match fs::symlink_metadata(directory) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => return Ok(Retirement::Deferred),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Retirement::Deferred);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !is_expired(path, cutoff)? {
+            return Ok(Retirement::Deferred);
         }
         // AccountHome may use /var while recorders use /private/var. Reject
         // links at the mutable levels first, then normalize both sides of
@@ -408,9 +709,14 @@ impl MarmotApp {
         let container = fs::canonicalize(container)?;
         let accounts = root.join("accounts");
         if container != accounts && container != root.join(".wipe-tombstones") {
-            return Ok(false);
+            return Ok(Retirement::Deferred);
         }
-        let path = fs::canonicalize(path)?;
+        let path = match fs::canonicalize(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Retirement::Deferred);
+            }
+            other => other?,
+        };
         let label = account.file_name().and_then(|s| s.to_str());
         let slot = if container == accounts {
             label.map(|label| self.audit_recorder_slot(label))
@@ -423,7 +729,7 @@ impl MarmotApp {
         let registration = match slot.as_ref().map(|slot| slot.try_lock()) {
             Some(Ok(guard)) => Some(guard),
             Some(Err(std::sync::TryLockError::Poisoned(error))) => Some(error.into_inner()),
-            Some(Err(std::sync::TryLockError::WouldBlock)) => return Ok(false),
+            Some(Err(std::sync::TryLockError::WouldBlock)) => return Ok(Retirement::Deferred),
             None => None,
         };
         let recorder = registration
@@ -437,11 +743,18 @@ impl MarmotApp {
                 .audit_export_lifecycle
                 .mutate_source(directory, source, || retire.source(closed))
         };
-        Ok(match recorder {
+        let retired = match recorder {
             Some(recorder) => recorder.expire_file_before(&path, cutoff, &mut expire)?,
             None => {
                 marmot_forensics::NoopRecorder.expire_file_before(&path, cutoff, &mut expire)?
             }
+        };
+        Ok(if retired {
+            Retirement::Retired
+        } else if matches!(retire, Retire::Expire) && !is_expired(&path, cutoff)? {
+            Retirement::Deferred
+        } else {
+            Retirement::Unchanged
         })
     }
 }
@@ -546,10 +859,10 @@ fn scan_root(
     root: &Path,
     cutoff: u64,
     stopped: impl Fn() -> bool,
-    mut candidate: impl FnMut(PathBuf) -> bool,
-) {
-    let mut failed = 0;
-    for name in ["accounts", ".wipe-tombstones"] {
+    mut candidate: impl FnMut(AuditCandidate) -> bool,
+) -> ExpiryScan {
+    let mut scan = ExpiryScan::default();
+    'containers: for name in ["accounts", ".wipe-tombstones"] {
         if stopped() {
             break;
         }
@@ -558,14 +871,15 @@ fn scan_root(
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Ok(m) if m.is_dir() => {}
             _ => {
-                failed += 1;
+                scan.failures += 1;
                 continue;
             }
-        }
+        };
         let entries = match fs::read_dir(&container) {
             Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => {
-                failed += 1;
+                scan.failures += 1;
                 continue;
             }
         };
@@ -577,10 +891,16 @@ fn scan_root(
                 let entry = entry?;
                 if entry.file_type()?.is_dir() {
                     let mut accepting = true;
-                    scan_expired(&entry.path(), cutoff, &stopped, |path| {
-                        accepting = candidate(path);
-                        accepting
-                    })?;
+                    scan_expired(
+                        &entry.path(),
+                        cutoff,
+                        &stopped,
+                        &mut scan,
+                        |candidate_file| {
+                            accepting = candidate(candidate_file);
+                            accepting
+                        },
+                    )?;
                     if !accepting {
                         return Ok(false);
                     }
@@ -588,62 +908,87 @@ fn scan_root(
                 Ok::<_, io::Error>(true)
             })();
             match result {
-                Ok(false) => return,
-                Err(_) => failed += 1,
+                Ok(false) => break 'containers,
+                // A wipe can move the account after read_dir yields its entry.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => scan.failures += 1,
                 _ => {}
             }
         }
     }
-    report_failures(failed);
+    report_failures(scan.failures);
+    scan
 }
 
 fn scan_expired(
     account: &Path,
     cutoff: u64,
     stopped: impl Fn() -> bool,
-    mut candidate: impl FnMut(PathBuf) -> bool,
+    scan: &mut ExpiryScan,
+    mut candidate: impl FnMut(AuditCandidate) -> bool,
 ) -> io::Result<()> {
     if !fs::symlink_metadata(account)?.is_dir() {
         return Err(io::Error::other("unexpected audit directory"));
     }
-    let mut failed = 0;
     for entry in fs::read_dir(account)? {
         if stopped() {
             break;
         }
         let result = (|| {
             let path = entry?.path();
-            Ok::<_, io::Error>(!is_expired(&path, cutoff)? || candidate(path))
+            let Some(modified_ms) = audit_modified_ms(&path)? else {
+                return Ok::<_, io::Error>(true);
+            };
+            let sealed = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("-seg"));
+            if modified_ms >= cutoff {
+                scan.future_sealed |= sealed;
+                return Ok(true);
+            }
+            Ok(candidate(AuditCandidate {
+                path,
+                modified_ms: sealed.then_some(modified_ms),
+            }))
         })();
         match result {
             Ok(false) => break,
-            Err(_) => failed += 1,
+            Err(_) => scan.failures += 1,
             _ => {}
         }
     }
-    report_failures(failed);
     Ok(())
 }
 
 fn is_expired(path: &Path, cutoff: u64) -> io::Result<bool> {
+    Ok(audit_modified_ms(path)?.is_some_and(|modified_ms| modified_ms < cutoff))
+}
+
+fn audit_modified_ms(path: &Path) -> io::Result<Option<u64>> {
     if !path
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(is_retained_audit_file)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let metadata = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
-    Ok(metadata.is_file()
-        && metadata
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(
+        metadata
             .modified()?
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis()
-            < u128::from(cutoff))
+            .try_into()
+            .unwrap_or(u64::MAX),
+    ))
 }
 
 fn report_failures(failed: usize) {
@@ -683,6 +1028,16 @@ fn is_retained_audit_file(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+// Keep private sweep access without exposing the worker's internal types
+// to the rest of the crate. The diagnostics test filter selects this module.
+#[cfg(all(test, feature = "product-analytics-export"))]
+#[path = "../observability_tests/audit_expiry.rs"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixtures create audit files under temporary directories"
+)]
+mod observability_tests;
+
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -690,7 +1045,7 @@ fn is_retained_audit_file(name: &str) -> bool {
 )]
 mod tests {
     use super::*;
-    fn age(path: &Path, time: SystemTime) {
+    pub(super) fn age(path: &Path, time: SystemTime) {
         fs::File::options()
             .write(true)
             .open(path)
@@ -698,6 +1053,36 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(time))
             .unwrap();
     }
+    #[test]
+    fn audit_expiry_scan_follows_an_account_moved_during_enumeration() {
+        let root = tempfile::tempdir().unwrap();
+        let account = root.path().join("accounts/active");
+        let moved = root.path().join(".wipe-tombstones/remnant");
+        fs::create_dir_all(&account).unwrap();
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        let name = format!("audit-{}-v4-seg000001.jsonl", "a".repeat(32));
+        fs::write(account.join(&name), b"expired").unwrap();
+        let polls = std::cell::Cell::new(0);
+        let mut files = Vec::new();
+        let scan = scan_root(
+            root.path(),
+            u64::MAX,
+            || {
+                // The first entry has been read but its directory is not open yet.
+                if polls.replace(polls.get() + 1) == 1 {
+                    fs::rename(&account, &moved).unwrap();
+                }
+                false
+            },
+            |candidate| {
+                files.push(candidate.path);
+                true
+            },
+        );
+        assert_eq!(files, [moved.join(name)]);
+        assert_eq!(scan.failures, 0);
+    }
+
     #[test]
     fn audit_retention_cleans_dormant_accounts_and_wipe_remnants_on_exclusive_open() {
         let root = tempfile::tempdir().unwrap();
@@ -916,6 +1301,7 @@ mod tests {
                 assert!(
                     app.retire_audit_file(&path, Retire::Evict, u64::MAX)
                         .unwrap()
+                        == Retirement::Retired
                 );
                 true
             },

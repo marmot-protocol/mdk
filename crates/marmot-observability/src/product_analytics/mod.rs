@@ -918,6 +918,21 @@ impl ProductAnalytics {
             {
                 return false;
             }
+        } else if name == "mdk_maintenance_health" {
+            if [
+                "operation",
+                "outcome",
+                "due_age_bucket",
+                "due_count_bucket",
+                "completed_bucket",
+                "count_bucket",
+                "partial",
+            ]
+            .iter()
+            .any(|key| !props.contains_key(*key))
+            {
+                return false;
+            }
         } else if name.ends_with("_summary") {
             if ["operation", "unit", "count_bucket", "partial"]
                 .iter()
@@ -1051,7 +1066,7 @@ impl ProductAnalytics {
         let permit = self.permit();
         self.observe_with_permit(permit.as_ref(), family, operation, outcome, unit, duration);
     }
-    fn observe_with_permit(
+    pub(crate) fn observe_with_permit(
         &self,
         permit: Option<&DiagnosticsPermit>,
         family: ProductFamily,
@@ -1081,6 +1096,50 @@ impl ProductAnalytics {
         }
         self.accumulate(&mut s, family.as_str(), props);
     }
+    pub(crate) fn observe_audit_expiry_health(
+        &self,
+        permit: &DiagnosticsPermit,
+        health: crate::MaintenanceHealth,
+    ) {
+        let mut s = self.lock();
+        if !permit.valid() || !Self::enabled(&s) {
+            return;
+        }
+        self.advance(&mut s);
+        let due_age = match health.oldest_due_age {
+            Some(age) if age <= Duration::from_secs(15 * 60) => "le_15m",
+            Some(age) if age <= Duration::from_secs(60 * 60) => "le_60m",
+            Some(age) if age <= Duration::from_secs(2 * 60 * 60) => "le_2h",
+            Some(_) => "gt_2h",
+            None if health.remaining_due > 0
+                || matches!(
+                    health.state,
+                    crate::MaintenanceHealthState::Unknown | crate::MaintenanceHealthState::Failure
+                ) =>
+            {
+                "unknown"
+            }
+            None => "none",
+        };
+        self.accumulate(
+            &mut s,
+            "mdk_maintenance_health",
+            BTreeMap::from([
+                ("operation".into(), "audit_expiry".into()),
+                ("outcome".into(), health.state.label().into()),
+                ("due_age_bucket".into(), due_age.into()),
+                (
+                    "due_count_bucket".into(),
+                    product_count_bucket(health.remaining_due).into(),
+                ),
+                (
+                    "completed_bucket".into(),
+                    product_count_bucket(health.completed).into(),
+                ),
+            ]),
+        );
+    }
+
     pub(crate) fn observe_media(
         &self,
         operation: &'static str,

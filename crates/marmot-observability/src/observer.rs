@@ -204,6 +204,77 @@ impl From<&AppPerformanceTelemetry> for PerformanceRecorder {
     }
 }
 
+/// The work owner's summary for one sweep. Nothing in this type identifies a work item.
+pub struct MaintenanceHealth {
+    pub state: MaintenanceHealthState,
+    pub oldest_due_age: Option<Duration>,
+    pub remaining_due: u64,
+    pub completed: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum MaintenanceHealthState {
+    Empty,
+    Deferred,
+    Unknown,
+    Due,
+    Advancing,
+    Stalled,
+    StalledWithFailure,
+    Failure,
+}
+
+impl MaintenanceHealthState {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Deferred => "deferred",
+            Self::Unknown => "unknown",
+            Self::Due => "due",
+            Self::Advancing => "advancing",
+            Self::Stalled => "stalled",
+            Self::StalledWithFailure => "stalled_with_failure",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+pub enum AuditExpiryOutcome {
+    Success,
+    Failure,
+    Deferred,
+}
+
+impl ProductRecorder {
+    pub fn record_audit_expiry_health(
+        &self,
+        permit: &DiagnosticsPermit,
+        health: MaintenanceHealth,
+    ) {
+        self.0.observe_audit_expiry_health(permit, health);
+    }
+
+    pub fn record_audit_expiry_attempt(
+        &self,
+        permit: &DiagnosticsPermit,
+        duration: Duration,
+        outcome: AuditExpiryOutcome,
+    ) {
+        self.0.observe_with_permit(
+            Some(permit),
+            ProductFamily::Maintenance,
+            "audit_expiry",
+            match outcome {
+                AuditExpiryOutcome::Success => "success",
+                AuditExpiryOutcome::Failure => "failure",
+                AuditExpiryOutcome::Deferred => "deferred",
+            },
+            ProductUnit::Attempt,
+            Some(duration),
+        );
+    }
+}
+
 impl PerformanceRecorder {
     pub fn record(&self, operation: AppPerformanceOperation, duration: Duration, success: bool) {
         self.0.record(operation, duration, success);
