@@ -2756,6 +2756,91 @@ fn older_repair_proposal_without_typed_preview_remains_readable() {
     assert_eq!(restored, proposal);
 }
 
+fn seed_relay_repair(
+    first: &MarmotAppRuntime,
+    network: &Network,
+    id: &str,
+    source: &NostrTransportEvent,
+) {
+    *network.events.lock() = vec![source.clone()];
+    let manager = first.accounts();
+    let mut checkpoint = manager
+        .setup_records()
+        .onboarding_checkpoint(id)
+        .unwrap()
+        .unwrap();
+    checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
+    checkpoint.records[OnboardingStep::Relays.index()] = Some(source.clone());
+    manager
+        .account_setup()
+        .save_onboarding(&mut checkpoint)
+        .unwrap();
+}
+
+fn assert_removal_only_preview(preview: &OnboardingSnapshot, network: &Network) {
+    let repair = preview
+        .proposal
+        .as_ref()
+        .unwrap()
+        .relay_repair
+        .as_ref()
+        .unwrap();
+    assert_eq!(repair.mode, OnboardingRelayRepairMode::RemovalOnly);
+    assert!(network.attempts.lock().is_empty());
+}
+
+fn assert_relay_repair_across_restarts(
+    first: &MarmotAppRuntime,
+    path: &std::path::Path,
+    network: &Arc<Network>,
+    id: &str,
+    preview: &OnboardingSnapshot,
+    source: &NostrTransportEvent,
+    retained_tags: usize,
+) -> impl Future<Output = ()> {
+    crate::client::boxed(|| async move {
+        first.shutdown_and_close().await.unwrap();
+
+        let second = runtime(path, network.clone());
+        let restored = second
+            .account_setup()
+            .onboarding_snapshot(id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.proposal, preview.proposal);
+        assert!(
+            second
+                .account_setup()
+                .approve_onboarding_repair(id, preview.revision - 1)
+                .await
+                .is_err()
+        );
+        assert!(network.attempts.lock().is_empty());
+        network.zero_acks.store(true, Ordering::SeqCst);
+        second
+            .account_setup()
+            .approve_onboarding_repair(id, preview.revision)
+            .await
+            .unwrap();
+        let published = network.attempts.lock()[0].clone();
+        assert_eq!(published.content, source.content);
+        assert_eq!(published.tags, source.tags[..retained_tags]);
+        second.shutdown_and_close().await.unwrap();
+
+        let third = runtime(path, network.clone());
+        third
+            .account_setup()
+            .retry_onboarding_step(id, OnboardingStep::Relays)
+            .await
+            .unwrap();
+        {
+            let attempts = network.attempts.lock();
+            assert!(attempts.len() >= 2 && attempts.iter().all(|event| event == &published));
+        }
+        third.shutdown_and_close().await.unwrap();
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_relay_repair_restart_preserves_preview_and_retries_exact_signed_event() {
     let (directory, first, network, keys, id) = fixture().await;
@@ -2770,76 +2855,23 @@ async fn minimal_relay_repair_restart_preserves_preview_and_retries_exact_signed
         "opaque content",
         unix_now_seconds() - 1,
     );
-    *network.events.lock() = vec![source.clone()];
-    let mut checkpoint = first
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
-    checkpoint.records[OnboardingStep::Relays.index()] = Some(source.clone());
-    first
-        .accounts()
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    seed_relay_repair(&first, &network, &id, &source);
     let preview = first
         .account_setup()
         .propose_onboarding_relay_repair(&id, OnboardingStep::Relays)
         .await
         .unwrap();
-    let repair = preview
-        .proposal
-        .as_ref()
-        .unwrap()
-        .relay_repair
-        .as_ref()
-        .unwrap();
-    assert_eq!(repair.mode, OnboardingRelayRepairMode::RemovalOnly);
-    assert!(network.attempts.lock().is_empty());
-    first.shutdown_and_close().await.unwrap();
-
-    let second = runtime(directory.path(), network.clone());
-    let restored = second
-        .account_setup()
-        .onboarding_snapshot(&id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(restored.proposal, preview.proposal);
-    assert!(
-        second
-            .account_setup()
-            .approve_onboarding_repair(&id, preview.revision - 1)
-            .await
-            .is_err()
-    );
-    assert!(network.attempts.lock().is_empty());
-    network.zero_acks.store(true, Ordering::SeqCst);
-    second
-        .account_setup()
-        .approve_onboarding_repair(&id, preview.revision)
-        .await
-        .unwrap();
-    let published = network.attempts.lock()[0].clone();
-    assert_eq!(published.content, source.content);
-    assert_eq!(
-        published.tags,
-        vec![source.tags[0].clone(), source.tags[1].clone()]
-    );
-    second.shutdown_and_close().await.unwrap();
-
-    let third = runtime(directory.path(), network.clone());
-    third
-        .account_setup()
-        .retry_onboarding_step(&id, OnboardingStep::Relays)
-        .await
-        .unwrap();
-    {
-        let attempts = network.attempts.lock();
-        assert!(attempts.len() >= 2 && attempts.iter().all(|event| event == &published));
-    }
-    third.shutdown_and_close().await.unwrap();
+    assert_removal_only_preview(&preview, &network);
+    assert_relay_repair_across_restarts(
+        &first,
+        directory.path(),
+        &network,
+        &id,
+        &preview,
+        &source,
+        2,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6743,48 +6775,64 @@ async fn cancel_between_liveness_and_publish_admission_does_not_send() {
     runtime.shutdown_and_close().await.unwrap();
 }
 
+fn start_onboarding_worker(manager: &AccountManager, id: &str) -> impl Future<Output = ()> {
+    crate::client::boxed(|| async move {
+        manager
+            .app
+            .account_home()
+            .set_account_signed_out(id, false)
+            .unwrap();
+        let mut c = manager
+            .setup_records()
+            .onboarding_checkpoint(id)
+            .unwrap()
+            .unwrap();
+        c.set(
+            OnboardingStep::KeyPackage,
+            OnboardingStatus::Checking,
+            vec![],
+        );
+        manager.account_setup().save_onboarding(&mut c).unwrap();
+        manager.reconcile().await.unwrap();
+    })
+}
+
+fn drop_reconcile_during_reap(
+    manager: &AccountManager,
+    id: &str,
+) -> impl Future<Output = Arc<OnboardingTestHold>> {
+    crate::client::boxed(|| async move {
+        let mut pending = manager
+            .setup_records()
+            .onboarding_checkpoint(id)
+            .unwrap()
+            .unwrap();
+        pending.snapshot.cancellation_pending = true;
+        manager
+            .account_setup()
+            .save_onboarding(&mut pending)
+            .unwrap();
+        let hold = manager
+            .account_setup()
+            .install_onboarding_worker_reap_hold();
+        let reconcile = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.reconcile().await }
+        });
+        hold.wait_until_entered().await;
+        reconcile.abort();
+        let _ = reconcile.await;
+        hold
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dropped_reconcile_during_worker_reap_still_reaps() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    manager
-        .app
-        .account_home()
-        .set_account_signed_out(&id, false)
-        .unwrap();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    manager.reconcile().await.unwrap();
+    start_onboarding_worker(&manager, &id).await;
     assert!(manager.onboarding_worker_tracked(&id).await);
-    let mut pending = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    pending.snapshot.cancellation_pending = true;
-    manager
-        .account_setup()
-        .save_onboarding(&mut pending)
-        .unwrap();
-    let hold = manager
-        .account_setup()
-        .install_onboarding_worker_reap_hold();
-    let reconcile = tokio::spawn({
-        let manager = manager.clone();
-        async move { manager.reconcile().await }
-    });
-    hold.wait_until_entered().await;
-    reconcile.abort();
-    let _ = reconcile.await;
+    let hold = drop_reconcile_during_reap(&manager, &id).await;
     assert!(!manager.onboarding_worker_tracked(&id).await);
     assert!(
         manager
@@ -7185,23 +7233,7 @@ async fn pre_generation_checkpoints_resume_retry_and_cancel_without_replay() {
 async fn dropped_cancel_after_reaper_finishes_still_cleans_up_and_restarts() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    manager
-        .app
-        .account_home()
-        .set_account_signed_out(&id, false)
-        .unwrap();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    manager.reconcile().await.unwrap();
+    start_onboarding_worker(&manager, &id).await;
     assert!(manager.onboarding_worker_tracked(&id).await);
     let hold = manager
         .account_setup()
@@ -7278,23 +7310,7 @@ async fn dropped_cancel_after_reaper_finishes_still_cleans_up_and_restarts() {
 async fn direct_group_write_refuses_while_onboarding_reaps_the_worker() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    manager
-        .app
-        .account_home()
-        .set_account_signed_out(&id, false)
-        .unwrap();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    manager.reconcile().await.unwrap();
+    start_onboarding_worker(&manager, &id).await;
     assert!(manager.onboarding_worker_tracked(&id).await);
     let hold = manager
         .account_setup()
@@ -7341,44 +7357,9 @@ async fn direct_group_write_refuses_while_onboarding_reaps_the_worker() {
 async fn dropped_reconcile_reap_completes_with_zero_receivers_then_restarts() {
     let (_dir, runtime, _network, keys, id) = fixture().await;
     let manager = runtime.accounts();
-    manager
-        .app
-        .account_home()
-        .set_account_signed_out(&id, false)
-        .unwrap();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    manager.reconcile().await.unwrap();
+    start_onboarding_worker(&manager, &id).await;
     assert!(manager.onboarding_worker_tracked(&id).await);
-    let mut pending = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    pending.snapshot.cancellation_pending = true;
-    manager
-        .account_setup()
-        .save_onboarding(&mut pending)
-        .unwrap();
-    let hold = manager
-        .account_setup()
-        .install_onboarding_worker_reap_hold();
-    let reconcile = tokio::spawn({
-        let manager = manager.clone();
-        async move { manager.reconcile().await }
-    });
-    hold.wait_until_entered().await;
-    reconcile.abort();
-    let _ = reconcile.await;
+    let hold = drop_reconcile_during_reap(&manager, &id).await;
     assert!(!manager.onboarding_worker_tracked(&id).await);
     assert!(
         manager
@@ -7430,43 +7411,8 @@ async fn dropped_reconcile_reap_completes_with_zero_receivers_then_restarts() {
 async fn timed_out_reap_waiter_retains_completion_through_shutdown() {
     let (_dir, runtime, _network, _keys, id) = fixture().await;
     let manager = runtime.accounts();
-    manager
-        .app
-        .account_home()
-        .set_account_signed_out(&id, false)
-        .unwrap();
-    let mut c = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    c.set(
-        OnboardingStep::KeyPackage,
-        OnboardingStatus::Checking,
-        vec![],
-    );
-    manager.account_setup().save_onboarding(&mut c).unwrap();
-    manager.reconcile().await.unwrap();
-    let mut pending = manager
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    pending.snapshot.cancellation_pending = true;
-    manager
-        .account_setup()
-        .save_onboarding(&mut pending)
-        .unwrap();
-    let hold = manager
-        .account_setup()
-        .install_onboarding_worker_reap_hold();
-    let reconcile = tokio::spawn({
-        let manager = manager.clone();
-        async move { manager.reconcile().await }
-    });
-    hold.wait_until_entered().await;
-    reconcile.abort();
-    let _ = reconcile.await;
+    start_onboarding_worker(&manager, &id).await;
+    let hold = drop_reconcile_during_reap(&manager, &id).await;
     let timed_out = manager
         .account_setup()
         .await_onboarding_worker_reap_with_budget(&id, Duration::from_millis(20))
@@ -8948,20 +8894,7 @@ async fn manual_relay_edit_restart_preserves_preview_and_retries_exact_signed_ev
         "opaque content",
         unix_now_seconds() - 1,
     );
-    *network.events.lock() = vec![source.clone()];
-    let mut checkpoint = first
-        .accounts()
-        .setup_records()
-        .onboarding_checkpoint(&id)
-        .unwrap()
-        .unwrap();
-    checkpoint.set(OnboardingStep::Relays, OnboardingStatus::NeedsInput, vec![]);
-    checkpoint.records[OnboardingStep::Relays.index()] = Some(source.clone());
-    first
-        .accounts()
-        .account_setup()
-        .save_onboarding(&mut checkpoint)
-        .unwrap();
+    seed_relay_repair(&first, &network, &id, &source);
     let preview = first
         .account_setup()
         .propose_onboarding_relays(
@@ -8974,15 +8907,7 @@ async fn manual_relay_edit_restart_preserves_preview_and_retries_exact_signed_ev
         )
         .await
         .unwrap();
-    let repair = preview
-        .proposal
-        .as_ref()
-        .unwrap()
-        .relay_repair
-        .as_ref()
-        .unwrap();
-    assert_eq!(repair.mode, OnboardingRelayRepairMode::RemovalOnly);
-    assert!(network.attempts.lock().is_empty());
+    assert_removal_only_preview(&preview, &network);
     let checkpoint = first
         .accounts()
         .setup_records()
@@ -8993,45 +8918,16 @@ async fn manual_relay_edit_restart_preserves_preview_and_retries_exact_signed_ev
     let mut old_version = checkpoint.clone();
     old_version.version = 6;
     assert!(decode_onboarding_checkpoint(&serde_json::to_vec(&old_version).unwrap(), &id).is_err());
-    first.shutdown_and_close().await.unwrap();
-
-    let second = runtime(directory.path(), network.clone());
-    let restored = second
-        .account_setup()
-        .onboarding_snapshot(&id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(restored.proposal, preview.proposal);
-    assert!(
-        second
-            .account_setup()
-            .approve_onboarding_repair(&id, preview.revision - 1)
-            .await
-            .is_err()
-    );
-    assert!(network.attempts.lock().is_empty());
-    network.zero_acks.store(true, Ordering::SeqCst);
-    second
-        .account_setup()
-        .approve_onboarding_repair(&id, preview.revision)
-        .await
-        .unwrap();
-    let published = network.attempts.lock()[0].clone();
-    assert_eq!(published.content, source.content);
-    assert_eq!(published.tags, source.tags[..4].to_vec());
-    second.shutdown_and_close().await.unwrap();
-
-    let third = runtime(directory.path(), network.clone());
-    third
-        .account_setup()
-        .retry_onboarding_step(&id, OnboardingStep::Relays)
-        .await
-        .unwrap();
-    {
-        let attempts = network.attempts.lock();
-        assert!(attempts.len() >= 2 && attempts.iter().all(|event| event == &published));
-    }
-    third.shutdown_and_close().await.unwrap();
+    assert_relay_repair_across_restarts(
+        &first,
+        directory.path(),
+        &network,
+        &id,
+        &preview,
+        &source,
+        4,
+    )
+    .await;
 }
 
 #[test]

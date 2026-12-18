@@ -5347,6 +5347,46 @@ async fn locally_queued_send_restart_body() {
     );
 }
 
+fn scripted_push_v1_app(root: &std::path::Path) -> (MarmotApp, Arc<ScriptedPushRelayClient>) {
+    AccountHome::open(root).create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = push_v1_app(root).with_test_relay_client(relay.clone());
+    (app, relay)
+}
+
+fn two_group_push_client(app: &MarmotApp) -> impl Future<Output = AppClient> {
+    crate::client::boxed(|| async move {
+        let mut client = app.client("alice").await.unwrap();
+        for name in ["alpha", "beta"] {
+            client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+        }
+        app.set_native_push_enabled("alice", true).unwrap();
+        client
+    })
+}
+
+fn enable_push_with_group(runtime: &MarmotAppRuntime) -> impl Future<Output = GroupId> {
+    crate::client::boxed(|| async move {
+        runtime.reconcile_accounts().await.unwrap();
+        let group_id = runtime
+            .create_group("alice", "alpha", &[], None)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        runtime
+            .set_native_push_enabled("alice", true)
+            .await
+            .unwrap();
+        group_id
+    })
+}
+
 async fn disable_native_push_removal_body() {
     use futures::FutureExt as _;
 
@@ -5358,17 +5398,7 @@ async fn disable_native_push_removal_body() {
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    enable_push_with_group(&runtime).await;
     runtime
         .upsert_push_registration(
             "alice",
@@ -5435,25 +5465,8 @@ async fn disable_native_push_removal_body() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_registration_update_retry_survives_failure_partial_success_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    client
-        .create_group("alpha", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    client
-        .create_group("beta", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_native_push_enabled("alice", true).unwrap();
+    let (app, relay) = scripted_push_v1_app(dir.path());
+    let mut client = two_group_push_client(&app).await;
     let server_pubkey_hex = nostr::prelude::Keys::generate().public_key().to_hex();
     app.upsert_push_registration(
         "alice",
@@ -5511,25 +5524,8 @@ async fn push_registration_update_retry_survives_failure_partial_success_and_res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_push_registration_preserves_completed_gossip_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
-    let mut client = app.client("alice").await.unwrap();
-    client
-        .create_group("alpha", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    client
-        .create_group("beta", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    app.set_native_push_enabled("alice", true).unwrap();
+    let (app, relay) = scripted_push_v1_app(dir.path());
+    let mut client = two_group_push_client(&app).await;
     let server = nostr::prelude::Keys::generate().public_key().to_hex();
     let first = client
         .upsert_and_share_push_registration(PushPlatform::Fcm, "opaque-token", &server, None)
@@ -5620,23 +5616,9 @@ fn push_registration_idle_retry_drains_without_an_unrelated_lifecycle_event() {
 
 async fn push_registration_idle_retry_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
-    runtime.reconcile_accounts().await.unwrap();
-    runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    enable_push_with_group(&runtime).await;
 
     relay.script([false]);
     let result = runtime
@@ -5683,23 +5665,9 @@ fn push_registration_local_projection_advances_only_after_publish() {
 
 async fn push_registration_local_projection_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
-    runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    let group_id = enable_push_with_group(&runtime).await;
 
     relay.block_next_publish();
     let runtime_for_upsert = runtime.clone();
@@ -5747,23 +5715,9 @@ fn local_group_wipe_keeps_and_drains_durable_push_removal() {
 
 async fn local_group_wipe_push_removal_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = Arc::new(MarmotAppRuntime::new(app.clone()));
-    runtime.reconcile_accounts().await.unwrap();
-    let group_id = runtime
-        .create_group("alice", "alpha", &[], None)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    runtime
-        .set_native_push_enabled("alice", true)
-        .await
-        .unwrap();
+    let group_id = enable_push_with_group(&runtime).await;
     runtime
         .upsert_push_registration(
             "alice",
@@ -6307,11 +6261,7 @@ fn push_registration_removal_retry_survives_clear_and_restart() {
 
 async fn push_registration_removal_retry_body() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = push_v1_app(dir.path()).with_test_relay_client(relay.clone());
+    let (app, relay) = scripted_push_v1_app(dir.path());
     let runtime = MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     // The scripted failures below belong to removal, not startup publishes.
@@ -12036,6 +11986,9 @@ fn nip65_setter_round_trip_preserves_existing_roles() {
     );
 }
 
+#[path = "../tests/support/external_account_signer.rs"]
+mod external_account_signer;
+
 #[derive(Clone, Debug)]
 struct TestExternalAccountSigner {
     keys: nostr::prelude::Keys,
@@ -12061,9 +12014,10 @@ impl TestExternalAccountSigner {
         }
     }
 
-    fn record_call(&self) {
+    fn signing_keys(&self) -> &Keys {
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        &self.keys
     }
 
     #[cfg(feature = "test-policy-overrides")]
@@ -12077,29 +12031,8 @@ impl TestExternalAccountSigner {
         *self.held_pairing_answer.lock().unwrap() = Some(hold.clone());
         hold
     }
-}
 
-impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
-    fn get_public_key(
-        &self,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::get_public_key(&self.keys)
-    }
-    fn sign_event(
-        &self,
-        unsigned: nostr::prelude::UnsignedEvent,
-    ) -> transport_nostr_peeler::SignerFuture<
-        '_,
-        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::sign_event(&self.keys, unsigned)
-    }
-    fn nip04_encrypt<'a>(
+    fn encrypt_nip44<'a>(
         &'a self,
         public_key: &'a nostr::prelude::PublicKey,
         content: &'a str,
@@ -12107,29 +12040,7 @@ impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
         'a,
         Result<String, transport_nostr_peeler::MarmotSignerError>,
     > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
-    }
-    fn nip04_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
-    }
-    fn nip44_encrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        content: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
+        let keys = self.signing_keys();
         #[cfg(feature = "test-policy-overrides")]
         {
             let mut held = self.held_pairing_answer.lock().unwrap();
@@ -12141,57 +12052,13 @@ impl transport_nostr_peeler::MarmotNostrSigner for TestExternalAccountSigner {
                     hold.entered.notify_one();
                     hold.release.notified().await;
                     transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(
-                        &self.keys, public_key, content,
+                        keys, public_key, content,
                     )
                     .await
                 });
             }
         }
-        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
-    }
-    fn nip44_decrypt<'a>(
-        &'a self,
-        public_key: &'a nostr::prelude::PublicKey,
-        payload: &'a str,
-    ) -> transport_nostr_peeler::SignerFuture<
-        'a,
-        Result<String, transport_nostr_peeler::MarmotSignerError>,
-    > {
-        self.record_call();
-        transport_nostr_peeler::MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for TestExternalAccountSigner {
-    fn sign_account_identity_proof(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
-    ) -> Result<[u8; 64], String> {
-        self.record_call();
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
-    }
-}
-
-impl cgka_engine::account_identity_proof::AccountIdentityProofV3ClassicalSigner
-    for TestExternalAccountSigner
-{
-    fn sign_account_identity_proof_v3(
-        &self,
-        request: &cgka_engine::account_identity_proof::AccountIdentityProofV3Request,
-    ) -> Result<[u8; 64], String> {
-        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
-            return Err("request account identity does not match test signer".into());
-        }
-        let event = request
-            .proof_event()
-            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
-        request.signature_from_signed_event(event)
+        transport_nostr_peeler::MarmotNostrSigner::nip44_encrypt(keys, public_key, content)
     }
 }
 
@@ -21629,6 +21496,28 @@ fn audit_rows_of_kind(app: &MarmotApp, kind: &str) -> usize {
         .count()
 }
 
+fn recovery_arm_fixture(
+    root: &std::path::Path,
+    relay_url: &str,
+    group_name: &str,
+) -> impl Future<Output = (MarmotApp, AppClient, GroupId)> {
+    crate::client::boxed(|| async move {
+        AccountHome::open(root).create_account("alice").unwrap();
+        let app = MarmotApp::with_relay(root, relay_url)
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        app.set_audit_log_settings(AuditLogSettings { enabled: true })
+            .unwrap();
+        let mut client = app.client("alice").await.unwrap();
+        let group_id = client
+            .create_group(group_name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (app, client, group_id)
+    })
+}
+
 /// A resource refusal carried by a drained-effects pass must arm epoch-gap
 /// recovery even when that same pass's publish check fails it.
 ///
@@ -21641,45 +21530,11 @@ fn audit_rows_of_kind(app: &MarmotApp, kind: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_in_the_session_event_drain_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://drain-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("drain arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://drain-arm.example", "drain arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
-    // One drained batch that carries both a resource refusal for the live group
-    // and a hard publish failure (its pending commit rolled back).
-    let mut effects = marmot_session::AccountDeviceEffects::default();
-    effects.events.push(
-        cgka_traits::engine::GroupEvent::TransportObjectResourceRefused {
-            group_id: group_id.clone(),
-            message_id: cgka_traits::MessageId::new(vec![0xab; 32]),
-            resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
-        },
-    );
-    effects.failures.push(marmot_session::PublishFailure {
-        oversized: None,
-        no_usable_relay: false,
-        message_id: cgka_traits::MessageId::new(vec![0xab; 32]),
-        reason: "injected publish failure".to_owned(),
-    });
-    effects
-        .pending
-        .push(marmot_session::PendingResolution::RolledBack {
-            pending: cgka_traits::engine_state::PendingStateRef::new(7),
-        });
-
+    let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
     let result = client.observe_drained_session_events(&effects).await;
 
     assert!(
@@ -21736,21 +21591,12 @@ fn a_refusal_riding_a_rolled_back_publish(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_after_scheduled_convergence_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://advance-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("advance arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) = recovery_arm_fixture(
+        dir.path(),
+        "wss://advance-arm.example",
+        "advance arm ordering",
+    )
+    .await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -22395,21 +22241,8 @@ async fn accepted_projection_retries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_during_a_convergence_retry_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://retry-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("retry arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://retry-arm.example", "retry arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -22473,21 +22306,8 @@ fn a_refusal_riding_a_confirmed_but_partial_publish(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_failure_on_the_send_path_still_arms_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("send arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) =
+        recovery_arm_fixture(dir.path(), "wss://send-arm.example", "send arm ordering").await;
     assert_eq!(audit_rows_of_kind(&app, "epoch_stall_backfill_armed"), 0);
 
     let effects = a_refusal_riding_a_rolled_back_publish(&group_id);
@@ -22516,21 +22336,12 @@ async fn a_publish_failure_on_the_send_path_still_arms_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_confirmed_but_partial_send_publish_still_passes_the_arming_gate() {
     let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), "wss://send-soft-arm.example")
-        .with_test_relay_client(relay.clone());
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let mut client = app.client("alice").await.unwrap();
-    let group_id = client
-        .create_group("send soft arm ordering", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (app, mut client, group_id) = recovery_arm_fixture(
+        dir.path(),
+        "wss://send-soft-arm.example",
+        "send soft arm ordering",
+    )
+    .await;
 
     let effects = a_refusal_riding_a_confirmed_but_partial_publish(&group_id);
     let result = client
