@@ -64,10 +64,7 @@ fs-private.workspace = true
 futures.workspace = true
 transport-nostr-peeler.workspace = true
 openmls.workspace = true
-openmls_basic_credential.workspace = true
-openmls_rust_crypto.workspace = true
 openmls_traits.workspace = true
-tls_codec.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
@@ -86,6 +83,8 @@ tempfile.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+openmls_basic_credential.workspace = true
+tls_codec.workspace = true
 # Recovery scorecards sample app metrics in-process and from Cargo's test binaries.
 marmot-app = { workspace = true, features = ["app-performance-telemetry"] }
 tokio = { workspace = true, features = ["test-util"] }
