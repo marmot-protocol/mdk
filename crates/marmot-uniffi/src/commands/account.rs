@@ -255,6 +255,55 @@ impl Marmot {
         })
     }
 
+    /// Log in with an identity supplied as a NIP-49 `ncryptsec` backup plus
+    /// passphrase: the encrypted counterpart of `login` with an nsec.
+    ///
+    /// An ambiguous partial setup reports `AccountSetupRecoveryRequired`, which
+    /// the caller handles with `login_recovering_incomplete_setup_encrypted`.
+    /// `inbox_relays` (default empty) sets the kind-10050 inbox list separately;
+    /// empty declares `default_relays` in both lists.
+    ///
+    /// It keeps running when the call is cancelled, so an interrupted setup
+    /// still completes or rolls back.
+    #[uniffi::method(default(inbox_relays = []))]
+    #[marmot_uniffi_macros::survives_cancellation]
+    pub async fn login_encrypted(
+        &self,
+        ncryptsec: String,
+        passphrase: String,
+        default_relays: Vec<String>,
+        bootstrap_relays: Vec<String>,
+        inbox_relays: Vec<String>,
+    ) -> Result<AccountSummaryFfi, MarmotKitError> {
+        let request = AccountSetupRequest {
+            identity: None,
+            import_nsec: None,
+            default_relays: endpoints(&default_relays),
+            bootstrap_relays: endpoints(&bootstrap_relays),
+            inbox_relays: endpoints(&inbox_relays),
+            discovery_relays: self.app.discovery_indexer_relays(),
+            publish_missing_relay_lists: true,
+            publish_initial_key_package: true,
+        };
+        let result = self
+            .runtime
+            .login_encrypted(
+                Zeroizing::new(ncryptsec),
+                Zeroizing::new(passphrase),
+                request,
+            )
+            .await?;
+        Ok(AccountSummaryFfi {
+            label: result.account.label,
+            account_id_hex: result.account.account_id_hex,
+            local_signing: result.account.local_signing,
+            external_signing: result.account.external_signing,
+            signed_out: result.account.signed_out,
+            running: true,
+            unlinked: result.account.unlinked,
+        })
+    }
+
     /// Remove only the legacy ambiguous partial-account shape so a subsequent
     /// `login` with the same nsec can recreate it. The acknowledgement is
     /// required because old local state cannot prove that no KeyPackage was
@@ -309,6 +358,50 @@ impl Marmot {
         let result = self
             .runtime
             .recover_incomplete_account_setup(request, acknowledge_possible_key_package_orphan)
+            .await?;
+        Ok(AccountSummaryFfi {
+            label: result.account.label,
+            account_id_hex: result.account.account_id_hex,
+            local_signing: result.account.local_signing,
+            external_signing: result.account.external_signing,
+            signed_out: result.account.signed_out,
+            running: true,
+            unlinked: result.account.unlinked,
+        })
+    }
+
+    /// [`Self::login_recovering_incomplete_setup`] for an identity supplied as
+    /// a NIP-49 `ncryptsec` backup plus passphrase. Decryption runs off the
+    /// async executor; a weak backup leaves the account at key security 0x00.
+    #[uniffi::method(default(inbox_relays = []))]
+    #[marmot_uniffi_macros::survives_cancellation]
+    pub async fn login_recovering_incomplete_setup_encrypted(
+        &self,
+        ncryptsec: String,
+        passphrase: String,
+        default_relays: Vec<String>,
+        bootstrap_relays: Vec<String>,
+        acknowledge_possible_key_package_orphan: bool,
+        inbox_relays: Vec<String>,
+    ) -> Result<AccountSummaryFfi, MarmotKitError> {
+        let request = AccountSetupRequest {
+            identity: None,
+            import_nsec: None,
+            default_relays: endpoints(&default_relays),
+            bootstrap_relays: endpoints(&bootstrap_relays),
+            inbox_relays: endpoints(&inbox_relays),
+            discovery_relays: self.app.discovery_indexer_relays(),
+            publish_missing_relay_lists: true,
+            publish_initial_key_package: true,
+        };
+        let result = self
+            .runtime
+            .recover_incomplete_account_setup_encrypted(
+                Zeroizing::new(ncryptsec),
+                Zeroizing::new(passphrase),
+                request,
+                acknowledge_possible_key_package_orphan,
+            )
             .await?;
         Ok(AccountSummaryFfi {
             label: result.account.label,

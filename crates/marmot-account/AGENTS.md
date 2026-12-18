@@ -5,7 +5,7 @@ Agent-facing map for the Marmot account identity crate.
 ## Scope
 
 Owns account identity, files and secrets: account home layout, local account records, setup journals, signing-key
-storage and NIP-49 export. For the human overview see [`README.md`](README.md).
+storage and NIP-49 export/import. For the human overview see [`README.md`](README.md).
 
 It must not own MLS state, sessions, transport, publish work, or anything else that needs a protocol crate; the
 account-device runtime is `marmot-session`'s. It must not own UI projection, notifications, or relay-list discovery.
@@ -17,7 +17,8 @@ account-device runtime is `marmot-session`'s. It must not own UI projection, not
 
 - `error.rs` — the `AccountHomeError` enum and the `AccountHomeResult` alias.
 - `home.rs` — `AccountHome` and `AccountSummary`; owns the account-record layout and signing-key lifecycle.
-- `nip49_export.rs` — NIP-49 `ncryptsec` export policy (fixed scrypt cost, non-empty passphrase, key-security byte);
+- `nip49_export.rs` — NIP-49 `ncryptsec` export/import policy (fixed export scrypt cost, import bounded by the
+  upstream `MAX_LOG_N` before key derivation, non-empty passphrase, key-security byte);
   crypto is delegated to the upstream `nostr` crate. Do not hand-roll NIP-49 here.
 - `secret_store.rs` — `AccountSecretStore` trait with `LocalFileSecretStore` and `KeychainSecretStore`.
 - `keyring.rs` — platform keyring entry construction, iOS service versioning and secret writes, store init (per-OS

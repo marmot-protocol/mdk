@@ -211,24 +211,24 @@ pub enum MarmotKitError {
         "the group's epoch is unsettled, so media encrypted at epoch {source_epoch} cannot be sent yet; sync and send again"
     )]
     MediaReferenceEpochUnsettled { source_epoch: u64 },
-    /// An encrypted-media `imeta` reference failed MDK's shared strict parser
-    /// (mdk#1787): `parse_media_imeta_tag` on an inbound tag, or a host-built
-    /// reference passed to build/send/upload/download whose fields are
-    /// structurally invalid. `kind` is the stable category the timeline's
-    /// `Rejected` outcomes also report, so explicit parsing and projection
-    /// agree without string matching; `details` is privacy-safe presentation
-    /// text. Attachment-local: never a reason to hide the carrying message.
+    // An encrypted-media `imeta` reference failed MDK's shared strict parser
+    // (mdk#1787): `parse_media_imeta_tag` on an inbound tag, or a host-built
+    // reference passed to build/send/upload/download whose fields are
+    // structurally invalid. `kind` is the stable category the timeline's
+    // `Rejected` outcomes also report, so explicit parsing and projection
+    // agree without string matching; `details` is privacy-safe presentation
+    // text. Attachment-local: never a reason to hide the carrying message.
     #[error("invalid media attachment [{kind}]: {details}")]
     MediaAttachmentRejected {
         kind: crate::conversions::MediaAttachmentRejectionKindFfi,
         details: String,
     },
-    /// The reference is valid but has no locator this client may fetch under
-    /// the group's current `allowed_locator_kinds` or its own host-safety
-    /// policy; nothing was dialed. Not retryable until the policy, the client,
-    /// or the sender's locators change. Distinct from
-    /// [`MarmotKitError::MediaAttachmentRejected`] (the reference is fine) and
-    /// [`MarmotKitError::MediaDownloadFailed`] (a fetch was attempted).
+    // The reference is valid but has no locator this client may fetch under
+    // the group's current `allowed_locator_kinds` or its own host-safety
+    // policy; nothing was dialed. Not retryable until the policy, the client,
+    // or the sender's locators change. Distinct from
+    // [`MarmotKitError::MediaAttachmentRejected`] (the reference is fine) and
+    // [`MarmotKitError::MediaDownloadFailed`] (a fetch was attempted).
     #[error("media is unfetchable under the current locator policy: {details}")]
     MediaUnfetchable { details: String },
     /// Fetching, verifying, or decrypting the blob failed after a fetchable
@@ -417,26 +417,26 @@ pub enum MarmotKitError {
     // is locked" to tell a transient condition from a fatal one.
     #[error("storage busy: {details}")]
     StorageBusy { details: String },
-    /// The store has been closed by [`Marmot::shutdown_and_close`][crate::Marmot::shutdown_and_close]
-    /// and this call reached a database that is no longer open: work still in
-    /// flight when the host closed its store. Report it as a shutdown, not a
-    /// storage failure. Never retryable: the handle is spent; construct a new
-    /// `Marmot` when the app resumes.
+    // The store has been closed by [`Marmot::shutdown_and_close`][crate::Marmot::shutdown_and_close]
+    // and this call reached a database that is no longer open: work still in
+    // flight when the host closed its store. Report it as a shutdown, not a
+    // storage failure. Never retryable: the handle is spent; construct a new
+    // `Marmot` when the app resumes.
     #[error("storage closed: {details}")]
     StorageClosed { details: String },
-    /// The device has no room for this operation: free space would fall
-    /// below the configured disk reserve, or the volume or database is full.
-    /// A send refuses an attachment its disk cannot stage, before anything
-    /// is uploaded or published (mdk#2314). Typed so hosts can tell the user
-    /// to free space instead of reporting a generic failure; retry once
-    /// space is available.
+    // The device has no room for this operation: free space would fall
+    // below the configured disk reserve, or the volume or database is full.
+    // A send refuses an attachment its disk cannot stage, before anything
+    // is uploaded or published (mdk#2314). Typed so hosts can tell the user
+    // to free space instead of reporting a generic failure; retry once
+    // space is available.
     #[error("storage full: {details}")]
     StorageFull { details: String },
-    /// The account exists but its raw private key could not be located in the
-    /// keystore — e.g. a public-only / watch-only account, or a secret that was
-    /// never loaded. Distinct, typed variant (#543) so a key-backup surface can
-    /// tell "this account has no exportable key" apart from a generic runtime
-    /// failure without string-parsing.
+    // The account exists but its raw private key could not be located in the
+    // keystore — e.g. a public-only / watch-only account, or a secret that was
+    // never loaded. Distinct, typed variant (#543) so a key-backup surface can
+    // tell "this account has no exportable key" apart from a generic runtime
+    // failure without string-parsing.
     #[error("account secret not found: {details}")]
     SecretNotFound { details: String },
     /// The platform secret store / keychain is locked, uninitialized, or
@@ -454,6 +454,16 @@ pub enum MarmotKitError {
     /// library/error classification text, never passphrase or key material.
     #[error("encrypted secret-key export failed: {details}")]
     EncryptionFailed { details: String },
+    // Plain comment (see `EmojiSetChanged`): not a parseable NIP-49
+    // `ncryptsec`. Never carries the input or key material.
+    #[error("invalid encrypted secret key")]
+    InvalidEncryptedSecret,
+    // Wrong passphrase and tampered ciphertext are indistinguishable.
+    #[error("wrong passphrase")]
+    WrongPassphrase,
+    // scrypt cost above the runtime's memory budget; refused before deriving.
+    #[error("unsupported encryption cost: {log_n}")]
+    UnsupportedEncryptionCost { log_n: u8 },
     /// A filesystem IO error while reading the key, appending the reveal audit
     /// entry, or persisting the NIP-49 key-security byte. Typed variant (#543)
     /// so a key-backup surface can distinguish disk failures from arbitrary
@@ -479,21 +489,21 @@ pub enum MarmotKitError {
     /// retry without treating the account as broken.
     #[error("external signer request was rejected or cancelled")]
     ExternalSignerRejected,
-    /// The group's outbound queue is full
-    /// (`MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP`), so this message was **not**
-    /// accepted and its optimistic local row is already retracted. Say the
-    /// group is stuck. Do not retry on a timer: what it waits on (a stalled
-    /// publication, unsettled convergence input, an inactive transport) clears
-    /// on its own. Prompt the user to resend once the group is sending again.
+    // The group's outbound queue is full
+    // (`MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP`), so this message was **not**
+    // accepted and its optimistic local row is already retracted. Say the
+    // group is stuck. Do not retry on a timer: what it waits on (a stalled
+    // publication, unsettled convergence input, an inactive transport) clears
+    // on its own. Prompt the user to resend once the group is sending again.
     #[error("group {group_id_hex} has too many messages waiting to be sent")]
     GroupSendQueueFull { group_id_hex: String },
-    /// The group is halted and cannot send until another member re-admits this
-    /// device with a replacement Welcome. Messages accepted before the halt are
-    /// still held and publish once the repair lands; only this new send was
-    /// refused. Typed rather than the untyped [`MarmotKitError::Runtime`] bucket
-    /// so the host can tell the user the conversation needs re-joining instead of
-    /// surfacing opaque error text (mdk#1177). Not worth an automatic retry: the
-    /// repair arrives on a remote member's schedule.
+    // The group is halted and cannot send until another member re-admits this
+    // device with a replacement Welcome. Messages accepted before the halt are
+    // still held and publish once the repair lands; only this new send was
+    // refused. Typed rather than the untyped [`MarmotKitError::Runtime`] bucket
+    // so the host can tell the user the conversation needs re-joining instead of
+    // surfacing opaque error text (mdk#1177). Not worth an automatic retry: the
+    // repair arrives on a remote member's schedule.
     #[error("group {group_id_hex} is unrecoverable and needs to be re-joined before sending")]
     GroupUnrecoverableRepairRequired { group_id_hex: String },
     #[error("invalid sticker data: {details}")]
@@ -711,6 +721,13 @@ impl From<&AppError> for MarmotKitError {
                 details: err.to_string(),
             },
             AppError::AccountHome(AccountHomeError::EmptyPassphrase) => Self::EmptyPassphrase,
+            AppError::AccountHome(AccountHomeError::InvalidEncryptedSecret) => {
+                Self::InvalidEncryptedSecret
+            }
+            AppError::AccountHome(AccountHomeError::WrongPassphrase) => Self::WrongPassphrase,
+            AppError::AccountHome(AccountHomeError::UnsupportedEncryptionCost(log_n)) => {
+                Self::UnsupportedEncryptionCost { log_n: *log_n }
+            }
             AppError::AccountHome(AccountHomeError::EncryptedSecretExport(details)) => {
                 Self::EncryptionFailed {
                     details: details.clone(),
@@ -1080,6 +1097,23 @@ mod tests {
     use cgka_traits::storage::StorageError;
     use marmot_account::AccountHomeError;
     use marmot_app::{AccountError, AppError};
+
+    #[test]
+    fn encrypted_secret_import_errors_stay_typed() {
+        let convert = |error| MarmotKitError::from(AppError::AccountHome(error));
+        assert!(matches!(
+            convert(AccountHomeError::InvalidEncryptedSecret),
+            MarmotKitError::InvalidEncryptedSecret
+        ));
+        assert!(matches!(
+            convert(AccountHomeError::WrongPassphrase),
+            MarmotKitError::WrongPassphrase
+        ));
+        assert!(matches!(
+            convert(AccountHomeError::UnsupportedEncryptionCost(21)),
+            MarmotKitError::UnsupportedEncryptionCost { log_n: 21 }
+        ));
+    }
 
     #[test]
     fn incompatible_recipient_key_package_stays_typed() {

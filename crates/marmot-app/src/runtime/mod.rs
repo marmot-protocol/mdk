@@ -17,7 +17,7 @@ use cgka_traits::{GroupId, MemberId, SecretBytes, TransportAdapterError, Transpo
 use futures::stream::{FuturesUnordered, StreamExt};
 use marmot_account::{
     AccountHome, AccountHomeError, AccountSetupKind, AccountSetupPhase, AccountSummary,
-    ExternalSetupOrigin, Nip46Removal,
+    DecryptedNcryptsec, ExternalSetupOrigin, Nip46Removal,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
@@ -7466,6 +7466,133 @@ impl MarmotAppRuntime {
         self.accounts.create_or_import_account(request).await
     }
 
+    /// Recovery for an identity supplied as a NIP-49 `ncryptsec` backup.
+    ///
+    /// Decryption runs off the async executor. The decrypted backup is carried
+    /// down to the setup import, which records a weak (0x00) backup's key
+    /// security atomically with the account; nothing is marked before the
+    /// pre-recovery directory reset, which would delete the mark.
+    ///
+    /// The identity in `request` is validated against the decrypted key first,
+    /// and the consent-gated reset still runs. A state that has nothing left to
+    /// reset resumes straight into the import: one already reset, a surviving
+    /// setup journal, an older account whose durable pending KeyPackage the
+    /// import adopts, or an account an earlier attempt rolled back. KeyPackage
+    /// data the import cannot adopt (no pending replacement) keeps returning
+    /// [`AppError::AccountSetupKeyPackageRecoveryAvailable`], as the plaintext
+    /// twin does, with nothing changed.
+    pub async fn recover_incomplete_account_setup_encrypted(
+        &self,
+        ncryptsec: Zeroizing<String>,
+        passphrase: Zeroizing<String>,
+        request: AccountSetupRequest,
+        acknowledge_possible_key_package_orphan: bool,
+    ) -> Result<AccountSetupResult, AppError> {
+        let backup = onboarding::decrypt_account_backup(ncryptsec, passphrase).await?;
+        let request = AccountSetupRequest {
+            // The legacy partial-shape check and the reset still read an nsec;
+            // only the import is replaced by the decrypted backup.
+            import_nsec: Some(backup.secret_nsec()),
+            ..request
+        };
+        // The same identity check the import runs later, before the reset can
+        // remove anything: `identity` naming another key is a caller mistake.
+        validate_account_setup_request(&request, AccountSetupOperation::CreateOrImport)?;
+        // An import with neither relay list can only end in
+        // `MissingDefaultRelays`, which it reports after the reset has already
+        // removed the account directory. Refuse that input first, with the same
+        // condition `setup_relay_lists_for_account` applies to an import; a
+        // bootstrap list alone is enough.
+        if request.default_relays.is_empty() && request.bootstrap_relays.is_empty() {
+            return Err(AppError::MissingDefaultRelays);
+        }
+        let Some(nsec) = request.import_nsec.as_deref() else {
+            return Err(AppError::UnexpectedPrivateKey);
+        };
+        // The reset's consent check runs first and stays mandatory. These
+        // results mean "resume, nothing left to reset", exactly as `login` with
+        // an nsec resumes them, so keep going to the backup-aware import:
+        // - done already: the reset ran on an earlier attempt;
+        // - RetryRequired: the setup journal survives (for example a retry after
+        //   the KeyPackage publish failed);
+        // - KeyPackageRecoveryAvailable: an older account kept a durable pending
+        //   KeyPackage but has no journal, and the import adopts that package
+        //   instead of publishing a replacement (KeyPackage data it cannot adopt
+        //   keeps returning this error, see below);
+        // - UnknownAccount: an earlier attempt rolled the account back, so there
+        //   is nothing to reset.
+        // None of them mutates anything before they are returned. Everything
+        // else — the consent refusal, ResetNotApplicable, an identity mismatch —
+        // still stops here.
+        let reset = self
+            .accounts
+            .reset_incomplete_account_setup(nsec, acknowledge_possible_key_package_orphan)
+            .await;
+        // Only a durable pending replacement is adoptable by the import, so a
+        // swallowed "recovery available" refusal resumes only when that exact
+        // replacement exists for this account. A bare record file, stored
+        // lifecycle data without one, or a signed-out account keeps the refusal
+        // with nothing changed, exactly as the plaintext path returns it.
+        let mut recovery_available = false;
+        match reset {
+            Ok(())
+            | Err(AppError::AccountSetupRetryRequired)
+            | Err(AppError::AccountHome(AccountHomeError::UnknownAccount(_))) => {}
+            Err(AppError::AccountSetupKeyPackageRecoveryAvailable) => {
+                if !self
+                    .accounts
+                    .encrypted_recovery_adopts_pending_key_package(nsec)
+                    .await?
+                {
+                    return Err(AppError::AccountSetupKeyPackageRecoveryAvailable);
+                }
+                recovery_available = true;
+            }
+            Err(error) => return Err(error),
+        }
+        let import = self
+            .accounts
+            .create_or_import_account_as(request, GeneratedIdentity::ResumeOrCreate, Some(&backup))
+            .await;
+        if recovery_available
+            && matches!(
+                import.as_ref(),
+                Err(AppError::AccountHome(AccountHomeError::AccountExists(_)))
+            )
+        {
+            return Err(AppError::AccountSetupKeyPackageRecoveryAvailable);
+        }
+        import
+    }
+
+    /// Log in with an identity supplied as a NIP-49 `ncryptsec` backup.
+    ///
+    /// The encrypted twin of [`Self::login`] with an nsec: it decrypts off the
+    /// async executor and then runs the same create-or-import path, so a weak
+    /// (0x00) backup's key security is recorded atomically with the import.
+    /// A requested `identity` must name the backup's key (or be absent), checked
+    /// before anything is created. Recovery stays a separate call
+    /// ([`Self::recover_incomplete_account_setup_encrypted`]) because it must
+    /// reset an ambiguous partial setup first; this call reports
+    /// [`AppError::AccountSetupRecoveryRequired`] instead of resetting anything.
+    pub async fn login_encrypted(
+        &self,
+        ncryptsec: Zeroizing<String>,
+        passphrase: Zeroizing<String>,
+        mut request: AccountSetupRequest,
+    ) -> Result<AccountSetupResult, AppError> {
+        let backup = onboarding::decrypt_account_backup(ncryptsec, passphrase).await?;
+        request.import_nsec = Some(backup.secret_nsec());
+        // The same identity check the recovery path runs: a caller naming
+        // another key gets `IdentityKeyMismatch` and nothing is created. The
+        // backup is the credential, so `identity` is cleared afterwards.
+        validate_account_setup_request(&request, AccountSetupOperation::CreateOrImport)?;
+        request.identity = None;
+        self.accounts
+            .create_or_import_account_as(request, GeneratedIdentity::ResumeOrCreate, Some(&backup))
+            .await
+    }
+
     /// Wait until in-flight create/invite Welcome fanout has finished on every
     /// managed worker, while the relay plane is still live.
     pub async fn drain_in_flight_work(&self) -> Result<(), AppError> {
@@ -9542,7 +9669,7 @@ impl AccountManager {
         &self,
         request: AccountSetupRequest,
     ) -> Result<AccountSetupResult, AppError> {
-        self.create_or_import_account_as(request, GeneratedIdentity::ResumeOrCreate)
+        self.create_or_import_account_as(request, GeneratedIdentity::ResumeOrCreate, None)
             .await
     }
 
@@ -9555,7 +9682,7 @@ impl AccountManager {
         account_id_hex: &'a str,
         request: AccountSetupRequest,
     ) -> impl Future<Output = Result<AccountSetupResult, AppError>> + Send + 'a {
-        self.create_or_import_account_as(request, GeneratedIdentity::Continue(account_id_hex))
+        self.create_or_import_account_as(request, GeneratedIdentity::Continue(account_id_hex), None)
     }
 
     /// `account_id_hex` while its generated setup is still pending and may
@@ -9583,10 +9710,14 @@ impl AccountManager {
             .map(|_| account))
     }
 
+    /// `backup` is the decrypted NIP-49 secret behind `request.import_nsec`, when
+    /// the host signed in with one: it replaces the import call so a weak
+    /// backup's 0x00 key security is recorded atomically with the account.
     async fn create_or_import_account_as(
         &self,
         request: AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
+        backup: Option<&DecryptedNcryptsec>,
     ) -> Result<AccountSetupResult, AppError> {
         let observed = self.shared.observer.product().observed(
             crate::ProductFamily::Account,
@@ -9607,10 +9738,23 @@ impl AccountManager {
                 let creates_new_private_key =
                     request.identity.is_none() && request.import_nsec.is_none();
                 let directory_bootstrap_relays = directory_bootstrap_relays_for_setup(&request);
-                if let Some(nsec) = request.import_nsec.as_deref()
-                    && self.legacy_incomplete_account_for_import(nsec)?
-                {
-                    return Err(AppError::AccountSetupRecoveryRequired);
+                if let Some(nsec) = request.import_nsec.as_deref() {
+                    // The check opens the account database and may adopt a
+                    // pending KeyPackage into the setup journal. A removal that
+                    // has evicted the caches but not yet renamed the account
+                    // directory must not have its deleted handle cached again,
+                    // so hold `worker_transactions` from resolving the account
+                    // through adoption and the journal write (mdk#3801).
+                    let requires_recovery = {
+                        let _worker_transaction = self.worker_transactions.lock().await;
+                        // The wait can span a shutdown; stop before the check
+                        // can write recovery state.
+                        self.shared.lifecycle().ensure_running()?;
+                        self.legacy_incomplete_account_for_import(nsec)?
+                    };
+                    if requires_recovery {
+                        return Err(AppError::AccountSetupRecoveryRequired);
+                    }
                 }
                 let identity_key: Option<&str> = request
                     .import_nsec
@@ -9633,11 +9777,24 @@ impl AccountManager {
                         Err(error) => return Err(error.into()),
                     }
                     match self.signed_out_account_for_identity(identity)? {
-                        Some(account) => account,
-                        None => self.create_nostr_account_from_setup(&request, generated)?,
+                        Some(account) => {
+                            // Reactivation imports nothing, so a weak backup's
+                            // 0x00 must be lowered here; the account is durable.
+                            if let Some(backup) = backup
+                                && backup.key_handled_insecurely()
+                            {
+                                self.app
+                                    .account_home()
+                                    .mark_key_handled_insecurely(&account.label)?;
+                            }
+                            account
+                        }
+                        None => self.create_nostr_account_from_setup_with_backup(
+                            &request, generated, backup,
+                        )?,
                     }
                 } else {
-                    self.create_nostr_account_from_setup(&request, generated)?
+                    self.create_nostr_account_from_setup_with_backup(&request, generated, backup)?
                 };
                 let reactivating_existing = account.signed_out;
                 let recent_relay_lists =
@@ -10678,6 +10835,11 @@ impl AccountManager {
             AccountHome::account_id_for_public_key(identity)?
         };
         match self.app.account_home().account(&account_id) {
+            // A record stored under this label that belongs to another key is not
+            // this credential's account: refuse it instead of reactivating it.
+            Ok(account) if account.account_id_hex != account_id => {
+                Err(AppError::IdentityKeyMismatch)
+            }
             Ok(account) if account.local_signing && account.signed_out => Ok(Some(account)),
             Ok(_) => Ok(None),
             Err(AccountHomeError::UnknownAccount(_)) => Ok(None),
@@ -10685,14 +10847,13 @@ impl AccountManager {
         }
     }
 
-    fn legacy_incomplete_account_for_import(&self, nsec: &str) -> Result<bool, AppError> {
-        let account_id = AccountHome::account_id_for_secret(nsec)?;
-        let account = match self.app.account_home().account(&account_id) {
-            Ok(account) if account.local_signing && !account.signed_out => account,
-            Ok(_) | Err(AccountHomeError::UnknownAccount(_)) => return Ok(false),
-            Err(err) => return Err(err.into()),
-        };
-        if self
+    /// The older-account shape the import adopts instead of publishing a new
+    /// KeyPackage: a durable pending replacement and no setup journal.
+    fn account_adopts_pending_key_package_replacement(
+        &self,
+        account: &AccountSummary,
+    ) -> Result<bool, AppError> {
+        Ok(self
             .app
             .account_home()
             .account_setup_state(&account.label)?
@@ -10702,8 +10863,38 @@ impl AccountManager {
                 .app
                 .account_storage(&account.label)?
                 .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
-                .is_some_and(|lifecycle| lifecycle.pending_replacement.is_some())
-        {
+                .is_some_and(|lifecycle| lifecycle.pending_replacement.is_some()))
+    }
+
+    /// Whether an encrypted recovery that swallowed
+    /// `AccountSetupKeyPackageRecoveryAvailable` may continue into the import:
+    /// only when that import really adopts a pending replacement for `nsec`.
+    ///
+    /// Takes `worker_transactions` because it opens account storage: without the
+    /// lock a concurrent `remove_account` could evict the cached handle and this
+    /// read would repopulate it before removal renames the directory (mdk#3801).
+    async fn encrypted_recovery_adopts_pending_key_package(
+        &self,
+        nsec: &str,
+    ) -> Result<bool, AppError> {
+        let _worker_transaction = self.worker_transactions.lock().await;
+        let account_id = AccountHome::account_id_for_secret(nsec)?;
+        let account = match self.app.account_home().account(&account_id) {
+            Ok(account) if account.local_signing && !account.signed_out => account,
+            Ok(_) | Err(AccountHomeError::UnknownAccount(_)) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        self.account_adopts_pending_key_package_replacement(&account)
+    }
+
+    fn legacy_incomplete_account_for_import(&self, nsec: &str) -> Result<bool, AppError> {
+        let account_id = AccountHome::account_id_for_secret(nsec)?;
+        let account = match self.app.account_home().account(&account_id) {
+            Ok(account) if account.local_signing && !account.signed_out => account,
+            Ok(_) | Err(AccountHomeError::UnknownAccount(_)) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        if self.account_adopts_pending_key_package_replacement(&account)? {
             // Pre-journal MDK could strand an account after persisting the exact
             // replacement but before returning from setup. Adopt that durable
             // attempt into the journal so same-nsec login resumes its bytes.
@@ -10743,7 +10934,16 @@ impl AccountManager {
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
     ) -> Result<AccountSummary, AppError> {
-        let result = self.create_nostr_account_from_setup_inner(request, generated);
+        self.create_nostr_account_from_setup_with_backup(request, generated, None)
+    }
+
+    fn create_nostr_account_from_setup_with_backup(
+        &self,
+        request: &AccountSetupRequest,
+        generated: GeneratedIdentity<'_>,
+        backup: Option<&DecryptedNcryptsec>,
+    ) -> Result<AccountSummary, AppError> {
+        let result = self.create_nostr_account_from_setup_inner(request, generated, backup);
         self.app.inner.presentation_signals.catalog_changed();
         result
     }
@@ -10752,8 +10952,15 @@ impl AccountManager {
         &self,
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
+        backup: Option<&DecryptedNcryptsec>,
     ) -> Result<AccountSummary, AppError> {
         let account_home = self.app.account_home();
+        if let Some(backup) = backup {
+            // One atomic import records a weak backup's 0x00 key security before
+            // the account record becomes visible.
+            let imported = account_home.import_decrypted_ncryptsec_idempotent(backup)?;
+            return Ok(imported.account().clone());
+        }
         if let Some(nsec) = request.import_nsec.as_deref() {
             let imported = account_home.import_nostr_account_idempotent(nsec)?;
             return Ok(imported.account().clone());

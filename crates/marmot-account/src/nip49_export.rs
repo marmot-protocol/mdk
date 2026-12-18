@@ -1,12 +1,12 @@
-//! NIP-49 encrypted private-key export helpers.
+//! NIP-49 encrypted private-key export and import helpers.
 //!
 //! This module owns the account-home policy around `ncryptsec1...` backups:
-//! fixed mobile-friendly scrypt cost, non-empty passphrases, and persisted
-//! key-security metadata. The NIP-49 crypto and wire layout are delegated to the
-//! upstream `nostr` implementation so this crate does not carry a second
-//! hand-rolled copy of sensitive encryption code.
+//! fixed mobile-friendly scrypt cost, non-empty passphrases, bounded scrypt cost
+//! on import, and persisted key-security metadata. The NIP-49 crypto and wire
+//! layout are delegated to the upstream `nostr` implementation so this crate
+//! does not carry a second hand-rolled copy of sensitive encryption code.
 
-use nostr::nips::nip19::ToBech32;
+use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
 
 use crate::error::{AccountHomeError, AccountHomeResult};
@@ -42,6 +42,35 @@ fn export_ncryptsec_with_log_n(
     encrypted.to_bech32().map_err(encrypted_export_error)
 }
 
+/// Decrypt a NIP-49 `ncryptsec1...` backup into its signing key and the
+/// key-security byte the backup advertises.
+///
+/// The scrypt cost is checked against [`EncryptedSecretKey::MAX_LOG_N`] before
+/// any key derivation, so an attacker-supplied cost cannot exhaust memory. No
+/// input, passphrase, key material, or upstream error text reaches the error
+/// value.
+pub(crate) fn decrypt_ncryptsec(
+    ncryptsec: &str,
+    passphrase: &str,
+) -> AccountHomeResult<(nostr::prelude::SecretKey, KeySecurity)> {
+    if passphrase.is_empty() {
+        return Err(AccountHomeError::EmptyPassphrase);
+    }
+
+    let encrypted = EncryptedSecretKey::from_bech32(ncryptsec)
+        .map_err(|_| AccountHomeError::InvalidEncryptedSecret)?;
+    if encrypted.log_n() > EncryptedSecretKey::MAX_LOG_N {
+        return Err(AccountHomeError::UnsupportedEncryptionCost(
+            encrypted.log_n(),
+        ));
+    }
+
+    let secret_key = encrypted
+        .decrypt(passphrase)
+        .map_err(|_| AccountHomeError::WrongPassphrase)?;
+    Ok((secret_key, encrypted.key_security()))
+}
+
 fn key_security_from_byte(value: u8) -> AccountHomeResult<KeySecurity> {
     KeySecurity::try_from(value).map_err(|err| {
         AccountHomeError::EncryptedSecretExport(format!(
@@ -57,7 +86,6 @@ fn encrypted_export_error(error: impl std::fmt::Display) -> AccountHomeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::nips::nip19::FromBech32;
 
     #[test]
     fn exported_material_decrypts_with_nostr_nip49_reference() {

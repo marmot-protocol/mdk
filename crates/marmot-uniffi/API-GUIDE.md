@@ -141,7 +141,13 @@ Read setup readiness without performing network I/O.
 
 **Compatibility.** Prefer begin_onboarding for an interactive imported-account workflow.
 
-Log in with an existing identity. `identity` can be an `nsec` (private key) for a local-signing account, or an `npub` to track a public identity without local signing. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
+Log in with an existing identity. `identity` can be an `nsec` (private key) for a local-signing account, or an `npub` to track a public identity without local signing. An account record stored under this identity's id that belongs to another key is rejected with `InvalidIdentity` instead of being reactivated. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
+
+### `Marmot::login_encrypted`
+
+**Current.**
+
+Log in with the identity inside a NIP-49 `ncryptsec` backup plus its `passphrase`, the encrypted counterpart of `login` with an nsec. A weak (0x00) backup keeps that key-security byte, and `WrongPassphrase`, `InvalidEncryptedSecret` and `UnsupportedEncryptionCost` distinguish the failures without echoing any input. A stored account record or signed-out account under the backup's id that belongs to another key is refused with `InvalidIdentity` (the Rust runtime calls it `IdentityKeyMismatch`) instead of being reactivated; this needs a label chosen by the host, since accounts the app creates are labelled with their account id. The bindings always pass no request identity, so a mismatched request identity cannot occur, but the stored-label case still can. An ambiguous partial setup reports `AccountSetupRecoveryRequired`; handle that with `login_recovering_incomplete_setup_encrypted`. `inbox_relays` (default empty) declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
 
 ### `Marmot::reset_incomplete_account_setup`
 
@@ -154,6 +160,12 @@ Remove only the legacy ambiguous partial-account shape so a subsequent `login` w
 **Current.**
 
 Consent-gated one-call recovery for installations stranded before MDK had durable account-setup journals. This validates the same nsec, removes only the recognized ambiguous partial shape, preserves an existing account-id Keychain credential, and immediately retries login. `inbox_relays` (default empty) sets the kind-10050 inbox list separately; empty declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
+
+### `Marmot::login_recovering_incomplete_setup_encrypted`
+
+**Current.**
+
+`login_recovering_incomplete_setup` for an identity supplied as a NIP-49 `ncryptsec` backup plus `passphrase`: same consent gate and same immediate retry as its nsec twin, but it resumes instead of removing the partial setup when there is something to resume. A requested `identity` must name the backup's key, checked first. An account whose resumable state survives — a setup journal, or a durable pending KeyPackage replacement the import adopts — resumes directly, exactly as the nsec path does; any other leftover KeyPackage data, including a signed-out account with only slot-only KeyPackage state, still returns `AccountSetupKeyPackageRecoveryAvailable` with nothing changed. Decryption runs off the async executor, a weak backup leaves the recovered account at key security 0x00, and a failure to record that mark fails the call. `inbox_relays` (default empty) declares `default_relays` in both lists. The call keeps running when it is cancelled (mdk#3670).
 
 ### `Marmot::login_external_signer`
 
@@ -2090,6 +2102,12 @@ Record Continue anyway for the displayed notice, then resume setup.
 **Current.**
 
 Persist the identity and return before any network preflight or publication.
+
+### `Marmot::begin_encrypted_onboarding`
+
+**Current.**
+
+Persist the identity behind a NIP-49 `ncryptsec` backup plus `passphrase` and return before any network preflight or publication, exactly like `begin_onboarding`. Decryption runs off the async executor; a backup that advertises weak (0x00) key handling imports with that key security byte preserved, and a backup never raises an existing byte. The call keeps running when it is cancelled, so an interrupted setup still completes or rolls back (mdk#3670). `WrongPassphrase` means the passphrase did not decrypt the backup (a tampered ciphertext is indistinguishable), `InvalidEncryptedSecret` means the input is not a parseable `ncryptsec`, and `UnsupportedEncryptionCost { log_n }` refuses a scrypt cost above the supported ceiling before deriving anything.
 
 ### `Marmot::begin_external_signer_onboarding`
 

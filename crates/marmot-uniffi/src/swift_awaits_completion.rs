@@ -8,9 +8,12 @@
 //! exports.
 
 pub(crate) const SWIFT_AWAITS_COMPLETION: &[&str] = &[
+    "uniffi_marmot_uniffi_fn_method_marmot_begin_encrypted_onboarding",
     "uniffi_marmot_uniffi_fn_method_marmot_login",
+    "uniffi_marmot_uniffi_fn_method_marmot_login_encrypted",
     "uniffi_marmot_uniffi_fn_method_marmot_login_external_signer",
     "uniffi_marmot_uniffi_fn_method_marmot_login_recovering_incomplete_setup",
+    "uniffi_marmot_uniffi_fn_method_marmot_login_recovering_incomplete_setup_encrypted",
     "uniffi_marmot_uniffi_fn_method_marmot_nip46_remove",
     "uniffi_marmot_uniffi_fn_method_marmot_release_attachment_handoff",
     "uniffi_marmot_uniffi_fn_method_marmot_remove_account",
