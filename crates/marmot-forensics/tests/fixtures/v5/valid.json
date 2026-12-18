@@ -1350,5 +1350,33 @@
         "event_size_class": "from_128_to_256_kib"
       }
     }
+  },
+  {
+    "name": "unwrapped_without_key_package_event_ref",
+    "record": {
+      "schema_version": "marmot-forensics-audit/v5",
+      "source_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "session_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "seq": "44",
+      "wall_time_ms": "0",
+      "mono_us": "0",
+      "producer": {
+        "mdk_revision": "0e2c48241da467abfb83830d5e6f72921a1af248",
+        "build_profile": "debug",
+        "platform": "macos",
+        "host_build": null
+      },
+      "group_ref": null,
+      "event": {
+        "type": "welcome_unwrapped",
+        "receive_id": "11111111111111111111111111111111",
+        "outer_event_ref": "5b0dd1b869983ab60d53f45d83d87bddb199a970c61be9590809d0de0bd2d14e",
+        "result": "validated",
+        "rumor_event_ref": "8bc61c556ea6ddc9acade5d233b538c52362fa33344a67e26851b3263b5ab8cd",
+        "key_package_event_ref": null,
+        "reason": null,
+        "elapsed_us": "20"
+      }
+    }
   }
 ]

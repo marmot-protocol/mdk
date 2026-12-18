@@ -286,11 +286,7 @@ pub(super) fn validate(record: &RecordFields) -> Result<(), ContractError> {
         Event::WelcomeUnwrapped(e) => {
             require(
                 match e.result {
-                    UnwrapResult::Validated => {
-                        e.rumor_event_ref.is_some()
-                            && e.key_package_event_ref.is_some()
-                            && e.reason.is_none()
-                    }
+                    UnwrapResult::Validated => e.rumor_event_ref.is_some() && e.reason.is_none(),
                     UnwrapResult::Rejected => {
                         e.rumor_event_ref.is_none()
                             && e.key_package_event_ref.is_none()

@@ -63,8 +63,10 @@ cannot prove that a producer used a real clock, a validated event or consent.
   one has passed, so this names the member holding invites back. No row when the
   tree could not be read.
 
-For `welcome_unwrapped`, `validated` requires both inner references and no
-reason. `rejected` establishes a classified wrong-target or invalid transport
+For `welcome_unwrapped`, `validated` requires `rumor_event_ref`, no `reason`,
+and carries `key_package_event_ref` when the Welcome names or matches a
+published KeyPackage event (`null` for unpublished ReInit KeyPackages or
+rotated-away publications). `rejected` establishes a classified wrong-target or invalid transport
 input and permits only `wrong_recipient`, `invalid_signature`, or
 `invalid_encoding`. `failed` means validation did not complete and the source
 is not established as invalid input; it permits only `unwrap_failed`,
