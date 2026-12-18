@@ -954,3 +954,235 @@ async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed
     assert_status(snapshot.group, AppReInitSuccessorStatus::Dismissed);
     runtime.shutdown_and_close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_mls_state_encryption_status_tracks_active_suite_and_hides_terminal_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+
+    // Create a classical group (0x0001).
+    let classical_app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        RELAY,
+        MarmotAppConfig::white_noise().with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
+    )
+    .with_test_relay_client(relay.clone());
+    let (g_classical, g_pred) = {
+        let mut client = classical_app.client("alice").await.unwrap();
+        let g_classical = client
+            .create_group("Classical Chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("classical group");
+        let g_pred = client
+            .create_group("Upgrading Chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("predecessor group");
+        let state = client.group_mls_state(&g_classical).unwrap();
+        assert_eq!(state.ciphersuite, DEFAULT_CIPHERSUITE_ID);
+        assert_eq!(state.encryption_status, AppGroupEncryptionStatus::Classical);
+        (g_classical, g_pred)
+    };
+    drop(classical_app);
+
+    // Reopen with default suites (includes PQ when pq-ciphersuites-experimental is enabled).
+    let pq_app =
+        MarmotApp::with_relay_and_config(dir.path(), RELAY, MarmotAppConfig::white_noise())
+            .with_test_relay_client(relay.clone());
+    let (g_pq, g_succ, g_retired, g_removed, g_disbanded) = {
+        let mut client = pq_app.client("alice").await.unwrap();
+        let g_pq = client
+            .create_group("Fresh PQ Chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("pq group");
+        let g_succ = client
+            .create_group("Upgrading Chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("successor group");
+        let g_retired = client
+            .create_group("Retired PQ Chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("retired group");
+        let g_removed = client
+            .create_group("Removed PQ Chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("removed group");
+        let g_disbanded = client
+            .create_group("Disbanded PQ Chat", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("disbanded group");
+
+        let pq_suite = client.group_mls_state(&g_pq).unwrap().ciphersuite;
+        assert!(
+            marmot_session::is_post_quantum_ciphersuite_id(pq_suite),
+            "default white_noise config should create a post-quantum group, got {pq_suite:#06x}"
+        );
+
+        assert_eq!(
+            client
+                .group_mls_state(&g_classical)
+                .unwrap()
+                .encryption_status,
+            AppGroupEncryptionStatus::Classical
+        );
+        assert_eq!(
+            client.group_mls_state(&g_pq).unwrap().encryption_status,
+            AppGroupEncryptionStatus::PostQuantum
+        );
+
+        // Stitch classical predecessor -> PQ successor: both resolve to the active successor.
+        reinit_continuity::record_and_stitch_reinit(&mut client, &g_pred, &g_succ, pq_suite);
+        assert_eq!(
+            client.group_mls_state(&g_succ).unwrap().encryption_status,
+            AppGroupEncryptionStatus::PostQuantum
+        );
+        assert_eq!(
+            client.group_mls_state(&g_pred).unwrap().encryption_status,
+            AppGroupEncryptionStatus::PostQuantum
+        );
+
+        (g_pq, g_succ, g_retired, g_removed, g_disbanded)
+    };
+
+    // Stamp terminal tombstones directly so the test exercises the exact
+    // storage shapes `group_mls_state_unchecked` classifies without waiting on
+    // convergence timers: a reinitialized predecessor retaining its historical
+    // ciphersuite, a removed group whose OpenMLS state is still present, and a
+    // disbanded tombstone.
+    {
+        let storage = pq_app.account_storage("alice").unwrap();
+        let mut stored_retired = storage.get_group(&g_retired).unwrap();
+        let missing_successor = GroupId::new(vec![0x99; 16]);
+        stored_retired.reinitialized = Some(synthetic_reinit_tombstone(
+            &stored_retired,
+            &missing_successor,
+            0x0020,
+        ));
+        storage.put_group(&stored_retired).unwrap();
+
+        let mut stored_removed = storage.get_group(&g_removed).unwrap();
+        stored_removed.removed = true;
+        storage.put_group(&stored_removed).unwrap();
+
+        let mut stored_disbanded = storage.get_group(&g_disbanded).unwrap();
+        stored_disbanded.disbanded = Some(cgka_traits::DisbandTombstone {
+            epoch: stored_disbanded.epoch,
+            actor: stored_disbanded.members[0].id.clone(),
+            origin_commit_id: None,
+            commit_digest: [0; 32],
+            local_was_committer_leaf: false,
+            former_members: stored_disbanded.members.clone(),
+            announced: true,
+        });
+        storage.put_group(&stored_disbanded).unwrap();
+    }
+    drop(pq_app);
+
+    let reopened =
+        MarmotApp::with_relay_and_config(dir.path(), RELAY, MarmotAppConfig::white_noise())
+            .with_test_relay_client(relay);
+    let client = reopened.client("alice").await.unwrap();
+
+    // Terminal reinitialized predecessor with historical non-zero ciphersuite -> Unavailable.
+    let retired_state = client.group_mls_state(&g_retired).unwrap();
+    assert_eq!(
+        retired_state.lifecycle_state,
+        AppGroupLifecycleState::Reinitialized
+    );
+    assert_ne!(retired_state.ciphersuite, 0);
+    assert_eq!(
+        retired_state.encryption_status,
+        AppGroupEncryptionStatus::Unavailable
+    );
+
+    // Terminal removed group whose historical MLS ciphersuite is still readable
+    // (and whose lifecycle_state stays Stable) -> Unavailable.
+    let removed_state = client.group_mls_state(&g_removed).unwrap();
+    assert_eq!(
+        removed_state.lifecycle_state,
+        AppGroupLifecycleState::Stable
+    );
+    assert_ne!(removed_state.ciphersuite, 0);
+    assert_eq!(
+        removed_state.encryption_status,
+        AppGroupEncryptionStatus::Unavailable
+    );
+
+    // Terminal disbanded group (ciphersuite == 0) -> Unavailable.
+    let disbanded_state = client.group_mls_state(&g_disbanded).unwrap();
+    assert_eq!(
+        disbanded_state.lifecycle_state,
+        AppGroupLifecycleState::Disbanded
+    );
+    assert_eq!(disbanded_state.ciphersuite, 0);
+    assert_eq!(
+        disbanded_state.encryption_status,
+        AppGroupEncryptionStatus::Unavailable
+    );
+
+    // Active groups keep their status after reopen.
+    assert_eq!(
+        client
+            .group_mls_state(&g_classical)
+            .unwrap()
+            .encryption_status,
+        AppGroupEncryptionStatus::Classical
+    );
+    assert_eq!(
+        client.group_mls_state(&g_pq).unwrap().encryption_status,
+        AppGroupEncryptionStatus::PostQuantum
+    );
+    assert_eq!(
+        client.group_mls_state(&g_succ).unwrap().encryption_status,
+        AppGroupEncryptionStatus::PostQuantum
+    );
+
+    // Direct suite classifier fails closed for zero and unknown/unoperated suites.
+    assert_eq!(
+        AppGroupEncryptionStatus::from_live_ciphersuite(0),
+        AppGroupEncryptionStatus::Unavailable
+    );
+    assert_eq!(
+        AppGroupEncryptionStatus::from_live_ciphersuite(0xffff),
+        AppGroupEncryptionStatus::Unavailable
+    );
+    assert_eq!(
+        AppGroupEncryptionStatus::from_live_ciphersuite(DEFAULT_CIPHERSUITE_ID),
+        AppGroupEncryptionStatus::Classical
+    );
+    assert_eq!(
+        AppGroupEncryptionStatus::from_live_ciphersuite(0x0020),
+        AppGroupEncryptionStatus::PostQuantum
+    );
+
+    // Missing/unknown ciphersuites and serde default deserialization fail closed to Unavailable.
+    let deserialized: AppGroupMlsState = serde_json::from_value(serde_json::json!({
+        "group_id_hex": hex_of(&g_classical),
+        "protocol_profile": "current",
+        "lifecycle_state": "stable",
+        "epoch": 0,
+        "member_count": 1,
+        "required_app_components": [],
+        "disbanding_enabled": false,
+    }))
+    .unwrap();
+    assert_eq!(
+        deserialized.encryption_status,
+        AppGroupEncryptionStatus::Unavailable
+    );
+}

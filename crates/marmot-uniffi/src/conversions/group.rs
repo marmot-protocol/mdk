@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use marmot_app::{
     AppAccountDevicesActivation, AppBlobEndpoint, AppDisbandFailureReason, AppDisbandRequest,
     AppGroupAdminPolicyComponent, AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
-    AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberIds,
-    AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
+    AppGroupEncryptionStatus, AppGroupHydrationQuarantineReason, AppGroupLifecycleState,
+    AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
     AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
     AppQuarantinedGroup, AppReInitSuccessorStatus, CreatedGroup, ExternalTreeInviteAcceptOutcome,
     ExternalTreeInviteHost, GroupInviteDeclineResult, PendingExternalTreeInvite,
@@ -1655,6 +1655,29 @@ pub(crate) fn group_conversation_snapshot_ffi(
     }
 }
 
+/// Derived encryption classification for a group's active MLS ciphersuite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum GroupEncryptionStatusFfi {
+    /// Terminal record (removed, disbanded, or reinitialized) or no live,
+    /// recognized MLS ciphersuite is present.
+    #[default]
+    Unavailable,
+    /// Active group operating on a classical MLS ciphersuite.
+    Classical,
+    /// Active group operating on a post-quantum MLS ciphersuite.
+    PostQuantum,
+}
+
+impl From<AppGroupEncryptionStatus> for GroupEncryptionStatusFfi {
+    fn from(value: AppGroupEncryptionStatus) -> Self {
+        match value {
+            AppGroupEncryptionStatus::Unavailable => Self::Unavailable,
+            AppGroupEncryptionStatus::Classical => Self::Classical,
+            AppGroupEncryptionStatus::PostQuantum => Self::PostQuantum,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum GroupLifecycleStateFfi {
     Stable,
@@ -1756,6 +1779,10 @@ pub struct AppGroupMlsStateFfi {
     /// queued meanwhile.
     #[uniffi(default = false)]
     pub convergence_parked: bool,
+    /// Derived encryption classification for the group's active MLS
+    /// ciphersuite. `Unavailable` for terminal records (removed, disbanded, or
+    /// reinitialized) or when no live, recognized MLS ciphersuite is present.
+    pub encryption_status: GroupEncryptionStatusFfi,
 }
 
 impl From<AppGroupMlsState> for AppGroupMlsStateFfi {
@@ -1775,6 +1802,7 @@ impl From<AppGroupMlsState> for AppGroupMlsStateFfi {
             disbanding_blockers: value.disbanding_blockers,
             disband_request: value.disband_request.map(Into::into),
             convergence_parked: value.convergence_parked,
+            encryption_status: value.encryption_status.into(),
         }
     }
 }
@@ -1982,6 +2010,22 @@ mod group_state_tests {
             AppProtocolProfileFfi::from(AppProtocolProfile::Legacy),
             AppProtocolProfileFfi::Legacy
         ));
+        for (native, expected) in [
+            (
+                AppGroupEncryptionStatus::Unavailable,
+                GroupEncryptionStatusFfi::Unavailable,
+            ),
+            (
+                AppGroupEncryptionStatus::Classical,
+                GroupEncryptionStatusFfi::Classical,
+            ),
+            (
+                AppGroupEncryptionStatus::PostQuantum,
+                GroupEncryptionStatusFfi::PostQuantum,
+            ),
+        ] {
+            assert_eq!(GroupEncryptionStatusFfi::from(native), expected);
+        }
     }
 
     #[test]
@@ -2107,6 +2151,10 @@ mod group_state_tests {
         assert_eq!(
             details.mls_state.lifecycle_state,
             GroupLifecycleStateFfi::Stable
+        );
+        assert_eq!(
+            details.mls_state.encryption_status,
+            GroupEncryptionStatusFfi::PostQuantum
         );
         assert!(group_management_state_ffi(self_id, &details, false).can_disband);
 

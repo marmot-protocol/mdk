@@ -466,6 +466,12 @@ pub struct AppGroupMlsState {
     /// prior ciphersuite (for example a disbanded tombstone).
     #[serde(default)]
     pub ciphersuite: u16,
+    /// Derived encryption classification for the group's active MLS
+    /// ciphersuite, using the engine's suite table. `Unavailable` for terminal
+    /// records (removed, disbanded, or reinitialized) or when no live,
+    /// recognized MLS ciphersuite is present.
+    #[serde(default)]
+    pub encryption_status: AppGroupEncryptionStatus,
     /// Number of member accounts. An account with several devices in the
     /// group counts once.
     pub member_count: usize,
@@ -641,6 +647,35 @@ impl AppReInitSuccessorStatus {
             Self::NotReceived
         } else {
             Self::Awaiting
+        }
+    }
+}
+
+/// Derived encryption classification for a group's active MLS ciphersuite.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppGroupEncryptionStatus {
+    /// Terminal record (removed, disbanded, or reinitialized) or no live,
+    /// recognized MLS ciphersuite is present.
+    #[default]
+    Unavailable,
+    /// Active group operating on a classical MLS ciphersuite.
+    Classical,
+    /// Active group operating on a post-quantum MLS ciphersuite.
+    PostQuantum,
+}
+
+impl AppGroupEncryptionStatus {
+    /// Classify a live, non-terminal MLS ciphersuite id using the engine's
+    /// suite table. Fails closed to [`Self::Unavailable`] for zero or any
+    /// suite this build does not classify as classical default or post-quantum.
+    pub(crate) fn from_live_ciphersuite(ciphersuite: u16) -> Self {
+        if marmot_session::is_post_quantum_ciphersuite_id(ciphersuite) {
+            Self::PostQuantum
+        } else if ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+            Self::Classical
+        } else {
+            Self::Unavailable
         }
     }
 }
@@ -3519,6 +3554,7 @@ mod group_roster_api_tests {
             lifecycle_state: AppGroupLifecycleState::Stable,
             epoch: 7,
             ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            encryption_status: AppGroupEncryptionStatus::Classical,
             member_count: 1,
             leaf_count: 1,
             unrecoverable: false,

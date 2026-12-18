@@ -4405,6 +4405,11 @@ impl AppClient {
         } else {
             self.runtime.group_ciphersuite_id(group_id)?
         };
+        let encryption_status = if group.is_terminal() {
+            crate::AppGroupEncryptionStatus::Unavailable
+        } else {
+            crate::AppGroupEncryptionStatus::from_live_ciphersuite(ciphersuite)
+        };
         let leaf_count = u32::try_from(group.members.len()).unwrap_or(u32::MAX);
         Ok(AppGroupMlsState {
             group_id_hex: hex::encode(group_id.as_slice()),
@@ -4412,6 +4417,7 @@ impl AppClient {
             lifecycle_state,
             epoch: group.epoch.0,
             ciphersuite,
+            encryption_status,
             member_count: crate::groups::member_account_count(&group.members),
             leaf_count,
             unrecoverable: group.unrecoverable,
