@@ -6748,6 +6748,48 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
     runtime.shutdown_and_close().await.unwrap();
 }
 
+/// A record stored under key A's label that belongs to key B is not A's
+/// account. Importing A's nsec must refuse it before the legacy-setup check
+/// writes a cutover marker for B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_refuses_a_label_owned_by_another_key_before_the_legacy_setup_check() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(directory.path());
+    let key_a = nostr::prelude::Keys::generate();
+    let key_b = nostr::prelude::Keys::generate();
+    let id_a = key_a.public_key().to_hex();
+    home.import_account_idempotent(&id_a, &key_b.secret_key().to_secret_hex())
+        .unwrap();
+    let app = MarmotApp::with_relay(directory.path(), "wss://relay.example");
+    crate::tests::account_database_from_an_older_build(&app, &id_a);
+    assert_eq!(
+        home.account(&id_a).unwrap().account_id_hex,
+        key_b.public_key().to_hex()
+    );
+    assert!(!app.key_package_cutover_replacement_pending(&id_a));
+    let runtime = MarmotAppRuntime::new(app.clone());
+
+    let result = runtime
+        .create_or_import_account(AccountSetupRequest {
+            import_nsec: Some(Zeroizing::new({
+                use nostr::prelude::ToBech32;
+                key_a.secret_key().to_bech32().unwrap()
+            })),
+            ..AccountSetupRequest::default()
+        })
+        .await;
+
+    assert!(
+        matches!(result, Err(AppError::IdentityKeyMismatch)),
+        "expected IdentityKeyMismatch, got {result:?}"
+    );
+    assert!(
+        !app.key_package_cutover_replacement_pending(&id_a),
+        "the check wrote a cutover marker for the account that owns the label"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 /// Continuous broadcast traffic must not starve block-list refreshes on
 /// `subscribe_timeline_messages` or chat mute expiry on
 /// `subscribe_chat_list` (mdk#3801).
