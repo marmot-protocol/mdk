@@ -7975,6 +7975,33 @@ impl AccountManager {
             .contains(account_id_hex)
     }
 
+    async fn lock_worker_transaction_measured(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        let lock_wait = self
+            .shared
+            .observer
+            .performance()
+            .observe(RuntimeOp::LifecycleLockWait);
+        let guard = self.lock_worker_transaction().await;
+        lock_wait.finish(TelemetryOutcome::Success);
+        guard
+    }
+
+    async fn remove_and_reap_worker_locked(&self, account_id: &str) -> Result<(), AppError> {
+        if let Some(worker) = self.take_worker_locked(account_id).await {
+            self.reap_removed_worker(account_id, worker).await?;
+        }
+        Ok(())
+    }
+
+    async fn reap_removed_worker(
+        &self,
+        account_id: &str,
+        worker: ManagedAccountWorker,
+    ) -> Result<(), AppError> {
+        self.register_worker_reapers([(account_id.to_owned(), worker)]);
+        self.ensure_worker_reaped(account_id).await
+    }
+
     async fn shutdown_workers_for_account_ids(&self, account_ids: &[String]) {
         let workers = {
             let mut workers = self.workers.lock().await;
@@ -7991,7 +8018,10 @@ impl AccountManager {
         let _ = self.finish_worker_reapers().await;
     }
 
-    fn register_worker_reapers(&self, workers: Vec<(String, ManagedAccountWorker)>) {
+    fn register_worker_reapers(
+        &self,
+        workers: impl IntoIterator<Item = (String, ManagedAccountWorker)>,
+    ) {
         // Register cleanup synchronously after removing workers from the map.
         // There must be no cancellation point that loses the owning handle.
         {
@@ -8243,13 +8273,7 @@ impl AccountManager {
         expected: &AccountSummary,
         _fences: AccountLifecycleFences<'_>,
     ) -> Result<(), AppError> {
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve_original(expected)?;
         for task in self
@@ -8269,11 +8293,8 @@ impl AccountManager {
                 .attachment_permissions
                 .forget_account(&account.account_id_hex);
             self.shared.attachment_cancellations.send_modify(|_| {});
-            let worker = self.workers.lock().await.remove(&account.account_id_hex);
-            if let Some(worker) = worker {
-                self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
-                self.ensure_worker_reaped(&account.account_id_hex).await?;
-            }
+            self.remove_and_reap_worker_locked(&account.account_id_hex)
+                .await?;
             self.ensure_account_opens_drained(&account.account_id_hex)
                 .await?;
             // Evict every in-memory handle and warm flag for this label BEFORE
@@ -8415,13 +8436,7 @@ impl AccountManager {
         self.validate_incomplete_account_setup_reset_preflight(&account_id, &expected)?;
         self.finish_nip46_account(&expected).await;
         let _fences = AccountLifecycleFences::acquire_for_reset(self, &expected).await?;
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve_original(&expected)?;
         self.validate_incomplete_account_setup_reset_preflight(&account_id, &account)?;
@@ -8432,8 +8447,8 @@ impl AccountManager {
         let _teardown = AccountTeardownGuard::new(self, account.account_id_hex.clone());
         async {
             if let Some(worker) = self.workers.lock().await.remove(&account.account_id_hex) {
-                self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
-                self.ensure_worker_reaped(&account.account_id_hex).await?;
+                self.reap_removed_worker(&account.account_id_hex, worker)
+                    .await?;
             }
             self.ensure_account_opens_drained(&account.account_id_hex)
                 .await?;
@@ -8544,13 +8559,7 @@ impl AccountManager {
         // at the next sign-in.
         let (_fences, report_purge) =
             AccountLifecycleFences::acquire_for_deactivation(self, account_ref).await?;
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve_original(&account)?;
 
@@ -8569,7 +8578,7 @@ impl AccountManager {
         let worker = workers.remove(&account.account_id_hex);
         drop(workers);
         if let Some(worker) = worker {
-            self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
+            self.register_worker_reapers([(account.account_id_hex.clone(), worker)]);
         }
 
         let cleanup = async {
@@ -8650,13 +8659,7 @@ impl AccountManager {
             crate::ProductUnit::Action,
         );
         let work = async move {
-            let lock_wait = self
-                .shared
-                .observer
-                .performance()
-                .observe(RuntimeOp::LifecycleLockWait);
-            let _worker_transaction = self.worker_transactions.lock().await;
-            lock_wait.finish(TelemetryOutcome::Success);
+            let _worker_transaction = self.lock_worker_transaction_measured().await;
             self.shared.lifecycle().ensure_running()?;
             let account = self
                 .app
@@ -8690,13 +8693,7 @@ impl AccountManager {
         #[cfg(test)]
         self.reconcile_invocations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.reconcile_locked().await
     }
 
@@ -8716,13 +8713,7 @@ impl AccountManager {
         account_id: &str,
         reset_retry: bool,
     ) -> Result<(), AppError> {
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         if reset_retry {
             self.clear_startup_retry(account_id);
         }
@@ -8792,20 +8783,14 @@ impl AccountManager {
         account_ref: &str,
         write: impl FnOnce(&AccountSummary) -> Result<T, AppError>,
     ) -> Result<Option<(AccountSummary, T)>, AppError> {
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
         if self.signs_on_worker(&account) {
             return Ok(None);
         }
         if let Some(worker) = self.take_worker_locked(&account.account_id_hex).await {
-            self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
+            self.register_worker_reapers([(account.account_id_hex.clone(), worker)]);
         }
         self.ensure_worker_reaped(&account.account_id_hex).await?;
         self.setup
@@ -9136,13 +9121,7 @@ impl AccountManager {
     }
 
     pub async fn restart_account(&self, account_id_hex: &str) -> Result<(), AppError> {
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.shared.lifecycle().ensure_running()?;
         let account = self
             .app
@@ -9152,13 +9131,9 @@ impl AccountManager {
             .find(|account| account.account_id_hex == account_id_hex)
             .ok_or_else(|| AccountHomeError::UnknownAccount(account_id_hex.to_owned()))?;
         self.ensure_worker_reaped(&account.account_id_hex).await?;
-        let worker = self.workers.lock().await.remove(account_id_hex);
-        if let Some(worker) = worker {
-            // The worker owns the AppClient and its account-session guard.
-            // Await teardown before reconcile opens the replacement.
-            self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
-            self.ensure_worker_reaped(&account.account_id_hex).await?;
-        }
+        // The worker owns the AppClient and its account-session guard.
+        // Await teardown before reconcile opens the replacement.
+        self.remove_and_reap_worker_locked(account_id_hex).await?;
         self.clear_startup_retry(&account.account_id_hex);
         self.reconcile_locked_report_for(Some(&account.account_id_hex))
             .await?
@@ -10940,13 +10915,7 @@ impl AccountManager {
         for task in invite_catch_up_tasks {
             let _ = task.await;
         }
-        let lock_wait = self
-            .shared
-            .observer
-            .performance()
-            .observe(RuntimeOp::LifecycleLockWait);
-        let _worker_transaction = self.worker_transactions.lock().await;
-        lock_wait.finish(TelemetryOutcome::Success);
+        let _worker_transaction = self.lock_worker_transaction_measured().await;
         self.finish_worker_reapers_unbounded().await;
         // An admitted cancellation or reconcile can register a worker reaper
         // after the first handle snapshot. Cancellation tasks have now joined,
