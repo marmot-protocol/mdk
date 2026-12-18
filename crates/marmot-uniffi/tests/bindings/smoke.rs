@@ -1787,3 +1787,153 @@ async fn send_custom_event_to_members_with_client_token_enforces_audience_and_id
         .await
         .expect("shutdown and close marmot kit");
 }
+
+#[tokio::test]
+async fn group_mls_state_reports_encryption_status_for_active_and_terminal_groups() {
+    use cgka_traits::{DEFAULT_CIPHERSUITE_ID, TransportEndpoint};
+    use marmot_app::{AccountSetupRequest, MarmotApp, MarmotAppConfig};
+    use marmot_uniffi::conversions::{GroupEncryptionStatusFfi, GroupLifecycleStateFfi};
+    use marmot_uniffi::{MarmotOptions, RelayPolicyFfi};
+    use nostr_sdk::local_relay::MockRelay;
+
+    install_mock_keyring();
+    let relay = MockRelay::run().await.expect("start loopback relay");
+    let relay_url = relay.url().await.to_string();
+    let endpoint = TransportEndpoint(relay_url.clone());
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Seed an account and a classical-only group through MarmotApp, then reopen
+    // through the exported Marmot UniFFI handle (which enables PQ by default).
+    let (account_id_hex, classical_group_hex) = {
+        let config = MarmotAppConfig::white_noise()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]);
+        let account_home =
+            AccountHome::open_with_keychain(tmp.path(), config.deployment.keychain_service.clone())
+                .expect("open keychain account home");
+        let app = MarmotApp::try_with_relays_and_account_home_and_config(
+            tmp.path(),
+            vec![relay_url.clone()],
+            account_home,
+            config,
+        )
+        .expect("open classical MarmotApp");
+        let runtime = app.runtime();
+        let account = runtime
+            .create_identity(AccountSetupRequest {
+                default_relays: vec![endpoint.clone()],
+                bootstrap_relays: vec![endpoint.clone()],
+                publish_missing_relay_lists: true,
+                publish_initial_key_package: true,
+                ..Default::default()
+            })
+            .await
+            .expect("create identity");
+        let group = runtime
+            .create_group(&account.account.account_id_hex, "classical-chat", &[], None)
+            .await
+            .expect("create classical group")
+            .operation
+            .expect("classical group id");
+        runtime
+            .shutdown_and_close()
+            .await
+            .expect("shutdown classical runtime");
+        (
+            account.account.account_id_hex,
+            hex::encode(group.as_slice()),
+        )
+    };
+
+    let kit = Marmot::new_with_configuration(
+        tmp.path().to_string_lossy().into_owned(),
+        vec![relay_url.clone()],
+        MarmotOptions {
+            relay_policy: Some(RelayPolicyFfi::AllowLoopback),
+            ..MarmotOptions::for_deployment(marmot_uniffi::marmot_deployment_white_noise())
+        },
+    )
+    .expect("open marmot kit");
+    kit.start().await.expect("start marmot kit");
+
+    // Classical group reports Classical through both group_mls_state and snapshot.
+    let classical_state = kit
+        .group_mls_state(account_id_hex.clone(), classical_group_hex.clone())
+        .await
+        .expect("read classical group_mls_state");
+    assert_eq!(
+        classical_state.encryption_status,
+        GroupEncryptionStatusFfi::Classical
+    );
+    let classical_snapshot = kit
+        .group_conversation_snapshot(account_id_hex.clone(), classical_group_hex)
+        .await
+        .expect("read classical snapshot");
+    assert_eq!(
+        classical_snapshot.details.mls_state.encryption_status,
+        GroupEncryptionStatusFfi::Classical
+    );
+
+    // Newly created group on the default suite reports PostQuantum.
+    let pq_group_hex = kit
+        .create_group(account_id_hex.clone(), "pq-chat".into(), Vec::new(), None)
+        .await
+        .expect("create pq group")
+        .group_id_hex
+        .expect("pq group id");
+    let pq_state = kit
+        .group_mls_state(account_id_hex.clone(), pq_group_hex.clone())
+        .await
+        .expect("read pq group_mls_state");
+    assert_eq!(
+        pq_state.encryption_status,
+        GroupEncryptionStatusFfi::PostQuantum
+    );
+    let pq_snapshot = kit
+        .group_conversation_snapshot(account_id_hex.clone(), pq_group_hex.clone())
+        .await
+        .expect("read pq snapshot");
+    assert_eq!(
+        pq_snapshot.details.mls_state.encryption_status,
+        GroupEncryptionStatusFfi::PostQuantum
+    );
+
+    // Terminal disbanded group gives no affirmative badge signal.
+    let state_sub = kit
+        .subscribe_group_state(account_id_hex.clone(), pq_group_hex.clone())
+        .await
+        .expect("subscribe group state");
+    kit.enable_group_disbanding(account_id_hex.clone(), pq_group_hex.clone())
+        .await
+        .expect("enable disbanding");
+    kit.disband_group(account_id_hex.clone(), pq_group_hex.clone())
+        .await
+        .expect("disband group");
+    let mut last = state_sub.snapshot().expect("initial group state snapshot");
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !last.disbanded {
+            last = state_sub
+                .next()
+                .await
+                .expect("group state stream stays open");
+        }
+    })
+    .await
+    .expect("disband should settle on loopback relay");
+    let disbanded_state = kit
+        .group_mls_state(account_id_hex, pq_group_hex)
+        .await
+        .expect("read disbanded group_mls_state");
+    assert_eq!(
+        disbanded_state.lifecycle_state,
+        GroupLifecycleStateFfi::Disbanded
+    );
+    assert_eq!(
+        disbanded_state.encryption_status,
+        GroupEncryptionStatusFfi::Unavailable
+    );
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close marmot kit");
+}
