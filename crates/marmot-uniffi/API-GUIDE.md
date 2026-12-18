@@ -1516,7 +1516,7 @@ Demote the current account and return detailed operation outcome.
 
 **Current.**
 
-Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a superseded predecessor pending successor join or continuity stitch; hide the message composer whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
+Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components, and `encryption_status`) for the conversation view. `encryption_status` (`GroupEncryptionStatusFfi`) classifies the group's active MLS ciphersuite using the engine's suite table (`PostQuantum` for active post-quantum chats and successors, `Classical` for active classical chats, and `Unavailable` for terminal records — removed, disbanded, or reinitialized — or when no live, recognized MLS ciphersuite is present). `GroupLifecycleStateFfi::Reinitialized` denotes a superseded predecessor pending successor join or continuity stitch; hide the message composer whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
 
 ### `Marmot::quarantined_groups`
 

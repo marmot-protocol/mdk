@@ -368,7 +368,7 @@ pub use groups::{
     AppAccountDevicesActivation, AppAccountDevicesBlock, AppAccountDevicesBlocker,
     AppAccountDevicesReadiness, AppBlobEndpoint, AppCreateGroupOptions, AppDisbandFailureReason,
     AppDisbandRequest, AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent,
-    AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
+    AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent, AppGroupEncryptionStatus,
     AppGroupHydrationQuarantineReason, AppGroupImageComponent, AppGroupLifecycleState,
     AppGroupMemberIds, AppGroupMemberRecord, AppGroupMessageRetentionComponent, AppGroupMlsState,
     AppGroupNostrRoutingComponent, AppGroupOpaqueComponent, AppGroupProfileComponent,

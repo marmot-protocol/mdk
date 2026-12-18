@@ -123,25 +123,12 @@ class SessionHostsNoEngine(G4Case):
         )
 
 
-REGISTRY = """#[path = "migrations/0001_initial_schema.rs"]
-mod migration_0001_initial_schema;
-#[path = "migrations/0002_more.rs"]
-mod migration_0002_more;
-
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "0001_initial_schema",
-        suspend_foreign_keys: &[],
-        apply: migration_0001_initial_schema::apply,
-    },
-    Migration {
-        version: VERSION_TWO,
-        name: "0002_more",
-        suspend_foreign_keys: &[],
-        apply: migration_0002_more::apply,
-    },
-];
+REGISTRY = """register_migrations! {
+    #[path = "migrations/0001_initial_schema.rs"]
+    mod migration_0001_initial_schema;
+    #[path = "migrations/0002_more.rs"]
+    mod migration_0002_more;
+}
 """
 
 
@@ -157,17 +144,47 @@ class MigrationRegistry(G4Case):
         return g4.check_migration_registry(self.tree.root)
 
     def test_consistent_registry_passes(self):
-        self.assertEqual(self.registry(REGISTRY.replace("VERSION_TWO", "2")), [])
+        self.assertEqual(self.registry(REGISTRY), [])
 
     def test_wrong_version_fails(self):
-        violations = self.registry(REGISTRY.replace("VERSION_TWO", "3"))
+        violations = self.registry(REGISTRY.replace("migration_0002_more", "migration_0003_more"))
         self.assertEqual(rule_ids(violations), ["g4-migration-registry"], violations)
+        self.assertIn("must be `migration_0002_more`", violations[0])
 
     def test_unpadded_or_unregistered_file_fails(self):
         self.write("crates/storage-sqlite/src/base/migrations/3_short.rs", "")
         self.write("crates/storage-sqlite/src/base/migrations/0003_orphan.rs", "")
-        violations = self.registry(REGISTRY.replace("VERSION_TWO", "2"))
+        violations = self.registry(REGISTRY)
         self.assertEqual(len(violations), 2, violations)
+        self.assertIn("3_short.rs", violations[0])
+        self.assertIn("0003_orphan.rs", violations[1])
+
+    def test_duplicate_or_reversed_versions_fail(self):
+        first = '#[path = "migrations/0001_initial_schema.rs"] mod migration_0001_initial_schema;'
+        second = '#[path = "migrations/0002_more.rs"] mod migration_0002_more;'
+        for entries in (first + second + second, second + first):
+            with self.subTest(entries=entries):
+                violations = self.registry("register_migrations! {" + entries + "}")
+                self.assertEqual(len(violations), 1, violations)
+                self.assertIn("versions must increase", violations[0])
+
+    def test_only_active_declarations_inside_the_registry_count(self):
+        extra = '#[path = "migrations/0003_orphan.rs"] mod migration_0003_orphan;'
+        self.write("crates/storage-sqlite/src/base/migrations/0003_orphan.rs", "")
+        violations = self.registry(REGISTRY.replace("}", "// " + extra + "\n}") + extra)
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn("0003_orphan.rs:1: migration file is not in", violations[0])
+
+    def test_gaps_and_foreign_key_scopes(self):
+        extra = '#[path = "migrations/0005_rebuild.rs"] #[suspend_foreign_keys] mod migration_0005_rebuild;'
+        registry = REGISTRY.replace("}", extra + "\n}")
+        self.assertIn("missing `0005_rebuild.rs`", self.registry(registry)[0])
+        self.write("crates/storage-sqlite/src/base/migrations/0005_rebuild.rs",
+                   'pub(crate) const SUSPEND_FOREIGN_KEYS: &[&str] = &["children"];')
+        self.assertEqual(self.registry(registry), [])
+        violations = self.registry(registry.replace("#[suspend_foreign_keys]", ""))
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn("must match `SUSPEND_FOREIGN_KEYS`", violations[0])
 
 
 class DbOpenSite(G4Case):

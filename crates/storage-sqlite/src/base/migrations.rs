@@ -7,150 +7,6 @@ mod media_open_upgrade_tests;
 pub(crate) use baseline::BASELINE_VERSION;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use baseline::RENEWED_PER_DATABASE;
-#[path = "migrations/0001_initial_schema.rs"]
-mod migration_0001_initial_schema;
-#[path = "migrations/0002_account_device_signers.rs"]
-mod migration_0002_account_device_signers;
-#[path = "migrations/0003_group_foreign_keys.rs"]
-mod migration_0003_group_foreign_keys;
-#[path = "migrations/0004_app_timeline.rs"]
-mod migration_0004_app_timeline;
-#[path = "migrations/0005_account_projection.rs"]
-mod migration_0005_account_projection;
-#[path = "migrations/0006_chat_list_projection.rs"]
-mod migration_0006_chat_list_projection;
-#[path = "migrations/0007_timeline_projection_indexes.rs"]
-mod migration_0007_timeline_projection_indexes;
-#[path = "migrations/0008_timeline_invalidation_status.rs"]
-mod migration_0008_timeline_invalidation_status;
-#[path = "migrations/0009_app_event_source_epoch.rs"]
-mod migration_0009_app_event_source_epoch;
-#[path = "migrations/0010_encrypted_media_epoch_secrets.rs"]
-mod migration_0010_encrypted_media_epoch_secrets;
-#[path = "migrations/0011_chat_list_avatar_url.rs"]
-mod migration_0011_chat_list_avatar_url;
-#[path = "migrations/0012_app_event_origin_commit.rs"]
-mod migration_0012_app_event_origin_commit;
-#[path = "migrations/0013_app_event_kind_order_index.rs"]
-mod migration_0013_app_event_kind_order_index;
-#[path = "migrations/0014_message_timeline_reply_lookup_index.rs"]
-mod migration_0014_message_timeline_reply_lookup_index;
-#[path = "migrations/0015_member_validation_cache.rs"]
-mod migration_0015_member_validation_cache;
-#[path = "migrations/0016_leave_requests.rs"]
-mod migration_0016_leave_requests;
-#[path = "migrations/0017_notification_settings_default_on.rs"]
-mod migration_0017_notification_settings_default_on;
-#[path = "migrations/0018_account_group_self_membership.rs"]
-mod migration_0018_account_group_self_membership;
-#[path = "migrations/0019_chat_list_unread_mention_count.rs"]
-mod migration_0019_chat_list_unread_mention_count;
-#[path = "migrations/0020_message_modifier_edges.rs"]
-mod migration_0020_message_modifier_edges;
-#[path = "migrations/0021_push_token_owner_signatures.rs"]
-mod migration_0021_push_token_owner_signatures;
-#[path = "migrations/0022_chat_list_self_membership.rs"]
-mod migration_0022_chat_list_self_membership;
-#[path = "migrations/0023_chat_list_projection_version.rs"]
-mod migration_0023_chat_list_projection_version;
-#[path = "migrations/0024_pending_welcome_delivery.rs"]
-mod migration_0024_pending_welcome_delivery;
-#[path = "migrations/0025_chat_notification_settings.rs"]
-mod migration_0025_chat_notification_settings;
-#[path = "migrations/0026_message_drafts.rs"]
-mod migration_0026_message_drafts;
-#[path = "migrations/0027_app_event_moderation_grant.rs"]
-mod migration_0027_app_event_moderation_grant;
-#[path = "migrations/0028_ingress_dedup.rs"]
-mod migration_0028_ingress_dedup;
-#[path = "migrations/0029_app_event_retention_decision.rs"]
-mod migration_0029_app_event_retention_decision;
-#[path = "migrations/0030_prior_nostr_routes.rs"]
-mod migration_0030_prior_nostr_routes;
-#[path = "migrations/0031_outbound_fanout.rs"]
-mod migration_0031_outbound_fanout;
-#[path = "migrations/0032_encrypted_media_secret_references.rs"]
-mod migration_0032_encrypted_media_secret_references;
-#[path = "migrations/0033_push_registration_gossip_outbox.rs"]
-mod migration_0033_push_registration_gossip_outbox;
-#[path = "migrations/0034_maintenance_publication.rs"]
-mod migration_0034_maintenance_publication;
-#[path = "migrations/0035_durable_convergence_passes.rs"]
-mod migration_0035_durable_convergence_passes;
-#[path = "migrations/0036_agent_stream_publisher_sequences.rs"]
-mod migration_0036_agent_stream_publisher_sequences;
-#[path = "migrations/0037_chat_list_semantic_timestamps.rs"]
-mod migration_0037_chat_list_semantic_timestamps;
-#[path = "migrations/0038_chat_list_interaction_state.rs"]
-mod migration_0038_chat_list_interaction_state;
-#[path = "migrations/0039_chat_pin_positions.rs"]
-mod migration_0039_chat_pin_positions;
-#[path = "migrations/0040_disband_requests.rs"]
-mod migration_0040_disband_requests;
-#[path = "migrations/0041_secure_delete_checkpoint_intents.rs"]
-mod migration_0041_secure_delete_checkpoint_intents;
-#[path = "migrations/0042_group_state_checkpoints.rs"]
-mod migration_0042_group_state_checkpoints;
-#[path = "migrations/0043_transport_group_routes.rs"]
-mod migration_0043_transport_group_routes;
-#[path = "migrations/0044_local_group_deletion_frontiers.rs"]
-mod migration_0044_local_group_deletion_frontiers;
-#[path = "migrations/0045_timeline_canonical_order.rs"]
-mod migration_0045_timeline_canonical_order;
-#[path = "migrations/0046_message_group_state_epoch_index.rs"]
-mod migration_0046_message_group_state_epoch_index;
-#[path = "migrations/0047_normalized_message_records.rs"]
-mod migration_0047_normalized_message_records;
-#[path = "migrations/0048_deferred_peel_generations.rs"]
-mod migration_0048_deferred_peel_generations;
-#[path = "migrations/0049_pending_invite_index.rs"]
-mod migration_0049_pending_invite_index;
-#[path = "migrations/0050_direct_conversation_members.rs"]
-mod migration_0050_direct_conversation_members;
-#[path = "migrations/0051_prepared_group_image_uploads.rs"]
-mod migration_0051_prepared_group_image_uploads;
-#[path = "migrations/0052_epoch_backfill_intents.rs"]
-mod migration_0052_epoch_backfill_intents;
-#[path = "migrations/0053_account_delivery_recovery.rs"]
-mod migration_0053_account_delivery_recovery;
-#[path = "migrations/0054_transport_reconciliation_items.rs"]
-mod migration_0054_transport_reconciliation_items;
-#[path = "migrations/0055_epoch_stall_evidence.rs"]
-mod migration_0055_epoch_stall_evidence;
-#[path = "migrations/0056_chat_list_accepted_activity_high_water.rs"]
-mod migration_0056_chat_list_accepted_activity_high_water;
-#[path = "migrations/0057_openmls_values_msgpack.rs"]
-mod migration_0057_openmls_values_msgpack;
-#[path = "migrations/0058_processed_transport_ids.rs"]
-mod migration_0058_processed_transport_ids;
-#[path = "migrations/0059_chat_list_unread_membership.rs"]
-mod migration_0059_chat_list_unread_membership;
-#[path = "migrations/0060_released_transport_receipts.rs"]
-mod migration_0060_released_transport_receipts;
-#[path = "migrations/0061_transport_reconciliation_replay_cursor.rs"]
-mod migration_0061_transport_reconciliation_replay_cursor;
-#[path = "migrations/0062_chat_list_preview_indexes.rs"]
-mod migration_0062_chat_list_preview_indexes;
-#[path = "migrations/0063_query_indexes.rs"]
-mod migration_0063_query_indexes;
-#[path = "migrations/0064_own_commit_intents.rs"]
-mod migration_0064_own_commit_intents;
-#[path = "migrations/0065_chat_presentation.rs"]
-mod migration_0065_chat_presentation;
-#[path = "migrations/0066_chat_presentation_maintenance.rs"]
-mod migration_0066_chat_presentation_maintenance;
-#[path = "migrations/0067_invitation_recovery.rs"]
-mod migration_0067_invitation_recovery;
-#[path = "migrations/0068_media_epoch_index.rs"]
-mod migration_0068_media_epoch_index;
-#[path = "migrations/0069_chat_readiness_index.rs"]
-mod migration_0069_chat_readiness_index;
-#[path = "migrations/0070_forgotten_groups.rs"]
-mod migration_0070_forgotten_groups;
-#[path = "migrations/0071_group_reset_cutoff.rs"]
-mod migration_0071_group_reset_cutoff;
-#[path = "migrations/0072_chat_list_pages.rs"]
-mod migration_0072_chat_list_pages;
 #[cfg(test)]
 #[path = "migrations/query_work_tests.rs"]
 mod query_work_tests;
@@ -169,196 +25,6 @@ use crate::SqliteResultExt;
 use cgka_traits::storage::{StorageError, StorageResult};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-#[path = "migrations/0073_message_draft_revisions.rs"]
-mod migration_0073_message_draft_revisions;
-
-#[path = "migrations/0074_chat_list_invite_attention.rs"]
-mod migration_0074_chat_list_invite_attention;
-#[path = "migrations/0075_user_blocks.rs"]
-mod migration_0075_user_blocks;
-#[path = "migrations/0076_accepted_edits.rs"]
-mod migration_0076_accepted_edits;
-#[path = "migrations/0077_avatar_cache.rs"]
-mod migration_0077_avatar_cache;
-#[path = "migrations/0078_avatar_acquisition.rs"]
-mod migration_0078_avatar_acquisition;
-#[path = "migrations/0079_content_reports.rs"]
-mod migration_0079_content_reports;
-#[path = "migrations/0080_avatar_target_lookup.rs"]
-mod migration_0080_avatar_target_lookup;
-#[path = "migrations/0081_attachment_history.rs"]
-mod migration_0081_attachment_history;
-#[path = "migrations/0083_attachment_acquisition.rs"]
-mod migration_0083_attachment_acquisition;
-#[path = "migrations/0084_attachment_worker_demand.rs"]
-mod migration_0084_attachment_worker_demand;
-#[path = "migrations/0085_attachment_partials.rs"]
-mod migration_0085_attachment_partials;
-#[path = "migrations/0086_attachment_controls.rs"]
-mod migration_0086_attachment_controls;
-#[path = "migrations/0089_local_submissions.rs"]
-mod migration_0089_local_submissions;
-#[path = "migrations/0090_poll_response_edges.rs"]
-mod migration_0090_poll_response_edges;
-#[path = "migrations/0091_account_local_identity.rs"]
-mod migration_0091_account_local_identity;
-#[path = "migrations/0092_account_recovery_owner.rs"]
-mod migration_0092_account_recovery_owner;
-#[path = "migrations/0093_recovery_route_snapshot.rs"]
-mod migration_0093_recovery_route_snapshot;
-#[path = "migrations/0094_qualified_stall_observations.rs"]
-mod migration_0094_qualified_stall_observations;
-#[path = "migrations/0095_recovery_comparison.rs"]
-mod migration_0095_recovery_comparison;
-#[path = "migrations/0096_account_delivery_spill.rs"]
-mod migration_0096_account_delivery_spill;
-#[path = "migrations/0097_loss_created_at_bound.rs"]
-mod migration_0097_loss_created_at_bound;
-#[path = "migrations/0098_recovery_history_notices.rs"]
-mod migration_0098_recovery_history_notices;
-#[path = "migrations/0099_attachment_preparation_deferrals.rs"]
-mod migration_0099_attachment_preparation_deferrals;
-#[path = "migrations/0100_attachment_explicit_priority.rs"]
-mod migration_0100_attachment_explicit_priority;
-#[path = "migrations/0101_outgoing_attachment_uploads.rs"]
-mod migration_0101_outgoing_attachment_uploads;
-#[path = "migrations/0102_attachment_emoji_role.rs"]
-mod migration_0102_attachment_emoji_role;
-#[path = "migrations/0103_outgoing_attachment_upload_bodies.rs"]
-mod migration_0103_outgoing_attachment_upload_bodies;
-#[path = "migrations/0104_file_attachment_retention.rs"]
-mod migration_0104_file_attachment_retention;
-#[path = "migrations/0105_file_attachment_partials.rs"]
-mod migration_0105_file_attachment_partials;
-#[path = "migrations/0106_retained_attachment_chunks.rs"]
-mod migration_0106_retained_attachment_chunks;
-#[path = "migrations/0107_moderation_report_outbox.rs"]
-mod migration_0107_moderation_report_outbox;
-#[path = "migrations/0108_account_attachment_history.rs"]
-mod migration_0108_account_attachment_history;
-#[path = "migrations/0109_attachment_storage_block.rs"]
-mod migration_0109_attachment_storage_block;
-#[path = "migrations/0110_media_files.rs"]
-mod migration_0110_media_files;
-#[path = "migrations/0111_message_openmls_content.rs"]
-mod migration_0111_message_openmls_content;
-#[path = "migrations/0112_wire_partials.rs"]
-mod migration_0112_wire_partials;
-#[path = "migrations/0113_staged_media.rs"]
-mod migration_0113_staged_media;
-#[path = "migrations/0114_avatar_media_files.rs"]
-mod migration_0114_avatar_media_files;
-#[path = "migrations/0115_recovery_replay_admission.rs"]
-mod migration_0115_recovery_replay_admission;
-#[path = "migrations/0116_attachment_keep_media.rs"]
-mod migration_0116_attachment_keep_media;
-#[path = "migrations/0117_push_token_reshare_repair.rs"]
-mod migration_0117_push_token_reshare_repair;
-#[path = "migrations/0118_push_token_gossip_state.rs"]
-mod migration_0118_push_token_gossip_state;
-#[path = "migrations/0119_push_snapshot_owed.rs"]
-mod migration_0119_push_snapshot_owed;
-#[path = "migrations/0120_member_count_accounts.rs"]
-mod migration_0120_member_count_accounts;
-#[path = "migrations/0121_drop_member_capabilities.rs"]
-mod migration_0121_drop_member_capabilities;
-#[path = "migrations/0122_push_join_window.rs"]
-mod migration_0122_push_join_window;
-#[path = "migrations/0123_recovery_coverage_ledger.rs"]
-mod migration_0123_recovery_coverage_ledger;
-#[path = "migrations/0124_recovery_attempt_cap.rs"]
-mod migration_0124_recovery_attempt_cap;
-#[path = "migrations/0125_device_groups.rs"]
-mod migration_0125_device_groups;
-#[path = "migrations/0126_recovery_coverage_uncovers.rs"]
-mod migration_0126_recovery_coverage_uncovers;
-#[path = "migrations/0127_recovery_units.rs"]
-mod migration_0127_recovery_units;
-#[path = "migrations/0128_loss_evidence_routes.rs"]
-mod migration_0128_loss_evidence_routes;
-#[path = "migrations/0129_device_group_welcome_expectations.rs"]
-mod migration_0129_device_group_welcome_expectations;
-#[path = "migrations/0130_recovery_coverage_remainders.rs"]
-mod migration_0130_recovery_coverage_remainders;
-#[path = "migrations/0131_account_sign_ins.rs"]
-mod migration_0131_account_sign_ins;
-#[path = "migrations/0132_loss_import_revision.rs"]
-mod migration_0132_loss_import_revision;
-#[path = "migrations/0133_device_links.rs"]
-mod migration_0133_device_links;
-#[path = "migrations/0134_recovery_recheck_revision.rs"]
-mod migration_0134_recovery_recheck_revision;
-#[path = "migrations/0135_recovery_unit_fences.rs"]
-mod migration_0135_recovery_unit_fences;
-#[path = "migrations/0136_recovery_conversion.rs"]
-mod migration_0136_recovery_conversion;
-#[path = "migrations/0137_device_renames.rs"]
-mod migration_0137_device_renames;
-#[path = "migrations/0138_account_device_history_keys.rs"]
-mod migration_0138_account_device_history_keys;
-#[path = "migrations/0139_app_event_imports.rs"]
-mod migration_0139_app_event_imports;
-#[path = "migrations/0140_private_key_packages.rs"]
-mod migration_0140_private_key_packages;
-#[path = "migrations/0141_sonar_stickers.rs"]
-mod migration_0141_sonar_stickers;
-#[path = "migrations/0142_sticker_asset_history.rs"]
-mod migration_0142_sticker_asset_history;
-#[path = "migrations/0143_device_activity.rs"]
-mod migration_0143_device_activity;
-#[path = "migrations/0144_announced_key_packages.rs"]
-mod migration_0144_announced_key_packages;
-#[path = "migrations/0145_roster_tag_keys.rs"]
-mod migration_0145_roster_tag_keys;
-#[path = "migrations/0146_device_removals.rs"]
-mod migration_0146_device_removals;
-#[path = "migrations/0147_device_removed_membership.rs"]
-mod migration_0147_device_removed_membership;
-#[path = "migrations/0148_compromise_warning.rs"]
-mod migration_0148_compromise_warning;
-#[path = "migrations/0149_history_deliveries.rs"]
-mod migration_0149_history_deliveries;
-#[path = "migrations/0150_epoch_gap_retries.rs"]
-mod migration_0150_epoch_gap_retries;
-#[path = "migrations/0151_recovery_unit_saturated_second.rs"]
-mod migration_0151_recovery_unit_saturated_second;
-#[path = "migrations/0152_reopened_epoch_gaps.rs"]
-mod migration_0152_reopened_epoch_gaps;
-#[path = "migrations/0153_recovery_copies.rs"]
-mod migration_0153_recovery_copies;
-#[path = "migrations/0160_sibling_welcomes.rs"]
-mod migration_0160_sibling_welcomes;
-#[path = "migrations/0161_small_state.rs"]
-mod migration_0161_small_state;
-#[path = "migrations/0162_imported_media_file_keys.rs"]
-mod migration_0162_imported_media_file_keys;
-#[path = "migrations/0163_backup_recovery_key.rs"]
-mod migration_0163_backup_recovery_key;
-#[path = "migrations/0164_backup_ledger.rs"]
-mod migration_0164_backup_ledger;
-#[path = "migrations/0165_drop_announced_key_packages.rs"]
-mod migration_0165_drop_announced_key_packages;
-#[path = "migrations/0166_blossom_history_deliveries.rs"]
-mod migration_0166_blossom_history_deliveries;
-#[path = "migrations/0168_backup_restore.rs"]
-mod migration_0168_backup_restore;
-#[path = "migrations/0169_sibling_welcome_resends.rs"]
-mod migration_0169_sibling_welcome_resends;
-#[path = "migrations/0170_invitation_decisions.rs"]
-mod migration_0170_invitation_decisions;
-#[path = "migrations/0172_group_rejoin.rs"]
-mod migration_0172_group_rejoin;
-#[path = "migrations/0175_pending_ref_watermark.rs"]
-mod migration_0175_pending_ref_watermark;
-
-#[path = "migrations/0082_deletion_provenance.rs"]
-mod migration_0082_deletion_provenance;
-
-#[path = "migrations/0087_attachment_automatic_history.rs"]
-mod migration_0087_attachment_automatic_history;
-#[path = "migrations/0088_draft_attachment_descriptors.rs"]
-mod migration_0088_draft_attachment_descriptors;
-
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
     pub(crate) version: i64,
@@ -368,1595 +34,521 @@ pub(crate) struct Migration {
     pub(crate) apply: fn(&Transaction<'_>) -> StorageResult<()>,
 }
 
-#[path = "migrations/0167_reaction_attachment_sources.rs"]
-mod migration_0167_reaction_attachment_sources;
-#[path = "migrations/0171_device_edit_settings.rs"]
-mod migration_0171_device_edit_settings;
-#[path = "migrations/0173_recipient_confirmed_sends.rs"]
-mod migration_0173_recipient_confirmed_sends;
+macro_rules! register_migrations {
+    ($(
+        #[path = $path:literal]
+        $(#[$scope:ident])?
+        mod $module:ident;
+    )+) => {
+        $(
+            #[path = $path]
+            mod $module;
+        )+
 
-#[path = "migrations/0174_heartbeat_welcome_repair.rs"]
-mod migration_0174_heartbeat_welcome_repair;
-#[path = "migrations/0176_device_group_moves.rs"]
-mod migration_0176_device_group_moves;
-#[path = "migrations/0177_welcome_failure_size_class.rs"]
-mod migration_0177_welcome_failure_size_class;
-#[path = "migrations/0178_emoji_sets.rs"]
-mod migration_0178_emoji_sets;
-#[path = "migrations/0179_chat_list_kind.rs"]
-mod migration_0179_chat_list_kind;
-#[path = "migrations/0180_removal_validation.rs"]
-mod migration_0180_removal_validation;
-#[path = "migrations/0200_chat_list_search_text.rs"]
-mod migration_0200_chat_list_search_text;
-#[path = "migrations/0201_device_inactivity_clock.rs"]
-mod migration_0201_device_inactivity_clock;
-#[path = "migrations/0202_sticker_pack_relays.rs"]
-mod migration_0202_sticker_pack_relays;
-#[path = "migrations/0203_prepared_group_member_outcomes.rs"]
-mod migration_0203_prepared_group_member_outcomes;
-#[path = "migrations/0204_deleted_failed_sends.rs"]
-mod migration_0204_deleted_failed_sends;
-#[path = "migrations/0205_attachment_storage_readmitted.rs"]
-mod migration_0205_attachment_storage_readmitted;
-#[path = "migrations/0206_committed_rosters.rs"]
-mod migration_0206_committed_rosters;
-#[path = "migrations/0207_commit_refusals.rs"]
-mod migration_0207_commit_refusals;
-#[path = "migrations/0208_nip22_comments.rs"]
-mod migration_0208_nip22_comments;
-#[path = "migrations/0209_file_backed_draft_attachments.rs"]
-mod migration_0209_file_backed_draft_attachments;
-#[path = "migrations/0210_changes_not_delivered.rs"]
-mod migration_0210_changes_not_delivered;
-#[path = "migrations/0211_sign_in_removals.rs"]
-mod migration_0211_sign_in_removals;
-#[path = "migrations/0212_attachment_body_removals.rs"]
-mod migration_0212_attachment_body_removals;
-#[path = "migrations/0213_epoch_gap_visit_window.rs"]
-mod migration_0213_epoch_gap_visit_window;
-#[path = "migrations/0214_link_chat_progress.rs"]
-mod migration_0214_link_chat_progress;
-#[path = "migrations/0215_released_receipt_stall_evidence.rs"]
-mod migration_0215_released_receipt_stall_evidence;
-#[path = "migrations/0216_welcome_key_package_event_id.rs"]
-mod migration_0216_welcome_key_package_event_id;
-#[path = "migrations/0217_untyped_thread_messages.rs"]
-mod migration_0217_untyped_thread_messages;
-#[path = "migrations/0218_retired_agent_text_streams.rs"]
-mod migration_0218_retired_agent_text_streams;
-#[path = "migrations/0219_agent_item_order.rs"]
-mod migration_0219_agent_item_order;
-#[path = "migrations/0220_chat_activity_creation_fallback.rs"]
-mod migration_0220_chat_activity_creation_fallback;
-#[path = "migrations/0221_agent_item_expired_targets.rs"]
-mod migration_0221_agent_item_expired_targets;
-#[path = "migrations/0222_small_state_broadcast_devices.rs"]
-mod migration_0222_small_state_broadcast_devices;
-#[path = "migrations/0223_local_deletion_invitation.rs"]
-mod migration_0223_local_deletion_invitation;
-#[path = "migrations/0224_epoch_gap_evidence_floor.rs"]
-mod migration_0224_epoch_gap_evidence_floor;
-#[path = "migrations/0225_welcome_delivery_ledger.rs"]
-mod migration_0225_welcome_delivery_ledger;
-#[path = "migrations/0226_local_submission_refused.rs"]
-mod migration_0226_local_submission_refused;
-#[path = "migrations/0227_welcome_expiry_mark.rs"]
-mod migration_0227_welcome_expiry_mark;
-#[path = "migrations/0228_canonicalize_group_id_hex.rs"]
-mod migration_0228_canonicalize_group_id_hex;
-#[path = "migrations/0229_unsealed_welcome.rs"]
-mod migration_0229_unsealed_welcome;
-#[path = "migrations/0230_recovery_hot_path_indexes.rs"]
-mod migration_0230_recovery_hot_path_indexes;
-#[path = "migrations/0231_link_chat_closed_count.rs"]
-mod migration_0231_link_chat_closed_count;
-#[path = "migrations/0232_epoch_gap_gen3.rs"]
-mod migration_0232_epoch_gap_gen3;
-#[path = "migrations/0233_drop_gen2_recovery_tables.rs"]
-mod migration_0233_drop_gen2_recovery_tables;
-#[path = "migrations/0234_chat_list_unread_mentions.rs"]
-mod migration_0234_chat_list_unread_mentions;
-#[path = "migrations/0235_openmls_write_epoch.rs"]
-mod migration_0235_openmls_write_epoch;
-#[path = "migrations/0236_recovery_route_pacing.rs"]
-mod migration_0236_recovery_route_pacing;
-#[path = "migrations/0237_transport_fanout_schedule.rs"]
-mod migration_0237_transport_fanout_schedule;
-#[path = "migrations/0238_local_submission_media_receipt.rs"]
-mod migration_0238_local_submission_media_receipt;
-#[path = "migrations/0239_multi_suite_lifecycle_and_history_keys.rs"]
-mod migration_0239_multi_suite_lifecycle_and_history_keys;
-#[path = "migrations/0240_durable_invite_plans.rs"]
-mod migration_0240_durable_invite_plans;
-#[path = "migrations/0241_drop_legacy_attachment_partials.rs"]
-mod migration_0241_drop_legacy_attachment_partials;
-#[path = "migrations/0242_cache_schema_versions.rs"]
-mod migration_0242_cache_schema_versions;
-#[path = "migrations/0243_chat_activity_anchors.rs"]
-mod migration_0243_chat_activity_anchors;
-#[path = "migrations/0244_sign_in_ciphersuite.rs"]
-mod migration_0244_sign_in_ciphersuite;
-#[path = "migrations/0245_ratchet_tree_reference_receive.rs"]
-mod migration_0245_ratchet_tree_reference_receive;
-#[path = "migrations/0246_widen_backup_recovery_keys.rs"]
-mod migration_0246_widen_backup_recovery_keys;
-#[path = "migrations/0247_ratchet_tree_reference_send.rs"]
-mod migration_0247_ratchet_tree_reference_send;
-#[path = "migrations/0248_group_reinit_lineage.rs"]
-mod migration_0248_group_reinit_lineage;
-#[path = "migrations/0249_app_event_retention_expiry_index.rs"]
-mod migration_0249_app_event_retention_expiry_index;
-#[path = "migrations/0250_account_groups_reinitialized.rs"]
-mod migration_0250_account_groups_reinitialized;
-#[path = "migrations/0251_app_group_reinit_continuity.rs"]
-mod migration_0251_app_group_reinit_continuity;
-#[path = "migrations/0252_push_v2_state.rs"]
-mod migration_0252_push_v2_state;
-#[path = "migrations/0253_held_chat_avatars.rs"]
-mod migration_0253_held_chat_avatars;
-#[path = "migrations/0254_peer_pq_key_pins.rs"]
-mod migration_0254_peer_pq_key_pins;
-#[path = "migrations/0255_sign_in_pq_key.rs"]
-mod migration_0255_sign_in_pq_key;
-#[path = "migrations/0256_leaf_pq_key_incarnation.rs"]
-mod migration_0256_leaf_pq_key_incarnation;
-#[path = "migrations/0257_leaf_pq_key_held.rs"]
-mod migration_0257_leaf_pq_key_held;
-#[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
-mod migration_0258_peer_pq_key_pin_sets;
-#[path = "migrations/0259_external_tree_invite_consent.rs"]
-mod migration_0259_external_tree_invite_consent;
-#[path = "migrations/0260_automatic_fetch_policy.rs"]
-mod migration_0260_automatic_fetch_policy;
-#[path = "migrations/0261_salted_push_token_fingerprints.rs"]
-mod migration_0261_salted_push_token_fingerprints;
-#[path = "migrations/0262_app_event_content_scrubbed.rs"]
-mod migration_0262_app_event_content_scrubbed;
-#[path = "migrations/0263_openmls_values_v3.rs"]
-mod migration_0263_openmls_values_v3;
-#[path = "migrations/0264_binary_group_fanout_records.rs"]
-mod migration_0264_binary_group_fanout_records;
+        const MIGRATIONS: &[Migration] = &[
+            $({
+                let name = stringify!($module).split_at("migration_".len()).1;
+                let Ok(version) = i64::from_str_radix(name.split_at(4).0, 10) else {
+                    panic!("expected a four-digit migration version");
+                };
+                Migration {
+                    version,
+                    name,
+                    suspend_foreign_keys: register_migrations!(@scope $module $($scope)?),
+                    apply: $module::apply,
+                }
+            },)+
+        ];
+    };
+    (@scope $module:ident) => { &[] };
+    (@scope $module:ident suspend_foreign_keys) => { $module::SUSPEND_FOREIGN_KEYS };
+}
 
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "0001_initial_schema",
-        suspend_foreign_keys: &[],
-        apply: migration_0001_initial_schema::apply,
-    },
-    Migration {
-        version: 2,
-        name: "0002_account_device_signers",
-        suspend_foreign_keys: &[],
-        apply: migration_0002_account_device_signers::apply,
-    },
-    Migration {
-        version: 3,
-        name: "0003_group_foreign_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0003_group_foreign_keys::apply,
-    },
-    Migration {
-        version: 4,
-        name: "0004_app_timeline",
-        suspend_foreign_keys: &[],
-        apply: migration_0004_app_timeline::apply,
-    },
-    Migration {
-        version: 5,
-        name: "0005_account_projection",
-        suspend_foreign_keys: &[],
-        apply: migration_0005_account_projection::apply,
-    },
-    Migration {
-        version: 6,
-        name: "0006_chat_list_projection",
-        suspend_foreign_keys: &[],
-        apply: migration_0006_chat_list_projection::apply,
-    },
-    Migration {
-        version: 7,
-        name: "0007_timeline_projection_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0007_timeline_projection_indexes::apply,
-    },
-    Migration {
-        version: 8,
-        name: "0008_timeline_invalidation_status",
-        suspend_foreign_keys: &[],
-        apply: migration_0008_timeline_invalidation_status::apply,
-    },
-    Migration {
-        version: 9,
-        name: "0009_app_event_source_epoch",
-        suspend_foreign_keys: &[],
-        apply: migration_0009_app_event_source_epoch::apply,
-    },
-    Migration {
-        version: 10,
-        name: "0010_encrypted_media_epoch_secrets",
-        suspend_foreign_keys: &[],
-        apply: migration_0010_encrypted_media_epoch_secrets::apply,
-    },
-    Migration {
-        version: 11,
-        name: "0011_chat_list_avatar_url",
-        suspend_foreign_keys: &[],
-        apply: migration_0011_chat_list_avatar_url::apply,
-    },
-    Migration {
-        version: 12,
-        name: "0012_app_event_origin_commit",
-        suspend_foreign_keys: &[],
-        apply: migration_0012_app_event_origin_commit::apply,
-    },
-    Migration {
-        version: 13,
-        name: "0013_app_event_kind_order_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0013_app_event_kind_order_index::apply,
-    },
-    Migration {
-        version: 14,
-        name: "0014_message_timeline_reply_lookup_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0014_message_timeline_reply_lookup_index::apply,
-    },
-    Migration {
-        version: 15,
-        name: "0015_member_validation_cache",
-        suspend_foreign_keys: &[],
-        apply: migration_0015_member_validation_cache::apply,
-    },
-    Migration {
-        version: 16,
-        name: "0016_leave_requests",
-        suspend_foreign_keys: &[],
-        apply: migration_0016_leave_requests::apply,
-    },
-    Migration {
-        version: 17,
-        name: "0017_notification_settings_default_on",
-        suspend_foreign_keys: &[],
-        apply: migration_0017_notification_settings_default_on::apply,
-    },
-    Migration {
-        version: 18,
-        name: "0018_account_group_self_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0018_account_group_self_membership::apply,
-    },
-    Migration {
-        version: 19,
-        name: "0019_chat_list_unread_mention_count",
-        suspend_foreign_keys: &[],
-        apply: migration_0019_chat_list_unread_mention_count::apply,
-    },
-    Migration {
-        version: 20,
-        name: "0020_message_modifier_edges",
-        suspend_foreign_keys: &[],
-        apply: migration_0020_message_modifier_edges::apply,
-    },
-    Migration {
-        version: 21,
-        name: "0021_push_token_owner_signatures",
-        suspend_foreign_keys: &[],
-        apply: migration_0021_push_token_owner_signatures::apply,
-    },
-    Migration {
-        version: 22,
-        name: "0022_chat_list_self_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0022_chat_list_self_membership::apply,
-    },
-    Migration {
-        version: 23,
-        name: "0023_chat_list_projection_version",
-        suspend_foreign_keys: &[],
-        apply: migration_0023_chat_list_projection_version::apply,
-    },
-    Migration {
-        version: 24,
-        name: "0024_pending_welcome_delivery",
-        suspend_foreign_keys: &[],
-        apply: migration_0024_pending_welcome_delivery::apply,
-    },
-    Migration {
-        version: 25,
-        name: "0025_chat_notification_settings",
-        suspend_foreign_keys: &[],
-        apply: migration_0025_chat_notification_settings::apply,
-    },
-    Migration {
-        version: 26,
-        name: "0026_message_drafts",
-        suspend_foreign_keys: &[],
-        apply: migration_0026_message_drafts::apply,
-    },
-    Migration {
-        version: 27,
-        name: "0027_app_event_moderation_grant",
-        suspend_foreign_keys: &[],
-        apply: migration_0027_app_event_moderation_grant::apply,
-    },
-    Migration {
-        version: 28,
-        name: "0028_ingress_dedup",
-        suspend_foreign_keys: &[],
-        apply: migration_0028_ingress_dedup::apply,
-    },
-    Migration {
-        version: 29,
-        name: "0029_app_event_retention_decision",
-        suspend_foreign_keys: &[],
-        apply: migration_0029_app_event_retention_decision::apply,
-    },
-    Migration {
-        version: 30,
-        name: "0030_prior_nostr_routes",
-        suspend_foreign_keys: &[],
-        apply: migration_0030_prior_nostr_routes::apply,
-    },
-    Migration {
-        version: 31,
-        name: "0031_outbound_fanout",
-        suspend_foreign_keys: &[],
-        apply: migration_0031_outbound_fanout::apply,
-    },
-    Migration {
-        version: 32,
-        name: "0032_encrypted_media_secret_references",
-        suspend_foreign_keys: &[],
-        apply: migration_0032_encrypted_media_secret_references::apply,
-    },
-    Migration {
-        version: 33,
-        name: "0033_push_registration_gossip_outbox",
-        suspend_foreign_keys: &[],
-        apply: migration_0033_push_registration_gossip_outbox::apply,
-    },
-    Migration {
-        version: 34,
-        name: "0034_maintenance_publication",
-        suspend_foreign_keys: &[],
-        apply: migration_0034_maintenance_publication::apply,
-    },
-    Migration {
-        version: 35,
-        name: "0035_durable_convergence_passes",
-        suspend_foreign_keys: &[],
-        apply: migration_0035_durable_convergence_passes::apply,
-    },
-    Migration {
-        version: 36,
-        name: "0036_agent_stream_publisher_sequences",
-        suspend_foreign_keys: &[],
-        apply: migration_0036_agent_stream_publisher_sequences::apply,
-    },
-    Migration {
-        version: 37,
-        name: "0037_chat_list_semantic_timestamps",
-        suspend_foreign_keys: &[],
-        apply: migration_0037_chat_list_semantic_timestamps::apply,
-    },
-    Migration {
-        version: 38,
-        name: "0038_chat_list_interaction_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0038_chat_list_interaction_state::apply,
-    },
-    Migration {
-        version: 39,
-        name: "0039_chat_pin_positions",
-        suspend_foreign_keys: &[],
-        apply: migration_0039_chat_pin_positions::apply,
-    },
-    Migration {
-        version: 40,
-        name: "0040_disband_requests",
-        suspend_foreign_keys: &[],
-        apply: migration_0040_disband_requests::apply,
-    },
-    Migration {
-        version: 41,
-        name: "0041_secure_delete_checkpoint_intents",
-        suspend_foreign_keys: &[],
-        apply: migration_0041_secure_delete_checkpoint_intents::apply,
-    },
-    Migration {
-        version: 42,
-        name: "0042_group_state_checkpoints",
-        suspend_foreign_keys: &[],
-        apply: migration_0042_group_state_checkpoints::apply,
-    },
-    Migration {
-        version: 43,
-        name: "0043_transport_group_routes",
-        suspend_foreign_keys: &[],
-        apply: migration_0043_transport_group_routes::apply,
-    },
-    Migration {
-        version: 44,
-        name: "0044_local_group_deletion_frontiers",
-        suspend_foreign_keys: &[],
-        apply: migration_0044_local_group_deletion_frontiers::apply,
-    },
-    Migration {
-        version: 45,
-        name: "0045_timeline_canonical_order",
-        suspend_foreign_keys: &[],
-        apply: migration_0045_timeline_canonical_order::apply,
-    },
-    Migration {
-        version: 46,
-        name: "0046_message_group_state_epoch_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0046_message_group_state_epoch_index::apply,
-    },
-    Migration {
-        version: 47,
-        name: "0047_normalized_message_records",
-        suspend_foreign_keys: &[],
-        apply: migration_0047_normalized_message_records::apply,
-    },
-    Migration {
-        version: 48,
-        name: "0048_deferred_peel_generations",
-        suspend_foreign_keys: &[],
-        apply: migration_0048_deferred_peel_generations::apply,
-    },
-    Migration {
-        version: 49,
-        name: "0049_pending_invite_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0049_pending_invite_index::apply,
-    },
-    Migration {
-        version: 50,
-        name: "0050_direct_conversation_members",
-        suspend_foreign_keys: &[],
-        apply: migration_0050_direct_conversation_members::apply,
-    },
-    Migration {
-        version: 51,
-        name: "0051_prepared_group_image_uploads",
-        suspend_foreign_keys: &[],
-        apply: migration_0051_prepared_group_image_uploads::apply,
-    },
-    Migration {
-        version: 52,
-        name: "0052_epoch_backfill_intents",
-        suspend_foreign_keys: &[],
-        apply: migration_0052_epoch_backfill_intents::apply,
-    },
-    Migration {
-        version: 53,
-        name: "0053_account_delivery_recovery",
-        suspend_foreign_keys: &[],
-        apply: migration_0053_account_delivery_recovery::apply,
-    },
-    Migration {
-        version: 54,
-        name: "0054_transport_reconciliation_items",
-        suspend_foreign_keys: &[],
-        apply: migration_0054_transport_reconciliation_items::apply,
-    },
-    Migration {
-        version: 55,
-        name: "0055_epoch_stall_evidence",
-        suspend_foreign_keys: &[],
-        apply: migration_0055_epoch_stall_evidence::apply,
-    },
-    Migration {
-        version: 56,
-        name: "0056_chat_list_accepted_activity_high_water",
-        suspend_foreign_keys: &[],
-        apply: migration_0056_chat_list_accepted_activity_high_water::apply,
-    },
-    Migration {
-        version: 57,
-        name: "0057_openmls_values_msgpack",
-        suspend_foreign_keys: &[],
-        apply: migration_0057_openmls_values_msgpack::apply,
-    },
-    Migration {
-        version: 58,
-        name: "0058_processed_transport_ids",
-        suspend_foreign_keys: &[],
-        apply: migration_0058_processed_transport_ids::apply,
-    },
-    Migration {
-        version: 59,
-        name: "0059_chat_list_unread_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0059_chat_list_unread_membership::apply,
-    },
-    Migration {
-        version: 60,
-        name: "0060_released_transport_receipts",
-        suspend_foreign_keys: &[],
-        apply: migration_0060_released_transport_receipts::apply,
-    },
-    Migration {
-        version: 61,
-        name: "0061_transport_reconciliation_replay_cursor",
-        suspend_foreign_keys: &[],
-        apply: migration_0061_transport_reconciliation_replay_cursor::apply,
-    },
-    Migration {
-        version: 62,
-        name: "0062_chat_list_preview_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0062_chat_list_preview_indexes::apply,
-    },
-    Migration {
-        version: 63,
-        name: "0063_query_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0063_query_indexes::apply,
-    },
-    Migration {
-        version: 64,
-        name: "0064_own_commit_intents",
-        suspend_foreign_keys: &[],
-        apply: migration_0064_own_commit_intents::apply,
-    },
-    Migration {
-        version: 65,
-        name: "0065_chat_presentation",
-        suspend_foreign_keys: &[],
-        apply: migration_0065_chat_presentation::apply,
-    },
-    Migration {
-        version: 66,
-        name: "0066_chat_presentation_maintenance",
-        suspend_foreign_keys: &[],
-        apply: migration_0066_chat_presentation_maintenance::apply,
-    },
-    Migration {
-        version: 67,
-        name: "0067_invitation_recovery",
-        suspend_foreign_keys: &[],
-        apply: migration_0067_invitation_recovery::apply,
-    },
-    Migration {
-        version: 68,
-        name: "0068_media_epoch_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0068_media_epoch_index::apply,
-    },
-    Migration {
-        version: 69,
-        name: "0069_chat_readiness_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0069_chat_readiness_index::apply,
-    },
-    Migration {
-        version: 70,
-        name: "0070_forgotten_groups",
-        suspend_foreign_keys: &[],
-        apply: migration_0070_forgotten_groups::apply,
-    },
-    Migration {
-        version: 71,
-        name: "0071_group_reset_cutoff",
-        suspend_foreign_keys: &[],
-        apply: migration_0071_group_reset_cutoff::apply,
-    },
-    Migration {
-        version: 72,
-        name: "0072_chat_list_pages",
-        suspend_foreign_keys: &[],
-        apply: migration_0072_chat_list_pages::apply,
-    },
-    Migration {
-        version: 73,
-        name: "0073_message_draft_revisions",
-        suspend_foreign_keys: &[],
-        apply: migration_0073_message_draft_revisions::apply,
-    },
-    Migration {
-        version: 74,
-        name: "0074_chat_list_invite_attention",
-        suspend_foreign_keys: &[],
-        apply: migration_0074_chat_list_invite_attention::apply,
-    },
-    Migration {
-        version: 75,
-        name: "0075_user_blocks",
-        suspend_foreign_keys: &[],
-        apply: migration_0075_user_blocks::apply,
-    },
-    Migration {
-        version: 76,
-        name: "0076_accepted_edits",
-        suspend_foreign_keys: &[],
-        apply: migration_0076_accepted_edits::apply,
-    },
-    Migration {
-        version: 77,
-        name: "0077_avatar_cache",
-        suspend_foreign_keys: &[],
-        apply: migration_0077_avatar_cache::apply,
-    },
-    Migration {
-        version: 78,
-        name: "0078_avatar_acquisition",
-        suspend_foreign_keys: &[],
-        apply: migration_0078_avatar_acquisition::apply,
-    },
-    Migration {
-        version: 79,
-        name: "0079_content_reports",
-        suspend_foreign_keys: &[],
-        apply: migration_0079_content_reports::apply,
-    },
-    Migration {
-        version: 80,
-        name: "0080_avatar_target_lookup",
-        suspend_foreign_keys: &[],
-        apply: migration_0080_avatar_target_lookup::apply,
-    },
-    Migration {
-        version: 81,
-        name: "0081_attachment_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0081_attachment_history::apply,
-    },
-    Migration {
-        version: 82,
-        name: "0082_deletion_provenance",
-        suspend_foreign_keys: &[],
-        apply: migration_0082_deletion_provenance::apply,
-    },
-    Migration {
-        version: 83,
-        name: "0083_attachment_acquisition",
-        suspend_foreign_keys: &[],
-        apply: migration_0083_attachment_acquisition::apply,
-    },
-    Migration {
-        version: 84,
-        name: "0084_attachment_worker_demand",
-        suspend_foreign_keys: &[],
-        apply: migration_0084_attachment_worker_demand::apply,
-    },
-    Migration {
-        version: 85,
-        name: "0085_attachment_partials",
-        suspend_foreign_keys: &[],
-        apply: migration_0085_attachment_partials::apply,
-    },
-    Migration {
-        version: 86,
-        name: "0086_attachment_controls",
-        suspend_foreign_keys: &[],
-        apply: migration_0086_attachment_controls::apply,
-    },
-    Migration {
-        version: 87,
-        name: "0087_attachment_automatic_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0087_attachment_automatic_history::apply,
-    },
-    Migration {
-        version: 88,
-        name: "0088_draft_attachment_descriptors",
-        suspend_foreign_keys: &[],
-        apply: migration_0088_draft_attachment_descriptors::apply,
-    },
-    Migration {
-        version: 89,
-        name: "0089_local_submissions",
-        suspend_foreign_keys: &[],
-        apply: migration_0089_local_submissions::apply,
-    },
-    Migration {
-        version: 90,
-        name: "0090_poll_response_edges",
-        suspend_foreign_keys: &[],
-        apply: migration_0090_poll_response_edges::apply,
-    },
-    Migration {
-        version: 91,
-        name: "0091_account_local_identity",
-        suspend_foreign_keys: &[],
-        apply: migration_0091_account_local_identity::apply,
-    },
-    Migration {
-        version: 92,
-        name: "0092_account_recovery_owner",
-        suspend_foreign_keys: &[],
-        apply: migration_0092_account_recovery_owner::apply,
-    },
-    Migration {
-        version: 93,
-        name: "0093_recovery_route_snapshot",
-        suspend_foreign_keys: &[],
-        apply: migration_0093_recovery_route_snapshot::apply,
-    },
-    Migration {
-        version: 94,
-        name: "0094_qualified_stall_observations",
-        suspend_foreign_keys: &[],
-        apply: migration_0094_qualified_stall_observations::apply,
-    },
-    Migration {
-        version: 95,
-        name: "0095_recovery_comparison",
-        suspend_foreign_keys: &[],
-        apply: migration_0095_recovery_comparison::apply,
-    },
-    Migration {
-        version: 96,
-        name: "0096_account_delivery_spill",
-        suspend_foreign_keys: &[],
-        apply: migration_0096_account_delivery_spill::apply,
-    },
-    Migration {
-        version: 97,
-        name: "0097_loss_created_at_bound",
-        suspend_foreign_keys: &[],
-        apply: migration_0097_loss_created_at_bound::apply,
-    },
-    Migration {
-        version: 98,
-        name: "0098_recovery_history_notices",
-        suspend_foreign_keys: &[],
-        apply: migration_0098_recovery_history_notices::apply,
-    },
-    Migration {
-        version: 99,
-        name: "0099_attachment_preparation_deferrals",
-        suspend_foreign_keys: &[],
-        apply: migration_0099_attachment_preparation_deferrals::apply,
-    },
-    Migration {
-        version: 100,
-        name: "0100_attachment_explicit_priority",
-        suspend_foreign_keys: &[],
-        apply: migration_0100_attachment_explicit_priority::apply,
-    },
-    Migration {
-        version: 101,
-        name: "0101_outgoing_attachment_uploads",
-        suspend_foreign_keys: &[],
-        apply: migration_0101_outgoing_attachment_uploads::apply,
-    },
-    Migration {
-        version: 102,
-        name: "0102_attachment_emoji_role",
-        suspend_foreign_keys: &[],
-        apply: migration_0102_attachment_emoji_role::apply,
-    },
-    Migration {
-        version: 103,
-        name: "0103_outgoing_attachment_upload_bodies",
-        suspend_foreign_keys: &[],
-        apply: migration_0103_outgoing_attachment_upload_bodies::apply,
-    },
-    Migration {
-        version: 104,
-        name: "0104_file_attachment_retention",
-        suspend_foreign_keys: &[],
-        apply: migration_0104_file_attachment_retention::apply,
-    },
-    Migration {
-        version: 105,
-        name: "0105_file_attachment_partials",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0105_file_attachment_partials::apply,
-    },
-    Migration {
-        version: 106,
-        name: "0106_retained_attachment_chunks",
-        suspend_foreign_keys: &[],
-        apply: migration_0106_retained_attachment_chunks::apply,
-    },
-    Migration {
-        version: 107,
-        name: "0107_moderation_report_outbox",
-        suspend_foreign_keys: &[],
-        apply: migration_0107_moderation_report_outbox::apply,
-    },
-    Migration {
-        version: 108,
-        name: "0108_account_attachment_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0108_account_attachment_history::apply,
-    },
-    Migration {
-        version: 109,
-        name: "0109_attachment_storage_block",
-        suspend_foreign_keys: &[],
-        apply: migration_0109_attachment_storage_block::apply,
-    },
-    Migration {
-        version: 110,
-        name: "0110_media_files",
-        suspend_foreign_keys: &[],
-        apply: migration_0110_media_files::apply,
-    },
-    Migration {
-        version: 111,
-        name: "0111_message_openmls_content",
-        suspend_foreign_keys: &[],
-        apply: migration_0111_message_openmls_content::apply,
-    },
-    Migration {
-        version: 112,
-        name: "0112_wire_partials",
-        suspend_foreign_keys: &[],
-        apply: migration_0112_wire_partials::apply,
-    },
-    Migration {
-        version: 113,
-        name: "0113_staged_media",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0113_staged_media::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0113_staged_media::apply,
-    },
-    Migration {
-        version: 114,
-        name: "0114_avatar_media_files",
-        suspend_foreign_keys:
-            crate::base::migrations::migration_0114_avatar_media_files::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0114_avatar_media_files::apply,
-    },
-    Migration {
-        version: 115,
-        name: "0115_recovery_replay_admission",
-        suspend_foreign_keys: migration_0115_recovery_replay_admission::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0115_recovery_replay_admission::apply,
-    },
-    Migration {
-        version: 116,
-        name: "0116_attachment_keep_media",
-        suspend_foreign_keys: &[],
-        apply: migration_0116_attachment_keep_media::apply,
-    },
-    Migration {
-        version: 117,
-        name: "0117_push_token_reshare_repair",
-        suspend_foreign_keys: &[],
-        apply: migration_0117_push_token_reshare_repair::apply,
-    },
-    Migration {
-        version: 118,
-        name: "0118_push_token_gossip_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0118_push_token_gossip_state::apply,
-    },
-    Migration {
-        version: 119,
-        name: "0119_push_snapshot_owed",
-        suspend_foreign_keys: &[],
-        apply: migration_0119_push_snapshot_owed::apply,
-    },
-    Migration {
-        version: 120,
-        name: "0120_member_count_accounts",
-        suspend_foreign_keys: &[],
-        apply: migration_0120_member_count_accounts::apply,
-    },
-    Migration {
-        version: 121,
-        name: "0121_drop_member_capabilities",
-        suspend_foreign_keys: &[],
-        apply: migration_0121_drop_member_capabilities::apply,
-    },
-    Migration {
-        version: 122,
-        name: "0122_push_join_window",
-        suspend_foreign_keys: &[],
-        apply: migration_0122_push_join_window::apply,
-    },
-    Migration {
-        version: 123,
-        name: "0123_recovery_coverage_ledger",
-        suspend_foreign_keys: &[],
-        apply: migration_0123_recovery_coverage_ledger::apply,
-    },
-    Migration {
-        version: 124,
-        name: "0124_recovery_attempt_cap",
-        suspend_foreign_keys: &[],
-        apply: migration_0124_recovery_attempt_cap::apply,
-    },
-    Migration {
-        version: 125,
-        name: "0125_device_groups",
-        suspend_foreign_keys: &[],
-        apply: migration_0125_device_groups::apply,
-    },
-    Migration {
-        version: 126,
-        name: "0126_recovery_coverage_uncovers",
-        suspend_foreign_keys: &[],
-        apply: migration_0126_recovery_coverage_uncovers::apply,
-    },
-    Migration {
-        version: 127,
-        name: "0127_recovery_units",
-        suspend_foreign_keys: &[],
-        apply: migration_0127_recovery_units::apply,
-    },
-    Migration {
-        version: 128,
-        name: "0128_loss_evidence_routes",
-        suspend_foreign_keys: &[],
-        apply: migration_0128_loss_evidence_routes::apply,
-    },
-    Migration {
-        version: 129,
-        name: "0129_device_group_welcome_expectations",
-        suspend_foreign_keys: &[],
-        apply: migration_0129_device_group_welcome_expectations::apply,
-    },
-    Migration {
-        version: 130,
-        name: "0130_recovery_coverage_remainders",
-        suspend_foreign_keys: &[],
-        apply: migration_0130_recovery_coverage_remainders::apply,
-    },
-    Migration {
-        version: 131,
-        name: "0131_account_sign_ins",
-        suspend_foreign_keys: &[],
-        apply: migration_0131_account_sign_ins::apply,
-    },
-    Migration {
-        version: 132,
-        name: "0132_loss_import_revision",
-        suspend_foreign_keys: &[],
-        apply: migration_0132_loss_import_revision::apply,
-    },
-    Migration {
-        version: 133,
-        name: "0133_device_links",
-        suspend_foreign_keys: &[],
-        apply: migration_0133_device_links::apply,
-    },
-    Migration {
-        version: 134,
-        name: "0134_recovery_recheck_revision",
-        suspend_foreign_keys: &[],
-        apply: migration_0134_recovery_recheck_revision::apply,
-    },
-    Migration {
-        version: 135,
-        name: "0135_recovery_unit_fences",
-        suspend_foreign_keys: &[],
-        apply: migration_0135_recovery_unit_fences::apply,
-    },
-    Migration {
-        version: 136,
-        name: "0136_recovery_conversion",
-        suspend_foreign_keys: &[],
-        apply: migration_0136_recovery_conversion::apply,
-    },
-    Migration {
-        version: 137,
-        name: "0137_device_renames",
-        suspend_foreign_keys: &[],
-        apply: migration_0137_device_renames::apply,
-    },
-    Migration {
-        version: 138,
-        name: "0138_account_device_history_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0138_account_device_history_keys::apply,
-    },
-    Migration {
-        version: 139,
-        name: "0139_app_event_imports",
-        suspend_foreign_keys: &[],
-        apply: migration_0139_app_event_imports::apply,
-    },
-    Migration {
-        version: 140,
-        name: "0140_private_key_packages",
-        suspend_foreign_keys: &[],
-        apply: migration_0140_private_key_packages::apply,
-    },
-    Migration {
-        version: 141,
-        name: "0141_sonar_stickers",
-        suspend_foreign_keys: &[],
-        apply: migration_0141_sonar_stickers::apply,
-    },
-    Migration {
-        version: 142,
-        name: "0142_sticker_asset_history",
-        suspend_foreign_keys: &[],
-        apply: migration_0142_sticker_asset_history::apply,
-    },
-    Migration {
-        version: 143,
-        name: "0143_device_activity",
-        suspend_foreign_keys: &[],
-        apply: migration_0143_device_activity::apply,
-    },
-    Migration {
-        version: 144,
-        name: "0144_announced_key_packages",
-        suspend_foreign_keys: &[],
-        apply: migration_0144_announced_key_packages::apply,
-    },
-    Migration {
-        version: 145,
-        name: "0145_roster_tag_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0145_roster_tag_keys::apply,
-    },
-    Migration {
-        version: 146,
-        name: "0146_device_removals",
-        suspend_foreign_keys: &[],
-        apply: migration_0146_device_removals::apply,
-    },
-    Migration {
-        version: 147,
-        name: "0147_device_removed_membership",
-        suspend_foreign_keys: &[],
-        apply: migration_0147_device_removed_membership::apply,
-    },
-    Migration {
-        version: 148,
-        name: "0148_compromise_warning",
-        suspend_foreign_keys: &[],
-        apply: migration_0148_compromise_warning::apply,
-    },
-    Migration {
-        version: 149,
-        name: "0149_history_deliveries",
-        suspend_foreign_keys: &[],
-        apply: migration_0149_history_deliveries::apply,
-    },
-    Migration {
-        version: 150,
-        name: "0150_epoch_gap_retries",
-        suspend_foreign_keys: &[],
-        apply: migration_0150_epoch_gap_retries::apply,
-    },
-    Migration {
-        version: 151,
-        name: "0151_recovery_unit_saturated_second",
-        suspend_foreign_keys: &[],
-        apply: migration_0151_recovery_unit_saturated_second::apply,
-    },
-    Migration {
-        version: 152,
-        name: "0152_reopened_epoch_gaps",
-        suspend_foreign_keys: &[],
-        apply: migration_0152_reopened_epoch_gaps::apply,
-    },
-    Migration {
-        version: 153,
-        name: "0153_recovery_copies",
-        suspend_foreign_keys: &[],
-        apply: migration_0153_recovery_copies::apply,
-    },
-    Migration {
-        version: 160,
-        name: "0160_sibling_welcomes",
-        suspend_foreign_keys: &[],
-        apply: migration_0160_sibling_welcomes::apply,
-    },
-    Migration {
-        version: 161,
-        name: "0161_small_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0161_small_state::apply,
-    },
-    Migration {
-        version: 162,
-        name: "0162_imported_media_file_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0162_imported_media_file_keys::apply,
-    },
-    Migration {
-        version: 163,
-        name: "0163_backup_recovery_key",
-        suspend_foreign_keys: &[],
-        apply: migration_0163_backup_recovery_key::apply,
-    },
-    Migration {
-        version: 164,
-        name: "0164_backup_ledger",
-        suspend_foreign_keys: &[],
-        apply: migration_0164_backup_ledger::apply,
-    },
-    Migration {
-        version: 165,
-        name: "0165_drop_announced_key_packages",
-        suspend_foreign_keys: &[],
-        apply: migration_0165_drop_announced_key_packages::apply,
-    },
-    Migration {
-        version: 166,
-        name: "0166_blossom_history_deliveries",
-        suspend_foreign_keys: &[],
-        apply: migration_0166_blossom_history_deliveries::apply,
-    },
-    Migration {
-        version: 167,
-        name: "0167_reaction_attachment_sources",
-        suspend_foreign_keys: &[],
-        apply: migration_0167_reaction_attachment_sources::apply,
-    },
-    Migration {
-        version: 168,
-        name: "0168_backup_restore",
-        suspend_foreign_keys: &[],
-        apply: migration_0168_backup_restore::apply,
-    },
-    Migration {
-        version: 169,
-        name: "0169_sibling_welcome_resends",
-        suspend_foreign_keys: &[],
-        apply: migration_0169_sibling_welcome_resends::apply,
-    },
-    Migration {
-        version: 170,
-        name: "0170_invitation_decisions",
-        suspend_foreign_keys: &[],
-        apply: migration_0170_invitation_decisions::apply,
-    },
-    Migration {
-        version: 171,
-        name: "0171_device_edit_settings",
-        suspend_foreign_keys: &[],
-        apply: migration_0171_device_edit_settings::apply,
-    },
-    Migration {
-        version: 172,
-        name: "0172_group_rejoin",
-        suspend_foreign_keys: &[],
-        apply: migration_0172_group_rejoin::apply,
-    },
-    Migration {
-        version: 173,
-        name: "0173_recipient_confirmed_sends",
-        suspend_foreign_keys: &[],
-        apply: migration_0173_recipient_confirmed_sends::apply,
-    },
-    Migration {
-        version: 174,
-        name: "0174_heartbeat_welcome_repair",
-        suspend_foreign_keys: &[],
-        apply: migration_0174_heartbeat_welcome_repair::apply,
-    },
-    Migration {
-        version: 175,
-        name: "0175_pending_ref_watermark",
-        suspend_foreign_keys: &[],
-        apply: migration_0175_pending_ref_watermark::apply,
-    },
-    Migration {
-        version: 176,
-        name: "0176_device_group_moves",
-        suspend_foreign_keys: &[],
-        apply: migration_0176_device_group_moves::apply,
-    },
-    Migration {
-        version: 177,
-        name: "0177_welcome_failure_size_class",
-        suspend_foreign_keys: &[],
-        apply: migration_0177_welcome_failure_size_class::apply,
-    },
-    Migration {
-        version: 178,
-        name: "0178_emoji_sets",
-        suspend_foreign_keys: &[],
-        apply: migration_0178_emoji_sets::apply,
-    },
-    Migration {
-        version: 179,
-        name: "0179_chat_list_kind",
-        suspend_foreign_keys: &[],
-        apply: migration_0179_chat_list_kind::apply,
-    },
-    Migration {
-        version: 180,
-        name: "0180_removal_validation",
-        suspend_foreign_keys: &[],
-        apply: migration_0180_removal_validation::apply,
-    },
-    Migration {
-        version: 200,
-        name: "0200_chat_list_search_text",
-        suspend_foreign_keys: &[],
-        apply: migration_0200_chat_list_search_text::apply,
-    },
-    Migration {
-        version: 201,
-        name: "0201_device_inactivity_clock",
-        suspend_foreign_keys: &[],
-        apply: migration_0201_device_inactivity_clock::apply,
-    },
-    Migration {
-        version: 202,
-        name: "0202_sticker_pack_relays",
-        suspend_foreign_keys: &[],
-        apply: migration_0202_sticker_pack_relays::apply,
-    },
-    Migration {
-        version: 203,
-        name: "0203_prepared_group_member_outcomes",
-        suspend_foreign_keys: &[],
-        apply: migration_0203_prepared_group_member_outcomes::apply,
-    },
-    Migration {
-        version: 204,
-        name: "0204_deleted_failed_sends",
-        suspend_foreign_keys: &[],
-        apply: migration_0204_deleted_failed_sends::apply,
-    },
-    Migration {
-        version: 205,
-        name: "0205_attachment_storage_readmitted",
-        suspend_foreign_keys: &[],
-        apply: migration_0205_attachment_storage_readmitted::apply,
-    },
-    Migration {
-        version: 206,
-        name: "0206_committed_rosters",
-        suspend_foreign_keys: &[],
-        apply: migration_0206_committed_rosters::apply,
-    },
-    Migration {
-        version: 207,
-        name: "0207_commit_refusals",
-        suspend_foreign_keys: &[],
-        apply: migration_0207_commit_refusals::apply,
-    },
-    Migration {
-        version: 208,
-        name: "0208_nip22_comments",
-        suspend_foreign_keys: &[],
-        apply: migration_0208_nip22_comments::apply,
-    },
-    Migration {
-        version: 209,
-        name: "0209_file_backed_draft_attachments",
-        suspend_foreign_keys: &[],
-        apply: migration_0209_file_backed_draft_attachments::apply,
-    },
-    Migration {
-        version: 210,
-        name: "0210_changes_not_delivered",
-        suspend_foreign_keys: &[],
-        apply: migration_0210_changes_not_delivered::apply,
-    },
-    Migration {
-        version: 211,
-        name: "0211_sign_in_removals",
-        suspend_foreign_keys: &[],
-        apply: migration_0211_sign_in_removals::apply,
-    },
-    Migration {
-        version: 212,
-        name: "0212_attachment_body_removals",
-        suspend_foreign_keys: &[],
-        apply: migration_0212_attachment_body_removals::apply,
-    },
-    Migration {
-        version: 213,
-        name: "0213_epoch_gap_visit_window",
-        suspend_foreign_keys: &[],
-        apply: migration_0213_epoch_gap_visit_window::apply,
-    },
-    Migration {
-        version: 214,
-        name: "0214_link_chat_progress",
-        suspend_foreign_keys: &[],
-        apply: migration_0214_link_chat_progress::apply,
-    },
-    Migration {
-        version: 215,
-        name: "0215_released_receipt_stall_evidence",
-        suspend_foreign_keys: &[],
-        apply: migration_0215_released_receipt_stall_evidence::apply,
-    },
-    Migration {
-        version: 216,
-        name: "0216_welcome_key_package_event_id",
-        suspend_foreign_keys: &[],
-        apply: migration_0216_welcome_key_package_event_id::apply,
-    },
-    Migration {
-        version: 217,
-        name: "0217_untyped_thread_messages",
-        suspend_foreign_keys: &[],
-        apply: migration_0217_untyped_thread_messages::apply,
-    },
-    Migration {
-        version: 218,
-        name: "0218_retired_agent_text_streams",
-        suspend_foreign_keys: &[],
-        apply: migration_0218_retired_agent_text_streams::apply,
-    },
-    Migration {
-        version: 219,
-        name: "0219_agent_item_order",
-        suspend_foreign_keys: &[],
-        apply: migration_0219_agent_item_order::apply,
-    },
-    Migration {
-        version: 220,
-        name: "0220_chat_activity_creation_fallback",
-        suspend_foreign_keys: &[],
-        apply: migration_0220_chat_activity_creation_fallback::apply,
-    },
-    Migration {
-        version: 221,
-        name: "0221_agent_item_expired_targets",
-        suspend_foreign_keys: &[],
-        apply: migration_0221_agent_item_expired_targets::apply,
-    },
-    Migration {
-        version: 222,
-        name: "0222_small_state_broadcast_devices",
-        suspend_foreign_keys: &[],
-        apply: migration_0222_small_state_broadcast_devices::apply,
-    },
-    Migration {
-        version: 223,
-        name: "0223_local_deletion_invitation",
-        suspend_foreign_keys: &[],
-        apply: migration_0223_local_deletion_invitation::apply,
-    },
-    Migration {
-        version: 224,
-        name: "0224_epoch_gap_evidence_floor",
-        suspend_foreign_keys: &[],
-        apply: migration_0224_epoch_gap_evidence_floor::apply,
-    },
-    Migration {
-        version: 225,
-        name: "0225_welcome_delivery_ledger",
-        suspend_foreign_keys: &[],
-        apply: migration_0225_welcome_delivery_ledger::apply,
-    },
-    Migration {
-        version: 226,
-        name: "0226_local_submission_refused",
-        suspend_foreign_keys: &[],
-        apply: migration_0226_local_submission_refused::apply,
-    },
-    Migration {
-        version: 227,
-        name: "0227_welcome_expiry_mark",
-        suspend_foreign_keys: &[],
-        apply: migration_0227_welcome_expiry_mark::apply,
-    },
-    Migration {
-        version: 228,
-        name: "0228_canonicalize_group_id_hex",
-        suspend_foreign_keys: &[],
-        apply: migration_0228_canonicalize_group_id_hex::apply,
-    },
-    Migration {
-        version: 229,
-        name: "0229_unsealed_welcome",
-        suspend_foreign_keys: &[],
-        apply: migration_0229_unsealed_welcome::apply,
-    },
-    Migration {
-        version: 230,
-        name: "0230_recovery_hot_path_indexes",
-        suspend_foreign_keys: &[],
-        apply: migration_0230_recovery_hot_path_indexes::apply,
-    },
-    Migration {
-        version: 231,
-        name: "0231_link_chat_closed_count",
-        suspend_foreign_keys: &[],
-        apply: migration_0231_link_chat_closed_count::apply,
-    },
-    Migration {
-        version: 232,
-        name: "0232_epoch_gap_gen3",
-        suspend_foreign_keys: &[],
-        apply: migration_0232_epoch_gap_gen3::apply,
-    },
-    Migration {
-        version: 233,
-        name: "0233_drop_gen2_recovery_tables",
-        suspend_foreign_keys: &[],
-        apply: migration_0233_drop_gen2_recovery_tables::apply,
-    },
-    Migration {
-        version: 234,
-        name: "0234_chat_list_unread_mentions",
-        suspend_foreign_keys: &[],
-        apply: migration_0234_chat_list_unread_mentions::apply,
-    },
-    Migration {
-        version: 235,
-        name: "0235_openmls_write_epoch",
-        suspend_foreign_keys: &[],
-        apply: migration_0235_openmls_write_epoch::apply,
-    },
-    Migration {
-        version: 236,
-        name: "0236_recovery_route_pacing",
-        suspend_foreign_keys: &[],
-        apply: migration_0236_recovery_route_pacing::apply,
-    },
-    Migration {
-        version: 237,
-        name: "0237_transport_fanout_schedule",
-        suspend_foreign_keys: &[],
-        apply: migration_0237_transport_fanout_schedule::apply,
-    },
-    Migration {
-        version: 238,
-        name: "0238_local_submission_media_receipt",
-        suspend_foreign_keys: &[],
-        apply: migration_0238_local_submission_media_receipt::apply,
-    },
-    Migration {
-        version: 239,
-        name: "0239_multi_suite_lifecycle_and_history_keys",
-        suspend_foreign_keys: &[],
-        apply: migration_0239_multi_suite_lifecycle_and_history_keys::apply,
-    },
-    Migration {
-        version: 240,
-        name: "0240_durable_invite_plans",
-        suspend_foreign_keys: &[],
-        apply: migration_0240_durable_invite_plans::apply,
-    },
-    Migration {
-        version: 241,
-        name: "0241_drop_legacy_attachment_partials",
-        suspend_foreign_keys: &[],
-        apply: migration_0241_drop_legacy_attachment_partials::apply,
-    },
-    Migration {
-        version: 242,
-        name: "0242_cache_schema_versions",
-        suspend_foreign_keys: &[],
-        apply: migration_0242_cache_schema_versions::apply,
-    },
-    Migration {
-        version: 243,
-        name: "0243_chat_activity_anchors",
-        suspend_foreign_keys: &[],
-        apply: migration_0243_chat_activity_anchors::apply,
-    },
-    Migration {
-        version: 244,
-        name: "0244_sign_in_ciphersuite",
-        suspend_foreign_keys: &[],
-        apply: migration_0244_sign_in_ciphersuite::apply,
-    },
-    Migration {
-        version: 245,
-        name: "0245_ratchet_tree_reference_receive",
-        suspend_foreign_keys: &[],
-        apply: migration_0245_ratchet_tree_reference_receive::apply,
-    },
-    Migration {
-        version: 246,
-        name: "0246_widen_backup_recovery_keys",
-        suspend_foreign_keys: migration_0246_widen_backup_recovery_keys::SUSPEND_FOREIGN_KEYS,
-        apply: migration_0246_widen_backup_recovery_keys::apply,
-    },
-    Migration {
-        version: 247,
-        name: "0247_ratchet_tree_reference_send",
-        suspend_foreign_keys: &[],
-        apply: migration_0247_ratchet_tree_reference_send::apply,
-    },
-    Migration {
-        version: 248,
-        name: "0248_group_reinit_lineage",
-        suspend_foreign_keys: &[],
-        apply: migration_0248_group_reinit_lineage::apply,
-    },
-    Migration {
-        version: 249,
-        name: "0249_app_event_retention_expiry_index",
-        suspend_foreign_keys: &[],
-        apply: migration_0249_app_event_retention_expiry_index::apply,
-    },
-    Migration {
-        version: 250,
-        name: "0250_account_groups_reinitialized",
-        suspend_foreign_keys: &[],
-        apply: migration_0250_account_groups_reinitialized::apply,
-    },
-    Migration {
-        version: 251,
-        name: "0251_app_group_reinit_continuity",
-        suspend_foreign_keys: &[],
-        apply: migration_0251_app_group_reinit_continuity::apply,
-    },
-    Migration {
-        version: 252,
-        name: "0252_push_v2_state",
-        suspend_foreign_keys: &[],
-        apply: migration_0252_push_v2_state::apply,
-    },
-    Migration {
-        version: 253,
-        name: "0253_held_chat_avatars",
-        suspend_foreign_keys: &[],
-        apply: migration_0253_held_chat_avatars::apply,
-    },
-    Migration {
-        version: 254,
-        name: "0254_peer_pq_key_pins",
-        suspend_foreign_keys: &[],
-        apply: migration_0254_peer_pq_key_pins::apply,
-    },
-    Migration {
-        version: 255,
-        name: "0255_sign_in_pq_key",
-        suspend_foreign_keys: &[],
-        apply: migration_0255_sign_in_pq_key::apply,
-    },
-    Migration {
-        version: 256,
-        name: "0256_leaf_pq_key_incarnation",
-        suspend_foreign_keys: &[],
-        apply: migration_0256_leaf_pq_key_incarnation::apply,
-    },
-    Migration {
-        version: 257,
-        name: "0257_leaf_pq_key_held",
-        suspend_foreign_keys: &[],
-        apply: migration_0257_leaf_pq_key_held::apply,
-    },
-    Migration {
-        version: 258,
-        name: "0258_peer_pq_key_pin_sets",
-        suspend_foreign_keys: &[],
-        apply: migration_0258_peer_pq_key_pin_sets::apply,
-    },
-    Migration {
-        version: 259,
-        name: "0259_external_tree_invite_consent",
-        suspend_foreign_keys: &[],
-        apply: migration_0259_external_tree_invite_consent::apply,
-    },
-    Migration {
-        version: 260,
-        name: "0260_automatic_fetch_policy",
-        suspend_foreign_keys: &[],
-        apply: migration_0260_automatic_fetch_policy::apply,
-    },
-    Migration {
-        version: 261,
-        name: "0261_salted_push_token_fingerprints",
-        suspend_foreign_keys: &[],
-        apply: migration_0261_salted_push_token_fingerprints::apply,
-    },
-    Migration {
-        version: 262,
-        name: "0262_app_event_content_scrubbed",
-        suspend_foreign_keys: &[],
-        apply: migration_0262_app_event_content_scrubbed::apply,
-    },
-    Migration {
-        version: 263,
-        name: "0263_openmls_values_v3",
-        suspend_foreign_keys: &[],
-        apply: migration_0263_openmls_values_v3::apply,
-    },
-    Migration {
-        version: 264,
-        name: "0264_binary_group_fanout_records",
-        suspend_foreign_keys: &[],
-        apply: migration_0264_binary_group_fanout_records::apply,
-    },
-];
+register_migrations! {
+    #[path = "migrations/0001_initial_schema.rs"]
+    mod migration_0001_initial_schema;
+    #[path = "migrations/0002_account_device_signers.rs"]
+    mod migration_0002_account_device_signers;
+    #[path = "migrations/0003_group_foreign_keys.rs"]
+    mod migration_0003_group_foreign_keys;
+    #[path = "migrations/0004_app_timeline.rs"]
+    mod migration_0004_app_timeline;
+    #[path = "migrations/0005_account_projection.rs"]
+    mod migration_0005_account_projection;
+    #[path = "migrations/0006_chat_list_projection.rs"]
+    mod migration_0006_chat_list_projection;
+    #[path = "migrations/0007_timeline_projection_indexes.rs"]
+    mod migration_0007_timeline_projection_indexes;
+    #[path = "migrations/0008_timeline_invalidation_status.rs"]
+    mod migration_0008_timeline_invalidation_status;
+    #[path = "migrations/0009_app_event_source_epoch.rs"]
+    mod migration_0009_app_event_source_epoch;
+    #[path = "migrations/0010_encrypted_media_epoch_secrets.rs"]
+    mod migration_0010_encrypted_media_epoch_secrets;
+    #[path = "migrations/0011_chat_list_avatar_url.rs"]
+    mod migration_0011_chat_list_avatar_url;
+    #[path = "migrations/0012_app_event_origin_commit.rs"]
+    mod migration_0012_app_event_origin_commit;
+    #[path = "migrations/0013_app_event_kind_order_index.rs"]
+    mod migration_0013_app_event_kind_order_index;
+    #[path = "migrations/0014_message_timeline_reply_lookup_index.rs"]
+    mod migration_0014_message_timeline_reply_lookup_index;
+    #[path = "migrations/0015_member_validation_cache.rs"]
+    mod migration_0015_member_validation_cache;
+    #[path = "migrations/0016_leave_requests.rs"]
+    mod migration_0016_leave_requests;
+    #[path = "migrations/0017_notification_settings_default_on.rs"]
+    mod migration_0017_notification_settings_default_on;
+    #[path = "migrations/0018_account_group_self_membership.rs"]
+    mod migration_0018_account_group_self_membership;
+    #[path = "migrations/0019_chat_list_unread_mention_count.rs"]
+    mod migration_0019_chat_list_unread_mention_count;
+    #[path = "migrations/0020_message_modifier_edges.rs"]
+    mod migration_0020_message_modifier_edges;
+    #[path = "migrations/0021_push_token_owner_signatures.rs"]
+    mod migration_0021_push_token_owner_signatures;
+    #[path = "migrations/0022_chat_list_self_membership.rs"]
+    mod migration_0022_chat_list_self_membership;
+    #[path = "migrations/0023_chat_list_projection_version.rs"]
+    mod migration_0023_chat_list_projection_version;
+    #[path = "migrations/0024_pending_welcome_delivery.rs"]
+    mod migration_0024_pending_welcome_delivery;
+    #[path = "migrations/0025_chat_notification_settings.rs"]
+    mod migration_0025_chat_notification_settings;
+    #[path = "migrations/0026_message_drafts.rs"]
+    mod migration_0026_message_drafts;
+    #[path = "migrations/0027_app_event_moderation_grant.rs"]
+    mod migration_0027_app_event_moderation_grant;
+    #[path = "migrations/0028_ingress_dedup.rs"]
+    mod migration_0028_ingress_dedup;
+    #[path = "migrations/0029_app_event_retention_decision.rs"]
+    mod migration_0029_app_event_retention_decision;
+    #[path = "migrations/0030_prior_nostr_routes.rs"]
+    mod migration_0030_prior_nostr_routes;
+    #[path = "migrations/0031_outbound_fanout.rs"]
+    mod migration_0031_outbound_fanout;
+    #[path = "migrations/0032_encrypted_media_secret_references.rs"]
+    mod migration_0032_encrypted_media_secret_references;
+    #[path = "migrations/0033_push_registration_gossip_outbox.rs"]
+    mod migration_0033_push_registration_gossip_outbox;
+    #[path = "migrations/0034_maintenance_publication.rs"]
+    mod migration_0034_maintenance_publication;
+    #[path = "migrations/0035_durable_convergence_passes.rs"]
+    mod migration_0035_durable_convergence_passes;
+    #[path = "migrations/0036_agent_stream_publisher_sequences.rs"]
+    mod migration_0036_agent_stream_publisher_sequences;
+    #[path = "migrations/0037_chat_list_semantic_timestamps.rs"]
+    mod migration_0037_chat_list_semantic_timestamps;
+    #[path = "migrations/0038_chat_list_interaction_state.rs"]
+    mod migration_0038_chat_list_interaction_state;
+    #[path = "migrations/0039_chat_pin_positions.rs"]
+    mod migration_0039_chat_pin_positions;
+    #[path = "migrations/0040_disband_requests.rs"]
+    mod migration_0040_disband_requests;
+    #[path = "migrations/0041_secure_delete_checkpoint_intents.rs"]
+    mod migration_0041_secure_delete_checkpoint_intents;
+    #[path = "migrations/0042_group_state_checkpoints.rs"]
+    mod migration_0042_group_state_checkpoints;
+    #[path = "migrations/0043_transport_group_routes.rs"]
+    mod migration_0043_transport_group_routes;
+    #[path = "migrations/0044_local_group_deletion_frontiers.rs"]
+    mod migration_0044_local_group_deletion_frontiers;
+    #[path = "migrations/0045_timeline_canonical_order.rs"]
+    mod migration_0045_timeline_canonical_order;
+    #[path = "migrations/0046_message_group_state_epoch_index.rs"]
+    mod migration_0046_message_group_state_epoch_index;
+    #[path = "migrations/0047_normalized_message_records.rs"]
+    mod migration_0047_normalized_message_records;
+    #[path = "migrations/0048_deferred_peel_generations.rs"]
+    mod migration_0048_deferred_peel_generations;
+    #[path = "migrations/0049_pending_invite_index.rs"]
+    mod migration_0049_pending_invite_index;
+    #[path = "migrations/0050_direct_conversation_members.rs"]
+    mod migration_0050_direct_conversation_members;
+    #[path = "migrations/0051_prepared_group_image_uploads.rs"]
+    mod migration_0051_prepared_group_image_uploads;
+    #[path = "migrations/0052_epoch_backfill_intents.rs"]
+    mod migration_0052_epoch_backfill_intents;
+    #[path = "migrations/0053_account_delivery_recovery.rs"]
+    mod migration_0053_account_delivery_recovery;
+    #[path = "migrations/0054_transport_reconciliation_items.rs"]
+    mod migration_0054_transport_reconciliation_items;
+    #[path = "migrations/0055_epoch_stall_evidence.rs"]
+    mod migration_0055_epoch_stall_evidence;
+    #[path = "migrations/0056_chat_list_accepted_activity_high_water.rs"]
+    mod migration_0056_chat_list_accepted_activity_high_water;
+    #[path = "migrations/0057_openmls_values_msgpack.rs"]
+    mod migration_0057_openmls_values_msgpack;
+    #[path = "migrations/0058_processed_transport_ids.rs"]
+    mod migration_0058_processed_transport_ids;
+    #[path = "migrations/0059_chat_list_unread_membership.rs"]
+    mod migration_0059_chat_list_unread_membership;
+    #[path = "migrations/0060_released_transport_receipts.rs"]
+    mod migration_0060_released_transport_receipts;
+    #[path = "migrations/0061_transport_reconciliation_replay_cursor.rs"]
+    mod migration_0061_transport_reconciliation_replay_cursor;
+    #[path = "migrations/0062_chat_list_preview_indexes.rs"]
+    mod migration_0062_chat_list_preview_indexes;
+    #[path = "migrations/0063_query_indexes.rs"]
+    mod migration_0063_query_indexes;
+    #[path = "migrations/0064_own_commit_intents.rs"]
+    mod migration_0064_own_commit_intents;
+    #[path = "migrations/0065_chat_presentation.rs"]
+    mod migration_0065_chat_presentation;
+    #[path = "migrations/0066_chat_presentation_maintenance.rs"]
+    mod migration_0066_chat_presentation_maintenance;
+    #[path = "migrations/0067_invitation_recovery.rs"]
+    mod migration_0067_invitation_recovery;
+    #[path = "migrations/0068_media_epoch_index.rs"]
+    mod migration_0068_media_epoch_index;
+    #[path = "migrations/0069_chat_readiness_index.rs"]
+    mod migration_0069_chat_readiness_index;
+    #[path = "migrations/0070_forgotten_groups.rs"]
+    mod migration_0070_forgotten_groups;
+    #[path = "migrations/0071_group_reset_cutoff.rs"]
+    mod migration_0071_group_reset_cutoff;
+    #[path = "migrations/0072_chat_list_pages.rs"]
+    mod migration_0072_chat_list_pages;
+    #[path = "migrations/0073_message_draft_revisions.rs"]
+    mod migration_0073_message_draft_revisions;
+    #[path = "migrations/0074_chat_list_invite_attention.rs"]
+    mod migration_0074_chat_list_invite_attention;
+    #[path = "migrations/0075_user_blocks.rs"]
+    mod migration_0075_user_blocks;
+    #[path = "migrations/0076_accepted_edits.rs"]
+    mod migration_0076_accepted_edits;
+    #[path = "migrations/0077_avatar_cache.rs"]
+    mod migration_0077_avatar_cache;
+    #[path = "migrations/0078_avatar_acquisition.rs"]
+    mod migration_0078_avatar_acquisition;
+    #[path = "migrations/0079_content_reports.rs"]
+    mod migration_0079_content_reports;
+    #[path = "migrations/0080_avatar_target_lookup.rs"]
+    mod migration_0080_avatar_target_lookup;
+    #[path = "migrations/0081_attachment_history.rs"]
+    mod migration_0081_attachment_history;
+    #[path = "migrations/0082_deletion_provenance.rs"]
+    mod migration_0082_deletion_provenance;
+    #[path = "migrations/0083_attachment_acquisition.rs"]
+    mod migration_0083_attachment_acquisition;
+    #[path = "migrations/0084_attachment_worker_demand.rs"]
+    mod migration_0084_attachment_worker_demand;
+    #[path = "migrations/0085_attachment_partials.rs"]
+    mod migration_0085_attachment_partials;
+    #[path = "migrations/0086_attachment_controls.rs"]
+    mod migration_0086_attachment_controls;
+    #[path = "migrations/0087_attachment_automatic_history.rs"]
+    mod migration_0087_attachment_automatic_history;
+    #[path = "migrations/0088_draft_attachment_descriptors.rs"]
+    mod migration_0088_draft_attachment_descriptors;
+    #[path = "migrations/0089_local_submissions.rs"]
+    mod migration_0089_local_submissions;
+    #[path = "migrations/0090_poll_response_edges.rs"]
+    mod migration_0090_poll_response_edges;
+    #[path = "migrations/0091_account_local_identity.rs"]
+    mod migration_0091_account_local_identity;
+    #[path = "migrations/0092_account_recovery_owner.rs"]
+    mod migration_0092_account_recovery_owner;
+    #[path = "migrations/0093_recovery_route_snapshot.rs"]
+    mod migration_0093_recovery_route_snapshot;
+    #[path = "migrations/0094_qualified_stall_observations.rs"]
+    mod migration_0094_qualified_stall_observations;
+    #[path = "migrations/0095_recovery_comparison.rs"]
+    mod migration_0095_recovery_comparison;
+    #[path = "migrations/0096_account_delivery_spill.rs"]
+    mod migration_0096_account_delivery_spill;
+    #[path = "migrations/0097_loss_created_at_bound.rs"]
+    mod migration_0097_loss_created_at_bound;
+    #[path = "migrations/0098_recovery_history_notices.rs"]
+    mod migration_0098_recovery_history_notices;
+    #[path = "migrations/0099_attachment_preparation_deferrals.rs"]
+    mod migration_0099_attachment_preparation_deferrals;
+    #[path = "migrations/0100_attachment_explicit_priority.rs"]
+    mod migration_0100_attachment_explicit_priority;
+    #[path = "migrations/0101_outgoing_attachment_uploads.rs"]
+    mod migration_0101_outgoing_attachment_uploads;
+    #[path = "migrations/0102_attachment_emoji_role.rs"]
+    mod migration_0102_attachment_emoji_role;
+    #[path = "migrations/0103_outgoing_attachment_upload_bodies.rs"]
+    mod migration_0103_outgoing_attachment_upload_bodies;
+    #[path = "migrations/0104_file_attachment_retention.rs"]
+    mod migration_0104_file_attachment_retention;
+    #[path = "migrations/0105_file_attachment_partials.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0105_file_attachment_partials;
+    #[path = "migrations/0106_retained_attachment_chunks.rs"]
+    mod migration_0106_retained_attachment_chunks;
+    #[path = "migrations/0107_moderation_report_outbox.rs"]
+    mod migration_0107_moderation_report_outbox;
+    #[path = "migrations/0108_account_attachment_history.rs"]
+    mod migration_0108_account_attachment_history;
+    #[path = "migrations/0109_attachment_storage_block.rs"]
+    mod migration_0109_attachment_storage_block;
+    #[path = "migrations/0110_media_files.rs"]
+    mod migration_0110_media_files;
+    #[path = "migrations/0111_message_openmls_content.rs"]
+    mod migration_0111_message_openmls_content;
+    #[path = "migrations/0112_wire_partials.rs"]
+    mod migration_0112_wire_partials;
+    #[path = "migrations/0113_staged_media.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0113_staged_media;
+    #[path = "migrations/0114_avatar_media_files.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0114_avatar_media_files;
+    #[path = "migrations/0115_recovery_replay_admission.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0115_recovery_replay_admission;
+    #[path = "migrations/0116_attachment_keep_media.rs"]
+    mod migration_0116_attachment_keep_media;
+    #[path = "migrations/0117_push_token_reshare_repair.rs"]
+    mod migration_0117_push_token_reshare_repair;
+    #[path = "migrations/0118_push_token_gossip_state.rs"]
+    mod migration_0118_push_token_gossip_state;
+    #[path = "migrations/0119_push_snapshot_owed.rs"]
+    mod migration_0119_push_snapshot_owed;
+    #[path = "migrations/0120_member_count_accounts.rs"]
+    mod migration_0120_member_count_accounts;
+    #[path = "migrations/0121_drop_member_capabilities.rs"]
+    mod migration_0121_drop_member_capabilities;
+    #[path = "migrations/0122_push_join_window.rs"]
+    mod migration_0122_push_join_window;
+    #[path = "migrations/0123_recovery_coverage_ledger.rs"]
+    mod migration_0123_recovery_coverage_ledger;
+    #[path = "migrations/0124_recovery_attempt_cap.rs"]
+    mod migration_0124_recovery_attempt_cap;
+    #[path = "migrations/0125_device_groups.rs"]
+    mod migration_0125_device_groups;
+    #[path = "migrations/0126_recovery_coverage_uncovers.rs"]
+    mod migration_0126_recovery_coverage_uncovers;
+    #[path = "migrations/0127_recovery_units.rs"]
+    mod migration_0127_recovery_units;
+    #[path = "migrations/0128_loss_evidence_routes.rs"]
+    mod migration_0128_loss_evidence_routes;
+    #[path = "migrations/0129_device_group_welcome_expectations.rs"]
+    mod migration_0129_device_group_welcome_expectations;
+    #[path = "migrations/0130_recovery_coverage_remainders.rs"]
+    mod migration_0130_recovery_coverage_remainders;
+    #[path = "migrations/0131_account_sign_ins.rs"]
+    mod migration_0131_account_sign_ins;
+    #[path = "migrations/0132_loss_import_revision.rs"]
+    mod migration_0132_loss_import_revision;
+    #[path = "migrations/0133_device_links.rs"]
+    mod migration_0133_device_links;
+    #[path = "migrations/0134_recovery_recheck_revision.rs"]
+    mod migration_0134_recovery_recheck_revision;
+    #[path = "migrations/0135_recovery_unit_fences.rs"]
+    mod migration_0135_recovery_unit_fences;
+    #[path = "migrations/0136_recovery_conversion.rs"]
+    mod migration_0136_recovery_conversion;
+    #[path = "migrations/0137_device_renames.rs"]
+    mod migration_0137_device_renames;
+    #[path = "migrations/0138_account_device_history_keys.rs"]
+    mod migration_0138_account_device_history_keys;
+    #[path = "migrations/0139_app_event_imports.rs"]
+    mod migration_0139_app_event_imports;
+    #[path = "migrations/0140_private_key_packages.rs"]
+    mod migration_0140_private_key_packages;
+    #[path = "migrations/0141_sonar_stickers.rs"]
+    mod migration_0141_sonar_stickers;
+    #[path = "migrations/0142_sticker_asset_history.rs"]
+    mod migration_0142_sticker_asset_history;
+    #[path = "migrations/0143_device_activity.rs"]
+    mod migration_0143_device_activity;
+    #[path = "migrations/0144_announced_key_packages.rs"]
+    mod migration_0144_announced_key_packages;
+    #[path = "migrations/0145_roster_tag_keys.rs"]
+    mod migration_0145_roster_tag_keys;
+    #[path = "migrations/0146_device_removals.rs"]
+    mod migration_0146_device_removals;
+    #[path = "migrations/0147_device_removed_membership.rs"]
+    mod migration_0147_device_removed_membership;
+    #[path = "migrations/0148_compromise_warning.rs"]
+    mod migration_0148_compromise_warning;
+    #[path = "migrations/0149_history_deliveries.rs"]
+    mod migration_0149_history_deliveries;
+    #[path = "migrations/0150_epoch_gap_retries.rs"]
+    mod migration_0150_epoch_gap_retries;
+    #[path = "migrations/0151_recovery_unit_saturated_second.rs"]
+    mod migration_0151_recovery_unit_saturated_second;
+    #[path = "migrations/0152_reopened_epoch_gaps.rs"]
+    mod migration_0152_reopened_epoch_gaps;
+    #[path = "migrations/0153_recovery_copies.rs"]
+    mod migration_0153_recovery_copies;
+    #[path = "migrations/0160_sibling_welcomes.rs"]
+    mod migration_0160_sibling_welcomes;
+    #[path = "migrations/0161_small_state.rs"]
+    mod migration_0161_small_state;
+    #[path = "migrations/0162_imported_media_file_keys.rs"]
+    mod migration_0162_imported_media_file_keys;
+    #[path = "migrations/0163_backup_recovery_key.rs"]
+    mod migration_0163_backup_recovery_key;
+    #[path = "migrations/0164_backup_ledger.rs"]
+    mod migration_0164_backup_ledger;
+    #[path = "migrations/0165_drop_announced_key_packages.rs"]
+    mod migration_0165_drop_announced_key_packages;
+    #[path = "migrations/0166_blossom_history_deliveries.rs"]
+    mod migration_0166_blossom_history_deliveries;
+    #[path = "migrations/0167_reaction_attachment_sources.rs"]
+    mod migration_0167_reaction_attachment_sources;
+    #[path = "migrations/0168_backup_restore.rs"]
+    mod migration_0168_backup_restore;
+    #[path = "migrations/0169_sibling_welcome_resends.rs"]
+    mod migration_0169_sibling_welcome_resends;
+    #[path = "migrations/0170_invitation_decisions.rs"]
+    mod migration_0170_invitation_decisions;
+    #[path = "migrations/0171_device_edit_settings.rs"]
+    mod migration_0171_device_edit_settings;
+    #[path = "migrations/0172_group_rejoin.rs"]
+    mod migration_0172_group_rejoin;
+    #[path = "migrations/0173_recipient_confirmed_sends.rs"]
+    mod migration_0173_recipient_confirmed_sends;
+    #[path = "migrations/0174_heartbeat_welcome_repair.rs"]
+    mod migration_0174_heartbeat_welcome_repair;
+    #[path = "migrations/0175_pending_ref_watermark.rs"]
+    mod migration_0175_pending_ref_watermark;
+    #[path = "migrations/0176_device_group_moves.rs"]
+    mod migration_0176_device_group_moves;
+    #[path = "migrations/0177_welcome_failure_size_class.rs"]
+    mod migration_0177_welcome_failure_size_class;
+    #[path = "migrations/0178_emoji_sets.rs"]
+    mod migration_0178_emoji_sets;
+    #[path = "migrations/0179_chat_list_kind.rs"]
+    mod migration_0179_chat_list_kind;
+    #[path = "migrations/0180_removal_validation.rs"]
+    mod migration_0180_removal_validation;
+    #[path = "migrations/0200_chat_list_search_text.rs"]
+    mod migration_0200_chat_list_search_text;
+    #[path = "migrations/0201_device_inactivity_clock.rs"]
+    mod migration_0201_device_inactivity_clock;
+    #[path = "migrations/0202_sticker_pack_relays.rs"]
+    mod migration_0202_sticker_pack_relays;
+    #[path = "migrations/0203_prepared_group_member_outcomes.rs"]
+    mod migration_0203_prepared_group_member_outcomes;
+    #[path = "migrations/0204_deleted_failed_sends.rs"]
+    mod migration_0204_deleted_failed_sends;
+    #[path = "migrations/0205_attachment_storage_readmitted.rs"]
+    mod migration_0205_attachment_storage_readmitted;
+    #[path = "migrations/0206_committed_rosters.rs"]
+    mod migration_0206_committed_rosters;
+    #[path = "migrations/0207_commit_refusals.rs"]
+    mod migration_0207_commit_refusals;
+    #[path = "migrations/0208_nip22_comments.rs"]
+    mod migration_0208_nip22_comments;
+    #[path = "migrations/0209_file_backed_draft_attachments.rs"]
+    mod migration_0209_file_backed_draft_attachments;
+    #[path = "migrations/0210_changes_not_delivered.rs"]
+    mod migration_0210_changes_not_delivered;
+    #[path = "migrations/0211_sign_in_removals.rs"]
+    mod migration_0211_sign_in_removals;
+    #[path = "migrations/0212_attachment_body_removals.rs"]
+    mod migration_0212_attachment_body_removals;
+    #[path = "migrations/0213_epoch_gap_visit_window.rs"]
+    mod migration_0213_epoch_gap_visit_window;
+    #[path = "migrations/0214_link_chat_progress.rs"]
+    mod migration_0214_link_chat_progress;
+    #[path = "migrations/0215_released_receipt_stall_evidence.rs"]
+    mod migration_0215_released_receipt_stall_evidence;
+    #[path = "migrations/0216_welcome_key_package_event_id.rs"]
+    mod migration_0216_welcome_key_package_event_id;
+    #[path = "migrations/0217_untyped_thread_messages.rs"]
+    mod migration_0217_untyped_thread_messages;
+    #[path = "migrations/0218_retired_agent_text_streams.rs"]
+    mod migration_0218_retired_agent_text_streams;
+    #[path = "migrations/0219_agent_item_order.rs"]
+    mod migration_0219_agent_item_order;
+    #[path = "migrations/0220_chat_activity_creation_fallback.rs"]
+    mod migration_0220_chat_activity_creation_fallback;
+    #[path = "migrations/0221_agent_item_expired_targets.rs"]
+    mod migration_0221_agent_item_expired_targets;
+    #[path = "migrations/0222_small_state_broadcast_devices.rs"]
+    mod migration_0222_small_state_broadcast_devices;
+    #[path = "migrations/0223_local_deletion_invitation.rs"]
+    mod migration_0223_local_deletion_invitation;
+    #[path = "migrations/0224_epoch_gap_evidence_floor.rs"]
+    mod migration_0224_epoch_gap_evidence_floor;
+    #[path = "migrations/0225_welcome_delivery_ledger.rs"]
+    mod migration_0225_welcome_delivery_ledger;
+    #[path = "migrations/0226_local_submission_refused.rs"]
+    mod migration_0226_local_submission_refused;
+    #[path = "migrations/0227_welcome_expiry_mark.rs"]
+    mod migration_0227_welcome_expiry_mark;
+    #[path = "migrations/0228_canonicalize_group_id_hex.rs"]
+    mod migration_0228_canonicalize_group_id_hex;
+    #[path = "migrations/0229_unsealed_welcome.rs"]
+    mod migration_0229_unsealed_welcome;
+    #[path = "migrations/0230_recovery_hot_path_indexes.rs"]
+    mod migration_0230_recovery_hot_path_indexes;
+    #[path = "migrations/0231_link_chat_closed_count.rs"]
+    mod migration_0231_link_chat_closed_count;
+    #[path = "migrations/0232_epoch_gap_gen3.rs"]
+    mod migration_0232_epoch_gap_gen3;
+    #[path = "migrations/0233_drop_gen2_recovery_tables.rs"]
+    mod migration_0233_drop_gen2_recovery_tables;
+    #[path = "migrations/0234_chat_list_unread_mentions.rs"]
+    mod migration_0234_chat_list_unread_mentions;
+    #[path = "migrations/0235_openmls_write_epoch.rs"]
+    mod migration_0235_openmls_write_epoch;
+    #[path = "migrations/0236_recovery_route_pacing.rs"]
+    mod migration_0236_recovery_route_pacing;
+    #[path = "migrations/0237_transport_fanout_schedule.rs"]
+    mod migration_0237_transport_fanout_schedule;
+    #[path = "migrations/0238_local_submission_media_receipt.rs"]
+    mod migration_0238_local_submission_media_receipt;
+    #[path = "migrations/0239_multi_suite_lifecycle_and_history_keys.rs"]
+    mod migration_0239_multi_suite_lifecycle_and_history_keys;
+    #[path = "migrations/0240_durable_invite_plans.rs"]
+    mod migration_0240_durable_invite_plans;
+    #[path = "migrations/0241_drop_legacy_attachment_partials.rs"]
+    mod migration_0241_drop_legacy_attachment_partials;
+    #[path = "migrations/0242_cache_schema_versions.rs"]
+    mod migration_0242_cache_schema_versions;
+    #[path = "migrations/0243_chat_activity_anchors.rs"]
+    mod migration_0243_chat_activity_anchors;
+    #[path = "migrations/0244_sign_in_ciphersuite.rs"]
+    mod migration_0244_sign_in_ciphersuite;
+    #[path = "migrations/0245_ratchet_tree_reference_receive.rs"]
+    mod migration_0245_ratchet_tree_reference_receive;
+    #[path = "migrations/0246_widen_backup_recovery_keys.rs"]
+    #[suspend_foreign_keys]
+    mod migration_0246_widen_backup_recovery_keys;
+    #[path = "migrations/0247_ratchet_tree_reference_send.rs"]
+    mod migration_0247_ratchet_tree_reference_send;
+    #[path = "migrations/0248_group_reinit_lineage.rs"]
+    mod migration_0248_group_reinit_lineage;
+    #[path = "migrations/0249_app_event_retention_expiry_index.rs"]
+    mod migration_0249_app_event_retention_expiry_index;
+    #[path = "migrations/0250_account_groups_reinitialized.rs"]
+    mod migration_0250_account_groups_reinitialized;
+    #[path = "migrations/0251_app_group_reinit_continuity.rs"]
+    mod migration_0251_app_group_reinit_continuity;
+    #[path = "migrations/0252_push_v2_state.rs"]
+    mod migration_0252_push_v2_state;
+    #[path = "migrations/0253_held_chat_avatars.rs"]
+    mod migration_0253_held_chat_avatars;
+    #[path = "migrations/0254_peer_pq_key_pins.rs"]
+    mod migration_0254_peer_pq_key_pins;
+    #[path = "migrations/0255_sign_in_pq_key.rs"]
+    mod migration_0255_sign_in_pq_key;
+    #[path = "migrations/0256_leaf_pq_key_incarnation.rs"]
+    mod migration_0256_leaf_pq_key_incarnation;
+    #[path = "migrations/0257_leaf_pq_key_held.rs"]
+    mod migration_0257_leaf_pq_key_held;
+    #[path = "migrations/0258_peer_pq_key_pin_sets.rs"]
+    mod migration_0258_peer_pq_key_pin_sets;
+    #[path = "migrations/0259_external_tree_invite_consent.rs"]
+    mod migration_0259_external_tree_invite_consent;
+    #[path = "migrations/0260_automatic_fetch_policy.rs"]
+    mod migration_0260_automatic_fetch_policy;
+    #[path = "migrations/0261_salted_push_token_fingerprints.rs"]
+    mod migration_0261_salted_push_token_fingerprints;
+    #[path = "migrations/0262_app_event_content_scrubbed.rs"]
+    mod migration_0262_app_event_content_scrubbed;
+    #[path = "migrations/0263_openmls_values_v3.rs"]
+    mod migration_0263_openmls_values_v3;
+    #[path = "migrations/0264_binary_group_fanout_records.rs"]
+    mod migration_0264_binary_group_fanout_records;
+}
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
 /// so a test can compare it with the live projector. Test support only.

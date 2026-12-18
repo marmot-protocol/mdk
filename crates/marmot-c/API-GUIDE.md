@@ -1303,7 +1303,7 @@ Query advisory membership health and pending rejoin offers. Free with `marmot_gr
 
 ### `marmot_group_mls_state`
 
-Current MLS state (epoch, member count, required components) for the conversation developer/debug view. Free with `marmot_app_group_mls_state_free`.
+Current MLS state (epoch, member count, required components, and `encryption_status` as `MarmotGroupEncryptionStatus`) for the conversation view. Free with `marmot_app_group_mls_state_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_mls_state)
 

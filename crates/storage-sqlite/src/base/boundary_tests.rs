@@ -308,6 +308,14 @@ fn walk_items(
     files: &mut Vec<SourceFile>,
 ) {
     for item in items {
+        if let syn::Item::Macro(call) = item
+            && call.mac.path.is_ident("register_migrations")
+        {
+            // The WAL truncate and VACUUM check also scans the numbered migration bodies.
+            let modules = call.mac.parse_body::<syn::File>().unwrap();
+            walk_items(&modules.items, file_dir, child_dir, inline, files);
+            continue;
+        }
         let syn::Item::Mod(module) = item else {
             continue;
         };

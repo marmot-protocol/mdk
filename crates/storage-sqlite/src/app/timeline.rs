@@ -4998,27 +4998,9 @@ fn timeline_records_by_ids_tx(
     let mut messages = Vec::new();
     for chunk in message_ids.chunks(chunk_limit) {
         let placeholders = in_placeholders(chunk.len());
-        let sql = format!(
-            "SELECT timeline.message_id_hex, timeline.source_message_id_hex, timeline.source_epoch,
-                    source.retention_seconds, source.retention_expires_at,
-                    timeline.direction, timeline.group_id_hex, timeline.sender,
-                    timeline.plaintext, timeline.kind, timeline.tags_json, timeline.timeline_at,
-                    timeline.received_at, timeline.reply_to_message_id_hex, timeline.media_json,
-                    timeline.reactions_json, timeline.deleted,
-                    timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json, timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
-                    {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
-                    (SELECT local.client_token FROM local_message_submissions local WHERE local.group_id_hex=timeline.group_id_hex AND local.message_id_hex=timeline.message_id_hex) AS client_token,
-                    {TIMELINE_IMPORT_PROVENANCE_SQL},
-                    {TIMELINE_IMPORT_LABEL_SQL} AS imported_source_label
-             FROM message_timeline AS timeline
-             LEFT JOIN app_events AS source
-               ON source.group_id_hex = timeline.group_id_hex
-              AND source.message_id_hex = timeline.message_id_hex
-             LEFT JOIN app_event_imports AS imported
-               ON imported.group_id_hex = timeline.group_id_hex
-              AND imported.message_id_hex = timeline.message_id_hex
-             WHERE {group_predicate}
-               AND timeline.message_id_hex IN ({placeholders})"
+        let sql = timeline_record_sql(
+            false,
+            format_args!("WHERE {group_predicate} AND timeline.message_id_hex IN ({placeholders})"),
         );
         let mut params = Vec::<rusqlite::types::Value>::with_capacity(chain.len() + chunk.len());
         params.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
@@ -5302,11 +5284,6 @@ fn timeline_query_sql(
     search_cursor_group: Option<&str>,
     origins_json: Option<String>,
 ) -> StorageResult<(String, Vec<rusqlite::types::Value>)> {
-    let source = if hide_blocked {
-        "visible_message_timeline"
-    } else {
-        "message_timeline"
-    };
     let mut clauses = Vec::new();
     let mut params = Vec::new();
     let multi_hop_chain = group_chain.filter(|chain| chain.len() > 1);
@@ -5544,28 +5521,9 @@ fn timeline_query_sql(
         i64::try_from(pagination.limit + 1).unwrap_or(i64::MAX),
     ));
     Ok((
-        format!(
-            "SELECT timeline.message_id_hex, timeline.source_message_id_hex, timeline.source_epoch,
-                    source.retention_seconds, source.retention_expires_at,
-                    timeline.direction, timeline.group_id_hex, timeline.sender,
-                    timeline.plaintext, timeline.kind, timeline.tags_json, timeline.timeline_at,
-                    timeline.received_at, timeline.reply_to_message_id_hex, timeline.media_json,
-                    timeline.reactions_json, timeline.deleted,
-                    timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json, timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
-                    {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
-                    (SELECT local.client_token FROM local_message_submissions local WHERE local.group_id_hex=timeline.group_id_hex AND local.message_id_hex=timeline.message_id_hex) AS client_token,
-                    {TIMELINE_IMPORT_PROVENANCE_SQL},
-                    {TIMELINE_IMPORT_LABEL_SQL} AS imported_source_label
-             FROM {source} AS timeline
-             LEFT JOIN app_events AS source
-               ON source.group_id_hex = timeline.group_id_hex
-              AND source.message_id_hex = timeline.message_id_hex
-             LEFT JOIN app_event_imports AS imported
-               ON imported.group_id_hex = timeline.group_id_hex
-              AND imported.message_id_hex = timeline.message_id_hex
-             {where_sql}
-             {order_sql}
-             LIMIT ?"
+        timeline_record_sql(
+            hide_blocked,
+            format_args!("{where_sql} {order_sql} LIMIT ?"),
         ),
         params,
     ))
@@ -6227,34 +6185,47 @@ fn visible_timeline_record(
         "timeline.group_id_hex",
         &mut values,
     );
-    conn.prepare_cached(&format!(
+    let sql = timeline_record_sql(
+        true,
+        format_args!("WHERE {group_clause} AND timeline.message_id_hex = ? {hop_order} LIMIT 1"),
+    );
+    conn.prepare_cached(&sql)
+        .storage()?
+        .query_row(params_from_iter(values.iter()), timeline_record_from_row)
+        .optional()
+        .storage()
+}
+
+fn timeline_record_sql(hide_blocked: bool, suffix: std::fmt::Arguments<'_>) -> String {
+    let source = if hide_blocked {
+        "visible_message_timeline"
+    } else {
+        "message_timeline"
+    };
+    format!(
         "SELECT timeline.message_id_hex, timeline.source_message_id_hex, timeline.source_epoch,
                 source.retention_seconds, source.retention_expires_at,
                 timeline.direction, timeline.group_id_hex, timeline.sender,
                 timeline.plaintext, timeline.kind, timeline.tags_json, timeline.timeline_at,
                 timeline.received_at, timeline.reply_to_message_id_hex, timeline.media_json,
                 timeline.reactions_json, timeline.deleted,
-                timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json, timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
-            {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
-            (SELECT local.client_token FROM local_message_submissions local WHERE local.group_id_hex=timeline.group_id_hex AND local.message_id_hex=timeline.message_id_hex) AS client_token,
+                timeline.deleted_by_message_id_hex, timeline.invalidation_status, timeline.edit_json,
+                timeline.deletion_source, timeline.recipient_confirmed, timeline.timeline_order_seq,
+                {AUTHENTICATED_TIMELINE_SYSTEM_SQL} AS authenticated_group_system,
+                (SELECT local.client_token FROM local_message_submissions local
+                 WHERE local.group_id_hex = timeline.group_id_hex
+                   AND local.message_id_hex = timeline.message_id_hex) AS client_token,
                 {TIMELINE_IMPORT_PROVENANCE_SQL},
                 {TIMELINE_IMPORT_LABEL_SQL} AS imported_source_label
-         FROM visible_message_timeline AS timeline
+         FROM {source} AS timeline
          LEFT JOIN app_events AS source
            ON source.group_id_hex = timeline.group_id_hex
           AND source.message_id_hex = timeline.message_id_hex
          LEFT JOIN app_event_imports AS imported
            ON imported.group_id_hex = timeline.group_id_hex
           AND imported.message_id_hex = timeline.message_id_hex
-         WHERE {group_clause}
-           AND timeline.message_id_hex = ?
-         {hop_order}
-         LIMIT 1"
-    ))
-    .storage()?
-    .query_row(params_from_iter(values.iter()), timeline_record_from_row)
-    .optional()
-    .storage()
+         {suffix}"
+    )
 }
 
 fn timeline_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineMessageRecord> {

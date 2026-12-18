@@ -8,11 +8,11 @@ use marmot_uniffi::conversions::{
     CreatedGroupFfi, DisbandFailureReasonFfi, DisbandRequestFfi, EncryptedMediaVersionFfi,
     ExternalTreeInviteAcceptOutcomeFfi, ExternalTreeInviteHostFfi, GroupAppComponentFfi,
     GroupCommitDeliveryFfi, GroupCommitRefusalCauseFfi, GroupCommitRefusedRelayFfi,
-    GroupConversationSnapshotFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi,
-    GroupLifecycleStateFfi, GroupManagementStateFfi, GroupMemberActionStateFfi,
-    GroupMemberDetailsFfi, GroupMutationResultFfi, GroupRecoveryStatusFfi,
-    GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi, PendingExternalTreeInviteFfi,
-    ReInitSuccessorStatusFfi, SelfMembershipFfi,
+    GroupConversationSnapshotFfi, GroupDetailsFfi, GroupEncryptionStatusFfi,
+    GroupInviteDeclineResultFfi, GroupLifecycleStateFfi, GroupManagementStateFfi,
+    GroupMemberActionStateFfi, GroupMemberDetailsFfi, GroupMutationResultFfi,
+    GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi,
+    PendingExternalTreeInviteFfi, ReInitSuccessorStatusFfi, SelfMembershipFfi,
 };
 // Group-creation option/image records live on the command module rather
 // than `conversions`, because they are inputs, not projections.
@@ -749,6 +749,19 @@ c_enum! {
 }
 
 c_enum! {
+    /// Derived encryption classification for a group's active MLS ciphersuite.
+    MarmotGroupEncryptionStatus from GroupEncryptionStatusFfi {
+        /// Terminal record (removed, disbanded, or reinitialized) or no live,
+        /// recognized MLS ciphersuite is present.
+        Unavailable,
+        /// Active group operating on a classical MLS ciphersuite.
+        Classical,
+        /// Active group operating on a post-quantum MLS ciphersuite.
+        PostQuantum,
+    }
+}
+
+c_enum! {
     /// Canonical group lifecycle state.
     MarmotGroupLifecycleState from GroupLifecycleStateFfi {
         Stable,
@@ -987,6 +1000,9 @@ c_mirror! {
         copy has_disbanding_blockers: bool,
         /// This account's own devices are among them.
         copy own_account_blocks_disbanding: bool,
+        /// Derived encryption classification for the group's active MLS
+        /// ciphersuite.
+        copy encryption_status: MarmotGroupEncryptionStatus,
     }
 }
 
@@ -1662,6 +1678,56 @@ mod tests {
             MarmotGroupLifecycleState::from(GroupLifecycleStateFfi::Reinitialized),
             MarmotGroupLifecycleState::Reinitialized
         );
+        for (ffi, expected) in [
+            (
+                GroupEncryptionStatusFfi::Unavailable,
+                MarmotGroupEncryptionStatus::Unavailable,
+            ),
+            (
+                GroupEncryptionStatusFfi::Classical,
+                MarmotGroupEncryptionStatus::Classical,
+            ),
+            (
+                GroupEncryptionStatusFfi::PostQuantum,
+                MarmotGroupEncryptionStatus::PostQuantum,
+            ),
+        ] {
+            let mls_start = {
+                #[cfg(feature = "alloc-audit")]
+                {
+                    crate::memory::audit::live_allocations()
+                }
+                #[cfg(not(feature = "alloc-audit"))]
+                {
+                    0usize
+                }
+            };
+            assert_eq!(MarmotGroupEncryptionStatus::from(ffi), expected);
+            let mls: MarmotAppGroupMlsState = AppGroupMlsStateFfi {
+                group_id_hex: "01".repeat(16),
+                protocol_profile: AppProtocolProfileFfi::Current,
+                lifecycle_state: GroupLifecycleStateFfi::Stable,
+                epoch: 1,
+                member_count: 1,
+                unrecoverable: false,
+                required_app_components: vec![],
+                disbanding_enabled: false,
+                disbanding: false,
+                has_disbanding_blockers: false,
+                own_account_blocks_disbanding: false,
+                disbanding_blockers: vec![],
+                disband_request: None,
+                convergence_parked: false,
+                encryption_status: ffi,
+            }
+            .into();
+            assert_eq!(mls.encryption_status, expected);
+            unsafe { marmot_app_group_mls_state_free(boxed(mls)) };
+            #[cfg(feature = "alloc-audit")]
+            assert_eq!(crate::memory::audit::live_allocations(), mls_start);
+            #[cfg(not(feature = "alloc-audit"))]
+            let _ = mls_start;
+        }
         assert!(mirror.encrypted_media.has_version);
         assert_eq!(
             mirror.encrypted_media.version,
