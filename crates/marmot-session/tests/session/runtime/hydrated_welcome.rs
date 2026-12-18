@@ -14,7 +14,7 @@ async fn queued_recovery_origin() {
                 ..CanonicalizationPolicy::default()
             })
             .unwrap();
-        let key = SqlCipherKey::new("hydrated welcome ownership key").unwrap();
+        let key = raw_test_key("hydrated welcome ownership key");
         let mut rival = current_session(dir.path().join("bob.sqlite"), &key, b"hydrated-bob");
         let mut witness =
             current_session(dir.path().join("peer-8.sqlite"), &key, b"hydrated-peer-8");
@@ -490,7 +490,7 @@ async fn recovery_ingest_drains_native() {
         drop(session);
         let config = SessionConfig::new(
             dir.path().join("alice.sqlite"),
-            SqlCipherKey::new("hydrated welcome ownership key").unwrap(),
+            raw_test_key("hydrated welcome ownership key"),
             pad32(b"hydrated-alice"),
             Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
             Arc::new(RecoveryControlSealer(nostr_sealer(b"hydrated-alice"))),
@@ -547,7 +547,7 @@ async fn recovery_ingest_drains_native() {
         let connection = rusqlite::Connection::open(dir.path().join("alice.sqlite")).unwrap();
         storage_sqlite::open_hardened_sqlcipher(
             &connection,
-            &SqlCipherKey::new("hydrated welcome ownership key").unwrap(),
+            &raw_test_key("hydrated welcome ownership key"),
             storage_sqlite::SqlCipherHardening::cipher_only(),
         )
         .unwrap();

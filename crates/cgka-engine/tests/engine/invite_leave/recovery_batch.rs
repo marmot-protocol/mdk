@@ -63,7 +63,7 @@ fn batch_reopen() {
     for count in [2, 32] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("batch.sqlite");
-        let key = SqlCipherKey::new("batch recovery encrypted restart").unwrap();
+        let key = SqlCipherKey::raw([0x34; 32]);
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let mut admin = current_client(b"batch-admin", storage.clone());
         let mut recipients = Vec::with_capacity(count);

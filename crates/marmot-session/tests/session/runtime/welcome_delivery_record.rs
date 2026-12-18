@@ -172,7 +172,7 @@ fn owed_invite_database(dir: &std::path::Path) -> rusqlite::Connection {
     let connection = rusqlite::Connection::open(database).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &connection,
-        &SqlCipherKey::new("marmot welcome withdrawal key").unwrap(),
+        &raw_test_key("marmot welcome withdrawal key"),
         storage_sqlite::SqlCipherHardening::cipher_only(),
     )
     .unwrap();
@@ -382,7 +382,7 @@ fn detached_database(dir: &std::path::Path) -> rusqlite::Connection {
     let connection = rusqlite::Connection::open(dir.join("alice.sqlite")).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &connection,
-        &SqlCipherKey::new(DETACHED_KEY).unwrap(),
+        &raw_test_key(DETACHED_KEY),
         storage_sqlite::SqlCipherHardening::cipher_only(),
     )
     .unwrap();
@@ -846,12 +846,12 @@ async fn invite_carol_with_pow_fixture(
     GroupId,
     MemberId,
 ) {
-    let key = SqlCipherKey::new("pow welcome delivery key").unwrap();
+    let key = raw_test_key("pow welcome delivery key");
     let sealer = Arc::new(PowRecordingSealer::new());
     let mut alice_session = AccountDeviceSession::open(
         SessionConfig::new(
             dir.join("alice.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             pad32(b"pow-alice"),
             Box::new(MockPeeler),
             sealer.clone(),
@@ -1177,7 +1177,7 @@ async fn welcome_pow_silent_relay_above_cap_remembers_cap_exceeded() {
 #[tokio::test]
 async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("pow real sealer restart key").unwrap();
+    let key = raw_test_key("pow real sealer restart key");
     let alice_db = dir.path().join("alice.sqlite");
     let alice_keys = deterministic_nostr_keys(b"pow-real-alice");
     let carol_keys = deterministic_nostr_keys(b"pow-real-carol");
@@ -1189,7 +1189,7 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     let mut carol = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("carol.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             carol_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
@@ -1248,7 +1248,7 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     let alice_session1 = AccountDeviceSession::open(
         SessionConfig::new(
             alice_db.clone(),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             alice_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             sealer1.clone(),
@@ -1336,7 +1336,7 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     let alice_session2 = AccountDeviceSession::open(
         SessionConfig::new(
             alice_db.clone(),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             alice_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             sealer2.clone(),
@@ -1411,7 +1411,7 @@ async fn welcome_pow_real_nostr_sealer_survives_restart_and_persists_mined_wrap(
     let alice_session3 = AccountDeviceSession::open(
         SessionConfig::new(
             alice_db,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             alice_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             sealer3,
@@ -1512,7 +1512,7 @@ impl cgka_traits::peeler::InboxSealer for PausablePowSealer {
 async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
     for expire_instead_of_withdraw in [false, true] {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("pow admission gate key").unwrap();
+        let key = raw_test_key("pow admission gate key");
         let inbox = TransportEndpoint("wss://pow16-admission.example/".into());
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -1534,7 +1534,7 @@ async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
         let mut carol = AccountDeviceSession::open(
             SessionConfig::new(
                 dir.path().join("carol.sqlite"),
-                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                duplicate_test_key(&key),
                 pad32(b"adm-carol"),
                 Box::new(MockPeeler),
                 Arc::new(NostrWelcomeSealer),
@@ -1559,7 +1559,7 @@ async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
         let alice_session = AccountDeviceSession::open(
             SessionConfig::new(
                 dir.path().join("alice.sqlite"),
-                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                duplicate_test_key(&key),
                 pad32(b"adm-alice"),
                 Box::new(MockPeeler),
                 sealer,
@@ -1656,7 +1656,7 @@ async fn welcome_pow_retry_stops_when_withdrawn_or_expired_during_mining() {
 #[tokio::test]
 async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("pow preflight size key").unwrap();
+    let key = raw_test_key("pow preflight size key");
     let alice_keys = deterministic_nostr_keys(b"preflight-alice");
     let carol_keys = deterministic_nostr_keys(b"preflight-carol");
     let inbox = TransportEndpoint("wss://tight-limit-pow.example/".into());
@@ -1666,7 +1666,7 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
     let mut carol = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("carol.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             carol_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
@@ -1710,7 +1710,7 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
     let alice_session = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("alice.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             alice_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             sealer.clone(),
@@ -1809,7 +1809,7 @@ async fn welcome_pow_founding_preflight_accounts_for_pow_tag_overhead() {
 #[tokio::test]
 async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("pow v5 audit correlation key").unwrap();
+    let key = raw_test_key("pow v5 audit correlation key");
     let alice_db = dir.path().join("alice.sqlite");
     let audit1_path = dir.path().join("audit-pass1.jsonl");
     let audit2_path = dir.path().join("audit-pass2.jsonl");
@@ -1824,7 +1824,7 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
     let mut carol = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("carol.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             carol_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
@@ -1880,7 +1880,7 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
     let alice_session1 = AccountDeviceSession::open(
         SessionConfig::new(
             alice_db.clone(),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             alice_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             sealer1.clone(),
@@ -2045,7 +2045,7 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
     let alice_session2 = AccountDeviceSession::open(
         SessionConfig::new(
             alice_db,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             alice_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             sealer2,
@@ -2112,7 +2112,7 @@ async fn welcome_pow_v5_audit_records_actual_published_outer_event_ref() {
 #[tokio::test]
 async fn welcome_pow_remaining_pass_persists_mined_wrap() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("pow remaining pass key").unwrap();
+    let key = raw_test_key("pow remaining pass key");
     let audit_path = dir.path().join("audit-remaining.jsonl");
     let alice_keys = deterministic_nostr_keys(b"pow-rem-alice");
     let carol_keys = deterministic_nostr_keys(b"pow-rem-carol");
@@ -2126,7 +2126,7 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
     let mut carol = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("carol.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             carol_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             Arc::new(transport_nostr_peeler::NostrInboxSealer::new(
@@ -2195,7 +2195,7 @@ async fn welcome_pow_remaining_pass_persists_mined_wrap() {
     let alice_session = AccountDeviceSession::open(
         SessionConfig::new(
             dir.path().join("alice.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             alice_keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             sealer.clone(),

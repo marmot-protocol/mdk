@@ -1,6 +1,6 @@
 use crate::storage_fixture;
 
-use storage_fixture::relaxed_storage_dir;
+use storage_fixture::{duplicate_test_key, raw_test_key, relaxed_storage_dir};
 
 use async_trait::async_trait;
 use cgka_engine::account_identity_proof::{
@@ -195,7 +195,7 @@ fn config(
     let keys = deterministic_nostr_keys(identity);
     SessionConfig::new(
         path,
-        SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        duplicate_test_key(key),
         keys.public_key().to_bytes().to_vec(),
         Box::new(MockPeeler),
         Arc::new(MockSealer),
@@ -211,7 +211,7 @@ fn config(
 async fn session_runs_on_a_host_opened_connection_the_host_can_close() {
     let dir = relaxed_storage_dir().unwrap();
     let path = dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("host-opened session key").unwrap();
+    let key = raw_test_key("host-opened session key");
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let keys = deterministic_nostr_keys(b"alice");
     let host_open = std::time::Duration::from_secs(3);
@@ -266,7 +266,7 @@ fn selfremove_registry() -> FeatureRegistry {
 async fn default_session_cutover_retires_legacy_key_packages_on_every_open() {
     let directory = relaxed_storage_dir().unwrap();
     let database_path = directory.path().join("cutover.sqlite");
-    let key = SqlCipherKey::new("strict cutover key").unwrap();
+    let key = raw_test_key("strict cutover key");
     let identity = b"strict-cutover";
 
     let mut legacy = AccountDeviceSession::open(config(&database_path, &key, identity)).unwrap();
@@ -278,7 +278,7 @@ async fn default_session_cutover_retires_legacy_key_packages_on_every_open() {
     let current_config = || {
         SessionConfig::new(
             &database_path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             keys.public_key().to_bytes().to_vec(),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -292,22 +292,14 @@ async fn default_session_cutover_retires_legacy_key_packages_on_every_open() {
     assert_eq!(current.new_protocol_profile(), ProtocolProfile::Current);
     drop(current);
 
-    let storage = SqliteAccountStorage::open_encrypted(
-        &database_path,
-        &SqlCipherKey::new(key.as_secret_str()).unwrap(),
-    )
-    .unwrap();
+    let storage = SqliteAccountStorage::open_encrypted(&database_path, &key).unwrap();
     assert!(storage.stored_key_package_bundles().unwrap().is_empty());
     drop(storage);
 
     let reopened = AccountDeviceSession::open(current_config()).unwrap();
     assert_eq!(reopened.new_protocol_profile(), ProtocolProfile::Current);
     drop(reopened);
-    let storage = SqliteAccountStorage::open_encrypted(
-        &database_path,
-        &SqlCipherKey::new(key.as_secret_str()).unwrap(),
-    )
-    .unwrap();
+    let storage = SqliteAccountStorage::open_encrypted(&database_path, &key).unwrap();
     assert!(storage.stored_key_package_bundles().unwrap().is_empty());
 }
 
@@ -362,7 +354,7 @@ async fn session_reopens_encrypted_sqlite_group_state() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice.sqlite");
     let bob_path = dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("session lifecycle key").unwrap();
+    let key = raw_test_key("session lifecycle key");
 
     let mut alice = AccountDeviceSession::open(config(&alice_path, &key, b"alice")).unwrap();
     let mut bob = AccountDeviceSession::open(config(&bob_path, &key, b"bob")).unwrap();
@@ -443,7 +435,7 @@ async fn current_founding_creation_is_immediately_stable_and_survives_restart() 
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-current.sqlite");
     let bob_path = dir.path().join("bob-current.sqlite");
-    let key = SqlCipherKey::new("session current founding key").unwrap();
+    let key = raw_test_key("session current founding key");
     let mut alice = AccountDeviceSession::open(
         config(&alice_path, &key, b"alice-current").protocol_profile(ProtocolProfile::Current),
     )
@@ -541,7 +533,7 @@ async fn session_ingest_surfaces_join_and_app_message_events() {
     use sha2::{Digest, Sha256};
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session app event key").unwrap();
+    let key = raw_test_key("session app event key");
     let mut alice =
         AccountDeviceSession::open(config(dir.path().join("alice.sqlite"), &key, b"alice"))
             .unwrap();
@@ -662,7 +654,7 @@ async fn reopened_creator_can_send_valid_group_messages() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice.sqlite");
     let bob_path = dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("session reopened signer key").unwrap();
+    let key = raw_test_key("session reopened signer key");
     let mut alice = AccountDeviceSession::open(config(&alice_path, &key, b"alice")).unwrap();
     let mut bob = AccountDeviceSession::open(config(&bob_path, &key, b"bob")).unwrap();
 
@@ -741,7 +733,7 @@ async fn reopened_creator_can_send_valid_group_messages() {
 #[tokio::test]
 async fn session_ingest_schedules_auto_publish_work() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session auto publish key").unwrap();
+    let key = raw_test_key("session auto publish key");
     let mut alice = AccountDeviceSession::open(
         config(dir.path().join("alice.sqlite"), &key, b"alice")
             .feature_registry(selfremove_registry()),
@@ -840,7 +832,7 @@ async fn session_ingest_schedules_auto_publish_work() {
 #[tokio::test]
 async fn session_advance_convergence_surfaces_auto_selfremove_reproposal() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session selfremove reproposal key").unwrap();
+    let key = raw_test_key("session selfremove reproposal key");
     let mut alice = AccountDeviceSession::open(
         config(dir.path().join("alice.sqlite"), &key, b"alice")
             .feature_registry(selfremove_registry()),
@@ -950,7 +942,7 @@ async fn session_advance_convergence_surfaces_auto_selfremove_reproposal() {
 #[tokio::test]
 async fn session_advance_convergence_releases_queued_outbound_work() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session convergence key").unwrap();
+    let key = raw_test_key("session convergence key");
     let mut alice =
         AccountDeviceSession::open(config(dir.path().join("alice.sqlite"), &key, b"alice"))
             .unwrap();
@@ -1111,7 +1103,7 @@ fn admin_policy(admins: &[MemberId]) -> Vec<u8> {
 #[tokio::test]
 async fn session_advance_convergence_announces_a_refused_queued_intent() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session refused queued key").unwrap();
+    let key = raw_test_key("session refused queued key");
     let mut alice =
         AccountDeviceSession::open(config(dir.path().join("alice.sqlite"), &key, b"alice"))
             .unwrap();
@@ -1242,7 +1234,7 @@ fn open_rejects_invalid_convergence_policy_before_storage_open() {
     let dir = relaxed_storage_dir().unwrap();
     let missing = dir.path().join("never-created.sqlite");
     assert!(!missing.exists(), "fixture path must not exist before open");
-    let key = SqlCipherKey::new("policy reject key").unwrap();
+    let key = raw_test_key("policy reject key");
     let result = AccountDeviceSession::open(
         config(&missing, &key, b"policy-reject").convergence_policy(CanonicalizationPolicy {
             app_message_past_epoch_limit: 1,
@@ -1281,7 +1273,7 @@ fn open_rejects_invalid_convergence_policy_before_storage_open() {
 async fn a_disband_request_carries_no_publish_work() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-disband.sqlite");
-    let key = SqlCipherKey::new("session disband request key").unwrap();
+    let key = raw_test_key("session disband request key");
     let mut alice = AccountDeviceSession::open(
         config(&alice_path, &key, b"alice-disband").protocol_profile(ProtocolProfile::Current),
     )
@@ -1356,7 +1348,7 @@ async fn compact_authority_capture_defers_unhydrated_groups_and_uses_session_sto
     use marmot_session::SessionError;
     let dir = relaxed_storage_dir().unwrap();
     let path = dir.path().join("authority.sqlite");
-    let key = SqlCipherKey::new("authority session fixture").unwrap();
+    let key = raw_test_key("authority session fixture");
     let mut session = AccountDeviceSession::open(config(&path, &key, b"alice")).unwrap();
     let created = session
         .create_group(CreateGroupRequest {
@@ -1578,7 +1570,7 @@ async fn group_scoped_account_records_answer_only_for_live_groups() {
 
     let dir = relaxed_storage_dir().unwrap();
     let path = dir.path().join("account-records.sqlite");
-    let key = SqlCipherKey::new("account records liveness key").unwrap();
+    let key = raw_test_key("account records liveness key");
     let mut session = AccountDeviceSession::open(config(&path, &key, b"alice")).unwrap();
     let live = create_confirmed_group(&mut session, "live").await;
     let unhydrated = create_confirmed_group(&mut session, "unhydrated").await;
@@ -1741,7 +1733,7 @@ async fn account_records_report_a_closed_store_as_the_engine_storage_failure() {
 
     let dir = relaxed_storage_dir().unwrap();
     let path = dir.path().join("closed-records.sqlite");
-    let key = SqlCipherKey::new("closed account records key").unwrap();
+    let key = raw_test_key("closed account records key");
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let keys = deterministic_nostr_keys(b"alice");
     let config = SessionConfig::with_storage(
@@ -1907,7 +1899,7 @@ async fn background_hydration_obeys_order_and_budget_and_continues_after_quarant
 
     let dir = relaxed_storage_dir().unwrap();
     let path = dir.path().join("hydration.sqlite");
-    let key = SqlCipherKey::new("bounded session hydration key").unwrap();
+    let key = raw_test_key("bounded session hydration key");
     let mut session = AccountDeviceSession::open(config(&path, &key, b"alice")).unwrap();
     let first = create_confirmed_group(&mut session, "first").await;
     let preferred = create_confirmed_group(&mut session, "preferred").await;
@@ -2028,7 +2020,7 @@ async fn background_hydration_obeys_order_and_budget_and_continues_after_quarant
 #[tokio::test]
 async fn configured_recorder_preserves_delivery_source_and_open_health() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session delivery audit key").unwrap();
+    let key = raw_test_key("session delivery audit key");
     let audit_path = dir.path().join("session-audit.jsonl");
     let recorder = JsonlRecorder::open(&audit_path, "11".repeat(32)).unwrap();
     let mut alice =
@@ -2305,7 +2297,7 @@ async fn configured_recorder_preserves_delivery_source_and_open_health() {
 #[tokio::test]
 async fn regenerated_queued_proposal_keeps_its_original_intent() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session queued proposal key").unwrap();
+    let key = raw_test_key("session queued proposal key");
     let mut alice = AccountDeviceSession::open(
         config(dir.path().join("alice.sqlite"), &key, b"alice")
             .feature_registry(selfremove_registry()),
@@ -2416,7 +2408,7 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
     use storage_sqlite::{DeviceGroupRecord, DeviceGroupTrust};
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("move made rollback safety").unwrap();
+    let key = raw_test_key("move made rollback safety");
     let audit_path = dir.path().join("alice-audit.jsonl");
     let recorder = JsonlRecorder::open(&audit_path, "11".repeat(32)).unwrap();
     let mut supported = default_group_components();
@@ -2441,7 +2433,7 @@ async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails(
             let keys = deterministic_nostr_keys(account);
             let mut cfg = SessionConfig::new(
                 path,
-                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                duplicate_test_key(&key),
                 keys.public_key().to_bytes().to_vec(),
                 Box::new(MockPeeler),
                 Arc::new(MockSealer),
@@ -2813,7 +2805,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("session-supported-ciphersuites").unwrap();
+    let key = raw_test_key("session-supported-ciphersuites");
     let keys = deterministic_nostr_keys(b"session-suites");
     let proof_signer = Arc::new(NostrAccountIdentityProofSigner { keys: keys.clone() });
     let identity = keys.public_key().to_bytes().to_vec();
@@ -2824,7 +2816,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
         let err = match AccountDeviceSession::open(
             SessionConfig::new(
                 &unopened_path,
-                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                duplicate_test_key(&key),
                 identity.clone(),
                 Box::new(MockPeeler),
                 Arc::new(MockSealer),
@@ -2850,7 +2842,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
     let mut default_session = AccountDeviceSession::open(
         SessionConfig::new(
             &default_path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             identity.clone(),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -2932,7 +2924,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
     let mut pq_session = AccountDeviceSession::open(
         SessionConfig::new(
             &pq_path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(&key),
             identity,
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -3017,7 +3009,7 @@ async fn session_config_supported_ciphersuites_and_chosen_id_ciphersuite_creatio
 async fn deferred_hydration_background_drain_recovers_deferred_reinit_welcome_after_predecessor_settlement()
  {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("deferred-reinit-session-key").unwrap();
+    let key = raw_test_key("deferred-reinit-session-key");
     let alice_db = dir.path().join("alice.sqlite");
     let bob_db = dir.path().join("bob.sqlite");
 

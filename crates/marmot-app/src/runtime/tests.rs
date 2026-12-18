@@ -7327,7 +7327,7 @@ fn recovery_preserves_persisted_authority_after_reopen() {
     use cgka_traits::app_event::{AppMessageAuthority, MARMOT_APP_EVENT_KIND_REVIEW};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority.sqlite");
-    let key = storage_sqlite::SqlCipherKey::new("authority replay test key").unwrap();
+    let key = storage_sqlite::SqlCipherKey::raw([0x58; 32]);
     let evidence = [
         None,
         Some(AppMessageAuthority {

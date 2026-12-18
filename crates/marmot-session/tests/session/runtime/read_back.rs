@@ -322,7 +322,7 @@ async fn a_read_back_miss_changes_nothing() {
 #[tokio::test]
 async fn only_a_pending_commit_is_read_back() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot read-back create key").unwrap();
+    let key = raw_test_key("marmot read-back create key");
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let bob_key_package = bob.fresh_key_package().await.unwrap();
     let inbox = TransportEndpoint("wss://read-bob-inbox.example".into());
@@ -403,7 +403,7 @@ async fn the_pending_commit_read_answers_only_for_a_live_group() {
 
     openmls_state::lose_openmls_group_state(
         &fixture.alice_path,
-        &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+        &raw_test_key(FLOOR_KEY),
         &fixture.group_id,
     );
     let mut runtime = reopened_seeded(&fixture, &adapter);

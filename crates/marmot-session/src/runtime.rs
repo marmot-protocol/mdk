@@ -13741,12 +13741,13 @@ mod tests {
     ) {
         use storage_sqlite::SqlCipherKey;
         let path = dir.join(format!("{name}.sqlite"));
-        let key = SqlCipherKey::new("unit test runtime key").unwrap();
+        const UNIT_TEST_KEY: [u8; 32] = [0x71; 32];
+        let key = SqlCipherKey::raw(UNIT_TEST_KEY);
         let keys = unit_deterministic_keys(name.as_bytes());
         let identity = keys.public_key().to_bytes().to_vec();
         let cfg = SessionConfig::new(
             path.clone(),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            SqlCipherKey::raw(UNIT_TEST_KEY),
             identity,
             Box::new(DummyUnitPeeler),
             Arc::new(DummyUnitSealer),

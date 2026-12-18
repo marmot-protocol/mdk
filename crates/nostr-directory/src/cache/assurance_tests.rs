@@ -19,7 +19,7 @@ fn encrypted_connection(path: &std::path::Path) -> Connection {
     let conn = Connection::open(path).unwrap();
     open_hardened_sqlcipher(
         &conn,
-        &SqlCipherKey::new("synthetic-upgrade-test-key").unwrap(),
+        &SqlCipherKey::raw([0x41; 32]),
         SqlCipherHardening::live_cache(),
     )
     .unwrap();
@@ -161,11 +161,7 @@ fn populated_historical_encrypted_cache_preserves_all_120000_rows() {
     assert!(before.iter().all(|(count, _)| *count == 20_000));
     drop(conn);
 
-    let cache = DirectoryCache::open(
-        path.clone(),
-        &SqlCipherKey::new("synthetic-upgrade-test-key").unwrap(),
-    )
-    .unwrap();
+    let cache = DirectoryCache::open(path.clone(), &SqlCipherKey::raw([0x41; 32])).unwrap();
     assert_eq!(snapshot(&cache.lock().unwrap(), TABLES, -1), before);
     cache.close().unwrap();
     let conn = encrypted_connection(&path);

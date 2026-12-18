@@ -186,7 +186,7 @@ fn mixed_case_ids_follow_engine_lifecycle_writes_and_read_operation_overlays() {
 fn a_queued_leave_still_lists_as_left_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account.sqlite3");
-    let key = crate::SqlCipherKey::new("07".repeat(32)).unwrap();
+    let key = crate::SqlCipherKey::raw([0x07; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     seed(&store, "01", true, "member", 3, false);
     let group = engine_group(&store, "01");

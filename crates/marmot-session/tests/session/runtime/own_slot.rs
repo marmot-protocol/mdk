@@ -98,7 +98,7 @@ fn foreign(byte: u8, created_at: u64) -> ForeignSlotPublication {
 #[tokio::test]
 async fn a_foreign_slot_publication_is_replaced_by_a_newer_one() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp foreign slot publication").unwrap();
+    let key = raw_test_key("kp foreign slot publication");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
@@ -148,7 +148,7 @@ async fn a_foreign_slot_publication_is_replaced_by_a_newer_one() {
 #[tokio::test]
 async fn a_foreign_publication_too_far_ahead_is_deleted_by_id_and_never_blocks_refreshes() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp foreign slot future").unwrap();
+    let key = raw_test_key("kp foreign slot future");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
@@ -227,7 +227,7 @@ async fn a_foreign_publication_too_far_ahead_is_deleted_by_id_and_never_blocks_r
 #[tokio::test]
 async fn a_foreign_publication_this_device_can_no_longer_outrank_is_dropped() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp foreign slot clock back").unwrap();
+    let key = raw_test_key("kp foreign slot clock back");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
@@ -261,7 +261,7 @@ async fn a_foreign_publication_this_device_can_no_longer_outrank_is_dropped() {
 #[tokio::test]
 async fn paused_or_withdrawn_slots_ignore_foreign_publications() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp foreign slot paused").unwrap();
+    let key = raw_test_key("kp foreign slot paused");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
@@ -296,7 +296,7 @@ async fn paused_or_withdrawn_slots_ignore_foreign_publications() {
 #[tokio::test]
 async fn an_emptied_slot_is_refilled_at_most_once_a_day() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp emptied slot").unwrap();
+    let key = raw_test_key("kp emptied slot");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
@@ -364,7 +364,7 @@ async fn an_emptied_slot_is_refilled_at_most_once_a_day() {
 #[tokio::test]
 async fn a_failed_key_package_replay_preserves_the_empty_slot_repair() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp stale then empty slot").unwrap();
+    let key = raw_test_key("kp stale then empty slot");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = FlakyKeyPackages::new(0);
@@ -399,7 +399,7 @@ async fn a_failed_key_package_replay_preserves_the_empty_slot_repair() {
 #[tokio::test]
 async fn an_empty_slot_refill_takes_precedence_over_a_queued_replay() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp refill beats queued replay").unwrap();
+    let key = raw_test_key("kp refill beats queued replay");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = FlakyKeyPackages::new(0);
@@ -433,7 +433,7 @@ async fn an_empty_slot_refill_takes_precedence_over_a_queued_replay() {
 #[tokio::test]
 async fn beyond_skew_foreign_publication_is_deleted_without_existing_lifecycle() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp foreign delete without lifecycle").unwrap();
+    let key = raw_test_key("kp foreign delete without lifecycle");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
@@ -463,7 +463,7 @@ async fn beyond_skew_foreign_publication_is_deleted_without_existing_lifecycle()
 #[tokio::test]
 async fn externally_exposed_slot_deletion_error_keeps_refresh_due() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp foreign delete exposed error").unwrap();
+    let key = raw_test_key("kp foreign delete exposed error");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();
@@ -512,7 +512,7 @@ async fn primary_emptied_slot_refill_cascades_fresh_republish_to_active_secondar
     const PQ_ID: u16 = 0x0020;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("kp primary deletion cascades secondary").unwrap();
+    let key = raw_test_key("kp primary deletion cascades secondary");
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let publisher = DeletingKeyPackages::default();

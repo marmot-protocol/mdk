@@ -259,7 +259,7 @@ fn failed_proof_persistence_reopens_with_the_same_key_and_retries_acquisition() 
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account.sqlite");
-    let key = SqlCipherKey::new("proof persistence failure test").unwrap();
+    let key = SqlCipherKey::raw([0x11; 32]);
     let signer = Signer::new();
     {
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -373,7 +373,7 @@ fn openmls_value_row_count(conn: &rusqlite::Connection) -> i64 {
 fn opening_default_ciphersuite_is_strictly_lazy_for_unused_schemes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lazy.sqlite");
-    let key = SqlCipherKey::new("lazy openmls test").unwrap();
+    let key = SqlCipherKey::raw([0x12; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let reader = open_reader(&path, &key);
     let signer = Signer::new();
@@ -427,7 +427,7 @@ fn pq_schemes_generate_lazily_on_demand_persist_sign_and_survive_default_open() 
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pq-lazy.sqlite");
-    let key = SqlCipherKey::new("pq lazy persist test").unwrap();
+    let key = SqlCipherKey::raw([0x13; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let reader = open_reader(&path, &key);
     let crypto = RustCrypto::default();
@@ -545,7 +545,7 @@ fn pq_schemes_generate_lazily_on_demand_persist_sign_and_survive_default_open() 
 fn shared_signature_scheme_reuses_keypair_with_distinct_per_suite_proofs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shared-scheme.sqlite");
-    let key = SqlCipherKey::new("shared scheme test").unwrap();
+    let key = SqlCipherKey::raw([0x14; 32]);
     let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let reader = open_reader(&path, &key);
     let crypto = RustCrypto::default();
@@ -619,7 +619,7 @@ fn cancelled_pq_proof_preserves_generated_pq_keypair_and_retry_reuses_it() {
 fn legacy_binding_json_upgrades_to_multi_suite_without_losing_classical_key_or_proof() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy-upgrade.sqlite");
-    let key = SqlCipherKey::new("legacy upgrade test").unwrap();
+    let key = SqlCipherKey::raw([0x15; 32]);
     let crypto = RustCrypto::default();
     let signer = Signer::new();
     let id = MemberId::new(signer.identity());

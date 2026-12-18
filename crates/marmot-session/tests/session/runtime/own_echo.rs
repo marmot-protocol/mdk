@@ -198,7 +198,7 @@ async fn rename_left_pending(
 fn reopened_seeded(fixture: &FloorFixture, adapter: &RecordingAdapter) -> FloorRuntime {
     let reopened = deferred_session(
         &fixture.alice_path,
-        &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+        &raw_test_key(FLOOR_KEY),
         fixture.alice_seed,
     );
     let runtime = fixture.runtime(reopened, adapter);
@@ -263,7 +263,7 @@ async fn an_own_echo_whose_group_fails_to_hydrate_announces_the_quarantine() {
     // record and stored fanouts are not.
     openmls_state::lose_openmls_group_state(
         &fixture.alice_path,
-        &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+        &raw_test_key(FLOOR_KEY),
         &fixture.group_id,
     );
     let mut runtime = reopened_seeded(&fixture, &adapter);

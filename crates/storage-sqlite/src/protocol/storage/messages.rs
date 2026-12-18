@@ -2081,7 +2081,7 @@ mod tests {
             for deferred in [0, 64, 512, 2048] {
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("preparation.db");
-                let key = crate::SqlCipherKey::new("synthetic preparation benchmark").unwrap();
+                let key = crate::SqlCipherKey::raw([0x84; 32]);
                 let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
                 store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
                 store

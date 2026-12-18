@@ -31,10 +31,13 @@ Never connect to real relays from these tests.
 ## Fixtures
 
 `support/storage_fixture.rs` opts runnable runtime and lifecycle fixtures into storage's existing test-process
-relaxation, then delegates to `tempfile::tempdir`. `session/main.rs` routes this module directly with `#[path]`. The Nostr
-harness opts in at the start of `NostrStackHarness::new`. Keep original keys, option arguments, private directories,
-encrypted files, independent handles and every open/drop/reopen and assertion. The opt-in skips allocator enablement
-and uses `synchronous=NORMAL`; it does not establish production `FULL` or power-loss guarantees.
+relaxation, then delegates to `tempfile::tempdir`. It also provides `raw_test_key` and `duplicate_test_key` so tests
+where key derivation is not the contract use `SqlCipherKey::raw` instead of paying PBKDF2 per open. `session/main.rs`
+routes this module directly with `#[path]`. The Nostr harness opts in at the start of `NostrStackHarness::new`.
+Preserve passphrase keys (`SqlCipherKey::new`) wherever key derivation or a passphrase-encrypted fixture (such as
+`session-promotion-v1.bin`) is the contract, and keep option arguments, private directories, encrypted files,
+independent handles and every open/drop/reopen and assertion. The opt-in skips allocator enablement and uses
+`synchronous=NORMAL`; it does not establish production `FULL` or power-loss guarantees.
 
 `support/openmls_state.rs` deletes a closed account's OpenMLS group state, keeping its Marmot record and fanouts, so a
 runtime test can reopen a group whose hydration quarantines it. Only `session/runtime.rs` routes it.

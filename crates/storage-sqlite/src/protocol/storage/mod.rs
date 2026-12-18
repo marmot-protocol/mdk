@@ -46,7 +46,7 @@ pub(crate) mod write_contention {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    const KEY: &str = "write contention test key";
+    const KEY: [u8; 32] = [0x83; 32];
 
     /// Busy-handler calls, each after a 1 ms sleep, before the first attempt
     /// under [`Release::AfterAFailedAttempt`] gives up with `SQLITE_BUSY`.
@@ -150,7 +150,7 @@ pub(crate) mod write_contention {
     }
 
     fn open(path: &Path) -> SqliteAccountStorage {
-        let key = SqlCipherKey::new(KEY).unwrap();
+        let key = SqlCipherKey::raw(KEY);
         SqliteAccountStorage::open_encrypted_with_options(
             path,
             &key,

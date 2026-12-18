@@ -4890,7 +4890,7 @@ fn encrypted_engine_reopen_reuses_identity_proof_in_fresh_key_packages() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account.sqlite");
-    let key = SqlCipherKey::new("engine proof reopen test").unwrap();
+    let key = SqlCipherKey::raw([0x33; 32]);
     let seed = b"proof-reopen";
     let signer = Arc::new(SignOnce {
         inner: proof_signer(seed),

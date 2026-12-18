@@ -14,7 +14,7 @@ async fn recovery_quarantine_parks_work() {
         wait_for_publish_count(pending.as_mut(), &peers.adapter, published + 1).await;
     }
     let path = peers._dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     drop(peers.coordinator);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let retained = storage.list_group_recoveries().unwrap();
@@ -113,7 +113,7 @@ async fn recovery_halted_job_retires() {
             _ => unreachable!(),
         }
         let published = peers.adapter.publishes().len();
-        let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+        let key = raw_test_key("live recovery cancellation key");
         let storage =
             SqliteAccountStorage::open_encrypted(peers._dir.path().join("alice.sqlite"), &key)
                 .unwrap();
@@ -165,7 +165,7 @@ fn eligibility_legacy_session(
     AccountDeviceSession::open(
         SessionConfig::new(
             path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(key),
             pad32(account),
             Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
             Arc::new(nostr_sealer(account)),
@@ -209,7 +209,7 @@ async fn recovery_legacy_no_rotation() {
     use cgka_traits::GroupStorage;
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("recovery profile eligibility key").unwrap();
+    let key = raw_test_key("recovery profile eligibility key");
     let bob_path = dir.path().join("bob.sqlite");
     let mut bob = Device::with_session(
         eligibility_legacy_session(&bob_path, &key, b"eligibility-bob"),
@@ -337,7 +337,7 @@ async fn recovery_quarantine_isolated() {
 
     let mut peers = recovery_peers(0).await;
     let bob_path = peers._dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let alice_id = peers.coordinator.self_id();
     let bob_id = peers.recipient.self_id();
     let good_before = peers.recipient.group_record(&peers.group).unwrap();
@@ -595,7 +595,7 @@ async fn recovery_retry_backoff_is_jittered_around_base_schedule() {
     let sample_first_retry = |seed: u64| async move {
         let mut peers = recovery_peers(0).await;
         let path = peers._dir.path().join("alice.sqlite");
-        let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+        let key = raw_test_key("live recovery cancellation key");
         let peer_id = peers.recipient.self_id();
         let wall = peers.wall.clone();
         let adapter = peers.adapter.clone();
