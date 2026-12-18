@@ -41,6 +41,7 @@ use crate::NostrAcquisitionLimits;
 use crate::finite_req::{FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests, is_auth_required};
 use crate::network_proxy as process_proxy;
 use crate::sweep::hint_tap::{EoseHints, HintTransport};
+use crate::sweep::{ClosedReason, NegFailure, UnreachableKind};
 use crate::{
     DeliveryRoute, EoseReply, MAX_DELIVERY_LOSS_ROUTES, NostrAcquisitionCancellation,
     NostrAcquisitionEnd, NostrAcquisitionEndpoint, NostrAcquisitionError, NostrAcquisitionRequest,
@@ -100,18 +101,6 @@ const SDK_PUBLISH_RELAY_IDLE_LIMIT: usize = 16;
 const SDK_PUBLISH_RELAY_IDLE_WAIT: Duration = Duration::from_secs(60);
 /// Concurrent NIP-77 comparisons allowed per canonical relay on one SDK pool.
 const SDK_NEG_CONCURRENT_SESSIONS: usize = 8;
-
-/// Why a dry-run NIP-77 comparison failed at the SDK boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NegFailureKind {
-    NegErr(Option<TransportEndpointRejectionCategory>),
-    NegCapNotice,
-    NegentropyUnsupported,
-    FirstReplyTimeout,
-    RouteTimeout,
-    NotOperational,
-    LocalError,
-}
 
 /// Planned SDK subscription derived from a transport-adapter subscription.
 #[derive(Clone, Debug)]
@@ -227,14 +216,13 @@ fn project_acquisition(
 }
 
 fn empty_acquisition(
-    request: &NostrAcquisitionRequest,
+    request: NostrAcquisitionRequest,
     end: NostrAcquisitionEnd,
 ) -> NostrAcquisitionResult {
     NostrAcquisitionResult {
         endpoints: request
             .endpoints
-            .iter()
-            .cloned()
+            .into_iter()
             .map(|endpoint| NostrAcquisitionEndpoint {
                 endpoint,
                 session_generation: None,
@@ -713,7 +701,8 @@ struct SdkNotificationFrontier {
     connections: watch::Sender<BTreeMap<String, u64>>,
     observations: Arc<RelayObservations>,
     loss: watch::Sender<Option<NostrNotificationLoss>>,
-    subscription_floors: Arc<StdMutex<SubscriptionFloors>>,
+    /// Floors of this client's REQs, read at receiver lag. Never held across an await.
+    subscription_floors: StdMutex<SubscriptionFloors>,
     owed: Arc<OwedSubscriptions>,
     state: StdMutex<FrontierState>,
 }
@@ -759,6 +748,10 @@ impl Drop for RelayObservations {
 }
 
 impl RelayObservations {
+    fn state(&self) -> MutexGuard<'_, ObservationState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn changed(&self) {
         self.changes.send_modify(|generation| {
             *generation = generation.saturating_add(1);
@@ -771,7 +764,7 @@ impl RelayObservations {
         mode: RelayMonitorAttach,
         observation: ObservationMode,
     ) -> u64 {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if mode == RelayMonitorAttach::Existing
             && let Some(entry) = state
                 .relays
@@ -829,7 +822,7 @@ impl RelayObservations {
     }
 
     fn status(&self, relay: &Relay, monitor_id: u64) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if state.shutdown {
             return;
         }
@@ -851,7 +844,7 @@ impl RelayObservations {
     }
 
     fn connect_attempt(&self, endpoint: &RelayUrl, error: Option<String>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if state.shutdown {
             return;
         }
@@ -871,7 +864,7 @@ impl RelayObservations {
     }
 
     fn detach(&self, endpoint: &RelayUrl) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         let Some(mut entry) = state.relays.remove(endpoint) else {
             return;
         };
@@ -886,7 +879,7 @@ impl RelayObservations {
     }
 
     fn configure(&self, configured: HashSet<RelayUrl>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if state.configured == configured {
             return;
         }
@@ -898,7 +891,7 @@ impl RelayObservations {
     }
 
     fn shutdown(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if state.shutdown {
             return;
         }
@@ -982,12 +975,7 @@ impl Drop for SdkNotificationFrontier {
 }
 
 impl SdkNotificationFrontier {
-    fn new(
-        loss: watch::Sender<Option<NostrNotificationLoss>>,
-        subscription_floors: Arc<StdMutex<SubscriptionFloors>>,
-        owed: Arc<OwedSubscriptions>,
-        liveness: Arc<watch::Sender<u64>>,
-    ) -> Self {
+    fn new(owed: Arc<OwedSubscriptions>, liveness: Arc<watch::Sender<u64>>) -> Self {
         let (sender, receiver) = broadcast::channel(SDK_NOTIFICATION_CAPACITY);
         let reader = next_reader_epoch();
         Self {
@@ -998,8 +986,8 @@ impl SdkNotificationFrontier {
                 changes: liveness,
                 state: StdMutex::new(ObservationState::default()),
             }),
-            loss,
-            subscription_floors,
+            loss: watch::channel(None).0,
+            subscription_floors: StdMutex::default(),
             owed,
             state: StdMutex::new(FrontierState {
                 reader,
@@ -1012,6 +1000,10 @@ impl SdkNotificationFrontier {
                 scope: NostrNotificationLossScope::SharedReceiver,
             }),
         }
+    }
+
+    fn state(&self) -> MutexGuard<'_, FrontierState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn record_gap(&self, skipped: u64, scope: NostrNotificationLossScope) {
@@ -1029,16 +1021,13 @@ impl SdkNotificationFrontier {
     }
 
     fn set_account(&self, account_id: &MemberId) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .scope = NostrNotificationLossScope::AccountReceiver {
+        self.state().scope = NostrNotificationLossScope::AccountReceiver {
             account_id: account_id.clone(),
         };
     }
 
     fn cutover(&self, skipped: u64) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         self.cutover_locked(&mut state, skipped);
     }
 
@@ -1052,7 +1041,7 @@ impl SdkNotificationFrontier {
         skipped: u64,
         connections_seen: usize,
     ) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         let Some(entry) = state
             .relays
             .get_mut(url)
@@ -1093,7 +1082,7 @@ impl SdkNotificationFrontier {
     }
 
     fn monitor_shutdown(self: &Arc<Self>, client: &Client) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if state.shutdown || state.shutdown_monitor.is_some() {
             return;
         }
@@ -1111,10 +1100,7 @@ impl SdkNotificationFrontier {
                 }
             }
             if let Some(frontier) = weak.upgrade() {
-                let mut state = frontier
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut state = frontier.state();
                 state.shutdown = true;
                 state.disconnect_all(&frontier.sender);
                 frontier.observations.shutdown();
@@ -1170,7 +1156,7 @@ impl SdkNotificationFrontier {
     /// gets a new monitor, so its fresh counts never match an old one; a
     /// shut-down frontier names none.
     fn connection(&self, url: &RelayUrl) -> Option<RelayConnection> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state();
         if state.shutdown {
             return None;
         }
@@ -1180,7 +1166,7 @@ impl SdkNotificationFrontier {
     }
 
     fn detach(&self, endpoint: &RelayUrl) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if let Some(entry) = state.relays.remove(endpoint) {
             entry.monitor.abort();
         }
@@ -1190,7 +1176,7 @@ impl SdkNotificationFrontier {
     }
 
     fn release_receive(&self, relay: &Relay) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if let Some(entry) = state.relays.remove(relay.url()) {
             entry.monitor.abort();
         }
@@ -1205,7 +1191,7 @@ impl SdkNotificationFrontier {
 
     fn attach(self: &Arc<Self>, relay: &Relay, mode: RelayMonitorAttach) {
         let url = relay.url().clone();
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if state.shutdown
             || (mode == RelayMonitorAttach::Existing
                 && state
@@ -1264,10 +1250,7 @@ impl SdkNotificationFrontier {
                         if !frontier.tracked_notification(&notification) {
                             continue;
                         }
-                        let mut state = frontier
-                            .state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner);
+                        let mut state = frontier.state();
                         let reader = state.reader;
                         let Some(entry) = state.relays.get_mut(&monitor_url) else {
                             return;
@@ -1372,11 +1355,7 @@ struct SdkFrontierReader {
 
 impl SdkFrontierReader {
     fn next_control(&mut self) -> Option<NotificationUpdate<NostrSdkNotification>> {
-        let mut state = self
-            .frontier
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.frontier.state();
         if self.reader != state.reader {
             self.reader = state.reader;
             self.cursor = None;
@@ -1426,14 +1405,10 @@ pub struct NostrSdkRelayClient {
     signer: Option<SdkSigner>,
     account_id: Option<MemberId>,
     account_clients: Arc<RwLock<HashMap<MemberId, NostrSdkRelayClient>>>,
-    notification_loss_tx: watch::Sender<Option<NostrNotificationLoss>>,
     frontier: Arc<SdkNotificationFrontier>,
     require_account_context: bool,
     publication: SdkPublication,
     account_subscriptions: Arc<RwLock<HashMap<MemberId, Vec<SubscriptionId>>>>,
-    /// Floors of the REQs this client issued, read at a receiver lag. A
-    /// std lock, never held across an await.
-    subscription_floors: Arc<StdMutex<SubscriptionFloors>>,
     /// REQs unreachable relays owe, shared with the frontier that re-sends
     /// them on reconnect.
     owed: Arc<OwedSubscriptions>,
@@ -1484,13 +1459,19 @@ struct ForwarderWorkerGuard {
     loss_accounted: bool,
 }
 
+impl ForwarderWorkerGuard {
+    fn record_abandoned(&mut self, unsent: u64) -> u64 {
+        let abandoned = unsent + self.pending.load(Ordering::SeqCst);
+        self.loss_accounted = true;
+        self.loss.record_notification_gap(abandoned);
+        abandoned
+    }
+}
+
 impl Drop for ForwarderWorkerGuard {
     fn drop(&mut self) {
         if !self.loss_accounted {
-            let abandoned = self.pending.load(Ordering::SeqCst);
-            if abandoned > 0 {
-                self.loss.record_notification_gap(abandoned);
-            }
+            self.record_abandoned(0);
         }
         self.abort.abort();
     }
@@ -1524,10 +1505,40 @@ struct PublishRelayState {
     expiration_running: bool,
 }
 
+impl PublishRelayState {
+    fn subscribed(&self, endpoint: &RelayUrl) -> bool {
+        self.subscriptions
+            .values()
+            .any(|urls| urls.contains(endpoint))
+    }
+
+    fn can_promote(&self, endpoint: &RelayUrl) -> bool {
+        (self.relays.contains_key(endpoint) || self.manual_owned.contains(endpoint))
+            && !self.acquisition_retained.contains(endpoint)
+    }
+
+    fn discard(&mut self, endpoint: RelayUrl) {
+        let entry = self.relays.entry(endpoint).or_default();
+        entry.discard = true;
+        if entry.leases == 0 {
+            entry.idle_since = Some(tokio::time::Instant::now());
+        }
+    }
+}
+
+#[derive(Default)]
 struct PublishRelayEntry {
     leases: usize,
     idle_since: Option<tokio::time::Instant>,
     discard: bool,
+}
+
+impl PublishRelayEntry {
+    fn retain(&mut self, endpoint: &RelayUrl, lease_endpoints: &mut Vec<RelayUrl>) {
+        self.leases += 1;
+        self.idle_since = None;
+        lease_endpoints.push(endpoint.clone());
+    }
 }
 
 impl PublishRelayCache {
@@ -1540,7 +1551,7 @@ impl PublishRelayCache {
         }
         let mut relays = HashMap::new();
         for endpoint in state.relays.keys() {
-            if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() {
+            if let Some(relay) = self.client.relay(endpoint).await.ok().flatten() {
                 relays.insert(endpoint.clone(), relay);
             }
         }
@@ -1580,13 +1591,7 @@ impl PublishRelayCache {
             let candidate = state
                 .relays
                 .iter()
-                .filter(|(endpoint, entry)| {
-                    entry.leases == 0
-                        && !state
-                            .subscriptions
-                            .values()
-                            .any(|endpoints| endpoints.contains(*endpoint))
-                })
+                .filter(|(endpoint, entry)| entry.leases == 0 && !state.subscribed(endpoint))
                 .filter(|(endpoint, entry)| {
                     entry.discard
                         || entry
@@ -1680,18 +1685,37 @@ fn publish_connect_failure(
     endpoint: TransportEndpoint,
     timed_out: bool,
 ) -> TransportEndpointFailure {
+    let reason = if timed_out {
+        "connect relay timed out"
+    } else {
+        "connect relay failed"
+    };
+    publish_setup_failure(endpoint, reason)
+}
+
+fn publish_setup_failure(endpoint: TransportEndpoint, reason: &str) -> TransportEndpointFailure {
     TransportEndpointFailure {
         pre_send: true,
         size_class: None,
         required_pow_difficulty: None,
         endpoint,
-        reason: if timed_out {
-            "connect relay timed out"
-        } else {
-            "connect relay failed"
-        }
-        .to_owned(),
+        reason: reason.to_owned(),
         kind: TransportEndpointFailureKind::RetryableUnavailable,
+        rejection_category: None,
+    }
+}
+
+fn ambiguous_publish_failure(
+    endpoint: TransportEndpoint,
+    reason: &str,
+) -> TransportEndpointFailure {
+    TransportEndpointFailure {
+        endpoint,
+        reason: reason.to_owned(),
+        kind: TransportEndpointFailureKind::PossiblyExposed,
+        pre_send: false,
+        size_class: None,
+        required_pow_difficulty: None,
         rejection_category: None,
     }
 }
@@ -1924,15 +1948,8 @@ impl NostrSdkRelayClient {
     }
 
     fn new_with_liveness(client: Client, liveness: Arc<watch::Sender<u64>>) -> Self {
-        let notification_loss_tx = watch::channel(None).0;
-        let subscription_floors = Arc::new(StdMutex::new(SubscriptionFloors::default()));
         let owed = Arc::new(OwedSubscriptions::default());
-        let frontier = Arc::new(SdkNotificationFrontier::new(
-            notification_loss_tx.clone(),
-            subscription_floors.clone(),
-            owed.clone(),
-            liveness,
-        ));
+        let frontier = Arc::new(SdkNotificationFrontier::new(owed.clone(), liveness));
         Self {
             publish_relay_cache: Arc::new(PublishRelayCache {
                 client: client.clone(),
@@ -1944,11 +1961,9 @@ impl NostrSdkRelayClient {
             account_id: None,
             account_clients: Arc::new(RwLock::new(HashMap::new())),
             frontier,
-            notification_loss_tx,
             require_account_context: false,
             publication: SdkPublication::OpaqueClient,
             account_subscriptions: Arc::new(RwLock::new(HashMap::new())),
-            subscription_floors,
             owed,
             #[cfg(test)]
             publish_connect_attempts: Arc::new(Mutex::new(HashMap::new())),
@@ -2149,13 +2164,7 @@ impl NostrSdkRelayClient {
         let mut client =
             Self::new_with_liveness(builder.websocket_transport(transport).build(), liveness);
         let _ = observer.set(Arc::downgrade(&client.frontier.observations));
-        client
-            .frontier
-            .observations
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .transport_tap = true;
+        client.frontier.observations.state().transport_tap = true;
         client.publication = SdkPublication::OwnedRelay {
             gossip,
             authenticator_available,
@@ -2183,12 +2192,7 @@ impl NostrSdkRelayClient {
         }
         let _lifecycle = self.publish_relay_cache.lifecycle.lock().await;
         let relays = self.client.relays().all().await;
-        let state = self
-            .frontier
-            .observations
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let state = self.frontier.observations.state();
         let mut snapshot = relays
             .iter()
             .map(|(url, relay)| {
@@ -2245,22 +2249,8 @@ impl NostrSdkRelayClient {
         self.frontier.observations.configure(configured);
         for endpoint in retired {
             state.manual_owned.remove(&endpoint);
-            if state.acquisition_retained.contains(&endpoint)
-                || state
-                    .subscriptions
-                    .values()
-                    .any(|urls| urls.contains(&endpoint))
-            {
-                continue;
-            }
-            let entry = state.relays.entry(endpoint).or_insert(PublishRelayEntry {
-                leases: 0,
-                idle_since: None,
-                discard: false,
-            });
-            entry.discard = true;
-            if entry.leases == 0 {
-                entry.idle_since = Some(tokio::time::Instant::now());
+            if !state.acquisition_retained.contains(&endpoint) && !state.subscribed(&endpoint) {
+                state.discard(endpoint);
             }
         }
         self.publish_relay_cache.start_expiration(&mut state);
@@ -2277,14 +2267,7 @@ impl NostrSdkRelayClient {
             return 0;
         }
         let lifecycle = self.publish_relay_cache.lifecycle.lock().await;
-        let shutdown = self
-            .frontier
-            .observations
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .shutdown;
-        if shutdown {
+        if self.frontier.observations.state().shutdown {
             return 0;
         }
         let relays = self.client.relays().await;
@@ -2323,25 +2306,16 @@ impl NostrSdkRelayClient {
             let mut changes = self.liveness_changes();
             let previous_attempts = {
                 let mut lifecycle = self.publish_relay_cache.lifecycle.lock().await;
-                if self
-                    .frontier
-                    .observations
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .shutdown
-                {
+                if self.frontier.observations.state().shutdown {
                     return Err(failure("relay client is closed"));
                 }
-                let relay = match self.client.relay(endpoint.clone()).await.ok().flatten() {
+                let relay = match self.pool_relay(&endpoint).await {
                     Some(relay) => relay,
                     None => {
                         if !self
                             .frontier
                             .observations
-                            .state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
+                            .state()
                             .configured
                             .contains(&endpoint)
                         {
@@ -2358,31 +2332,17 @@ impl NostrSdkRelayClient {
                         }
                         if added
                             && self.pin_new_relay_retry_interval(&endpoint).await.is_err()
-                            && self
-                                .client
-                                .relay(endpoint.clone())
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none()
+                            && self.pool_relay(&endpoint).await.is_none()
                         {
                             lifecycle.manual_owned.remove(&endpoint);
                             return Err(failure("configure manual relay failed"));
                         }
-                        self.client
-                            .relay(endpoint.clone())
+                        self.pool_relay(&endpoint)
                             .await
-                            .ok()
-                            .flatten()
                             .ok_or_else(|| failure("reconnect relay unavailable"))?
                     }
                 };
-                self.frontier.monitor_shutdown(&self.client);
-                self.frontier.observations.attach(
-                    &relay,
-                    RelayMonitorAttach::Existing,
-                    ObservationMode::StatusOnly,
-                );
+                self.observe_socket(&relay);
                 if matches!(relay.status(), RelayStatus::Banned | RelayStatus::Shutdown) {
                     return Err(failure("relay cannot reconnect"));
                 }
@@ -2394,12 +2354,7 @@ impl NostrSdkRelayClient {
             loop {
                 changes.borrow_and_update();
                 {
-                    let state = self
-                        .frontier
-                        .observations
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let state = self.frontier.observations.state();
                     if state.shutdown {
                         return Err(failure("relay client is closed"));
                     }
@@ -2457,17 +2412,8 @@ impl NostrSdkRelayClient {
     ) -> Pin<Box<dyn Stream<Item = NotificationUpdate<NostrSdkNotification>> + Send>> {
         self.frontier.monitor_shutdown(&self.client);
         let (receiver, replaced) = {
-            let mut state = self
-                .frontier
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            state.scope = self.account_id.as_ref().map_or(
-                NostrNotificationLossScope::SharedReceiver,
-                |account_id| NostrNotificationLossScope::AccountReceiver {
-                    account_id: account_id.clone(),
-                },
-            );
+            let mut state = self.frontier.state();
+            state.scope = self.notification_scope();
             let receiver = state
                 .first_receiver
                 .take()
@@ -2537,11 +2483,7 @@ impl NostrSdkRelayClient {
                             NostrSdkNotification::Shutdown => None,
                         };
                         let (stale, controls_pending) = {
-                            let state = reader
-                                .frontier
-                                .state
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
+                            let state = reader.frontier.state();
                             (
                                 epoch.is_some_and(|epoch| epoch[0] < state.reader),
                                 reader.reader != state.reader || state.pending_skipped > 0,
@@ -2565,13 +2507,7 @@ impl NostrSdkRelayClient {
                         // metadata; cutover markers cannot cause another lag.
                         reader.receiver = reader.frontier.sender.subscribe();
                         reader.frontier.cutover(skipped);
-                        if reader
-                            .frontier
-                            .state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .shutdown
-                        {
+                        if reader.frontier.state().shutdown {
                             let _ = reader.frontier.sender.send(NostrSdkNotification::Shutdown);
                         }
                         // Both native-monitor and frontend-ring gaps use the
@@ -2589,28 +2525,22 @@ impl NostrSdkRelayClient {
         self.require_account_context
     }
 
+    fn notification_scope(&self) -> NostrNotificationLossScope {
+        match &self.account_id {
+            Some(account_id) => NostrNotificationLossScope::AccountReceiver {
+                account_id: account_id.clone(),
+            },
+            None => NostrNotificationLossScope::SharedReceiver,
+        }
+    }
+
     /// Record a gap on this client's receiver before event processing can
     /// block. A replacement keeps the cumulative count and advances only the
     /// receiver generation; each account has its own sender.
     pub fn record_notification_gap(&self, skipped: u64) {
-        if skipped == 0 {
-            return;
+        if skipped > 0 {
+            self.frontier.record_gap(skipped, self.notification_scope());
         }
-        let scope = self
-            .account_id
-            .as_ref()
-            .map(|account_id| NostrNotificationLossScope::AccountReceiver {
-                account_id: account_id.clone(),
-            })
-            .unwrap_or(NostrNotificationLossScope::SharedReceiver);
-        self.notification_loss_tx.send_modify(|current| {
-            let loss = current.get_or_insert(NostrNotificationLoss {
-                scope,
-                receiver_generation: 0,
-                cumulative_skipped: 0,
-            });
-            loss.cumulative_skipped = loss.cumulative_skipped.saturating_add(skipped);
-        });
     }
 
     pub fn notification_receiver_replaced(&self) {
@@ -2627,11 +2557,7 @@ impl NostrSdkRelayClient {
             finite.join_shutdown().await;
         }
         let monitors = {
-            let mut state = self
-                .frontier
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.frontier.state();
             state.shutdown = true;
             state.disconnect_all(&self.frontier.sender);
             self.frontier.observations.shutdown();
@@ -2701,7 +2627,8 @@ impl NostrSdkRelayClient {
 
     /// Recorded transport ownership; shared contexts still report unbounded loss.
     fn subscription_floors(&self) -> MutexGuard<'_, SubscriptionFloors> {
-        self.subscription_floors
+        self.frontier
+            .subscription_floors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -2730,19 +2657,6 @@ impl NostrSdkRelayClient {
         for client in clients {
             client.shutdown().await;
         }
-    }
-
-    fn neg_credit(&self, endpoint: &RelayUrl) -> Arc<Semaphore> {
-        let mut credits = self
-            .neg_credits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(credit) = credits.get(endpoint) {
-            return credit.clone();
-        }
-        let credit = Arc::new(Semaphore::new(SDK_NEG_CONCURRENT_SESSIONS));
-        credits.insert(endpoint.clone(), credit.clone());
-        credit
     }
 
     /// Summarize SDK-owned relay health without exposing relay URLs.
@@ -2864,18 +2778,14 @@ impl NostrSdkRelayClient {
             });
             let mut worker_guard = ForwarderWorkerGuard {
                 abort: worker.abort_handle(),
-                pending: pending.clone(),
-                loss: loss.clone(),
+                pending,
+                loss,
                 loss_accounted: false,
             };
             loop {
                 let update = tokio::select! {
                     _ = &mut worker => {
-                        worker_guard.loss_accounted = true;
-                        let abandoned = pending.load(Ordering::SeqCst);
-                        if abandoned > 0 {
-                            loss.record_notification_gap(abandoned);
-                        }
+                        worker_guard.record_abandoned(0);
                         return;
                     }
                     update = notifications.next() => update,
@@ -2897,13 +2807,11 @@ impl NostrSdkRelayClient {
                         ) {
                             continue;
                         }
-                        pending.fetch_add(1, Ordering::SeqCst);
+                        worker_guard.pending.fetch_add(1, Ordering::SeqCst);
                         if sender.try_send(notification).is_err() {
-                            pending.fetch_sub(1, Ordering::SeqCst);
-                            let abandoned = 1 + pending.load(Ordering::SeqCst);
-                            worker_guard.loss_accounted = true;
-                            loss.record_notification_gap(abandoned);
-                            loss.notification_receiver_replaced();
+                            worker_guard.pending.fetch_sub(1, Ordering::SeqCst);
+                            worker_guard.record_abandoned(1);
+                            worker_guard.loss.notification_receiver_replaced();
                             worker.abort();
                             let _ = worker.await;
                             return;
@@ -2911,19 +2819,14 @@ impl NostrSdkRelayClient {
                     }
                     NotificationUpdate::Lagged { .. } => {
                         // The native frontier already recorded its own gap.
-                        let abandoned = pending.load(Ordering::SeqCst);
-                        worker_guard.loss_accounted = true;
-                        loss.record_notification_gap(abandoned);
+                        worker_guard.record_abandoned(0);
                         worker.abort();
                         let _ = worker.await;
                         return;
                     }
                 }
             }
-            let abandoned = pending.load(Ordering::SeqCst);
-            worker_guard.loss_accounted = true;
-            if abandoned > 0 {
-                loss.record_notification_gap(abandoned);
+            if worker_guard.record_abandoned(0) > 0 {
                 worker.abort();
             }
             drop(sender);
@@ -2934,101 +2837,64 @@ impl NostrSdkRelayClient {
     pub fn plan_subscription(
         subscription: &NostrSubscription,
     ) -> Result<NostrSdkSubscriptionPlan, TransportAdapterError> {
-        match subscription {
-            NostrSubscription::AccountInbox {
-                account_id,
-                endpoints,
-                since,
-                // The issuing attempt reaches the wire through
-                // `subscription_id()` below; the filter does not carry it.
-                ..
-            } => {
-                let pubkey = member_id_to_pubkey(account_id, "account inbox subscription")?;
-                let mut filter = Filter::new().kind(Kind::GiftWrap).pubkey(pubkey);
-                if let Some(since) = since {
-                    filter = filter.since(NostrTimestamp::from_secs(since.0));
-                }
-                let subscription_id = SubscriptionId::new(subscription.subscription_id());
-                Ok(NostrSdkSubscriptionPlan {
-                    account_id: account_id.clone(),
-                    subscription_id,
-                    endpoints: parse_endpoints(endpoints, "account inbox subscription")?,
-                    filter,
-                })
+        Self::plan_with_id(subscription, subscription.subscription_id())
+    }
+
+    fn plan_with_id(
+        subscription: &NostrSubscription,
+        subscription_id: String,
+    ) -> Result<NostrSdkSubscriptionPlan, TransportAdapterError> {
+        let account_id = subscription.account_id();
+        let group = |id: &[u8]| {
+            Filter::new().kind(Kind::MlsGroupMessage).custom_tags(
+                SingleLetterTag::from_char('h').expect("h is a tag"),
+                [hex::encode(id)],
+            )
+        };
+        let (mut filter, since, context) = match subscription {
+            NostrSubscription::AccountInbox { since, .. } => {
+                let context = "account inbox subscription";
+                let pubkey = member_id_to_pubkey(account_id, context)?;
+                (
+                    Filter::new().kind(Kind::GiftWrap).pubkey(pubkey),
+                    since,
+                    context,
+                )
             }
             NostrSubscription::Group {
-                account_id,
-                group_id: _,
                 transport_group_id,
-                endpoints,
                 since,
                 ..
-            } => {
-                let h_tag = hex::encode(transport_group_id);
-                let mut filter = Filter::new().kind(Kind::MlsGroupMessage).custom_tags(
-                    SingleLetterTag::from_char('h').expect("h is a tag"),
-                    [h_tag.clone()],
-                );
-                if let Some(since) = since {
-                    filter = filter.since(NostrTimestamp::from_secs(since.0));
-                }
-                let subscription_id = SubscriptionId::new(subscription.subscription_id());
-                Ok(NostrSdkSubscriptionPlan {
-                    account_id: account_id.clone(),
-                    subscription_id,
-                    endpoints: parse_endpoints(endpoints, "group subscription")?,
-                    filter,
-                })
-            }
-            NostrSubscription::GroupBatch {
-                account_id,
-                routes,
-                endpoints,
+            } => (group(transport_group_id), since, "group subscription"),
+            NostrSubscription::GroupMaintenance {
+                transport_group_id,
                 since,
                 ..
-            } => {
+            } => (
+                group(transport_group_id),
+                since,
+                "group maintenance subscription",
+            ),
+            NostrSubscription::GroupBatch { routes, since, .. } => {
                 let h_tags = routes
                     .iter()
                     .map(|route| hex::encode(&route.transport_group_id))
                     .collect::<std::collections::BTreeSet<_>>();
-                let mut filter = Filter::new()
+                let filter = Filter::new()
                     .kind(Kind::MlsGroupMessage)
                     .custom_tags(SingleLetterTag::from_char('h').expect("h is a tag"), h_tags);
-                if let Some(since) = since {
-                    filter = filter.since(NostrTimestamp::from_secs(since.0));
-                }
-                let subscription_id = SubscriptionId::new(subscription.subscription_id());
-                Ok(NostrSdkSubscriptionPlan {
-                    account_id: account_id.clone(),
-                    subscription_id,
-                    endpoints: parse_endpoints(endpoints, "group batch subscription")?,
-                    filter,
-                })
+                (filter, since, "group batch subscription")
             }
-            NostrSubscription::GroupMaintenance {
-                account_id,
-                group_id: _,
-                transport_group_id,
-                endpoints,
-                since,
-            } => {
-                let h_tag = hex::encode(transport_group_id);
-                let mut filter = Filter::new().kind(Kind::MlsGroupMessage).custom_tags(
-                    SingleLetterTag::from_char('h').expect("h is a tag"),
-                    [h_tag.clone()],
-                );
-                if let Some(since) = since {
-                    filter = filter.since(NostrTimestamp::from_secs(since.0));
-                }
-                let subscription_id = SubscriptionId::new(subscription.subscription_id());
-                Ok(NostrSdkSubscriptionPlan {
-                    account_id: account_id.clone(),
-                    subscription_id,
-                    endpoints: parse_endpoints(endpoints, "group maintenance subscription")?,
-                    filter,
-                })
-            }
+        };
+        if let Some(since) = since {
+            filter = filter.since(NostrTimestamp::from_secs(since.0));
         }
+        Ok(NostrSdkSubscriptionPlan {
+            account_id: account_id.clone(),
+            subscription_id: SubscriptionId::new(subscription_id),
+            endpoints: parse_endpoints(subscription.endpoints(), context)?,
+            filter,
+        })
     }
 
     async fn subscribe_scoped_reporting(
@@ -3042,8 +2908,7 @@ impl NostrSdkRelayClient {
             )
             .await;
         }
-        let mut plan = Self::plan_subscription(&subscription)?;
-        plan.subscription_id = SubscriptionId::new(subscription_id);
+        let plan = Self::plan_with_id(&subscription, subscription_id)?;
         // Record the floor before any relay can answer, as the adapter records
         // routes before the REQ: a lag can lose the very first reply.
         let id = plan.subscription_id.clone();
@@ -3098,7 +2963,7 @@ impl NostrSdkRelayClient {
         // activation). An id tracked only after the SDK call would then be a
         // live REQ that `unsubscribe_account` never closes and every reconnect
         // re-sends. A tracked id the SDK never registered costs one CLOSE.
-        let output = match self
+        let output = self
             .client
             .subscribe(ReqTarget::manual(
                 plan.endpoints
@@ -3108,14 +2973,7 @@ impl NostrSdkRelayClient {
             ))
             .with_id(plan.subscription_id.clone())
             .await
-        {
-            Ok(output) => output,
-            Err(_) => {
-                return Err(TransportAdapterError::Subscription(
-                    "subscribe failed".to_owned(),
-                ));
-            }
-        };
+            .map_err(|_| TransportAdapterError::Subscription("subscribe failed".to_owned()))?;
 
         // An unreachable relay owes the REQ rather than failing it (#1951).
         let mut owed = Vec::new();
@@ -3149,7 +3007,7 @@ impl NostrSdkRelayClient {
         // A relay that connected since it refused may have passed its
         // `Connected` to the frontier before this entry existed.
         for endpoint in &owed {
-            if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten()
+            if let Some(relay) = self.pool_relay(endpoint).await
                 && relay.status() == RelayStatus::Connected
             {
                 self.owed.resend(&relay).await;
@@ -3202,7 +3060,7 @@ impl NostrSdkRelayClient {
     /// readable id in this client's configuration (no latency limit, no
     /// sleep), so one connected now refused it just before it connected.
     async fn relay_owes(&self, endpoint: &RelayUrl, id: &SubscriptionId) -> bool {
-        let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() else {
+        let Some(relay) = self.pool_relay(endpoint).await else {
             return false;
         };
         matches!(
@@ -3245,13 +3103,13 @@ impl NostrSdkRelayClient {
         // a read lock that blocks registering other concurrent publish targets.
         // `Err(true)` is a handshake that outlived the connect budget, kept
         // apart from immediate dial errors so audit can tell them apart.
-        let connected = match self.client.relay(endpoint.clone()).await {
-            Ok(Some(relay)) => relay
+        let connected = match self.pool_relay(&endpoint).await {
+            Some(relay) => relay
                 .try_connect()
                 .timeout(SDK_RELAY_CONNECT_WAIT)
                 .await
                 .map_err(|error| error.kind() == SdkErrorKind::Timeout),
-            Ok(None) | Err(_) => Err(false),
+            None => Err(false),
         };
         match connected {
             Ok(()) => Ok(endpoint),
@@ -3271,7 +3129,7 @@ impl NostrSdkRelayClient {
         deadline: tokio::time::Instant,
     ) -> Result<(), TransportEndpointFailure> {
         let transport_endpoint = TransportEndpoint(endpoint.to_string());
-        let Ok(Some(relay)) = self.client.relay(endpoint.clone()).await else {
+        let Some(relay) = self.pool_relay(endpoint).await else {
             return Err(publish_connect_failure(transport_endpoint, false));
         };
         // Subscribe before reading the status, so no change is missed.
@@ -3302,15 +3160,8 @@ impl NostrSdkRelayClient {
         event: &Event,
         transport_endpoint: &TransportEndpoint,
     ) -> Result<Option<TransportEndpointAckKind>, TransportEndpointFailure> {
-        let local_failure = |reason: &str| TransportEndpointFailure {
-            pre_send: false,
-            size_class: None,
-            required_pow_difficulty: None,
-            endpoint: transport_endpoint.clone(),
-            reason: reason.to_owned(),
-            kind: TransportEndpointFailureKind::PossiblyExposed,
-            rejection_category: None,
-        };
+        let local_failure =
+            |reason: &str| ambiguous_publish_failure(transport_endpoint.clone(), reason);
         // Only the event-correlated relay rejection path can attach this
         // coarse measurement. Never parse an SDK socket/error Display here.
         let relay_failure = |message: &str| {
@@ -3360,10 +3211,8 @@ impl NostrSdkRelayClient {
                         .map_err(|_| local_failure("send event failed"))?;
                 }
                 let relay = self
-                    .client
-                    .relay(endpoint.clone())
+                    .pool_relay(endpoint)
                     .await
-                    .map_err(|_| local_failure("send event failed"))?
                     .ok_or_else(|| local_failure("send event failed"))?;
                 match relay
                     .send_event(event)
@@ -3397,15 +3246,8 @@ impl NostrSdkRelayClient {
         event: Event,
     ) -> Result<TransportEndpointReceipt, TransportEndpointFailure> {
         let transport_endpoint = TransportEndpoint(endpoint.to_string());
-        let mut last_failure = TransportEndpointFailure {
-            pre_send: false,
-            size_class: None,
-            required_pow_difficulty: None,
-            endpoint: transport_endpoint.clone(),
-            reason: "send event failed".to_owned(),
-            kind: TransportEndpointFailureKind::PossiblyExposed,
-            rejection_category: None,
-        };
+        let mut last_failure =
+            ambiguous_publish_failure(transport_endpoint.clone(), "send event failed");
         let mut earlier_ambiguous_attempt = false;
         let mut earlier_retryable_answer = false;
         for attempt in 1..=SDK_RELAY_PUBLISH_ATTEMPTS {
@@ -3519,46 +3361,34 @@ impl NostrSdkRelayClient {
             });
         }
 
-        let mut aborted_publishes = false;
-        let mut timed_out = false;
-        let (accepted, failed, timed_out) = loop {
+        let timed_out = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                publishes.abort_all();
-                aborted_publishes = true;
-                timed_out = true;
-                append_missing_publish_failures(&mut failed, &accepted, &attempted_endpoints);
-                break (accepted, failed, timed_out);
+                break true;
             }
             match timeout(remaining, publishes.join_next()).await {
-                Err(_) => {
-                    publishes.abort_all();
-                    aborted_publishes = true;
-                    timed_out = true;
-                    append_missing_publish_failures(&mut failed, &accepted, &attempted_endpoints);
-                    break (accepted, failed, timed_out);
-                }
-                Ok(None) => {
-                    append_missing_publish_failures(&mut failed, &accepted, &attempted_endpoints);
-                    break (accepted, failed, timed_out);
-                }
-                Ok(Some(result)) => match result {
-                    Ok(Ok(receipt)) => {
-                        accepted.push(receipt);
-                        if accepted.len() >= ack_goal {
-                            publishes.abort_all();
-                            aborted_publishes = true;
-                            break (accepted, failed, timed_out);
-                        }
+                Err(_) => break true,
+                Ok(None) => break false,
+                Ok(Some(Ok(Ok(receipt)))) => {
+                    accepted.push(receipt);
+                    if accepted.len() >= ack_goal {
+                        break false;
                     }
-                    Ok(Err(failure)) => failed.push(failure),
-                    Err(_) => {}
-                },
+                }
+                Ok(Some(Ok(Err(failure)))) => failed.push(failure),
+                Ok(Some(Err(_))) => {}
             }
         };
+        let quorum = accepted.len() >= ack_goal;
+        if timed_out || quorum {
+            publishes.abort_all();
+        }
+        if !quorum {
+            append_missing_publish_failures(&mut failed, &accepted, &attempted_endpoints);
+        }
         // `JoinSet::abort_all` is non-blocking. Drain aborted tasks before
         // releasing the batch lease so no send future can race cleanup.
-        if aborted_publishes {
+        if timed_out || quorum {
             while publishes.join_next().await.is_some() {}
             // Quorum cancellation is not an acknowledgement from the losing
             // relays. Do not cache their possibly unfinished transports, but
@@ -3588,6 +3418,20 @@ impl NostrSdkRelayClient {
         )
     }
 
+    async fn prepare_publish(
+        &self,
+        request: &NostrEventPublishRequest,
+    ) -> Result<PreparedPublish, TransportAdapterError> {
+        let mut endpoints = parse_endpoints(&request.endpoints, "publish")?;
+        let mut seen = HashSet::new();
+        endpoints.retain(|endpoint| seen.insert(endpoint.clone()));
+        Ok(PreparedPublish {
+            endpoints,
+            event: self.event_for_publish(&request.event).await?,
+            required_acks: request.required_acks,
+        })
+    }
+
     async fn publish_prepared_single(
         &self,
         request: PreparedPublish,
@@ -3595,11 +3439,8 @@ impl NostrSdkRelayClient {
         let mut lease = ScopedPublishRelayLease::new(self.clone());
         let mut unavailable = HashMap::new();
         for endpoint in &request.endpoints {
-            match lease.retain(endpoint).await {
-                Ok(()) => {}
-                Err(failure) => {
-                    unavailable.insert(endpoint.clone(), failure);
-                }
+            if let Err(failure) = lease.retain(endpoint).await {
+                unavailable.insert(endpoint.clone(), failure);
             }
         }
 
@@ -3627,24 +3468,22 @@ impl NostrSdkRelayClient {
         // the existing end-to-end event budget from 20s to 25s.
         let initial_request_deadline = publish_started_at + SDK_RELAY_PUBLISH_OVERALL_WAIT;
         let batch_deadline = publish_started_at + SDK_RELAY_BATCH_OVERALL_WAIT;
-        let mut unique_endpoints = Vec::new();
-        let mut seen_endpoints = HashSet::new();
-        for request in requests.iter().filter_map(|request| request.as_ref().ok()) {
-            for endpoint in &request.endpoints {
-                if seen_endpoints.insert(endpoint.clone()) {
-                    unique_endpoints.push(endpoint.clone());
-                }
-            }
-        }
-
         let mut lease = ScopedPublishRelayLease::new(self.clone());
         let mut unavailable = HashMap::new();
         let mut connectable = Vec::new();
-        for endpoint in unique_endpoints {
-            match lease.retain(&endpoint).await {
-                Ok(()) => connectable.push(endpoint),
+        let mut seen = HashSet::new();
+        for endpoint in requests
+            .iter()
+            .flatten()
+            .flat_map(|request| &request.endpoints)
+        {
+            if !seen.insert(endpoint) {
+                continue;
+            }
+            match lease.retain(endpoint).await {
+                Ok(()) => connectable.push(endpoint.clone()),
                 Err(failure) => {
-                    unavailable.insert(endpoint, failure);
+                    unavailable.insert(endpoint.clone(), failure);
                 }
             }
         }
@@ -3686,61 +3525,59 @@ impl NostrSdkRelayClient {
             .take(request_count)
             .collect::<Vec<Option<Result<NostrPublishOutcome, TransportAdapterError>>>>();
         let mut request_durations = vec![Duration::ZERO; request_count];
-        let mut exhausted = false;
         let mut admitted_network_requests = 0_usize;
         loop {
-            while publishes.len() < SDK_RELAY_BATCH_MAX_IN_FLIGHT && !exhausted {
-                match pending.next() {
-                    Some((index, Err(error))) => {
+            while publishes.len() < SDK_RELAY_BATCH_MAX_IN_FLIGHT {
+                let Some((index, request)) = pending.next() else {
+                    break;
+                };
+                let request = match request {
+                    Ok(request) => request,
+                    Err(error) => {
                         outcomes[index] = Some(Err(error));
                         request_durations[index] = batch_started_at.elapsed();
+                        continue;
                     }
-                    Some((index, Ok(request))) => {
-                        let now = tokio::time::Instant::now();
-                        if now >= batch_deadline {
-                            outcomes[index] = Some(Err(TransportAdapterError::Publish(
-                                "publish batch timed out".to_owned(),
-                            )));
-                            request_durations[index] = batch_started_at.elapsed();
-                            continue;
-                        }
-                        let request_deadline = Self::batch_request_deadline(
-                            now,
-                            initial_request_deadline,
-                            batch_deadline,
-                            admitted_network_requests,
-                        );
-                        admitted_network_requests = admitted_network_requests.saturating_add(1);
-                        let client = self.clone();
-                        let unavailable = unavailable.clone();
-                        publishes.spawn(async move {
-                            let outcome = match timeout_at(
-                                batch_deadline,
-                                client.publish_prepared_event(
-                                    request,
-                                    &unavailable,
-                                    false,
-                                    request_deadline,
-                                ),
-                            )
-                            .await
-                            {
-                                Ok(outcome) => outcome,
-                                Err(_) => Err(TransportAdapterError::Publish(
-                                    "publish batch timed out".to_owned(),
-                                )),
-                            };
-                            (index, batch_started_at.elapsed(), outcome)
-                        });
-                    }
-                    None => exhausted = true,
+                };
+                let now = tokio::time::Instant::now();
+                if now >= batch_deadline {
+                    outcomes[index] = Some(Err(TransportAdapterError::Publish(
+                        "publish batch timed out".to_owned(),
+                    )));
+                    request_durations[index] = batch_started_at.elapsed();
+                    continue;
                 }
+                let request_deadline = Self::batch_request_deadline(
+                    now,
+                    initial_request_deadline,
+                    batch_deadline,
+                    admitted_network_requests,
+                );
+                admitted_network_requests = admitted_network_requests.saturating_add(1);
+                let client = self.clone();
+                let unavailable = unavailable.clone();
+                publishes.spawn(async move {
+                    let outcome = match timeout_at(
+                        batch_deadline,
+                        client.publish_prepared_event(
+                            request,
+                            &unavailable,
+                            false,
+                            request_deadline,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(TransportAdapterError::Publish(
+                            "publish batch timed out".to_owned(),
+                        )),
+                    };
+                    (index, batch_started_at.elapsed(), outcome)
+                });
             }
             if publishes.is_empty() {
-                if exhausted {
-                    break;
-                }
-                continue;
+                break;
             }
             match publishes.join_next().await {
                 Some(Ok((index, elapsed, outcome))) => {
@@ -3784,6 +3621,10 @@ impl NostrSdkRelayClient {
         }
     }
 
+    async fn pool_relay(&self, endpoint: &RelayUrl) -> Option<Relay> {
+        self.client.relay(endpoint).await.ok().flatten()
+    }
+
     /// Recreate a just-added, not-yet-connected relay with all SDK-composed
     /// options preserved except for the reconnect interval. `Client` has no
     /// supported in-place relay-option update API, so this is intentionally
@@ -3794,13 +3635,7 @@ impl NostrSdkRelayClient {
         if self.publish_relay_pin_failure_stage.load(Ordering::Relaxed) == 1 {
             return Err(());
         }
-        let relay = self
-            .client
-            .relay(endpoint.clone())
-            .await
-            .ok()
-            .flatten()
-            .ok_or(())?;
+        let relay = self.pool_relay(endpoint).await.ok_or(())?;
         let capabilities = relay.capabilities().load();
         #[cfg(not(test))]
         let (retry_interval, adjust_retry_interval) = (SDK_RELAY_RETRY_INTERVAL, true);
@@ -3846,10 +3681,7 @@ impl NostrSdkRelayClient {
             // The sdk error Display can carry the relay URL; keep the error
             // operation-only so `TransportAdapterError` Display stays URL-free.
             .map_err(|_| TransportAdapterError::Subscription("add relay failed".to_owned()))?;
-        if added
-            || ((state.relays.contains_key(&endpoint) || state.manual_owned.contains(&endpoint))
-                && !state.acquisition_retained.contains(&endpoint))
-        {
+        if added || state.can_promote(&endpoint) {
             state.subscription_owned.insert(endpoint.clone());
         }
         state
@@ -3870,15 +3702,9 @@ impl NostrSdkRelayClient {
                 ));
             }
         }
-        let relay = self
-            .client
-            .relay(endpoint)
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| {
-                TransportAdapterError::Subscription("subscription relay unavailable".to_owned())
-            })?;
+        let relay = self.pool_relay(&endpoint).await.ok_or_else(|| {
+            TransportAdapterError::Subscription("subscription relay unavailable".to_owned())
+        })?;
         self.frontier.monitor_shutdown(&self.client);
         self.frontier.attach(
             &relay,
@@ -3899,7 +3725,7 @@ impl NostrSdkRelayClient {
         let mut state = self.publish_relay_cache.lifecycle.lock().await;
         state.subscription_owned.remove(endpoint);
         state.acquisition_retained.insert(endpoint.clone());
-        if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() {
+        if let Some(relay) = self.pool_relay(endpoint).await {
             relay.capabilities().add(RelayCapabilities::READ);
             self.frontier.monitor_shutdown(&self.client);
             self.frontier.attach(&relay, RelayMonitorAttach::Existing);
@@ -3922,13 +3748,7 @@ impl NostrSdkRelayClient {
                 return Err(());
             }
         }
-        let relay = self
-            .client
-            .relay(endpoint.clone())
-            .await
-            .ok()
-            .flatten()
-            .ok_or(())?;
+        let relay = self.pool_relay(endpoint).await.ok_or(())?;
         self.frontier.monitor_shutdown(&self.client);
         self.frontier.attach(
             &relay,
@@ -3955,36 +3775,29 @@ impl NostrSdkRelayClient {
         endpoint: &RelayUrl,
         lease_endpoints: &mut Vec<RelayUrl>,
     ) -> Result<(), TransportEndpointFailure> {
-        let transport_endpoint = TransportEndpoint(endpoint.to_string());
         let mut state = self.publish_relay_cache.lifecycle.lock().await;
         self.publish_relay_cache.evict_idle(&mut state).await;
         if let Some(entry) = state.relays.get_mut(endpoint) {
-            entry.leases += 1;
-            entry.idle_since = None;
-            lease_endpoints.push(endpoint.clone());
-            if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() {
+            entry.retain(endpoint, lease_endpoints);
+            if let Some(relay) = self.pool_relay(endpoint).await {
                 relay.capabilities().add(RelayCapabilities::WRITE);
                 self.observe_socket(&relay);
             }
             return Ok(());
         }
 
-        if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() {
+        if let Some(relay) = self.pool_relay(endpoint).await {
             // History may have registered a READ-only relay. Publication adds
             // WRITE only within this same immutable account context.
             relay.capabilities().add(RelayCapabilities::WRITE);
             self.observe_socket(&relay);
             if state.subscription_owned.contains(endpoint) || state.manual_owned.contains(endpoint)
             {
-                state.relays.insert(
-                    endpoint.clone(),
-                    PublishRelayEntry {
-                        leases: 1,
-                        idle_since: None,
-                        discard: false,
-                    },
-                );
-                lease_endpoints.push(endpoint.clone());
+                state
+                    .relays
+                    .entry(endpoint.clone())
+                    .or_default()
+                    .retain(endpoint, lease_endpoints);
             }
             return Ok(());
         }
@@ -3992,74 +3805,35 @@ impl NostrSdkRelayClient {
         // WRITE-only relays must never inherit pool subscriptions. Register
         // both cache and scope ownership before the next await, so cancellation
         // during retry-option setup still has an owner to finish cleanup.
-        match self
+        let failure =
+            |reason| publish_setup_failure(TransportEndpoint(endpoint.to_string()), reason);
+        let added = self
             .client
             .add_relay(endpoint.clone())
             .capabilities(RelayCapabilities::WRITE)
             .await
-        {
-            Ok(true) => {
-                state.relays.insert(
-                    endpoint.clone(),
-                    PublishRelayEntry {
-                        leases: 1,
-                        idle_since: None,
-                        discard: false,
-                    },
+            .map_err(|_| failure("add publish relay failed"))?;
+        if added {
+            state
+                .relays
+                .entry(endpoint.clone())
+                .or_default()
+                .retain(endpoint, lease_endpoints);
+            if self.pin_new_relay_retry_interval(endpoint).await.is_err() {
+                if self.pool_relay(endpoint).await.is_none() {
+                    return Err(failure("configure publish relay failed"));
+                }
+                tracing::warn!(
+                    target: "transport_nostr_adapter::sdk_client",
+                    method = "retain_publish_relay",
+                    "new publish relay kept SDK retry defaults after configuration failed"
                 );
-                lease_endpoints.push(endpoint.clone());
-                if self.pin_new_relay_retry_interval(endpoint).await.is_err() {
-                    if self
-                        .client
-                        .relay(endpoint.clone())
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    {
-                        tracing::warn!(
-                            target: "transport_nostr_adapter::sdk_client",
-                            method = "retain_publish_relay",
-                            "new publish relay kept SDK retry defaults after configuration failed"
-                        );
-                        if let Some(relay) =
-                            self.client.relay(endpoint.clone()).await.ok().flatten()
-                        {
-                            self.observe_socket(&relay);
-                        }
-                        return Ok(());
-                    }
-                    return Err(TransportEndpointFailure {
-                        pre_send: true,
-                        size_class: None,
-                        required_pow_difficulty: None,
-                        endpoint: transport_endpoint,
-                        reason: "configure publish relay failed".to_owned(),
-                        kind: TransportEndpointFailureKind::RetryableUnavailable,
-                        rejection_category: None,
-                    });
-                }
-                if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() {
-                    self.observe_socket(&relay);
-                }
-                Ok(())
             }
-            Ok(false) => {
-                if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() {
-                    self.observe_socket(&relay);
-                }
-                Ok(())
-            }
-            Err(_) => Err(TransportEndpointFailure {
-                pre_send: true,
-                size_class: None,
-                required_pow_difficulty: None,
-                endpoint: transport_endpoint,
-                reason: "add publish relay failed".to_owned(),
-                kind: TransportEndpointFailureKind::RetryableUnavailable,
-                rejection_category: None,
-            }),
         }
+        if let Some(relay) = self.pool_relay(endpoint).await {
+            self.observe_socket(&relay);
+        }
+        Ok(())
     }
 
     async fn cleanup_publish_relays(&self, mut endpoints: Vec<RelayUrl>) {
@@ -4068,34 +3842,28 @@ impl NostrSdkRelayClient {
         }
     }
 
+    async fn untrack_subscription(&self, account_id: &MemberId, id: &SubscriptionId) {
+        self.release_subscription_relays(id).await;
+        if let Some(ids) = self.account_subscriptions.write().await.get_mut(account_id) {
+            ids.retain(|tracked| tracked != id);
+        }
+    }
+
     async fn release_subscription_relays(&self, id: &SubscriptionId) {
         let mut state = self.publish_relay_cache.lifecycle.lock().await;
         let endpoints = state.subscriptions.remove(id).unwrap_or_default();
         for endpoint in endpoints {
-            if !state.subscription_owned.contains(&endpoint)
-                || state
-                    .subscriptions
-                    .values()
-                    .any(|endpoints| endpoints.contains(&endpoint))
-            {
+            if !state.subscription_owned.contains(&endpoint) || state.subscribed(&endpoint) {
                 continue;
             }
             if state.manual_owned.contains(&endpoint) {
-                if let Some(relay) = self.client.relay(endpoint.clone()).await.ok().flatten() {
+                if let Some(relay) = self.pool_relay(&endpoint).await {
                     relay.capabilities().remove(RelayCapabilities::READ);
                     self.frontier.release_receive(&relay);
                 }
                 state.subscription_owned.remove(&endpoint);
             }
-            let entry = state.relays.entry(endpoint).or_insert(PublishRelayEntry {
-                leases: 0,
-                idle_since: None,
-                discard: false,
-            });
-            entry.discard = true;
-            if entry.leases == 0 {
-                entry.idle_since = Some(tokio::time::Instant::now());
-            }
+            state.discard(endpoint);
         }
         self.publish_relay_cache.start_expiration(&mut state);
         self.publish_relay_cache.evict_idle(&mut state).await;
@@ -4116,11 +3884,8 @@ impl NostrSdkRelayClient {
             *attempts.entry(endpoint.clone()).or_default() += 1;
             drop(attempts);
         }
-        let subscription_released = state.subscription_owned.contains(&endpoint)
-            && !state
-                .subscriptions
-                .values()
-                .any(|endpoints| endpoints.contains(&endpoint));
+        let subscription_released =
+            state.subscription_owned.contains(&endpoint) && !state.subscribed(&endpoint);
         let Some(entry) = state.relays.get_mut(&endpoint) else {
             return;
         };
@@ -4267,31 +4032,18 @@ impl NostrRelayClient for NostrSdkRelayClient {
         if self.require_account_context {
             return Err(NostrAcquisitionError::Unsupported);
         }
-        Ok(self.notification_loss_tx.subscribe())
+        Ok(self.frontier.loss.subscribe())
     }
 
     async fn notification_loss_for_account(
         &self,
         account_id: &MemberId,
     ) -> Result<watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError> {
-        if self.require_account_context {
-            let account = self
-                .account_clients
-                .read()
-                .await
-                .get(account_id)
-                .cloned()
-                .ok_or(NostrAcquisitionError::InvalidRequest)?;
-            return account.notification_loss();
+        match self.account_client(account_id).await {
+            Ok(Some(account)) => account.notification_loss(),
+            Ok(None) => self.notification_loss(),
+            Err(_) => Err(NostrAcquisitionError::InvalidRequest),
         }
-        if self
-            .account_id
-            .as_ref()
-            .is_some_and(|own| own != account_id)
-        {
-            return Err(NostrAcquisitionError::InvalidRequest);
-        }
-        self.notification_loss()
     }
 
     async fn acquire_history(
@@ -4312,12 +4064,12 @@ impl NostrRelayClient for NostrSdkRelayClient {
             let clients = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
-                    return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Cancelled));
+                    return Ok(empty_acquisition(request, NostrAcquisitionEnd::Cancelled));
                 }
                 result = timeout_at(deadline, self.account_clients.read()) => {
                     match result {
                         Ok(clients) => clients,
-                        Err(_) => return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Deadline)),
+                        Err(_) => return Ok(empty_acquisition(request, NostrAcquisitionEnd::Deadline)),
                     }
                 }
             };
@@ -4329,7 +4081,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
             request.limits.max_duration =
                 deadline.saturating_duration_since(tokio::time::Instant::now());
             if request.limits.max_duration.is_zero() {
-                return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Deadline));
+                return Ok(empty_acquisition(request, NostrAcquisitionEnd::Deadline));
             }
             return Box::pin(account.acquire_history(request, cancellation)).await;
         }
@@ -4346,18 +4098,18 @@ impl NostrRelayClient for NostrSdkRelayClient {
             return Err(NostrAcquisitionError::Unsupported);
         };
         if cancellation.is_cancelled() {
-            return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Cancelled));
+            return Ok(empty_acquisition(request, NostrAcquisitionEnd::Cancelled));
         }
         for endpoint in &endpoints {
             let result = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {
-                    return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Cancelled));
+                    return Ok(empty_acquisition(request, NostrAcquisitionEnd::Cancelled));
                 }
                 result = timeout_at(deadline, self.add_acquisition_relay(endpoint)) => result,
             };
             if result.is_err() {
-                return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Deadline));
+                return Ok(empty_acquisition(request, NostrAcquisitionEnd::Deadline));
             }
             // A failed registration remains a typed per-endpoint setup result
             // when the SDK sees that endpoint absent from its pool.
@@ -4365,19 +4117,19 @@ impl NostrRelayClient for NostrSdkRelayClient {
         let connected = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Cancelled));
+                return Ok(empty_acquisition(request, NostrAcquisitionEnd::Cancelled));
             }
             result = timeout_at(deadline, self.client.connect()) => result,
         };
         if connected.is_err() {
-            return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Deadline));
+            return Ok(empty_acquisition(request, NostrAcquisitionEnd::Deadline));
         }
         // Each request returns what it read when its deadline fires. Reserve
         // a short slice of the declared whole-call budget to retire the
         // requests and project their replies.
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Ok(empty_acquisition(&request, NostrAcquisitionEnd::Deadline));
+            return Ok(empty_acquisition(request, NostrAcquisitionEnd::Deadline));
         }
         let fetch_deadline = deadline - remaining.mul_f32(0.1);
         // Spellings of one relay share its pool entry, and so one request.
@@ -4474,8 +4226,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
             return Box::pin(account_client.unsubscribe_scoped(subscription, subscription_id))
                 .await;
         }
-        let mut plan = Self::plan_subscription(&subscription)?;
-        plan.subscription_id = SubscriptionId::new(subscription_id);
+        let plan = Self::plan_with_id(&subscription, subscription_id)?;
         tracing::debug!(
             target: "transport_nostr_adapter::sdk_client",
             method = "unsubscribe",
@@ -4489,16 +4240,8 @@ impl NostrRelayClient for NostrSdkRelayClient {
         // Look the floor up by id: callers may rebuild the subscription
         // without the `since` it was issued with.
         self.subscription_floors().close(&plan.subscription_id);
-        self.release_subscription_relays(&plan.subscription_id)
+        self.untrack_subscription(&plan.account_id, &plan.subscription_id)
             .await;
-        if let Some(ids) = self
-            .account_subscriptions
-            .write()
-            .await
-            .get_mut(&plan.account_id)
-        {
-            ids.retain(|id| id != &plan.subscription_id);
-        }
         Ok(())
     }
 
@@ -4557,11 +4300,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
                     // Preserve existing subscription ownership, and promote only
                     // sockets owned by the publication cache or manual configuration. External
                     // and acquisition sockets keep their independent ownership.
-                    if relays.contains_key(endpoint)
-                        && (state.relays.contains_key(endpoint)
-                            || state.manual_owned.contains(endpoint))
-                        && !state.acquisition_retained.contains(endpoint)
-                    {
+                    if relays.contains_key(endpoint) && state.can_promote(endpoint) {
                         state.subscription_owned.insert(endpoint.clone());
                     }
                 }
@@ -4596,11 +4335,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
                 continue;
             }
             if !plans.iter().any(|plan| plan.subscription_id == id) {
-                self.release_subscription_relays(&id).await;
-                if let Some(tracked) = self.account_subscriptions.write().await.get_mut(account_id)
-                {
-                    tracked.retain(|tracked| tracked != &id);
-                }
+                self.untrack_subscription(account_id, &id).await;
             }
             self.subscription_floors().close(&id);
         }
@@ -4641,22 +4376,11 @@ impl NostrRelayClient for NostrSdkRelayClient {
         &self,
         endpoint: &TransportEndpoint,
     ) -> Result<(), TransportEndpointFailure> {
-        let unreachable = || TransportEndpointFailure {
-            pre_send: true,
-            size_class: None,
-            required_pow_difficulty: None,
-            endpoint: endpoint.clone(),
-            reason: "connect relay failed".to_owned(),
-            kind: TransportEndpointFailureKind::RetryableUnavailable,
-            rejection_category: None,
-        };
+        let unreachable = || publish_connect_failure(endpoint.clone(), false);
         if self.validate_publish_context().await.is_err() {
             return Err(unreachable());
         }
-        let Some(relay) = parse_endpoints(std::slice::from_ref(endpoint), "publish")
-            .ok()
-            .and_then(|mut relays| relays.pop())
-        else {
+        let Ok(relay) = RelayUrl::parse(endpoint.as_str()) else {
             return Err(unreachable());
         };
         // The same lease and bounded connect a publish takes, so the socket
@@ -4664,13 +4388,12 @@ impl NostrRelayClient for NostrSdkRelayClient {
         // relay counts as reached only once that socket is connected.
         let deadline = tokio::time::Instant::now() + SDK_RELAY_CONNECT_WAIT;
         let mut lease = ScopedPublishRelayLease::new(self.clone());
-        let connected = match lease.retain(&relay).await {
-            Ok(()) => match self.connect_publish_relay(relay.clone()).await {
-                Ok(_) => self.await_publish_connection(&relay, deadline).await,
-                Err(failure) => Err(failure),
-            },
-            Err(failure) => Err(failure),
-        };
+        let connected = async {
+            lease.retain(&relay).await?;
+            self.connect_publish_relay(relay.clone()).await?;
+            self.await_publish_connection(&relay, deadline).await
+        }
+        .await;
         lease.release().await;
         connected.map_err(|failure| TransportEndpointFailure {
             endpoint: endpoint.clone(),
@@ -4770,31 +4493,7 @@ impl NostrRelayClient for NostrSdkRelayClient {
         }
         let mut prepared = Vec::with_capacity(requests.len());
         for request in requests {
-            let endpoints = match parse_endpoints(&request.endpoints, "publish") {
-                Ok(endpoints) => {
-                    let mut seen_endpoints = HashSet::new();
-                    endpoints
-                        .into_iter()
-                        .filter(|endpoint| seen_endpoints.insert(endpoint.clone()))
-                        .collect::<Vec<_>>()
-                }
-                Err(error) => {
-                    prepared.push(Err(error));
-                    continue;
-                }
-            };
-            let event = match self.event_for_publish(&request.event).await {
-                Ok(event) => event,
-                Err(error) => {
-                    prepared.push(Err(error));
-                    continue;
-                }
-            };
-            prepared.push(Ok(PreparedPublish {
-                endpoints,
-                event,
-                required_acks: request.required_acks,
-            }));
+            prepared.push(self.prepare_publish(request).await);
         }
         tracing::debug!(
             target: "transport_nostr_adapter::sdk_client",
@@ -5006,15 +4705,10 @@ fn append_missing_publish_failures(
         {
             continue;
         }
-        failed.push(TransportEndpointFailure {
-            pre_send: false,
-            size_class: None,
-            required_pow_difficulty: None,
-            endpoint: endpoint.clone(),
-            reason: "publish acknowledgement unknown".into(),
-            kind: TransportEndpointFailureKind::PossiblyExposed,
-            rejection_category: None,
-        });
+        failed.push(ambiguous_publish_failure(
+            endpoint.clone(),
+            "publish acknowledgement unknown",
+        ));
     }
 }
 
@@ -5022,23 +4716,12 @@ fn append_missing_publish_failures(
 /// NOTICE, not NEG-ERR, and names no session.
 const NEG_CAP_NOTICE: &str = "too many concurrent neg requests";
 
-/// A failed NIP-77 sync: its failure class, whether the SDK reported a
-/// protocol error, and whether the relay may have begun reconciling. A
-/// malformed exchange is not the relay saying it lacks NIP-77, and a later
-/// attempt may complete it.
-struct NegSyncError {
-    failure: NegFailureKind,
-    malformed: bool,
-    /// The relay sent a NEG-MSG, or notifications were missed, so its NEG-ERR
-    /// may not refuse the NEG-OPEN. Another NEG session on the same relay may
-    /// set it too, which only keeps a refusal from counting as one.
-    answered: bool,
-}
-
 /// What a NIP-77 sync's relay notifications showed.
 #[derive(Default)]
 struct NegWatch {
     cap_notice: bool,
+    /// A NEG-MSG or missed notifications mean a NEG-ERR may not refuse the
+    /// NEG-OPEN. An answer to a concurrent session errs in the same direction.
     answered: bool,
 }
 
@@ -5060,14 +4743,14 @@ impl NegWatch {
     fn settled(&self) -> bool {
         self.cap_notice && self.answered
     }
-}
 
-impl From<NegFailureKind> for NegSyncError {
-    fn from(failure: NegFailureKind) -> Self {
-        Self {
-            failure,
-            malformed: false,
-            answered: false,
+    fn timeout(&self) -> NegFailure {
+        if self.cap_notice {
+            NegFailure::Closed(ClosedReason(Some(
+                TransportEndpointRejectionCategory::RateLimited,
+            )))
+        } else {
+            NegFailure::Unreachable(UnreachableKind::TimedOut)
         }
     }
 }
@@ -5077,20 +4760,20 @@ impl From<NegFailureKind> for NegSyncError {
 /// timeout. The NOTICE carries no session id, so it only explains a sync that
 /// then fails for want of a first reply; a sync that succeeds was not the one
 /// refused.
-async fn sync_watching_neg_cap_detailed(
+async fn sync_watching_neg_cap(
     relay: &Relay,
     filter: Filter,
     items: Vec<(EventId, NostrTimestamp)>,
     options: SyncOptions,
     credits: Arc<Semaphore>,
     deadline: tokio::time::Instant,
-) -> Result<nostr_sdk::relay::SyncSummary, NegSyncError> {
+) -> Result<nostr_sdk::relay::SyncSummary, NegFailure> {
     let _permit = timeout_at(deadline, credits.acquire_owned())
         .await
-        .map_err(|_| NegFailureKind::RouteTimeout)?
-        .map_err(|_| NegFailureKind::LocalError)?;
+        .map_err(|_| NegFailure::Unreachable(UnreachableKind::TimedOut))?
+        .map_err(|_| NegFailure::Local)?;
     if tokio::time::Instant::now() >= deadline {
-        return Err(NegFailureKind::RouteTimeout.into());
+        return Err(NegFailure::Unreachable(UnreachableKind::TimedOut));
     }
     // Declare the SDK future after the permit: on cancellation it drops first,
     // spawning SyncCleanup's async close task before releasing the credit.
@@ -5125,19 +4808,22 @@ async fn sync_watching_neg_cap_detailed(
     }
     match result {
         Ok(Ok(summary)) => Ok(summary),
-        Ok(Err(error)) => Err(NegSyncError {
-            failure: sync_failure(&error, watch.cap_notice),
-            malformed: matches!(error.kind(), SdkErrorKind::Protocol),
-            answered: watch.answered,
-        }),
-        Err(()) => Err(NegSyncError {
-            failure: if watch.cap_notice {
-                NegFailureKind::NegCapNotice
-            } else {
-                NegFailureKind::RouteTimeout
-            },
-            malformed: false,
-            answered: watch.answered,
+        Err(()) => Err(watch.timeout()),
+        Ok(Err(error)) => Err(match error.kind() {
+            SdkErrorKind::Timeout => watch.timeout(),
+            SdkErrorKind::Rejected => {
+                let reason = ClosedReason::from_message(&error.to_string());
+                if watch.answered {
+                    NegFailure::Closed(reason)
+                } else {
+                    NegFailure::Declined(reason)
+                }
+            }
+            // A malformed exchange proves nothing about support for NIP-77.
+            SdkErrorKind::Protocol => NegFailure::Inconclusive,
+            SdkErrorKind::Unsupported => NegFailure::Unproven,
+            SdkErrorKind::State => NegFailure::Unreachable(UnreachableKind::Disconnected),
+            _ => NegFailure::Local,
         }),
     }
 }
@@ -5148,7 +4834,16 @@ pub(crate) fn sweep_neg_credit(
     client: &NostrSdkRelayClient,
     endpoint: &RelayUrl,
 ) -> Arc<Semaphore> {
-    client.neg_credit(endpoint)
+    let mut credits = client
+        .neg_credits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(credit) = credits.get(endpoint) {
+        return credit.clone();
+    }
+    let credit = Arc::new(Semaphore::new(SDK_NEG_CONCURRENT_SESSIONS));
+    credits.insert(endpoint.clone(), credit.clone());
+    credit
 }
 
 /// The client's finite requests, when it was built with them.
@@ -5176,52 +4871,13 @@ pub(crate) async fn neg_sync_dry_run(
     options: SyncOptions,
     credits: Arc<Semaphore>,
     deadline: tokio::time::Instant,
-) -> Result<NegCompared, crate::sweep::NegFailure> {
-    use crate::sweep::{ClosedReason, NegFailure, UnreachableKind};
+) -> Result<NegCompared, NegFailure> {
     let local = items.len();
-    let (failure, answered) = match sync_watching_neg_cap_detailed(
-        relay, filter, items, options, credits, deadline,
-    )
-    .await
-    {
-        // Every relay item matches a local one or is missing locally.
-        Ok(summary) => {
-            return Ok(NegCompared {
-                relay_set: local.saturating_sub(summary.local.len()) + summary.remote.len(),
-                remote: summary.remote,
-            });
-        }
-        // A malformed exchange proved nothing this time; it is not a
-        // relay without NIP-77.
-        Err(NegSyncError {
-            malformed: true, ..
-        }) => return Err(NegFailure::Inconclusive),
-        Err(NegSyncError {
-            failure, answered, ..
-        }) => (failure, answered),
-    };
-    Err(match failure {
-        // NEG-ERR before any NEG-MSG: the relay refused the NEG-OPEN.
-        NegFailureKind::NegErr(category) if !answered => {
-            NegFailure::Declined(ClosedReason(category))
-        }
-        NegFailureKind::NegErr(category) => NegFailure::Closed(ClosedReason(category)),
-        // The cap NOTICE is a transient refusal, waited out like a rate limit.
-        NegFailureKind::NegCapNotice => NegFailure::Closed(ClosedReason(Some(
-            TransportEndpointRejectionCategory::RateLimited,
-        ))),
-        NegFailureKind::FirstReplyTimeout | NegFailureKind::RouteTimeout => {
-            NegFailure::Unreachable(UnreachableKind::TimedOut)
-        }
-        NegFailureKind::NotOperational => NegFailure::Unreachable(UnreachableKind::Disconnected),
-        NegFailureKind::LocalError => NegFailure::Local,
-        // Only the relay's own word that it lacks NIP-77 leaves the second
-        // unproven; with a protocol error kept apart above, that is what
-        // remains of this class: the SDK's "negentropy not supported" NOTICE
-        // (`bad msg` with `unknown cmd`, `negentropy` or `NEG-`). With no
-        // document it releases a held group as well (mdk#3264): such a relay
-        // can never prove the second.
-        NegFailureKind::NegentropyUnsupported => NegFailure::Unproven,
+    let summary = sync_watching_neg_cap(relay, filter, items, options, credits, deadline).await?;
+    // Every relay item matches a local one or is missing locally.
+    Ok(NegCompared {
+        relay_set: local.saturating_sub(summary.local.len()) + summary.remote.len(),
+        remote: summary.remote,
     })
 }
 
@@ -5235,21 +4891,6 @@ fn is_neg_cap_notice(notification: &nostr_sdk::relay::RelayNotification) -> bool
                     if notice.to_ascii_lowercase().contains(NEG_CAP_NOTICE)
             )
     )
-}
-
-/// Classify a failed SDK negentropy sync. Only the reason's category is kept.
-fn sync_failure(error: &nostr_sdk::prelude::Error, cap_notice: bool) -> NegFailureKind {
-    match error.kind() {
-        SdkErrorKind::Timeout if cap_notice => NegFailureKind::NegCapNotice,
-        SdkErrorKind::Timeout => NegFailureKind::FirstReplyTimeout,
-        // NEG-ERR. A dry run downloads nothing, so no download CLOSED.
-        SdkErrorKind::Rejected => {
-            NegFailureKind::NegErr(subscription_refusal_category(&error.to_string()))
-        }
-        SdkErrorKind::Unsupported | SdkErrorKind::Protocol => NegFailureKind::NegentropyUnsupported,
-        SdkErrorKind::State => NegFailureKind::NotOperational,
-        _ => NegFailureKind::LocalError,
-    }
 }
 
 fn map_relay_rejection_category(
@@ -5270,16 +4911,6 @@ fn map_relay_rejection_category(
     }
 }
 
-/// The category of a relay's `CLOSED` reason. Unlike a publish rejection, an
-/// unknown prefix is unclassified (`None`) rather than `error`: the relay did
-/// not say why it refused.
-fn subscription_refusal_category(reason: &str) -> Option<TransportEndpointRejectionCategory> {
-    match nostr::message::MachineReadablePrefix::parse(reason)? {
-        nostr::message::MachineReadablePrefix::Custom(_) => None,
-        prefix => Some(map_relay_rejection_category(prefix)),
-    }
-}
-
 /// Classify a relay's `CLOSED` the way nostr-sdk settles that one REQ: it keeps
 /// a `rate-limited:` REQ, and an `auth-required:` one when the client has an
 /// authenticator, to send again later; it drops everything else.
@@ -5290,7 +4921,7 @@ fn subscription_refusal_category(reason: &str) -> Option<TransportEndpointReject
 /// that keeps an `auth-required:` close pending, so it never settles coverage
 /// the relay may still serve after AUTH.
 pub fn sdk_subscription_refusal(reason: &str, authenticator: Option<bool>) -> SubscriptionRefusal {
-    let category = subscription_refusal_category(reason);
+    let category = ClosedReason::from_message(reason).0;
     let kept = match category {
         Some(TransportEndpointRejectionCategory::RateLimited) => true,
         Some(TransportEndpointRejectionCategory::AuthRequired) => authenticator.unwrap_or(true),
@@ -5420,15 +5051,7 @@ fn relay_rejection_endpoint_failure(
     // unclassified value as ambiguous transport failure so upper layers keep
     // the durable send queued and retry it after connectivity returns. Keep
     // the SDK string out of the reason: it can contain relay URLs.
-    TransportEndpointFailure {
-        pre_send: false,
-        size_class: None,
-        required_pow_difficulty: None,
-        endpoint,
-        reason: "publish acknowledgement unknown".to_owned(),
-        kind: TransportEndpointFailureKind::PossiblyExposed,
-        rejection_category: None,
-    }
+    ambiguous_publish_failure(endpoint, "publish acknowledgement unknown")
 }
 
 #[cfg(test)]
