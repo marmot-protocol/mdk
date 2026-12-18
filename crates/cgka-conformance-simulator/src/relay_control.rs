@@ -6,12 +6,16 @@
 //! events from retained queries without tombstoning the underlying event.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use nostr_relay_builder::prelude::{
-    Backend, BoxedFuture, DatabaseError, DatabaseEventStatus, Event, EventId, Events, Filter, Kind,
-    MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, RateLimit, RelayBuilder, SaveEventStatus,
+use futures::future::BoxFuture;
+use nostr::prelude::{Event, EventId, Filter, Kind};
+use nostr_database::{
+    DatabaseEventStatus, Features, NostrDatabase, SaveEventStatus, error::Error as DatabaseError,
 };
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, RateLimit};
 use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant, sleep};
 
@@ -19,22 +23,21 @@ use crate::ScenarioMessageSelectorV2;
 
 pub(crate) const RELAY_ACTION_PUBLICATION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Local relay builder for harness relays, without the mock's write limiter.
-///
-/// `nostr-relay-builder` defaults to 60 events per minute per connection, and
-/// refills only after a full second without an admitted event, so a socket
-/// under steady load gets about 60 events in total. Clients keep their
-/// publishing sockets open, so scenario workloads exceed that budget and the
-/// relay answers `rate-limited`. That throttles every journey and is not a
-/// behavior these harnesses model; rate-limit handling has its own tests.
-pub fn harness_relay_builder() -> RelayBuilder {
-    RelayBuilder::default().rate_limit(RateLimit {
-        notes_per_minute: u32::MAX,
-        ..RateLimit::default()
-    })
+/// Campaigns reuse connections for sustained publishing and history sweeps.
+/// Neither should exhaust the SDK's per-minute event, query, or frame budgets.
+pub fn harness_relay_builder() -> LocalRelayBuilder {
+    LocalRelay::builder()
+        .rate_limit(RateLimit {
+            notes_per_minute: u32::MAX,
+            ..RateLimit::default()
+        })
+        .queries_per_minute(u32::MAX)
+        .messages_per_minute(u32::MAX)
+        .max_event_size(crate::app_runtime::HARNESS_RELAY_MAX_EVENT_BYTES as usize)
+        .max_negentropy_items(75_000)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RecordingRelayDatabase {
     inner: MemoryDatabase,
     publication_log: Arc<Mutex<Vec<Event>>>,
@@ -42,18 +45,23 @@ struct RecordingRelayDatabase {
 }
 
 impl NostrDatabase for RecordingRelayDatabase {
-    fn backend(&self) -> Backend {
+    fn backend(&self) -> &'static str {
         self.inner.backend()
+    }
+
+    fn features(&self) -> Features {
+        self.inner.features()
     }
 
     fn save_event<'a>(
         &'a self,
         event: &'a Event,
-    ) -> BoxedFuture<'a, Result<SaveEventStatus, DatabaseError>> {
+    ) -> BoxFuture<'a, Result<SaveEventStatus, DatabaseError>> {
         Box::pin(async move {
+            let mut publication_log = self.publication_log.lock().await;
             let status = self.inner.save_event(event).await?;
             if status.is_success() {
-                self.publication_log.lock().await.push(event.clone());
+                publication_log.push(event.clone());
             }
             Ok(status)
         })
@@ -62,7 +70,7 @@ impl NostrDatabase for RecordingRelayDatabase {
     fn check_id<'a>(
         &'a self,
         event_id: &'a EventId,
-    ) -> BoxedFuture<'a, Result<DatabaseEventStatus, DatabaseError>> {
+    ) -> BoxFuture<'a, Result<DatabaseEventStatus, DatabaseError>> {
         Box::pin(async move {
             if self.hidden_event_ids.lock().await.contains(event_id) {
                 return Ok(DatabaseEventStatus::NotExistent);
@@ -74,7 +82,7 @@ impl NostrDatabase for RecordingRelayDatabase {
     fn event_by_id<'a>(
         &'a self,
         event_id: &'a EventId,
-    ) -> BoxedFuture<'a, Result<Option<Event>, DatabaseError>> {
+    ) -> BoxFuture<'a, Result<Option<Event>, DatabaseError>> {
         Box::pin(async move {
             if self.hidden_event_ids.lock().await.contains(event_id) {
                 return Ok(None);
@@ -83,34 +91,37 @@ impl NostrDatabase for RecordingRelayDatabase {
         })
     }
 
-    fn count(&self, filter: Filter) -> BoxedFuture<'_, Result<usize, DatabaseError>> {
+    fn count(&self, filter: Filter) -> BoxFuture<'_, Result<usize, DatabaseError>> {
         Box::pin(async move { Ok(self.query(filter).await?.len()) })
     }
 
-    fn query(&self, filter: Filter) -> BoxedFuture<'_, Result<Events, DatabaseError>> {
+    fn query(&self, mut filter: Filter) -> BoxFuture<'_, Result<BTreeSet<Event>, DatabaseError>> {
         Box::pin(async move {
-            // Apply the requested limit only after hidden events are removed;
-            // otherwise one hidden newest event would incorrectly reduce the
-            // visible result below the relay client's requested page size.
-            let mut database_filter = filter.clone();
-            database_filter.limit = None;
-            let events = self.inner.query(database_filter).await?;
-            let hidden_event_ids = self.hidden_event_ids.lock().await;
-            let mut visible = Events::new(&filter);
-            visible.extend(
-                events
-                    .into_iter()
-                    .filter(|event| !hidden_event_ids.contains(&event.id)),
-            );
-            Ok(visible)
+            let hidden = self.hidden_event_ids.lock().await;
+            if hidden.is_empty() {
+                return self.inner.query(filter).await;
+            }
+            // Fetch enough extra rows to fill a page even if the newest events are hidden.
+            let limit = filter.limit;
+            filter.limit = limit.map(|n| n.saturating_add(hidden.len()));
+            let mut events = self.inner.query(filter).await?;
+            let mut remaining = limit.unwrap_or(usize::MAX);
+            events.retain(|event| {
+                if remaining == 0 || hidden.contains(&event.id) {
+                    return false;
+                }
+                remaining -= 1;
+                true
+            });
+            Ok(events)
         })
     }
 
-    fn delete(&self, filter: Filter) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+    fn delete(&self, filter: Filter) -> BoxFuture<'_, Result<(), DatabaseError>> {
         self.inner.delete(filter)
     }
 
-    fn wipe(&self) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+    fn wipe(&self) -> BoxFuture<'_, Result<(), DatabaseError>> {
         self.inner.wipe()
     }
 }
@@ -150,15 +161,16 @@ impl RelayControl {
         }
     }
 
-    pub fn relay_builder(&self) -> RelayBuilder {
-        harness_relay_builder().database(RecordingRelayDatabase {
-            inner: MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: Some(75_000),
-            }),
+    pub fn relay_builder(&self) -> LocalRelayBuilder {
+        harness_relay_builder().database(self.recording_database())
+    }
+
+    fn recording_database(&self) -> RecordingRelayDatabase {
+        RecordingRelayDatabase {
+            inner: MemoryDatabase::bounded(NonZeroUsize::new(75_000).unwrap()),
             publication_log: Arc::clone(&self.publication_log),
             hidden_event_ids: Arc::clone(&self.hidden_event_ids),
-        })
+        }
     }
 
     pub async fn publication_cursor(&self) -> usize {
@@ -445,16 +457,14 @@ impl RelayControl {
 
 #[cfg(test)]
 mod tests {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Timestamp};
+    use nostr_sdk::prelude::Client;
+
     use super::*;
 
     #[tokio::test]
     async fn harness_relay_admits_sustained_writes_on_one_connection() {
-        use nostr::event::FinalizeEvent;
-        use nostr_sdk::prelude::{Client, EventBuilder, Keys, Kind as SdkKind};
-
-        // Clients keep publishing sockets open; the mock's default limiter
-        // refuses the 61st event on one busy connection.
-        let relay = nostr_relay_builder::LocalRelay::new(harness_relay_builder());
+        let relay = harness_relay_builder().build();
         relay.run().await.unwrap();
         let url = relay.url().await.to_string();
         let client = Client::default();
@@ -462,12 +472,17 @@ mod tests {
         client.connect().await;
         let keys = Keys::generate();
         for index in 0..200 {
-            let event = EventBuilder::new(SdkKind::TextNote, format!("sustained {index}"))
+            let content = if index == 0 {
+                "x".repeat(64 * 1024)
+            } else {
+                format!("sustained {index}")
+            };
+            let event = EventBuilder::new(Kind::TextNote, content)
                 .finalize(&keys)
                 .unwrap();
             let output = client.send_event(&event).to([&url]).await.unwrap();
             assert!(
-                output.failed.is_empty(),
+                output.success.len() == 1 && output.failed.is_empty(),
                 "event {index} was refused: {:?}",
                 output.failed
             );
@@ -477,29 +492,16 @@ mod tests {
     #[tokio::test]
     async fn recording_database_preserves_successful_relay_admission_order() {
         let control = RelayControl::new();
-        let database = RecordingRelayDatabase {
-            inner: MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: None,
-            }),
-            publication_log: Arc::clone(&control.publication_log),
-            hidden_event_ids: Arc::clone(&control.hidden_event_ids),
-        };
-        let keys = nostr_relay_builder::prelude::Keys::generate();
-        let first = nostr_relay_builder::prelude::EventBuilder::new(
-            Kind::MlsGroupMessage,
-            "first admitted",
-        )
-        .custom_created_at(nostr_relay_builder::prelude::Timestamp::from_secs(200))
-        .sign_with_keys(&keys)
-        .unwrap();
-        let second = nostr_relay_builder::prelude::EventBuilder::new(
-            Kind::MlsGroupMessage,
-            "second admitted",
-        )
-        .custom_created_at(nostr_relay_builder::prelude::Timestamp::from_secs(100))
-        .sign_with_keys(&keys)
-        .unwrap();
+        let database = control.recording_database();
+        let keys = Keys::generate();
+        let first = EventBuilder::new(Kind::MlsGroupMessage, "first admitted")
+            .custom_created_at(Timestamp::from_secs(200))
+            .finalize(&keys)
+            .unwrap();
+        let second = EventBuilder::new(Kind::MlsGroupMessage, "second admitted")
+            .custom_created_at(Timestamp::from_secs(100))
+            .finalize(&keys)
+            .unwrap();
 
         assert!(database.save_event(&first).await.unwrap().is_success());
         assert!(database.save_event(&second).await.unwrap().is_success());
@@ -546,21 +548,13 @@ mod tests {
     #[tokio::test]
     async fn delayed_welcome_remains_addressable_as_its_actions_explicit_occurrence() {
         let control = RelayControl::new();
-        let database = RecordingRelayDatabase {
-            inner: MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: None,
-            }),
-            publication_log: Arc::clone(&control.publication_log),
-            hidden_event_ids: Arc::clone(&control.hidden_event_ids),
-        };
-        let keys = nostr_relay_builder::prelude::Keys::generate();
-        let group_message =
-            nostr_relay_builder::prelude::EventBuilder::new(Kind::MlsGroupMessage, "commit")
-                .sign_with_keys(&keys)
-                .unwrap();
-        let welcome = nostr_relay_builder::prelude::EventBuilder::new(Kind::GiftWrap, "welcome")
-            .sign_with_keys(&keys)
+        let database = Arc::new(control.recording_database());
+        let keys = Keys::generate();
+        let group_message = EventBuilder::new(Kind::MlsGroupMessage, "commit")
+            .finalize(&keys)
+            .unwrap();
+        let welcome = EventBuilder::new(Kind::GiftWrap, "welcome")
+            .finalize(&keys)
             .unwrap();
         assert!(
             database
@@ -578,7 +572,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let delayed_database = database.clone();
+        let delayed_database = Arc::clone(&database);
         let delayed_welcome = welcome.clone();
         let delayed_admission = tokio::spawn(async move {
             sleep(Duration::from_millis(25)).await;
@@ -633,27 +627,14 @@ mod tests {
     #[tokio::test]
     async fn exact_action_identity_waits_for_its_event_and_excludes_concurrent_work() {
         let control = RelayControl::new();
-        let database = RecordingRelayDatabase {
-            inner: MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: None,
-            }),
-            publication_log: Arc::clone(&control.publication_log),
-            hidden_event_ids: Arc::clone(&control.hidden_event_ids),
-        };
-        let keys = nostr_relay_builder::prelude::Keys::generate();
-        let maintenance = nostr_relay_builder::prelude::EventBuilder::new(
-            Kind::MlsGroupMessage,
-            "queued maintenance",
-        )
-        .sign_with_keys(&keys)
-        .unwrap();
-        let current = nostr_relay_builder::prelude::EventBuilder::new(
-            Kind::MlsGroupMessage,
-            "current action",
-        )
-        .sign_with_keys(&keys)
-        .unwrap();
+        let database = control.recording_database();
+        let keys = Keys::generate();
+        let maintenance = EventBuilder::new(Kind::MlsGroupMessage, "queued maintenance")
+            .finalize(&keys)
+            .unwrap();
+        let current = EventBuilder::new(Kind::MlsGroupMessage, "current action")
+            .finalize(&keys)
+            .unwrap();
         database.save_event(&maintenance).await.unwrap();
         let expected_ids = [current.id.to_hex()];
         let expectation = || RelayActionExpectation {
@@ -719,25 +700,14 @@ mod tests {
     #[tokio::test]
     async fn action_identity_rejects_a_delayed_publication_from_an_earlier_action() {
         let control = RelayControl::new();
-        let database = RecordingRelayDatabase {
-            inner: MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: None,
-            }),
-            publication_log: Arc::clone(&control.publication_log),
-            hidden_event_ids: Arc::clone(&control.hidden_event_ids),
-        };
-        let keys = nostr_relay_builder::prelude::Keys::generate();
-        let delayed_prior =
-            nostr_relay_builder::prelude::EventBuilder::new(Kind::MlsGroupMessage, "prior action")
-                .sign_with_keys(&keys)
-                .unwrap();
-        let current = nostr_relay_builder::prelude::EventBuilder::new(
-            Kind::MlsGroupMessage,
-            "current action",
-        )
-        .sign_with_keys(&keys)
-        .unwrap();
+        let database = control.recording_database();
+        let keys = Keys::generate();
+        let delayed_prior = EventBuilder::new(Kind::MlsGroupMessage, "prior action")
+            .finalize(&keys)
+            .unwrap();
+        let current = EventBuilder::new(Kind::MlsGroupMessage, "current action")
+            .finalize(&keys)
+            .unwrap();
         assert!(
             database
                 .save_event(&delayed_prior)
@@ -767,31 +737,17 @@ mod tests {
     #[tokio::test]
     async fn at_least_waiter_requires_accepted_ids_but_tolerates_additional_admissions() {
         let control = RelayControl::new();
-        let database = RecordingRelayDatabase {
-            inner: MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                events: true,
-                max_events: None,
-            }),
-            publication_log: Arc::clone(&control.publication_log),
-            hidden_event_ids: Arc::clone(&control.hidden_event_ids),
-        };
-        let keys = nostr_relay_builder::prelude::Keys::generate();
-        let accepted = nostr_relay_builder::prelude::EventBuilder::new(
-            Kind::MlsGroupMessage,
-            "accepted commit",
-        )
-        .sign_with_keys(&keys)
-        .unwrap();
-        let recovery = nostr_relay_builder::prelude::EventBuilder::new(
-            Kind::MlsGroupMessage,
-            "convergence recovery",
-        )
-        .sign_with_keys(&keys)
-        .unwrap();
-        let welcome =
-            nostr_relay_builder::prelude::EventBuilder::new(Kind::GiftWrap, "early welcome")
-                .sign_with_keys(&keys)
-                .unwrap();
+        let database = control.recording_database();
+        let keys = Keys::generate();
+        let accepted = EventBuilder::new(Kind::MlsGroupMessage, "accepted commit")
+            .finalize(&keys)
+            .unwrap();
+        let recovery = EventBuilder::new(Kind::MlsGroupMessage, "convergence recovery")
+            .finalize(&keys)
+            .unwrap();
+        let welcome = EventBuilder::new(Kind::GiftWrap, "early welcome")
+            .finalize(&keys)
+            .unwrap();
         for event in [&recovery, &welcome] {
             assert!(database.save_event(event).await.unwrap().is_success());
         }

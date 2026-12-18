@@ -1107,7 +1107,7 @@ async fn a_block_list_refused_for_size_fails_as_too_large() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sticker_list_refused_for_size_stays_owed_and_sync_reports_it() {
     // Sticker reads go to a real relay; publishes go to the scripted one.
-    let reads = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let reads = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let url = reads.url().await.to_string();
     let pack = format!("30031:{}:pack", Keys::generate().public_key().to_hex());
     for refusal in SizeRefusal::BOTH {

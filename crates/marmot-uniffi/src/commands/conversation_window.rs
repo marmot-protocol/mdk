@@ -242,7 +242,7 @@ mod tests {
     use super::*;
     use cgka_traits::TransportEndpoint;
     use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
     use std::time::Duration;
     #[tokio::test]
     async fn conversation_native_window_round_trip_commands_drafts_and_close() {

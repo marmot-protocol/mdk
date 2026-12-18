@@ -41,7 +41,6 @@ use std::time::{Duration, Instant};
 
 use marmot_account::AccountHome;
 use marmot_app::{MarmotApp, MarmotAppConfig, MarmotAppRuntime};
-use nostr_relay_builder::MockRelay;
 
 const BENCH_ACCOUNT: &str = "bench";
 
@@ -118,7 +117,7 @@ fn database_footprint(path: &Path) -> (u64, u64) {
 
 /// Build the fixture store, then cold-reopen it and measure. See module docs.
 async fn run_case(groups: usize, roster: usize, messages_per_group: usize) -> BenchReport {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
     // --- donor store: `roster` member accounts, one published key package each ---

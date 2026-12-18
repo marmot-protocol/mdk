@@ -17,7 +17,6 @@ use marmot_app::{
     AppError, MAX_GROUP_MEMBER_IDS_PAGE_SIZE, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
     RuntimePerformanceOperation, SelfMembership,
 };
-use nostr_relay_builder::MockRelay;
 
 const BENCH_ACCOUNT: &str = "held";
 const GROUP_COUNT: usize = 6;
@@ -65,7 +64,7 @@ fn sustained_command_traffic_does_not_starve_the_hydration_pipeline() {
 /// flood read reached the worker; if that read moves too, this test fails
 /// until it floods with another one.
 async fn sustained_traffic_body() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
     let dir_donor = tempfile::tempdir().unwrap();
@@ -176,7 +175,7 @@ fn chat_list_is_readable_and_group_reads_wait_per_group_while_hydration_is_held(
 }
 
 async fn held_hydration_body() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
     // --- one member key-package donor in its own store ---
@@ -400,7 +399,7 @@ fn existing_direct_conversation_is_not_a_miss_while_upgrade_backfill_is_held() {
 /// Lookup must return a retryable error, never `Ok(None)`, until the worker
 /// finishes reconciliation and the existing group becomes visible.
 async fn held_direct_conversation_index_body() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
     let dir_donor = tempfile::tempdir().unwrap();

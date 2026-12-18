@@ -133,7 +133,7 @@ struct PushFixture {
     client: *mut MarmotClient,
     account: CString,
     _home: tempfile::TempDir,
-    _relay: nostr_relay_builder::MockRelay,
+    _relay: nostr_sdk::local_relay::MockRelay,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -145,7 +145,7 @@ impl PushFixture {
             .build()
             .unwrap();
         let relay = runtime
-            .block_on(nostr_relay_builder::MockRelay::run())
+            .block_on(nostr_sdk::local_relay::MockRelay::run())
             .unwrap();
         let relay_url = CString::new(runtime.block_on(relay.url()).to_string()).unwrap();
         let home = tempfile::tempdir().unwrap();

@@ -5,10 +5,9 @@
 use crate::*;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use nostr_relay_builder::builder::RateLimit;
-use nostr_relay_builder::prelude::{BoxedFuture, PolicyResult, WritePolicy};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
-use nostr_sdk::prelude::{Client, Event, Filter, Keys, Kind};
+use futures::future::BoxFuture;
+use nostr_sdk::local_relay::{RateLimit, WritePolicy, WritePolicyResult};
+use nostr_sdk::prelude::{Client, Event, Filter, Keys, Kind, MachineReadablePrefix};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -27,19 +26,20 @@ struct RejectFirstPush(Arc<OnceLock<Event>>);
 impl WritePolicy for RejectFirstPush {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            if event.kind == nostr_relay_builder::prelude::Kind::GiftWrap {
-                let first = self.0.get_or_init(|| {
-                    serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap()
-                });
-                if first.id.to_bytes() == event.id.to_bytes() {
-                    return PolicyResult::Reject("injected push rejection".into());
+            if event.kind == Kind::GiftWrap {
+                let first = self.0.get_or_init(|| event.clone());
+                if first.id == event.id {
+                    return WritePolicyResult::reject(
+                        MachineReadablePrefix::Blocked,
+                        "injected push rejection",
+                    );
                 }
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -55,7 +55,7 @@ async fn push_batch_case(
     endpoint: Option<&str>,
 ) -> Vec<f64> {
     let rejection = RejectFirstPush::default();
-    let builder = RelayBuilder::default().rate_limit(RateLimit {
+    let builder = crate::tests::limited_relay::app_relay_builder().rate_limit(RateLimit {
         notes_per_minute: 10_000,
         ..Default::default()
     });
@@ -63,7 +63,7 @@ async fn push_batch_case(
         PushRelay::RejectFirstChunk => builder.write_policy(rejection.clone()),
         _ => builder,
     };
-    let relay = LocalRelay::new(builder);
+    let relay = builder.build();
     relay.run().await.unwrap();
     let url = match endpoint {
         Some(url) => url.to_owned(),
@@ -253,8 +253,7 @@ async fn push_drains_after_rejection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_trigger_wakes_each_sibling_device_once() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let home = tempfile::tempdir().unwrap();
     AccountHome::open(home.path())
@@ -589,8 +588,7 @@ async fn spawn_auth_required_push_relay() -> (
 /// `kind:22242` event signed by the sender's account key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_triggers_never_authenticate_on_auth_required_relay() {
-    let public_relay = LocalRelay::new(RelayBuilder::default());
-    public_relay.run().await.unwrap();
+    let public_relay = crate::tests::limited_relay::app_relay().await;
     let public_url = public_relay.url().await.to_string();
     let (auth_url, received_events, received_auth_pubkeys, auth_server) =
         spawn_auth_required_push_relay().await;

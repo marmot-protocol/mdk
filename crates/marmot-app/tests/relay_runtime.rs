@@ -21,6 +21,7 @@ use cgka_traits::app_components::GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID;
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_REACTION};
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::{GroupId, TransportEndpoint};
+use futures::future::BoxFuture;
 use marmot_account::{AccountHome, AccountHomeError, AccountSecretStore, KeychainSecretStore};
 use marmot_app::AccountKeyPackageLocalState;
 use marmot_app::audit_otlp_sender::AuditOtlpSender;
@@ -33,13 +34,12 @@ use marmot_app::{
     TimelinePagination, UserDirectorySearch, UserProfileMetadata, tag_value,
 };
 use marmot_forensics::v5::{EndpointRef, Record as V5Record};
-use nostr_relay_builder::prelude::{
-    BoxedFuture, Kind as OldKind, PolicyResult, QueryPolicy, WritePolicy,
+use nostr_sdk::local_relay::{
+    LocalRelay, QueryPolicy, QueryPolicyResult, WritePolicy, WritePolicyResult,
 };
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
 use nostr_sdk::prelude::{
-    Client as NostrSdkClient, EventBuilder, Filter, FinalizeEvent, Keys, Kind, Tag,
-    Timestamp as NostrTimestamp,
+    Client as NostrSdkClient, Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind,
+    MachineReadablePrefix, Tag, Timestamp as NostrTimestamp,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -203,12 +203,12 @@ async fn active_group_send_timings() {
 async fn send_connection_reuse() {
     // Warm-up plus thirty messages and pushes exceed the mock's 60-event
     // budget once group setup uses the same persistent connection.
-    let relay = LocalRelay::new(RelayBuilder::default().rate_limit(
-        nostr_relay_builder::builder::RateLimit {
+    let relay = app_relay_builder()
+        .rate_limit(nostr_sdk::local_relay::RateLimit {
             notes_per_minute: 1_000,
             ..Default::default()
-        },
-    ));
+        })
+        .build();
     relay.run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let relay_addr = relay_url
@@ -412,7 +412,7 @@ async fn publish_socket_isolation() {
         TransportPublishTarget,
     };
     use marmot_app::MarmotRelayPlane;
-    use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
+    use nostr_sdk::local_relay::LocalRelayBuilderNip42;
 
     #[derive(Clone, Debug, Default)]
     struct ConnectionAudit {
@@ -423,12 +423,12 @@ async fn publish_socket_isolation() {
     impl QueryPolicy for ConnectionAudit {
         fn admit_query<'a>(
             &'a self,
-            _: &'a nostr_relay_builder::prelude::Filter,
+            _: &'a mut Filter,
             addr: &'a SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
+        ) -> BoxFuture<'a, QueryPolicyResult> {
             Box::pin(async move {
                 self.reads.lock().await.push(*addr);
-                PolicyResult::Accept
+                QueryPolicyResult::Accept
             })
         }
     }
@@ -436,27 +436,24 @@ async fn publish_socket_isolation() {
     impl WritePolicy for ConnectionAudit {
         fn admit_event<'a>(
             &'a self,
-            event: &'a nostr_relay_builder::prelude::Event,
+            event: &'a Event,
             addr: &'a SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
+        ) -> BoxFuture<'a, WritePolicyResult> {
             Box::pin(async move {
-                if event.kind == OldKind::MlsGroupMessage {
+                if event.kind == Kind::MlsGroupMessage {
                     self.writes.lock().await.push(*addr);
                 }
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             })
         }
     }
 
     let audit = ConnectionAudit::default();
-    let relay = LocalRelay::new(
-        RelayBuilder::default()
-            .nip42(RelayBuilderNip42 {
-                mode: RelayBuilderNip42Mode::Read,
-            })
-            .query_policy(audit.clone())
-            .write_policy(audit.clone()),
-    );
+    let relay = app_relay_builder()
+        .nip42(LocalRelayBuilderNip42::read())
+        .query_policy(audit.clone())
+        .write_policy(audit.clone())
+        .build();
     relay.run().await.unwrap();
     let endpoint = TransportEndpoint(relay.url().await.to_string());
     let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
@@ -555,14 +552,7 @@ async fn publish_socket_isolation() {
 
 #[path = "support/limited_relay.rs"]
 mod limited_relay;
-use limited_relay::TestRelay;
-
-/// The fixture relay publishes the cap it enforces, as White Noise's relays
-/// do: a relay whose information document cannot be read holds a group's
-/// live input until its recovery unit gives up, a contract of its own.
-async fn mock_relay() -> (TestRelay, String) {
-    limited_relay::mock_relay().await
-}
+use limited_relay::{TestRelay, app_relay_builder, mock_relay};
 
 async fn mock_app(dir: &tempfile::TempDir) -> (TestRelay, MarmotApp, String) {
     mock_app_with(dir, |config| config).await
@@ -718,7 +708,7 @@ async fn group_message_blocking_app(
     gate: BlockNextGroupMessages,
 ) -> (LocalRelay, MarmotApp, String) {
     storage_sqlite::relax_storage_for_test_process();
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(gate));
+    let relay = app_relay_builder().write_policy(gate).build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(
@@ -749,14 +739,17 @@ struct RejectGroupMessagesWhileArmed(Arc<AtomicBool>);
 impl WritePolicy for RejectGroupMessagesWhileArmed {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            if self.0.load(Ordering::Relaxed) && event.kind == OldKind::MlsGroupMessage {
-                PolicyResult::Reject("injected group-message rejection".into())
+            if self.0.load(Ordering::Relaxed) && event.kind == Kind::MlsGroupMessage {
+                WritePolicyResult::reject(
+                    MachineReadablePrefix::Blocked,
+                    "injected group-message rejection",
+                )
             } else {
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             }
         })
     }
@@ -768,14 +761,17 @@ struct RejectDeletionEvents;
 impl WritePolicy for RejectDeletionEvents {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            if event.kind == OldKind::EventDeletion {
-                PolicyResult::Reject("injected deletion rejection".into())
+            if event.kind == Kind::EventDeletion {
+                WritePolicyResult::reject(
+                    MachineReadablePrefix::Blocked,
+                    "injected deletion rejection",
+                )
             } else {
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             }
         })
     }
@@ -787,16 +783,19 @@ struct RejectKeyPackagesWhileArmed(Arc<AtomicBool>);
 impl WritePolicy for RejectKeyPackagesWhileArmed {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
             if self.0.load(Ordering::Relaxed)
-                && event.kind == OldKind::Custom(KIND_MARMOT_KEY_PACKAGE as u16)
+                && event.kind == Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16)
             {
-                PolicyResult::Reject("injected key package rejection".into())
+                WritePolicyResult::reject(
+                    MachineReadablePrefix::Blocked,
+                    "injected key package rejection",
+                )
             } else {
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             }
         })
     }
@@ -811,9 +810,9 @@ struct RejectMultiAuthorQueries {
 impl QueryPolicy for RejectMultiAuthorQueries {
     fn admit_query<'a>(
         &'a self,
-        query: &'a nostr_relay_builder::prelude::Filter,
+        query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
             if query
                 .authors
@@ -821,10 +820,13 @@ impl QueryPolicy for RejectMultiAuthorQueries {
                 .is_some_and(|authors| authors.len() > 1)
             {
                 self.rejected.fetch_add(1, Ordering::SeqCst);
-                PolicyResult::Reject("multi-author queries unsupported".into())
+                QueryPolicyResult::reject(
+                    MachineReadablePrefix::Error,
+                    "multi-author queries unsupported",
+                )
             } else {
                 self.accepted.fetch_add(1, Ordering::SeqCst);
-                PolicyResult::Accept
+                QueryPolicyResult::Accept
             }
         })
     }
@@ -874,11 +876,11 @@ impl BlockNextGroupMessages {
 impl WritePolicy for BlockNextGroupMessages {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            let should_block = event.kind == OldKind::MlsGroupMessage
+            let should_block = event.kind == Kind::MlsGroupMessage
                 && self
                     .remaining
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -893,7 +895,7 @@ impl WritePolicy for BlockNextGroupMessages {
                 self.entered.notify_one();
                 released.await;
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -936,11 +938,11 @@ impl BlockNextGiftWraps {
 impl WritePolicy for BlockNextGiftWraps {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            let should_block = event.kind == OldKind::GiftWrap
+            let should_block = event.kind == Kind::GiftWrap
                 && self
                     .remaining
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -955,7 +957,7 @@ impl WritePolicy for BlockNextGiftWraps {
                 self.entered.notify_one();
                 released.await;
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -978,7 +980,7 @@ async fn gift_wrap_blocking_app_with_config(
     config: MarmotAppConfig,
 ) -> (LocalRelay, MarmotApp, String) {
     storage_sqlite::relax_storage_for_test_process();
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(gate));
+    let relay = app_relay_builder().write_policy(gate).build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config);
@@ -991,14 +993,17 @@ struct RejectGiftWrapsWhileArmed(Arc<AtomicBool>);
 impl WritePolicy for RejectGiftWrapsWhileArmed {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            if self.0.load(Ordering::Relaxed) && event.kind == OldKind::GiftWrap {
-                PolicyResult::Reject("injected gift-wrap rejection".into())
+            if self.0.load(Ordering::Relaxed) && event.kind == Kind::GiftWrap {
+                WritePolicyResult::reject(
+                    MachineReadablePrefix::Blocked,
+                    "injected gift-wrap rejection",
+                )
             } else {
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             }
         })
     }
@@ -1024,14 +1029,14 @@ impl CountGiftWraps {
 impl WritePolicy for CountGiftWraps {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            if event.kind == OldKind::GiftWrap {
+            if event.kind == Kind::GiftWrap {
                 self.count.fetch_add(1, Ordering::SeqCst);
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -1042,7 +1047,7 @@ async fn gift_wrap_counting_app(
     configure: impl FnOnce(MarmotAppConfig) -> MarmotAppConfig,
 ) -> (LocalRelay, MarmotApp, String) {
     storage_sqlite::relax_storage_for_test_process();
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(gate));
+    let relay = app_relay_builder().write_policy(gate).build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(
@@ -1093,19 +1098,19 @@ impl BlockGiftWraps {
 impl WritePolicy for BlockGiftWraps {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            if event.kind != OldKind::GiftWrap {
-                return PolicyResult::Accept;
+            if event.kind != Kind::GiftWrap {
+                return WritePolicyResult::Accept;
             }
             if self.blocking.load(Ordering::SeqCst) {
                 self.held.lock().unwrap().push(event.id.to_hex());
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -1113,24 +1118,26 @@ impl WritePolicy for BlockGiftWraps {
 impl WritePolicy for BlockKeyPackagesWhileArmed {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
             if self.armed.load(Ordering::Relaxed)
-                && event.kind == OldKind::Custom(KIND_MARMOT_KEY_PACKAGE as u16)
+                && event.kind == Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16)
             {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
 
 async fn deletion_rejecting_app(dir: &tempfile::TempDir) -> (LocalRelay, MarmotApp, String) {
     storage_sqlite::relax_storage_for_test_process();
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(RejectDeletionEvents));
+    let relay = app_relay_builder()
+        .write_policy(RejectDeletionEvents)
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(
@@ -1961,9 +1968,9 @@ async fn failed_key_package_setup_retries_same_nsec_after_restart() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(true));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectKeyPackagesWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectKeyPackagesWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
@@ -2053,9 +2060,9 @@ async fn failed_reactivation_key_package_publish_restores_signed_out_retry() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(false));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectKeyPackagesWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectKeyPackagesWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
@@ -2116,9 +2123,9 @@ async fn failed_external_signer_reactivation_restores_signed_out_retry() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(false));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectKeyPackagesWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectKeyPackagesWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
@@ -2187,9 +2194,9 @@ async fn failed_generated_identity_setup_resumes_same_identity_after_restart() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(true));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectKeyPackagesWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectKeyPackagesWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
@@ -2241,9 +2248,9 @@ async fn failed_external_signer_setup_resumes_after_restart() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(true));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectKeyPackagesWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectKeyPackagesWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
@@ -2309,13 +2316,13 @@ async fn cancelled_key_package_setup_resumes_exact_pending_attempt_after_restart
     let armed = Arc::new(AtomicBool::new(true));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(BlockKeyPackagesWhileArmed {
+    let relay = app_relay_builder()
+        .write_policy(BlockKeyPackagesWhileArmed {
             armed: armed.clone(),
             entered: entered.clone(),
             release: release.clone(),
-        }),
-    );
+        })
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
@@ -4304,7 +4311,7 @@ async fn durable_send_relay_with(
     storage_sqlite::relax_storage_for_test_process();
     let gate = BlockNextGroupMessages::new();
     let (relay, url) = limited_relay::relay_publishing_with(
-        RelayBuilder::default().write_policy(gate.clone()),
+        app_relay_builder().write_policy(gate.clone()),
         Some(500),
     )
     .await;
@@ -8755,7 +8762,7 @@ async fn group_state_subscription_observes_rename_applied_during_failed_send() {
     // replay fence then holds the rename for longer than the retention wait,
     // which is a different contract with its own tests.
     let (_relay, url) = limited_relay::relay_publishing_with(
-        RelayBuilder::default().write_policy(RejectGroupMessagesWhileArmed(reject_armed.clone())),
+        app_relay_builder().write_policy(RejectGroupMessagesWhileArmed(reject_armed.clone())),
         Some(500),
     )
     .await;
@@ -13972,20 +13979,6 @@ async fn app_runtime_wipe_drops_external_signer_registration() {
     runtime.shutdown().await;
 }
 
-/// [`mock_relay`] over nostr-sdk's local relay, which drops an address's
-/// versions only up to a NIP-09 deletion's `created_at`. The default relay
-/// compares that deletion with its own clock instead, so it refuses a slot's
-/// next version received in the deletion's second, though it is dated after
-/// the deletion (mdk#3893).
-async fn nip09_relay() -> (TestRelay, String) {
-    let relay = nostr_sdk::local_relay::LocalRelay::builder()
-        .max_filter_limit(500)
-        .build();
-    relay.run().await.unwrap();
-    let upstream = relay.url().await.to_string();
-    limited_relay::serve_relay_info(relay, &upstream, Some(500)).await
-}
-
 /// The events `author` has of `kind` on the relay at `url`.
 async fn relay_events_of(url: &str, author: &str, kind: Kind) -> Vec<nostr::prelude::Event> {
     let client = NostrSdkClient::builder().build();
@@ -14028,7 +14021,7 @@ async fn signing_out_one_device_deletes_only_its_own_key_package_slot() {
     // mdk#1697: each device of an account publishes into its own slot, and
     // signing one out deletes that slot and nothing else
     // (`foundation/key-packages.md`, "Stopping publication").
-    let (_relay, url) = nip09_relay().await;
+    let (_relay, url) = mock_relay().await;
     let config = || MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
@@ -15273,9 +15266,9 @@ async fn direct_retry_survives_restart() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(false));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectGiftWrapsWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectGiftWrapsWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise()
@@ -15524,9 +15517,9 @@ async fn create_group_post_canonical_projection_crash_recovers_visibility_and_we
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(false));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectGiftWrapsWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectGiftWrapsWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let config = MarmotAppConfig::white_noise()
@@ -16064,9 +16057,9 @@ async fn founding_welcome_resumes_exactly_once_after_restart() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(false));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectGiftWrapsWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectGiftWrapsWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(
@@ -16164,7 +16157,7 @@ async fn confirmed_invite_welcome_resumes_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let welcome_policy = BlockGiftWraps::new();
     let (_relay, url) = limited_relay::relay_publishing_with(
-        RelayBuilder::default().write_policy(welcome_policy.clone()),
+        app_relay_builder().write_policy(welcome_policy.clone()),
         Some(500),
     )
     .await;
@@ -16327,8 +16320,7 @@ async fn confirmed_invite_welcome_resumes_after_restart() {
 async fn resolved_inbox_route_survives_restart_and_delivers_exact_welcome() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
@@ -17117,14 +17109,14 @@ struct CountUncertainSetupRelayListPublications(Arc<AtomicUsize>);
 impl WritePolicy for CountUncertainSetupRelayListPublications {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
-            if event.kind == OldKind::from(10002) || event.kind == OldKind::from(10050) {
+            if event.kind == Kind::from(10002) || event.kind == Kind::from(10050) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -17135,9 +17127,11 @@ async fn assert_required_discovery_failure_does_not_publish_defaults(external_si
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let publications = Arc::new(AtomicUsize::new(0));
-    let bootstrap = LocalRelay::new(RelayBuilder::default().write_policy(
-        CountUncertainSetupRelayListPublications(publications.clone()),
-    ));
+    let bootstrap = app_relay_builder()
+        .write_policy(CountUncertainSetupRelayListPublications(
+            publications.clone(),
+        ))
+        .build();
     bootstrap.run().await.unwrap();
     let bootstrap_url = bootstrap.url().await.to_string();
 
@@ -17220,14 +17214,18 @@ async fn partial_outbox_failure_does_not_publish_defaults(external_signer: bool)
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
     let publications = Arc::new(AtomicUsize::new(0));
-    let discovery = LocalRelay::new(RelayBuilder::default().write_policy(
-        CountUncertainSetupRelayListPublications(publications.clone()),
-    ));
+    let discovery = app_relay_builder()
+        .write_policy(CountUncertainSetupRelayListPublications(
+            publications.clone(),
+        ))
+        .build();
     discovery.run().await.unwrap();
     let discovery_url = discovery.url().await.to_string();
-    let healthy = LocalRelay::new(RelayBuilder::default().write_policy(
-        CountUncertainSetupRelayListPublications(publications.clone()),
-    ));
+    let healthy = app_relay_builder()
+        .write_policy(CountUncertainSetupRelayListPublications(
+            publications.clone(),
+        ))
+        .build();
     healthy.run().await.unwrap();
     let healthy_url = healthy.url().await.to_string();
     // W1 reaches EOSE with no inbox declaration. W2 never completes its
@@ -17443,9 +17441,11 @@ async fn explicit_empty_outbox_metadata_never_publishes_defaults(external_signer
     for (empty_kind, read_only) in [(10002, false), (10050, false), (10002, true)] {
         let dir = tempfile::tempdir().unwrap();
         let publications = Arc::new(AtomicUsize::new(0));
-        let relay = LocalRelay::new(RelayBuilder::default().write_policy(
-            CountUncertainSetupRelayListPublications(publications.clone()),
-        ));
+        let relay = app_relay_builder()
+            .write_policy(CountUncertainSetupRelayListPublications(
+                publications.clone(),
+            ))
+            .build();
         relay.run().await.unwrap();
         let url = relay.url().await.to_string();
         let keys = Keys::generate();
@@ -17541,11 +17541,15 @@ async fn outbox_acceptance_closed_multi_author_queries_fall_back_per_member() {
 
     storage_sqlite::relax_storage_for_test_process();
     let discovery_policy = RejectMultiAuthorQueries::default();
-    let discovery = LocalRelay::new(RelayBuilder::default().query_policy(discovery_policy.clone()));
+    let discovery = app_relay_builder()
+        .query_policy(discovery_policy.clone())
+        .build();
     discovery.run().await.unwrap();
     let discovery_url = discovery.url().await.to_string();
     let query_policy = RejectMultiAuthorQueries::default();
-    let outbox = LocalRelay::new(RelayBuilder::default().query_policy(query_policy.clone()));
+    let outbox = app_relay_builder()
+        .query_policy(query_policy.clone())
+        .build();
     outbox.run().await.unwrap();
     let outbox_url = outbox.url().await.to_string();
 
@@ -18008,22 +18012,28 @@ async fn onboarding_cancellation_retains_external_signer_for_explicit_sign_in() 
 
 #[derive(Debug)]
 struct OnboardingPaymentRequired;
-impl nostr_relay_builder::prelude::QueryPolicy for OnboardingPaymentRequired {
+impl QueryPolicy for OnboardingPaymentRequired {
     fn admit_query<'a>(
         &'a self,
-        _: &'a nostr_relay_builder::prelude::Filter,
+        _: &'a mut Filter,
         _: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
-        Box::pin(async { PolicyResult::Reject("payment-required: subscription needed".into()) })
+    ) -> BoxFuture<'a, QueryPolicyResult> {
+        Box::pin(async {
+            QueryPolicyResult::reject(
+                MachineReadablePrefix::Error,
+                "payment-required: subscription needed",
+            )
+        })
     }
 }
-// The relay builder sends a rejected query's reason behind an `error: `
-// wrapper, as some public relays do (mdk#3439).
+// Some relays wrap payment-required in an `error: ` response (mdk#3439).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn onboarding_payment_required_query_is_not_a_missing_record() {
     use nostr::prelude::ToBech32;
     let dir = tempfile::tempdir().unwrap();
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(OnboardingPaymentRequired));
+    let relay = app_relay_builder()
+        .query_policy(OnboardingPaymentRequired)
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let runtime = MarmotAppRuntime::new(MarmotApp::with_relay(dir.path(), url.clone()));
@@ -18064,9 +18074,9 @@ async fn onboarding_key_package_rejection_retains_identity_until_confirmed_retry
     storage_sqlite::relax_storage_for_test_process();
     let directory = tempfile::tempdir().unwrap();
     let rejecting = Arc::new(AtomicBool::new(true));
-    let relay = LocalRelay::new(
-        RelayBuilder::default().write_policy(RejectKeyPackagesWhileArmed(rejecting.clone())),
-    );
+    let relay = app_relay_builder()
+        .write_policy(RejectKeyPackagesWhileArmed(rejecting.clone()))
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let app = MarmotApp::with_relay(directory.path(), url.clone());
@@ -18416,21 +18426,21 @@ async fn onboarding_single_device_detects_other_installation_and_retains_notice_
 
 #[derive(Debug)]
 struct OnboardingKeyPackageQueriesRestricted;
-impl nostr_relay_builder::prelude::QueryPolicy for OnboardingKeyPackageQueriesRestricted {
+impl QueryPolicy for OnboardingKeyPackageQueriesRestricted {
     fn admit_query<'a>(
         &'a self,
-        filter: &'a nostr_relay_builder::prelude::Filter,
+        filter: &'a mut Filter,
         _: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
             if filter
                 .kinds
                 .as_ref()
-                .is_some_and(|kinds| kinds.contains(&OldKind::from(30443)))
+                .is_some_and(|kinds| kinds.contains(&Kind::from(30443)))
             {
-                PolicyResult::Reject("restricted".into())
+                QueryPolicyResult::reject(MachineReadablePrefix::Error, "restricted")
             } else {
-                PolicyResult::Accept
+                QueryPolicyResult::Accept
             }
         })
     }
@@ -18442,9 +18452,9 @@ async fn onboarding_single_device_unknown_discovery_still_offers_explicit_contin
 
     storage_sqlite::relax_storage_for_test_process();
     let directory = tempfile::tempdir().unwrap();
-    let relay = LocalRelay::new(
-        RelayBuilder::default().query_policy(OnboardingKeyPackageQueriesRestricted),
-    );
+    let relay = app_relay_builder()
+        .query_policy(OnboardingKeyPackageQueriesRestricted)
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let runtime = MarmotAppRuntime::new(MarmotApp::with_relay(directory.path(), url.clone()));

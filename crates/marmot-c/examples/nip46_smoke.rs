@@ -22,7 +22,7 @@ use marmot_c::types::message::marmot_app_message_record_list_free;
 use marmot_c::*;
 use nostr::nips::{nip04, nip44};
 use nostr::prelude::*;
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr_sdk::local_relay::LocalRelay;
 use nostr_sdk::prelude::{Client, ClientNotification};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -380,21 +380,26 @@ struct Evidence {
 }
 #[derive(Clone, Debug, Default)]
 struct RequestGate(Arc<Mutex<Option<String>>>);
-impl nostr_relay_builder::builder::WritePolicy for RequestGate {
+impl nostr_sdk::local_relay::WritePolicy for RequestGate {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a nostr::prelude::Event,
         _addr: &'a std::net::SocketAddr,
-    ) -> nostr_relay_builder::prelude::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult>
-    {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = nostr_sdk::local_relay::WritePolicyResult> + Send + 'a,
+        >,
+    > {
         Box::pin(async move {
-            use nostr_relay_builder::builder::PolicyResult;
-            if event.kind == nostr_relay_builder::prelude::Kind::NostrConnect
+            if event.kind == nostr::prelude::Kind::NostrConnect
                 && self.0.lock().unwrap().as_ref() == Some(&event.pubkey.to_hex())
             {
-                return PolicyResult::Reject("blocked: signer request denied by relay".into());
+                return nostr_sdk::local_relay::WritePolicyResult::reject(
+                    nostr::prelude::MachineReadablePrefix::Blocked,
+                    "signer request denied by relay",
+                );
             }
-            PolicyResult::Accept
+            nostr_sdk::local_relay::WritePolicyResult::Accept
         })
     }
 }
@@ -1004,28 +1009,28 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let request_gate = RequestGate::default();
-    let relay = LocalRelay::new(
-        RelayBuilder::default()
-            .write_policy(request_gate.clone())
-            .rate_limit(nostr_relay_builder::builder::RateLimit {
-                notes_per_minute: 10_000,
-                ..Default::default()
-            }),
-    );
+    let relay = LocalRelay::builder()
+        .write_policy(request_gate.clone())
+        .max_event_size(2 * 1024 * 1024)
+        .rate_limit(nostr_sdk::local_relay::RateLimit {
+            notes_per_minute: 10_000,
+            ..Default::default()
+        })
+        .build();
     runtime.block_on(relay.run())?;
     let relay_url = runtime.block_on(relay.url()).to_string();
     assert!(
         relay_url.starts_with("ws://127.0.0.1:") || relay_url.starts_with("ws://localhost:"),
         "fixture must bind loopback only"
     );
-    let replacement = LocalRelay::new(
-        RelayBuilder::default()
-            .write_policy(request_gate.clone())
-            .rate_limit(nostr_relay_builder::builder::RateLimit {
-                notes_per_minute: 10_000,
-                ..Default::default()
-            }),
-    );
+    let replacement = LocalRelay::builder()
+        .write_policy(request_gate.clone())
+        .max_event_size(2 * 1024 * 1024)
+        .rate_limit(nostr_sdk::local_relay::RateLimit {
+            notes_per_minute: 10_000,
+            ..Default::default()
+        })
+        .build();
     runtime.block_on(replacement.run())?;
     let replacement_url = runtime.block_on(replacement.url()).to_string();
     let fixture_a = runtime.block_on(Fixture::start(&relay_url, Some(&replacement_url)))?;

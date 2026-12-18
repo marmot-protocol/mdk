@@ -2005,7 +2005,7 @@ mod group_state_tests {
         use cgka_traits::TransportEndpoint;
         use marmot_app::{AccountSetupRequest, AppCreateGroupOptions, MarmotApp, MarmotAppConfig};
 
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let root = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relay_and_config(

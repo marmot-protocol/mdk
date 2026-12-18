@@ -317,7 +317,7 @@ mod tests {
     use cgka_traits::TransportEndpoint;
     use marmot_account::AccountHome;
     use marmot_app::{AccountSetupReadiness, AccountSetupRequest, MarmotApp, MarmotAppRuntime};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
     use crate::conversions::{

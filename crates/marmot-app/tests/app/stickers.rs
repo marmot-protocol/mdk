@@ -25,11 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cgka_traits::TransportEndpoint;
+use futures::future::BoxFuture;
 use marmot_app::{AccountSetupRequest, MarmotApp, MarmotAppConfig, MarmotAppRuntime};
-use nostr_relay_builder::prelude::{
-    BoxedFuture, Filter as RelayFilter, Kind as RelayKind, PolicyResult, QueryPolicy,
-};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
 use nostr_sdk::prelude::{
     Client as NostrSdkClient, EventBuilder, Filter, FinalizeEvent, Keys, Kind, PublicKey, RelayUrl,
     ReqTarget, Tag, Timestamp as NostrTimestamp, ToBech32,
@@ -54,21 +52,21 @@ struct StallInstalledListReadsWhileArmed {
 impl QueryPolicy for StallInstalledListReadsWhileArmed {
     fn admit_query<'a>(
         &'a self,
-        query: &'a RelayFilter,
+        query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
             let installed_list = query
                 .kinds
                 .as_ref()
-                .is_some_and(|kinds| kinds.contains(&RelayKind::Custom(USER_STICKER_PACKS_KIND)));
+                .is_some_and(|kinds| kinds.contains(&Kind::Custom(USER_STICKER_PACKS_KIND)));
             if installed_list && self.armed.load(Ordering::SeqCst) {
                 self.stalled.fetch_add(1, Ordering::SeqCst);
                 while self.armed.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
-            PolicyResult::Accept
+            QueryPolicyResult::Accept
         })
     }
 }
@@ -164,7 +162,7 @@ async fn failed_installed_list_refresh_blocks_stale_publication_until_rebase() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
     let policy = StallInstalledListReadsWhileArmed::default();
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(policy.clone()));
+    let relay = LocalRelay::builder().query_policy(policy.clone()).build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
 
@@ -328,10 +326,10 @@ fn pack_naddr(author: &Keys, identifier: &str, hint: &str) -> String {
 async fn relay_hint_cannot_hide_a_newer_pack_on_account_relays() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
-    let account_relay = LocalRelay::new(RelayBuilder::default());
+    let account_relay = LocalRelay::new();
     account_relay.run().await.unwrap();
     let account_url = account_relay.url().await.to_string();
-    let hint_relay = LocalRelay::new(RelayBuilder::default());
+    let hint_relay = LocalRelay::new();
     hint_relay.run().await.unwrap();
     let hint_url = hint_relay.url().await.to_string();
 
@@ -490,7 +488,7 @@ async fn sync_refreshes_installed_packs() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
     let policy = StallInstalledListReadsWhileArmed::default();
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(policy.clone()));
+    let relay = LocalRelay::builder().query_policy(policy.clone()).build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let keys = Keys::generate();
@@ -702,12 +700,12 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
     let mut account_relays = Vec::new();
     let mut account_urls = Vec::new();
     for _ in 0..8 {
-        let relay = LocalRelay::new(RelayBuilder::default());
+        let relay = LocalRelay::new();
         relay.run().await.unwrap();
         account_urls.push(relay.url().await.to_string());
         account_relays.push(relay);
     }
-    let configured_relay = LocalRelay::new(RelayBuilder::default());
+    let configured_relay = LocalRelay::new();
     configured_relay.run().await.unwrap();
     let configured_url = configured_relay.url().await.to_string();
 
@@ -787,10 +785,10 @@ async fn configured_relays_serve_pack_reads_but_not_the_installed_list() {
 async fn newest_pack_version_wins_across_account_and_configured_relays() {
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
-    let account_relay = LocalRelay::new(RelayBuilder::default());
+    let account_relay = LocalRelay::new();
     account_relay.run().await.unwrap();
     let account_url = account_relay.url().await.to_string();
-    let configured_relay = LocalRelay::new(RelayBuilder::default());
+    let configured_relay = LocalRelay::new();
     configured_relay.run().await.unwrap();
     let configured_url = configured_relay.url().await.to_string();
 
@@ -854,10 +852,10 @@ async fn emoji_set_reads_reach_configured_relays() {
 
     storage_sqlite::relax_storage_for_test_process();
     install_mock_keyring();
-    let account_relay = LocalRelay::new(RelayBuilder::default());
+    let account_relay = LocalRelay::new();
     account_relay.run().await.unwrap();
     let account_url = account_relay.url().await.to_string();
-    let configured_relay = LocalRelay::new(RelayBuilder::default());
+    let configured_relay = LocalRelay::new();
     configured_relay.run().await.unwrap();
     let configured_url = configured_relay.url().await.to_string();
 

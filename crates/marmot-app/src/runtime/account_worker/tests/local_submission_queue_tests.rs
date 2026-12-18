@@ -248,16 +248,14 @@ async fn failed_permanent_removal_preserves_live_row_timing_then_committed_remov
 /// and publishes exactly once when the account reopens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preactivation_durable_send_stays_local_and_survives_terminal_close() {
-    use nostr_relay_builder::prelude::{
-        EventId, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase,
-    };
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_memory::MemoryDatabase;
+    use nostr_sdk::prelude::{EventId, NostrDatabase};
+    use std::num::NonZeroUsize;
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-        events: true,
-        max_events: Some(64),
-    });
-    let relay = LocalRelay::new(RelayBuilder::default().database(database.clone()));
+    let database = Arc::new(MemoryDatabase::bounded(NonZeroUsize::new(64).unwrap()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .database(database.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();

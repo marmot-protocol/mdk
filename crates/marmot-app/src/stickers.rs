@@ -1507,11 +1507,12 @@ mod tests {
         Keys,
         String,
         String,
-        nostr_relay_builder::LocalRelay,
+        nostr_sdk::local_relay::LocalRelay,
     ) {
-        use nostr_relay_builder::prelude::{
-            MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, RelayBuilder,
-        };
+        use nostr_memory::MemoryDatabase;
+        use nostr_sdk::local_relay::LocalRelay;
+        use nostr_sdk::prelude::NostrDatabase;
+        use std::num::NonZeroUsize;
 
         let keys = Keys::generate();
         let pack = StickerPack::new(
@@ -1544,16 +1545,9 @@ mod tests {
             )
             .finalize(&keys)
             .unwrap();
-        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(8),
-        });
-        database
-            .save_event(&serde_json::from_str(&event.as_json()).unwrap())
-            .await
-            .unwrap();
-        let relay =
-            nostr_relay_builder::LocalRelay::new(RelayBuilder::default().database(database));
+        let database = MemoryDatabase::bounded(NonZeroUsize::new(8).unwrap());
+        database.save_event(&event).await.unwrap();
+        let relay = LocalRelay::builder().database(database).build();
         relay.run().await.unwrap();
         let directory = tempfile::tempdir().unwrap();
         let home = crate::AccountHome::open(directory.path());

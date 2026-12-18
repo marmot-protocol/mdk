@@ -536,14 +536,12 @@ fn nip46_live_lifecycle() {
         .enable_all()
         .build()
         .unwrap();
-    let relay = nostr_relay_builder::LocalRelay::new(
-        nostr_relay_builder::RelayBuilder::default().rate_limit(
-            nostr_relay_builder::builder::RateLimit {
-                notes_per_minute: 1_000,
-                ..Default::default()
-            },
-        ),
-    );
+    let relay = nostr_sdk::local_relay::LocalRelay::builder()
+        .rate_limit(nostr_sdk::local_relay::RateLimit {
+            notes_per_minute: 1_000,
+            ..Default::default()
+        })
+        .build();
     peer_runtime.block_on(relay.run()).unwrap();
     let url = peer_runtime.block_on(relay.url()).to_string();
     let remote = keys(2);

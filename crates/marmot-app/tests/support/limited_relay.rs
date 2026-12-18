@@ -5,15 +5,27 @@
 //! on unknown-cap, tied-second replay fences. Unknown-limit behavior has its
 //! own transport fence and sweep proofs.
 
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder};
 use std::time::Duration;
 use tokio::time::timeout;
 
-/// Advertise the same cap the relay enforces, so short replay fixtures do not
+/// A post-quantum Welcome can exceed the SDK's 64 KiB default. Use the
+/// same 2 MiB event limit as the relays in the White Noise deployment.
+pub(crate) fn app_relay_builder() -> LocalRelayBuilder {
+    LocalRelay::builder().max_event_size(2 * 1024 * 1024)
+}
+
+pub(crate) async fn app_relay() -> LocalRelay {
+    let relay = app_relay_builder().build();
+    relay.run().await.unwrap();
+    relay
+}
+
+/// Advertise the same filter cap the relay enforces, so short replay fixtures do not
 /// accidentally exercise the unknown-cap saturated-second fence. That fence's
 /// bounded expiry is covered by replay_fence's paused-clock tests.
 pub(crate) struct TestRelay {
-    _relay: Box<dyn std::any::Any + Send + Sync>,
+    _relay: LocalRelay,
     proxy: tokio::task::JoinHandle<()>,
 }
 
@@ -30,34 +42,22 @@ pub(crate) async fn mock_relay() -> (TestRelay, String) {
 /// A relay that enforces and publishes `limit`, or publishes a page with no
 /// limit and enforces none.
 pub(crate) async fn relay_publishing(limit: Option<usize>) -> (TestRelay, String) {
-    relay_publishing_with(RelayBuilder::default(), limit).await
+    relay_publishing_with(app_relay_builder(), limit).await
 }
 
 /// As [`relay_publishing`], over a relay built from `builder` (a write
 /// policy, say).
 pub(crate) async fn relay_publishing_with(
-    builder: RelayBuilder,
-    limit: Option<usize>,
-) -> (TestRelay, String) {
-    let builder = match limit {
-        Some(limit) => builder.max_filter_limit(limit),
-        None => builder,
-    };
-    let relay = LocalRelay::new(builder);
-    relay.run().await.unwrap();
-    let upstream = relay.url().await.to_string();
-    serve_relay_info(relay, &upstream, limit).await
-}
-
-/// Put `relay`, listening at `upstream`, behind a proxy that answers NIP-11
-/// requests with a page publishing `limit` and passes everything else on.
-pub(crate) async fn serve_relay_info(
-    relay: impl std::any::Any + Send + Sync,
-    upstream: &str,
+    builder: LocalRelayBuilder,
     limit: Option<usize>,
 ) -> (TestRelay, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    let relay = builder
+        .max_filter_limit(limit.unwrap_or(usize::MAX))
+        .build();
+    relay.run().await.unwrap();
+    let upstream = relay.url().await;
     let body = match limit {
         Some(limit) => {
             format!(r#"{{"supported_nips":[],"limitation":{{"max_limit":{limit}}}}}"#)
@@ -65,6 +65,7 @@ pub(crate) async fn serve_relay_info(
         None => r#"{"supported_nips":[]}"#.to_owned(),
     };
     let upstream = upstream
+        .as_str()
         .trim_start_matches("ws://")
         .trim_end_matches('/')
         .to_owned();
@@ -110,7 +111,7 @@ pub(crate) async fn serve_relay_info(
     });
     (
         TestRelay {
-            _relay: Box::new(relay),
+            _relay: relay,
             proxy,
         },
         url,

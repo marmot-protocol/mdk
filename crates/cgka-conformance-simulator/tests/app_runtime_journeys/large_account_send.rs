@@ -1,13 +1,12 @@
 use std::time::{Duration, Instant};
 
 use cgka_traits::{GroupId, SendAcceptDisposition};
+use futures::future::BoxFuture;
 use marmot_app::{
     AppCreateGroupOptions, LocalSendStatus, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
 };
-use nostr_relay_builder::prelude::{
-    BoxedFuture, Filter, PolicyResult, QueryPolicy, SingleLetterTag,
-};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr::prelude::{Filter, SingleLetterTag};
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -17,18 +16,18 @@ struct GroupSweeps(watch::Sender<usize>);
 impl QueryPolicy for GroupSweeps {
     fn admit_query<'a>(
         &'a self,
-        query: &'a Filter,
+        query: &'a mut Filter,
         _: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         if query.until.is_some()
             && query.ids.is_none()
             && query
                 .generic_tags
-                .contains_key(&SingleLetterTag::from_char('h').unwrap())
+                .contains_key(&SingleLetterTag::LOWERCASE_H)
         {
             self.0.send_modify(|count| *count += 1);
         }
-        Box::pin(async { PolicyResult::Accept })
+        Box::pin(async { QueryPolicyResult::Accept })
     }
 }
 
@@ -57,8 +56,9 @@ async fn public_app_sends_during_large_account_startup_and_recovery() {
     let mut relays = Vec::new();
     let mut urls = Vec::new();
     for _ in 0..3 {
-        let relay =
-            LocalRelay::new(RelayBuilder::default().query_policy(GroupSweeps(observed.clone())));
+        let relay = LocalRelay::builder()
+            .query_policy(GroupSweeps(observed.clone()))
+            .build();
         relay.run().await.unwrap();
         urls.push(relay.url().await.to_string());
         relays.push(relay);

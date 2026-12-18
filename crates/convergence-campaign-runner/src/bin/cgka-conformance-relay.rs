@@ -15,7 +15,6 @@ use cgka_conformance_simulator::{
     LoopbackBlossomServer, PRODUCTION_RELAY_INFORMATION, asks_for_information,
 };
 use convergence_campaign_runner::file_control_relay_builder;
-use nostr_relay_builder::LocalRelay;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -63,7 +62,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(control_root) => file_control_relay_builder(&control_root)?,
         None => cgka_conformance_simulator::harness_relay_builder(),
     };
-    let relay = LocalRelay::new(builder.addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    let relay = builder.addr(IpAddr::V4(Ipv4Addr::LOCALHOST)).build();
     relay.run().await?;
     let upstream = relay
         .url()

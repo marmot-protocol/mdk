@@ -25,9 +25,8 @@ const MAX_REQUEST_HEAD: usize = 16 * 1024;
 
 /// The NIP-11 document every endpoint serves until a scenario replaces it:
 /// the White Noise relays' shape (strfry with NIP-77 and a 500-result filter
-/// cap). The harness relay returns at most 500 events for a filter with no
-/// `limit`, like strfry, but honors a larger requested `limit`, which strfry
-/// clamps.
+/// cap). The local relay clamps each REQ filter to 500 results, even when
+/// the client requests more.
 pub const PRODUCTION_RELAY_INFORMATION: &str = r#"{"name":"cgka-conformance relay","supported_nips":[1,9,11,40,77],"limitation":{"max_limit":500,"max_message_length":2097152}}"#;
 
 /// Wire traffic through one proxied relay endpoint, summed over a range of

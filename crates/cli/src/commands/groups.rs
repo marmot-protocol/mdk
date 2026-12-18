@@ -2060,7 +2060,10 @@ mod tests {
         use std::future::{Future, poll_fn};
         use std::task::Poll;
 
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        relay.run().await.unwrap();
         let url = relay.url().await.to_string();
         let alice_home = tempfile::tempdir().unwrap();
         let bob_home = tempfile::tempdir().unwrap();

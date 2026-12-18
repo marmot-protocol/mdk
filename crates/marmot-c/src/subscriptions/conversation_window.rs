@@ -720,7 +720,7 @@ mod tests {
         keyring_core::set_default_store(keyring_core::mock::Store::new().unwrap());
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let relay = runtime
-            .block_on(nostr_relay_builder::MockRelay::run())
+            .block_on(nostr_sdk::local_relay::MockRelay::run())
             .unwrap();
         let relay_url = CString::new(runtime.block_on(relay.url()).to_string()).unwrap();
         let relays = [relay_url.as_ptr()];

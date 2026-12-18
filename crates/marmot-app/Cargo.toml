@@ -99,7 +99,7 @@ marmot-forensics.workspace = true
 # Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
 # and `app-performance-telemetry`; this enables the matching observability side.
 marmot-observability = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
-nostr-relay-builder.workspace = true
+nostr-memory.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true

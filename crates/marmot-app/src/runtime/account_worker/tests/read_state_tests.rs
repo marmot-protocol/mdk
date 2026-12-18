@@ -526,7 +526,7 @@ async fn a_backup_restore_watch_wakes_once_the_status_reads_its_change() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());

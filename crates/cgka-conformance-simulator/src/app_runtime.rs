@@ -17,7 +17,7 @@ use marmot_app::{
     AccountSetupRequest, AppError, AppGroupMlsState, AppMessageQuery, ChatListRow, MarmotApp,
     MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime, Nip46Error, ReInitAutoUpgradeTiers,
 };
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;

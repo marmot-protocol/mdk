@@ -135,7 +135,7 @@ impl NostrRelayClient for OnboardingMockRelay {
 }
 
 struct BunkerPeer {
-    relay: nostr_relay_builder::LocalRelay,
+    relay: nostr_sdk::local_relay::LocalRelay,
     client: Client,
     task: Option<tokio::task::JoinHandle<()>>,
     url: String,
@@ -149,14 +149,12 @@ struct BunkerPeer {
 
 impl BunkerPeer {
     async fn new_for_user(user: Keys) -> Self {
-        let relay = nostr_relay_builder::LocalRelay::new(
-            nostr_relay_builder::RelayBuilder::default().rate_limit(
-                nostr_relay_builder::builder::RateLimit {
-                    notes_per_minute: 10_000,
-                    ..Default::default()
-                },
-            ),
-        );
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .rate_limit(nostr_sdk::local_relay::RateLimit {
+                notes_per_minute: 10_000,
+                ..Default::default()
+            })
+            .build();
         relay.run().await.unwrap();
         let url = relay.url().await.to_string();
         let client = transport_nostr_adapter::network_proxy::nostr_builder(Ok(None)).build();

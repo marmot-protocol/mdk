@@ -5538,7 +5538,7 @@ async fn directory_plane_with_active_subscription(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_sync_keeps_filter_for_subscription_created_before_later_error() {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let relay_plane = MarmotRelayPlane::full_history_with_loopback(true);
     let author = "11".repeat(32);
@@ -5641,8 +5641,8 @@ async fn directory_sync_keeps_filter_for_subscription_created_before_later_error
 async fn directory_endpoint_change_retries_a_batch_left_pending_by_partial_failure() {
     use nostr::prelude::{EventBuilder, Keys};
 
-    let old_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
-    let new_relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let old_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+    let new_relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let old_url = old_relay.url().await.to_string();
     let new_url = new_relay.url().await.to_string();
     let alice = Keys::generate();
@@ -6922,20 +6922,20 @@ async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
 #[derive(Debug, Clone)]
 struct PublicAckGate(Arc<tokio::sync::Semaphore>);
 
-impl nostr_relay_builder::prelude::WritePolicy for PublicAckGate {
+use nostr_sdk::local_relay::WritePolicyResult;
+impl nostr_sdk::local_relay::WritePolicy for PublicAckGate {
     fn admit_event<'a>(
         &'a self,
-        _: &'a nostr_relay_builder::prelude::Event,
+        _: &'a nostr::prelude::Event,
         _: &'a std::net::SocketAddr,
-    ) -> nostr_relay_builder::prelude::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult>
-    {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
             timeout(Duration::from_secs(5), self.0.acquire())
                 .await
                 .expect("test must release public acknowledgement")
                 .unwrap()
                 .forget();
-            nostr_relay_builder::prelude::PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -6944,8 +6944,8 @@ impl nostr_relay_builder::prelude::WritePolicy for PublicAckGate {
 // Pauses the clock, which needs the current-thread runtime.
 #[tokio::test(flavor = "current_thread")]
 async fn publish_signed_event_shares_one_deadline_across_pending_relays() {
-    use nostr_relay_builder::prelude::{BoxedFuture, PolicyResult, WritePolicy};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::local_relay::WritePolicy;
 
     #[derive(Debug, Clone)]
     struct HoldUntilReleased(Arc<tokio::sync::Semaphore>);
@@ -6953,22 +6953,23 @@ async fn publish_signed_event_shares_one_deadline_across_pending_relays() {
     impl WritePolicy for HoldUntilReleased {
         fn admit_event<'a>(
             &'a self,
-            _: &'a nostr_relay_builder::prelude::Event,
+            _: &'a nostr::prelude::Event,
             _: &'a std::net::SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>>
+        {
             Box::pin(async move {
                 if let Ok(permit) = self.0.acquire().await {
                     permit.forget();
                 }
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             })
         }
     }
 
     let gate = HoldUntilReleased(Arc::new(tokio::sync::Semaphore::new(0)));
-    let held_first = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
-    let held_second = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
-    let public = LocalRelay::new(RelayBuilder::default());
+    let held_first = LocalRelay::builder().write_policy(gate.clone()).build();
+    let held_second = LocalRelay::builder().write_policy(gate.clone()).build();
+    let public = LocalRelay::builder().build();
     public.run().await.unwrap();
     held_first.run().await.unwrap();
     held_second.run().await.unwrap();
@@ -7049,11 +7050,11 @@ async fn publish_signed_event_shares_one_deadline_across_pending_relays() {
 /// durable fanout keeps it owed instead of silently dropping it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
 
     let gate = PublicAckGate(Arc::new(tokio::sync::Semaphore::new(0)));
-    let held = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
-    let open = LocalRelay::new(RelayBuilder::default());
+    let held = LocalRelay::builder().write_policy(gate.clone()).build();
+    let open = LocalRelay::builder().build();
     held.run().await.unwrap();
     open.run().await.unwrap();
     let endpoints = vec![
@@ -7094,13 +7095,13 @@ async fn publish_quorum_reports_cancelled_public_relay_as_unknown() {
     reason = "the fallback client is a bare SDK client against a local relay, outside the proxy policy"
 )]
 async fn publish_allows_independent_account_registration() {
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
     use nostr_sdk::prelude::{EventBuilder, Keys};
     use tokio::sync::Semaphore;
     use tokio::time::sleep;
 
     let gate = PublicAckGate(Arc::new(Semaphore::new(0)));
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(gate.clone()));
+    let relay = LocalRelay::builder().write_policy(gate.clone()).build();
     relay.run().await.unwrap();
     let endpoints = vec![TransportEndpoint(relay.url().await.to_string())];
     let plane = MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(30), true);
@@ -8979,11 +8980,11 @@ impl AuthChallengingWriteRelay {
 /// publisher when a relay returns `OK false "auth-required: ..."`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ephemeral_group_and_inbox_publishes_never_send_nip42_auth() {
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
     let auth_relay = AuthChallengingWriteRelay::start().await;
-    let public_relay = LocalRelay::new(RelayBuilder::default());
+    let public_relay = LocalRelay::builder().build();
     public_relay.run().await.unwrap();
     let public_endpoint = TransportEndpoint(public_relay.url().await.to_string());
 
@@ -9146,8 +9147,8 @@ async fn ephemeral_group_and_inbox_publishes_never_send_nip42_auth() {
 /// concurrent kind:445 group publish even on the same relay URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_inbox_publish_does_not_stall_group_publish() {
-    use nostr_relay_builder::prelude::{BoxedFuture, PolicyResult, WritePolicy};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::local_relay::WritePolicy;
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
     use std::net::SocketAddr;
 
@@ -9162,18 +9163,19 @@ async fn blocked_inbox_publish_does_not_stall_group_publish() {
     impl WritePolicy for BlockGiftWrapPolicy {
         fn admit_event<'a>(
             &'a self,
-            event: &'a nostr_relay_builder::prelude::Event,
+            event: &'a nostr::prelude::Event,
             addr: &'a SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>>
+        {
             Box::pin(async move {
-                if event.kind == nostr_relay_builder::prelude::Kind::GiftWrap {
+                if event.kind == nostr::prelude::Kind::GiftWrap {
                     self.inbox_addrs.lock().await.push(*addr);
                     self.inbox_entered.notify_one();
                     let _ = timeout(Duration::from_secs(5), self.release_inbox.acquire()).await;
-                } else if event.kind == nostr_relay_builder::prelude::Kind::MlsGroupMessage {
+                } else if event.kind == nostr::prelude::Kind::MlsGroupMessage {
                     self.group_addrs.lock().await.push(*addr);
                 }
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             })
         }
     }
@@ -9184,7 +9186,7 @@ async fn blocked_inbox_publish_does_not_stall_group_publish() {
         inbox_addrs: Arc::new(Mutex::new(Vec::new())),
         group_addrs: Arc::new(Mutex::new(Vec::new())),
     };
-    let relay = LocalRelay::new(RelayBuilder::default().write_policy(policy.clone()));
+    let relay = LocalRelay::builder().write_policy(policy.clone()).build();
     relay.run().await.unwrap();
     let endpoint = TransportEndpoint(relay.url().await.to_string());
 

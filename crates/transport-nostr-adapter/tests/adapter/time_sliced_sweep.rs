@@ -19,11 +19,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::TransportEndpointRejectionCategory;
 use limit_relay::{LimitConfig, LimitRelay, NegFault};
-use nostr_relay_builder::prelude::{
-    MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, RateLimit,
-};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr_memory::MemoryDatabase;
 use nostr_sdk::authenticator::SignerAuthenticator;
+use nostr_sdk::local_relay::{LocalRelay, RateLimit};
+use nostr_sdk::prelude::NostrDatabase;
 use nostr_sdk::prelude::{
     Client, ClientMessage, Event, EventBuilder, FinalizeEvent, Keys, Kind, RelayUrl,
     SubscriptionId, Tag, Timestamp,
@@ -51,7 +50,7 @@ const STRFRY_NIP11: &str = r#"{"name":"strfry","software":"git+https://github.co
 
 struct Fixture {
     _upstream: LocalRelay,
-    database: MemoryDatabase,
+    database: Arc<MemoryDatabase>,
     limit: LimitRelay,
     sdk: NostrSdkRelayClient,
 }
@@ -63,19 +62,17 @@ impl Fixture {
 
     async fn with_limits(config: LimitConfig) -> Self {
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
-        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(16_384),
-        });
-        let upstream = LocalRelay::new(
-            RelayBuilder::default()
-                .database(database.clone())
-                .rate_limit(RateLimit {
-                    notes_per_minute: 16_384,
-                    ..RateLimit::default()
-                })
-                .default_filter_limit(100_000),
-        );
+        let database = Arc::new(MemoryDatabase::bounded(
+            std::num::NonZeroUsize::new(16_384).unwrap(),
+        ));
+        let upstream = LocalRelay::builder()
+            .database(database.clone())
+            .rate_limit(RateLimit {
+                notes_per_minute: 16_384,
+                ..RateLimit::default()
+            })
+            .max_filter_limit(100_000)
+            .build();
         upstream.run().await.unwrap();
         let limit = LimitRelay::start(upstream.url().await.to_string(), config).await;
         sdk.client().add_relay(limit.url()).await.unwrap();
@@ -90,10 +87,7 @@ impl Fixture {
 
     async fn store(&self, events: &[Event]) {
         for event in events {
-            self.database
-                .save_event(&serde_json::from_str(event.as_json().as_str()).unwrap())
-                .await
-                .unwrap();
+            self.database.save_event(event).await.unwrap();
         }
     }
 

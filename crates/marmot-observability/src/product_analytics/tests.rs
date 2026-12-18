@@ -2336,8 +2336,8 @@ async fn delivery_worker_replaces_connectivity_samples_from_actual_sdk_health() 
     grant(&collector);
 
     let relays = [
-        nostr_relay_builder::MockRelay::run().await.unwrap(),
-        nostr_relay_builder::MockRelay::run().await.unwrap(),
+        nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
+        nostr_sdk::local_relay::MockRelay::run().await.unwrap(),
     ];
     let urls = [
         relays[0].url().await.to_string(),
