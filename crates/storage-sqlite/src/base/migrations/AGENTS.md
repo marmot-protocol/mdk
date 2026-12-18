@@ -13,12 +13,12 @@ Shared-store migrations are separate (`../../shared/migrations.rs`).
 - Keep migrations idempotent where SQLite supports it, but rely on `cgka_schema_migrations` for once-only execution.
 - Never change a `Cache` table (`../table_owners.rs`) here: its shape, indexes, triggers and rows change by a version
   bump in `../../app/caches.rs`.
-- An empty database starts from `baseline.sql` (migrations through `BASELINE_VERSION` in `baseline.rs`) and replays
-  only later migrations, so a new migration needs no baseline change. A value a fresh database draws for itself
-  (random or clock) needs a `RENEWED_PER_DATABASE` entry and draws it in its own body; `baseline.sql` emits that
-  expression directly in its seed `INSERT` before triggers are created. When replay after the cutoff measurably slows
-  fresh opens, refresh the baseline in a separate change: raise `BASELINE_VERSION` (up to `HEAD`) and regenerate the
-  file with `MDK_WRITE_MIGRATION_BASELINE=1 cargo test -p storage-sqlite baseline_file_matches_a_full_replay`.
+- Whenever you change account/session migrations, the registry, the runner or baseline generation, set
+  `BASELINE_VERSION` in `baseline.rs` to the last registered version and rebuild `baseline.sql` in the same change:
+  `MDK_WRITE_MIGRATION_BASELINE=1 cargo test -p storage-sqlite baseline_file_matches_a_full_replay`.
+  Rerun the test without the environment variable to verify the file. Commit any generated changes.
+- For random or clock values, draw the value in the migration body and add a `RENEWED_PER_DATABASE` entry.
+  The baseline evaluates the expression in the seed `INSERT` before creating triggers.
 - A body must roll back completely when the runner's transaction fails: no `COMMIT`, no PRAGMA that outlives the
   transaction (for a rebuild that needs `foreign_keys = OFF`, put `#[suspend_foreign_keys]` between `#[path]`
   and `mod` and declare `SUSPEND_FOREIGN_KEYS` in the migration module;
