@@ -33,17 +33,7 @@ fn detached_runtime(
     policy: &StaticTransportRouting,
     wall: &Arc<TestWallClock>,
 ) -> WithdrawalRuntime {
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
     runtime.set_detached_welcome_waves(true);
     runtime
 }
@@ -56,14 +46,7 @@ async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
     let erin = current_session(dir.join("erin.sqlite"), &key, b"erin-detached");
     // A founding create with no members is canonical at once.
     let group_id = alice
-        .create_group(CreateGroupRequest {
-            name: "detached waves".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request("detached waves", vec![]))
         .await
         .unwrap()
         .group_id;
@@ -73,25 +56,19 @@ async fn detached_invite(dir: &std::path::Path) -> DetachedInvite {
         TransportEndpoint("wss://group.example".into()),
         TransportEndpoint("wss://carol-inbox.example".into()),
     ]);
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                carol.self_id(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            )
-            .with_inbox_route(
-                dave.self_id(),
-                vec![TransportEndpoint("wss://dave-inbox.example".into())],
-            )
-            .with_inbox_route(
-                erin.self_id(),
-                vec![TransportEndpoint("wss://erin-inbox.example".into())],
-            );
+    let policy = welcome_group_route(&group_id)
+        .with_inbox_route(
+            carol.self_id(),
+            vec![TransportEndpoint("wss://carol-inbox.example".into())],
+        )
+        .with_inbox_route(
+            dave.self_id(),
+            vec![TransportEndpoint("wss://dave-inbox.example".into())],
+        )
+        .with_inbox_route(
+            erin.self_id(),
+            vec![TransportEndpoint("wss://erin-inbox.example".into())],
+        );
     let wall = Arc::new(TestWallClock::new(300_000));
     let mut runtime = detached_runtime(alice, &adapter, &policy, &wall);
     let sent = runtime
@@ -140,7 +117,7 @@ async fn a_detached_wave_waits_for_its_host_and_keeps_its_terms() {
         sent,
         ..
     } = detached_invite(dir.path()).await;
-    assert!(welcome_publishes(&adapter).is_empty());
+    assert!(staged_welcome_publishes(&adapter).is_empty());
     assert!(sent.welcome_failures.is_empty());
     let task = the_wave(&mut runtime);
     let ids = task.message_ids().to_vec();
@@ -168,10 +145,14 @@ async fn a_detached_wave_waits_for_its_host_and_keeps_its_terms() {
         vec![ids[1].clone()]
     );
 
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
     runtime.run_due_maintenance().await.unwrap();
     assert!(runtime.take_prepared_welcome_tasks().is_empty());
-    assert_eq!(welcome_publishes(&adapter).len(), tried, "no retry before backoff");
+    assert_eq!(
+        staged_welcome_publishes(&adapter).len(),
+        tried,
+        "no retry before backoff"
+    );
 }
 
 /// W3: each Welcome has one publisher. A Welcome withdrawn while its wave is
@@ -220,7 +201,7 @@ async fn a_reserved_wave_is_its_welcomes_only_publisher() {
         .unwrap();
     assert!(finished.welcome_failures.is_empty());
 
-    let published = welcome_publishes(&adapter);
+    let published = staged_welcome_publishes(&adapter);
     assert_eq!(published.iter().filter(|welcome| welcome.id == carol).count(), 1);
     assert!(published.iter().all(|welcome| welcome.id != dave));
     assert!(runtime.outstanding_welcome_deliveries().unwrap().is_empty());
@@ -246,24 +227,7 @@ async fn an_abandoned_wave_leaves_its_welcomes_owed() {
     runtime.abandon_welcome_publish_task(&invited);
     drop(task);
 
-    let created = runtime
-        .prepare_create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "founding wave".into(),
-                description: String::new(),
-                members: vec![erin.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    runtime
-        .publish_prepared_session_effects_with_audit_context(created.effects, Default::default())
-        .await
-        .unwrap();
+    prepare_founding_wave(&mut runtime, &mut erin).await;
     let task = the_wave(&mut runtime);
     let founding = task.message_ids().to_vec();
     assert_eq!(founding.len(), 1);
@@ -278,10 +242,7 @@ async fn an_abandoned_wave_leaves_its_welcomes_owed() {
     assert_eq!(task.message_ids(), &invited[..1]);
     runtime.abandon_welcome_publish_task(&invited[..1]);
     drop(task);
-    let (retried, task) = runtime
-        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
-        .unwrap()
-        .expect("the startup retry finds owed Welcomes");
+    let (retried, task) = startup_welcome_wave(&mut runtime);
     for id in invited.iter().chain(&founding) {
         assert!(retried.contains(id), "the startup retry takes every owed Welcome");
     }
@@ -312,7 +273,7 @@ async fn an_abandoned_wave_leaves_its_welcomes_owed() {
             .await
             .unwrap();
     }
-    let published = welcome_publishes(&adapter);
+    let published = staged_welcome_publishes(&adapter);
     for id in invited.iter().chain(&founding) {
         assert!(
             published.iter().any(|welcome| &welcome.id == id),
@@ -366,24 +327,7 @@ async fn a_restart_mid_wave_leaves_its_welcomes_owed() {
         ..
     } = detached_invite(dir.path()).await;
     let invited = the_wave(&mut runtime).message_ids().to_vec();
-    let created = runtime
-        .prepare_create_group_with_audit_context(
-            CreateGroupRequest {
-                name: "founding wave".into(),
-                description: String::new(),
-                members: vec![erin.fresh_key_package().await.unwrap()],
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    runtime
-        .publish_prepared_session_effects_with_audit_context(created.effects, Default::default())
-        .await
-        .unwrap();
+    prepare_founding_wave(&mut runtime, &mut erin).await;
     let founding = the_wave(&mut runtime).message_ids().to_vec();
     drop(runtime);
     let every = invited.iter().chain(&founding).cloned().collect::<Vec<_>>();
@@ -410,10 +354,7 @@ async fn a_restart_mid_wave_leaves_its_welcomes_owed() {
 
     let mut runtime = detached_runtime(alice_session(dir.path()), &adapter, &policy, &wall);
     assert!(owed(&runtime));
-    let (_, startup) = runtime
-        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
-        .unwrap()
-        .expect("the startup retry finds owed Welcomes");
+    let (_, startup) = startup_welcome_wave(&mut runtime);
     drop(startup);
     drop(runtime);
 
@@ -425,15 +366,12 @@ async fn a_restart_mid_wave_leaves_its_welcomes_owed() {
     ]);
     let mut runtime = detached_runtime(alice_session(dir.path()), &adapter, &policy, &wall);
     assert!(owed(&runtime));
-    let (_, startup) = runtime
-        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
-        .unwrap()
-        .expect("the startup retry finds owed Welcomes");
+    let (_, startup) = startup_welcome_wave(&mut runtime);
     runtime
         .finish_welcome_publish_task(startup.run().await)
         .await
         .unwrap();
-    let published = welcome_publishes(&adapter);
+    let published = staged_welcome_publishes(&adapter);
     for id in &every {
         assert!(
             published.iter().any(|welcome| &welcome.id == id),
@@ -550,7 +488,7 @@ async fn an_interrupted_maintenance_release_stays_owed() {
     drop(frank_wave);
     runtime.run_due_maintenance().await.unwrap();
     finish_all(&mut runtime).await;
-    let published = welcome_publishes(&adapter);
+    let published = staged_welcome_publishes(&adapter);
     assert!(
         published.iter().any(|welcome| welcome.id == frank),
         "the next pass sends an abandoned maintenance Welcome"
@@ -574,7 +512,7 @@ async fn an_interrupted_maintenance_release_stays_owed() {
     runtime.run_due_maintenance().await.unwrap();
     finish_all(&mut runtime).await;
     assert!(
-        welcome_publishes(&adapter)
+        staged_welcome_publishes(&adapter)
             .iter()
             .any(|welcome| welcome.id == grace),
         "the next start sends an interrupted maintenance Welcome"
@@ -608,32 +546,18 @@ async fn inbox_invite(dir: &std::path::Path, inboxes: &[&str]) -> TwoInboxInvite
         current_nostr_welcome_session(dir.join("alice.sqlite"), &key, b"alice-two-inbox");
     let mut carol = current_session(dir.join("carol.sqlite"), &key, b"carol-two-inbox");
     let group_id = alice
-        .create_group(CreateGroupRequest {
-            name: "two inbox relays".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(fanout_request("two inbox relays", vec![]))
         .await
         .unwrap()
         .group_id;
     let adapter = RecordingAdapter::default();
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                carol.self_id(),
-                inboxes
-                    .iter()
-                    .map(|inbox| TransportEndpoint((*inbox).into()))
-                    .collect(),
-            );
+    let policy = welcome_group_route(&group_id).with_inbox_route(
+        carol.self_id(),
+        inboxes
+            .iter()
+            .map(|inbox| TransportEndpoint((*inbox).into()))
+            .collect(),
+    );
     let wall = Arc::new(TestWallClock::new(300_000));
     let mut runtime = detached_runtime(alice, &adapter, &policy, &wall);
     let audit = dir.join("two-inbox-audit-v5.jsonl");
@@ -755,15 +679,7 @@ async fn a_slow_inbox_relay_answers_after_its_welcome_settled() {
         audit,
         ..
     } = two_inbox_invite(dir.path()).await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-    let task = the_wave(&mut runtime);
-    let welcome = task.message_ids()[0].clone();
-
-    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-        .await
-        .expect("the wave returns at the fast relay's acceptance");
+    let (gate, welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime, &adapter).await;
     let remaining = completed
         .take_remaining()
         .expect("the slow relay is still answering");
@@ -791,11 +707,15 @@ async fn a_slow_inbox_relay_answers_after_its_welcome_settled() {
         (cgka_traits::TransportFanoutAttemptState::Accepted, 1),
         "its late acceptance ends the first attempt"
     );
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
     wall.set(300_000 + 3_600);
     runtime.run_due_maintenance().await.unwrap();
     assert!(runtime.take_prepared_welcome_tasks().is_empty());
-    assert_eq!(welcome_publishes(&adapter).len(), tried, "nothing is retried");
+    assert_eq!(
+        staged_welcome_publishes(&adapter).len(),
+        tried,
+        "nothing is retried"
+    );
 
     let rows = publish_rows(&audit, &welcome);
     let kinds = rows
@@ -841,14 +761,8 @@ async fn a_remaining_pass_cut_short_keeps_the_settled_acceptance() {
         wall,
         ..
     } = two_inbox_invite(dir.path()).await;
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-    let task = the_wave(&mut runtime);
-    let welcome = task.message_ids()[0].clone();
-    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-        .await
-        .expect("the wave returns at the fast relay's acceptance");
+    let (_gate, welcome, mut completed) =
+        run_until_fast_inbox_accepts(&mut runtime, &adapter).await;
     let remaining = completed.take_remaining().unwrap();
     runtime.finish_welcome_publish_task(completed).await.unwrap();
 
@@ -865,9 +779,13 @@ async fn a_remaining_pass_cut_short_keeps_the_settled_acceptance() {
         cgka_traits::TransportFanoutAttemptState::Accepted
     );
     *adapter.inner.endpoint_gate.lock().unwrap() = None;
-    let tried = welcome_publishes(&adapter).len();
+    let tried = staged_welcome_publishes(&adapter).len();
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(welcome_publishes(&adapter).len(), tried, "no retry before backoff");
+    assert_eq!(
+        staged_welcome_publishes(&adapter).len(),
+        tried,
+        "no retry before backoff"
+    );
     wall.set(300_000 + 31);
     runtime.run_due_maintenance().await.unwrap();
     for task in runtime.take_prepared_welcome_tasks() {
@@ -898,14 +816,8 @@ async fn a_late_answer_after_a_failed_first_record_records_the_whole_attempt() {
             adapter,
             ..
         } = two_inbox_invite(dir.path()).await;
-        let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        *adapter.inner.endpoint_gate.lock().unwrap() =
-            Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-        let task = the_wave(&mut runtime);
-        let welcome = task.message_ids()[0].clone();
-        let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-            .await
-            .expect("the wave returns at the fast relay's acceptance");
+        let (gate, welcome, mut completed) =
+            run_until_fast_inbox_accepts(&mut runtime, &adapter).await;
         let remaining = completed.take_remaining().unwrap();
         runtime.arm_finish_stage_failure(welcome.clone());
         assert!(
@@ -974,15 +886,7 @@ async fn drop_gone_groups_filters_remaining_passes_before_starting_v5_audit() {
         ..
     } = two_inbox_invite(dir.path()).await;
     let group_id = runtime.session().live_group_ids().unwrap().remove(0);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
-
-    let task = the_wave(&mut runtime);
-    let welcome = task.message_ids()[0].clone();
-    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
-        .await
-        .expect("the wave returns at the fast relay's acceptance");
+    let (gate, welcome, mut completed) = run_until_fast_inbox_accepts(&mut runtime, &adapter).await;
 
     // Dropping the gone group before `take_remaining` must remove the remaining
     // pass too AND must never have emitted a second `welcome_publish_started`.

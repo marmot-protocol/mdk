@@ -42,17 +42,7 @@ async fn queued_recovery_origin() {
         }
         let adapter = RecordingAdapter::default();
         let wall = Arc::new(TestWallClock::new(unix_now()));
-        let mut runtime = AccountDeviceRuntime::new(
-            session,
-            adapter.clone(),
-            routing,
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        let mut runtime = fanout_runtime(session, adapter.clone(), routing, wall.clone());
         runtime.set_detached_welcome_waves(true);
         assert_eq!(
             runtime.session().stored_message_state(&origin).unwrap(),
@@ -77,7 +67,7 @@ async fn queued_recovery_origin() {
         })
         .await
         .expect("eight Welcome publishes fill the bounded worker set");
-        assert_eq!(welcome_publishes(&adapter).len(), 8);
+        assert_eq!(staged_welcome_publishes(&adapter).len(), 8);
         let rounds = if terminal {
             2 + cgka_engine::convergence::V1_MAX_REWIND_COMMITS
         } else {
@@ -101,7 +91,7 @@ async fn queued_recovery_origin() {
             .await
             .unwrap();
         assert!(finished.welcome_failures.is_empty());
-        let published = welcome_publishes(&adapter);
+        let published = staged_welcome_publishes(&adapter);
         assert_eq!(published.len(), 8);
         assert!(published.iter().all(|welcome| welcome.id != queued.id));
         assert!(runtime.outstanding_welcome_deliveries().unwrap().is_empty());
@@ -118,7 +108,7 @@ async fn queued_recovery_origin() {
             );
             wall.set(wall.now().0 + 100);
             runtime.run_due_maintenance().await.unwrap();
-            assert_eq!(welcome_publishes(&adapter).len(), 8);
+            assert_eq!(staged_welcome_publishes(&adapter).len(), 8);
             assert!(
                 runtime
                     .session()
@@ -149,7 +139,7 @@ async fn queued_recovery_origin() {
                 Some(cgka_traits::EngineError::Backend(reason))
                     if reason == "stored Welcome origin is not canonical"
             ));
-            assert_eq!(welcome_publishes(&adapter).len(), 8);
+            assert_eq!(staged_welcome_publishes(&adapter).len(), 8);
             for _ in 0..2 {
                 recovery_branch_step(&mut runtime, &mut witness, &group).await;
                 if runtime.session().stored_message_state(&origin).unwrap()
@@ -170,7 +160,7 @@ async fn queued_recovery_origin() {
                     .any(|(_, welcome)| welcome == &queued)
             );
             runtime.redeliver_welcome(&queued.id).await.unwrap();
-            let retried = welcome_publishes(&adapter);
+            let retried = staged_welcome_publishes(&adapter);
             assert_eq!(retried.len(), 9);
             assert_eq!(retried[8], queued);
             assert!(
@@ -254,7 +244,7 @@ async fn lost_recovery_hides_welcome() {
         let (_dir, session, _a, b, welcome, _) = hydrated_recovery_fixture(mode).await;
         let adapter = RecordingAdapter::default();
         let wall = Arc::new(TestWallClock::new(unix_now()));
-        let mut runtime = AccountDeviceRuntime::new(
+        let mut runtime = fanout_runtime(
             session,
             adapter.clone(),
             StaticTransportRouting::new(vec![])
@@ -267,12 +257,7 @@ async fn lost_recovery_hides_welcome() {
                     b.as_slice().to_vec(),
                     vec![TransportEndpoint("wss://recovery-group.example".into())],
                 ),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
             wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
         );
         // Both exact stale continuations and state-derived automatic delivery must
         // refuse a Welcome whose confirmed recovery lost while it was still owed.
@@ -589,13 +574,15 @@ async fn recovery_ingest_drains_native() {
                 .iter()
                 .any(|outcome| { outcome.mls_confirmed && outcome.fanout_complete })
         );
-        assert_eq!(
+        let read_obligation = |runtime: &RecoveryRuntime| {
             runtime
                 .session()
                 .maintenance_obligation(&obligation)
                 .unwrap()
                 .unwrap()
-                .quiet_since,
+        };
+        assert_eq!(
+            read_obligation(&runtime).quiet_since,
             Some(Timestamp(now)),
             "the injected storage fault prevented the reset"
         );
@@ -604,12 +591,7 @@ async fn recovery_ingest_drains_native() {
             .unwrap();
         runtime.run_due_maintenance().await.unwrap();
         assert_eq!(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation)
-                .unwrap()
-                .unwrap()
-                .quiet_since,
+            read_obligation(&runtime).quiet_since,
             Some(Timestamp(now + 10)),
             "maintenance must retain and retry the quiet-window reconciliation"
         );
@@ -625,24 +607,14 @@ async fn recovery_ingest_drains_native() {
             "the resumed Commit restarts the obligation's full quiet window"
         );
         assert_eq!(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation)
-                .unwrap()
-                .unwrap()
-                .phase,
+            read_obligation(&runtime).phase,
             cgka_traits::MaintenancePhase::Quiet
         );
         wall.set(now + 71);
         monotonic.set_millis(61_000);
         runtime.run_due_maintenance().await.unwrap();
         assert_eq!(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation)
-                .unwrap()
-                .unwrap()
-                .phase,
+            read_obligation(&runtime).phase,
             cgka_traits::MaintenancePhase::Jitter
         );
     }
