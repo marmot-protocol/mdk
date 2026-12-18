@@ -1572,7 +1572,7 @@ mod callback_lifetime_tests {
         // observations to the host, which releases it before asserting.
         let _ = state.entered.send((
             trigger_matches && profile_matches,
-            audit::live_allocations(),
+            audit::live_allocations_from_callback(),
         ));
         if let Ok(release) = state.release.lock() {
             let _ = release.recv();

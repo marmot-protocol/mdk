@@ -1,6 +1,5 @@
 //! End-to-end integration tests for `marmot-protocol/mdk#3516` PR 3:
 //! receiving external ratchet-tree Welcomes by reference (`0xf2e1`).
-#![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -8,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use cgka_engine::DEFAULT_CIPHERSUITE;
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::ratchet_tree_blob::{RatchetTreeBlobKey, encrypt_ratchet_tree_blob};
 use cgka_traits::ratchet_tree_reference::{
@@ -16,7 +14,6 @@ use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RATCHET_TREE_REFERENCE_VERSION, RatchetTreeLocator,
     RatchetTreeReference,
 };
-use cgka_traits::storage::{AccountDeviceSignerStorage as _, KeyPackageBundleStorage as _};
 use cgka_traits::{MessageStorage as _, StorageProvider as _, Timestamp, TransportPeeler as _};
 use nostr_sdk::prelude::{
     EventBuilder, Kind, PublicKey, Tag, Timestamp as NostrTimestamp, UnsignedEvent,
@@ -229,43 +226,42 @@ fn serve_test_blossom(
     }
 }
 
-fn app_at_loopback(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
+/// An app whose deployment lists `media_servers` as its own Blossom servers,
+/// the only hosts it fetches an invite's ratchet tree from automatically.
+fn app_at_loopback(
+    dir: &tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    media_servers: &[&TestBlossomServer],
+) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         dir.path(),
         RELAY,
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true),
+        loopback_config(media_servers).with_device_groups(true),
     )
     .with_test_relay_client(relay)
 }
 
+fn loopback_config(media_servers: &[&TestBlossomServer]) -> MarmotAppConfig {
+    MarmotAppConfig::white_noise()
+        .with_deployment(MarmotDeployment {
+            new_group_media_endpoints: media_servers
+                .iter()
+                .map(|server| server.base_url.clone())
+                .collect(),
+            ..MarmotDeployment::white_noise()
+        })
+        .with_dev_settlement_quiescence_ms(0)
+        .with_allow_loopback_blob_endpoints(true)
+}
+
+/// Publish `client`'s KeyPackages and return the one in its strongest suite
+/// (`0x0020` on the default suites), the one a creator adds it by, with its
+/// published event as the source.
 fn publish_kp_with_source<'a>(
     client: &'a mut AppClient,
     relay: &'a ScriptedPushRelayClient,
 ) -> impl std::future::Future<Output = KeyPackage> + 'a {
-    crate::client::boxed(move || async move {
-        let mut kp = client.publish_key_package().await.unwrap();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        let event = relay
-            .published_events
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
-            .unwrap()
-            .clone();
-        kp.source = Some(cgka_traits::engine::KeyPackageSource {
-            event_id: MessageId::new(hex::decode(event.id).unwrap()),
-        });
-        kp
-    })
+    super::published_key_package(client, relay)
 }
 
 fn insert_non_last_resort_kp<'a>(
@@ -283,21 +279,41 @@ fn insert_non_last_resort_kp<'a>(
         let crypto = new_crypto();
         let validated = last_kp.validate(&crypto, ProtocolVersion::Mls10).unwrap();
         let storage = app.account_storage(label).unwrap();
-        let self_id = client.runtime.self_id().clone();
-        let signer_row = storage.account_device_signer(&self_id).unwrap().unwrap();
+        // Rebuilt in the published KeyPackage's own suite and under its own
+        // signature key, `0x0020` and ML-DSA-44 on the shipped default.
+        let suite = validated.ciphersuite();
         let signer = SignatureKeyPair::read(
             storage.mls_storage(),
-            &signer_row.mls_signature_public_key,
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
+            validated.leaf_node().signature_key().as_slice(),
+            suite.signature_algorithm(),
         )
         .unwrap();
         let provider =
             EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+        let mut leaf_ext_vec: Vec<_> = validated.leaf_node().extensions().iter().cloned().collect();
+        for ext in &mut leaf_ext_vec {
+            if let openmls::extensions::Extension::AppDataDictionary(dict_ext) = ext {
+                let mut dict = dict_ext.dictionary().clone();
+                if let Some(raw_comps) =
+                    dict.get(&cgka_traits::app_components::APP_COMPONENTS_COMPONENT_ID)
+                    && let Ok(mut comps) =
+                        cgka_traits::app_components::decode_components_list(raw_comps)
+                {
+                    comps.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
+                    dict.insert(
+                        cgka_traits::app_components::APP_COMPONENTS_COMPONENT_ID,
+                        cgka_traits::app_components::encode_components_list(&comps),
+                    );
+                }
+                *dict_ext = openmls::extensions::AppDataDictionaryExtension::new(dict);
+            }
+        }
+        let leaf_extensions = openmls::prelude::Extensions::from_vec(leaf_ext_vec).unwrap();
         let bundle = MlsKeyPackage::builder()
             .leaf_node_capabilities(validated.leaf_node().capabilities().clone())
-            .leaf_node_extensions(validated.leaf_node().extensions().clone())
+            .leaf_node_extensions(leaf_extensions)
             .build(
-                DEFAULT_CIPHERSUITE,
+                suite,
                 &provider,
                 &signer.signer(provider.crypto()),
                 openmls::prelude::CredentialWithKey {
@@ -402,7 +418,7 @@ fn commit_treeless_add(
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_group.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let signer_ref = signer.signer(provider.crypto());
@@ -498,7 +514,7 @@ fn commit_remove_member_raw(
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_group.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let leaf_index = mls_group
@@ -652,7 +668,7 @@ async fn published_key_packages_advertise_0xf2e1_and_groups_never_require_it() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let kp = publish_kp_with_source(&mut alice, &relay).await;
     let crypto = new_crypto();
@@ -709,13 +725,13 @@ async fn external_ratchet_tree_welcome_joins_and_exchanges_messages_through_runt
         .create_account("bob")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let alice_app = app_at_loopback(&alice_dir, relay.clone());
-    let app = app_at_loopback(&bob_dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let alice_app = app_at_loopback(&alice_dir, relay.clone(), &[&blossom]);
+    let app = app_at_loopback(&bob_dir, relay.clone(), &[&blossom]);
     for target in [&alice_app, &app] {
         remember_test_member_inbox(target, &alice_acc.account_id_hex, RELAY);
         remember_test_member_inbox(target, &bob_acc.account_id_hex, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob_client = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob_client, &relay).await;
@@ -901,11 +917,17 @@ async fn external_ratchet_tree_welcome_joins_and_exchanges_messages_through_runt
     let alice_signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        alice_mls.ciphersuite().signature_algorithm(),
     )
     .unwrap();
+    // A provider signer signs in any suite, ML-DSA-44 included.
+    let crypto = cgka_engine::provider::new_crypto();
     let mls_out = alice_mls
-        .create_message(&alice_provider, &alice_signer, &reply_payload)
+        .create_message(
+            &alice_provider,
+            &alice_signer.signer(&crypto),
+            &reply_payload,
+        )
         .unwrap();
     let wrapped = peeler
         .wrap_group_message(
@@ -952,10 +974,10 @@ async fn substituted_and_oversized_blobs_hold_without_consuming_key_package_then
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
@@ -1059,10 +1081,10 @@ async fn bad_reference_rewrapped_welcome_rejects_delivery_only_so_honest_redeliv
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
@@ -1201,10 +1223,10 @@ async fn missing_blob_holds_across_reopen_and_joins_when_uploaded() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1246,7 +1268,7 @@ async fn missing_blob_holds_across_reopen_and_joins_when_uploaded() {
     // Reopen Bob's client, upload blob, make row due, and verify join
     drop(bob);
     drop(alice);
-    let reopened_app = app_at_loopback(&dir, relay.clone());
+    let reopened_app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     let mut bob_reopened = crate::client::boxed(|| reopened_app.client("bob"))
         .await
         .unwrap();
@@ -1267,6 +1289,74 @@ async fn missing_blob_holds_across_reopen_and_joins_when_uploaded() {
     assert!(bob_reopened.runtime.group_record(&group_id).is_ok());
 }
 
+/// An invite's ratchet tree comes automatically only from the deployment's own
+/// Blossom servers (mdk#4224): a Welcome whose tree sits on any other host is
+/// dropped without dialing it, without a validity claim and with the KeyPackage
+/// untouched, so the sender learns nothing about the recipient. The same
+/// delivery joins once the host is one of the deployment's servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_tree_on_a_host_outside_the_deployment_is_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
+    remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
+
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let group_id = alice
+        .create_group("inviter-chosen-host", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &app.account_storage("alice").unwrap(),
+        &group_id,
+        &[&bob_kp],
+        &inviters_host,
+        now + 86_400,
+    );
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let event = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &artifacts.welcome_bytes,
+        &bob_kp,
+        &artifacts.reference,
+        now,
+    )
+    .await;
+
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+    assert_eq!(
+        inviters_host.total_reads(),
+        0,
+        "no request reached the host"
+    );
+    assert!(has_live_key_package(&app, "bob", &bob_kp));
+    assert!(bob.runtime.group_record(&group_id).is_err());
+
+    drop(bob);
+    drop(alice);
+    let trusting = app_at_loopback(&dir, relay.clone(), &[&inviters_host]);
+    let mut bob = crate::client::boxed(|| trusting.client("bob"))
+        .await
+        .unwrap();
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
+    assert_eq!(inviters_host.total_reads(), 1);
+    assert!(bob.runtime.group_record(&group_id).is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_external_welcome_discards_without_validity_claim_and_records_dismissible_decision_7_notice()
  {
@@ -1277,7 +1367,8 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
     let bob_acc = home.create_account("bob").unwrap();
     let bob_other_acc = home.create_account("bob_other").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     for id in [
         &alice_acc.account_id_hex,
         &carol_acc.account_id_hex,
@@ -1286,7 +1377,6 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
     ] {
         remember_test_member_inbox(&app, id, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1376,6 +1466,7 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
         now,
     )
     .await;
+    bob.sign_in_schedule = Default::default();
     crate::client::boxed(|| bob.drive_sign_ins()).await;
     deliver_event(&mut bob, &wrong_device_expired).await;
     assert_eq!(blossom.total_reads(), 0);
@@ -1386,7 +1477,7 @@ async fn expired_external_welcome_discards_without_validity_claim_and_records_di
     drop(bob);
     drop(alice);
     drop(bob_other);
-    let reopened = app_at_loopback(&dir, relay.clone());
+    let reopened = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     let mut bob_reopened = crate::client::boxed(|| reopened.client("bob"))
         .await
         .unwrap();
@@ -1455,7 +1546,8 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     let bob_acc = home.create_account("bob").unwrap();
     let bob_other_acc = home.create_account("bob_other").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     for id in [
         &alice_acc.account_id_hex,
         &blocked_acc.account_id_hex,
@@ -1464,7 +1556,6 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     ] {
         remember_test_member_inbox(&app, id, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1501,6 +1592,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
         now,
     )
     .await;
+    bob.sign_in_schedule = Default::default();
     crate::client::boxed(|| bob.drive_sign_ins()).await;
     deliver_event(&mut bob, &other_dev_event).await;
     assert!(app.inner.sign_in_nudges.peek(&bob_acc.account_id_hex));
@@ -1641,7 +1733,7 @@ async fn pre_fetch_matrix_never_dials_http_before_eligibility_checks_pass() {
     let signer_inline = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_inline,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        bob_inline_storage_mls.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let signer_ref_inline = signer_inline.signer(provider_inline.crypto());
@@ -1711,7 +1803,8 @@ async fn r10_held_and_download_budgets_bound_resources_and_evict_oldest_first() 
     let s3 = home.create_account("sender3").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     for id in [
         &s1.account_id_hex,
         &s2.account_id_hex,
@@ -1720,7 +1813,6 @@ async fn r10_held_and_download_budgets_bound_resources_and_evict_oldest_first() 
     ] {
         remember_test_member_inbox(&app, id, RELAY);
     }
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -1894,10 +1986,10 @@ async fn external_tree_rejoin_confirm_and_trusted_removal_retry() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp1 = publish_kp_with_source(&mut bob, &relay).await;
@@ -2118,10 +2210,15 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    // Bob accepts the group, yet neither the re-add Welcome nor its automatic
+    // rejoin retry may dial a host outside his deployment, even listed first:
+    // until its tree arrives, the group a Welcome names is only its sender's
+    // claim (mdk#4224).
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let _bob_kp1 = publish_kp_with_source(&mut bob, &relay).await;
@@ -2155,6 +2252,7 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
         }
     }
     assert!(bob.runtime.group_record(&group_id).is_ok());
+    bob.accept_group_invite(&group_id).unwrap();
 
     let bob_kp3 = publish_kp_with_source(&mut bob, &relay).await;
     let alice_storage = app.account_storage("alice").unwrap();
@@ -2171,17 +2269,25 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
         &blossom,
         unix_now_seconds() + 86_400,
     );
+    let rejoin_reference = RatchetTreeReference {
+        locators: vec![
+            inviters_host.locator(&rejoin_art.blob_sha256),
+            blossom.locator(&rejoin_art.blob_sha256),
+        ],
+        ..rejoin_art.reference.clone()
+    };
     let rejoin_event = seal_ratchet_tree_welcome_event(
         &app,
         "alice",
         &bob_acc.account_id_hex,
         &rejoin_art.welcome_bytes,
         &bob_kp3,
-        &rejoin_art.reference,
+        &rejoin_reference,
         unix_now_seconds() + 1,
     )
     .await;
     blossom.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
+    inviters_host.set_bytes(&rejoin_art.blob_sha256, rejoin_art.blob.clone());
     deliver_event(&mut bob, &rejoin_event).await;
     assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     let bob_acc_store = app.account_storage("bob").unwrap();
@@ -2206,6 +2312,11 @@ async fn trusted_removal_commit_retries_rejoin_via_blossom() {
     );
     let joined_group = bob_acc_store.get_group(&group_id).unwrap();
     assert!(!joined_group.removed);
+    assert_eq!(
+        inviters_host.total_reads(),
+        0,
+        "no request reached the host"
+    );
 }
 
 #[derive(Default)]
@@ -2257,10 +2368,10 @@ async fn ratchet_tree_receive_tracing_emits_no_secrets_urls_or_identifiers() {
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
+    let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
     remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
     remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
-    let blossom = TestBlossomServer::start();
 
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
     let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
@@ -2341,11 +2452,19 @@ mod sibling_v4 {
             .account_storage(&laptop.state.label)
             .unwrap()
             .app_storage();
+        // One in the suite the laptop's chats found at, `0x0020` on the
+        // shipped default.
+        let suite =
+            marmot_session::preferred_ciphersuite_ids(&laptop.runtime.supported_ciphersuite_ids())
+                [0];
         let record = storage
             .received_private_key_packages_from(&hex::encode(phone_slot), unix_now_seconds())
             .unwrap()
             .into_iter()
-            .next()
+            .find(|record| {
+                marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(suite)
+            })
             .expect("laptop holds private KP from phone");
         assert!(
             storage
@@ -2382,7 +2501,7 @@ mod sibling_v4 {
             available_until,
         );
         art.reference.available_until = available_until;
-        let kp_ref = cgka_engine::key_package::key_package_metadata(private_kp)
+        let kp_ref = cgka_engine::private_key_package_metadata(private_kp)
             .unwrap()
             .key_package_ref_hex;
         let kp_ref_bytes = hex::decode(kp_ref).unwrap();
@@ -2586,8 +2705,9 @@ async fn download_budget_reserves_concurrently_and_caps_multi_locator_attempts()
     let _ = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let [b1, b2, b3, b4] = std::array::from_fn(|_| TestBlossomServer::start());
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom, &b1, &b2, &b3, &b4]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -2692,10 +2812,6 @@ async fn download_budget_reserves_concurrently_and_caps_multi_locator_attempts()
 
     // Part B: 4 locators where locators 1..=3 serve corrupt blob_size bytes and
     // locator 4 serves the valid blob. Budget == 2 * blob_size halts after 2 locators.
-    let b1 = TestBlossomServer::start();
-    let b2 = TestBlossomServer::start();
-    let b3 = TestBlossomServer::start();
-    let b4 = TestBlossomServer::start();
     let corrupt = vec![0xAA; art3.blob.len()];
     b1.set_bytes(&art3.blob_sha256, corrupt.clone());
     b2.set_bytes(&art3.blob_sha256, corrupt.clone());
@@ -2766,8 +2882,8 @@ async fn rejoin_retry_succeeds_without_blob_cache() {
     let _alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -2887,8 +3003,8 @@ async fn confirm_rejoin_startup_hydration_defers_and_retire_errors_are_distinct(
     let alice_acc = home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -3058,15 +3174,9 @@ async fn skipped_sibling_rows_do_not_starve_external_ratchet_tree_fetches() {
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     // Deliberately leave device_groups disabled so held Sibling rows are skipped.
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        RELAY,
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = MarmotApp::with_relay_and_config(dir.path(), RELAY, loopback_config(&[&blossom]))
+        .with_test_relay_client(relay.clone());
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -3113,6 +3223,7 @@ async fn skipped_sibling_rows_do_not_starve_external_ratchet_tree_fetches() {
                     next_attempt_at: now - 100 + i,
                     attempts: 0,
                     payload_json: payload,
+                    awaiting_consent: false,
                 },
                 8,
                 64,
@@ -3150,8 +3261,8 @@ async fn held_welcome_rejected_before_fetch_settles_wrapper_without_dialing() {
     home.create_account("alice").unwrap();
     let bob_acc = home.create_account("bob").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_at_loopback(&dir, relay.clone());
     let blossom = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[&blossom]);
 
     let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
     let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
@@ -3214,7 +3325,7 @@ async fn held_welcome_rejected_before_fetch_settles_wrapper_without_dialing() {
     let signer = SignatureKeyPair::read(
         alice_storage.mls_storage(),
         &own_sig_key,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
+        mls_g2.ciphersuite().signature_algorithm(),
     )
     .unwrap();
     let MlsMessageBodyIn::KeyPackage(kp_in) = MlsMessageIn::tls_deserialize_exact(bob_kp.bytes())
@@ -3279,4 +3390,480 @@ async fn held_welcome_rejected_before_fetch_settles_wrapper_without_dialing() {
             .unwrap(),
         "rejected held external delivery must settle its wrapper before deletion"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_host_invite_awaits_consent_survives_restart_and_joins_only_after_explicit_accept()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
+    remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
+
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let group_id = alice
+        .create_group("cross-deployment-chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &app.account_storage("alice").unwrap(),
+        &group_id,
+        &[&bob_kp],
+        &inviters_host,
+        now + 86_400,
+    );
+    let event = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &artifacts.welcome_bytes,
+        &bob_kp,
+        &artifacts.reference,
+        now,
+    )
+    .await;
+
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+    assert_eq!(
+        inviters_host.total_reads(),
+        0,
+        "zero network requests may hit external host before consent"
+    );
+    assert!(bob.take_pending_external_tree_invites_changed());
+    assert!(has_live_key_package(&app, "bob", &bob_kp));
+
+    let pending = bob.pending_external_tree_invites().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].delivery_id_hex, event.id);
+    assert_eq!(
+        pending[0].transport_sender_hex.as_deref(),
+        Some(alice_acc.account_id_hex.as_str())
+    );
+    assert_eq!(
+        pending[0].unverified_group_id_hex.as_deref(),
+        Some(hex::encode(group_id.as_slice()).as_str())
+    );
+    assert_eq!(
+        pending[0].unverified_group_name.as_deref(),
+        Some("cross-deployment-chat")
+    );
+    assert_eq!(pending[0].external_hosts.len(), 1);
+    assert_eq!(pending[0].external_hosts[0].ascii, "127.0.0.1");
+    assert_eq!(pending[0].external_hosts[0].unicode, "127.0.0.1");
+
+    // Restart/rehydration preserves the consent-pending invite and still makes
+    // zero network requests to the external host.
+    drop(bob);
+    drop(alice);
+    let reopened = app_at_loopback(&dir, relay.clone(), &[]);
+    let mut bob = crate::client::boxed(|| reopened.client("bob"))
+        .await
+        .unwrap();
+    assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 0);
+    assert_eq!(inviters_host.total_reads(), 0);
+    let after_restart = bob.pending_external_tree_invites().unwrap();
+    assert_eq!(after_restart, pending);
+
+    // Transient failure (404 while blob is unavailable) leaves a clean retryable state.
+    let err = bob
+        .accept_external_tree_invite(&event.id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::BlobStore(_)),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(inviters_host.total_reads(), 1);
+    assert!(has_live_key_package(&reopened, "bob", &bob_kp));
+    assert_eq!(bob.pending_external_tree_invites().unwrap().len(), 1);
+
+    // Once the external host serves the blob, explicit retry completes the MLS join.
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let outcome = bob.accept_external_tree_invite(&event.id).await.unwrap();
+    assert_eq!(
+        outcome,
+        crate::ExternalTreeInviteAcceptOutcome::Joined {
+            group_id_hex: hex::encode(group_id.as_slice()),
+        }
+    );
+    assert_eq!(inviters_host.total_reads(), 2);
+    assert!(bob.pending_external_tree_invites().unwrap().is_empty());
+    assert!(bob.take_pending_external_tree_invites_changed());
+    let joined = bob.state_group_record(&group_id).expect("group projected");
+    assert!(
+        joined.pending_confirmation,
+        "joined group remains pending confirmation so MLS-authenticated metadata and PQ keys can be reviewed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declining_external_host_invite_cleans_up_without_dialing_or_consuming_key_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
+    remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
+
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let group_id = alice
+        .create_group("decline-external", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &app.account_storage("alice").unwrap(),
+        &group_id,
+        &[&bob_kp],
+        &inviters_host,
+        now + 86_400,
+    );
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let event = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &artifacts.welcome_bytes,
+        &bob_kp,
+        &artifacts.reference,
+        now,
+    )
+    .await;
+
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.pending_external_tree_invites().unwrap().len(), 1);
+    assert_eq!(inviters_host.total_reads(), 0);
+    let _ = bob.take_pending_external_tree_invites_changed();
+
+    assert!(bob.decline_external_tree_invite(&event.id).await.unwrap());
+    assert!(bob.take_pending_external_tree_invites_changed());
+    assert!(!bob.decline_external_tree_invite(&event.id).await.unwrap());
+    assert_eq!(inviters_host.total_reads(), 0);
+    assert!(has_live_key_package(&app, "bob", &bob_kp));
+    assert!(bob.pending_external_tree_invites().unwrap().is_empty());
+
+    // Redelivery of the same Nostr event does not resurrect the declined invite.
+    deliver_event(&mut bob, &event).await;
+    assert!(bob.pending_external_tree_invites().unwrap().is_empty());
+    assert_eq!(inviters_host.total_reads(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_external_host_invite_retires_without_dialing_and_records_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
+    remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
+
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = publish_kp_with_source(&mut bob, &relay).await;
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let group_id = alice
+        .create_group("expire-external", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &app.account_storage("alice").unwrap(),
+        &group_id,
+        &[&bob_kp],
+        &inviters_host,
+        now + 86_400,
+    );
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let event = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &artifacts.welcome_bytes,
+        &bob_kp,
+        &artifacts.reference,
+        now,
+    )
+    .await;
+
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.pending_external_tree_invites().unwrap().len(), 1);
+
+    // Expire the held row in SQLite and verify accept retires without dialing.
+    app.account_storage("bob")
+        .unwrap()
+        .execute_batch_for_test("UPDATE held_ratchet_tree_welcomes SET available_until = 1")
+        .unwrap();
+    let err = bob
+        .accept_external_tree_invite(&event.id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::BlobStore(_)),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(inviters_host.total_reads(), 0);
+    assert!(bob.pending_external_tree_invites().unwrap().is_empty());
+    let notices = bob.expired_ratchet_tree_invites().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].delivery_id_hex, event.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_external_tree_invite_consent_emits_event_and_joins_off_worker() {
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_acc = AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_acc = AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let alice_app = app_at_loopback(&alice_dir, relay.clone(), &[&inviters_host]);
+    // Bob's deployment does NOT include `inviters_host`.
+    let bob_app = app_at_loopback(&bob_dir, relay.clone(), &[]);
+    for target in [&alice_app, &bob_app] {
+        remember_test_member_inbox(target, &alice_acc.account_id_hex, RELAY);
+        remember_test_member_inbox(target, &bob_acc.account_id_hex, RELAY);
+    }
+
+    let mut bob_client = crate::client::boxed(|| bob_app.client("bob"))
+        .await
+        .unwrap();
+    let bob_kp = insert_non_last_resort_kp(&bob_app, "bob", &mut bob_client, &relay).await;
+    drop(bob_client);
+
+    let mut alice = crate::client::boxed(|| alice_app.client("alice"))
+        .await
+        .unwrap();
+    let group_id = alice
+        .create_group("runtime-consent-group", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    drop(alice);
+
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &alice_app.account_storage("alice").unwrap(),
+        &group_id,
+        &[&bob_kp],
+        &inviters_host,
+        now + 86_400,
+    );
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let welcome_event = seal_ratchet_tree_welcome_event(
+        &alice_app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &artifacts.welcome_bytes,
+        &bob_kp,
+        &artifacts.reference,
+        now,
+    )
+    .await;
+
+    let runtime = bob_app.runtime();
+    runtime.start().await.unwrap();
+    let mut events = runtime.subscribe();
+    crate::worker_fences::worker_startup_finished(&runtime, "bob")
+        .await
+        .unwrap();
+    let bob_member_id = MemberId::new(hex::decode(&bob_acc.account_id_hex).unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while relay.inbox_subscription_count(&bob_member_id) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("account inbox subscription exists");
+
+    // Deliver the external-host Welcome over the live relay plane.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let received = runtime
+                .shared_services()
+                .relay_plane()
+                .handle_relay_event_for_test(NostrRelayEvent {
+                    endpoint: TransportEndpoint(RELAY.into()),
+                    subscription_id: None,
+                    event: welcome_event.clone(),
+                })
+                .await;
+            if received.unwrap() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("welcome delivered to runtime");
+
+    // Wait for `PendingExternalTreeInvitesChanged` and verify 0 HTTP reads.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(MarmotAppEvent::PendingExternalTreeInvitesChanged { .. }) =
+                events.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("PendingExternalTreeInvitesChanged emitted");
+
+    assert_eq!(inviters_host.total_reads(), 0);
+    let pending = runtime.pending_external_tree_invites("bob").await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].delivery_id_hex, welcome_event.id);
+    assert_eq!(
+        pending[0].unverified_group_name.as_deref(),
+        Some("runtime-consent-group")
+    );
+    assert_eq!(inviters_host.total_reads(), 0);
+
+    // Explicit consent runs the off-worker fetch and completes the MLS join.
+    let outcome = runtime
+        .accept_external_tree_invite("bob", &welcome_event.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        crate::ExternalTreeInviteAcceptOutcome::Joined {
+            group_id_hex: hex::encode(group_id.as_slice()),
+        }
+    );
+    assert_eq!(inviters_host.total_reads(), 1);
+    assert!(
+        runtime
+            .pending_external_tree_invites("bob")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let group = bob_app
+        .group("bob", &hex::encode(group_id.as_slice()))
+        .unwrap()
+        .expect("group projected");
+    assert!(group.pending_confirmation);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_inviter_during_in_flight_consent_fetch_aborts_join_without_consuming_key_package()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_acc = home.create_account("alice").unwrap();
+    let bob_acc = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let inviters_host = TestBlossomServer::start();
+    let app = app_at_loopback(&dir, relay.clone(), &[]);
+    remember_test_member_inbox(&app, &alice_acc.account_id_hex, RELAY);
+    remember_test_member_inbox(&app, &bob_acc.account_id_hex, RELAY);
+
+    let mut bob = crate::client::boxed(|| app.client("bob")).await.unwrap();
+    let bob_kp = insert_non_last_resort_kp(&app, "bob", &mut bob, &relay).await;
+    let mut alice = crate::client::boxed(|| app.client("alice")).await.unwrap();
+    let group_id = alice
+        .create_group("block-mid-fetch", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("group created");
+    let now = unix_now_seconds();
+    let artifacts = commit_treeless_add(
+        &app.account_storage("alice").unwrap(),
+        &group_id,
+        &[&bob_kp],
+        &inviters_host,
+        now + 86_400,
+    );
+    inviters_host.set_bytes(&artifacts.blob_sha256, artifacts.blob.clone());
+    let event = seal_ratchet_tree_welcome_event(
+        &app,
+        "alice",
+        &bob_acc.account_id_hex,
+        &artifacts.welcome_bytes,
+        &bob_kp,
+        &artifacts.reference,
+        now,
+    )
+    .await;
+
+    deliver_event(&mut bob, &event).await;
+    assert_eq!(bob.pending_external_tree_invites().unwrap().len(), 1);
+
+    // Prepare the consent-approved fetch and start HTTP off-worker, then block
+    // Alice before finishing the fetch.
+    let step = bob
+        .prepare_accept_external_tree_invite_step(&event.id)
+        .await
+        .unwrap();
+    let crate::client::AcceptExternalTreeInviteStep::NeedsFetch(fetch) = step else {
+        panic!("expected NeedsFetch for external-host invite");
+    };
+    let mut hold = inviters_host.hold_get(&artifacts.blob_sha256);
+    let fetch_task = tokio::spawn(fetch.run());
+    hold.entered().await;
+
+    // While HTTP is in flight, double-accept is refused without a second HTTP fetch.
+    let dup = bob
+        .prepare_accept_external_tree_invite_step(&event.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        dup,
+        crate::client::AcceptExternalTreeInviteStep::Immediate(Err(AppError::BlobStore(_)))
+    ));
+
+    // Block Alice locally while the fetch is still paused.
+    crate::client::boxed(|| app.set_user_blocked("bob", &alice_acc.account_id_hex, true))
+        .await
+        .unwrap();
+    hold.release();
+
+    let (state, fetched) = fetch_task.await.unwrap();
+    let err = bob
+        .finish_accept_external_tree_invite_step(*state, fetched)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::InvalidAppMessagePayload(_)),
+        "expected blocked-sender refusal, got {err:?}"
+    );
+    assert!(
+        bob.runtime.group_record(&group_id).is_err(),
+        "blocked inviter's Welcome must not join after in-flight fetch"
+    );
+    assert!(
+        has_live_key_package(&app, "bob", &bob_kp),
+        "KeyPackage must remain unconsumed when inviter is blocked mid-fetch"
+    );
+    assert!(bob.pending_external_tree_invites().unwrap().is_empty());
 }

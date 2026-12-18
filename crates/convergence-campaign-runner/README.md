@@ -135,3 +135,14 @@ CGKA_DISTRIBUTED_ARTIFACTS_DIR="$PWD/target/cgka-distributed-container-evidence"
   cargo test -p convergence-campaign-runner --test campaign \
     container_runtime::four_party_cross_route_recovery_containers_match_unified_route -- --ignored --exact
 ```
+
+To also run the rolling classical-to-post-quantum automatic `ReInit` container upgrade test (zeroed maintenance windows under `test-policy-overrides`), build the opt-in test image and run with `--features test-policy-overrides`:
+
+```sh
+docker build -f Dockerfile.convergence-campaign \
+  --build-arg CARGO_FEATURES=test-policy-overrides \
+  -t marmot-conformance:local-fast .
+CGKA_CONVERGENCE_FAST_IMAGE=marmot-conformance:local-fast \
+  cargo test -p convergence-campaign-runner --features test-policy-overrides --test campaign \
+    container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor -- --ignored --exact
+```

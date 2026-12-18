@@ -96,6 +96,31 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     step sends one due activation per pass as an automatic `SendIntent::EnableAccountDevices` behind the same gate
     and no pending departure. A sent, failed, given-up or lost activation keeps no due time, so the group draws a new
     delay when a recheck finds it eligible and free again; a restart draws one too.
+  - `runtime/reinit_auto_upgrade.rs` — automatic `ReInit` ciphersuite upgrade (mdk#3976, marmot#546), on only for
+    the tiers the host turns on (`set_reinit_auto_upgrade_tiers`: chats of one or two accounts, i.e. notes to self and
+    1:1 DMs; multi-member groups). The target is the strongest configured suite the group may upgrade to, so the
+    default `[0x0001]` upgrades nothing. The device group (roster `0x800e` required) is never scheduled, whatever the
+    tiers, and the engine refuses its `ReInit` too. A note to self on one device has no other leaf to offer, so it
+    goes straight to the Commit countdown. Unlike account-devices activation, the countdown is durable: it lives in
+    `GroupMaintenanceState::reinit_auto_upgrade`, written before the `kind 462` goes out, and survives restart.
+    The pure `next_reinit_auto_upgrade` owns the state machine: request offers a random delay after every leaf
+    advertises the target, commit a new delay after every other leaf holds an offer, and restart or cancel when
+    either changes. Each send reads readiness again. A Commit its publish rolls back leaves no staged request, so the
+    send reads the group again and it keeps a countdown; a group held for an epoch gap is due when its hold ends.
+    A due Commit first measures its Phase 2 (`measure_reinit_phase2_before_commit`, a dry run in a savepoint it rolls
+    back) and holds, recording `ReInitAutoUpgrade::undeliverable` and retrying a new delay later, unless the Welcome
+    Phase 2 would send fits every member's relays' known limits. It chooses as the host's Phase 2 does: by reference
+    when every offer takes `0xF2E1`, the host has a Blossom endpoint for every group
+    (`set_reinit_phase2_tree_by_reference`) and the inline Welcome passes 64 KiB or a relay's limit; inline otherwise.
+    The by-reference Welcome is measured with the largest reference Phase 2 can attach (mdk#4199).
+    `reinit_upgrade_target` is the same target rule for the app's capability gate. Members answer a `kind 462` from `note_reinit_events`
+    (in memory: a lost answer is asked again). Phase 2 is ungated: the primary creator of any settled `ReInit`
+    completes it from the engine tombstone (`reinit_phase2_owed_group_ids`). The runtime reads that list when it is
+    built, so a Phase 2 owed across a restart wakes maintenance, and an idle device with none stays quiet. A host
+    that can upload to Blossom takes Phase 2 over (`set_reinit_phase2_by_host`): it drains `take_owed_reinit_phase2`
+    and either completes inline (`complete_reinit_phase2`) or measures, prepares by reference, uploads, and commits
+    (`measure_reinit_phase2_inline_welcomes`, `prepare_reinit_phase2_reference`, `commit_prepared_reinit_phase2`),
+    reporting a failure with `reinit_phase2_failed` so it stays owed.
   - `runtime/removed_slot_expiry.rs` — maintenance drops `removed` slot records 30 days after their `rejected_at`, by
     this device's clock (device-roster-v1.md), in one roster update after the KeyPackage steps. `not_me` records stay.
   - `runtime/sign_in_rejection.rs` — the host's rejected sign-ins (mdk#2628 3.2) as `not_me` rejected slots, in one
@@ -114,6 +139,11 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     before its finished row; never mark it elsewhere. Start a pass
     (`V5WelcomePass::start`) only where the transport is called, after the last hold check, so a stopped attempt
     records nothing. Every row of a Welcome carries `welcome_audit_operation_id`.
+  - `runtime/welcome_pow.rs` — NIP-13 proof-of-work difficulty pre-check (`target_welcome_pow_difficulty`, bounded by
+    `MAX_WELCOME_POW_DIFFICULTY = 22`) and reactive retry on `pow:` relay refusals (`publish_welcome_with_pow_retry`,
+    re-wrapping persisted kind-13 seals via `InboxSealer::rewrap_welcome_with_pow` without re-invoking the account
+    signer, persisting the highest mined wrap onto `DurableTransportFanout::pow_message`, and feeding actual mined
+    outer event ids back to v5 Welcome audit).
   - `runtime/welcome_relays.rs` — a Welcome pass's per-relay requests, the result they join into, and the
     remaining pass of the relays still answering when the pass was done (see `runtime/welcome_delivery.rs`).
   - `runtime/welcome_delivery.rs` — outbound Welcome delivery (mdk#2628 3.5a). The engine's Welcome row is the
@@ -212,8 +242,10 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     durably observed with its fanout before projection; an old accepted row with unknown timing stays unknown.
     The request and hand-off checks read device tags through `member_device_tag_claim_at`.
 - `time.rs` — injectable wall clock, monotonic clock, and entropy. Re-exports `SystemMonotonicClock` from the
-  engine and `SystemWallClock` and `OsEntropy` from `cgka_traits`. Persist wall-clock values and sampled jitter;
-  use monotonic time only for in-process windows and timeouts.
+  engine and `SystemWallClock` and `OsEntropy` from `cgka_traits`. Persist wall-clock values and long-lived sampled
+  jitter; short in-process decorrelation delays that safely resample on restart (such as 5–25 s post-Welcome
+  KeyPackage replacement and 5–60 s `ReInit` offer response jitter) stay in memory, and monotonic time is used only
+  for in-process windows and timeouts.
 
 Tests: `tests/session/runtime.rs` plus `tests/session/runtime/` (frozen fanout, KeyPackage generator upgrade, component migration,
 multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome delivery), and the session's
@@ -274,8 +306,8 @@ multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome deliv
 - Keep the session private (mdk#2602). The root re-exports `AccountDeviceSession`, and any session type that only the
   session's own API hands out, only under `test-support`; a session type the runtime's public API, the facade or
   `marmot-app`'s production build names stays public. A session method the normal build never calls is deleted, unless
-  tests call it through the re-export: then it keeps `#[cfg_attr(not(feature = "test-support"), allow(dead_code))]`
-  on the method itself.
+  tests call it through the re-export: then it keeps
+  `#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "..."))]` on the method itself.
 - Keep `AccountDeviceRuntime` the only production way to the session (mdk#2602). Hosts open it with
   `AccountDeviceRuntime::open`, which opens the session before it builds the host's transport. A session method a host
   needs becomes a runtime forward with the session's exact signature: same return type, error type and generics.

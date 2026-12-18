@@ -68,21 +68,14 @@ c_mirror! {
 
 c_enum! {
     /// Kind of the last message's attachments.
+    #[derive(Default)]
     MarmotChatListAttachmentKind from ChatListAttachmentKindFfi {
         Photo,
         Video,
         Audio,
+        #[default]
         File,
         Mixed,
-    }
-}
-
-// Derived Default would need a #[default] variant attr the c_enum! spec
-// grammar doesn't carry; manual impl is equivalent.
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotChatListAttachmentKind {
-    fn default() -> Self {
-        Self::File
     }
 }
 

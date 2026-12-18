@@ -1,6 +1,6 @@
 services:
   setup:
-    image: busybox:1.37.0
+    image: busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
     volumes:
       - ./dev/data:/data
     command: >
@@ -12,7 +12,7 @@ services:
       "
 
   nostr-rs-relay:
-    image: scsibug/nostr-rs-relay:0.9.0
+    image: scsibug/nostr-rs-relay:0.9.0@sha256:03f54bfbffff80a50db62c9287913bd25a2dec08033b56d2122bc2550363d5c5
     platform: linux/amd64
     ports:
       - "127.0.0.1:28080:8080"
@@ -27,7 +27,7 @@ services:
         condition: service_completed_successfully
 
   strfry-nostr-relay:
-    image: dockurr/strfry:1.0.4
+    image: dockurr/strfry:1.0.4@sha256:df140472554e5a0b5bbe08ec417805d283098621833e44827d8018c98b74243d
     ports:
       - "127.0.0.1:27777:7777"
     volumes:
@@ -38,134 +38,3 @@ services:
     depends_on:
       setup:
         condition: service_completed_successfully
-
-  hermes-marmot-phone-test:
-    profiles: ["hermes-phone-test"]
-    image: hermes-marmot-phone-test:local
-    build:
-      context: .
-      dockerfile: Dockerfile.hermes-marmot
-      args:
-        HERMES_AGENT_REPO_URL: ${HERMES_AGENT_REPO_URL:-https://github.com/NousResearch/hermes-agent.git}
-        HERMES_AGENT_REF: ${HERMES_AGENT_REF:-}
-    environment:
-      MARMOT_HOME: /data/marmot-agent
-      HERMES_HOME: /data/hermes-home
-      MARMOT_AGENT_SOCKET: /run/marmot-agent/wn-agent.sock
-      MARMOT_AGENT_AUTH_TOKEN_FILE: /data/marmot-agent/control.token
-      MARMOT_AGENT_SOCKET_DIR_MODE: "0770"
-      MARMOT_AGENT_SOCKET_MODE: "0660"
-      MARMOT_OUTBOUND_MEDIA_DIR: /run/marmot-media/outbound
-      MARMOT_WELCOMER_ALLOWLIST: ${MARMOT_WELCOMER_ALLOWLIST:-}
-      MARMOT_INVITE_POLICY: ${MARMOT_INVITE_POLICY:-}
-      MARMOT_ALLOWED_USERS: ${MARMOT_ALLOWED_USERS:-}
-      MARMOT_ALLOW_ALL_USERS: ${MARMOT_ALLOW_ALL_USERS:-}
-      MARMOT_RELAYS: wss://relay.eu.whitenoise.chat,wss://relay.us.whitenoise.chat
-      HERMES_MARMOT_AUTO_BOOTSTRAP: "1"
-      HERMES_MARMOT_START_GATEWAY: "1"
-      HERMES_MARMOT_TOOL_PROGRESS: ${HERMES_MARMOT_TOOL_PROGRESS:-off}
-      HERMES_MARMOT_INTERIM_MESSAGES: ${HERMES_MARMOT_INTERIM_MESSAGES:-0}
-      HERMES_MARMOT_LONG_RUNNING_NOTIFICATIONS: ${HERMES_MARMOT_LONG_RUNNING_NOTIFICATIONS:-0}
-      HERMES_MARMOT_BUSY_ACK_DETAIL: ${HERMES_MARMOT_BUSY_ACK_DETAIL:-0}
-      MARMOT_PROFILE_NAME_ONBOARDING: ${MARMOT_PROFILE_NAME_ONBOARDING:-1}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
-      HERMES_MODEL: ${HERMES_MODEL:-}
-      HERMES_PROVIDER: ${HERMES_PROVIDER:-}
-    tmpfs:
-      - /run/marmot-agent
-      - /run/marmot-media
-    volumes:
-      - hermes-marmot-phone-test-data:/data
-    stdin_open: true
-    tty: true
-    restart: unless-stopped
-
-  openclaw-marmot-phone-test:
-    profiles: ["openclaw-phone-test"]
-    image: openclaw-marmot-phone-test:local
-    build:
-      context: .
-      dockerfile: Dockerfile.openclaw-marmot
-      args:
-        OPENCLAW_VERSION: ${OPENCLAW_VERSION:-2026.10.10}
-    environment:
-      MARMOT_HOME: /data/marmot-agent
-      OPENCLAW_HOME: /data/openclaw-home
-      MARMOT_AGENT_SOCKET: /run/marmot-agent/wn-agent.sock
-      MARMOT_AGENT_AUTH_TOKEN_FILE: /data/marmot-agent/control.token
-      MARMOT_AGENT_SOCKET_DIR_MODE: "0770"
-      MARMOT_AGENT_SOCKET_MODE: "0660"
-      MARMOT_OUTBOUND_MEDIA_DIR: /run/marmot-media/outbound
-      MARMOT_WELCOMER_ALLOWLIST: ${MARMOT_WELCOMER_ALLOWLIST:-}
-      MARMOT_INVITE_POLICY: ${MARMOT_INVITE_POLICY:-}
-      MARMOT_ALLOWED_USERS: ${MARMOT_ALLOWED_USERS:-}
-      MARMOT_RELAYS: wss://relay.eu.whitenoise.chat,wss://relay.us.whitenoise.chat
-      # The agent offers to publish a public Nostr profile name when it joins a
-      # group (on by default; the user's in-chat reply is the consent). Uncomment
-      # to disable that prompt:
-      # MARMOT_PROFILE_NAME_ONBOARDING: "0"
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
-    tmpfs:
-      - /run/marmot-agent
-      - /run/marmot-media
-    volumes:
-      - openclaw-marmot-phone-test-data:/data
-    stdin_open: true
-    tty: true
-    restart: unless-stopped
-
-  # Self-contained local harness: a real OpenClaw gateway + Marmot plugin +
-  # wn-agent running offline (--no-default-relays, no public relays, no
-  # nostr-rs-relay). wn-agent runs with --debug-controls so an inbound message
-  # can be injected over the control socket to wire/validate the
-  # inbound->agent turn dispatch and durable reply paths; pass
-  # MARMOT_ALLOWED_USERS for the injected sender. MARMOT_GROUP_ACTIVATION defaults
-  # to `always` so unmentioned injected messages activate without a group lookup.
-  openclaw-gateway:
-    profiles: ["openclaw-gateway"]
-    image: openclaw-marmot-gateway:local
-    build:
-      context: .
-      dockerfile: Dockerfile.openclaw-marmot
-      args:
-        OPENCLAW_VERSION: ${OPENCLAW_VERSION:-2026.10.10}
-    environment:
-      MARMOT_HOME: /data/marmot-agent
-      OPENCLAW_HOME: /data/openclaw-home
-      MARMOT_AGENT_SOCKET: /run/marmot-agent/wn-agent.sock
-      MARMOT_AGENT_AUTH_TOKEN_FILE: /data/marmot-agent/control.token
-      MARMOT_AGENT_SOCKET_DIR_MODE: "0770"
-      MARMOT_AGENT_SOCKET_MODE: "0660"
-      MARMOT_OUTBOUND_MEDIA_DIR: /run/marmot-media/outbound
-      MARMOT_AGENT_DEBUG_CONTROLS: "1"
-      MARMOT_NO_DEFAULT_RELAYS: "1"
-      MARMOT_RELAYS: ""
-      MARMOT_ACCOUNT_ID_HEX: ${MARMOT_ACCOUNT_ID_HEX:-1111111111111111111111111111111111111111111111111111111111111111}
-      MARMOT_GROUP_ACTIVATION: ${MARMOT_GROUP_ACTIVATION:-always}
-      MARMOT_ALLOWED_USERS: ${MARMOT_ALLOWED_USERS:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
-    tmpfs:
-      - /run/marmot-agent
-      - /run/marmot-media
-    volumes:
-      - openclaw-marmot-gateway-data:/data
-    stdin_open: true
-    tty: true
-    restart: unless-stopped
-
-volumes:
-  hermes-marmot-phone-test-data:
-  openclaw-marmot-phone-test-data:
-  openclaw-marmot-gateway-data:

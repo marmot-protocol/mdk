@@ -66,7 +66,10 @@ impl ChatListRowActions {
     pub fn for_row(row: &ChatListRow) -> Self {
         let departing = row.leave_requested_at_ms.is_some() || row.disbanding;
         let departed = row.self_membership != SelfMembership::Member
-            || row.lifecycle_state == GroupLifecycleState::Disbanded;
+            || matches!(
+                row.lifecycle_state,
+                GroupLifecycleState::Disbanded | GroupLifecycleState::Reinitialized
+            );
         let active = !departing && !departed;
         let attention = active && !row.pending_confirmation;
         Self {

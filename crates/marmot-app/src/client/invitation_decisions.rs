@@ -215,7 +215,7 @@ impl AppClient {
             return Ok(None);
         }
         let chat = hex::encode(group_id.as_slice());
-        let Some(group) = self.app.group(&self.state.label, &chat)? else {
+        let Some(group) = self.app.exact_group(&self.state.label, &chat)? else {
             return Ok(None);
         };
         if group.self_membership != SelfMembership::Member || !group.pending_confirmation {
@@ -511,7 +511,7 @@ impl AppClient {
             return Ok(None);
         }
         let native = self.runtime.group_record(group_id)?;
-        if native.removed || native.unrecoverable || native.disbanded.is_some() {
+        if native.removed || native.unrecoverable || native.is_terminal() {
             return Ok(None);
         }
 
@@ -524,6 +524,11 @@ impl AppClient {
         if let Some(sender) = group.welcomer_account_id_hex.as_ref()
             && account.app_storage().is_user_blocked(sender)?
         {
+            return Ok(None);
+        }
+        // An acceptance made on another device holds here too while a leaf
+        // conflicts with this device's pins, until its user confirms the key.
+        if self.has_peer_pq_key_conflicts(group_id)? {
             return Ok(None);
         }
         Ok(Some(group))
@@ -675,7 +680,9 @@ impl AppClient {
             self.invitation_decisions_changed = true;
             return Ok(true);
         }
-        let group = self.app.group(&self.state.label, &decision.group_id_hex)?;
+        let group = self
+            .app
+            .exact_group(&self.state.label, &decision.group_id_hex)?;
         if self.is_device_group(&group_id)? {
             storage.defer_uninstalled_invitation_decision(decision)?;
             return Ok(false);
@@ -788,7 +795,7 @@ impl AppClient {
             } else if group.as_ref().is_none_or(|group| {
                 !group.pending_confirmation || group.self_membership != SelfMembership::Member
             }) || account.leave_request(&group_id)?.is_some()
-                || self.runtime.group_record(&group_id)?.disbanded.is_some()
+                || self.runtime.group_record(&group_id)?.is_terminal()
             {
                 // Canonical disband can retain a pending Member projection.
                 // Retire only this exact decision's work, not its retained value.

@@ -66,7 +66,10 @@ fn clear_proxy_environment() {
 // Run the environment-sensitive consumer in a subprocess so parallel tests
 // never observe changes to their process-wide network policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test builds raw relay clients to probe the proxy policy"
+)]
 async fn socks5_pins_dns_fail_closed() {
     use cgka_traits::TransportEndpoint;
     use futures::{SinkExt, StreamExt};
@@ -409,7 +412,10 @@ async fn socks5_pins_dns_fail_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test builds a raw reqwest client to probe pinning and proxies"
+)]
 async fn reqwest_uses_only_pinned_addresses_and_ignores_proxies() {
     hand_in_http_builder(crate::network_proxy::http_builder);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

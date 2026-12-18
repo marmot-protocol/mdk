@@ -6,7 +6,7 @@ Bounded parser fuzzing crate (`marmot-fuzz`, `publish = false`).
 
 - `fuzz/` owns only stable-Rust fuzz target harnesses, deterministic mutation/minimization runners, privacy validators, synthetic corpora, and deterministic offline fixtures.
 - Production crates remain unaware of `marmot-fuzz`; do not add new external crates or nightly-only dependencies into root `Cargo.lock`.
-- `marmot-fuzz` is a workspace member with `publish = false` so PR builds and `just dependents-nextest` automatically keep harnesses compiling and replay all checked-in synthetic corpora whenever `transport-nostr-peeler`, `cgka-engine`, `marmot-app`, or `marmot-uniffi` changes.
+- `marmot-fuzz` is a workspace member with `publish = false` so PR builds and `just dependents-nextest` automatically keep harnesses compiling and replay all checked-in synthetic corpora whenever `transport-nostr-peeler`, `cgka-engine`, `marmot-markdown`, `marmot-app`, `marmot-uniffi`, or `nostr-directory` changes.
 
 ## Invariants
 
@@ -17,7 +17,7 @@ Bounded parser fuzzing crate (`marmot-fuzz`, `publish = false`).
 
 ## Verification
 
-- `cargo clippy -p marmot-fuzz --all-targets --locked -- -D warnings` (default + `--all-features`, with `ODIN` set)
+- `cargo clippy -p marmot-fuzz --all-targets --locked -- -D warnings` (default + `--all-features`)
 - `cargo nextest run -p marmot-fuzz --locked`
 - `cargo run --locked -p marmot-fuzz --bin marmot-fuzz -- replay --target all`
 - `cargo run --locked -p marmot-fuzz --bin marmot-fuzz -- privacy-check --path fuzz/corpus`

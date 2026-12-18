@@ -400,6 +400,78 @@ fn nip46_owner_and_review() {
         MarmotStatus::InvalidArgument
     );
     assert!(summary.is_null());
+    let mut onboarding = std::ptr::dangling_mut();
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                other.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::InvalidArgument
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0x80,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::InvalidArgument
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                &mut onboarding,
+            )
+        },
+        MarmotStatus::ExternalSignerUnavailable
+    );
+    assert!(onboarding.is_null());
+    assert_eq!(
+        unsafe {
+            marmot_begin_nip46_onboarding(
+                client.0,
+                session.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        },
+        MarmotStatus::NullPointer
+    );
     let account = std::ffi::CString::new("unknown").unwrap();
     assert_eq!(
         unsafe { marmot_nip46_register(other.0, account.as_ptr(), session.0) },
@@ -464,14 +536,12 @@ fn nip46_live_lifecycle() {
         .enable_all()
         .build()
         .unwrap();
-    let relay = nostr_relay_builder::LocalRelay::new(
-        nostr_relay_builder::RelayBuilder::default().rate_limit(
-            nostr_relay_builder::builder::RateLimit {
-                notes_per_minute: 1_000,
-                ..Default::default()
-            },
-        ),
-    );
+    let relay = nostr_sdk::local_relay::LocalRelay::builder()
+        .rate_limit(nostr_sdk::local_relay::RateLimit {
+            notes_per_minute: 1_000,
+            ..Default::default()
+        })
+        .build();
     peer_runtime.block_on(relay.run()).unwrap();
     let url = peer_runtime.block_on(relay.url()).to_string();
     let remote = keys(2);
@@ -667,7 +737,7 @@ fn nip46_live_lifecycle() {
         unsafe { account_snapshot(&client) },
         (user.public_key().to_hex(), true, false)
     );
-    for expected in [450, 30_443] {
+    for expected in [450, 490, 30_443] {
         assert!(
             observed
                 .lock()

@@ -105,20 +105,29 @@ struct Nip11Document {
     /// `limitation.max_message_length`: the largest WebSocket message the
     /// relay accepts, in bytes.
     max_message_length: Option<usize>,
+    /// `limitation.min_pow_difficulty`: minimum NIP-13 leading zero bits the
+    /// relay advertises.
+    min_pow_difficulty: Option<u8>,
 }
 
 impl Nip11Document {
     fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let document = serde_json::from_str::<serde_json::Value>(json)?;
-        let max_message_length = document
-            .get("limitation")
+        let limitation = document.get("limitation");
+        let max_message_length = limitation
             .and_then(|limitation| limitation.get("max_message_length"))
             .and_then(serde_json::Value::as_u64)
             .filter(|length| *length > 0)
             .map(|length| usize::try_from(length).unwrap_or(usize::MAX));
+        let min_pow_difficulty = limitation
+            .and_then(|limitation| limitation.get("min_pow_difficulty"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|difficulty| *difficulty > 0)
+            .map(|difficulty| u8::try_from(difficulty).unwrap_or(u8::MAX));
         Ok(Self {
             caps: RelayCaps::from_nip11(&document),
             max_message_length,
+            min_pow_difficulty,
         })
     }
 }
@@ -223,6 +232,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<CachedCaps>>>;
 #[derive(Clone, Default)]
 pub(crate) struct RelayCapsCache {
     slots: Arc<Mutex<HashMap<String, Slot>>>,
+    learned_pow: Arc<Mutex<HashMap<String, (u8, Instant)>>>,
     fetch: Nip11Fetch,
     #[cfg(feature = "test-support")]
     offline_disabled: bool,
@@ -283,6 +293,81 @@ impl RelayCapsCache {
             .as_ref()
             .filter(|entry| Instant::now() < entry.fresh_until)?;
         entry.document?.max_message_length
+    }
+
+    /// Cached minimum NIP-13 proof-of-work difficulty for `endpoint`, taking
+    /// the maximum of its fresh NIP-11 `limitation.min_pow_difficulty` and any
+    /// fresh difficulty learned from a `pow:` refusal. Read without I/O.
+    pub(crate) fn cached_min_pow_difficulty_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+    ) -> Option<u8> {
+        let url = document_url(endpoint, policy).ok()?;
+        let now = Instant::now();
+        let advertised = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url.as_str())
+            .cloned()
+            .and_then(|slot| {
+                let cached = slot.try_lock().ok()?;
+                let entry = cached.as_ref().filter(|entry| now < entry.fresh_until)?;
+                entry.document?.min_pow_difficulty
+            });
+        let learned = self
+            .learned_pow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url.as_str())
+            .filter(|(_, fresh_until)| now < *fresh_until)
+            .map(|(difficulty, _)| *difficulty);
+        match (advertised, learned) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Record a NIP-13 proof-of-work difficulty learned from a relay's `pow:`
+    /// refusal, keeping the highest fresh difficulty seen for `endpoint`.
+    pub(crate) fn note_min_pow_difficulty_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+        difficulty: u8,
+    ) {
+        if difficulty == 0 {
+            return;
+        }
+        let Ok(url) = document_url(endpoint, policy) else {
+            return;
+        };
+        let now = Instant::now();
+        let fresh_until = now + DOCUMENT_FRESH_FOR;
+        let mut learned = self
+            .learned_pow
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = url.as_str().to_owned();
+        if let Some((existing, existing_until)) = learned.get_mut(&key) {
+            if now < *existing_until {
+                *existing = (*existing).max(difficulty);
+            } else {
+                *existing = difficulty;
+            }
+            *existing_until = fresh_until;
+            return;
+        }
+        if learned.len() >= MAX_CACHED_RELAYS
+            && let Some(victim) = learned
+                .iter()
+                .min_by_key(|(_, (_, until))| *until)
+                .map(|(k, _)| k.clone())
+        {
+            learned.remove(&victim);
+        }
+        learned.insert(key, (difficulty, fresh_until));
     }
 
     async fn document(&self, endpoint: &str, policy: &RelaySafetyPolicy) -> Option<Nip11Document> {

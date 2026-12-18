@@ -10,8 +10,10 @@
 //! failures at the relevant write seam and assert that nothing is torn, retries
 //! remain possible, and the group stays usable.
 
-// Tests read stored records directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::openmls_projection::OpenMlsProjectionError;
@@ -190,7 +192,7 @@ impl PutGroupFault {
     /// True (consuming one armed count) if this call should fail.
     fn should_fail(&self) -> bool {
         self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -212,7 +214,7 @@ impl LeaveWriteFault {
     fn should_fail(&self) -> bool {
         matches!(
             self.0
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     (remaining > 0).then(|| remaining - 1)
                 }),
             Ok(1)
@@ -263,7 +265,7 @@ impl FailedStateWriteFault {
         }
         matches!(
             self.remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                     (remaining > 0).then(|| remaining - 1)
                 }),
             Ok(1)
@@ -460,6 +462,23 @@ impl GroupStorage for FaultStorage {
     }
     fn list_group_records(&self) -> StorageResult<Vec<Group>> {
         self.inner.list_group_records()
+    }
+    fn record_group_reinit_lineage(
+        &self,
+        edge: &cgka_traits::group::GroupReInitLineageEdge,
+    ) -> StorageResult<()> {
+        self.inner.record_group_reinit_lineage(edge)
+    }
+    fn reinit_successor(
+        &self,
+        predecessor_group_id: &GroupId,
+    ) -> StorageResult<Option<cgka_traits::group::GroupReInitLineageEdge>> {
+        self.inner.reinit_successor(predecessor_group_id)
+    }
+    fn list_group_reinit_lineage(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::group::GroupReInitLineageEdge>> {
+        self.inner.list_group_reinit_lineage()
     }
 }
 
@@ -941,6 +960,30 @@ impl KeyPackageBundleStorage for FaultStorage {
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
         self.inner.delete_stored_key_package_bundle(storage_key)
     }
+
+    fn put_welcome_wrap_key(
+        &self,
+        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
+    ) -> StorageResult<()> {
+        self.inner.put_welcome_wrap_key(key)
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        key_package_ref: &[u8],
+    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.inner.welcome_wrap_key(key_package_ref)
+    }
+
+    fn list_welcome_wrap_keys(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.inner.list_welcome_wrap_keys()
+    }
+
+    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
+        self.inner.delete_welcome_wrap_key(key_package_ref)
+    }
 }
 
 impl ConvergencePassStorage for FaultStorage {
@@ -984,6 +1027,162 @@ impl cgka_traits::storage::DeferredPeelGenerationStorage for FaultStorage {
 
     fn delete_deferred_peel_generation(&self, group_id: &GroupId) -> StorageResult<()> {
         self.inner.delete_deferred_peel_generation(group_id)
+    }
+}
+
+impl cgka_traits::storage::RatchetTreeCustodyStorage for FaultStorage {
+    fn put_outbound_ratchet_tree_blob(
+        &self,
+        blob: &cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob,
+    ) -> StorageResult<()> {
+        self.inner.put_outbound_ratchet_tree_blob(blob)
+    }
+    fn get_outbound_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
+        self.inner.get_outbound_ratchet_tree_blob(blob_sha256)
+    }
+    fn find_outbound_ratchet_tree_blob_by_commit(
+        &self,
+        group_id: &GroupId,
+        commit_id: &MessageId,
+    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
+        self.inner
+            .find_outbound_ratchet_tree_blob_by_commit(group_id, commit_id)
+    }
+    fn list_outbound_ratchet_tree_blobs(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob>> {
+        self.inner.list_outbound_ratchet_tree_blobs(group_id, state)
+    }
+    fn list_outbound_ratchet_tree_blob_metadata(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobState>,
+    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlobMetadata>>
+    {
+        self.inner
+            .list_outbound_ratchet_tree_blob_metadata(group_id, state)
+    }
+    fn record_ratchet_tree_blob_attempted_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        attempted_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
+    ) -> StorageResult<()> {
+        self.inner
+            .record_ratchet_tree_blob_attempted_locators(blob_sha256, attempted_locators)
+    }
+    fn attach_ratchet_tree_blob_locators(
+        &self,
+        blob_sha256: &[u8; 32],
+        locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
+        uploaded_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .attach_ratchet_tree_blob_locators(blob_sha256, locators, uploaded_at)
+    }
+    fn release_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        released_at: u64,
+        available_until: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .release_ratchet_tree_blob(blob_sha256, released_at, available_until)
+    }
+    fn record_ratchet_tree_blob_verification(
+        &self,
+        blob_sha256: &[u8; 32],
+        verified_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .record_ratchet_tree_blob_verification(blob_sha256, verified_at)
+    }
+    fn schedule_ratchet_tree_blob_retry(
+        &self,
+        blob_sha256: &[u8; 32],
+        repair_attempts: u32,
+        next_retry_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .schedule_ratchet_tree_blob_retry(blob_sha256, repair_attempts, next_retry_at)
+    }
+    fn condemn_ratchet_tree_blob(
+        &self,
+        blob_sha256: &[u8; 32],
+        reason: &str,
+        cancel_active_custody: bool,
+        now: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .condemn_ratchet_tree_blob(blob_sha256, reason, cancel_active_custody, now)
+    }
+    fn update_ratchet_tree_blob_delete_progress(
+        &self,
+        blob_sha256: &[u8; 32],
+        remaining_locators: &[cgka_traits::ratchet_tree_reference::RatchetTreeLocator],
+        delete_attempts: u32,
+        next_retry_at: Option<u64>,
+    ) -> StorageResult<()> {
+        self.inner.update_ratchet_tree_blob_delete_progress(
+            blob_sha256,
+            remaining_locators,
+            delete_attempts,
+            next_retry_at,
+        )
+    }
+    fn delete_outbound_ratchet_tree_blob(&self, blob_sha256: &[u8; 32]) -> StorageResult<()> {
+        self.inner.delete_outbound_ratchet_tree_blob(blob_sha256)
+    }
+    fn put_ratchet_tree_invite_custody(
+        &self,
+        records: &[cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord],
+    ) -> StorageResult<()> {
+        self.inner.put_ratchet_tree_invite_custody(records)
+    }
+    fn get_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+    ) -> StorageResult<Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
+    {
+        self.inner.get_ratchet_tree_invite_custody(custody_id)
+    }
+    fn list_ratchet_tree_invite_custody(
+        &self,
+        group_id: Option<&GroupId>,
+        state: Option<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState>,
+    ) -> StorageResult<Vec<cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyRecord>>
+    {
+        self.inner.list_ratchet_tree_invite_custody(group_id, state)
+    }
+    fn update_ratchet_tree_invite_custody_state(
+        &self,
+        custody_id: &str,
+        state: cgka_traits::ratchet_tree_reference::RatchetTreeInviteCustodyState,
+        observed_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .update_ratchet_tree_invite_custody_state(custody_id, state, observed_at)
+    }
+    fn dismiss_expired_ratchet_tree_invite_custody(
+        &self,
+        custody_id: &str,
+        observed_at: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .dismiss_expired_ratchet_tree_invite_custody(custody_id, observed_at)
+    }
+    fn condemn_group_ratchet_tree_blobs(
+        &self,
+        group_id: &GroupId,
+        reason: &str,
+        now: u64,
+    ) -> StorageResult<()> {
+        self.inner
+            .condemn_group_ratchet_tree_blobs(group_id, reason, now)
     }
 }
 
@@ -3874,6 +4073,7 @@ fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() 
         kind,
         rejection_category: None,
         size_class: None,
+        required_pow_difficulty: None,
         pre_send,
     };
     engine.put_outbound_fanout(&fanout).unwrap();
@@ -4223,6 +4423,7 @@ fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
             kind,
             rejection_category: None,
             size_class: None,
+            required_pow_difficulty: None,
             pre_send,
         };
         match resolution {
@@ -5742,11 +5943,10 @@ fn late_member_projection_failure(invite: bool) {
     observer
         .execute_batch(&format!(
             "CREATE TRIGGER fail_ordinary_invite_projection BEFORE UPDATE ON cgka_groups
-         WHEN NEW.id = X'{}' AND json_array_length(json_extract(NEW.record, '$.members')) = {}
+         WHEN NEW.id = X'{}' AND NEW.record != OLD.record
           AND (SELECT COUNT(*) FROM cgka_messages WHERE group_id = NEW.id) = {}
          BEGIN SELECT RAISE(ABORT, 'ordinary-invite-projection-fault'); END;",
             hex::encode(group_id.as_slice()),
-            if invite { 3 } else { 1 },
             messages_before.len() + if invite { 4 } else { 2 },
         ))
         .unwrap();
@@ -5847,6 +6047,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
         EngineBuilder::new(storage)
             .identity(pad32(identity))
             .account_identity_proof_signer(proof_signer(identity))
+            .feature_registry(selfremove_registry())
             .peeler(Box::new(MockPeeler))
             .convergence_clock(Arc::new(clock.clone()))
             .build()
@@ -5925,18 +6126,18 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
             hex::encode(original_context)
         ))
         .unwrap();
-    // This real projection call proves the conditional fault fires on these
-    // exact signed bytes and that probe restoration itself remains usable.
-    let direct_failure = cgka_engine::openmls_projection::replay_openmls_messages(
+    // Speculative probes execute inside the in-memory COW overlay and must not
+    // touch SQLite's `openmls_values` table (leaving the trigger unfired); the
+    // real committing convergence pass below writes `GroupContext` and must
+    // hit the fault and retain the authenticated commit for retry.
+    let direct_probe = cgka_engine::openmls_projection::replay_openmls_messages(
         &storage,
         &group_id,
         std::slice::from_ref(&commit),
     );
     assert!(
-        matches!(&direct_failure,
-        Err(OpenMlsProjectionError::Replay(detail) | OpenMlsProjectionError::Storage(detail))
-            if detail.contains("native-replay-context-fault")),
-        "native merge must reach the actual fault: {direct_failure:?}"
+        direct_probe.is_ok(),
+        "read-only COW probe must not write openmls_values: {direct_probe:?}"
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     assert!(matches!(
@@ -5966,7 +6167,7 @@ fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
     let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
     assert_eq!(
         pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Select
+        cgka_traits::ConvergencePassStep::Apply
     );
     assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
 
@@ -6021,6 +6222,7 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
         EngineBuilder::new(storage)
             .identity(pad32(identity))
             .account_identity_proof_signer(proof_signer(identity))
+            .feature_registry(selfremove_registry())
             .peeler(Box::new(MockPeeler))
             .convergence_clock(Arc::new(clock.clone()))
             .build()
@@ -6100,24 +6302,24 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     ));
     let proposal_id = MessageId::new(hex::decode(content_hex(&proposal)).unwrap());
     let retained_proposal = storage.get_message(&proposal_id).unwrap();
-    let SendResult::GroupEvolution {
-        msg: commit,
-        pending,
-        ..
-    } = alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("real peer self update")
-    };
-    alice.confirm_published(pending).unwrap();
+    // Alice ingests Bob's SelfRemove proposal and commits it by reference so
+    // Carol's committing Apply pass must call `store_pending_proposal` before
+    // processing Alice's commit.
+    assert!(matches!(
+        alice.ingest(proposal.clone()).unwrap(),
+        IngestOutcome::Processed
+    ));
+    clock.advance_ms(10_000);
+    let _ = alice.advance_convergence(&group_id).unwrap();
+    let mut publications = alice.drain_auto_publish();
+    assert_eq!(publications.len(), 1, "expected SelfRemove auto-commit");
+    let publication = publications.remove(0);
+    alice.confirm_published(publication.pending).unwrap();
     let commit = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
         },
-        ..commit
+        ..publication.msg
     };
     let content_id = MessageId::new(hex::decode(content_hex(&commit)).unwrap());
     let observer = rusqlite::Connection::open(&database).unwrap();
@@ -6139,14 +6341,17 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     };
     let native_before = native_rows(&observer);
     observer.execute_batch("CREATE TRIGGER fail_native_proposal_store BEFORE INSERT ON openmls_values WHEN CAST(NEW.label AS TEXT) = 'QueuedProposal' BEGIN SELECT RAISE(ABORT, 'native-proposal-store-fault'); END;").unwrap();
+    // Speculative probes run in the in-memory COW overlay without writing to
+    // SQLite's `openmls_values`; the real committing convergence pass below
+    // writes `QueuedProposal` and must hit the fault and retain the branch.
     let direct = cgka_engine::openmls_projection::replay_openmls_messages(
         &storage,
         &group_id,
         &[proposal.clone(), commit.clone()],
     );
     assert!(
-        matches!(&direct, Err(OpenMlsProjectionError::Replay(detail) | OpenMlsProjectionError::Storage(detail)) if detail.contains("native-proposal-store-fault")),
-        "real proposal replay must reach native fault: {direct:?}"
+        direct.is_ok(),
+        "read-only COW proposal probe must not write openmls_values: {direct:?}"
     );
     assert_eq!(
         native_rows(&observer),
@@ -6177,7 +6382,7 @@ fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
     assert_eq!(
         pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Select
+        cgka_traits::ConvergencePassStep::Apply
     );
     assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
     drop(carol);
@@ -6232,6 +6437,7 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
         EngineBuilder::new(storage)
             .identity(pad32(identity))
             .account_identity_proof_signer(proof_signer(identity))
+            .feature_registry(selfremove_registry())
             .peeler(Box::new(MockPeeler))
             .convergence_clock(Arc::new(clock.clone()))
             .build()
@@ -6348,18 +6554,17 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
             hex::encode(original_epoch_key)
         ))
         .unwrap();
-    // This real projection call proves the conditional fault fires on these
-    // exact signed bytes and that probe restoration itself remains usable.
-    let direct_failure = cgka_engine::openmls_projection::replay_openmls_messages(
+    // Speculative probes run in the in-memory COW overlay without writing to
+    // SQLite's `openmls_values`; the real committing convergence pass below
+    // writes `MessageSecrets` and must hit the fault and retain the branch.
+    let direct_probe = cgka_engine::openmls_projection::replay_openmls_messages(
         &storage,
         &group_id,
         &[commit.clone(), private_application.clone()],
     );
     assert!(
-        matches!(&direct_failure,
-        Err(OpenMlsProjectionError::Replay(detail) | OpenMlsProjectionError::Storage(detail))
-            if detail.starts_with("process_message") && detail.contains("native-private-secrets-fault")),
-        "native private processing must reach the actual fault: {direct_failure:?}"
+        direct_probe.is_ok(),
+        "read-only COW private-message probe must not write openmls_values: {direct_probe:?}"
     );
     assert_eq!(native_rows(&observer), native_before);
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
@@ -6395,7 +6600,7 @@ fn native_private_message_storage_failure_retains_the_authenticated_branch_for_r
     let pass = storage.convergence_pass(&group_id).unwrap().unwrap();
     assert_eq!(
         pass.retry.as_ref().unwrap().failed_step,
-        cgka_traits::ConvergencePassStep::Select
+        cgka_traits::ConvergencePassStep::Apply
     );
     assert_eq!(pass.retry.as_ref().unwrap().failed_attempts, 1);
 

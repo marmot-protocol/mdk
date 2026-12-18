@@ -163,6 +163,7 @@ struct AppliedConvergencePass {
     group_changes: Vec<AppliedGroupChanges>,
     application_events: Vec<GroupEvent>,
     membership_effects: Option<crate::membership_effects::CanonicalMembershipEffects>,
+    indexed_route: Option<Vec<u8>>,
 }
 
 #[cfg(feature = "test-policy-overrides")]
@@ -557,7 +558,7 @@ impl<S: StorageProvider> Engine<S> {
         self.convergence_policy_for_group_on_storage(&self.storage, group_id)
     }
 
-    fn convergence_policy_for_group_on_storage(
+    pub(crate) fn convergence_policy_for_group_on_storage(
         &self,
         storage: &S,
         group_id: &GroupId,
@@ -612,29 +613,6 @@ impl<S: StorageProvider> Engine<S> {
             other => OpenMlsProjectionError::Storage(format!("{other}")),
         })?;
         self.convergence_policy_for_group_ungated(group_id)
-    }
-
-    pub(crate) fn retain_current_epoch_snapshot_for_group(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), cgka_traits::error::EngineError> {
-        let policy = self
-            .convergence_policy_for_group(group_id)
-            .map_err(|e| match e {
-                // `convergence_policy_for_group` maps quarantine to MissingGroup.
-                OpenMlsProjectionError::MissingGroup => {
-                    cgka_traits::error::EngineError::UnknownGroup(group_id.clone())
-                }
-                other => cgka_traits::error::EngineError::Backend(format!(
-                    "load convergence policy: {other}"
-                )),
-            })?;
-        retain_current_group_epoch_snapshot(
-            self.storage.as_ref(),
-            group_id,
-            policy.convergence.max_rewind_commits,
-        )
-        .map_err(cgka_traits::error::EngineError::Storage)
     }
 
     #[doc(hidden)]
@@ -1288,9 +1266,12 @@ impl<S: StorageProvider> Engine<S> {
         let ceiling = base_epoch
             .0
             .saturating_add(policy.convergence.max_rewind_commits);
-        for (message_id, source_epoch) in
-            retire_stale_convergence_deferred_commits(self.storage.as_ref(), group_id, floor)?
-        {
+        for (message_id, source_epoch) in retire_stale_convergence_deferred_commits(
+            self.storage.as_ref(),
+            group_id,
+            floor,
+            self.wall_clock.now().0,
+        )? {
             self.audit_group(
                 group_id,
                 crate::audit_helpers::message_state_transition_event(
@@ -1306,13 +1287,23 @@ impl<S: StorageProvider> Engine<S> {
         // trigger needs either a row in a pass-opening state or a disband
         // candidate. Answer the common "nothing to open" case with two indexed
         // reads before projecting the window.
-        let candidate_ids: HashSet<MessageId> = self
+        let mut candidate_ids: HashSet<MessageId> = self
             .storage
             .list_disband_candidates(group_id)
             .map_err(storage_projection_error)?
             .into_iter()
             .flat_map(|candidate| [candidate.commit_id, candidate.content_commit_id])
             .collect();
+        if let Some(maintenance) = self.storage.maintenance_storage()
+            && let Some(state) = maintenance
+                .group_maintenance(group_id)
+                .map_err(storage_projection_error)?
+        {
+            for candidate in state.reinit_candidates {
+                candidate_ids.insert(candidate.commit_id);
+                candidate_ids.insert(candidate.content_commit_id);
+            }
+        }
         if candidate_ids.is_empty()
             && !self
                 .storage
@@ -1979,6 +1970,7 @@ impl<S: StorageProvider> Engine<S> {
             group_changes,
             application_events,
             membership_effects,
+            indexed_route,
         } = match resolution {
             Ok(FrozenPassResolution::Yielded) => return Ok(waiting_result(previous_tip.0)),
             Ok(FrozenPassResolution::Finished(result)) => return Ok(*result),
@@ -2027,11 +2019,12 @@ impl<S: StorageProvider> Engine<S> {
         // generation. Never feeds convergence or branch selection.
         self.engine_metrics
             .note_pass_applied(group_id, completed_pass.opened_monotonic_ms, now_ms);
-        // #740 rotation: a routing-component update commit applied through
-        // convergence may have changed this group's nostr_group_id; additively
-        // refresh the transport-id index so it resolves on the inbound path
-        // (prior id retained for the overlap window).
-        self.reindex_transport_group_id(group_id);
+        // #740 rotation: mirror the transport route committed in the apply
+        // transaction into the in-memory fast-path map.
+        if let Some(route) = indexed_route {
+            self.transport_group_id_index
+                .insert(route, group_id.clone());
+        }
         let origin_commit_id = single_accepted_commit_id(&result);
 
         let terminalized = if let Some(selected_tip) = result.selected_tip {
@@ -2079,19 +2072,43 @@ impl<S: StorageProvider> Engine<S> {
                         .filter(|commit| commit.resulting_epoch < selected_tip),
                 );
             }
-            self.settle_disband_after_convergence(
-                group_id,
-                &result.accepted_commits,
-                origin_commit_id.as_ref(),
-            )
-            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            let disband_settled = self
+                .settle_disband_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
+            let reinit_settled = if disband_settled {
+                false
+            } else {
+                self.settle_reinit_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            };
+            disband_settled || reinit_settled
         } else {
-            self.settle_disband_after_convergence(
-                group_id,
-                &result.accepted_commits,
-                origin_commit_id.as_ref(),
-            )
-            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            let disband_settled = self
+                .settle_disband_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?;
+            let reinit_settled = if disband_settled {
+                false
+            } else {
+                self.settle_reinit_after_convergence(
+                    group_id,
+                    &result.accepted_commits,
+                    origin_commit_id.as_ref(),
+                )
+                .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?
+            };
+            disband_settled || reinit_settled
         };
         self.events_buf.extend(application_events);
         self.emit_invalidated_app_events(group_id, &result)?;
@@ -2153,7 +2170,10 @@ impl<S: StorageProvider> Engine<S> {
     /// is aggregate diagnostics (mdk#2684). The announcements after the commit
     /// stay with the caller: by then the pass is complete and a later error
     /// there cannot replay it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct piece of the frozen pass's resolution context"
+    )]
     fn resolve_frozen_convergence_pass(
         &mut self,
         group_id: &GroupId,
@@ -2459,7 +2479,7 @@ impl<S: StorageProvider> Engine<S> {
         } else {
             None
         };
-        let (group_changes, application_events, membership_effects) = self
+        let (group_changes, application_events, membership_effects, indexed_route) = self
             .storage
             .with_transaction(|storage| {
                 let output = apply_openmls_canonicalization_result_with_profile_policy(
@@ -2476,6 +2496,7 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
                 // Membership cleanup belongs to canonical apply: a failed queue or
                 // leave-request write must roll back MLS and the completed pass too.
+                let mut loaded_mls_group = None;
                 let membership_effects = if let Some(before) = previous_membership.as_ref() {
                     let group = self
                         .load_mls_group_in(storage.mls_storage(), group_id)
@@ -2483,30 +2504,45 @@ impl<S: StorageProvider> Engine<S> {
                         .ok_or_else(|| {
                             OpenMlsProjectionError::Replay("selected group missing".into())
                         })?;
-                    // Disband owns its terminal cleanup and must not announce an
-                    // intermediate local restoration from its replayed source tree.
-                    if crate::app_components::lifecycle_of_group(&group)
-                        .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?
-                        == Some(cgka_traits::app_components::GroupLifecycleV1::Disbanded)
-                    {
-                        None
-                    } else {
-                        let after = crate::membership_effects::MembershipSnapshot::capture(
-                            &group,
-                            self.identity.self_id(),
-                            self.live_group_record_in(storage, group_id)
-                                .map_err(engine_projection_error)?
-                                .removed,
-                        );
-                        Some(
-                            self.prepare_canonical_membership_effects_on_storage(
-                                storage, group_id, before, &after,
+                    let effects =
+                        // Disband owns its terminal cleanup and must not announce an
+                        // intermediate local restoration from its replayed source tree.
+                        if crate::app_components::lifecycle_of_group(&group)
+                            .map_err(|error| OpenMlsProjectionError::Replay(error.to_string()))?
+                            == Some(cgka_traits::app_components::GroupLifecycleV1::Disbanded)
+                        {
+                            None
+                        } else {
+                            let after = crate::membership_effects::MembershipSnapshot::capture(
+                                &group,
+                                self.identity.self_id(),
+                                self.live_group_record_in(storage, group_id)
+                                    .map_err(engine_projection_error)?
+                                    .removed,
+                            );
+                            Some(
+                                self.prepare_canonical_membership_effects_on_storage(
+                                    storage, group_id, before, &after,
+                                )
+                                .map_err(|error| {
+                                    OpenMlsProjectionError::Storage(error.to_string())
+                                })?,
                             )
-                            .map_err(|error| OpenMlsProjectionError::Storage(error.to_string()))?,
-                        )
-                    }
+                        };
+                    loaded_mls_group = Some(group);
+                    effects
                 } else {
                     None
+                };
+                let indexed_route = match loaded_mls_group.as_ref() {
+                    Some(group) => self.persist_transport_group_route_in(storage, group_id, group),
+                    None => self
+                        .load_mls_group_in(storage.mls_storage(), group_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|group| {
+                            self.persist_transport_group_route_in(storage, group_id, &group)
+                        }),
                 };
                 storage.put_convergence_pass(&completed_pass)?;
                 crate::roster_tag_keys::record_tag_keys(
@@ -2517,15 +2553,33 @@ impl<S: StorageProvider> Engine<S> {
                 )?;
                 let application_events =
                     Self::application_replay_events(group_id, &output.observations)?;
+                let now_unix = self.wall_clock.now().0;
                 for event in &application_events {
                     storage
                         .put_pending_application_event(event)
                         .map_err(storage_projection_error)?;
+                    if let GroupEvent::MessageReceived {
+                        sender,
+                        sender_leaf_index: Some(leaf),
+                        epoch,
+                        ..
+                    } = event
+                    {
+                        crate::ratchet_tree_custody::record_canonical_leaf_application_completion(
+                            storage, group_id, *leaf, sender, *epoch, now_unix,
+                        )
+                        .map_err(|e| {
+                            OpenMlsProjectionError::Storage(format!(
+                                "ratchet_tree app completion: {e:?}"
+                            ))
+                        })?;
+                    }
                 }
                 Ok::<_, OpenMlsProjectionError>((
                     output.group_changes,
                     application_events,
                     membership_effects,
+                    indexed_route,
                 ))
             })
             .map_err(ConvergencePassFailure::at(ConvergencePassStep::Apply))?;
@@ -2538,6 +2592,7 @@ impl<S: StorageProvider> Engine<S> {
                 group_changes,
                 application_events,
                 membership_effects,
+                indexed_route,
             },
         )))
     }
@@ -2547,7 +2602,10 @@ impl<S: StorageProvider> Engine<S> {
     /// The apply rolled back, so the stored pass is still `pass`. The caller
     /// returns the attempt's error either way; a record that cannot be written
     /// leaves the batch as it was, and the host's own error backoff covers it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each input is a distinct field of the failure record it writes"
+    )]
     fn record_convergence_pass_failure(
         &mut self,
         pass: &DurableConvergencePass,
@@ -3071,6 +3129,17 @@ impl<S: StorageProvider> Engine<S> {
             self.storage
                 .update_message_state(&record.id, MessageState::EpochInvalidated)
                 .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?;
+            crate::ratchet_tree_custody::condemn_blob_for_commit(
+                self.storage.as_ref(),
+                group_id,
+                &record.id,
+                "epoch_invalidated",
+                true,
+                self.wall_clock.now().0,
+            )
+            .map_err(|e| {
+                OpenMlsProjectionError::Storage(format!("condemn invalidated commit blob: {e:?}"))
+            })?;
             self.audit_group(
                 group_id,
                 crate::audit_helpers::message_state_changed_event(

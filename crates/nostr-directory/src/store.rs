@@ -415,6 +415,17 @@ impl<R: DirectoryResources> Directory<R> {
         )
     }
 
+    pub(super) fn filter_allowed_founding_candidates(
+        &self,
+        account_id_hex: &str,
+        candidates: &mut Vec<crate::published_records::FoundingCandidate>,
+    ) -> Result<(), DirectoryError> {
+        let shared = self.resources.shared_storage()?;
+        let evidence = shared.key_package_evidence_snapshot(account_id_hex)?;
+        candidates.retain(|candidate| network_package_allows(&evidence, &candidate.fetched));
+        Ok(())
+    }
+
     pub(super) fn project_member_key_packages(
         &self,
         account_id_hex: &str,

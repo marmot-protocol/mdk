@@ -69,6 +69,7 @@ fn failures(
         .map(|endpoint| TransportEndpointFailure {
             pre_send: false,
             size_class: None,
+            required_pow_difficulty: None,
             endpoint: endpoint.clone(),
             reason: "scripted".into(),
             kind,
@@ -196,15 +197,7 @@ impl Fixture {
         now_ms: u64,
     ) -> Result<(ModerationReportOutcome, bool), AppError> {
         self.app
-            .submit_moderation_report_at(
-                "alice",
-                reported,
-                ReportReason::Spam,
-                "",
-                ModerationReportOrigin::Report,
-                None,
-                now_ms,
-            )
+            .submit_moderation_report_at("alice", reported, ReportReason::Spam, "", None, now_ms)
             .await
     }
 
@@ -306,10 +299,15 @@ async fn report_is_a_nip59_wrap_of_a_nip56_rumor_for_the_moderation_key() {
         "seal timestamp outside NIP-59 bounds"
     );
 
-    // Rumor: unsigned kind 1984 by the reporter with exactly the NIP-56/NIP-32 tags.
+    // Rumor: unsigned kind 1984 by the reporter with exactly the NIP-56/NIP-32 tags
+    // and a NIP-59-randomized timestamp.
     assert_eq!(rumor.kind, Kind::from(1984));
     assert_eq!(rumor.pubkey, fixture.reporter.public_key());
-    assert!(rumor.created_at.as_secs() >= before && rumor.created_at.as_secs() <= after);
+    let rumor_at = rumor.created_at.as_secs();
+    assert!(
+        rumor_at <= after && rumor_at + TWO_DAYS >= before,
+        "rumor timestamp outside NIP-59 bounds"
+    );
     assert_eq!(
         tags(&rumor),
         vec![
@@ -387,12 +385,132 @@ async fn report_rumor_carries_no_conversation_identifiers() {
     assert_eq!(rumor.content, "", "an empty explanation is omitted");
     assert_eq!(
         tags(&rumor)[2],
-        vec!["l", "block", "chat.whitenoise.report"],
-        "Block and Report is labelled block"
+        vec!["l", "report", "chat.whitenoise.report"],
+        "Block and Report emits the same report label so private blocks are never revealed"
     );
     assert_eq!(
         tags(&rumor)[0],
         vec!["p".to_owned(), reported.to_hex(), "other".to_owned()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_and_report_rumor_tags_match_plain_report_and_dedupe_together() {
+    assert_eq!(ModerationReportOrigin::Report.label(), "report");
+    assert_eq!(
+        ModerationReportOrigin::BlockAndReport.label(),
+        "report",
+        "BlockAndReport must expose the same wire label as Report"
+    );
+
+    let fixture = Fixture::configured(Mode::Accept);
+    let reported_plain = Keys::generate().public_key();
+    let reported_block = Keys::generate().public_key();
+
+    let plain_outcome = fixture
+        .submit(
+            &reported_plain.to_hex(),
+            ReportReason::Spam,
+            "same explanation",
+            ModerationReportOrigin::Report,
+        )
+        .await
+        .unwrap();
+    fixture
+        .submit(
+            &reported_block.to_hex(),
+            ReportReason::Spam,
+            "same explanation",
+            ModerationReportOrigin::BlockAndReport,
+        )
+        .await
+        .unwrap();
+
+    let events = fixture.publisher.events();
+    assert_eq!(events.len(), 2);
+    let plain_rumor = unwrap_with(&fixture.moderation, &events[0]).rumor;
+    let block_rumor = unwrap_with(&fixture.moderation, &events[1]).rumor;
+
+    let plain_tags = tags(&plain_rumor);
+    let block_tags = tags(&block_rumor);
+    assert_eq!(
+        plain_tags[1..],
+        block_tags[1..],
+        "Block and Report must produce indistinguishable label tags from plain Report"
+    );
+    assert_eq!(
+        block_tags[2],
+        vec!["l", "report", "chat.whitenoise.report"],
+        "outbound rumor must never reveal the private block_user action"
+    );
+    assert_eq!(plain_rumor.content, block_rumor.content);
+
+    // Repeating the same (reported, reason) via BlockAndReport within the
+    // idempotency window must deduplicate rather than minting a second wrap.
+    let deduped = fixture
+        .submit(
+            &reported_plain.to_hex(),
+            ReportReason::Spam,
+            "same explanation",
+            ModerationReportOrigin::BlockAndReport,
+        )
+        .await
+        .unwrap();
+    assert_eq!(deduped, plain_outcome);
+    assert_eq!(
+        fixture.publisher.events().len(),
+        2,
+        "BlockAndReport after Report for the same target and reason must not emit a second wrap"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_rumor_created_at_is_fuzzed_within_nip59_window() {
+    let fixture = Fixture::configured(Mode::Accept);
+    let before = now_secs();
+    for _ in 0..8 {
+        fixture
+            .submit(
+                &Keys::generate().public_key().to_hex(),
+                ReportReason::Spam,
+                "",
+                ModerationReportOrigin::Report,
+            )
+            .await
+            .unwrap();
+    }
+    let after = now_secs();
+    let lower_bound = before.saturating_sub(TWO_DAYS);
+
+    let timestamps = fixture
+        .publisher
+        .events()
+        .iter()
+        .map(|event| {
+            unwrap_with(&fixture.moderation, event)
+                .rumor
+                .created_at
+                .as_secs()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(timestamps.len(), 8);
+    for &ts in &timestamps {
+        assert!(
+            (lower_bound..=after).contains(&ts),
+            "rumor created_at {ts} outside NIP-59 window [{lower_bound}, {after}]"
+        );
+    }
+    assert!(
+        timestamps.iter().any(|&ts| ts < before),
+        "rumor created_at stamped exact wall-clock time across all samples: {timestamps:?}"
+    );
+    let distinct = timestamps
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    assert!(
+        distinct.len() > 1,
+        "rumor created_at must vary across reports instead of using a fixed offset: {timestamps:?}"
     );
 }
 
@@ -440,7 +558,7 @@ async fn long_explanation_is_bounded_on_the_wire() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deployment_without_a_label_namespace_refuses_a_report_destination() {
-    // Without the deployment's namespace a report would carry no origin label
+    // Without the deployment's namespace a report would carry no report label
     // the operator's parser can match, so no destination is accepted. A blank
     // namespace set through the public field, skipping `with_deployment`, is
     // the same as none.
@@ -730,7 +848,9 @@ async fn repeat_inside_the_window_returns_the_existing_outcome() {
     assert_eq!(third.report_id, first.report_id);
     assert_eq!(third.status, ModerationReportStatus::Published);
 
-    // A different reason or origin is a different report.
+    // A different reason is a different report; BlockAndReport for the same
+    // (reported, reason) inside the window deduplicates with Report so no
+    // duplicate identical wrap leaks the second action.
     let other_reason = fixture
         .submit(
             &reported,
@@ -741,6 +861,7 @@ async fn repeat_inside_the_window_returns_the_existing_outcome() {
         .await
         .unwrap();
     assert_ne!(other_reason.report_id, first.report_id);
+    let publishes_before_block_origin = fixture.publisher.publishes().len();
     let other_origin = fixture
         .submit(
             &reported,
@@ -750,7 +871,13 @@ async fn repeat_inside_the_window_returns_the_existing_outcome() {
         )
         .await
         .unwrap();
-    assert_ne!(other_origin.report_id, first.report_id);
+    assert_eq!(other_origin.report_id, first.report_id);
+    assert_eq!(other_origin.status, ModerationReportStatus::Published);
+    assert_eq!(
+        fixture.publisher.publishes().len(),
+        publishes_before_block_origin,
+        "BlockAndReport after Report for the same reason must not publish a second wrap"
+    );
 
     // After the window the same report is new again.
     let (later, repeated) = fixture
@@ -1315,7 +1442,6 @@ async fn runtime_stop_leaves_the_report_queued_for_retry() {
             &reported,
             ReportReason::Spam,
             "",
-            ModerationReportOrigin::Report,
             None,
             unix_now_ms(),
         )
@@ -1492,6 +1618,205 @@ mod runtime {
         .await
         .expect("catch-up published the queued report");
         assert_eq!(fixture.publisher.publishes().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_fix_queued_wrap_is_abandoned_on_reopen_and_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let moderation = Keys::generate();
+        let moderation_hex = moderation.public_key().to_hex();
+        let make_app = |mode: Mode| {
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+            let mut app = MarmotApp::with_relay(dir.path(), DIRECTORY);
+            app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+                Some(Duration::from_secs(120)),
+                relay.clone(),
+                fetcher,
+                false,
+            );
+            let app = app.with_test_relay_client(relay);
+            let publisher = RecordingPublisher::new(mode);
+            app.install_moderation_report_publisher_for_test(publisher.clone());
+            app.set_moderation_report_config(Some(ModerationReportConfig {
+                recipient_pubkey: moderation_hex.clone(),
+                relays: vec![REPORT_RELAY.into()],
+            }))
+            .unwrap();
+            (app, publisher)
+        };
+
+        // Seed an account database directly (no running worker) with two
+        // pre-upgrade bare `NostrTransportEvent` rows: one legacy "block" wrap
+        // and one legacy plain "report" wrap.
+        let reporter_keys = Keys::generate();
+        let reported_block = Keys::generate().public_key();
+        let reported_resubmit = Keys::generate().public_key();
+
+        let make_legacy_wrap = |reported: PublicKey, label: &'static str| {
+            let reporter_keys = reporter_keys.clone();
+            let moderation_pk = moderation.public_key();
+            async move {
+                let tags = [
+                    vec!["p".to_owned(), reported.to_hex(), "spam".to_owned()],
+                    vec!["L".to_owned(), "chat.whitenoise.report".to_owned()],
+                    vec![
+                        "l".to_owned(),
+                        label.to_owned(),
+                        "chat.whitenoise.report".to_owned(),
+                    ],
+                ]
+                .into_iter()
+                .map(|tag| Tag::parse(tag).unwrap());
+                let rumor = EventBuilder::new(Kind::from(NIP56_REPORT_KIND), "pre-fix")
+                    .tags(tags)
+                    .finalize_unsigned(reporter_keys.public_key());
+                let wrap = transport_nostr_peeler::gift_wrap_rumor(
+                    Arc::new(reporter_keys),
+                    moderation_pk,
+                    rumor,
+                )
+                .await
+                .unwrap();
+                let event = NostrTransportEvent::from_nostr_event(&wrap).unwrap();
+                serde_json::to_string(&event).unwrap()
+            }
+        };
+
+        let legacy_block_json = make_legacy_wrap(reported_block, "block").await;
+        let legacy_resubmit_json = make_legacy_wrap(reported_resubmit, "report").await;
+        let now_ms = unix_now_ms();
+        let legacy_block_id = "1".repeat(32);
+        let legacy_resubmit_id = "2".repeat(32);
+        {
+            let (seed_app, _) = make_app(Mode::Refuse);
+            seed_app
+                .account_home()
+                .import_account("alice", &reporter_keys.secret_key().to_secret_hex())
+                .unwrap();
+            let storage = seed_app.account_storage("alice").unwrap();
+            storage
+                .app_storage()
+                .stage_moderation_report(&ModerationReportOutboxEntry {
+                    report_id: legacy_block_id.clone(),
+                    dedupe_key: "b".repeat(64),
+                    recipient_pubkey_hex: moderation_hex.clone(),
+                    outcome: ModerationReportOutboxOutcome::AcceptedPending,
+                    event_json: Some(legacy_block_json),
+                    created_at_ms: now_ms,
+                    attempts: 0,
+                })
+                .unwrap();
+            storage
+                .app_storage()
+                .stage_moderation_report(&ModerationReportOutboxEntry {
+                    report_id: legacy_resubmit_id.clone(),
+                    dedupe_key: dedupe_key(
+                        &moderation.public_key(),
+                        &reported_resubmit,
+                        ReportReason::Spam,
+                    ),
+                    recipient_pubkey_hex: moderation_hex.clone(),
+                    outcome: ModerationReportOutboxOutcome::AcceptedPending,
+                    event_json: Some(legacy_resubmit_json),
+                    created_at_ms: now_ms,
+                    attempts: 0,
+                })
+                .unwrap();
+            drop(storage);
+            seed_app.close_storage().unwrap();
+        }
+
+        // Reopen storage on the upgraded build and verify:
+        // 1) Resubmitting before catch-up replaces the doomed pre-fix wrap with a fresh safe wrap.
+        // 2) Catch-up abandons the remaining pre-fix "block" wrap without ever publishing it.
+        let (reopened_app, reopened_publisher) = make_app(Mode::Accept);
+        let reopened_runtime = MarmotAppRuntime::new(reopened_app.clone());
+        reopened_runtime.start().await.unwrap();
+
+        let fresh = reopened_runtime
+            .submit_moderation_report(
+                "alice",
+                &reported_resubmit.to_hex(),
+                ReportReason::Spam,
+                "post-upgrade",
+                ModerationReportOrigin::BlockAndReport,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh.status, ModerationReportStatus::Published);
+        assert_ne!(
+            fresh.report_id, legacy_resubmit_id,
+            "resubmission must replace doomed pre-fix queued row instead of deduplicating against it"
+        );
+
+        let _ = reopened_runtime.catch_up_accounts().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !reopened_app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .pending_moderation_reports(100)
+                .unwrap()
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("catch-up abandoned the legacy pre-fix wrap");
+
+        let events = reopened_publisher.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "pre-fix queued block wrap must be abandoned and never published"
+        );
+        let Unwrapped { rumor, .. } = unwrap_with(&moderation, &events[0]);
+        assert_eq!(rumor.content, "post-upgrade");
+        assert_eq!(
+            tags(&rumor)[2],
+            vec!["l", "report", "chat.whitenoise.report"]
+        );
+        assert_eq!(
+            tags(&rumor)[0],
+            vec![
+                "p".to_owned(),
+                reported_resubmit.to_hex(),
+                "spam".to_owned()
+            ]
+        );
+
+        // Also confirm direct retry counts an unversioned legacy wrap as abandoned.
+        let legacy_direct_json = make_legacy_wrap(reported_block, "block").await;
+        reopened_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .stage_moderation_report(&ModerationReportOutboxEntry {
+                report_id: "3".repeat(32),
+                dedupe_key: "c".repeat(64),
+                recipient_pubkey_hex: moderation_hex,
+                outcome: ModerationReportOutboxOutcome::AcceptedPending,
+                event_json: Some(legacy_direct_json),
+                created_at_ms: now_ms,
+                attempts: 0,
+            })
+            .unwrap();
+        let summary = reopened_app
+            .retry_pending_moderation_reports("alice", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            summary,
+            ModerationReportRetrySummary {
+                published: 0,
+                pending: 0,
+                abandoned: 1
+            }
+        );
+        assert_eq!(reopened_publisher.events().len(), 1);
+        reopened_runtime.shutdown_and_close().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

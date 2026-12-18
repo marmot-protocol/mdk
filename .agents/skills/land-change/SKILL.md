@@ -105,9 +105,9 @@ rewritten after review.
   If you cannot write a correct failing test, stop and tell the user.
 - **Every test you add or change passes the `test-audit` gate**: name the
   contract and the regression, at the cheapest layer that runs real code.
-- **Keep it surgical and small.** Touch only what the change needs: reuse
-  what exists, no speculative features or abstractions, no drive-by
-  refactors, and a deleted line is as good as an added one.
+- **Keep the change scoped.** Follow the [design rules](../../../AGENTS.md#design-rules)
+  when removing code or redesigning. Keep unrelated code and speculative
+  features or abstractions out of the change.
 
 Commit when it works.
 
@@ -191,7 +191,7 @@ team PR skips; a row you skip is a failure you push to `master`.
 | `formal/liveness/` (`.tla`, `.cfg`, counterexamples), or the Stateright mirror (`cgka-conformance-simulator`'s `lifecycle_model.rs`) | `just tla-liveness tla-liveness-counterexample` |
 | `formal/tamarin/` or `formal/pairing/` (`.spthy`, `policy_cases.json`), or `cgka-policy-casegen` | `just tamarin` |
 | Behavior a formal model makes claims about (lifecycle fairness, freeze/settle, restart rehydration, device linking, pairing, selector policy), even with no model file changed | Check the model still matches the code with `.agents/skills/formal-verification`; if you change the model, run its row above. Say in the review context which model you checked |
-| Code compiled only for Apple targets (`target_os = "ios"` or `"macos"`, `target_vendor = "apple"`; `marmot-account`'s keychain, for one), or `marmot-uniffi`'s Swift bindings | On a Mac: step 2's clippy for each changed crate, plus the commands of the `iOS keychain and Swift cancellation` and `MarmotKit native host lifecycle` jobs (`ios-account-clippy`, `marmotkit-native-host`): `cargo clippy -p marmot-account -p marmot-session --target aarch64-apple-ios --locked -- -D warnings`, `bash crates/marmot-uniffi/subscription-cancellation-smoke.sh`, `bash crates/marmot-uniffi/native-host-smoke.sh`. Without a Mac, those jobs stand in (`ci:apple`, below) only for the targets they build: the `marmot-account` and `marmot-session` libraries for iOS, and for macOS `marmot-uniffi`'s library, `uniffi-bindgen` binary and `native-host-relay` example with the `cli` feature, plus the libraries they depend on. Apple-only code in any other target, tests included (`marmot-uniffi`'s `runtime_threads` test, `wn-cli`'s daemon), needs a Mac |
+| Code compiled only for Apple targets (`target_os = "ios"` or `"macos"`, `target_vendor = "apple"`; `marmot-account`'s keychain, for one), or `marmot-uniffi`'s Swift bindings | On a Mac: step 2's clippy for each changed crate, plus the commands of the `iOS keychain and Swift cancellation` and `MarmotKit native host lifecycle` jobs (`ios-account-clippy`, `marmotkit-native-host`): `cargo clippy -p marmot-account -p marmot-session --target aarch64-apple-ios --locked -- -D warnings`, `bash crates/marmot-uniffi/subscription-cancellation-smoke.sh`, `bash crates/marmot-uniffi/native-host-smoke.sh`. Without a Mac, those jobs stand in (`ci:apple`, below) only for the targets they build: the `marmot-account` and `marmot-session` libraries for iOS, and for macOS `marmot-uniffi`'s library, `native-host-relay` example and the separate `marmot-uniffi-bindgen` package, plus the libraries they depend on. Apple-only code in any other target, tests included (`marmot-uniffi`'s `runtime_threads` test, `wn-cli`'s daemon), needs a Mac |
 | Code compiled only for Windows (`cfg(windows)`, `target_os = "windows"`; `fs-private`'s lease, for one) | On Windows: the `cargo nextest run` commands of the `Windows filesystem contracts` job (`windows-filesystem` in `.github/workflows/ci.yml`). Without Windows, that job stands in (`ci:full`, below) only for the targets it builds: the libraries and tests of `fs-private`, `marmot-account` and `marmot-forensics`, the `marmot-session` and `marmot-app` libraries with their unit tests, and the libraries they depend on. Windows-only code in any other target (`wn-cli`, or `marmot-session`'s integration tests) needs a Windows machine |
 | A gate the nearest `AGENTS.md` names for the files you touched | that gate |
 
@@ -200,8 +200,7 @@ code, and an unlabelled team PR compiles nothing at all, so a row you skip
 locally is checked nowhere before merge. Before falling back to a hosted job
 because a tool looks unset in your shell env, check whether the tool is
 already installed on the machine (for example `ANDROID_NDK_HOME`,
-`ANDROID_NDK_ROOT`, or `ANDROID_HOME/ndk` for `just android-check`, and `ODIN`
-or `~/.local/share/mdk-odin/odin` for `marmot-markdown` builds). When a row
+`ANDROID_NDK_ROOT`, or `ANDROID_HOME/ndk` for `just android-check`). When a row
 truly needs an OS or tool your machine lacks (a Mac, Windows, or an
 uninstalled Android NDK / WASM `clang`), the matching hosted job stands in for
 it, but only where that job builds the Cargo target (library, test, example)

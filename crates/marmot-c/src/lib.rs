@@ -16,6 +16,7 @@
 //! The C header `include/marmot.h` is generated with cbindgen (`just
 //! c-header`). CI builds and smoke-tests it against the native library.
 
+use crate::macros::CEnum;
 use std::ffi::c_char;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;

@@ -1,7 +1,10 @@
 //! Integration tests for #3516 PR 2 (`R1`, `R3`, `R4`): engine joins from a
 //! caller-supplied TLS-encoded `ratchet_tree` for tree-less Welcomes.
 
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state to check the supplied ratchet tree joined"
+)]
 
 use std::collections::HashMap;
 use std::sync::{

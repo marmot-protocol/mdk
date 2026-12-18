@@ -78,8 +78,10 @@ impl PinnedCollector {
     }
 
     /// [`Self::build_client`] with its own connect and whole-request limits.
-    // `build_client_from` applies the process proxy policy.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`build_client_from` applies the process proxy policy"
+    )]
     pub fn build_client_with_timeouts(
         &self,
         connect: Duration,

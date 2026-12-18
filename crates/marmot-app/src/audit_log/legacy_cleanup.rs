@@ -211,6 +211,10 @@ mod classifier_tests {
 }
 
 #[cfg(all(test, unix))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::{AppError, MarmotApp, MarmotAppConfig, MarmotRootRuntimeLease};

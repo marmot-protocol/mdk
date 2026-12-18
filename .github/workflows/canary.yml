@@ -50,6 +50,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Validate Canary checkout
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid source SHA" >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse 'HEAD^{commit}')" != "$SOURCE_SHA" ]]; then
+            echo "checkout mismatch for $SOURCE_SHA" >&2
+            exit 1
+          fi
+
       - name: Resolve Canary target and packaging trigger
         id: plan
         env:
@@ -123,7 +137,7 @@ jobs:
               # marmotkit-native-host, and packaged daily by rc-releases.yml.
               while IFS= read -r -d '' changed; do
                 case "$changed" in
-                  crates/marmot-uniffi/*|crates/marmot-uniffi-macros/*|Cargo.toml|Cargo.lock|.cargo/config.toml|.cargo/config|rust-toolchain.toml|.github/workflows/bindings.yaml|.github/workflows/bindings-profile.yml|.github/actions/setup-odin/*|scripts/install-odin.sh)
+                  crates/marmot-uniffi/*|crates/marmot-uniffi-macros/*|Cargo.toml|Cargo.lock|.cargo/config.toml|.cargo/config|rust-toolchain.toml|.github/workflows/bindings.yaml|.github/workflows/bindings-profile.yml)
                     run_bindings_profile=true
                     break
                     ;;
@@ -145,17 +159,22 @@ jobs:
                     | [.[].jobs[]] as $jobs
                     | ($jobs | any(.name == "Plan Canary batch" and .conclusion == "success"))
                     and ($jobs | any(.name == "Record Canary summary" and .status == "completed" and .conclusion != "cancelled"))
+                    and ($jobs | any(
+                      ((.name // "") | startswith("Full cross-platform CI (6 shards) /"))
+                      and .conclusion != "success" and .conclusion != "skipped"
+                    ))
                     and (
-                      [$jobs[] | select((.name // "") | startswith("MarmotKit Release Profile /"))] as $bp
-                      | if ($bp | length) == 0 then
-                          ($jobs | any(
-                            ((.name // "") | startswith("Full cross-platform CI (6 shards) /"))
-                            and .conclusion != "success"
-                            and .conclusion != "skipped"
-                          ))
-                        else
-                          ($bp | all(.status == "completed" and .conclusion == "success"))
-                        end
+                      "MarmotKit Release Profile / " as $prefix
+                      | [$jobs[] | select((.name // "") | startswith($prefix))
+                         | .name |= ltrimstr($prefix)] as $bp
+                      | ($bp | length) == 0 or (
+                          ($bp | all(.status == "completed" and
+                            (.conclusion == "success" or
+                             (.name == "MarmotKit exact-head packaging" and .conclusion == "skipped"))))
+                          and (["Resolve exact candidate identity", "Validate Android candidate package",
+                                "Assemble and validate iOS candidate", "Assemble and validate macOS candidate"]
+                               - [$bp[].name] | length == 0)
+                        )
                     )
                   ' <<<"$jobs_json" >/dev/null 2>&1; then
                     retry_packaging=false
@@ -190,6 +209,7 @@ jobs:
     with:
       source_sha: ${{ needs.plan.outputs.source_sha }}
       rust_test_shards: 6
+      canary_partitions: '[1,2,3,4,5,6]'
 
   # Serialization is owned by `bindings-profile.yml`'s top-level
   # `concurrency: group: macos-packaging`; do not acquire the same group here
@@ -203,6 +223,7 @@ jobs:
     uses: ./.github/workflows/bindings-profile.yml
     with:
       source_sha: ${{ needs.plan.outputs.source_sha }}
+      canary_summary: true
 
   summary:
     name: Record Canary summary
@@ -221,18 +242,34 @@ jobs:
           RUN_BINDINGS_PROFILE: ${{ needs.plan.outputs.run_bindings_profile }}
           CI_RESULT: ${{ needs.verify-ci.result }}
           BINDINGS_PROFILE_RESULT: ${{ needs.verify-bindings-profile.result }}
+          CANDIDATE_SHA: ${{ needs.verify-bindings-profile.outputs.candidate_sha }}
+          IDENTITY_RESULT: ${{ needs.verify-bindings-profile.outputs.identity_result }}
+          ANDROID_RESULT: ${{ needs.verify-bindings-profile.outputs.android_result }}
+          IOS_RESULT: ${{ needs.verify-bindings-profile.outputs.ios_result }}
+          MACOS_RESULT: ${{ needs.verify-bindings-profile.outputs.macos_result }}
           RUN_ID: ${{ github.run_id }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          overall="failure"
-          if [[ "$PLAN_RESULT" != "success" ]]; then
-            overall="failure"
-          elif [[ "$SHOULD_RUN" != "true" ]]; then
-            overall="skipped"
-          elif [[ "$CI_RESULT" == "success" ]] \
-            && { [[ "$RUN_BINDINGS_PROFILE" != "true" ]] || [[ "$BINDINGS_PROFILE_RESULT" == "success" ]]; }; then
-            overall="success"
+          # Preserve the aggregate job result for the Bisect Agent even when
+          # a skipped package leaves the reusable workflow green.
+          if [[ "$RUN_BINDINGS_PROFILE" == true && "$BINDINGS_PROFILE_RESULT" == success ]]; then
+            if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ || "$CANDIDATE_SHA" != "$SOURCE_SHA" ||
+                  "$IDENTITY_RESULT" != success || "$ANDROID_RESULT" != success ||
+                  "$IOS_RESULT" != success || "$MACOS_RESULT" != success ]]; then
+              echo "Candidate $CANDIDATE_SHA identity=$IDENTITY_RESULT android=$ANDROID_RESULT ios=$IOS_RESULT macos=$MACOS_RESULT"
+              BINDINGS_PROFILE_RESULT=failure
+            fi
+          fi
+          overall=failure
+          if [[ "$PLAN_RESULT" == success ]]; then
+            if [[ "$SHOULD_RUN" == false && "$RUN_BINDINGS_PROFILE" == false ]]; then
+              overall=skipped
+            elif [[ "$SHOULD_RUN" == true && "$CI_RESULT" == success &&
+                    ( "$RUN_BINDINGS_PROFILE" == false ||
+                      ( "$RUN_BINDINGS_PROFILE" == true && "$BINDINGS_PROFILE_RESULT" == success ) ) ]]; then
+              overall=success
+            fi
           fi
           jq -n \
             --argjson schema_version 1 \

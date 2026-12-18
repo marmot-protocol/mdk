@@ -51,7 +51,8 @@ mod messages;
 pub(crate) use messages::{Exchange, KIND_DEVICE_HEARTBEAT, is_device_group_kind};
 
 use cgka_traits::app_components::{
-    AppComponentData, DEVICE_ROSTER_COMPONENT_ID, DEVICE_ROSTER_TEXT_MAX_LEN, DeviceEntryV1,
+    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, AppComponentData,
+    AppComponentSet, DEVICE_ROSTER_COMPONENT_ID, DEVICE_ROSTER_TEXT_MAX_LEN, DeviceEntryV1,
     DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, DeviceSettingsV1, DeviceSlotId,
     DeviceStatusV1, NOSTR_ROUTING_COMPONENT_ID, decode_device_roster_v1,
     encode_device_roster_update_v1, encode_device_roster_v1, encode_nostr_routing_v1,
@@ -61,7 +62,9 @@ use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage as _, GroupStorage as _,
     MaintenanceStorage as _, StorageError,
 };
-use cgka_traits::{EpochId, Group, GroupId, KeyPackage, Timestamp, TransportGroupSubscription};
+use cgka_traits::{
+    EpochId, Group, GroupCapabilities, GroupId, KeyPackage, Timestamp, TransportGroupSubscription,
+};
 use marmot_session::DeviceSelfReport;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
@@ -212,10 +215,9 @@ impl AppClient {
 
     /// The device group's current route, or none once the group is terminal
     /// or unreadable. A device group never switches routes, so it keeps no
-    /// prior ones. A deferred open has not hydrated the group yet: it has no
-    /// route until the post-hydration reconcile installs one, and a routing
-    /// rebuild before then must not fail on it.
-    fn device_group_subscriptions(
+    /// prior ones. A deferred open may rebuild routes before it hydrates the
+    /// group. Managed startup prepares the device group's route before ready.
+    pub(super) fn device_group_subscriptions(
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<TransportGroupSubscription>, AppError> {
@@ -248,20 +250,6 @@ impl AppClient {
         Ok(self.routing.replace_group_routes(group_id, subscriptions))
     }
 
-    /// Add every device group's route to a rebuilt routing snapshot.
-    pub(crate) fn preserve_device_group_routes(
-        &self,
-        routing: &crate::AppTransportRouting,
-    ) -> Result<(), AppError> {
-        for group_id in self.runtime.live_group_ids()? {
-            if self.state_group_record(&group_id).is_none() && self.is_device_group(&group_id)? {
-                routing
-                    .replace_group_routes(&group_id, self.device_group_subscriptions(&group_id)?);
-            }
-        }
-        Ok(())
-    }
-
     /// The existing device's side of a confirmed link: create the device group
     /// under the id the link chose, adding the new device's KeyPackage, the
     /// one with the confirmed `KeyPackageRef` and no other, with the label
@@ -286,22 +274,25 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("device_group_exists"));
         }
         let account = self.app.account_home().account(&self.state.label)?;
-        let fetched = self
+        let slots = self
             .app
-            .fetch_validated_account_key_packages(
-                &self.state.label,
-                Vec::new(),
-                "create_device_group",
-            )
+            .read_account_key_package_slots(&self.state.label, None)
             .await?;
-        let sibling = fetched
+        let sibling = slots
+            .all_valid_key_packages
             .iter()
             .find(|candidate| {
-                candidate.key_package_event_id == link.key_package_event_id_hex
-                    && candidate.key_package_ref_hex == link.key_package_ref_hex
+                candidate.fetched.key_package_event_id == link.key_package_event_id_hex
+                    && candidate.fetched.key_package_ref_hex == link.key_package_ref_hex
             })
-            .cloned()
-            .ok_or(AppError::DeviceGroupRefused("key_package_not_published"))?;
+            .map(|candidate| candidate.fetched.clone())
+            .ok_or_else(|| {
+                if !slots.complete {
+                    AppError::DirectoryLookupIncomplete(account.account_id_hex.clone())
+                } else {
+                    AppError::DeviceGroupRefused("key_package_not_published")
+                }
+            })?;
         // The founding exception: this account's own device, through exactly
         // the confirmed KeyPackage. Directory validation already bound the
         // event's author to the credential; check the account and ref again
@@ -313,11 +304,11 @@ impl AppClient {
         {
             return Err(AppError::DeviceGroupRefused("key_package_not_confirmed"));
         }
+        // A first link founds only at this device's strongest suite: never a
+        // classical device group once post-quantum is enabled (mdk#4237).
         let target_ciphersuite = metadata.ciphersuite;
-        if !self
-            .runtime
-            .supported_ciphersuite_ids()
-            .contains(&target_ciphersuite)
+        if target_ciphersuite
+            != device_group_founding_ciphersuite(&self.runtime.supported_ciphersuite_ids())
         {
             return Err(AppError::DeviceGroupRefused("unsupported_ciphersuite"));
         }
@@ -325,16 +316,36 @@ impl AppClient {
             .runtime
             .own_signature_key_for_ciphersuite(target_ciphersuite)
             .map_err(|_| AppError::DeviceGroupRefused("unsupported_ciphersuite"))?;
-        let sibling_slot =
-            resolve_canonical_roster_slot(&account.account_id_hex, &sibling, &metadata, &fetched)
-                .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
+        let published_sibling_slot = device_slot(&sibling.key_package_id)?;
+        let sibling_slot = match resolve_canonical_roster_slot(
+            &account.account_id_hex,
+            published_sibling_slot,
+            target_ciphersuite,
+            &slots.all_valid_key_packages,
+        ) {
+            CanonicalSlotResolution::Resolved(slot) => slot,
+            CanonicalSlotResolution::MissingPrimary if !slots.complete => {
+                return Err(AppError::DirectoryLookupIncomplete(account.account_id_hex));
+            }
+            CanonicalSlotResolution::MissingPrimary | CanonicalSlotResolution::AmbiguousPrimary => {
+                return Err(AppError::DeviceGroupRefused("slot_unavailable"));
+            }
+        };
+        let profile = device_group_founding_profile(target_ciphersuite);
+        let sibling_components = AppComponentSet::new(metadata.app_components.iter().copied());
+        if !profile
+            .app_components
+            .missing_from(&sibling_components)
+            .is_empty()
+        {
+            return Err(AppError::DeviceGroupRefused("missing_capabilities"));
+        }
         let own_lifecycle = self
             .app
             .account_storage(&self.state.label)?
             .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
         let own_slot = device_slot(&own_lifecycle.stable_slot_id)?;
-        let published_sibling_slot = device_slot(&sibling.key_package_id)?;
         if own_slot == sibling_slot
             || (target_ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
                 && published_sibling_slot
@@ -415,7 +426,14 @@ impl AppClient {
             name: String::new(),
             description: String::new(),
             members: vec![sibling.key_package],
-            required_features: Vec::new(),
+            // A post-quantum device group requires the v3 account proof by
+            // name rather than by negotiation (marmot#562 §1).
+            required_features: if marmot_session::is_post_quantum_ciphersuite_id(target_ciphersuite)
+            {
+                vec![crate::client::push_v2_readiness::ACCOUNT_IDENTITY_PROOF_V3_FEATURE]
+            } else {
+                Vec::new()
+            },
             app_components: vec![
                 AppComponentData {
                     component_id: NOSTR_ROUTING_COMPONENT_ID,
@@ -575,7 +593,6 @@ impl AppClient {
     ///
     /// Returns whether the link was still waiting. When it was not, the
     /// Welcome already joined and the group settles as linked.
-    #[cfg_attr(not(feature = "test-policy-overrides"), allow(dead_code))]
     pub(crate) fn withdraw_confirmed_device_link(
         &mut self,
         group_id: &GroupId,
@@ -745,6 +762,31 @@ impl AppClient {
         Ok(())
     }
 
+    /// Establish the account's signing authority before any managed startup
+    /// publication or drain. Confirming an accepted SelfRemove in a chat needs
+    /// the device roster to identify the departing sibling.
+    pub(crate) async fn prepare_managed_start_authority(&mut self) -> Result<(), AppError> {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen
+            || !self.app.device_groups_enabled()
+            || self.device_unlinked()
+        {
+            return Ok(());
+        }
+        self.reconcile_device_groups()?;
+        for record in self.engine_storage.app_storage().device_groups()? {
+            if record.trust == DeviceGroupTrust::AwaitingWelcome {
+                let group_id = GroupId::new(hex::decode(record.group_id_hex)?);
+                self.settle_held_device_group(&group_id)?;
+            }
+        }
+        self.sync_device_tag_group()?;
+        if let Some(group) = self.runtime.device_tag_group().cloned() {
+            self.ensure_device_group_route(&group)?;
+        }
+        super::boxed(|| self.follow_device_group_removal_live()).await?;
+        self.sync_key_package_announcement_group()
+    }
+
     /// Lightweight open/reconnect preparation for `CursorPersistence::Frozen`
     /// runtimes (iOS NSE, notification actions): keep all user chats lazily
     /// hydrated (0 user chats hydrated), reconcile durable device-group state,
@@ -881,10 +923,8 @@ impl AppClient {
     }
 
     /// Tell the runtime which device group this device tags its KeyPackages
-    /// and leaves from (mdk#2628 3.1d): the one it announces in. Naming the
-    /// group hydrates it, so a deferred open names it only once hydration
-    /// has run; before then, and while the group is not live, this device
-    /// builds untagged. The group stays named either way.
+    /// and leaves from (mdk#2628 3.1d): the one it announces in. Naming a
+    /// seeded group hydrates it. If it is not live, it stays named.
     pub(crate) fn sync_device_tag_group(&mut self) -> Result<(), AppError> {
         let group = self.rostered_device_group()?;
         let renamed = self.runtime.device_tag_group() != group.as_ref();
@@ -1498,49 +1538,91 @@ fn requires_roster(group: &Group) -> bool {
         .contains(DEVICE_ROSTER_COMPONENT_ID)
 }
 
-/// Resolve a fetched KeyPackage publication to the canonical device roster slot
-/// (`0x0001` primary slot). For `0x0001` KeyPackages, the publication's `d` tag
-/// is the slot directly. For non-`0x0001` KeyPackages published under a derived
-/// secondary suite slot `d_s`, find the unique valid `0x0001` primary
-/// KeyPackage of the same account whose `derive_suite_slot(d_primary, cs) == d_s`
-/// and whose `LeafNode.capabilities.ciphersuites` advertises `cs`.
+/// The only ciphersuite a first link founds the device group at: this
+/// device's strongest supported suite. Once post-quantum is enabled (`0x0020`
+/// supported, which needs the `pq-ciphersuites-experimental` feature) that is
+/// `0x0020`, with no classical fallback; otherwise it is `0x0001`, as before
+/// (mdk#4237).
+pub(crate) fn device_group_founding_ciphersuite(supported_ciphersuites: &[u16]) -> u16 {
+    marmot_session::preferred_ciphersuite_ids(supported_ciphersuites)
+        .first()
+        .copied()
+        .unwrap_or(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+}
+
+/// What a device group founded at `ciphersuite` requires of the device a
+/// first link adds, before the group exists: routing and the roster, and at a
+/// post-quantum suite also account-devices (`0x800d`) and the v3 account proof
+/// (`0x8011`) (marmot#562 §1). Creation checks the rest.
+pub(crate) fn device_group_founding_profile(ciphersuite: u16) -> GroupCapabilities {
+    let mut app_components =
+        AppComponentSet::new([DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
+    if marmot_session::is_post_quantum_ciphersuite_id(ciphersuite) {
+        app_components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
+        app_components.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
+    }
+    GroupCapabilities {
+        app_components,
+        ..GroupCapabilities::default()
+    }
+}
+
+/// Outcome of resolving a published KeyPackage slot to its canonical device
+/// roster slot (`0x0001` primary slot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanonicalSlotResolution {
+    Resolved(DeviceSlotId),
+    MissingPrimary,
+    AmbiguousPrimary,
+}
+
+/// Resolve a validated KeyPackage slot publication to the canonical device
+/// roster slot (`0x0001` primary slot). For `0x0001` KeyPackages,
+/// `published_slot` is the slot directly. For non-`0x0001` KeyPackages
+/// published under a derived secondary suite slot `d_s`, find the unique
+/// valid `0x0001` primary KeyPackage of the same account whose
+/// `derive_suite_slot(d_primary, cs) == d_s` and whose
+/// `LeafNode.capabilities.ciphersuites` advertises `cs`.
 pub(crate) fn resolve_canonical_roster_slot(
     account_id_hex: &str,
-    target: &nostr_directory::FetchedKeyPackage,
-    target_metadata: &marmot_session::KeyPackageMetadata,
-    all_fetched: &[nostr_directory::FetchedKeyPackage],
-) -> Option<DeviceSlotId> {
-    let published_slot = device_slot(&target.key_package_id).ok()?;
-    if target_metadata.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
-        return Some(published_slot);
+    published_slot: DeviceSlotId,
+    target_ciphersuite: u16,
+    all_slots: &[nostr_directory::SlotKeyPackage],
+) -> CanonicalSlotResolution {
+    if target_ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        return CanonicalSlotResolution::Resolved(published_slot);
     }
-    let target_cs = target_metadata.ciphersuite;
     let mut matched_slot: Option<DeviceSlotId> = None;
-    for candidate in all_fetched {
-        let Ok(candidate_slot) = device_slot(&candidate.key_package_id) else {
-            continue;
-        };
-        if cgka_traits::app_components::derive_suite_slot(&candidate_slot, target_cs)
-            != published_slot
+    for candidate in all_slots {
+        if candidate.fetched.account_id_hex != account_id_hex
+            || candidate.ciphersuite != cgka_traits::DEFAULT_CIPHERSUITE_ID
+            || !candidate
+                .advertised_ciphersuites
+                .contains(&target_ciphersuite)
         {
             continue;
         }
-        let Ok(candidate_meta) = marmot_session::key_package_metadata(&candidate.key_package)
-        else {
+        let Ok(candidate_slot) = device_slot(&candidate.fetched.key_package_id) else {
             continue;
         };
-        if candidate_meta.credential_identity_hex == account_id_hex
-            && candidate_meta.ciphersuite == cgka_traits::DEFAULT_CIPHERSUITE_ID
-            && candidate_meta.advertised_ciphersuites.contains(&target_cs)
+        if candidate_slot == published_slot
+            || cgka_traits::app_components::derive_suite_slot(&candidate_slot, target_ciphersuite)
+                != published_slot
         {
-            match matched_slot {
-                Some(prev) if prev != candidate_slot => return None,
-                Some(_) => {}
-                None => matched_slot = Some(candidate_slot),
+            continue;
+        }
+        match matched_slot {
+            Some(prev) if prev != candidate_slot => {
+                return CanonicalSlotResolution::AmbiguousPrimary;
             }
+            Some(_) => {}
+            None => matched_slot = Some(candidate_slot),
         }
     }
-    matched_slot
+    matched_slot.map_or(
+        CanonicalSlotResolution::MissingPrimary,
+        CanonicalSlotResolution::Resolved,
+    )
 }
 
 /// A KeyPackage slot as the roster keys it: 32 bytes, the Nostr `d`.
@@ -1549,4 +1631,97 @@ pub(super) fn device_slot(slot_hex: &str) -> Result<DeviceSlotId, AppError> {
         .ok()
         .and_then(|bytes| DeviceSlotId::try_from(bytes).ok())
         .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot_key_package(
+        account_id_hex: &str,
+        slot: DeviceSlotId,
+        ciphersuite: u16,
+        advertised_ciphersuites: Vec<u16>,
+    ) -> nostr_directory::SlotKeyPackage {
+        nostr_directory::SlotKeyPackage {
+            fetched: nostr_directory::FetchedKeyPackage {
+                account_id_hex: account_id_hex.to_owned(),
+                key_package: KeyPackage::new(Vec::new()),
+                key_package_id: hex::encode(slot),
+                key_package_ref_hex: String::new(),
+                key_package_event_id: String::new(),
+                created_at: 1,
+                source_relays: Vec::new(),
+                relay_lists: nostr_directory::AccountRelayListStatus::empty(),
+            },
+            client: None,
+            ciphersuite,
+            advertised_ciphersuites,
+            leaf_signature_key: Vec::new(),
+            fresh: true,
+        }
+    }
+
+    #[test]
+    fn resolve_canonical_roster_slot_resolves_primary_and_rejects_missing_or_unadvertised() {
+        const PQ_SUITE: u16 = 0x0020;
+        let account = "aa".repeat(32);
+        let other_account = "bb".repeat(32);
+        let d_primary: DeviceSlotId = [0x11; 32];
+        let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+
+        assert_eq!(
+            resolve_canonical_roster_slot(
+                &account,
+                d_primary,
+                cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                &[],
+            ),
+            CanonicalSlotResolution::Resolved(d_primary)
+        );
+        assert_eq!(
+            resolve_canonical_roster_slot(&account, d_s, PQ_SUITE, &[]),
+            CanonicalSlotResolution::MissingPrimary
+        );
+
+        let wrong_account = slot_key_package(
+            &other_account,
+            d_primary,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        );
+        let unadvertised = slot_key_package(
+            &account,
+            d_primary,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID],
+        );
+        let non_primary_suite = slot_key_package(&account, d_primary, PQ_SUITE, vec![PQ_SUITE]);
+        assert_eq!(
+            resolve_canonical_roster_slot(
+                &account,
+                d_s,
+                PQ_SUITE,
+                &[wrong_account, unadvertised, non_primary_suite],
+            ),
+            CanonicalSlotResolution::MissingPrimary
+        );
+
+        let valid_primary = slot_key_package(
+            &account,
+            d_primary,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        );
+        let secondary = slot_key_package(&account, d_s, PQ_SUITE, vec![PQ_SUITE]);
+        assert_eq!(
+            resolve_canonical_roster_slot(
+                &account,
+                d_s,
+                PQ_SUITE,
+                &[valid_primary.clone(), valid_primary, secondary],
+            ),
+            CanonicalSlotResolution::Resolved(d_primary)
+        );
+    }
 }

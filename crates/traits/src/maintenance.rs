@@ -7,9 +7,10 @@
 
 use crate::engine::KeyPackage;
 use crate::engine_state::PendingStateRef;
+use crate::group::{Member, ReInitOldLeafKey, StagedReInitCreatorOffer};
 use crate::transport::{Timestamp, TransportMessage};
 use crate::transport_adapter::{TransportEndpoint, TransportPublishTarget};
-use crate::types::{EpochId, GroupId, MessageId};
+use crate::types::{EpochId, GroupId, MemberId, MessageId};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -33,8 +34,6 @@ pub trait WallClock: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemWallClock;
 
-// The system clock itself (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
 impl WallClock for SystemWallClock {
     fn now(&self) -> Timestamp {
         Timestamp(
@@ -167,6 +166,126 @@ pub struct GroupMaintenanceState {
     /// recorded.
     #[serde(default)]
     pub post_join_history: Option<PostJoinHistoryFetch>,
+    /// Durable `Reinitializing` local gate and staged creator offers while an
+    /// admin's in-flight `ReInit` Commit awaits publish/convergence settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinit_request: Option<ReInitRequest>,
+    /// Authenticated `ReInit` Commit candidates competing in the mandatory
+    /// bounded convergence pass before `Recovering -> Reinitialized` settles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reinit_candidates: Vec<ReInitCandidate>,
+    /// This admin device's automatic ciphersuite upgrade of the group
+    /// (mdk#3976 PR 2.3c), written before each send it makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinit_auto_upgrade: Option<ReInitAutoUpgrade>,
+}
+
+/// An admin device's automatic `ReInit` ciphersuite upgrade of one group: what
+/// it does next, and when. Maintenance rewrites it whenever the group's
+/// readiness changes and drops it once the group can no longer upgrade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitAutoUpgrade {
+    /// The ciphersuite the group upgrades to.
+    pub target_ciphersuite: u16,
+    /// What this device does at `due_at`.
+    pub step: ReInitAutoUpgradeStep,
+    /// When `step` is due, by this device's wall clock.
+    pub due_at: Timestamp,
+    /// The `kind 462` KeyPackage request this device last made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ReInitAutoUpgradeRequest>,
+    /// Why the last `Commit` step did not commit: Phase 2 could not have
+    /// delivered `G_new` to every member, so the group stayed on its
+    /// ciphersuite and the step retries at `due_at` (mdk#4199).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undeliverable: Option<ReInitPhase2Undeliverable>,
+}
+
+/// Why an automatic `ReInit` held its Phase 1 Commit: the Phase 2 Welcome it
+/// would send is too large for a member's relays, inline because the ratchet
+/// tree cannot go by reference through Blossom, or even by reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReInitPhase2Undeliverable {
+    /// A member's offer does not advertise `0xF2E1`, so that member's client
+    /// cannot take a ratchet tree by reference.
+    MemberCannotTakeTreeByReference,
+    /// This device has no Blossom endpoint to put the ratchet tree on.
+    NoRatchetTreeEndpoint,
+    /// Even with the ratchet tree by reference, a member's Welcome is too
+    /// large for their relays.
+    ReferencedWelcomeTooLarge,
+}
+
+impl ReInitPhase2Undeliverable {
+    /// A stable, privacy-safe name for logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MemberCannotTakeTreeByReference => "member_cannot_take_tree_by_reference",
+            Self::NoRatchetTreeEndpoint => "no_ratchet_tree_endpoint",
+            Self::ReferencedWelcomeTooLarge => "referenced_welcome_too_large",
+        }
+    }
+}
+
+/// The next step of a [`ReInitAutoUpgrade`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReInitAutoUpgradeStep {
+    /// Ask every member for a `kind 463` offer with a `kind 462` request.
+    RequestOffers,
+    /// Every member has a valid offer: commit the `ReInit`.
+    Commit,
+}
+
+/// A `kind 462` request recorded before it is sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitAutoUpgradeRequest {
+    pub request_id: String,
+    /// The epoch the request was made in. Members who joined later never
+    /// read it.
+    pub epoch: EpochId,
+    /// When the send returned. `None` means the request was recorded but
+    /// may not have gone out, so it is sent again under the same id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Timestamp>,
+}
+
+/// Durable `Reinitializing` intent staged by `primary_creator` when preparing a
+/// `ReInit` Commit on `G_old`. Clears cleanly if publish fails or convergence
+/// advances `G_old` onto a competing non-`ReInit` branch or `Disbanded`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitRequest {
+    pub target_ciphersuite: u16,
+    pub new_group_id: GroupId,
+    pub primary_creator_signature_key: Vec<u8>,
+    pub staged_offers: Vec<StagedReInitCreatorOffer>,
+    pub last_prepared_epoch: Option<EpochId>,
+    pub requested_at_ms: u64,
+}
+
+/// Authenticated `ReInit` Commit candidate awaiting bounded convergence
+/// settlement into terminal `Reinitialized` on `G_old`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReInitCandidate {
+    pub group_id: GroupId,
+    pub source_epoch: EpochId,
+    #[serde(default)]
+    pub old_ciphersuite: u16,
+    pub commit_id: MessageId,
+    pub content_commit_id: MessageId,
+    pub commit_digest: [u8; 32],
+    pub actor: MemberId,
+    pub old_creator_leaf_index: u32,
+    pub local_was_committer_leaf: bool,
+    pub proposal_tls: Vec<u8>,
+    pub new_group_id: GroupId,
+    pub new_version: u16,
+    pub new_ciphersuite: u16,
+    pub new_extensions_tls: Vec<u8>,
+    pub primary_creator_signature_key: Vec<u8>,
+    pub old_leaf_keys: Vec<ReInitOldLeafKey>,
+    pub former_members: Vec<Member>,
 }
 
 /// A joined copy's fetch of the group messages its delivery endpoints hold from
@@ -319,6 +438,12 @@ pub struct DurableTransportFanout {
     pub group_id: Option<GroupId>,
     pub evolution_id: Option<MessageId>,
     pub exact_message: TransportMessage,
+    /// Higher-PoW outer wrapper mined during a reactive Welcome retry. When
+    /// present, later retry passes publish these bytes instead of re-sending
+    /// `exact_message` or re-mining, while keeping `id` keyed to the canonical
+    /// Welcome id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_message: Option<TransportMessage>,
     pub target: TransportPublishTarget,
     pub targets: Vec<TransportFanoutTarget>,
     pub required_acks: usize,
@@ -447,6 +572,9 @@ pub enum WelcomeDeliveryProblem {
     InboxLookupFailed,
     /// Every relay that answered refused it.
     RefusedByRelays,
+    /// Every relay that answered refused it because the Welcome did not meet
+    /// its proof-of-work requirement.
+    ProofOfWorkRequired,
     /// No relay tried acknowledged it: unreachable, timed out or no answer.
     RelaysUnreachable,
     /// Some relays refused it and the others could not be reached.

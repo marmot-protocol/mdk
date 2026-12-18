@@ -3,7 +3,7 @@
 use marmot_app::{
     GroupPushDebugInfo, GroupPushTokenDebugEntry, LocalPushRegistrationDebug, PushPlatform,
     PushRegistration, PushRegistrationShareOutcome, PushRegistrationShareStatus,
-    PushRegistrationSyncResult,
+    PushRegistrationSyncResult, PushServerKemConfig,
 };
 
 #[cfg(test)]
@@ -46,6 +46,40 @@ mod tests {
                 discriminant(&PushRegistrationShareStatusFfi::from(native)),
                 discriminant(&expected)
             );
+        }
+    }
+
+    #[test]
+    fn push_server_kem_config_converts_cleanly() {
+        let native = PushServerKemConfig {
+            server_pubkey_hex: "aa".repeat(32),
+            server_kem_pk: vec![0x42; 1216],
+            server_key_id_hex: "0123456789abcdef".to_owned(),
+            updated_at_ms: 1_735_680_000_000,
+        };
+        let ffi = PushServerKemConfigFfi::from(native.clone());
+        assert_eq!(ffi.server_pubkey_hex, native.server_pubkey_hex);
+        assert_eq!(ffi.server_kem_pk, native.server_kem_pk);
+        assert_eq!(ffi.server_key_id_hex, native.server_key_id_hex);
+        assert_eq!(ffi.updated_at_ms, native.updated_at_ms);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PushServerKemConfigFfi {
+    pub server_pubkey_hex: String,
+    pub server_kem_pk: Vec<u8>,
+    pub server_key_id_hex: String,
+    pub updated_at_ms: i64,
+}
+
+impl From<PushServerKemConfig> for PushServerKemConfigFfi {
+    fn from(value: PushServerKemConfig) -> Self {
+        Self {
+            server_pubkey_hex: value.server_pubkey_hex,
+            server_kem_pk: value.server_kem_pk,
+            server_key_id_hex: value.server_key_id_hex,
+            updated_at_ms: value.updated_at_ms,
         }
     }
 }

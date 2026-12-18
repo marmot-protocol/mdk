@@ -27,10 +27,6 @@ class ClassifyCiChangesTests(unittest.TestCase):
                 "run_conformance": False,
                 "run_ios": False,
                 "run_formal": False,
-                "run_binaries": False,
-                "run_hermes": False,
-                "run_openclaw": False,
-                "run_installers": False,
             },
         )
 
@@ -65,7 +61,7 @@ class ClassifyCiChangesTests(unittest.TestCase):
         self.assertTrue(all(result.values()))
 
     def test_unknown_non_documentation_change_fails_open_to_every_lane(self) -> None:
-        result = classify(["integrations/codex/marmot/src/main.rs"])
+        result = classify(["scripts/unclassified_helper.py"])
         self.assertTrue(all(result.values()))
 
     def test_known_independent_crate_keeps_specialist_jobs_filtered(self) -> None:
@@ -130,14 +126,10 @@ class ClassifyCiChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 result = classify([path])
                 self.assertTrue(result["run_full"])
-                self.assertTrue(result["run_binaries"])
                 self.assertTrue(result["run_formal"])
                 self.assertFalse(result["run_c"])
                 self.assertFalse(result["run_conformance"])
                 self.assertFalse(result["run_ios"])
-                self.assertFalse(result["run_hermes"])
-                self.assertFalse(result["run_openclaw"])
-                self.assertFalse(result["run_installers"])
 
     def test_marmot_pairing_crate_runs_formal_and_its_compiled_consumers(self) -> None:
         for path in [
@@ -147,14 +139,10 @@ class ClassifyCiChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 result = classify([path])
                 self.assertTrue(result["run_full"])
-                self.assertTrue(result["run_binaries"])
                 self.assertTrue(result["run_c"])
                 self.assertTrue(result["run_conformance"])
                 self.assertTrue(result["run_formal"])
                 self.assertFalse(result["run_ios"])
-                self.assertFalse(result["run_hermes"])
-                self.assertFalse(result["run_openclaw"])
-                self.assertFalse(result["run_installers"])
 
     def test_tla_liveness_inputs_run_only_the_conformance_specialist(self) -> None:
         for path in [
@@ -233,71 +221,17 @@ class ClassifyCiChangesTests(unittest.TestCase):
                 self.assertFalse(result["run_conformance"])
                 self.assertFalse(result["run_formal"])
 
-    def test_plugin_only_changes_skip_native_binary_builds(self) -> None:
-        paths = [
-            "integrations/hermes/marmot/plugin.py",
-            "integrations/openclaw/marmot/src/index.ts",
-            "scripts/install-hermes-marmot.sh",
-        ]
-        self.assertFalse(classify(paths)["run_binaries"])
-        for native_input in [
-            "Cargo.lock",
-            "crates/agent-connector/src/main.rs",
-            "integrations/terminal-harness/src/lib.rs",
-            "scripts/package-binary-bundle.sh",
-            "scripts/classify_ci_changes.py",
-        ]:
-            with self.subTest(path=native_input):
-                self.assertTrue(classify(paths + [native_input])["run_binaries"])
-
-    def test_plugins_select_only_their_integration_jobs(self) -> None:
-        for path, lane in [
-            ("integrations/hermes/marmot/adapter.py", "run_hermes"),
-            ("scripts/hermes_marmot_deterministic_e2e.sh", "run_hermes"),
-            ("Dockerfile.hermes-marmot", "run_hermes"),
-            ("scripts/hermes_marmot_container_entrypoint.sh", "run_hermes"),
-            ("integrations/openclaw/marmot/src/index.ts", "run_openclaw"),
-            ("integrations/openclaw/marmot/README.md", "run_openclaw"),
-            ("Dockerfile.openclaw-marmot", "run_openclaw"),
-            ("scripts/openclaw_marmot_container_entrypoint.sh", "run_openclaw"),
-        ]:
-            with self.subTest(path=path):
-                selected = {key for key, run in classify([path]).items() if run}
-                self.assertEqual(selected, {lane})
-
-    def test_docker_compose_selects_both_plugin_lanes_without_binary_rebuild(self) -> None:
-        result = classify(["docker-compose.yml"])
-        self.assertEqual(
-            {lane for lane, run in result.items() if run},
-            {"run_hermes", "run_openclaw"},
-        )
-
-    def test_sanitizers_nightly_workflow_skips_specialist_and_plugin_lanes(self) -> None:
-        result = classify([".github/workflows/sanitizers-nightly.yml"])
-        self.assertEqual(
-            {lane for lane, run in result.items() if run},
-            {"run_full", "run_binaries"},
-        )
-
-    def test_shared_control_contract_preserves_plugin_checks(self) -> None:
-        for path in [
-            "crates/agent-control/src/lib.rs",
-            "crates/agent-connector/src/main.rs",
-            "Cargo.toml",
-            ".github/workflows/wn-agent-binaries.yml",
-        ]:
-            with self.subTest(path=path):
-                lanes = classify([path])
-                self.assertTrue(lanes["run_binaries"])
-                self.assertTrue(lanes["run_hermes"])
-                self.assertTrue(lanes["run_openclaw"])
-
-    def test_engine_change_skips_unrelated_installer_and_plugin_jobs(self) -> None:
-        lanes = classify(["crates/cgka-engine/src/lib.rs"])
-        self.assertTrue(lanes["run_full"])
-        self.assertFalse(lanes["run_hermes"])
-        self.assertFalse(lanes["run_openclaw"])
-        self.assertFalse(lanes["run_installers"])
+    def test_sanitizers_nightly_workflow_skips_specialist_lanes(self) -> None:
+        for workflow in (
+            ".github/workflows/sanitizers-nightly.yml",
+            ".github/workflows/scale-tier-weekly.yml",
+        ):
+            with self.subTest(workflow=workflow):
+                result = classify([workflow])
+                self.assertEqual(
+                    {lane for lane, run in result.items() if run},
+                    {"run_full"},
+                )
 
     def test_fuzz_paths_run_full_and_skip_unrelated_specialist_lanes(self) -> None:
         for path in [
@@ -308,14 +242,10 @@ class ClassifyCiChangesTests(unittest.TestCase):
             with self.subTest(path=path):
                 lanes = classify([path])
                 self.assertTrue(lanes["run_full"])
-                self.assertTrue(lanes["run_binaries"])
                 self.assertFalse(lanes["run_c"])
                 self.assertFalse(lanes["run_conformance"])
                 self.assertFalse(lanes["run_ios"])
                 self.assertFalse(lanes["run_formal"])
-                self.assertFalse(lanes["run_hermes"])
-                self.assertFalse(lanes["run_openclaw"])
-                self.assertFalse(lanes["run_installers"])
 
     def test_empty_or_manual_classification_fails_open_to_full_ci(self) -> None:
         self.assertTrue(all(classify([]).values()))

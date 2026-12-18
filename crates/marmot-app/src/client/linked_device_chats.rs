@@ -26,7 +26,11 @@
 //! - A chat already holds the device when one of this account's leaves there
 //!   carries the device's tag, or has the signature key the device tags with,
 //!   as a leaf from an invite before the link, which carries no tag, does: an
-//!   MDK device signs every KeyPackage and leaf with that one key. A client
+//!   MDK device signs every KeyPackage and leaf in a suite with that suite's
+//!   one key. A chat of another suite than the device group's, such as a
+//!   classical chat from before a post-quantum link, holds the device by its
+//!   key in that suite, which its handed-over private KeyPackages carry: its
+//!   leaf there may carry the tag of an abandoned device group. A client
 //!   whose leaves are not signed with its tag key can hold an untagged leaf
 //!   from before its link under another key. That chat gets a second
 //!   leaf, whose 461 the device holds while its own copy is active (D72): a
@@ -59,7 +63,7 @@
 use cgka_traits::GroupId;
 use cgka_traits::app_components::{DeviceRosterV1, DeviceSlotId, DeviceStatusV1, DeviceTagClaim};
 use cgka_traits::engine::SiblingKeyPackage;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use storage_sqlite::{ChatListQuery, DeviceLinkOutcome, ReceivedPrivateKeyPackage};
 
 use super::AppClient;
@@ -72,15 +76,21 @@ use crate::{
 const TRACE_TARGET: &str = "marmot_app::client::linked_device_chats";
 
 /// The most chats one maintenance pass adds a new device to. Each Add is a
-/// chat Commit, a 461 and the chat's history in the device group, and the
-/// pass runs on the account's worker, so a large account's link spreads over
-/// several passes instead of holding the worker. Measured on a 50-chat link
-/// in a debug test build, with chats of one member and no history: a pass of
-/// 10 Adds took about 0.65 s against 0.1 s for a pass with none, about 55 ms
-/// an Add, and one pass of all 50 took 3.3 s. The worker runs a pass every
-/// 15 s, so that link took five passes, about a minute. Larger chats and
-/// their history make each Add slower.
-pub(crate) const LINK_CHAT_ADDS_PER_PASS: usize = 10;
+/// chat Commit, a 461 and the chat's history in the device group; capping to
+/// one per pass with a randomized cooldown between passes spreads onboarding
+/// across time so relays do not see a synchronized burst of Adds across every
+/// chat an account holds.
+pub(crate) const LINK_CHAT_ADDS_PER_PASS: usize = 1;
+
+/// Randomized cooldown between linked-device chat Adds while more chats remain
+/// owed, avoiding back-to-back onboarding Commit bursts.
+pub(crate) const LINK_CHAT_ADD_PACE_MIN_SECS: u64 = 2;
+pub(crate) const LINK_CHAT_ADD_PACE_MAX_SECS: u64 = 10;
+
+/// Per-`(chat, device)` retry backoff after a failed onboarding Add so a single
+/// persistently failing chat cannot monopolize `LINK_CHAT_ADDS_PER_PASS = 1`
+/// and hold back later chats or sibling gap filling.
+pub(crate) const LINK_CHAT_ADD_FAILURE_BACKOFF_SECS: u64 = 60;
 
 /// How long after a link is made the approving device keeps adding the new
 /// device to its chats: as long as it owes the device a chat's history
@@ -93,6 +103,10 @@ pub(super) struct NewDevice {
     pub(super) slot: DeviceSlotId,
     /// The signature key the device tags its leaves with.
     tag_signature_key: Vec<u8>,
+    /// The device's signature keys in other suites, from its handed-over
+    /// private KeyPackages: its leaves in a chat of another suite than the
+    /// device group's carry one of these, not its tag key (mdk#3973).
+    stock_signature_keys: BTreeSet<Vec<u8>>,
     pub(super) expires_at: u64,
 }
 
@@ -113,7 +127,10 @@ impl AppClient {
         if !self.app.device_groups_enabled() || self.runtime.maintenance_is_paused() {
             return 0;
         }
-        if let Err(error) = self.prune_link_chat_progress(unix_now_seconds()) {
+        let now = unix_now_seconds();
+        self.link_chat_add_failed_until
+            .retain(|_, until| *until > now);
+        if let Err(error) = self.prune_link_chat_progress(now) {
             self.device_group_work_changed = true;
             tracing::warn!(
                 target: TRACE_TARGET,
@@ -122,9 +139,16 @@ impl AppClient {
                 "could not prune expired link progress"
             );
         }
+        if self.link_chat_add_due_at.is_some_and(|at| now < at) {
+            self.send_recorded_acceptances().await;
+            // Hold the pass budget so sibling gap filling respects the cooldown.
+            return LINK_CHAT_ADDS_PER_PASS;
+        }
+        self.link_chat_add_due_at = None;
         let mut budget = LINK_CHAT_ADDS_PER_PASS;
+        let mut more_owed = false;
         if let Err(error) = self
-            .try_add_linked_devices_to_chats(held, &mut budget, selection)
+            .try_add_linked_devices_to_chats(held, &mut budget, &mut more_owed, selection)
             .await
         {
             self.device_group_work_changed = true;
@@ -135,8 +159,24 @@ impl AppClient {
                 "could not add linked devices to chats"
             );
         }
+        let used = LINK_CHAT_ADDS_PER_PASS - budget;
+        if used > 0
+            && more_owed
+            && !self
+                .runtime
+                .maintenance_timing()
+                .contention_jitter_max
+                .is_zero()
+        {
+            let delay = cgka_traits::EntropySource::sample_inclusive(
+                &cgka_traits::OsEntropy,
+                LINK_CHAT_ADD_PACE_MIN_SECS,
+                LINK_CHAT_ADD_PACE_MAX_SECS,
+            );
+            self.link_chat_add_due_at = Some(unix_now_seconds().saturating_add(delay));
+        }
         self.send_recorded_acceptances().await;
-        LINK_CHAT_ADDS_PER_PASS - budget
+        used
     }
 
     /// Each device and each chat is handled on its own: one that fails never
@@ -145,6 +185,7 @@ impl AppClient {
         &mut self,
         held: &[GroupId],
         budget: &mut usize,
+        more_owed: &mut bool,
         selection: &mut PrivateKeyPackageSelection,
     ) -> Result<(), AppError> {
         let Some(exchange) = self.device_group_exchange()? else {
@@ -170,7 +211,7 @@ impl AppClient {
         // Chats whose acceptance this scan recorded: no device is added to
         // them before that acceptance is sent, after the scan.
         let mut awaiting_acceptance = HashSet::new();
-        for device in new_devices {
+        for mut device in new_devices {
             match self.device_setting_ready(&exchange, &device.slot, |settings| {
                 settings.add_to_all_chats
             }) {
@@ -181,6 +222,17 @@ impl AppClient {
                     continue;
                 }
             }
+            // Unreadable stock names no key here: an Add takes that stock
+            // too, and reports the failure for this device.
+            device.stock_signature_keys = self
+                .prepared_private_key_packages(
+                    &device.slot,
+                    &exchange,
+                    unix_now_seconds(),
+                    selection,
+                )
+                .map(|stock| stock.leaf_signature_keys())
+                .unwrap_or_default();
             let mut owed = Vec::new();
             let mut expected = Vec::new();
             let mut stock_wanted = std::collections::BTreeMap::<u16, u32>::new();
@@ -215,7 +267,11 @@ impl AppClient {
                             }
                         }
                     }
-                    Ok(LinkMembership::Present) => expected.push(chat),
+                    Ok(LinkMembership::Present) => {
+                        self.link_chat_add_failed_until
+                            .remove(&(chat.clone(), device.slot));
+                        expected.push(chat);
+                    }
                     Ok(LinkMembership::Ineligible) => {}
                     Err(error) => {
                         complete = false;
@@ -224,6 +280,16 @@ impl AppClient {
                 }
             }
             let mut remaining = owed.len();
+            let now = unix_now_seconds();
+            let mut actionable_remaining = owed
+                .iter()
+                .filter(|chat| {
+                    !self
+                        .link_chat_add_failed_until
+                        .get(&((*chat).clone(), device.slot))
+                        .is_some_and(|&until| now < until)
+                })
+                .count();
             for (ciphersuite, count) in stock_wanted {
                 if let Err(error) =
                     self.want_private_key_packages_for_ciphersuite(&device.slot, ciphersuite, count)
@@ -234,6 +300,13 @@ impl AppClient {
             for chat in owed {
                 if *budget == 0 {
                     break;
+                }
+                if self
+                    .link_chat_add_failed_until
+                    .get(&(chat.clone(), device.slot))
+                    .is_some_and(|&until| now < until)
+                {
+                    continue;
                 }
                 // A sibling took this chat over by gap filling while this
                 // device was away: leave it the Add (mdk#3537).
@@ -296,18 +369,33 @@ impl AppClient {
                     .add_sibling_to_chat(&chat, &device.slot, candidate)
                     .await;
                 if let Err(error) = result {
+                    let retry_at =
+                        unix_now_seconds().saturating_add(LINK_CHAT_ADD_FAILURE_BACKOFF_SECS);
+                    self.link_chat_add_failed_until
+                        .insert((chat.clone(), device.slot), retry_at);
+                    actionable_remaining = actionable_remaining.saturating_sub(1);
                     first_error.get_or_insert(error);
-                } else if complete {
-                    // Spending stock or queuing the Add is not confirmation.
-                    match self.link_chat_membership(&exchange.roster, &device, &chat) {
-                        Ok(LinkMembership::Present) => remaining -= 1,
-                        Ok(_) => {}
-                        Err(error) => {
-                            complete = false;
-                            first_error.get_or_insert(error);
+                } else {
+                    self.link_chat_add_failed_until
+                        .remove(&(chat.clone(), device.slot));
+                    if complete {
+                        // Spending stock or queuing the Add is not confirmation.
+                        match self.link_chat_membership(&exchange.roster, &device, &chat) {
+                            Ok(LinkMembership::Present) => {
+                                remaining -= 1;
+                                actionable_remaining = actionable_remaining.saturating_sub(1);
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                complete = false;
+                                first_error.get_or_insert(error);
+                            }
                         }
                     }
                 }
+            }
+            if actionable_remaining > 0 {
+                *more_owed = true;
             }
             // A closed chat that already holds this device stayed behind for
             // no one; one at the account's leaf limit is expected instead.
@@ -333,22 +421,113 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Private KeyPackages for a new chat's founding Add (3.5d). The
-    /// old-chat opt-in never excludes a sibling from a newly created chat.
-    /// Missing stock is requested for a later use, never looked up in
-    /// public slots. Reads/admission finish before taking any KeyPackage;
-    /// once taken it is never put back, including after a failed creation.
-    pub(crate) fn founding_sibling_key_packages(
+    /// Creator ciphersuite candidates ordered from highest to lowest preference
+    /// (`foundation/key-packages.md#selection-and-lifecycle` step 3), intersected
+    /// with the suites advertised by every non-excluded linked own-account sibling
+    /// leaf in the trusted device group (`features/device-group.md#creating-a-chat`).
+    /// Classical suites only while push holds post-quantum groups back
+    /// ([`AppClient::post_quantum_push_hold`]) and a classical suite is configured.
+    pub(super) fn founding_candidate_ciphersuites(&mut self, relays: &[String]) -> Vec<u16> {
+        let mut preferred =
+            marmot_session::preferred_ciphersuite_ids(&self.runtime.supported_ciphersuite_ids());
+        let is_pq = marmot_session::is_post_quantum_ciphersuite_id;
+        if preferred.iter().any(|&suite| is_pq(suite))
+            && preferred.iter().any(|&suite| !is_pq(suite))
+            && let Some(reason) = self.post_quantum_push_hold()
+        {
+            preferred.retain(|&suite| !is_pq(suite));
+            tracing::info!(
+                target: "marmot_app::client::push_v2_readiness",
+                method = "founding_candidate_ciphersuites",
+                reason,
+                "a new group founds on a classical suite"
+            );
+        }
+        if preferred.len() <= 1
+            || !self.app.device_groups_enabled()
+            || !cgka_traits::app_components::valid_sibling_welcome_relays(relays)
+            || self.runtime.new_protocol_profile() != cgka_traits::group::ProtocolProfile::Current
+        {
+            return preferred;
+        }
+        let classical_fallback = if preferred.contains(&cgka_traits::DEFAULT_CIPHERSUITE_ID) {
+            vec![cgka_traits::DEFAULT_CIPHERSUITE_ID]
+        } else {
+            vec![preferred[0]]
+        };
+        if self.sync_device_tag_group().is_err() {
+            return classical_fallback;
+        }
+        let exchange = match self.device_group_exchange() {
+            Ok(Some(exchange)) => exchange,
+            Ok(None) => return preferred,
+            Err(_) => return classical_fallback,
+        };
+        let Ok(now_ms) = super::recovery::wall_now_ms() else {
+            return classical_fallback;
+        };
+        if self.runtime.device_tag_group() != Some(&exchange.group_id)
+            || !exchange.tagged
+            || match self.epoch_gap_holds_group(&exchange.group_id, now_ms) {
+                Ok(held) => held,
+                Err(_) => return classical_fallback,
+            }
+        {
+            return preferred;
+        }
+        let Ok(excluded) = self.excluded_sibling_slots(&exchange) else {
+            return classical_fallback;
+        };
+        let mut allowed = preferred.clone();
+        for slot in exchange.siblings() {
+            let entry = &exchange.roster.devices[&slot];
+            if excluded.contains(&slot)
+                || !matches!(
+                    entry.status,
+                    DeviceStatusV1::Active | DeviceStatusV1::Inactive
+                )
+                || !exchange.link_made(&slot)
+            {
+                continue;
+            }
+            match self.runtime.sibling_leaf_advertised_ciphersuites(
+                &exchange.group_id,
+                &exchange.roster,
+                &slot,
+            ) {
+                Ok(advertised) if !advertised.is_empty() => {
+                    allowed.retain(|suite_id| {
+                        *suite_id == cgka_traits::DEFAULT_CIPHERSUITE_ID
+                            || advertised.contains(suite_id)
+                    });
+                }
+                _ => {
+                    allowed.retain(|suite_id| *suite_id == cgka_traits::DEFAULT_CIPHERSUITE_ID);
+                }
+            }
+        }
+        if allowed.is_empty() {
+            classical_fallback
+        } else {
+            allowed
+        }
+    }
+
+    /// Private KeyPackages for a new chat's founding Add (3.5d) without
+    /// consuming stock yet. Call [`Self::consume_founding_sibling_key_packages`]
+    /// once the founding creation is about to proceed or has committed so an
+    /// aborted pre-commit creation leaves private stock intact (`#3516` PR 5).
+    pub(crate) fn preview_founding_sibling_key_packages(
         &mut self,
         request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: Option<u16>,
         optional_components: &[cgka_traits::app_components::AppComponentData],
         constructable: &cgka_traits::capabilities::GroupCapabilities,
         relays: &[String],
-    ) -> Vec<SiblingKeyPackage> {
-        // Finish optional reads before spending stock. Device-group hydration,
-        // quarantine or stock failures must not prevent an unrelated chat.
-        let selected = match self.select_founding_sibling_key_packages(
+    ) -> Vec<(SiblingKeyPackage, ReceivedPrivateKeyPackage)> {
+        match self.select_founding_sibling_key_packages(
             request,
+            selected_ciphersuite,
             optional_components,
             constructable,
             relays,
@@ -361,9 +540,16 @@ impl AppClient {
                     error_kind = error.privacy_safe_kind(),
                     "new chat omits siblings whose eligibility could not be read"
                 );
-                return Vec::new();
+                Vec::new()
             }
-        };
+        }
+    }
+
+    /// Consume previously selected founding sibling private KeyPackages.
+    pub(crate) fn consume_founding_sibling_key_packages(
+        &mut self,
+        selected: Vec<(SiblingKeyPackage, ReceivedPrivateKeyPackage)>,
+    ) -> Vec<SiblingKeyPackage> {
         let mut taken_siblings = Vec::with_capacity(selected.len());
         for (sibling, candidate) in selected {
             match self.take_private_key_package_exact(&sibling.slot, &candidate) {
@@ -390,6 +576,56 @@ impl AppClient {
         taken_siblings
     }
 
+    /// Atomically claim every previously selected founding sibling private
+    /// KeyPackage before committing an external founding group (`Codex` Round 2 #2).
+    /// Fails closed in a single transaction (without committing the group or
+    /// partially consuming sibling stock) if any stock write fails or a
+    /// selected package is no longer held.
+    pub(crate) fn claim_founding_sibling_key_packages_strict(
+        &mut self,
+        selected: &[(SiblingKeyPackage, ReceivedPrivateKeyPackage)],
+    ) -> Result<(), AppError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_founding_sibling_claim) {
+            return Err(AppError::Storage(cgka_traits::StorageError::Backend(
+                "injected founding sibling stock claim failure".into(),
+            )));
+        }
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let mut mismatch_idx = None;
+        let mut candidates = Vec::with_capacity(selected.len());
+        for (idx, (sibling, candidate)) in selected.iter().enumerate() {
+            if candidate.issuer_slot_hex != hex::encode(sibling.slot) {
+                mismatch_idx = Some(idx);
+                break;
+            }
+            candidates.push(candidate);
+        }
+        let failed_idx = match mismatch_idx {
+            Some(idx) => Some(idx),
+            None => self
+                .app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .take_received_private_key_packages_exact_all(&candidates, unix_now_seconds())?,
+        };
+        if let Some(idx) = failed_idx {
+            let (sibling, candidate) = &selected[idx];
+            let ciphersuite =
+                marmot_session::private_key_package_ciphersuite_id(&candidate.key_package)
+                    .unwrap_or(cgka_traits::DEFAULT_CIPHERSUITE_ID);
+            self.want_founding_private_key_package(&sibling.slot, ciphersuite);
+            return Err(AppError::from(marmot_session::SessionError::from(
+                cgka_traits::EngineError::Backend(
+                    "founding sibling private key package no longer available before commit".into(),
+                ),
+            )));
+        }
+        Ok(())
+    }
+
     fn want_founding_private_key_package(&mut self, slot: &DeviceSlotId, ciphersuite: u16) {
         if let Err(error) = self.want_private_key_packages_for_ciphersuite(slot, ciphersuite, 1) {
             tracing::warn!(
@@ -404,6 +640,7 @@ impl AppClient {
     fn select_founding_sibling_key_packages(
         &mut self,
         request: &cgka_traits::engine::CreateGroupRequest,
+        selected_ciphersuite: Option<u16>,
         optional_components: &[cgka_traits::app_components::AppComponentData],
         constructable: &cgka_traits::capabilities::GroupCapabilities,
         relays: &[String],
@@ -431,10 +668,13 @@ impl AppClient {
             return Ok(Vec::new());
         }
         let excluded = self.excluded_sibling_slots(&exchange)?;
-        let requirements = self
-            .runtime
-            .create_key_package_requirements(request)
-            .map_err(marmot_session::SessionError::from)?;
+        let requirements = match selected_ciphersuite {
+            Some(ciphersuite) => self
+                .runtime
+                .create_key_package_requirements_for_ciphersuite(request, ciphersuite),
+            None => self.runtime.create_key_package_requirements(request),
+        }
+        .map_err(marmot_session::SessionError::from)?;
         let target_ciphersuite = u16::from(requirements.ciphersuite());
         // This is advisory selection only. The engine fixes its requirements
         // before adding these siblings and checks them again. Default
@@ -473,7 +713,7 @@ impl AppClient {
                 let key_package = Self::received_private_key_package(record);
                 // The metadata cache rejects only stable incompatibility.
                 // Lifetime and actual bytes are checked again before claim.
-                if requirements.validate(&key_package).is_err() {
+                if requirements.validate_private_sibling(&key_package).is_err() {
                     continue;
                 }
                 compatible = Some((SiblingKeyPackage { slot, key_package }, record.clone()));
@@ -587,6 +827,7 @@ impl AppClient {
                     expires_at,
                     link_ref: link.key_package_ref_hex,
                     tag_signature_key,
+                    stock_signature_keys: BTreeSet::new(),
                 })
             })
             .collect())
@@ -617,8 +858,8 @@ impl AppClient {
         })
     }
 
-    /// Whether `chat` already holds a leaf of `device`, by its tag or its tag
-    /// signature key.
+    /// Whether `chat` already holds a leaf of `device`, by its tag, its tag
+    /// signature key, or its signature key in another suite.
     fn chat_holds_device(
         &self,
         roster: &DeviceRosterV1,
@@ -630,7 +871,9 @@ impl AppClient {
             .own_account_leaf_claims(chat, roster)?
             .into_iter()
             .any(|(key, claim)| {
-                claim == DeviceTagClaim::Device(device.slot) || key == device.tag_signature_key
+                claim == DeviceTagClaim::Device(device.slot)
+                    || key == device.tag_signature_key
+                    || device.stock_signature_keys.contains(&key)
             }))
     }
 

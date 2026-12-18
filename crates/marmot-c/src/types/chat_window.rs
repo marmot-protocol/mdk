@@ -1,5 +1,5 @@
 //! Additive native screen DTOs; every returned snapshot owns its nested allocations.
-use crate::macros::{c_enum, c_mirror};
+use crate::macros::{CEnum, c_enum, c_mirror};
 use crate::memory::{CFree, free_c_string, owned_c_string};
 use crate::types::presentation::MarmotPresentedChatRow;
 use marmot_uniffi::conversions::*;

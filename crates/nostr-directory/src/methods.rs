@@ -626,6 +626,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 primary_complete: outcome.complete,
                 discovery: &discovery_relays,
                 requirements: None,
+                allowed_ciphersuites: None,
                 fence: None,
                 cached_target,
                 wanted: 1,
@@ -898,6 +899,35 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         own_slot: Option<&str>,
         own_secondary_slots: &[String],
     ) -> Result<AccountKeyPackageSlots, DirectoryError> {
+        self.read_account_key_package_slots_inner(
+            account_id_hex,
+            source_relays,
+            own_slot,
+            own_secondary_slots,
+        )
+        .await
+        .map(|(slots, _)| slots)
+    }
+
+    /// [`Self::read_account_key_package_slots`] also returning the raw
+    /// fetched kind-30443 and kind-5 records so callers such as device pairing
+    /// can classify unsupported-ciphersuite requests immediately.
+    pub async fn read_account_key_package_slots_with_records(
+        &self,
+        account_id_hex: &str,
+        source_relays: &[TransportEndpoint],
+    ) -> Result<(AccountKeyPackageSlots, Vec<RelayEventRecord>), DirectoryError> {
+        self.read_account_key_package_slots_inner(account_id_hex, source_relays, None, &[])
+            .await
+    }
+
+    async fn read_account_key_package_slots_inner(
+        &self,
+        account_id_hex: &str,
+        source_relays: &[TransportEndpoint],
+        own_slot: Option<&str>,
+        own_secondary_slots: &[String],
+    ) -> Result<(AccountKeyPackageSlots, Vec<RelayEventRecord>), DirectoryError> {
         let account = PublicKey::parse(account_id_hex)
             .map_err(|_| DirectoryError::InvalidPublicKey)?
             .to_hex();
@@ -927,7 +957,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .map_err(|e| DirectoryError::RelayDirectory(format!("fetch key packages: {e}")))?;
         self.journal_key_package_records(&account, &outcome.records)
             .await?;
-        Ok(account_key_package_slots_from_records_with_secondary(
+        let slots = account_key_package_slots_from_records_with_secondary(
             &account,
             &outcome.records,
             outcome.complete,
@@ -935,7 +965,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.directory_freshness(),
             own_slot,
             own_secondary_slots,
-        ))
+        );
+        Ok((slots, outcome.records))
     }
 
     /// KeyPackage slot ids persisted for `account_id_hex` in the shared
@@ -1104,6 +1135,103 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         self.refresh_directory_profiles(&[account_id_hex.to_owned()], &source_relays)
             .await?;
         Ok(())
+    }
+
+    /// Fetch and cache Nostr kind:0 profiles for up to
+    /// [`MAX_CACHED_IDENTITY_PAGE_SIZE`] account IDs in one batched relay lookup
+    /// using MDK-selected relays for `account_id_hex` (configured
+    /// directory/default relays plus `account_id_hex`'s cached safe NIP-65
+    /// write relays).
+    ///
+    /// Found profiles are persisted when newer; IDs with no profile returned
+    /// are not added to `directory_users`. Returns one cached identity
+    /// projection row per input in order (duplicates preserved; invalid IDs
+    /// become rows with `account_id_hex = None`).
+    pub async fn refresh_profiles_for_account_ids(
+        &self,
+        account_id_hex: &str,
+        account_id_hexes: &[String],
+    ) -> Result<Vec<CachedIdentityProjection>, DirectoryError> {
+        const MAX_TRUSTED_RELAYS_PER_BATCH: usize = 16;
+
+        if account_id_hexes.len() > MAX_CACHED_IDENTITY_PAGE_SIZE {
+            return Err(DirectoryError::InvalidCachedIdentityPage(format!(
+                "requested {} accounts; maximum page size is {MAX_CACHED_IDENTITY_PAGE_SIZE}",
+                account_id_hexes.len()
+            )));
+        }
+        let requester_id = parse_account_id_hex(account_id_hex)?;
+        if account_id_hexes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut valid_ids = account_id_hexes
+            .iter()
+            .filter_map(|id| parse_account_id_hex(id).ok())
+            .collect::<Vec<_>>();
+        valid_ids.sort();
+        valid_ids.dedup();
+        if !valid_ids.is_empty() {
+            let directory = self.clone();
+            let account_relays = blocking_directory_task(move || {
+                let caches = directory.resources.current_caches()?;
+                let shared_storage = directory.resources.shared_storage()?;
+                let local_accounts = directory.local_accounts_by_id()?;
+                Ok(directory
+                    .directory_entry_for_account_id_with_handles(
+                        &requester_id,
+                        &caches,
+                        &shared_storage,
+                        &local_accounts,
+                    )?
+                    .map(|entry| entry.relay_lists.nip65.relays)
+                    .unwrap_or_default())
+            })
+            .await?;
+
+            let mut source_relays: Vec<TransportEndpoint> = Vec::new();
+            let push_unique = |relays: &mut Vec<TransportEndpoint>, endpoint: TransportEndpoint| {
+                if !relays
+                    .iter()
+                    .any(|existing| transport_nostr::same_relay(&existing.0, &endpoint.0))
+                {
+                    relays.push(endpoint);
+                }
+            };
+            for endpoint in self.directory_source_relays(&[]) {
+                push_unique(&mut source_relays, endpoint);
+            }
+            for endpoint in self.relay_plane.retain_safe_discovered_endpoints(
+                account_relays.into_iter().map(TransportEndpoint).collect(),
+                "profile refresh",
+            ) {
+                push_unique(&mut source_relays, endpoint);
+            }
+            source_relays.truncate(MAX_TRUSTED_RELAYS_PER_BATCH);
+
+            if !source_relays.is_empty() {
+                let records = self
+                    .fetch_events_for_account_ids(&valid_ids, KIND_NOSTR_METADATA, &source_relays)
+                    .await?;
+                let profiles =
+                    latest_fresh_profiles_from_records(records, self.directory_freshness()).value;
+                if !profiles.is_empty() {
+                    let directory = self.clone();
+                    blocking_directory_task(move || {
+                        for (account_id, profile) in &profiles {
+                            directory.remember_directory_profile_if_newer(account_id, profile)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                }
+            }
+        }
+        let directory = self.clone();
+        let requested = account_id_hexes.to_vec();
+        blocking_directory_task(move || {
+            directory.cached_identity_projections_for_account_ids(&requested)
+        })
+        .await
     }
 
     pub fn directory_entries(&self) -> Result<Vec<UserDirectoryRecord>, DirectoryError> {

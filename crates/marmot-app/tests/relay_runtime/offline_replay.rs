@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 use std::sync::Mutex as StdMutex;
 
 use futures::{SinkExt, StreamExt};
-use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions};
+use nostr_memory::MemoryDatabase;
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 use tokio_tungstenite::{accept_async, connect_async, tungstenite::Message};
 
 #[derive(Default)]
@@ -36,18 +37,15 @@ impl OfflineReplayRelay {
     /// clamp. Without one, as some relays and White Noise Android's recovery
     /// qualification fixture do, MDK reads its caps as unknown.
     async fn start(information: bool) -> Self {
-        let upstream = LocalRelay::new(
-            RelayBuilder::default()
-                .database(MemoryDatabase::with_opts(MemoryDatabaseOptions {
-                    events: true,
-                    max_events: Some(8_192),
-                }))
-                .default_filter_limit(100_000)
-                .rate_limit(nostr_relay_builder::builder::RateLimit {
-                    notes_per_minute: 10_000,
-                    ..Default::default()
-                }),
-        );
+        let upstream = LocalRelay::builder()
+            .database(MemoryDatabase::bounded(NonZeroUsize::new(8_192).unwrap()))
+            .max_filter_limit(100_000)
+            .max_event_size(2 * 1024 * 1024)
+            .rate_limit(nostr_sdk::local_relay::RateLimit {
+                notes_per_minute: 10_000,
+                ..Default::default()
+            })
+            .build();
         upstream.run().await.unwrap();
         let upstream_url = upstream.url().await.to_string();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -191,11 +189,22 @@ impl Drop for OfflineReplayRelay {
     }
 }
 
+/// The relay takes events as large as the operated relays do: its NIP-11
+/// document names no event size, and a Welcome into the six-sender group's
+/// seven post-quantum leaves (#3973) outgrows the size an unknown relay is
+/// trusted with, while this fixture serves no ratchet tree by reference.
 fn replay_app(root: &Path, url: &str, policy: marmot_app::CursorPersistence) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         root,
         url.to_owned(),
         MarmotAppConfig::white_noise()
+            .with_deployment(marmot_app::MarmotDeployment {
+                relay_event_limits: vec![marmot_app::RelayEventLimit {
+                    relay: url.to_owned(),
+                    max_event_bytes: 2 * 1024 * 1024,
+                }],
+                ..marmot_app::MarmotDeployment::white_noise()
+            })
             .with_allow_loopback_relay_endpoints(true)
             .with_cursor_persistence(policy),
     )

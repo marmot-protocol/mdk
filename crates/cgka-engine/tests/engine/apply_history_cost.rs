@@ -17,8 +17,10 @@
 //! below the retained-anchor rewind horizon, the common case for a long-lived
 //! group.
 
-// Tests read stored records directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::{Engine, EngineBuilder};

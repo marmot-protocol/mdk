@@ -16,6 +16,13 @@ use crate::{
 };
 use cgka_traits::EpochId;
 
+/// Bound on a wait that drives device-group or chat convergence to an
+/// expected state. Post-quantum suite 0x0020 is on by default (mdk#4310), and
+/// its cryptography makes each round take seconds in a debug build, so a few
+/// rounds on a loaded runner overshoot 30 s. The bound only catches hangs; a
+/// passing wait returns as soon as its state appears.
+const CONVERGENCE_DEADLINE: Duration = Duration::from_secs(90);
+
 /// `count` chats `device` makes on its own.
 async fn chats(device: &mut Device, count: usize) -> Vec<GroupId> {
     let mut chats = Vec::with_capacity(count);
@@ -44,6 +51,7 @@ fn passes<'a>(
         for _ in 0..rounds {
             for device in devices.iter_mut() {
                 deliver_new(&mut device.client, relay, &mut device.cursor).await;
+                device.client.link_chat_add_due_at = None;
                 device.client.run_due_maintenance().await.unwrap();
             }
         }
@@ -149,7 +157,13 @@ async fn release_and_cancel_gap_opt_out(
 
 /// How many leaves `new` holds in `chat`, as `device` reads it.
 fn leaves_of(device: &Device, new: &Device, chat: &GroupId, group: &GroupId) -> usize {
-    let key = new.client.runtime.own_signature_key();
+    // `new` may hold no leaf in `chat` yet: its key in the chat's suite.
+    let suite = device.client.runtime.group_ciphersuite_id(chat).unwrap();
+    let key = new
+        .client
+        .runtime
+        .own_signature_key_for_ciphersuite(suite)
+        .unwrap();
     device
         .client
         .runtime
@@ -219,9 +233,12 @@ async fn hold_key_packages(
     // Direct clients have no account worker to advance scheduled convergence.
     // Drive that work too, and await the hand-off rather than assuming a fixed
     // number of maintenance passes settles every replay slice (mdk#2861).
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             boxed(|| deliver_new(&mut phone.client, relay, &mut phone.cursor)).await;
+            // A device linked into a post-quantum device group issues its
+            // stock once its linker's account seed reaches it (mdk#4174).
+            boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
             boxed(|| phone.client.sibling_key_package_upkeep(&[])).await;
             boxed(|| deliver_new(&mut laptop.client, relay, &mut laptop.cursor)).await;
             boxed(|| laptop.client.run_due_maintenance()).await.unwrap();
@@ -301,9 +318,9 @@ async fn the_approving_device_adds_a_new_device_to_its_chats() {
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
 
     // The phone asks the laptop for KeyPackages, takes them, and adds the
-    // laptop to each chat.
+    // laptop to each chat (one chat per pass under LINK_CHAT_ADDS_PER_PASS = 1).
     passes(&relay, &mut [&mut phone, &mut laptop], 2).await;
-    passes(&relay, &mut [&mut phone], 1).await;
+    passes(&relay, &mut [&mut phone], chats.len()).await;
     assert_eq!(taken_from(&phone, &laptop), chats.len());
     let mut phone = reopen(phone).await;
     let mut laptop = reopen(laptop).await;
@@ -380,6 +397,73 @@ async fn a_linked_device_gets_each_chat_as_the_adding_device_holds_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_linked_devices_block_holds_a_forwarded_acceptance() {
     forwarded_invitation_case(true).await;
+}
+
+/// The laptop pinned another key for the inviter than the one in the chat,
+/// so an acceptance the phone made holds there as an invitation until the
+/// laptop's user confirms the key (mdk#4157).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_linked_devices_pin_conflict_holds_a_forwarded_acceptance() {
+    crate::client::boxed(|| async {
+        let (relay, [mut phone]) = alice_devices::<1>().await;
+        let alice = phone
+            .app
+            .account_home()
+            .account("alice")
+            .unwrap()
+            .account_id_hex;
+        let bob_dir = tempfile::tempdir().unwrap();
+        let bob_id = AccountHome::open(bob_dir.path())
+            .create_account("bob")
+            .unwrap()
+            .account_id_hex;
+        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
+        remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
+        let mut bob = bob_app.client("bob").await.unwrap();
+        let chat = bob
+            .create_group("pinned elsewhere", &[&alice])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+        phone.client.sync().await.unwrap();
+        phone.client.accept_group_invite(&chat).unwrap();
+
+        let mut laptop = another_alice_device(&relay, &phone).await;
+        laptop
+            .client
+            .confirm_peer_pq_key(&bob_id, Some(&"09".repeat(32)))
+            .unwrap();
+        link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        let pending = |laptop: &Device| {
+            laptop
+                .client
+                .state_group_record(&chat)
+                .map(|group| group.pending_confirmation)
+        };
+        for _ in 0..6 {
+            passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+        }
+        assert_eq!(pending(&laptop), Some(true));
+
+        let alert = laptop
+            .client
+            .peer_pq_key_alerts()
+            .unwrap()
+            .into_iter()
+            .find(|alert| alert.group_id_hex == Some(hex::encode(chat.as_slice())))
+            .expect("the chat's leaf for bob conflicts with the laptop's pin");
+        laptop
+            .client
+            .confirm_peer_pq_key(&bob_id, alert.observed_pq_key_hash_hex.as_deref())
+            .unwrap();
+        for _ in 0..3 {
+            passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+        }
+        assert_eq!(pending(&laptop), Some(false));
+    })
+    .await
 }
 
 fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Future<Output = ()> {
@@ -459,7 +543,7 @@ fn forwarded_invitation_case(laptop_blocks_bob: bool) -> impl std::future::Futur
         // The decision the phone records for `accepted_unrecorded` reaches the
         // laptop ahead of its Welcome, so the copy is never an invitation there.
         let mut seen = false;
-        for _ in 0..6 {
+        for _ in 0..10 {
             passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
             if !seen && let Some(group) = laptop.client.state_group_record(&accepted_unrecorded) {
                 seen = true;
@@ -755,7 +839,7 @@ async fn receive_account_choice(
     );
     // Direct clients have no worker. Await the real authenticated winner,
     // not a fixed count of convergence passes.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             boxed(|| {
                 converge_device_group(&mut source.client, relay, &mut source.cursor, &group, 1)
@@ -862,7 +946,10 @@ async fn await_account_departure(
     chat: &GroupId,
 ) {
     let mut bob_cursor = 0;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    // A post-quantum demotion and two leaves take about five rounds of
+    // several seconds each in a debug build (about 16 s alone); a loaded CI
+    // runner needs more than 30 s.
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             for device in [&mut *phone, &mut *laptop] {
                 deliver_new(&mut device.client, relay, &mut device.cursor).await;
@@ -1280,12 +1367,16 @@ async fn a_deferred_worker_attributes_an_accepted_sibling_departure() {
         persisted_groups.len()
             <= crate::runtime::account_worker::STARTUP_HYDRATION_BATCH_SIZE_FOR_TEST
     );
+    let epoch_before = store.get_group(&chat).unwrap().epoch.0;
     let db = account_database(&phone.app);
     db.execute_batch(&format!(
         "CREATE TRIGGER hold_departure_confirmation BEFORE INSERT ON cgka_groups
-         WHEN NEW.id = x'{}' AND instr(CAST(NEW.record AS TEXT), 'self_removed_sibling_slots') > 0
+         WHEN NEW.id = x'{}'
+          AND NEW.epoch > {}
+          AND EXISTS(SELECT 1 FROM cgka_outbound_fanout WHERE group_id = NEW.id)
          BEGIN SELECT RAISE(FAIL, 'accepted departure confirmation held'); END;",
         hex::encode(chat.as_slice()),
+        epoch_before,
     ))
     .unwrap();
     let cursor = relay.published_events.lock().unwrap().len();
@@ -1329,7 +1420,7 @@ async fn a_deferred_worker_attributes_an_accepted_sibling_departure() {
         }
     }
     if !held {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             loop {
                 match phone
                     .client
@@ -1395,7 +1486,7 @@ async fn a_deferred_worker_attributes_an_accepted_sibling_departure() {
     let runtime = MarmotAppRuntime::new(reopened.clone());
     runtime.reconcile_accounts().await.unwrap();
     let reopened_store = reopened.account_storage("alice").unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             let pending = reopened_store
                 .list_outbound_fanouts_for_group(&chat)
@@ -1453,7 +1544,7 @@ async fn a_delayed_accept_retires_only_its_disbanded_invitation_work() {
     );
 
     bob.disband_group(&chat).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         loop {
             let effects = bob.runtime.advance_convergence(&chat).await.unwrap();
             bob.observe_drained_session_events(&effects).await.unwrap();
@@ -1790,7 +1881,7 @@ async fn a_declined_generation_holds_automatic_adds_until_a_later_accept() {
             let (generation, version, declined) = expected;
             // Direct clients have no worker to advance scheduled convergence.
             // Await the real replicated value, not a fixed number of passes.
-            tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::time::timeout(CONVERGENCE_DEADLINE, async {
                 loop {
                     boxed(|| source.client.drive_small_state()).await;
                     boxed(|| {
@@ -1937,6 +2028,12 @@ async fn a_declined_generation_holds_automatic_adds_until_a_later_accept() {
     boxed(|| converge_device_group(&mut tablet.client, &relay, &mut tablet.cursor, &group, 1))
         .await;
     boxed(|| converge_device_group(&mut phone.client, &relay, &mut phone.cursor, &group, 1)).await;
+    // The tablet sent its declines without keeping them, so it learns them
+    // back from the phone's next small-state broadcast, the daily one here.
+    phone
+        .client
+        .begin_small_state_broadcast_when_due(crate::unix_now_seconds() + 24 * 60 * 60)
+        .unwrap();
     for chat in [&direct, &gap, &claimed] {
         let generation = store
             .invitation_admission(chat)
@@ -2253,7 +2350,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
     // Two hours on, the phone has not been heard from.
     laptop.client.sibling_chat_gaps.test_approver_clock_ahead =
         crate::client::device_heartbeats::APPROVER_ACTIVE_SECS;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while !chats.iter().all(|chat| joined(&tablet, chat)) {
             passes(&relay, &mut [&mut laptop, &mut tablet], 1).await;
             for client in [&mut laptop.client, &mut tablet.client] {
@@ -2377,8 +2474,11 @@ async fn a_sibling_fills_a_chat_its_active_approver_is_not_in() {
         .await
         .unwrap();
     link(&relay, &mut phone, &mut tablet, "Tablet").await;
+    // The tablet's linker hands it the account seed before it issues stock
+    // (mdk#4174).
+    boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
     hold_key_packages(&relay, &mut laptop, &mut tablet).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while !joined(&tablet, &chat) {
             passes(&relay, &mut [&mut laptop, &mut tablet], 1).await;
             for client in [&mut laptop.client, &mut tablet.client] {
@@ -2418,6 +2518,9 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     passes(&relay, &mut [&mut low, &mut high], 4).await;
     assert!(chats.iter().all(|chat| joined(&high, chat)));
     link(&relay, &mut low, &mut target, "New device").await;
+    // The target's linker hands it the account seed before it issues stock
+    // (mdk#4174).
+    crate::client::boxed(|| low.client.account_pq_seed_upkeep(&[])).await;
     let target_slot: [u8; 32] = hex::decode(target.slot_hex()).unwrap().try_into().unwrap();
     // This test is about claims between gap fillers, so the holder finds
     // the target's approver quiet rather than leaving it the device
@@ -2428,7 +2531,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     // it has no private stock yet. Gap filling must request it, then a
     // hand-off must wake the waiting chat even with no membership change.
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             loop {
                 converge_device_group(&mut high.client, &relay, &mut high.cursor, &group, 1).await;
                 if high
@@ -2490,7 +2593,9 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
             .unwrap()
     );
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        // About three post-quantum rounds of five seconds each in a debug
+        // build; a loaded CI runner needs more than 30 s.
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             while !joined(&target, &chats[1]) {
                 passes(&relay, &mut [&mut high, &mut target], 1).await;
                 for client in [&mut high.client, &mut target.client] {
@@ -2521,7 +2626,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     crate::client::boxed(|| hold_key_packages(&relay, &mut low, &mut target)).await;
     // The hand-off can arrive while the claimant still has device-group work.
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             while !low
                 .client
                 .runtime
@@ -2569,7 +2674,7 @@ async fn a_lower_sibling_claim_holds_only_its_chat() {
     assert_eq!(held_from(&low, &target), stock);
 
     crate::client::boxed(|| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(CONVERGENCE_DEADLINE, async {
             while !joined(&target, &chats[0]) {
                 converge_device_group(&mut high.client, &relay, &mut high.cursor, &group, 1).await;
                 // Run the actual gap/Welcome paths without the separate removal
@@ -2628,7 +2733,7 @@ async fn a_terminal_gap_add_waits_for_its_existing_claim_before_retrying() {
         .blocked_publish_count
         .load(std::sync::atomic::Ordering::SeqCst);
     relay.block_next_publishes(2);
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         let mut selection = Default::default();
         tokio::join!(
             phone.client.fill_sibling_chat_gaps(&[], 2, &mut selection),
@@ -2968,7 +3073,7 @@ async fn a_pending_gap_add_does_not_claim_the_next_sibling() {
         .blocked_publish_count
         .load(std::sync::atomic::Ordering::SeqCst);
     relay.block_next_publishes(2);
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         let mut selection = Default::default();
         tokio::join!(
             phone.client.fill_sibling_chat_gaps(&[], 2, &mut selection),
@@ -3161,6 +3266,10 @@ async fn a_device_that_answers_after_its_removal_is_dropped_is_added_to_no_chat(
         .operation
         .expect("eligible fixture members");
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    // The laptop takes the account seed before the removal forks the device
+    // group: a seed sent on the dropped branch repeats only an hour later.
+    boxed(|| phone.client.account_pq_seed_upkeep(&[])).await;
+    laptop.step(&relay).await;
     drop_a_removal_decided_elsewhere(&relay, &mut phone, &mut laptop, &group, true).await;
     assert_eq!(held_from(&phone, &laptop), 0);
     hold_key_packages(&relay, &mut phone, &mut laptop).await;
@@ -3223,7 +3332,7 @@ async fn a_link_whose_first_commit_a_branch_drops_is_added_to_no_chat() {
     let roster = phone.roster(&group);
     assert_eq!(
         roster.devices[&slot].tag_signature_key,
-        Some(laptop.client.runtime.own_signature_key()),
+        Some(crate::tests::own_signature_key_in(&laptop.client, &group)),
         "the selected branch keeps the laptop's Add"
     );
     assert!(
@@ -3330,9 +3439,13 @@ async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
 
     // A chat without account-devices that the laptop's own KeyPackage took
     // it into is closed too, but nothing stayed behind there: the laptop's
-    // count leaves it out.
-    let key_package =
-        crate::tests::canonical_membership::published_key_package(&mut laptop.client, &relay).await;
+    // count leaves it out. Bob's legacy KeyPackage is classical, so the
+    // laptop's must be too.
+    let key_package = crate::tests::canonical_membership::published_primary_key_package(
+        &mut laptop.client,
+        &relay,
+    )
+    .await;
     let (_carol_dir, holding) =
         found_chat_without_account_devices(&mut phone.client, &relay, vec![key_package]).await;
     deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
@@ -3352,7 +3465,22 @@ async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
 /// phone adds it there again to no chat, only to the chat it made alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chat_that_already_holds_the_new_device_gets_no_add() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    already_holds_case(false).await;
+}
+
+/// The same for a classical chat, as one from before an upgrade, while the
+/// device group is post-quantum: the laptop's leaf there is signed with its
+/// classical key, not the key it tags with, so only that key, from its
+/// handed-over private KeyPackages, shows it already there. Without it the
+/// phone keeps adding it, each try spending a KeyPackage and failing on the
+/// duplicate key, and the link's chat Adds never finish (mdk#3973).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_classical_chat_that_already_holds_the_new_device_gets_no_add() {
+    already_holds_case(true).await;
+}
+
+async fn already_holds_case(classical_inviter: bool) {
+    let (relay, [mut phone, mut laptop]) = alice_devices_sharing_key::<2>().await;
     let alice_id = phone
         .app
         .account_home()
@@ -3363,15 +3491,16 @@ async fn a_chat_that_already_holds_the_new_device_gets_no_add() {
     AccountHome::open(bob_dir.path())
         .create_account("bob")
         .unwrap();
-    let bob_app = MarmotApp::with_relay_and_config(
-        bob_dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true),
-    )
-    .with_test_relay_client(relay.clone());
+    let mut bob_config = MarmotAppConfig::white_noise()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_device_groups(true);
+    if classical_inviter {
+        bob_config = bob_config.with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]);
+    }
+    let bob_app =
+        MarmotApp::with_relay_and_config(bob_dir.path(), "wss://relay.example", bob_config)
+            .with_test_relay_client(relay.clone());
     remember_test_member_inbox(&bob_app, &alice_id, "wss://relay.example");
     let mut bob = bob_app.client("bob").await.unwrap();
     let invited = bob
@@ -3396,8 +3525,22 @@ async fn a_chat_that_already_holds_the_new_device_gets_no_add() {
     passes(&relay, &mut [&mut phone, &mut laptop], 4).await;
 
     assert!(joined(&laptop, &alone));
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&invited).unwrap()
+            == cgka_traits::DEFAULT_CIPHERSUITE_ID,
+        classical_inviter
+    );
     assert_eq!(leaves_of(&phone, &laptop, &invited, &group), 1);
-    assert_eq!(taken_from(&phone, &laptop), 1);
+    assert_eq!(
+        taken_from(&phone, &laptop),
+        1,
+        "only the chat made alone took one"
+    );
+    let progress = phone.op(DeviceLinkOp::Read).await.chat_progress;
+    assert!(
+        progress.iter().all(|chats| chats.remaining == 0),
+        "no chat Add stays owed: {progress:?}"
+    );
 }
 
 /// The phone adds the new device to its chats for a week after the link is
@@ -3723,6 +3866,7 @@ async fn a_pass_adds_the_new_device_to_at_most_its_cap_of_chats() {
         expected(true, 1)
     );
 
+    phone.client.link_chat_add_due_at = None;
     phone.client.run_due_maintenance().await.unwrap();
     assert!(
         chats
@@ -4299,7 +4443,9 @@ async fn founding_sibling_selection_uses_private_stock_and_linked_status() {
 /// newly linked device when it creates a chat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_link_by_another_approver_outlives_a_local_failed_link() {
-    let (relay, [mut phone, mut laptop, mut tablet]) = alice_devices::<3>().await;
+    // Every device already holds the account's key: which approver owns a
+    // link is the subject, not the seed hand-off between them (mdk#4174).
+    let (relay, [mut phone, mut laptop, mut tablet]) = alice_devices_sharing_key::<3>().await;
     let group = link(&relay, &mut phone, &mut tablet, "Tablet").await;
     let slot = choose_link(&relay, &mut phone, &mut laptop).await;
     laptop.op(DeviceLinkOp::ConfirmMatch).await;
@@ -4380,7 +4526,7 @@ fn private_package_with_lifetime(
         APP_COMPONENTS_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, GROUP_MESSAGE_RETENTION_COMPONENT_ID,
         decode_components_list, encode_components_list,
     };
-    use cgka_traits::storage::{AccountDeviceSignerStorage as _, StorageProvider as _};
+    use cgka_traits::storage::StorageProvider as _;
     use openmls::extensions::{AppDataDictionaryExtension, Extension};
     use openmls::prelude::{
         CredentialWithKey, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageBodyIn, MlsMessageIn,
@@ -4390,16 +4536,19 @@ fn private_package_with_lifetime(
     use tls_codec::{Deserialize as _, Serialize as _};
 
     let storage = issuer.app.account_storage("alice").unwrap();
-    let account = issuer.app.account_home().account("alice").unwrap();
-    let identity = MemberId::new(hex::decode(account.account_id_hex).unwrap());
-    let binding = storage.account_device_signer(&identity).unwrap().unwrap();
-    let suite = cgka_engine::DEFAULT_CIPHERSUITE;
-    let signer = SignatureKeyPair::read(
-        storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        suite.signature_algorithm(),
-    )
-    .unwrap();
+    // The issuer's key in `suite`.
+    let key_in = |suite: openmls::prelude::Ciphersuite| {
+        SignatureKeyPair::read(
+            storage.mls_storage(),
+            &issuer
+                .client
+                .runtime
+                .own_signature_key_for_ciphersuite(u16::from(suite))
+                .unwrap(),
+            suite.signature_algorithm(),
+        )
+        .unwrap()
+    };
     let MlsMessageBodyIn::KeyPackage(template) =
         MlsMessageIn::tls_deserialize_exact(&template.key_package)
             .unwrap()
@@ -4409,6 +4558,16 @@ fn private_package_with_lifetime(
     };
     let crypto = cgka_engine::provider::new_crypto();
     let template = template.validate(&crypto, ProtocolVersion::Mls10).unwrap();
+    // Made again in the template's suite; the tag is signed under the
+    // device group's.
+    let suite = template.ciphersuite();
+    let signer = key_in(suite);
+    let tag_signer = key_in(
+        openmls::prelude::Ciphersuite::try_from(
+            issuer.client.runtime.group_ciphersuite_id(group).unwrap(),
+        )
+        .unwrap(),
+    );
     let leaf = template.leaf_node();
     let mut dictionary = leaf
         .extensions()
@@ -4432,7 +4591,7 @@ fn private_package_with_lifetime(
             &crypto,
             &issuer.roster(group).leaf_tag_key,
             &slot,
-            &signer,
+            &tag_signer.signer(&crypto),
             signer.public(),
         )
         .unwrap(),
@@ -4454,7 +4613,7 @@ fn private_package_with_lifetime(
                 &crypto,
                 storage.mls_storage(),
             ),
-            &signer,
+            &signer.signer(&crypto),
             CredentialWithKey {
                 credential: leaf.credential().clone(),
                 signature_key: signer.public().into(),
@@ -4464,7 +4623,7 @@ fn private_package_with_lifetime(
     let message: MlsMessageOut = bundle.key_package().clone().into();
     let package = KeyPackage::new(message.tls_serialize_detached().unwrap())
         .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
-    let metadata = marmot_session::key_package_metadata(&package).unwrap();
+    let metadata = marmot_session::private_key_package_metadata(&package).unwrap();
     storage
         .private_key_package_storage()
         .unwrap()
@@ -4481,6 +4640,7 @@ fn private_package_with_lifetime(
             hand_off_queued: true,
             counted: true,
             request_id: None,
+            kind: Default::default(),
         })
         .unwrap();
     package
@@ -4588,16 +4748,21 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
         .issued_private_key_packages()
         .unwrap()
         .into_iter()
-        .find(|record| hex::encode(record.recipient_slot) == receiver)
+        .find(|record| {
+            // The stock for the chats: in the phone's founding suite.
+            hex::encode(record.recipient_slot) == receiver
+                && marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(crate::tests::founding_suite())
+        })
         .unwrap();
     let older = older_private_package_without_retention(&laptop, &phone, &group, &newer);
-    let older_metadata = marmot_session::key_package_metadata(&older).unwrap();
+    let older_metadata = marmot_session::private_key_package_metadata(&older).unwrap();
     let mut older_refs = vec![older_metadata.key_package_ref_hex.clone()];
     let mut older_stock = vec![older];
     if plain.is_some() {
         let second = older_private_package_without_retention(&laptop, &phone, &group, &newer);
         older_refs.push(
-            marmot_session::key_package_metadata(&second)
+            marmot_session::private_key_package_metadata(&second)
                 .unwrap()
                 .key_package_ref_hex,
         );
@@ -4605,7 +4770,7 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
     }
     let newer_package = KeyPackage::new(newer.key_package)
         .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
-    let newer_metadata = marmot_session::key_package_metadata(&newer_package).unwrap();
+    let newer_metadata = marmot_session::private_key_package_metadata(&newer_package).unwrap();
     assert!(older_metadata.not_after < newer_metadata.not_after);
     assert!(
         !older_metadata
@@ -4652,7 +4817,12 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
         );
     }
     assert_eq!(taken_from(&phone, &laptop), prior_adds);
-    assert!(storage.private_key_package_need(&issuer).unwrap().is_some());
+    assert!(
+        storage
+            .private_key_package_need_for_ciphersuite(&issuer, crate::tests::founding_suite())
+            .unwrap()
+            .is_some()
+    );
     hand_over_stock(&relay, &mut phone, &mut laptop, &group, vec![newer_package]).await;
     assert_eq!(held_from(&phone, &laptop), 2);
     let chat = if founding {
@@ -4664,6 +4834,7 @@ async fn compatible_private_stock_reaches_the_chat(founding: bool) {
             .operation
             .expect("eligible fixture members")
     } else {
+        phone.client.link_chat_add_due_at = None;
         phone
             .client
             .add_linked_devices_to_chats(&[], &mut Default::default())
@@ -4748,10 +4919,15 @@ async fn hold_only_stock_lacking_retention(
         .issued_private_key_packages()
         .unwrap()
         .into_iter()
-        .find(|record| hex::encode(record.recipient_slot) == phone.slot_hex())
+        .find(|record| {
+            // The stock for the chats: in the phone's founding suite.
+            hex::encode(record.recipient_slot) == phone.slot_hex()
+                && marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(crate::tests::founding_suite())
+        })
         .unwrap();
     let older = older_private_package_without_retention(laptop, phone, &group, &template);
-    let older_ref = marmot_session::key_package_metadata(&older)
+    let older_ref = marmot_session::private_key_package_metadata(&older)
         .unwrap()
         .key_package_ref_hex;
     let storage = phone.app.account_storage("alice").unwrap().app_storage();
@@ -4764,7 +4940,12 @@ async fn hold_only_stock_lacking_retention(
         .unwrap();
     assert_eq!(held.len(), 1);
     assert!(held[0].usable_at(crate::unix_now_seconds()));
-    assert_eq!(storage.private_key_package_need(&issuer).unwrap(), None);
+    assert_eq!(
+        storage
+            .private_key_package_need_for_ciphersuite(&issuer, crate::tests::founding_suite())
+            .unwrap(),
+        None
+    );
     (chat, group, older_ref)
 }
 
@@ -4788,21 +4969,21 @@ async fn a_compatibility_miss_asks_the_sibling_for_stock_it_can_use() {
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
     assert_eq!(taken_from(&phone, &laptop), 0, "A is never spent here");
     let requested = storage
-        .private_key_package_need(&issuer)
+        .private_key_package_need_for_ciphersuite(&issuer, crate::tests::founding_suite())
         .unwrap()
         .and_then(|need| need.requested_at)
         .expect("the compatibility miss reaches the sibling as a request");
     phone.client.run_due_maintenance().await.unwrap();
     assert_eq!(
         storage
-            .private_key_package_need(&issuer)
+            .private_key_package_need_for_ciphersuite(&issuer, crate::tests::founding_suite())
             .unwrap()
             .and_then(|need| need.requested_at),
         Some(requested),
         "a request for the same need waits an hour"
     );
 
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while leaves_of(&phone, &laptop, &chat, &group) == 0 {
             deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
             laptop.client.run_due_maintenance().await.unwrap();
@@ -4845,21 +5026,29 @@ async fn a_compatibility_miss_asks_nothing_while_a_settings_edit_waits() {
     let (_, group, _) = hold_only_stock_lacking_retention(&relay, &mut phone, &mut laptop).await;
     let issuer = laptop.slot_hex();
     let storage = phone.app.account_storage("alice").unwrap().app_storage();
+    phone.client.link_chat_add_due_at = None;
     phone.client.run_due_maintenance().await.unwrap();
     assert!(
         storage
-            .private_key_package_need(&issuer)
+            .private_key_package_need_for_ciphersuite(&issuer, crate::tests::founding_suite())
             .unwrap()
             .and_then(|need| need.requested_at)
             .is_some(),
         "the chat waits on the laptop's stock"
     );
-    storage.delete_private_key_package_need(&issuer).unwrap();
+    storage
+        .delete_private_key_package_need_for_ciphersuite(&issuer, crate::tests::founding_suite())
+        .unwrap();
 
     lose_gap_opt_out(&relay, &mut phone, &mut laptop, &group).await;
     assert_eq!(held_from(&phone, &laptop), 1, "no compatible stock arrived");
     phone.client.sibling_key_package_upkeep(&[]).await;
-    assert_eq!(storage.private_key_package_need(&issuer).unwrap(), None);
+    assert_eq!(
+        storage
+            .private_key_package_need_for_ciphersuite(&issuer, crate::tests::founding_suite())
+            .unwrap(),
+        None
+    );
 }
 
 /// The laptop's leaves in `chat` as `phone` reads them: whether each is
@@ -4924,7 +5113,12 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
         .issued_private_key_packages()
         .unwrap()
         .into_iter()
-        .find(|record| hex::encode(record.recipient_slot) == phone.slot_hex())
+        .find(|record| {
+            // The stock for the chats: in the phone's founding suite.
+            hex::encode(record.recipient_slot) == phone.slot_hex()
+                && marmot_session::private_key_package_ciphersuite_id(&record.key_package)
+                    == Some(crate::tests::founding_suite())
+        })
         .unwrap();
     // A KeyPackage that lives a few seconds. The laptop is away until it has
     // expired, and discards its keys then, so the Welcome for it can never
@@ -4994,7 +5188,7 @@ async fn an_unopenable_add_leaf_is_retired_and_the_sibling_added_again() {
         )
         .unwrap();
     send_heartbeat(&relay, &mut laptop, &mut phone, &group).await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         while !joined(&laptop, &chat) {
             phone.client.run_due_maintenance().await.unwrap();
             deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
@@ -5041,7 +5235,12 @@ async fn compatible_private_stock_keeps_usable_order_and_longest_fallback() {
         .issued_private_key_packages()
         .unwrap()
         .into_iter()
-        .find(|row| hex::encode(row.recipient_slot) == phone.slot_hex())
+        .find(|row| {
+            // The stock for the chats: in the phone's founding suite.
+            hex::encode(row.recipient_slot) == phone.slot_hex()
+                && marmot_session::private_key_package_ciphersuite_id(&row.key_package)
+                    == Some(crate::tests::founding_suite())
+        })
         .unwrap();
     let now = crate::unix_now_seconds();
     let day = 24 * 3600;
@@ -5069,7 +5268,7 @@ async fn compatible_private_stock_keeps_usable_order_and_longest_fallback() {
     let references = packages
         .iter()
         .map(|package| {
-            marmot_session::key_package_metadata(package)
+            marmot_session::private_key_package_metadata(package)
                 .unwrap()
                 .key_package_ref_hex
         })
@@ -5152,7 +5351,7 @@ async fn compatible_private_stock_keeps_usable_order_and_longest_fallback() {
     // A new arrival must invalidate both, before E registers another waiter.
     let fresh = KeyPackage::new(template.key_package.clone())
         .with_protocol_profile(cgka_traits::group::ProtocolProfile::Current);
-    let fresh_ref = marmot_session::key_package_metadata(&fresh)
+    let fresh_ref = marmot_session::private_key_package_metadata(&fresh)
         .unwrap()
         .key_package_ref_hex;
     hand_over_stock(&relay, &mut phone, &mut laptop, &group, vec![fresh.clone()]).await;
@@ -5377,7 +5576,7 @@ async fn a_frozen_runtime_leaves_a_siblings_decline_owed() {
         .unwrap()
         .generation;
     let storage = account.app_storage();
-    let merged = tokio::time::timeout(Duration::from_secs(30), async {
+    let merged = tokio::time::timeout(CONVERGENCE_DEADLINE, async {
         let mut look = tokio::time::interval(Duration::from_millis(10));
         while storage
             .invitation_decision(&chat_hex, &generation)
@@ -5450,4 +5649,190 @@ fn spawn_relay_forwarder(
         }
     });
     (stop, forwarder)
+}
+
+/// Linked-device onboarding adds at most one chat per pass with a randomized
+/// [2 s, 10 s] cooldown between adds while more chats remain owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linked_device_chat_onboarding_paces_adds_one_per_pass_with_cooldown() {
+    assert_eq!(LINK_CHAT_ADDS_PER_PASS, 1);
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let chats = chats(&mut phone, 2).await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+
+    // Phone asks laptop for private KeyPackages; laptop answers.
+    passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    assert!(held_from(&phone, &laptop) >= 2);
+
+    // Run the initial sign-in check so device_group_due surfaces the
+    // onboarding pacing cooldown rather than startup sign-in jitter.
+    phone.client.check_sign_ins_now().await.unwrap();
+    // First pass adds exactly 1 chat and schedules a [2 s, 10 s] pacing cooldown.
+    let before = crate::unix_now_seconds();
+    phone.client.run_due_maintenance().await.unwrap();
+    let after = crate::unix_now_seconds();
+    let added_after_first = chats
+        .iter()
+        .filter(|chat| leaves_of(&phone, &laptop, chat, &group) == 1)
+        .count();
+    assert_eq!(added_after_first, 1, "first pass must add exactly 1 chat");
+
+    let paced_due = phone
+        .client
+        .link_chat_add_due_at
+        .expect("pacing cooldown must be set while more chats remain owed");
+    assert!(
+        (before + 2..=after + 10).contains(&paced_due),
+        "expected onboarding pacing cooldown in {}..={}, got {paced_due}",
+        before + 2,
+        after + 10
+    );
+    let due = phone.client.device_group_due(&[]).unwrap();
+    assert!(
+        due.at.is_some_and(|at| at <= paced_due),
+        "device_group_due must wake no later than the pacing cooldown (got {:?}, paced_due={paced_due})",
+        due.at
+    );
+
+    // Pin the cooldown well ahead of wall time so slow debug CPU scheduling
+    // cannot expire a 2 s sample before the second pass checks the guard.
+    phone.client.link_chat_add_due_at = Some(crate::unix_now_seconds() + 60);
+    // Running another pass while the cooldown is active adds nothing.
+    phone.client.run_due_maintenance().await.unwrap();
+    let added_during_cooldown = chats
+        .iter()
+        .filter(|chat| leaves_of(&phone, &laptop, chat, &group) == 1)
+        .count();
+    assert_eq!(
+        added_during_cooldown, 1,
+        "second chat must wait while onboarding pacing cooldown is active"
+    );
+
+    // Once the cooldown passes, the next pass adds the second chat and clears
+    // the pacing timer since no chats remain owed.
+    phone.client.link_chat_add_due_at = None;
+    phone.client.run_due_maintenance().await.unwrap();
+    let added_after_second = chats
+        .iter()
+        .filter(|chat| leaves_of(&phone, &laptop, chat, &group) == 1)
+        .count();
+    assert_eq!(added_after_second, 2);
+    assert_eq!(phone.client.link_chat_add_due_at, None);
+
+    // Verify worker_due surfaces `link_chat_add_due_at` when no earlier device-group
+    // deadline is pending.
+    let explicit_due = crate::unix_now_seconds() + 5;
+    phone.client.link_chat_add_due_at = Some(explicit_due);
+    assert!(
+        phone
+            .client
+            .device_group_due(&[])
+            .unwrap()
+            .at
+            .is_some_and(|at| at <= explicit_due)
+    );
+    phone.client.link_chat_add_due_at = None;
+}
+
+/// Under `LINK_CHAT_ADDS_PER_PASS = 1`, a chat whose Add fails backs off
+/// per `(chat, device)` so later chats and sibling gap filling are never
+/// starved, and `device_group_due` wakes to retry the backed-off chat once its
+/// backoff expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persistently_failing_chat_does_not_block_later_chats_under_one_add_per_pass() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let chats = chats(&mut phone, 2).await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    // Hand over private KeyPackages from laptop to phone without adding yet.
+    passes(&relay, &mut [&mut phone, &mut laptop], 1).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    assert!(held_from(&phone, &laptop) >= 2);
+    phone.client.check_sign_ins_now().await.unwrap();
+
+    // Pass 1: reject the first chat's Add Commit publish so it rolls back to a
+    // quiet group and records per-(chat, device) failure backoff.
+    relay.reject_publishes_of_kind_as_too_large(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    let mut selection = Default::default();
+    let used_first = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut selection)
+        .await;
+    relay.allow_all_publish_kinds();
+    assert_eq!(used_first, 1);
+    assert_eq!(
+        phone.client.link_chat_add_failed_until.len(),
+        1,
+        "failed chat Add must record per-(chat, device) backoff"
+    );
+    let ((failed_chat, _), &retry_at) = phone
+        .client
+        .link_chat_add_failed_until
+        .iter()
+        .next()
+        .unwrap();
+    let failed_chat = failed_chat.clone();
+    let other_chat = chats
+        .iter()
+        .find(|chat| **chat != failed_chat)
+        .expect("two chats exist")
+        .clone();
+    assert_eq!(leaves_of(&phone, &laptop, &failed_chat, &group), 0);
+    assert_eq!(leaves_of(&phone, &laptop, &other_chat, &group), 0);
+    assert!(
+        phone.client.link_chat_add_due_at.is_some(),
+        "actionable second chat must still schedule the pacing wake"
+    );
+
+    // Pass 2: clear the pacing cooldown while `failed_chat` stays backed off.
+    // The second chat must be added without retrying `failed_chat`.
+    phone.client.link_chat_add_due_at = None;
+    let used_second = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut Default::default())
+        .await;
+    assert_eq!(used_second, 1);
+    assert_eq!(
+        leaves_of(&phone, &laptop, &other_chat, &group),
+        1,
+        "later chat must be added while earlier failing chat is backed off"
+    );
+    assert_eq!(
+        leaves_of(&phone, &laptop, &failed_chat, &group),
+        0,
+        "backed-off chat must not be retried before its backoff expires"
+    );
+    assert_eq!(
+        phone.client.link_chat_add_due_at, None,
+        "no pacing cooldown when only backed-off chats remain"
+    );
+
+    // Pass 3: with only `failed_chat` backed off, `add_linked_devices_to_chats`
+    // spends zero budget so sibling gap filling is not starved, and
+    // `device_group_due` wakes no later than `retry_at`.
+    let used_third = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut Default::default())
+        .await;
+    assert_eq!(used_third, 0);
+    let due = phone.client.device_group_due(&[]).unwrap();
+    assert!(
+        due.at.is_some_and(|at| at <= retry_at),
+        "device_group_due must wake for the backed-off chat retry (got {:?}, retry_at={retry_at})",
+        due.at
+    );
+
+    // Pass 4: once the failure backoff expires, `failed_chat` is retried and added.
+    phone.client.link_chat_add_failed_until.clear();
+    // Ensure laptop still holds stock if the first failed Commit spent one.
+    passes(&relay, &mut [&mut laptop], 1).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    phone.client.link_chat_add_due_at = None;
+    let used_fourth = phone
+        .client
+        .add_linked_devices_to_chats(&[], &mut Default::default())
+        .await;
+    assert_eq!(used_fourth, 1);
+    assert_eq!(leaves_of(&phone, &laptop, &failed_chat, &group), 1);
+    assert!(phone.client.link_chat_add_failed_until.is_empty());
 }

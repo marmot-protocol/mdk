@@ -613,10 +613,7 @@ fn scan_expired(
         }
         let result = (|| {
             let path = entry?.path();
-            if is_expired(&path, cutoff)? && !candidate(path) {
-                return Ok(false);
-            }
-            Ok::<_, io::Error>(true)
+            Ok::<_, io::Error>(!is_expired(&path, cutoff)? || candidate(path))
         })();
         match result {
             Ok(false) => break,
@@ -687,6 +684,10 @@ fn is_retained_audit_file(name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     fn age(path: &Path, time: SystemTime) {

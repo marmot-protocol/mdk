@@ -5,9 +5,9 @@ use std::ffi::c_char;
 
 use marmot_uniffi::conversions::{
     ChatClosedToLinkedDevicesFfi, ChatClosedToLinkedDevicesReasonFfi, DeviceGroupMoveSiblingFfi,
-    DeviceGroupMoveStateFfi, DeviceGroupMoveViewFfi, DeviceLinkEmojiFfi, DeviceLinkEndReasonFfi,
-    DeviceLinkPromptFfi, DeviceLinkPromptStateFfi, DeviceLinkSnapshotFfi, LinkChatProgressFfi,
-    NewDeviceLinkStateFfi,
+    DeviceGroupMoveStateFfi, DeviceGroupMoveViewFfi, DeviceLinkAttemptFfi,
+    DeviceLinkAttemptStateFfi, DeviceLinkEmojiFfi, DeviceLinkEndReasonFfi, DeviceLinkPromptFfi,
+    DeviceLinkPromptStateFfi, DeviceLinkSnapshotFfi, LinkChatProgressFfi, NewDeviceLinkStateFfi,
 };
 
 use crate::macros::{c_enum, c_mirror};
@@ -37,6 +37,10 @@ c_enum! {
         /// first Commit was not observed on the selected branch in time. Cleanup may
         /// still be pending; this reason alone does not establish current membership.
         LinkFailed,
+        /// The device that answered can't add this device with the post-quantum
+        /// suite linking requires: ask the user to update the app there. Only a
+        /// device that asked with a post-quantum KeyPackage ends this way.
+        UpdateOtherDevice,
     }
 }
 
@@ -145,6 +149,12 @@ pub enum MarmotDeviceLinkPromptState {
     Ended {
         reason: MarmotDeviceLinkEndReason,
     },
+    /// Linking needs the post-quantum suite and the sign-in's app doesn't
+    /// offer it: ask the user to update the app on the new device.
+    UpdateNewDevice,
+    /// The sign-in asked to link with a post-quantum suite this device
+    /// doesn't support: ask the user to update the app here.
+    UpdateThisDevice,
 }
 
 impl From<DeviceLinkPromptStateFfi> for MarmotDeviceLinkPromptState {
@@ -165,6 +175,8 @@ impl From<DeviceLinkPromptStateFfi> for MarmotDeviceLinkPromptState {
                     missing_len,
                 }
             }
+            DeviceLinkPromptStateFfi::UpdateNewDevice => Self::UpdateNewDevice,
+            DeviceLinkPromptStateFfi::UpdateThisDevice => Self::UpdateThisDevice,
             DeviceLinkPromptStateFfi::TooManyDevices => Self::TooManyDevices,
             DeviceLinkPromptStateFfi::Linking => Self::Linking,
             DeviceLinkPromptStateFfi::Linked => Self::Linked,
@@ -287,6 +299,46 @@ c_mirror! {
     }
 }
 
+/// Display state for an incoming device link attempt.
+#[repr(C)]
+pub enum MarmotDeviceLinkAttemptState {
+    Pending,
+    Linking,
+    Linked,
+    CannotLink,
+    Ended { reason: MarmotDeviceLinkEndReason },
+}
+
+impl From<DeviceLinkAttemptStateFfi> for MarmotDeviceLinkAttemptState {
+    fn from(value: DeviceLinkAttemptStateFfi) -> Self {
+        match value {
+            DeviceLinkAttemptStateFfi::Pending => Self::Pending,
+            DeviceLinkAttemptStateFfi::Linking => Self::Linking,
+            DeviceLinkAttemptStateFfi::Linked => Self::Linked,
+            DeviceLinkAttemptStateFfi::CannotLink => Self::CannotLink,
+            DeviceLinkAttemptStateFfi::Ended { reason } => Self::Ended {
+                reason: reason.into(),
+            },
+        }
+    }
+}
+
+impl CFree for MarmotDeviceLinkAttemptState {
+    unsafe fn free_in_place(&mut self) {}
+}
+
+c_mirror! {
+    /// An incoming link request from the published activity view.
+    /// `received_at` is when this device read the request, in Unix seconds
+    /// by its own clock.
+    MarmotDeviceLinkAttempt from DeviceLinkAttemptFfi,
+    list(MarmotDeviceLinkAttemptList, marmot_device_link_attempt_list_free) {
+        str attempt_id,
+        copy received_at: u64,
+        rec state: MarmotDeviceLinkAttemptState,
+    }
+}
+
 c_mirror! {
     /// Linking as this device shows it. `new_device` is NULL unless this
     /// device asked to be linked; `prompts` lists the sign-ins it can link.
@@ -308,6 +360,43 @@ mod tests {
     use super::*;
     use crate::memory::{audit, boxed};
     use marmot_uniffi::conversions::DeviceLinkEndReasonFfi as Reason;
+
+    #[test]
+    fn device_link_attempt_list_preserves_state_and_deep_frees() {
+        let _lock = audit::test_lock();
+        let before = audit::live_allocations();
+        let list = boxed(MarmotDeviceLinkAttemptList::from(vec![
+            DeviceLinkAttemptFfi {
+                attempt_id: "link-attempt".to_owned(),
+                received_at: 42,
+                state: DeviceLinkAttemptStateFfi::Ended {
+                    reason: Reason::TimedOut,
+                },
+            },
+        ]));
+        let empty = boxed(MarmotDeviceLinkAttemptList::from(Vec::new()));
+        unsafe {
+            assert_eq!((*list).len, 1);
+            let first = &*(*list).items;
+            assert_eq!(
+                std::ffi::CStr::from_ptr(first.attempt_id).to_bytes(),
+                b"link-attempt"
+            );
+            assert_eq!(first.received_at, 42);
+            assert!(matches!(
+                first.state,
+                MarmotDeviceLinkAttemptState::Ended {
+                    reason: MarmotDeviceLinkEndReason::TimedOut
+                }
+            ));
+            assert_eq!((*empty).len, 0);
+            assert!((*empty).items.is_null());
+            marmot_device_link_attempt_list_free(list);
+            marmot_device_link_attempt_list_free(empty);
+            marmot_device_link_attempt_list_free(std::ptr::null_mut());
+        }
+        assert_eq!(audit::live_allocations(), before);
+    }
 
     fn code() -> Vec<DeviceLinkEmojiFfi> {
         (0..7)
@@ -339,6 +428,9 @@ mod tests {
             NewDeviceLinkStateFfi::Linked,
             NewDeviceLinkStateFfi::Ended {
                 reason: Reason::LinkFailed,
+            },
+            NewDeviceLinkStateFfi::Ended {
+                reason: Reason::UpdateOtherDevice,
             },
         ];
         for (expected, new_device) in new_device_states.into_iter().enumerate() {
@@ -378,6 +470,9 @@ mod tests {
                     (5, MarmotNewDeviceLinkState::Ended { reason }) => {
                         assert_eq!(*reason, MarmotDeviceLinkEndReason::LinkFailed)
                     }
+                    (6, MarmotNewDeviceLinkState::Ended { reason }) => {
+                        assert_eq!(*reason, MarmotDeviceLinkEndReason::UpdateOtherDevice)
+                    }
                     _ => panic!("new-device tag does not match source row {expected}"),
                 }
                 marmot_device_link_snapshot_free(snapshot);
@@ -403,6 +498,8 @@ mod tests {
                 prompt(DeviceLinkPromptStateFfi::Ended {
                     reason: Reason::CodesDiffer,
                 }),
+                prompt(DeviceLinkPromptStateFfi::UpdateNewDevice),
+                prompt(DeviceLinkPromptStateFfi::UpdateThisDevice),
             ],
             moves: vec![DeviceGroupMoveViewFfi {
                 move_id: "move".into(),
@@ -425,7 +522,7 @@ mod tests {
         }));
         unsafe {
             assert!((*snapshot).new_device.is_null());
-            assert_eq!((*snapshot).prompts_len, 10);
+            assert_eq!((*snapshot).prompts_len, 12);
             assert_eq!((*snapshot).moves_len, 1);
             assert!((*snapshot).device_group_stalled);
             assert_eq!((*(*snapshot).chat_progress).closed, 3);
@@ -442,7 +539,9 @@ mod tests {
                     | (5, MarmotDeviceLinkPromptState::TooManyDevices)
                     | (6, MarmotDeviceLinkPromptState::Linking)
                     | (7, MarmotDeviceLinkPromptState::Linked)
-                    | (8, MarmotDeviceLinkPromptState::AddedElsewhere { .. }) => {}
+                    | (8, MarmotDeviceLinkPromptState::AddedElsewhere { .. })
+                    | (10, MarmotDeviceLinkPromptState::UpdateNewDevice)
+                    | (11, MarmotDeviceLinkPromptState::UpdateThisDevice) => {}
                     (3, MarmotDeviceLinkPromptState::RateLimited { retry_at }) => {
                         assert_eq!(*retry_at, 9)
                     }

@@ -1463,8 +1463,9 @@ async fn resumed_publication_wakes_after_revival_and_checkpoint() {
             let alice = home.create_account("alice").unwrap();
             let bob = home.create_account("bob").unwrap();
             let relay = Arc::new(ScriptedPushRelayClient::default());
-            let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-                .with_test_relay_client(relay.clone());
+            // Classical pin: the wake goes to a push v1 token; a `0x0020`
+            // group is push-v2-only (#4236).
+            let app = crate::tests::push_v1_app(dir.path()).with_test_relay_client(relay.clone());
             crate::tests::remember_test_member_inbox(
                 &app,
                 &bob.account_id_hex,

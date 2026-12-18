@@ -37,7 +37,6 @@ cgka-traits.workspace = true
 fs-private.workspace = true
 futures.workspace = true
 hex.workspace = true
-image.workspace = true
 keyring-core.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true
@@ -46,7 +45,7 @@ marmot-session = { workspace = true, features = ["test-support"] }
 media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
 nostr.workspace = true
 nostr-directory = { workspace = true, features = ["test-support"] }
-nostr-relay-builder.workspace = true
+nostr-memory.workspace = true
 nostr-sdk.workspace = true
 opentelemetry-proto.workspace = true
 prost.workspace = true
@@ -76,3 +75,6 @@ path = "relay_runtime.rs"
 [[test]]
 name = "relay_telemetry_otlp"
 path = "relay_telemetry_otlp.rs"
+
+[lints]
+workspace = true

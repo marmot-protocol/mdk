@@ -4,6 +4,7 @@
 //! The crossings still to move are listed in `allow-list.txt`; see `README.md`.
 
 pub(crate) mod authority;
+pub(crate) mod group_state;
 pub(crate) mod group_writes;
 pub(crate) mod groups;
 pub(crate) mod handles;
@@ -12,6 +13,7 @@ pub(crate) mod media_cleanup;
 pub(crate) mod migrated_template;
 pub(crate) mod outbound;
 pub(crate) mod projection;
+pub(crate) mod reinit_lineage;
 pub(crate) mod release;
 pub(crate) mod routes;
 #[cfg(test)]

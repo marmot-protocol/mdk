@@ -41,31 +41,36 @@ pub(super) fn targets(
     control: Option<&str>,
 ) -> StorageResult<BTreeMap<String, BTreeSet<String>>> {
     let group = canonical_group_id_hex(group);
-    let group = group.as_ref();
-    // The single-control form uses the composite key; ordinary incremental
-    // updates must not scan all removals in a chat.
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group.as_ref())?;
+    let mut result = BTreeMap::<String, BTreeSet<String>>::new();
+    if chain.is_empty() {
+        return Ok(result);
+    }
+    let group_clause = crate::app::reinit_lineage::group_in_clause("v.group_id_hex", chain.len());
     let predicate = if control.is_some() {
-        " AND v.message_id_hex=?2"
+        " AND v.message_id_hex=?"
     } else {
         ""
     };
     let sql = format!(
         "SELECT v.message_id_hex,v.target_message_id_hex FROM content_removal_validation v
-         WHERE v.group_id_hex=?1 AND v.state=2{predicate}
+         WHERE {group_clause} AND v.state=2{predicate}
          UNION ALL
          SELECT v.message_id_hex,h.target_message_id_hex FROM content_removal_validation v
          JOIN content_removal_legacy_holds h ON h.group_id_hex=v.group_id_hex
           AND h.message_id_hex=v.message_id_hex
-         WHERE v.group_id_hex=?1 AND v.state=0{predicate}"
+         WHERE {group_clause} AND v.state=0{predicate}"
     );
-    let mut stmt = conn.prepare_cached(&sql).storage()?;
-    let mut result = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut rows = if let Some(control) = control {
-        stmt.query(params![group, control])
-    } else {
-        stmt.query(params![group])
+    let mut values: Vec<rusqlite::types::Value> =
+        Vec::with_capacity(chain.len() * 2 + usize::from(control.is_some()) * 2);
+    for _ in 0..2 {
+        values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
+        if let Some(control) = control {
+            values.push(rusqlite::types::Value::Text(control.to_owned()));
+        }
     }
-    .storage()?;
+    let mut stmt = conn.prepare_cached(&sql).storage()?;
+    let mut rows = stmt.query(params_from_iter(values)).storage()?;
     while let Some(row) = rows.next().storage()? {
         result
             .entry(row.get(0).storage()?)
@@ -93,28 +98,48 @@ pub(super) fn targeting(
     group: &str,
     target: &str,
 ) -> StorageResult<Vec<RawAppEvent>> {
-    let group = canonical_group_id_hex(group);
-    let group = group.as_ref();
-    let mut stmt = conn.prepare_cached(
-        "SELECT message_id_hex FROM content_removal_validation
-         WHERE group_id_hex=?1 AND state=2 AND target_message_id_hex=?2
+    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(conn, group)?;
+    if chain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let direct_clause = crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len());
+    let hold_clause = crate::app::reinit_lineage::group_in_clause("h.group_id_hex", chain.len());
+    let sql = format!(
+        "SELECT group_id_hex, message_id_hex FROM content_removal_validation
+         WHERE {direct_clause} AND state=2 AND target_message_id_hex=?
          UNION
-         SELECT h.message_id_hex FROM content_removal_legacy_holds h
+         SELECT h.group_id_hex, h.message_id_hex FROM content_removal_legacy_holds h
          JOIN content_removal_validation v ON v.group_id_hex=h.group_id_hex AND v.message_id_hex=h.message_id_hex
-         WHERE h.group_id_hex=?1 AND h.target_message_id_hex=?2 AND v.state=0"
-    ).storage()?;
+         WHERE {hold_clause} AND h.target_message_id_hex=? AND v.state=0"
+    );
+    let mut params: Vec<rusqlite::types::Value> = Vec::with_capacity(chain.len() * 2 + 2);
+    for g in &chain {
+        params.push(rusqlite::types::Value::Text(g.clone()));
+    }
+    params.push(rusqlite::types::Value::Text(target.to_owned()));
+    for g in &chain {
+        params.push(rusqlite::types::Value::Text(g.clone()));
+    }
+    params.push(rusqlite::types::Value::Text(target.to_owned()));
+    let mut stmt = conn.prepare_cached(&sql).storage()?;
     let ids = stmt
-        .query_map(params![group, target], |r| r.get::<_, String>(0))
+        .query_map(params_from_iter(params), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .storage()?
         .collect::<Result<Vec<_>, _>>()
         .storage()?;
     ids.into_iter()
-        .filter_map(|id| match raw_app_event_tx(conn, group, &id) {
-            Ok(Some(event)) if event.kind == MARMOT_APP_EVENT_KIND_REMOVE && !event.invalidated => {
-                Some(Ok(event))
-            }
-            Ok(_) => None,
-            Err(e) => Some(Err(e)),
-        })
+        .filter_map(
+            |(control_group, id)| match raw_app_event_tx(conn, &control_group, &id) {
+                Ok(Some(event))
+                    if event.kind == MARMOT_APP_EVENT_KIND_REMOVE && !event.invalidated =>
+                {
+                    Some(Ok(event))
+                }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            },
+        )
         .collect()
 }

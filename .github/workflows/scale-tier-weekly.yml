@@ -1,0 +1,111 @@
+# Weekly standalone scale and process-kill tier.
+# Intentionally decoupled from PR Required CI, Canary, and RC release gates.
+name: Scale and Kill Tier Weekly
+
+on:
+  schedule:
+    - cron: "17 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: "Lane to run (all-default runs all four self-contained lanes)"
+        required: false
+        default: all-default
+        type: choice
+        options:
+          - all-default
+          - pq-wire-sizes
+          - recovery-proofs
+          - large-account
+          - process-kills
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scale-tier-weekly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # Match public-app-catchup (#4156): opt-level=3 without ThinLTO/single-CGU
+  # linking so cold release builds of simulator binaries stay inside runner budgets.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"
+
+jobs:
+  plan:
+    name: Select scale-tier lanes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lanes: ${{ steps.select.outputs.lanes }}
+    steps:
+      - name: Compute lane matrix
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_LANE: ${{ inputs.lane }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || -z "$INPUT_LANE" || "$INPUT_LANE" == "all-default" ]]; then
+            lanes='["pq-wire-sizes","recovery-proofs","large-account","process-kills"]'
+          else
+            case "$INPUT_LANE" in
+              pq-wire-sizes|recovery-proofs|large-account|process-kills)
+                lanes="[\"${INPUT_LANE}\"]"
+                ;;
+              *)
+                echo "unsupported lane: $INPUT_LANE" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          printf 'lanes=%s\n' "$lanes" >> "$GITHUB_OUTPUT"
+
+  scale-tier:
+    name: Scale tier (${{ matrix.lane }})
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJson(needs.plan.outputs.lanes) }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Run scale-tier lane
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          python3 scripts/scale_tier.py \
+            --lane "$LANE" \
+            --continue-on-error \
+            --out "$RUNNER_TEMP/scale-tier-$LANE"
+
+      - name: Upload sanitized scale-tier summary and logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: scale-tier-${{ matrix.lane }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/scale-tier-${{ matrix.lane }}
+          if-no-files-found: warn
+          retention-days: 14

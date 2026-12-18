@@ -273,6 +273,62 @@ fn saved_permission_is_inspectable_without_loading_the_export_destination() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_reconfiguration_restores_only_matching_analytics_consent() {
+    let home = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relays(home.path(), vec![]);
+    let runtime = app.runtime();
+    let (collector, _) = configured();
+    let original = collector.config_for_test();
+    runtime
+        .set_product_analytics_runtime_config(original.clone())
+        .unwrap();
+    let saved = runtime.set_usage_diagnostics_consent(true).unwrap();
+    let original_id = runtime.telemetry_install_id().unwrap();
+    let old = app.usage_diagnostics_permit().unwrap();
+
+    let mut changed = original.clone();
+    changed.operator = "other_operator".into();
+    runtime
+        .set_product_analytics_runtime_config(changed.clone())
+        .unwrap();
+    assert!(!permit_valid(&old));
+    let assert_blocked = || {
+        assert_eq!(
+            runtime.usage_diagnostics_status().consent,
+            UsageDiagnosticsDecision::AcceptanceRequired
+        );
+        assert!(matches!(
+            app.usage_diagnostics_permit(),
+            Err(crate::AppError::ProductAnalytics(
+                crate::ProductAnalyticsError::ConsentRequired
+            ))
+        ));
+        assert_eq!(runtime.stored_usage_diagnostics_settings().unwrap(), saved);
+    };
+    assert_blocked();
+    runtime.start().await.unwrap();
+    assert_blocked();
+
+    runtime
+        .set_product_analytics_runtime_config(original)
+        .unwrap();
+    assert_eq!(runtime.usage_diagnostics_settings().unwrap(), saved);
+    assert_eq!(runtime.telemetry_install_id().unwrap(), original_id);
+    let restored = app.usage_diagnostics_permit().unwrap();
+    assert!(permit_valid(&restored));
+    assert!(!permit_valid(&old));
+
+    runtime
+        .set_product_analytics_runtime_config(changed)
+        .unwrap();
+    assert_blocked();
+    runtime.set_usage_diagnostics_consent(true).unwrap();
+    assert_ne!(runtime.telemetry_install_id().unwrap(), original_id);
+    assert!(!permit_valid(&restored));
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unreadable_optional_consent_does_not_abort_runtime_start() {
     let root = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relays(root.path(), vec![]);

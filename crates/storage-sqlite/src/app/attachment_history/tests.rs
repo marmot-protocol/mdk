@@ -1020,3 +1020,116 @@ fn reaction_attachment_sources_follow_event_lifecycle_without_timeline_rows() {
         "retention of the first target revokes artwork despite a live second e target"
     );
 }
+
+/// One message `id` in `group` with `slots` attachments, each naming its own ciphertext.
+fn seed_in(store: &SqliteAccountStorage, group: &str, id: usize, slots: usize) {
+    store.lock().unwrap().execute(
+        "INSERT INTO message_timeline(group_id_hex,message_id_hex,source_message_id_hex,source_epoch,
+            direction,sender,plaintext,kind,tags_json,timeline_at,received_at,reactions_json,media_json)
+         VALUES(?1,?2,?2,3,'received','alice','',9,'[]',7,?3,'[]',?4)",
+        params![group, format!("{id:06}"), (10000 - id) as i64,
+            serde_json::json!({"imeta": (0..slots).map(|n| serde_json::json!(
+                ["imeta", format!("ciphertext_sha256 {:064x}", id * 10 + n)])).collect::<Vec<_>>()}).to_string()],
+    ).unwrap();
+}
+
+/// Every `(message, slot)` of `chat`'s history, paging `limit` at a time.
+fn all_slots(app: &SqliteAppStorage, chat: &str, limit: usize) -> Vec<(String, usize)> {
+    let mut cursor = None;
+    let mut slots = Vec::new();
+    loop {
+        let page = app
+            .attachment_history_page(chat, limit, cursor.as_ref())
+            .unwrap();
+        assert!(page.entries.len() <= limit);
+        slots.extend(
+            page.entries
+                .into_iter()
+                .map(|e| (e.message_id_hex, e.attachment_index)),
+        );
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return slots;
+        }
+    }
+}
+
+#[test]
+fn stitched_chat_history_pages_every_hop_newest_hop_first() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    for id in 0..5 {
+        seed_in(&store, "aa", id, 1);
+    }
+    let before = store
+        .app_storage()
+        .attachment_history_page("aa", 2, None)
+        .unwrap();
+    for id in 100..103 {
+        seed_in(&store, "bb", id, 2);
+    }
+    store.stitch_reinit_chat_for_test("aa", "bb");
+    let app = store.app_storage();
+
+    let expected: Vec<_> = (100..103)
+        .rev()
+        .flat_map(|id| (0..2).map(move |slot| (format!("{id:06}"), slot)))
+        .chain((0..5).rev().map(|id| (format!("{id:06}"), 0)))
+        .collect();
+    for chat in ["bb", "aa"] {
+        for limit in [1, 2, 5, 100] {
+            assert_eq!(all_slots(&app, chat, limit), expected);
+        }
+    }
+    let version = app.attachment_history_version("aa").unwrap();
+    assert!(version == app.attachment_history_version("bb").unwrap());
+    // A page loaded before the stitch is replaced, not continued.
+    assert!(version.requires_restart_since(&before.version));
+    assert!(matches!(
+        app.attachment_history_page("aa", 2, before.next_cursor.as_ref()),
+        Err(AttachmentHistoryError::StaleCursor)
+    ));
+    // Another chat's cursor still does not fit this one.
+    seed_in(&store, "cc", 200, 3);
+    let other = app.attachment_history_page("cc", 1, None).unwrap();
+    assert!(matches!(
+        app.attachment_history_page("bb", 1, other.next_cursor.as_ref()),
+        Err(AttachmentHistoryError::CursorMismatch)
+    ));
+}
+
+#[test]
+fn ciphertext_hop_names_the_chain_hop_whose_history_holds_the_file() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    seed_in(&store, "aa", 1, 1);
+    seed_in(&store, "bb", 2, 1);
+    seed_in(&store, "cc", 3, 1);
+    let app = store.app_storage();
+    // An unstitched chat needs no lookup.
+    assert_eq!(
+        app.attachment_ciphertext_hop("aa", 3, &format!("{:064x}", 10))
+            .unwrap(),
+        None
+    );
+    store.stitch_reinit_chat_for_test("aa", "bb");
+    for chat in ["bb", "aa"] {
+        // Both hops use epoch 3; the file's own history picks the hop.
+        for (file, hop) in [(10, "aa"), (20, "bb")] {
+            assert_eq!(
+                app.attachment_ciphertext_hop(chat, 3, &format!("{file:064X}"))
+                    .unwrap()
+                    .as_deref(),
+                Some(hop)
+            );
+        }
+        assert_eq!(
+            app.attachment_ciphertext_hop(chat, 4, &format!("{:064x}", 10))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            app.attachment_ciphertext_hop(chat, 3, &format!("{:064x}", 30))
+                .unwrap(),
+            None
+        );
+    }
+}

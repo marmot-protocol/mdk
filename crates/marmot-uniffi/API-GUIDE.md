@@ -167,6 +167,8 @@ Log in with an external account signer such as Amber/NIP-55. `inbox_relays` (def
 
 Re-register an external signer for an already-known external account.
 
+MDK can stop waiting for a callback, as when a Blossom authorization reaches its three-minute limit. A callback still waiting for a thread then never reaches the host, so the user is not prompted for an upload that already failed, but one already with the host keeps going until the host returns. Once one registration owes eight such callbacks, further Blossom authorization signatures (kind 24242) fail at once without reaching the host until that count falls below eight. Other signatures, decryption and the other callbacks are never refused, so a sticker, a KeyPackage or an incoming Welcome is never refused for it, and no call waits for a slot behind a pending prompt. Every callback still needs a thread from Tokio's shared blocking pool, so while that pool is saturated any callback can wait for a thread. A Blossom authorization the signer does not answer, because of the three-minute limit, a NIP-46 request timeout, this refusal or a host callback that returns `ExternalSignerUnanswered` after its own prompt times out, fails with `ExternalSignerUnanswered` without asking the next server: the signer is still registered, so check it and retry later instead of asking the user to register it again. Only Blossom uploads and deletes return it. Other signing paths, such as relay AUTH and KeyPackage signing, report a signer that does not answer as before, and onboarding repair reports `OnboardingIssueFfi::SignerUnavailable` after 60 seconds. Account identity-proof signing calls `sign_event` directly on the blocking thread opening the account, so it is neither counted nor refused.
+
 ### `Marmot::sign_in_account`
 
 **Current.**
@@ -303,13 +305,15 @@ Publish Nostr kind:0 metadata using one coherent snapshot of the selected accoun
 
 **Current.**
 
-Upload a public raster profile image to Blossom with the account's signer. The returned HTTPS URL can be published as kind:0 `picture`.
+Upload a public raster profile image to Blossom with the account's signer. MDK losslessly strips EXIF, XMP, IPTC, comments, embedded thumbnails, and trailing container bytes from JPEG, PNG, WebP, and GIF images before upload (retaining only a canonical non-default `Orientation` tag `2..=8` when present) and rejects malformed containers before dialing. The returned HTTPS URL can be published as kind:0 `picture`.
 
 ### `Marmot::download_profile_image`
 
 **Compatibility.** Prefer avatar asset request/read for visible screen metadata.
 
 Fetch one untrusted kind:0 profile `picture` URL with MDK dial-safe HTTPS policy, address pinning, and bounded streaming.
+Pass the viewing account and the account whose kind:0 carried the URL. While the viewing account blocks that account,
+MDK dials nothing and fails with `HeldForBlockedAccount`.
 
 </details>
 
@@ -320,7 +324,7 @@ Fetch one untrusted kind:0 profile `picture` URL with MDK dial-safe HTTPS policy
 
 **Current.**
 
-Local-only metadata for up to 64 original source slots in one group. Results preserve input order/duplicates. No bytes are loaded, jobs queued, downloads started or engine state hydrated. Requires no runtime start.
+Local-only metadata for up to 64 original source slots in one group. Results preserve input order/duplicates. Each available asset carries `verification`: its `kind` from the bytes' own signature, whether that matches the declared type, its `open_class` and the `file_name` for any file written from it; see [verified type](ATTACHMENT-ACCESS.md#verified-type). Only a bounded header of each body is read; no jobs are queued, downloads started or engine state hydrated. Requires no runtime start.
 
 ### `Marmot::read_attachment_asset`
 
@@ -332,7 +336,7 @@ Read 1..=1048576 bytes at an offset from an opaque local asset reference. Unavai
 
 **Current.**
 
-Write a plaintext copy of one retained attachment for an OS surface that needs a real file (the Android package installer, the share sheet, "open with", Quick Look) and lend it under a lease. Use it only for those surfaces; in-app display and playback keep using `read_attachment_asset`. `None` means the attachment is not held locally, exactly as `attachment_local_assets` reports it; no download is started. The copy is `<account>/handoff/<lease>/<file_name>`, created owner-only, where `file_name` is the attachment's own name made safe (basename only, no separators, control characters or edge dots, at most 128 bytes) with an extension from the media type when it had none. It stays until `release_attachment_handoff`, account removal, or the account worker's next start in a new process; `shutdown_and_close` refuses new handoffs but keeps existing copies, and removing the attachment does not revoke a lease. Each call makes a separate copy. `control` reports copied bytes and cancels the copy, which then leaves nothing. Cancel only through `control`, never by cancelling the awaiting coroutine or task: a call cancelled just as it completes can drop the lease before the host sees it, leaving the copy until the account worker's next start in a new process deletes it. A copy the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull`. Works for bodies in the media store and in the legacy database layout. See [the handoff contract](ATTACHMENT-ACCESS.md#handoff-leases).
+Write a plaintext copy of one retained attachment for an OS surface that needs a real file (the Android package installer, the share sheet, "open with", Quick Look) and lend it under a lease. Use it only for those surfaces; in-app display and playback keep using `read_attachment_asset`. `None` means the attachment is not held locally, exactly as `attachment_local_assets` reports it; no download is started. The copy is `<account>/handoff/<lease>/<file_name>`, created owner-only, where `file_name` is the attachment's own name made safe (basename only, no separators, control, bidirectional or invisible characters or edge dots, at most 128 bytes) with the extension of the kind its bytes are, never the sender's extension alone. The record's `verification` says what the copy is. It stays until `release_attachment_handoff`, account removal, or the account worker's next start in a new process; `shutdown_and_close` refuses new handoffs but keeps existing copies, and removing the attachment does not revoke a lease. Each call makes a separate copy. `control` reports copied bytes and cancels the copy, which then leaves nothing. Cancel only through `control`, never by cancelling the awaiting coroutine or task: a call cancelled just as it completes can drop the lease before the host sees it, leaving the copy until the account worker's next start in a new process deletes it. A copy the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull`. Works for bodies in the media store and in the legacy database layout. See [the handoff contract](ATTACHMENT-ACCESS.md#handoff-leases).
 
 ### `Marmot::release_attachment_handoff`
 
@@ -545,7 +549,10 @@ Delete one local JSONL audit log file (e.g. behind a "clear audit log" button).
 
 **Current.**
 
-Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP.
+Pass up to 16 opaque targets from visible screen metadata. Does not await HTTP. This is the only way a held chat's
+avatar (a pending invitation, an ended membership) is fetched before the hold ends. A blocked account's picture (a
+blocked member's own, or a direct chat's whose peer is blocked) is never fetched while the block stands, whatever is
+requested: its asset reports `HeldForBlockedAccount` until the account is unblocked.
 
 ### `Marmot::read_avatar_assets`
 
@@ -717,6 +724,29 @@ Dismiss the compromise warning on this device: everything it gathers now is mark
 </details>
 
 <details>
+<summary>commands/peer_pq_keys.rs</summary>
+
+### `Marmot::peer_pq_key_alerts`
+
+**Current.**
+
+List the peer key alerts on this device, the earliest first (mdk#4157). This device pins each peer account to every post-quantum (`ML-DSA-44`) key it verifies for it on first contact, and each key the user confirms since; an alert names a peer account later seen with another key, or with none while pinned. That may be someone holding the peer's signing key, a contact who lost their key and made a new one, or another of the contact's devices that does not hold its account's key yet: ask the user to check with them. `source` says where: `KeyPackage` (a KeyPackage chosen to invite the account, which was not used), `Welcome` (a leaf of a group this device was invited to; `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed) or `Commit` (a leaf another member added or replaced in a group this device is in; the change applied). `group_id_hex` and `leaf_index` name the leaf, and are `None` for a KeyPackage. Key hashes are SHA-256 in lowercase hex; `observed_pq_key_hash_hex` is `None` when the KeyPackage or leaf carried no post-quantum proof. `pinned_pq_key_hash_hex` is the key most recently pinned; the account may have others. A group alert leaves once its leaf does, or once this device's copy of the group ends. Read from local state with no network I/O. Refresh on `MarmotEventFfi::PeerPqKeyAlertsChanged`. Runs on the account worker.
+
+### `Marmot::confirm_peer_pq_key`
+
+**Current.**
+
+Accept the key an alert observed for `peer_account_id_hex`: pass its `observed_pq_key_hash_hex`, or `None` when it carried none (which forgets the account's pins until it shows a key again). Adds that key to the account's pinned keys, drops the account's alerts for it, and lets the account's KeyPackages with that key be invited. A held invite can be accepted once every leaf of that account in it carries a pinned key. Raises `PeerPqKeyAlertsChanged` when an alert was dropped. Runs on the account worker.
+
+### `Marmot::dismiss_peer_pq_key_alert`
+
+**Current.**
+
+Hide the alerts for `observed_pq_key_hash_hex` on `peer_account_id_hex` without accepting the key. The pins stay, so a held invite stays refused and KeyPackages with that key stay unused. Raises `PeerPqKeyAlertsChanged` when an alert was hidden. Runs on the account worker.
+
+</details>
+
+<details>
 <summary>commands/conversation_window.rs</summary>
 
 ### `Marmot::open_conversation_window`
@@ -802,11 +832,41 @@ On the new device, record that the user says both screens show the same emoji. `
 
 On a device already signed in, Not now for the prompt `prompt_id`: the prompt goes and the new device's link ends with `CancelledElsewhere`. Refused with `unknown_prompt` for a stale prompt.
 
+### `Marmot::device_link_activity`
+
+**Current.**
+
+Read incoming link attempts from the selected account's last published view.
+Call on initial load and after `DeviceLinkActivityChanged`, which fires
+before the worker waits on an external signer or relay to send its reply.
+An absent value means
+unavailable, including when the worker is absent or has exited, a reconnect is
+waiting to reopen the account's client, device groups are disabled, or a
+pairing drive could not read the view. The published list
+can be empty before the worker first checks for attempts. Invalid, signed-out and
+public-only accounts return an error, as do a stopped runtime and closed
+storage. Each entry has an opaque id scoped to the worker, `received_at`,
+and a display state. `received_at` is when this device read the request, in
+Unix seconds by its own clock; the sender's timestamp is not used. `Linking`
+and `Linked` come only from links this device approved. An attempt for a device
+another device added to the roster is omitted unless this device has
+attempt-level evidence about it (it already ended, was superseded as
+`CancelledElsewhere`, or arrived for a slot already listed in the roster such
+as a move request), so a `Pending` entry can disappear once another device adds
+the new device. Keep comparison codes and roster details in the interactive
+flow.
+
+Use this read for notices, including on accounts using an external signer.
+After resolving the account, the call reads the worker's published memory
+without starting a worker, requesting signing, advancing pairing, or sending
+anything. It reports observations retained by the worker. The list can change
+or disappear when the worker restarts or reconnects.
+
 ### `Marmot::device_link_snapshot`
 
 **Current.**
 
-Current linking and durable move progress: `new_device` while this device asked to be linked, `prompts` for the sign-ins it can link, newest last, and `moves` as described in [move guidance](README.md#moving-this-device-to-another-device-group). Each prompt's state says what to show: `Preparing` while the sign-in's KeyPackage is checked, `Comparing` with the code, `CompetingRequests`, `RateLimited` until `retry_at`, `CannotLink` with what its client lacks, `TooManyDevices`, `Linking`, `Linked`, `AddedElsewhere` ("<device_label> was added by <added_by_label>") or `Ended` with a reason. Re-read on `MarmotEventFfi::DeviceLinkChanged`, which also fires each time the account's worker opens or reconnects; unconfirmed comparisons end because their secrets are memory-only, while admitted native/move work keeps its durable owner. Refused with device groups off (`pairing_unsupported`). Runs on the account worker and sends what linking owes. The snapshot's `chat_progress` gives the approver's remaining Adds or, on the new device, the remaining local joins among the reported chats. An absent entry means unavailable.
+Current linking and durable move progress: `new_device` while this device asked to be linked, `prompts` for the sign-ins it can link, newest last, and `moves` as described in [move guidance](README.md#moving-this-device-to-another-device-group). Each prompt's state says what to show: `Preparing` while the sign-in's KeyPackage is checked, `Comparing` with the code, `CompetingRequests`, `RateLimited` until `retry_at`, `CannotLink` with what its client lacks (a `device_group:` entry names a requirement an older post-quantum device group lacks), `UpdateNewDevice` (linking needs the post-quantum suite and the new device's app doesn't offer it) or `UpdateThisDevice` (the new device asked with a post-quantum suite this device lacks), `TooManyDevices`, `Linking`, `Linked`, `AddedElsewhere` ("<device_label> was added by <added_by_label>") or `Ended` with a reason. Re-read on `MarmotEventFfi::DeviceLinkChanged`, which also fires each time the account's worker opens or reconnects; unconfirmed comparisons end because their secrets are memory-only, while admitted native/move work keeps its durable owner. Refused with device groups off (`pairing_unsupported`). Runs on the account worker and sends what linking owes. The snapshot's `chat_progress` gives the approver's remaining Adds or, on the new device, the remaining local joins among the reported chats. An absent entry means unavailable.
 
 ### `Marmot::dismiss_device_group_move_sibling`
 
@@ -884,6 +944,12 @@ locale/timezone/clock changes and resume, and refresh visible `Relative` nodes a
 time passes. See [Markdown rendering](README.md#markdown-rendering) for the style
 mapping and optional absolute-time tooltip/accessibility guidance.
 
+Each `Link` and `Autolink` carries a `MarkdownLinkVerdictFfi`: `Inert`, `InApp { url }`
+or `External { url, display_host, confirmation_reasons }`. Hosts open the verdict's
+`url` rather than the source destination, and confirm an external link first when
+`confirmation_reasons` is not empty. Render event text through this call to give
+its links the same verdicts. See [Link safety](README.md#link-safety).
+
 ### `Marmot::user_profile`
 
 **Current.**
@@ -931,6 +997,12 @@ Cached Nostr kind:0 `website` metadata for an account id, when it is a string. T
 **Current.**
 
 Fetch and cache an account's own Nostr kind:0 profile from `relays`. After this resolves, `user_profile` / `display_name` return the freshly-fetched metadata (name, picture, etc.) for that account.
+
+### `Marmot::refresh_profiles`
+
+**Current.**
+
+Fetch and cache Nostr kind:0 profiles for up to 100 account IDs in one batched relay lookup using MDK-selected relays for `account_ref`, returning one refreshed `CachedIdentityProjectionFfi` row per input in order. Duplicates are preserved and invalid IDs return rows with `account_id_hex = None` without aborting the batch. Empty input validates `account_ref` and returns immediately without network I/O; batches over 100 IDs fail with `InvalidCachedIdentityPage`.
 
 ### `Marmot::user_relay_lists`
 
@@ -1056,7 +1128,7 @@ Create a group with an optional initial avatar, returning the same optional grou
 
 **Current.**
 
-Validate and durably encrypt a founding image without performing any network transfer. The opaque id survives process restart; keys, ciphertext, and the content hash stay inside MDK's SQLCipher database.
+Validate, losslessly strip EXIF/XMP/IPTC/comment/trailing container metadata (retaining only a canonical non-default `Orientation` tag `2..=8` when present), and durably encrypt a founding image without performing any network transfer. The opaque id survives process restart; keys, ciphertext, and the content hash stay inside MDK's SQLCipher database.
 
 ### `Marmot::upload_prepared_group_image`
 
@@ -1128,7 +1200,7 @@ Lightweight membership roster projection for membership screens: one entry per m
 
 **Current.**
 
-Current caller permissions plus per-member action availability.
+Current caller permissions plus per-member action availability. Accepts any `group_id_hex` along an authenticated `ReInit` lineage chain and resolves to the current live head when stitched; an unjoined `Reinitialized` predecessor exposes terminal capabilities with composer disabled.
 
 ### `Marmot::enable_group_disbanding`
 
@@ -1176,7 +1248,7 @@ Invite available accounts in `member_refs` and grant admin to selected accounts 
 
 **Current.**
 
-Invite available accounts in `member_refs` (and promote `initial_admin_refs` in the same batch that adds them), returning `InviteMembersWithPlanResultFfi` (`invite` + optional `plan: Option<AppInvitePlanFfi>`). When all selected invitees fit within relay event limits and no durable invite plan is active on the group, executes on the single-Commit fast path with `plan = None`. Otherwise persists a SQLite-backed durable invite plan before staging batch 1, splits across sequential inline `Add` Commits when needed, keeps `initial_admins` aligned with the batch that adds them, surfaces `held_reason: Option<AppInvitePlanHoldReasonFfi>` (`GroupCommitUndelivered` / `GroupCatchingUp`) when waiting on delivery or catch-up, records typed per-invitee refusals (`EventTooLarge`, `MissingKeyPackage`, `StageFailed`, etc.) without blocking valid invitees, and resumes queued batches across worker maintenance and restarts.
+Invite available accounts in `member_refs` (and promote `initial_admin_refs` in the same batch that adds them), returning `InviteMembersWithPlanResultFfi` (`invite` + optional `plan: Option<AppInvitePlanFfi>`). When all selected invitees fit within relay event limits and no durable invite plan is active on the group, executes on the single-Commit fast path with `plan = None`. Otherwise persists a SQLite-backed durable invite plan before staging batch 1 (`source` is `Invite` or `FoundingCreate`), splits across sequential inline and/or external-reference (`tree_mode` `Inline` / `Reference`) `Add` Commits when needed, keeps `initial_admins` aligned with the batch that adds them, surfaces `held_reason: Option<AppInvitePlanHoldReasonFfi>` (`GroupCommitUndelivered` / `GroupCatchingUp`) when waiting on delivery or catch-up, records typed per-invitee refusals (`EventTooLarge`, `MissingKeyPackage`, `MissingRequiredCapabilities`, `BlobUploadFailed`, `StageFailed`, etc.) without blocking valid invitees, and resumes queued batches across worker maintenance and restarts.
 
 ### `Marmot::invite_plans`
 
@@ -1189,6 +1261,18 @@ List durable batched invite plans (`Vec<AppInvitePlanFfi>`) for `group_id_hex`, 
 **Current.**
 
 Read one durable batched invite plan (`Option<AppInvitePlanFfi>`) by `plan_id`. Local SQLite read; returns `None` when absent.
+
+### `Marmot::expired_invitations`
+
+**Current.**
+
+List durable unresolved expired-invitation observations (`Vec<AppExpiredInvitationFfi>`) for `group_id_hex`, or across all groups of the account when `group_id_hex` is `None`. Local SQLite read; returns observations recorded after an external-reference invitation's 30-day Blossom availability deadline passes with no sign of that invitee joining. Hosts can offer remove, re-invite, or dismiss actions from these observations.
+
+### `Marmot::dismiss_expired_invitation`
+
+**Current.**
+
+Mark one expired-invitation observation identified by `custody_id` dismissed locally so it is no longer surfaced by `expired_invitations`. Sends nothing on the network.
 
 ### `Marmot::remove_members`
 
@@ -1207,6 +1291,12 @@ Queue leaving a group; retained local history is separate from membership. An ad
 **Current.**
 
 Cancel this account's blocked leave, on this device only. A leave is blocked when the selected branch makes the account the group's last active admin, so no Commit can finish it; the chat keeps reading as leaving (`leave_request_pending`) with `leave_blocked` set, and hosts offer Cancel while `GroupManagementStateFfi::can_cancel_leave` holds. Cancel makes the chat joined again and the account can send. While the group is still settling, or in any other state, it returns `LeaveNotBlocked`; read the state again before offering Cancel. With device groups on, it leaves the shared Decline alone, so each linked device cancels its own leave.
+
+### `Marmot::dismiss_reinit_successor_notice`
+
+**Current.**
+
+Dismiss the "successor group not received" notice of a reinitialized group, on this device. Offer it while `AppGroupRecordFfi::successor_status` is `NotReceived`; afterwards the group reads `Dismissed` and stays a read-only chat, which `delete_group_local` removes if the user wants it gone. Dismissing erases the group's resumption secret and unused `ReInit` offers now instead of at the abandonment deadline, so the successor can no longer be joined here and an ordinary invitation can bring the account back. Pass the reinitialized group's own id; a group that was not reinitialized is refused. Nothing is published.
 
 ### `Marmot::forget_group_local`
 
@@ -1302,6 +1392,24 @@ Call only after explicit user consent to replace the active copy. Show the offer
 
 Decline a proposed recovery rejoin.
 
+### `Marmot::pending_external_tree_invites`
+
+**Current.**
+
+List incoming invites whose external ratchet tree is hosted only outside the deployment's configured media servers (`new_group_media_endpoints`) and therefore await explicit user consent before any external host is contacted (`mdk#4312`). Each `PendingExternalTreeInviteFfi` carries `delivery_id_hex`, optional `transport_sender_hex` (`None` for identity-free post-quantum Welcomes), unverified group metadata (`unverified_group_id_hex`, `unverified_group_name`, `unverified_group_description`), deduplicated display-safe `external_hosts` (`ascii` and `unicode`; show both when they differ), `blob_size`, `received_at`, and `available_until`. Expired or blocked invites are pruned locally with no network I/O. Refresh on `MarmotEventFfi::PendingExternalTreeInvitesChanged`. Runs on the account worker.
+
+### `Marmot::accept_external_tree_invite`
+
+**Current.**
+
+Consent to download the external ratchet tree for `delivery_id_hex` from its external host(s) and complete the MLS Welcome ingest (`mdk#4312`). Call only after showing the user the invite's `external_hosts` and explaining that the group metadata cannot be MLS-authenticated until the fetch succeeds. Runs the Blossom fetch off the account worker under dial safety and download budgets; returns `ExternalTreeInviteAcceptOutcomeFfi` (`Joined`, `RejoinOfferCreated`, or `AlreadyProcessed`). On transient fetch failure, leaves the invite pending and retryable; on expiry, retires it and records an expired-invite notice.
+
+### `Marmot::decline_external_tree_invite`
+
+**Current.**
+
+Decline a consent-pending external ratchet-tree invite by `delivery_id_hex` without contacting any external host or consuming any KeyPackage (`mdk#4312`). Marks only the delivery wrapper rejected so relay resync does not re-surface the same delivery, and raises `MarmotEventFfi::PendingExternalTreeInvitesChanged`. Returns `true` if a pending invite was declined, `false` if none matched. Runs on the account worker.
+
 ### `Marmot::accept_group_invite`
 
 **Current.**
@@ -1324,7 +1432,7 @@ Update the group name and description.
 
 **Current.**
 
-Encrypt and upload a group avatar to Blossom, then commit the `marmot.group.blossom.image.v1` component. `plaintext` must contain the decoded image bytes; use `clear_group_image` to remove an existing encrypted Blossom avatar.
+Encrypt and upload a group avatar to Blossom, then commit the `marmot.group.blossom.image.v1` component. `plaintext` must contain the encoded image bytes; MDK losslessly strips EXIF/XMP/IPTC/comment/trailing container metadata (retaining only a canonical non-default `Orientation` tag `2..=8` when present) before encryption. Use `clear_group_image` to remove an existing encrypted Blossom avatar.
 
 ### `Marmot::clear_group_image`
 
@@ -1408,7 +1516,7 @@ Demote the current account and return detailed operation outcome.
 
 **Current.**
 
-Current MLS state (epoch, member count, required components) for the conversation developer/debug view.
+Current MLS state (`GroupLifecycleStateFfi`, epoch, member count, required components) for the conversation developer/debug view. `GroupLifecycleStateFfi::Reinitialized` denotes a superseded predecessor pending successor join or continuity stitch; hide the message composer whenever `AppGroupRecordFfi::reinitialized` is set or `lifecycle_state` is `GroupLifecycleStateFfi::Reinitialized`.
 
 ### `Marmot::quarantined_groups`
 
@@ -1555,6 +1663,17 @@ The chats this device is in that can't take any device of this account, each wit
 </details>
 
 <details>
+<summary>commands/device_security.rs</summary>
+
+### `Marmot::device_security_status`
+
+**Current.**
+
+What a device-group security screen shows, so a user can check by eye that every device of the account ended on the same post-quantum setup after linking. `device_group` is the device group this device trusts: its `group_id_hex`, MLS `ciphersuite` (`0x0001` classical, `0x0020` post-quantum) with `post_quantum`, the `required_app_components` every member must support, ascending, and one `DeviceGroupDeviceKeyFfi` per roster device (`slot_id_hex` as `linked_devices` names it, `is_this_device`, and `account_pq_key_hash_hex`, the account post-quantum key in that device's leaf, verified against the leaf, or `None` while the device has no leaf tagged with its slot or its leaf carries no valid proof). It is `None` until this device trusts a device group, and always unless the host turns device groups on. `account_pq_key_hash_hex` is the key this device's own proofs carry, for the device group's ciphersuite when it has one. `key_package_slots` has one `KeyPackageSlotStatusFfi` per configured ciphersuite, the primary (`0x0001`) slot first: `slot_id_hex` (`None` until the slot exists), `published` (a relay accepted its current KeyPackage and the slot was not withdrawn since) with that event's `event_id_hex` and `published_at`, `replacement_pending`, and the account key the current KeyPackage carries. Every key is shown as its SHA-256, 64 lowercase hex characters, the form `peer_pq_key_alerts` uses; show a short prefix for comparison by eye. Nothing secret is read or returned. A roster that cannot be read fails with `MarmotKitError::Runtime` (details `device group refused: roster_unavailable`). Reads local state with no network I/O; refresh on `LinkedDevicesChanged`, otherwise not evented. Runs on the account worker.
+
+</details>
+
+<details>
 <summary>commands/media.rs</summary>
 
 ### `parse_media_imeta_tag`
@@ -1593,13 +1712,19 @@ Backward-compatible single-attachment send helper. Prefer `send_media_attachment
 
 Encrypt plaintext attachments, upload the ciphertext blobs, and optionally send the resulting media references into the group. Upload references include local `source_epoch_identity`; preserve it unchanged when saving or sending them. Each body is first kept in the account's encrypted media store, so the sender reads its own attachments locally once the message is confirmed; a body the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull` before anything is uploaded.
 
+MDK signs each ciphertext's Blossom upload with a fresh key, not the Nostr account key. Server fallback reuses that upload key for the same ciphertext. If no server accepts the upload key, the upload fails without asking the account to sign.
+
+For JPEG, PNG/APNG, WebP, and GIF attachments (detected from magic bytes), MDK losslessly strips EXIF, XMP, IPTC, comments, embedded thumbnails, and trailing container bytes before staging and encryption (retaining only a canonical non-default `Orientation` tag `2..=8` when present) and fails closed if a supported image container is malformed. Other file types (such as PDF, video, audio, or HEIC/AVIF) pass through unchanged.
+
+When the group has moved to another epoch or branch by the time an upload finishes, every upload call encrypts the stored bodies again at the current epoch and uploads them again, up to twice, before it returns or sends, under the same server rules as its first upload. A commit still held in convergence when the upload finishes is not seen then: admission can apply it and fail the same call with `MediaReferenceStaleEpoch`. When a ReInit replaced the group while the upload was in flight and this device has joined the successor, the bodies are encrypted again for the successor at its current epoch, and the returned references and a sent message belong to the successor (mdk#4194). Each re-upload leaves the superseded blob on the server. If the group keeps moving through both re-uploads, the call fails with `MediaReferenceStaleEpoch` and releases the stored bodies; with `send = false` that error now comes from the upload call itself. `processed_bytes` keeps its maximum through a re-upload. Byte uploads (`upload_media` and its client-token form) allow up to 48 minutes for the outer worker-response wait (`AccountWorkerResponseTimedOut`) so up to two re-uploads fit within the deadline; waiting for a media admission slot keeps the 16-minute bound.
+
 ### `Marmot::upload_media_files`
 
 **Current.** **C:** `marmot_upload_media_files`.
 
-File-backed `upload_media` for large attachments. Each `source_path` (a regular file, not a symlink; `expected_size` must match when set, and the file must not change while it is read) is copied into the account's encrypted media store with 64 KiB buffers before the first PUT, so plaintext never crosses the FFI as a byte array. A source the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull` before anything is uploaded. The ciphertext is never written to disk: one pass over the stored copy computes its digest, and each PUT streams it again. Ordered server fallback re-sends identical ciphertext from offset 0; a server whose descriptor omits or mismatches `sha256`/`size` fails over. The batch ciphertext ceiling is `max_file_media_ciphertext_bytes()`, including each 16-byte AEAD tag. The stored copy becomes the sender's local attachment once the message is confirmed; no retention budget applies. Explicit large acquisitions stream ciphertext into private files and authenticate it before bounded local publication; resumable ciphertext checkpoints never grant readable plaintext. Legacy array APIs retain their smaller bounds. `control` reports monotonic `processed_bytes` and cancels preparation, transfer and fallback. There is no dedicated cancellation error variant: after an error, `control.is_cancelled()` distinguishes requested cancellation (`InvalidMediaReference`, detail `media transfer cancelled`). A failed or cancelled upload deletes its stored copies; after a crash, the account worker's media sweep removes copies no upload owns, and an upload that is never sent expires after seven days. `processed_bytes` covers the copy, the digest pass and the transfer.
+File-backed `upload_media` for large attachments. Each `source_path` (a regular file, not a symlink; `expected_size` must match when set, and the file must not change while it is read) is copied into the account's encrypted media store with 64 KiB buffers before the first PUT, so plaintext never crosses the FFI as a byte array. A source the disk cannot hold beyond the attachment policy's `disk_reserve` fails with `StorageFull` before anything is uploaded. The ciphertext is never written to disk: one pass over the stored copy computes its digest, and each PUT streams it again. Ordered server fallback re-sends identical ciphertext from offset 0; a server whose descriptor omits or mismatches `sha256`/`size` fails over. The batch ciphertext ceiling is `max_file_media_ciphertext_bytes()`, including each 16-byte AEAD tag. The stored copy becomes the sender's local attachment once the message is confirmed; no retention budget applies. Explicit large acquisitions stream ciphertext into private files and authenticate it before bounded local publication; resumable ciphertext checkpoints never grant readable plaintext. Legacy array APIs retain their smaller bounds. `control` reports monotonic `processed_bytes` and cancels preparation, transfer and fallback. There is no dedicated cancellation error variant: after an error, `control.is_cancelled()` is set when the host cancelled (`InvalidMediaReference`, detail `media transfer cancelled`) or when the upload was dropped in flight because the account worker stopped (`TransportClosed`); a failed upload does not set it. A failed or cancelled upload deletes its stored copies before returning; after a crash, the account worker's media sweep removes copies no upload owns, and an upload that is never sent expires after seven days. `processed_bytes` covers the copy, the digest pass and the transfer.
 
-File-backed uploads have no fixed worker-response timeout; per-endpoint network deadlines still apply. Cancellation observed before message admission starts prevents publication. Admission is not interruptible once started, including while durable acceptance is pending.
+File-backed uploads have no fixed worker-response timeout; per-endpoint network deadlines still apply. A commit during the upload is handled as `upload_media` describes. Cancellation observed before message admission starts prevents publication. Admission is not interruptible once started, including while durable acceptance is pending.
 
 ### `Marmot::upload_message_draft_attachments`
 
@@ -1611,7 +1736,12 @@ File-backed uploads have no fixed worker-response timeout; per-endpoint network 
 
 **Compatibility.** Prefer retained local access plus transfer controls for received chat media. Explicit one-shot fetch remains supported.
 
-Fetch an encrypted media blob and decrypt it using the group's encrypted media component secret.
+Fetch an encrypted media blob and decrypt it using the group's encrypted media component secret. The result's `verification` says what the returned bytes really are, as for a local asset.
+Pass the id of the message that carries the reference. MDK checks its sender against the block list right before the
+fetch starts: while the account blocks the sender it fetches nothing and fails with `HeldForBlockedAccount`, which a
+host shows as a placeholder rather than an error. A message whose tags do not carry the reference is refused as
+`MediaUnfetchable`. A fetch already running when the block lands may finish. A message no hop of the chat stores is
+`MediaUnfetchable`.
 
 ### `Marmot::list_media`
 
@@ -1720,6 +1850,16 @@ Securely scrub and prune expired disappearing-message plaintext for a group acco
 
 Run the engine-owned disappearing-message sweep for one account using the supplied Unix wall-clock time in milliseconds. Each group reports pruning, a fail-closed deferral, or a privacy-safe failure category.
 
+### `Marmot::next_retention_sweep_due`
+
+**Current.**
+
+When `sweep_expired_retention` next has work to do for one account, given the supplied Unix wall-clock time in milliseconds, so a host can schedule its background sweep instead of waking on a fixed timer. `due_at_ms` is the first moment a sweep could prune something: the earliest pinned expiry plus the sweep's clock-skew tolerance, whatever the group's policy is today and whether or not the group is visible. It is at or before `now_ms` when a sweep would prune now, and `None` when nothing will expire. The sweep may still defer a group at that moment, for a newer row inside the tolerance or an unread one.
+
+Expired rows the sweep defers as unread have no deadline of their own and are left out: they wait for the account to read them, or for their sender to be blocked. Ask again after anything that can add or free an expiry: a sweep, a sync, sending or recording a message, a retention change, marking messages read, or a block-list change.
+
+Schedule defensively. A sweep whose prune fails (`RetentionSweepStatusFfi::Failed`) leaves its rows, so the answer stays due now: back off between such sweeps rather than sweeping again at once. A due time can also find nothing to prune, when a newer row inside the tolerance or an unread row defers the group, so keep a minimum gap between wakes. If this call itself fails, fall back to a timer.
+
 ### `Marmot::edit_message`
 
 **Current.**
@@ -1826,7 +1966,7 @@ Read a bounded page of dismissal labels.
 
 **Current.**
 
-Privately report a user to the deployment's moderation team: a NIP-56 kind-1984 report about `reported_pubkey` (hex or `npub`), sealed by the account key and gift-wrapped per NIP-59 to the configured reports key, published only to the configured relays. It carries the reported key, the NIP-56 type mapped from `reason`, an origin label and the trimmed explanation (at most 1,000 characters; empty is omitted), and never message content, message ids, group ids or relay metadata. Additive to `report_message`, which stays the in-group path and is unchanged; "Block and Report" still calls `block_user` separately. `Published`, `AcceptedPending` and `CompletionUnknown` follow send summaries: the two retained states are queued, retried on catch-up and must not be resubmitted. A repeat of the same reported key, reason and origin within 10 minutes returns the existing outcome. Typed errors: `ModerationReportingNotConfigured`, `InvalidReportedPublicKey`, `CannotReportSelf`, `ModerationReportRateLimited` (20 per account per hour). Sign-out and wipe delete the account's queued reports. See [moderation reports](../../docs/marmot-architecture/moderation-reports.md).
+Privately report a user to the deployment's moderation team: a NIP-56 kind-1984 report about `reported_pubkey` (hex or `npub`), sealed by the account key and gift-wrapped per NIP-59 to the configured reports key, published only to the configured relays. It carries the reported key, the NIP-56 type mapped from `reason`, the deployment's `report` label and the trimmed explanation (at most 1,000 characters; empty is omitted), with a NIP-59-randomized `created_at` timestamp; it never carries message content, message ids, group ids, relay metadata or whether the reporter also blocked the account. Additive to `report_message`, which stays the in-group path and is unchanged; "Block and Report" still calls `block_user` separately. `Published`, `AcceptedPending` and `CompletionUnknown` follow send summaries: the two retained states are queued, retried on catch-up and must not be resubmitted. A repeat of the same reported key and reason within 10 minutes returns the existing outcome regardless of `origin`. Typed errors: `ModerationReportingNotConfigured`, `InvalidReportedPublicKey`, `CannotReportSelf`, `ModerationReportRateLimited` (20 per account per hour). Sign-out and wipe delete the account's queued reports. See [moderation reports](../../docs/marmot-architecture/moderation-reports.md).
 
 ### `Marmot::moderation_reporting_available`
 
@@ -2133,6 +2273,35 @@ Clear the account native-push registration.
 
 Inspect group push-routing debug information; do not log sensitive identifiers indiscriminately.
 
+### `Marmot::push_server_kem_config`
+
+**Current.**
+
+Read the `marmot-push-v2` authenticated server KEM configuration (`MLKEM768-X25519`, `0x647a`) bound to `server_pubkey_hex`: the key the host set, else the deployment's `push_server_kems` entry (with `updated_at_ms` 0), else `None`.
+
+### `Marmot::set_push_server_kem_public_key`
+
+**Current.**
+
+Persist or rotate an authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`) server KEM public key tied to `server_pubkey_hex` and retry any pending push shares under the updated `server_key_id`. Fails closed on invalid server public keys or malformed KEM lengths; never pass unauthenticated peer- or relay-supplied keys.
+
+### `Marmot::upsert_push_registration_v2`
+
+**Current.**
+
+Register or update the account's native push token with an optional authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`) server KEM public key (`server_kem_pk`) and share across groups (publishing `marmot-push-v2` records where `LeafNode[0x8013]` and authenticated server KEM are available, with coexistence fallback to `marmot-push-v1` only when permitted by group policy).
+
+</details>
+
+<details>
+<summary>commands/reference.rs</summary>
+
+### `decode_reference`
+
+**Current free function.** Generated Swift/Kotlin name: `decodeReference`.
+
+Decode one Nostr reference token into its typed target with no network, account or runtime access. Pass the token and the context that decides the accepted families: `npub`, `nprofile`, `note`, `nevent` and `naddr` cross bare or `nostr:`-wrapped wherever their family is admitted. `Identity` resolves account keys — bare hex keys plus `npub`/`nprofile` in both spellings; a `nostr:`-wrapped hex token is `Malformed` there, because hex crosses bare only in the identity context. `Event` resolves preview-style references: hex event ids in both spellings, `note`, `nevent`, `naddr`. `Prose` resolves explicit family references only — hex is ambiguous in prose (a bare 32 bytes is both an event id and a public key) and fails as `Malformed` in either spelling. The deprecated `nrelay` family is a bounded `Malformed` in all three contexts, bare or `nostr:`-wrapped. The target is a lowercase-hex public key, a lowercase-hex event id or a `(kind, author, d)` coordinate. The returned `relay_hints`, `author_hint` and `kind_hint` fields are untrusted query inputs, never identity. Failures are bounded reasons (`Malformed`, `UnsupportedFamily`, `SecretRejected`) on the function's own `ReferenceDecodeErrorFfi` error and never echo the input; an `nsec` is never resolved on any context. Use it wherever message prose or stored links must name an identity, event or coordinate: the preview methods accept only their own event-reference families, and follow-list methods only identity references.
+
 </details>
 
 <details>
@@ -2219,7 +2388,7 @@ Whether this device started fresh and still trusts no device group, so the app c
 
 **Current.**
 
-List the sign-ins of this account that this device does not recognize, the earliest to appear first. Each is a fresh, valid KeyPackage of this account in a slot that neither this device nor the roster of its device group knows: someone holding the account's key signed in there. An entry with `before_this_device` was found by this device's first check, so it was signed in before this device: ask whether the user still has it, with `last_seen_at`. Any other is new: ask whether it was them, with `client` and `appeared_at`. A `LinkedElsewhere` or `RejectedElsewhere` entry was answered on another device while its prompt waited here; offer Dismiss. A sign-in whose slot empties stays listed with `signed_in` false. Linking one is device pairing's, started from its `slot_id_hex`. Read from local state with no network I/O; the account checks its slots at open, every six hours, and soon after one of its KeyPackages arrives live. Always empty unless the host turns device groups on. Refresh on `MarmotEventFfi::UnrecognizedSignInsChanged`, which may fire with no visible change. Runs on the account worker.
+List the sign-ins of this account that this device does not recognize, the earliest to appear first. Each is a fresh, valid KeyPackage of this account in a slot that neither this device nor the roster of its device group knows: someone holding the account's key signed in there. An entry with `before_this_device` was found by this device's first check, so it was signed in before this device: ask whether the user still has it, with `last_seen_at`. Any other is new: ask whether it was them, with `client` and `appeared_at`. A `LinkedElsewhere` or `RejectedElsewhere` entry was answered on another device while its prompt waited here; offer Dismiss. A sign-in whose slot empties stays listed with `signed_in` false. One with `other_pq_key` holds another post-quantum key than the account's, or none: contacts will see a security warning until it is linked from this device, so lead "that was me" into linking; it is set only while this device holds the account's key in a post-quantum device group. Linking one is device pairing's, started from its `slot_id_hex`. Read from local state with no network I/O; the account checks its slots at open, every six hours, and soon after one of its KeyPackages arrives live. Always empty unless the host turns device groups on. Refresh on `MarmotEventFfi::UnrecognizedSignInsChanged`, which may fire with no visible change. Runs on the account worker.
 
 </details>
 
@@ -2595,7 +2764,7 @@ Return the signer account public key as hex or npub.
 
 **Host callback.**  **C:** not exposed; external-signer callback vtable is not implemented.
 
-Sign a serialized unsigned Nostr event and return the signed event JSON.
+Sign a serialized unsigned Nostr event and return the signed event JSON. Account identity proofs arrive as local, never-published `kind 450` (`0x8009`) and `kind 490` (`0x8011`) events; a signer that allowlists kinds must allow both.
 
 ### `ExternalAccountSignerFfi::nip04_encrypt`
 
@@ -2894,13 +3063,13 @@ Consume raw timeline deltas or a replacement page. Use either next or next_updat
 
 **Lower-level.** For the corresponding lower-level subscription; use prepared screen windows for default chat UI.
 
-Extend the materialized window toward older history by up to `count` messages and return the new window. The returned page is already sorted, deduplicated, capped, and carries correct `has_more_before` / `has_more_after` flags — render it directly; no client-side merging or windowing is required. The store read runs off the caller thread and uses a different lock than `next()`, so a host driving `next()` on a background task can paginate without blocking (and this never blocks the UI thread, unlike the synchronous `Marmot::timeline_messages`).
+Extend the window toward older history by up to `count` messages. Render the returned page directly. It is sorted, deduplicated, capped, and includes both pagination flags. Storage reads run off the caller thread. Pagination does not wait for a parked `next()` call, but it can wait for a refresh retry.
 
 ### `TimelineMessagesSubscription::paginate_forwards`
 
 **Lower-level.** For the corresponding lower-level subscription; use prepared screen windows for default chat UI.
 
-Extend the materialized window toward the live head by up to `count` messages and return the new window. Reaching the head re-anchors the window (`has_more_after` becomes false). Same windowing/threading guarantees as `paginate_backwards`(Self::paginate_backwards).
+Extend the window toward the live head by up to `count` messages. Reaching the head clears `has_more_after`. The threading and refresh rules are the same as for [`paginate_backwards`](#timelinemessagessubscriptionpaginate_backwards).
 
 ### `GroupStateSubscription::snapshot`
 
@@ -2949,9 +3118,37 @@ Wait for the next value; None means the observation ended. Bind one receive loop
 <details>
 <summary>Host-managed automatic attachment acquisition</summary>
 
+### `Marmot::automatic_fetch_policy`
+
+Read the account's durable `AutomaticFetchPolicyFfi` (`images`, `videos`, `audio`, `files`, `remote_avatars`, `sender_audience`, `host_policy`). Defaults to `Always` for images/audio/remote avatars, `UnmeteredOnly` for videos, `Never` for files, `AllMembers` sender audience, and `TrustedServersOnly` host policy.
+
+### `Marmot::set_automatic_fetch_policy`
+
+Persist the account's durable `AutomaticFetchPolicyFfi`. Immediately revokes stale in-flight automatic approvals, pauses affected automatic transfers, and wakes attachment and avatar workers.
+
+### `Marmot::begin_network_class_update`
+
+Revoke current runtime network approval and issue a single-use runtime/account generation token before evaluating OS network or Lockdown Mode state. Works in both `NativeAutomatic` and `HostManaged` modes. Do not persist the token or reuse it across callbacks.
+
+### `Marmot::set_runtime_network_class`
+
+Apply a runtime-only `RuntimeNetworkClassFfi` (`Unknown`, `Offline`, `Metered`, `Unmetered`, `Restricted`) for the current, unused generation. Stale or replayed generations return `false`. Never persisted to disk. `Restricted` denies all automatic fetches (OS Lockdown Mode, R9).
+
+### `Marmot::trusted_fetch_senders`
+
+List all explicitly trusted sender public keys (lowercase 64-character hex) for this account's automatic fetch policy. Private to the local account store; never published to Nostr.
+
+### `Marmot::set_trusted_fetch_sender`
+
+Add (`trusted = true`) or remove (`trusted = false`) a sender public key in this account's explicit trusted-sender allowlist. Returns whether membership changed. Removing trust immediately revokes in-flight automatic approvals while preserving already-ready local files.
+
+### `Marmot::clear_trusted_fetch_senders`
+
+Clear all explicitly trusted sender public keys for this account. Returns whether any entries were removed. Immediately revokes in-flight automatic approvals while preserving already-ready local files.
+
 ### `Marmot::begin_attachment_permission_update`
 
-Revoke automatic permission for this account before asynchronous network/preference evaluation. Returns a single-use runtime/account generation. Requires HostManaged construction; do not persist the token or mint a new one from a stale callback. See the [host-managed contract](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
+Deprecated compatibility shim: revoke automatic permission for this account before asynchronous network/preference evaluation. Prefer `begin_network_class_update` and `set_runtime_network_class`. Returns a single-use runtime/account generation. Requires HostManaged construction; do not persist the token or mint a new one from a stale callback. See the [host-managed contract](ATTACHMENT-ACCESS.md#host-managed-automatic-acquisition-0104).
 
 ### `Marmot::request_automatic_attachment`
 
@@ -2972,9 +3169,9 @@ Read a retained submission's local state without relay I/O. `None` means no reta
 association. `Completed` describes the worker attempt; inspect its summary disposition
 and follow timeline updates for later delivery. `Queued` and `EngineOwned` name the
 send's event (`message_id_hex`), so a host that lost the acceptance learns it by asking
-rather than by submitting again. `RefusedNewMembers` is final: a send
-limited to member accounts was not sent because the group has a member it leaves out.
-See [local sends](LOCAL-SENDS.md).
+rather than by submitting again. `RefusedNewMembers` is final: a send limited to member accounts
+(`send_custom_event_to_members_with_client_token`) was not sent because an unlisted account was
+present in the selected encryption epoch when the engine was about to encrypt. See [local sends](LOCAL-SENDS.md).
 
 ### `Marmot::edit_local_message_with_client_token`
 
@@ -2999,7 +3196,11 @@ acceptance, not delivery; never clear a newer composer on completion. See [local
 
 ### `Marmot::send_prepared_media_with_client_token`
 
-Admit an uploaded ordinary-media snapshot with its stable client token and optional captured draft revision. Conditional consumption is transactional, bound to ordered plaintext SHA-256 hashes, and preserves newer drafts. The method has no reply target. See the [captured-media contract](LOCAL-SENDS.md#captured-ordinary-media-drafts) for token replay, interruption recovery and matching bindings.
+Admit an uploaded ordinary-media snapshot with its stable client token and optional captured draft revision. Conditional consumption is transactional, bound to ordered plaintext SHA-256 hashes, and preserves newer drafts. For a reply, use `send_prepared_media_reply_with_client_token`. See the [captured-media contract](LOCAL-SENDS.md#captured-ordinary-media-drafts) for token replay, interruption recovery and matching bindings.
+
+### `Marmot::send_prepared_media_reply_with_client_token`
+
+`send_prepared_media_with_client_token` as a reply to `target_message_id`: the media event carries the `e` and `q` tags of `reply_to_message_with_client_token`, which refuses only a blank target. A captured draft is consumed only while that revision is current and replies to the same target; a newer or cleared draft never blocks admission. See the [captured-media contract](LOCAL-SENDS.md#captured-ordinary-media-drafts).
 
 ### `Marmot::send_custom_event_with_client_token`
 
@@ -3008,11 +3209,32 @@ token correlation and status reporting as `send_text_with_client_token`. Use it 
 answer or a control sent to an agent (kind 1202): the same token after a restart returns
 the same event and sends nothing, so a retried interrupt is not sent twice. See [local sends](LOCAL-SENDS.md).
 
+### `Marmot::send_custom_event_to_members_with_client_token`
+
+**C:** `marmot_send_custom_event_to_members_with_client_token`.
+
+`send_custom_event_with_client_token` limited to the listed member accounts: 64-character
+hex account public keys, including the sending account's. The list limits accounts, not
+devices; history delivery to devices linked later is governed separately. Case, order,
+and duplicates are ignored. If an unlisted account is present in the selected encryption
+epoch when the engine is about to encrypt the event, it is not sent and `local_send_status`
+reports `RefusedNewMembers` (re-check the group roster and submit again with a new token if
+it should still be sent); an account that joined and left before encryption does not cause
+refusal. The normalized member list is part of the request bound to `client_token`. See
+[local sends](LOCAL-SENDS.md).
+
 ### `Marmot::send_text_with_client_token`
 
 Admit text durably outside the account publication queue. Use one token per logical
 submission and reconcile by the exact token on timeline rows. Acceptance survives
 caller cancellation and restart; delivery uses ordinary subscriptions. See [local sends](LOCAL-SENDS.md).
+
+### `Marmot::submit_tagged_media`
+
+Durably admit a kind-9 message carrying uploaded attachments and application
+tags, such as NIP-30 custom emoji and inline reply references. Preserve upload
+epoch identities and attachment order. Reuse the original token and payload
+to recover the same local send identity. See [retry and delivery status](LOCAL-SENDS.md).
 
 ### `Marmot::submit_tagged_reply`
 
@@ -3045,11 +3267,15 @@ The result includes uploaded references and optional local acceptance. Uploads t
 are not idempotent or restart-resumable; query token status after unknown outcomes.
 See [local sends](LOCAL-SENDS.md) for cancellation and epoch-bound media handling.
 
+### `Marmot::abandon_uploaded_media`
+
+Release the staging of uploaded references the host will not admit, such as a `send = false` upload whose send was cancelled or refused for good. References a pending or engine-owned message owns keep their staging; repeating the call is safe. Returns once the release is durable. See [local sends](LOCAL-SENDS.md#media).
+
 ### `Marmot::upload_media_files_with_client_token`
 
 **C:** `marmot_upload_media_files_with_client_token`.
 
-File-backed `upload_media_with_client_token`: every attachment is stored locally and uploaded before durable token admission; a source the disk cannot hold fails with `StorageFull` before anything is uploaded. Cancellation observed before admission starts returns an error and admits nothing. Once admission starts it is not interruptible, even before durable acceptance returns; follow `local_send_status` and timeline delivery, including uncertain-delivery handling. Admission rejects references from a source epoch that is no longer current with `MediaReferenceStaleEpoch` (upload again), and refuses while the group's epoch is unsettled with `MediaReferenceEpochUnsettled` (sync and send again). There is no fixed worker-response timeout; per-endpoint network deadlines still apply.
+File-backed `upload_media_with_client_token`: every attachment is stored locally and uploaded before durable token admission; a source the disk cannot hold fails with `StorageFull` before anything is uploaded. Cancellation observed before admission starts returns an error and admits nothing. Once admission starts it is not interruptible, even before durable acceptance returns; follow `local_send_status` and timeline delivery, including uncertain-delivery handling. Admission rejects references from a source epoch that is no longer current with `MediaReferenceStaleEpoch` (upload again). The epoch-pinned engine send runs after admission, so a refusal there, for an unsettled epoch or a branch change at the same epoch number, is reported by `local_send_status` as `Rejected`, which does not say why, rather than returned by the call. There is no fixed worker-response timeout; per-endpoint network deadlines still apply.
 
 </details>
 
@@ -3140,7 +3366,7 @@ A deployment with no services: recovery requires every relay on a route, onboard
 
 **Current free function.** Generated Swift/Kotlin name: `marmotDeploymentWhiteNoise`. **C:** `marmot_deployment_white_noise`.
 
-White Noise's deployment: its recovery relays, discovery indexers, media and image servers, Vertex Open Ranking, moderation label namespace and keychain service `com.marmot.whitenoise`. White Noise apps pass it to every constructor. Keep `keychain_service` unchanged for an existing install, or its account secrets are stranded.
+White Noise's deployment: its recovery relays, discovery indexers, media and image servers, Vertex Open Ranking, moderation label namespace, keychain service `com.marmot.whitenoise`, its relays' 2 MiB event limit and its staging and production push servers' `marmot-push-v2` keys. White Noise apps pass it to every constructor. Keep `keychain_service` unchanged for an existing install, or its account secrets are stranded.
 
 </details>
 
@@ -3157,7 +3383,7 @@ Take the initial status exactly once; later calls return `None`. Use `next` for 
 
 ### `Marmot::backup_history_availability`
 
-Read private words-again hints for a currently joined chat, using its variable-length MLS group id. A hint does not prove downloadable content or create membership. Re-read after a restore-watch revision or real join.
+Read private words-again hints for a currently joined chat, using its variable-length MLS group id. A hint does not prove downloadable content or create membership; `recovery_public_key_hex` is variable-length lowercase hex (2,446 hex chars for Recovery Key v2 `tagged_pk`, or 64 hex chars for legacy 32-byte v1 keys). Re-read after a restore-watch revision or real join.
 
 ### `Marmot::backup_restore_status`
 
@@ -3169,11 +3395,11 @@ Read the selected account backup settings, including whether this device writes.
 
 ### `Marmot::begin_backup_restore`
 
-Start one ephemeral manual history-only restore per account from old recovery words. Only current own-leaf member chats can receive history; current keys and archived preferences stay unchanged. Keep the returned opaque operation token for cancellation. Clear host-owned word copies promptly; generated strings are not secure buffers.
+Start one ephemeral manual history-only restore per account from existing recovery words; accepts both 24-word Recovery Key v2 and legacy 12-word v1 phrases and rejects other word counts. Only current own-leaf member chats can receive history; current keys and archived preferences stay unchanged. Keep the returned opaque operation token for cancellation. Clear host-owned word copies promptly; generated strings are not secure buffers.
 
 ### `Marmot::begin_recovery_words`
 
-Generate twelve new words for backup setup and two 1-based confirmation positions. Show once and confirm answers in that order. Never persist or log the words; this is separate from restoring with existing words.
+Generate twenty-four new BIP-39 words (Recovery Key v2: `MLKEM768-X25519`, `HKDF-SHA384`, `ChaCha20Poly1305`) for backup setup and two 1-based confirmation positions. Show once and confirm answers in that order. Never persist or log the words; this is separate from restoring with existing words.
 
 ### `Marmot::cancel_backup_restore`
 
@@ -3327,7 +3553,17 @@ Create an offline MDK-owned session from a bunker URI, pairing config, or secret
 
 [Session lifecycle](README.md#nip-46-accounts)
 
+### `Marmot::begin_nip46_onboarding`
+
+**Current.**
+
+Adopt an already-verified `Ready` MDK-owned NIP-46 session into MDK's durable interactive onboarding flow without publishing relay lists or KeyPackages yet. Await successful `connect` first; other states, foreign-owner handles (`ExternalSignerMismatch`), unlinked accounts, and existing local-signing accounts are rejected without mutating account state. Persists the NIP-46 credentials and gates the account until `run_onboarding` reaches `snapshot.ready`. Cold restarts restore the NIP-46 session and keep the account gated; `nip46_resume` returns the live session during setup, and `cancel_onboarding` / `recover_onboarding` detach and erase the local pairing.
+
+[Session lifecycle](README.md#nip-46-accounts)
+
 ### `Marmot::nip46_login`
+
+**Compatibility.** Prefer `begin_nip46_onboarding` for an interactive imported-account workflow.
 
 Create or reopen the external account using the verified shared signer and persist its communication credentials through MDK's configured secret store. Requires a successful explicit `connect` and an already-verified `Ready` session; other states are rejected without connecting, discovering relays, or creating an account. Messaging relay-list discovery and default publication follow external-signer login. Empty inbox relays reuse defaults. A session from another Marmot object returns `ExternalSignerMismatch` before network work.
 

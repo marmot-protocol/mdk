@@ -8,7 +8,7 @@ user manual (commands, flags, JSON fields) is [`README.md`](README.md); keep it 
 - Keep `wn` product-facing. Do not add smoke-test-only commands here.
 - Keep `wn` and `wnd` on the real account/session/transport path through `marmot-account` and
   `marmot-app`.
-- Use relay-backed test support for local coverage. Prefer `nostr-relay-builder::MockRelay` in crate tests and Docker
+- Use relay-backed test support for local coverage. Prefer `nostr_sdk::local_relay::MockRelay` in crate tests and Docker
   local relays for true CLI/daemon end-to-end checks.
 - Keep Nostr public keys as the CLI identity layer. Do not introduce user-label account selection in product
   commands.
@@ -64,7 +64,7 @@ behavior and JSON fields are documented in the README; the rules below are the o
   unreleased changelog fragments when changing them.
 - Other namespaces: `chats`, `follows`, `profile`, `relays`, `settings`, `users`, `notifications`, `debug`,
   `usage-diagnostics`.
-- `devices` (list and start/status/confirm-match/approve/cancel) uses the existing daemon-owned runtime and refuses
+- `devices` (list, status, and link start/status/confirm-match/approve/cancel) uses the existing daemon-owned runtime and refuses
   local execution. Device groups are on unless `WN_DEVICE_GROUPS=0` reaches `wnd`. Do not add a CLI pairing store. Other account commands
   retain one-shot worker behavior; the documented dev-testing limit requires a persistent matching daemon and explicit
   `--socket`/`WN_SOCKET` selection to prevent fallback. A one-shot worker can answer a pending request and lose its

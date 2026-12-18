@@ -60,12 +60,6 @@ mdk#379).
 
 ## Current enforcement
 
-Terminal harness startup tracing may include the selected execution profile and
-typed approval/isolation support states. These are fixed enum values only
-(`inherit`, `autonomous`, `unrestricted`, and capability states such as
-`preserve_denies` or `not_provided`); backend configuration values and paths
-remain prohibited.
-
 `crates/cgka-conformance-simulator/tests/tracing_audit.rs` scans production Rust source for qualified and imported
 tracing calls. It requires explicit `target` and `method` fields, rejects known-sensitive token names inside tracing
 macro bodies, and rejects raw-error interpolation (`error = %err`, `{err}`-style message formatting) so error `Display`

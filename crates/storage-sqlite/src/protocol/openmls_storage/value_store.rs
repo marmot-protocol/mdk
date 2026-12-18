@@ -1,4 +1,6 @@
 use super::labels::{OpenMlsValueLabel, ValueSensitivity, build_key, build_key_legacy};
+use super::value_codec_v3;
+pub(super) use super::value_codec_v3::VALUE_ENCODING_V3_PREFIX;
 use super::{SqliteOpenMlsStorage, SqliteOpenMlsStorageError};
 use crate::base::codec::{SensitiveBytes, serialize_sensitive_json};
 use crate::base::connection::CachedSql;
@@ -8,17 +10,10 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 use serde::{Serialize, Serializer};
 
-/// Leading bytes of a MessagePack-encoded value. Rows written before this
-/// encoding are serde_json documents, which never begin with NUL, so a read
-/// tells the two apart by this prefix and older rows keep decoding until
-/// their next write replaces them.
-///
-/// serde_json spelled every `Vec<u8>` as an array of decimal integers: four
-/// times the bytes on disk and a text integer parse per byte on every read.
-/// A 64-member ratchet tree was 111 KB of JSON, parsed twice per app-message
-/// send. MessagePack is self-describing, which OpenMLS's hand-written
-/// `Deserialize` impls require, so a positional format such as postcard
-/// cannot serve here.
+/// Leading bytes of a legacy v2 MessagePack-encoded value. New writes use
+/// [`VALUE_ENCODING_V3_PREFIX`] (`[0x00, 0x03]`), which packs byte slices
+/// natively and deduplicates repeated large blobs; v2 and pre-v2 `serde_json`
+/// rows stay readable indefinitely until their next write replaces them.
 pub(super) const VALUE_ENCODING_V2_PREFIX: [u8; 2] = [0x00, 0x02];
 
 /// Labels whose raw row bytes leave this crate and are parsed by the engine
@@ -36,9 +31,7 @@ fn encode_public<T: Serialize + ?Sized>(
     if label_stays_json(label) {
         return Ok(serde_json::to_vec(value)?);
     }
-    let mut out = VALUE_ENCODING_V2_PREFIX.to_vec();
-    rmp_serde::encode::write(&mut out, value)?;
-    Ok(out)
+    value_codec_v3::encode_public(value)
 }
 
 fn encode_secret<T: Serialize + ?Sized>(
@@ -48,26 +41,27 @@ fn encode_secret<T: Serialize + ?Sized>(
     if label_stays_json(label) {
         return Ok(serialize_sensitive_json(value)?);
     }
-    let mut out = SensitiveBytes::with_capacity(256);
-    std::io::Write::write_all(&mut out, &VALUE_ENCODING_V2_PREFIX)
-        .expect("in-memory sensitive buffer write cannot fail");
-    rmp_serde::encode::write(&mut out, value)?;
-    Ok(out)
+    value_codec_v3::encode_secret(value)
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, SqliteOpenMlsStorageError> {
-    match bytes.strip_prefix(&VALUE_ENCODING_V2_PREFIX) {
-        Some(body) => Ok(rmp_serde::from_slice(body)?),
-        None => Ok(serde_json::from_slice(bytes)?),
+pub(in crate::protocol::openmls_storage) fn decode<T: DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, SqliteOpenMlsStorageError> {
+    if let Some(body) = bytes.strip_prefix(&VALUE_ENCODING_V3_PREFIX) {
+        value_codec_v3::decode(body)
+    } else if let Some(body) = bytes.strip_prefix(&VALUE_ENCODING_V2_PREFIX) {
+        Ok(rmp_serde::from_slice(body)?)
+    } else {
+        Ok(serde_json::from_slice(bytes)?)
     }
 }
 
 impl SqliteOpenMlsStorageError {
     /// Whether this is what [`decode`] returns for a stored value that does
-    /// not deserialize, in either encoding. A read that recovers from corrupt
-    /// rows matches on this rather than one variant, so the current encoding's
-    /// failures recover like legacy JSON ones while SQLite, lock and closed
-    /// store errors still propagate.
+    /// not deserialize, in any encoding (v3, v2 MessagePack, or legacy JSON).
+    /// A read that recovers from corrupt rows matches on this rather than one
+    /// variant, so every encoding's decode failures recover consistently while
+    /// SQLite, lock and closed store errors still propagate.
     pub(super) fn is_undecodable_value(&self) -> bool {
         matches!(self, Self::Serialization(_) | Self::Decode(_))
     }
@@ -84,6 +78,28 @@ impl SqliteOpenMlsStorageError {
             Self::Sqlite(error) => crate::base::codec::sqlite_storage_error(error),
             other => cgka_traits::storage::StorageError::Backend(other.to_string()),
         })
+    }
+}
+
+/// The legacy v2 MessagePack form of `value`, for matching list elements
+/// written before [`VALUE_ENCODING_V3_PREFIX`].
+fn encode_legacy_v2<T: Serialize + ?Sized>(
+    label: OpenMlsValueLabel,
+    value: &T,
+) -> Result<SerializedBuffer, SqliteOpenMlsStorageError> {
+    match label.sensitivity() {
+        ValueSensitivity::Public => {
+            let mut out = VALUE_ENCODING_V2_PREFIX.to_vec();
+            rmp_serde::encode::write(&mut out, value)?;
+            Ok(SerializedBuffer::Public(out))
+        }
+        ValueSensitivity::Secret => {
+            let mut out = SensitiveBytes::with_capacity(256);
+            std::io::Write::write_all(&mut out, &VALUE_ENCODING_V2_PREFIX)
+                .expect("in-memory sensitive buffer write cannot fail");
+            rmp_serde::encode::write(&mut out, value)?;
+            Ok(SerializedBuffer::Secret(out))
+        }
     }
 }
 
@@ -158,9 +174,9 @@ impl SerializedList {
         Ok(())
     }
 
-    /// Remove the first element equal to any of `encodings`. A list written
-    /// before the current encoding holds serde_json elements, so callers pass
-    /// both the current and the legacy form of the value.
+    /// Remove the first element equal to any of `encodings`. Lists written
+    /// across upgrades may hold legacy `serde_json`, v2 MessagePack, or v3
+    /// elements, so callers pass all three encoded forms of the value.
     fn remove_matching(&mut self, encodings: &[SerializedBuffer]) {
         fn remove<T: AsRef<[u8]>>(values: &mut Vec<T>, encodings: &[SerializedBuffer]) {
             if let Some(pos) = values.iter().position(|stored| {
@@ -489,6 +505,7 @@ impl SqliteOpenMlsStorage {
     ) -> Result<(), SqliteOpenMlsStorageError> {
         let encoded = [
             serialize_buffer(label, value)?,
+            encode_legacy_v2(label, value)?,
             encode_legacy_json(label, value)?,
         ];
         let storage_key = build_key(label.as_bytes(), key.clone());
@@ -1243,7 +1260,7 @@ mod tests {
         public
             .push(OpenMlsValueLabel::test_public(b"P"), &TestEntity(7))
             .unwrap();
-        assert!(matches!(public, SerializedList::Public(values) if values == [[0, 2, 7]]));
+        assert!(matches!(public, SerializedList::Public(values) if values == [[0, 3, 0, 7]]));
 
         let mut secret = SerializedList::Secret(Vec::new());
         secret
@@ -1251,7 +1268,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             secret,
-            SerializedList::Secret(values) if values.len() == 1 && values[0].as_slice() == [0, 2, 8]
+            SerializedList::Secret(values) if values.len() == 1 && values[0].as_slice() == [0, 3, 0, 8]
         ));
     }
 
@@ -1271,13 +1288,19 @@ mod tests {
         assert_eq!(decode::<Blob>(&json).unwrap(), blob);
 
         let label = OpenMlsValueLabel::test_public(b"Blob");
+        let v2 = encode_legacy_v2(label, &blob).unwrap();
+        assert!(v2.as_slice().starts_with(&VALUE_ENCODING_V2_PREFIX));
+        assert_eq!(decode::<Blob>(v2.as_slice()).unwrap(), blob);
+
         let current = encode_public(label, &blob).unwrap();
-        assert!(current.starts_with(&VALUE_ENCODING_V2_PREFIX));
+        assert!(current.starts_with(&VALUE_ENCODING_V3_PREFIX));
         assert_eq!(decode::<Blob>(&current).unwrap(), blob);
-        assert!(current.len() < json.len());
+        assert!(current.len() < v2.as_slice().len());
+        assert!(v2.as_slice().len() < json.len());
 
         let secret = encode_secret(OpenMlsValueLabel::test_secret(b"Blob"), &blob).unwrap();
         assert_eq!(secret.as_slice(), current.as_slice());
+        assert!(decode::<Blob>(b"\x00\x03\xff").is_err());
         assert!(decode::<Blob>(b"\x00\x02\xff").is_err());
         assert!(decode::<Blob>(b"[[55],").is_err());
     }
@@ -1309,11 +1332,126 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(raw.as_slice().starts_with(&VALUE_ENCODING_V2_PREFIX));
+        assert!(raw.as_slice().starts_with(&VALUE_ENCODING_V3_PREFIX));
         assert_eq!(
             mls.read_entity::<TestEntity>(label, b"k".to_vec()).unwrap(),
             Some(TestEntity(10))
         );
+    }
+
+    /// Legacy JSON, v2 MessagePack (`0x00 0x02`), and v3 (`0x00 0x03`) rows
+    /// coexist in the same database, read identically, lazily promote to v3 on
+    /// write, and mixed-encoding lists remove elements written by any era.
+    #[test]
+    fn json_v2_and_v3_rows_and_list_elements_coexist_and_promote_lazily() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let mls = &store.openmls;
+        let label = OpenMlsValueLabel::test_secret(b"Coexist");
+
+        let json_val = serde_json::to_vec(&TestEntity(1)).unwrap();
+        let v2_val = encode_legacy_v2(label, &TestEntity(2)).unwrap();
+        mls.write_value(label, b"json".to_vec(), None, json_val)
+            .unwrap();
+        mls.write_value(label, b"v2".to_vec(), None, v2_val.as_slice().to_vec())
+            .unwrap();
+        mls.write_entity(label, b"v3".to_vec(), None, &TestEntity(3))
+            .unwrap();
+
+        assert_eq!(
+            mls.read_entity::<TestEntity>(label, b"json".to_vec())
+                .unwrap(),
+            Some(TestEntity(1))
+        );
+        assert_eq!(
+            mls.read_entity::<TestEntity>(label, b"v2".to_vec())
+                .unwrap(),
+            Some(TestEntity(2))
+        );
+        assert_eq!(
+            mls.read_entity::<TestEntity>(label, b"v3".to_vec())
+                .unwrap(),
+            Some(TestEntity(3))
+        );
+
+        // Rewriting a v2 row promotes it to v3.
+        mls.write_entity(label, b"v2".to_vec(), None, &TestEntity(20))
+            .unwrap();
+        let promoted = read_value_on_connection(
+            &store.lock().unwrap(),
+            &build_key(label.as_bytes(), b"v2".to_vec()),
+            label,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(promoted.as_slice().starts_with(&VALUE_ENCODING_V3_PREFIX));
+        assert_eq!(
+            mls.read_entity::<TestEntity>(label, b"v2".to_vec())
+                .unwrap(),
+            Some(TestEntity(20))
+        );
+
+        // Seed a v2-encoded list containing one JSON element and one v2 element,
+        // append a v3 element, then remove each element by value.
+        let list_label = OpenMlsValueLabel::test_public(b"MixedList");
+        let list_key = b"refs".to_vec();
+        let seed_elements: Vec<Vec<u8>> = vec![
+            serde_json::to_vec(&TestEntity(11)).unwrap(),
+            encode_legacy_v2(list_label, &TestEntity(12))
+                .unwrap()
+                .as_slice()
+                .to_vec(),
+        ];
+        let v2_list = encode_legacy_v2(list_label, &seed_elements).unwrap();
+        mls.write_value(
+            list_label,
+            list_key.clone(),
+            None,
+            v2_list.as_slice().to_vec(),
+        )
+        .unwrap();
+
+        mls.append_entity(list_label, list_key.clone(), None, &TestEntity(13))
+            .unwrap();
+        assert_eq!(
+            mls.read_list::<TestEntity>(list_label, list_key.clone())
+                .unwrap(),
+            vec![TestEntity(11), TestEntity(12), TestEntity(13)]
+        );
+
+        // Removing the v2-encoded element must match via `encode_legacy_v2`.
+        mls.remove_entity(list_label, list_key.clone(), None, &TestEntity(12))
+            .unwrap();
+        assert_eq!(
+            mls.read_list::<TestEntity>(list_label, list_key.clone())
+                .unwrap(),
+            vec![TestEntity(11), TestEntity(13)]
+        );
+
+        // Removing the legacy JSON-encoded element must match via `encode_legacy_json`.
+        mls.remove_entity(list_label, list_key.clone(), None, &TestEntity(11))
+            .unwrap();
+        assert_eq!(
+            mls.read_list::<TestEntity>(list_label, list_key.clone())
+                .unwrap(),
+            vec![TestEntity(13)]
+        );
+
+        // Removing the v3-encoded element leaves an empty list stored in v3.
+        mls.remove_entity(list_label, list_key.clone(), None, &TestEntity(13))
+            .unwrap();
+        assert_eq!(
+            mls.read_list::<TestEntity>(list_label, list_key.clone())
+                .unwrap(),
+            Vec::<TestEntity>::new()
+        );
+        let raw_list = read_value_on_connection(
+            &store.lock().unwrap(),
+            &build_key(list_label.as_bytes(), list_key),
+            list_label,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(raw_list.as_slice().starts_with(&VALUE_ENCODING_V3_PREFIX));
     }
 
     /// Every row is keyed from its own label: each write keys its row by

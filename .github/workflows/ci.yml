@@ -14,12 +14,9 @@ name: CI
 # caches only when a rust-cache input changes.
 #
 # GitHub evicts the least recently used caches once a repository passes 10 GB,
-# so that budget holds only the caches saved here and the wn-agent darwin
-# builds, which wait for the shared macOS runners. Other workflows build without
+# so that budget holds only the caches saved here. Other workflows build without
 # a cache or restore one of these with `save-if: false`;
-# scripts/test_ci_workflow_policy.py checks it. The one other saver is the
-# setup-odin action, which keeps the pinned Odin archive from master runs: one
-# per platform, at most four, about 350 MB in all.
+# scripts/test_ci_workflow_policy.py checks it.
 on:
   pull_request:
   push:
@@ -32,12 +29,14 @@ on:
       - "**/rust-toolchain.toml"
       - "**/.cargo/config.toml"
       - .github/workflows/ci.yml
-      - .github/actions/setup-odin/**
-      - scripts/install-odin.sh
   workflow_call:
     inputs:
       source_sha:
         description: Exact commit SHA to check out (defaults to the triggering ref)
+        type: string
+        default: ""
+      canary_partitions:
+        description: Validated full matrix from the Canary plan
         type: string
         default: ""
       rust_test_shards:
@@ -82,19 +81,24 @@ jobs:
     needs: signatures
     uses: ./.github/workflows/archive-layout-experiment.yml
 
+  # Only Canary supplies a prevalidated full plan. Reusable workflows
+  # inherit the caller event. Always run both startup jobs for PRs.
   signatures:
+    if: github.event_name == 'pull_request' || !inputs.canary_partitions
     name: PR signatures
     permissions:
       contents: read
     uses: ./.github/workflows/pr-signatures.yml
 
   changes:
+    if: github.event_name == 'pull_request' || !inputs.canary_partitions
     name: Classify CI changes
     needs: signatures
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       ci_mode: ${{ steps.mode.outputs.ci_mode }}
+      trailer_verdict: ${{ steps.trailers.outcome }}
       pr_base: ${{ steps.pr.outputs.base }}
       c_abi_key: ${{ steps.pr.outputs.abi_key }}
       is_team_pr: ${{ steps.trust.outputs.is_team_pr }}
@@ -105,8 +109,6 @@ jobs:
       run_conformance: ${{ steps.classify.outputs.run_conformance }}
       run_ios: ${{ steps.classify.outputs.run_ios }}
       run_formal: ${{ steps.classify.outputs.run_formal }}
-      run_hermes: ${{ steps.classify.outputs.run_hermes }}
-      run_installers: ${{ steps.classify.outputs.run_installers }}
       apple_opt_in: ${{ steps.labels.outputs.apple_opt_in }}
       tree_fix_opt_in: ${{ steps.labels.outputs.tree_fix_opt_in }}
       tree_state: ${{ steps.tree_state.outputs.tree_state }}
@@ -321,48 +323,32 @@ jobs:
           path: ${{ runner.temp }}/c-abi.diff
           if-no-files-found: error
 
-  pr-trailers:
-    name: PR commit trailers
-    # Run separately from `changes` so draft `ci:apple` / `ci:full` stand-in PRs
-    # (opened before local review) and external PRs still receive test results
-    # while `Required CI` blocks merge until all trailers pass.
-    if: needs.changes.outputs.ci_mode != 'warm'
-    needs: changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Check out repository
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: ${{ inputs.source_sha }}
-
+      # Keep test dispatch independent of trailers. Required CI reads the
+      # outcome before continue-on-error turns a failure into success.
       - name: PR commit trailers
-        # Enforce Local-Checks, Local-Review, Release-Impact, and changelog
-        # consistency on every PR; require `just dependents-nextest` in
-        # Local-Checks on team fast PRs (where CI skips Rust tests), and keep
-        # it advisory on full-CI PRs (`ci:full` and external/fork PRs).
+        id: trailers
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
         env:
-          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
+          CI_MODE: ${{ steps.mode.outputs.ci_mode }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
-            args=(--base "$BASE_SHA" --head "$HEAD_SHA")
-            if [[ "$CI_MODE" != fast ]]; then
-              args+=(--advisory-dependents)
-            fi
-            python3 scripts/check_pr_trailers.py "${args[@]}"
+          args=(--base "${BASE_SHA:?}" --head "${HEAD_SHA:?}")
+          if [[ "$CI_MODE" == full ]]; then
+            args+=(--advisory-dependents)
           fi
+          python3 scripts/check_pr_trailers.py "${args[@]}"
 
+  # Explicit success() keeps normal dependency gating on every PR. The
+  # Canary arm bypasses only startup, never a failed or skipped build.
   rust-format:
     name: Rust format
-    needs: signatures
+    needs: changes
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'warm'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -382,91 +368,182 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Naming gate (retired legacy tokens)
-        run: ./scripts/check_legacy_naming.sh
-
-      - name: Test hygiene
-        run: |
-          python3 scripts/check_test_hygiene.py
-          python3 -B scripts/test_check_test_hygiene.py
-
-      - name: Tracing and direct-output source audit
-        run: |
-          ./scripts/check_tracing_audit.sh
-          python3 scripts/test_check_tracing_audit.py
-
-      - name: C binding command-surface parity gate
-        run: python3 scripts/check_c_binding_parity.py
-
-      - name: Generate UniFFI method reference and test the generator
-        run: |
-          python3 scripts/check_binding_docs.py
-          python3 scripts/test_check_binding_docs.py
-
-      - name: Changelog fragments
-        run: |
-          python3 scripts/changelog.py check
-          python3 scripts/test_changelog.py
-
       - name: PR commit trailers contract
         run: python3 scripts/test_check_pr_trailers.py
 
+      # Run independent checks on four workers. Keep related commands serial
+      # (including the API-REFERENCE.md generator and its tests). The tracing
+      # audit writes its own binary under target/tracing-audit.
+      - name: Run static checks
+        id: checks
+        shell: python
+        run: |
+          import os
+          import subprocess
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          directory = Path(os.environ["RUNNER_TEMP"]) / "static"
+          directory.mkdir()
+
+          def check(item):
+              name, commands = item
+              with (directory / name).open("w") as log:
+                  result = subprocess.run(["bash", "-ex", "-c", commands],
+                                          stdout=log, stderr=subprocess.STDOUT)
+              if result.returncode == 0:
+                  (directory / f"{name}.ok").touch()
+
+          checks = {
+              "fmt": 'cargo fmt --all --check',
+              "naming": './scripts/check_legacy_naming.sh',
+              "hygiene": """
+                  python3 scripts/check_test_hygiene.py
+                  python3 -B scripts/test_check_test_hygiene.py
+              """,
+              "lint": """
+                  python3 scripts/check_lint_escapes.py
+                  python3 -B scripts/test_check_lint_escapes.py
+              """,
+              "agents": """
+                  python3 -B scripts/check_agent_rules.py
+                  python3 -B scripts/test_check_agent_rules.py
+                  python3 -B -m unittest discover -s scripts/agent_rules -p 'test_*.py'
+              """,
+              "tracing": """
+                  ./scripts/check_tracing_audit.sh
+                  python3 scripts/test_check_tracing_audit.py
+              """,
+              "parity": 'python3 scripts/check_c_binding_parity.py',
+              "docs": """
+                  python3 scripts/check_binding_docs.py
+                  python3 scripts/test_check_binding_docs.py
+              """,
+              "changelog": """
+                  python3 scripts/changelog.py check
+                  python3 scripts/test_changelog.py
+              """,
+              "bisect": 'python3 scripts/test_bisect_agent.py',
+              "rc": 'python3 scripts/test_rc_release.py',
+              "bindings": """
+                  python3 crates/marmot-uniffi/test-build-phases.py
+                  python3 crates/marmot-uniffi/test-android-artifact.py
+              """,
+              "install": """
+                  python3 scripts/check_install_example_sha256.py
+                  python3 scripts/test_install_example_sha256_gate.py
+              """,
+              "campaign": """
+                  ./scripts/check_campaign_toolchain.sh
+                  ./scripts/tests/test_campaign_toolchain.sh
+              """,
+              "privacy": 'python3 crates/marmot-uniffi/test-apple-privacy.py',
+              "release": 'python3 crates/marmot-uniffi/test-release-profile.py',
+              "public": "python3 -m unittest discover -s scripts/tests -p 'test_app_stack_campaign.py'",
+              "policy": """
+                  ./scripts/check_convergence_constant_ledger.sh
+                  python3 scripts/test_check_cargo_audit_ci.py
+                  python3 scripts/test_classify_ci_changes.py
+                  python3 scripts/test_ci_workflow_policy.py
+                  python3 scripts/test_dependents_nextest.py
+                  python3 scripts/test_scale_tier.py
+                  python3 scripts/test_with_verify_lock.py
+                  python3 scripts/test_flake_report.py
+                  python3 scripts/test_target_size_guard.py
+                  python3 scripts/test_prune_merged_checkouts.py
+              """,
+              "timing": """
+                  python3 scripts/check_test_timing_ratchet.py
+                  python3 scripts/test_check_test_timing_ratchet.py
+              """,
+          }
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              list(pool.map(check, checks.items()))
+
+      # Report every result even after a failure. The Bisect Agent maps these
+      # step names to local reproductions. Missing output fails closed.
+      - name: Check formatting
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/fmt" && test -f "$RUNNER_TEMP/static/fmt.ok"
+
+      - name: Naming gate (retired legacy tokens)
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/naming" && test -f "$RUNNER_TEMP/static/naming.ok"
+
+      - name: Test hygiene
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/hygiene" && test -f "$RUNNER_TEMP/static/hygiene.ok"
+
+      - name: Lint escape gate
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/lint" && test -f "$RUNNER_TEMP/static/lint.ok"
+
+      - name: Agent rules gate
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/agents" && test -f "$RUNNER_TEMP/static/agents.ok"
+
+      - name: Tracing and direct-output source audit
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/tracing" && test -f "$RUNNER_TEMP/static/tracing.ok"
+
+      - name: C binding command-surface parity gate
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/parity" && test -f "$RUNNER_TEMP/static/parity.ok"
+
+      - name: Generate UniFFI method reference and test the generator
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/docs" && test -f "$RUNNER_TEMP/static/docs.ok"
+
+      - name: Changelog fragments
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/changelog" && test -f "$RUNNER_TEMP/static/changelog.ok"
+
       - name: Bisect agent contract
-        run: python3 scripts/test_bisect_agent.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/bisect" && test -f "$RUNNER_TEMP/static/bisect.ok"
 
       - name: SemVer RC and promotion contract
-        run: python3 scripts/test_rc_release.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/rc" && test -f "$RUNNER_TEMP/static/rc.ok"
 
       - name: Binding build phase contracts
-        run: |
-          python3 crates/marmot-uniffi/test-build-phases.py
-          python3 crates/marmot-uniffi/test-android-artifact.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/bindings" && test -f "$RUNNER_TEMP/static/bindings.ok"
 
       - name: Install example SHA-256 gate
-        run: |
-          python3 scripts/check_install_example_sha256.py
-          python3 scripts/test_install_example_sha256_gate.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/install" && test -f "$RUNNER_TEMP/static/install.ok"
 
       - name: Campaign image toolchain gate
-        run: |
-          ./scripts/check_campaign_toolchain.sh
-          ./scripts/tests/test_campaign_toolchain.sh
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/campaign" && test -f "$RUNNER_TEMP/static/campaign.ok"
 
       - name: Apple privacy packaging gate
-        run: python3 crates/marmot-uniffi/test-apple-privacy.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/privacy" && test -f "$RUNNER_TEMP/static/privacy.ok"
 
       - name: MarmotKit release-profile gate
-        run: python3 crates/marmot-uniffi/test-release-profile.py
-
-      - name: Agent install documentation gate
-        run: ./scripts/check_agent_install_docs.sh
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/release" && test -f "$RUNNER_TEMP/static/release.ok"
 
       - name: Public app campaign contract
-        run: python3 -m unittest discover -s scripts/tests -p 'test_app_stack_campaign.py'
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/public" && test -f "$RUNNER_TEMP/static/public.ok"
 
       - name: CI policy and path-classifier gates
-        run: |
-          ./scripts/check_convergence_constant_ledger.sh
-          python3 scripts/test_check_cargo_audit_ci.py
-          python3 scripts/test_classify_ci_changes.py
-          python3 scripts/test_ci_workflow_policy.py
-          python3 scripts/test_dependents_nextest.py
-          python3 scripts/test_with_verify_lock.py
-          python3 scripts/test_flake_report.py
-          python3 scripts/test_target_size_guard.py
-          python3 scripts/test_prune_merged_checkouts.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/policy" && test -f "$RUNNER_TEMP/static/policy.ok"
 
       - name: Test timing ratchet
-        run: |
-          python3 scripts/check_test_timing_ratchet.py
-          python3 scripts/test_check_test_timing_ratchet.py
+        if: ${{ !cancelled() && steps.checks.outcome == 'success' }}
+        run: cat "$RUNNER_TEMP/static/timing" && test -f "$RUNNER_TEMP/static/timing.ok"
 
   rust-audit:
     name: Rust audit
-    needs: signatures
+    needs: changes
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'warm'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -509,36 +586,12 @@ jobs:
           cargo hakari generate --diff
           python3 scripts/check_workspace_hack_deps.py
 
-  terminal-harness-installers:
-    name: Terminal harness installer tests
-    needs: changes
-    if: needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_installers == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.source_sha }}
-
-      - name: Test Claude Code, Codex, Pi, OpenCode, and Goose installers
-        run: |
-          set -euo pipefail
-          integrations/terminal-harness/tests/test_installer.sh claude
-          integrations/terminal-harness/tests/test_installer.sh codex
-          integrations/terminal-harness/tests/test_installer.sh pi
-          integrations/terminal-harness/tests/test_installer.sh opencode
-          integrations/terminal-harness/tests/test_installer.sh goose
-
-      - name: Test the connector-only wn-agent installer
-        run: integrations/terminal-harness/tests/test_connector_only_installer.sh
-
   rust-wasm-check:
     name: Rust WASM check
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -552,7 +605,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -568,7 +621,7 @@ jobs:
           clang --print-targets | grep wasm32
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -598,7 +651,9 @@ jobs:
   rust-android-check:
     name: Rust Android check
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -608,9 +663,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
-
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain and Android target
         run: |
@@ -662,7 +714,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -674,7 +726,9 @@ jobs:
     env:
       RUSTFLAGS: -D warnings
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -688,9 +742,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -702,7 +754,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -711,6 +763,10 @@ jobs:
 
       - name: Run clippy with all features
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Check cgka-engine without default features
+        # Keep in sync with `just check-engine-no-default-features`.
+        run: cargo check -p cgka-engine --no-default-features --all-targets --locked
 
       - name: Upload runner diagnostics
         if: always()
@@ -724,7 +780,9 @@ jobs:
   c-smoke:
     name: C bindings smoke
     needs: changes
-    if: needs.changes.outputs.run_c == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.run_c == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -738,9 +796,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -750,7 +806,7 @@ jobs:
           rustup default "$toolchain"
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -812,7 +868,14 @@ jobs:
           header=crates/marmot-c/include/marmot.h
           # Older bases ship a CI-checked header; later bases generate it on demand.
           if [[ ! -s "abi-base/$header" ]]; then
-            bash abi-base/crates/marmot-c/c-header.sh
+            # Transition bases predating pure-Rust marmot-markdown still run an
+            # Odin build script when generating their C header.
+            if [[ -f "abi-base/scripts/install-odin.sh" ]]; then
+              bash abi-base/scripts/install-odin.sh "$RUNNER_TEMP/abi-base-odin"
+              ODIN="$RUNNER_TEMP/abi-base-odin/odin" bash abi-base/crates/marmot-c/c-header.sh
+            else
+              bash abi-base/crates/marmot-c/c-header.sh
+            fi
           fi
           [[ -s "abi-base/$header" && -s "$header" ]]
 
@@ -869,8 +932,8 @@ jobs:
     name: iOS keychain and Swift cancellation
     needs: changes
     if: >-
-      needs.changes.outputs.apple_opt_in == 'true'
-      || (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_ios == 'true')
+      (success() && (needs.changes.outputs.apple_opt_in == 'true' || (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_ios == 'true')))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: macos-latest
     # The cancellation smoke builds the shipped release profile (thin LTO, one
     # codegen unit), which grows with marmot-app. Queue runs took 16-27
@@ -885,9 +948,6 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
 
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
-
       - name: Install Rust toolchain
         shell: bash
         run: |
@@ -900,7 +960,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -921,8 +981,8 @@ jobs:
     name: MarmotKit native host lifecycle
     needs: changes
     if: >-
-      needs.changes.outputs.apple_opt_in == 'true'
-      || (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_ios == 'true')
+      (success() && (needs.changes.outputs.apple_opt_in == 'true' || (needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_ios == 'true')))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: macos-latest
     # The smoke took 6-9 minutes as a step of ios-account-clippy.
     timeout-minutes: 20
@@ -933,9 +993,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
-
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       - name: Install Rust toolchain
         shell: bash
@@ -956,9 +1013,11 @@ jobs:
   convergence-policy-pin:
     name: Convergence policy pin (release assertions)
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Check out repository
@@ -970,7 +1029,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -982,18 +1041,12 @@ jobs:
           cargo --version
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Run default-build convergence policy pin tests
-        # Keep in sync with `just test-convergence-policy-pin`.
-        run: cargo test -p cgka-engine --test convergence_policy_pin --locked
-
-      - name: Run experimental PQ ciphersuites tests
-        # Keep in sync with `just test-pq-ciphersuites-experimental`.
-        run: |
-          cargo test -p cgka-engine --test engine --features pq-ciphersuites-experimental --locked -- multi_suite:: pq_provider_kats:: scaffold::
+        run: bash scripts/test_convergence_policy_pin.sh
 
       - name: Upload runner diagnostics
         if: always()
@@ -1002,7 +1055,6 @@ jobs:
           name: ci-runner-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mdk-ci-reports
           retention-days: 7
-          if-no-files-found: warn
 
   # Full runs archive the workspace tests for the test shards. Master pushes
   # build them only to save the Rust caches; the jobs that run them need the
@@ -1010,7 +1062,9 @@ jobs:
   rust-test-build:
     name: Build workspace tests
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -1031,9 +1085,7 @@ jobs:
         if: needs.changes.outputs.ci_mode != 'precheck'
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1050,13 +1102,13 @@ jobs:
           tool: cargo-nextest@0.9.132
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: rust-test
 
       - name: Verify workspace shard coverage
-        run: python3 scripts/ci_runner.py run workspace-build -- bash scripts/check_ci_partitions.sh "slice:${{ needs.changes.outputs.rust_test_shards }}" --workspace --exclude cgka-conformance-simulator --features wn-cli/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks --locked --timings --profile ci -E "$WORKSPACE_FILTER"
+        run: python3 scripts/ci_runner.py run workspace-build -- bash scripts/check_ci_partitions.sh "slice:${{ needs.changes.outputs.rust_test_shards || inputs.rust_test_shards }}" --workspace --exclude cgka-conformance-simulator --features wn-cli/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks --locked --timings --profile ci -E "$WORKSPACE_FILTER"
 
       - name: Upload workspace compiler timings
         if: always()
@@ -1074,7 +1126,7 @@ jobs:
         run: python3 scripts/ci_runner.py manifest tests.tar.zst
 
       - name: Upload test archive
-        if: needs.changes.outputs.ci_mode == 'full'
+        if: inputs.canary_partitions || needs.changes.outputs.ci_mode == 'full'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: rust-test
@@ -1110,15 +1162,17 @@ jobs:
   # test runtime), so download (5 + 25 min) and test (50 min) budgets stay
   # separate inside 85 minutes.
   rust-test:
-    name: Rust tests (${{ matrix.partition }}/${{ needs.changes.outputs.rust_test_shards }})
+    name: Rust tests (${{ matrix.partition }}/${{ needs.changes.outputs.rust_test_shards || inputs.rust_test_shards }})
     needs: [changes, rust-test-build]
-    if: needs.changes.outputs.ci_mode == 'full'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode == 'full'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions && needs.rust-test-build.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 85
     strategy:
       fail-fast: false
       matrix:
-        partition: ${{ fromJSON(needs.changes.outputs.rust_test_partitions) }}
+        partition: ${{ fromJSON(needs.changes.outputs.rust_test_partitions || inputs.canary_partitions) }}
 
     steps:
       - name: Check out repository
@@ -1169,7 +1223,7 @@ jobs:
         # The subprocess-heavy `wn-cli::cli` suite runs in its own
         # `cli-e2e` job so its fan-out never starves these fast unit tests
         # (issue #103). `relay_runtime` keeps its own serial job.
-        run: python3 scripts/ci_runner.py run rust-test -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --partition "slice:${{ matrix.partition }}/${{ needs.changes.outputs.rust_test_shards }}" --no-tests=pass --profile ci -E "$WORKSPACE_FILTER"
+        run: python3 scripts/ci_runner.py run rust-test -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --partition "slice:${{ matrix.partition }}/${{ needs.changes.outputs.rust_test_shards || inputs.rust_test_shards }}" --no-tests=pass --profile ci -E "$WORKSPACE_FILTER"
 
       - name: Upload runner diagnostics
         if: always()
@@ -1183,7 +1237,9 @@ jobs:
   rust-test-extras:
     name: Doctests and diagnostic exporters
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_full == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -1197,9 +1253,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1211,12 +1265,9 @@ jobs:
           cargo --version
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-
-      - name: Test native Markdown parser
-        run: odin test crates/marmot-markdown/odin
 
       - name: Run doctests
         run: cargo test --workspace --exclude cgka-conformance-simulator --doc --locked
@@ -1248,7 +1299,6 @@ jobs:
             group_conversation_snapshot_round_trips_shape_and_errors \
             conversation_native_window_round_trip_commands_drafts_and_close
           cargo test -p marmot-c --features "$features,alloc-audit" product_analytics --locked
-          cargo test -p agent-connector --features "$features" usage_diagnostics:: --locked
 
       - name: Upload runner diagnostics
         if: always()
@@ -1262,7 +1312,9 @@ jobs:
   cli-e2e-build:
     name: Build CLI tests
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -1276,9 +1328,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1295,7 +1345,7 @@ jobs:
           tool: cargo-nextest@0.9.132
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: cli-e2e
@@ -1315,7 +1365,7 @@ jobs:
         run: python3 scripts/ci_runner.py manifest tests.tar.zst
 
       - name: Upload test archive
-        if: needs.changes.outputs.ci_mode == 'full'
+        if: inputs.canary_partitions || needs.changes.outputs.ci_mode == 'full'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: cli-e2e
@@ -1336,13 +1386,18 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  # Leave room for PRs during Canary by limiting the shorter CLI, relay
+  # and simulator matrices. Keep all six long workspace shards parallel.
   cli-e2e:
     name: CLI e2e (mock relay, ${{ matrix.partition }}/2)
     needs: [changes, cli-e2e-build]
-    if: needs.changes.outputs.ci_mode == 'full'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode == 'full'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions && needs.cli-e2e-build.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: ${{ inputs.canary_partitions && 1 || 2 }}
       fail-fast: false
       matrix:
         partition: [1, 2]
@@ -1410,7 +1465,9 @@ jobs:
   relay-runtime-build:
     name: Build relay runtime tests
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -1424,9 +1481,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1443,7 +1498,7 @@ jobs:
           tool: cargo-nextest@0.9.132
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: relay-runtime
@@ -1458,7 +1513,7 @@ jobs:
         run: python3 scripts/ci_runner.py manifest tests.tar.zst
 
       - name: Upload test archive
-        if: needs.changes.outputs.ci_mode == 'full'
+        if: inputs.canary_partitions || needs.changes.outputs.ci_mode == 'full'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: relay-runtime
@@ -1482,10 +1537,13 @@ jobs:
   relay-runtime:
     name: Relay runtime tests (${{ matrix.partition }}/2)
     needs: [changes, relay-runtime-build]
-    if: needs.changes.outputs.ci_mode == 'full'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode == 'full'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions && needs.relay-runtime-build.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      max-parallel: ${{ inputs.canary_partitions && 1 || 2 }}
       fail-fast: false
       matrix:
         partition: [1, 2]
@@ -1541,7 +1599,19 @@ jobs:
         # and runs nightly in simulator-nightly.yml with these same flags.
         env:
           RUST_BACKTRACE: "1"
-        run: python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile ci --retries 0 --test-threads 1 --partition count:${{ matrix.partition }}/2 -E 'binary(relay_runtime)'
+        run: |
+          # Six Canaries (49941019821 through 50010580276): offline replay
+          # plus names starting with a took 51% of serial time. Complement
+          # the same predicate so new tests always land on exactly one shard.
+          heavy='test(/^(offline_replay::|a)/)'
+          if [[ ${{ matrix.partition }} == 1 ]]; then
+            heavy="not $heavy"
+          fi
+          python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" \
+            --profile ci --retries 0 --test-threads 1 -E "binary(relay_runtime) & $heavy"
 
       - name: Run held peer-index upgrade lookup
         if: matrix.partition == 1
@@ -1559,7 +1629,9 @@ jobs:
   relay-e2e:
     name: Relay CLI E2E
     needs: [changes, cli-e2e-build]
-    if: needs.changes.outputs.ci_mode == 'full'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode == 'full'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions && needs.cli-e2e-build.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -1618,7 +1690,7 @@ jobs:
       - name: Run real relay CLI E2E
         env:
           MDK_E2E_REQUIRE_RELAYS: "1"
-        run: python3 scripts/ci_runner.py run relay-e2e -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile ci -E 'test(=real_local_relays_deliver_cli_messages_over_sdk_path)'
+        run: python3 scripts/ci_runner.py run relay-e2e -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile ci -E 'test(=real_local_relays_deliver_cli_messages_over_sdk_path) | test(=daemon_real_relay_keeps_live_subscriptions_without_polling_knobs)'
 
       - name: Dump local relay logs
         if: failure()
@@ -1640,7 +1712,9 @@ jobs:
   conformance-build:
     name: Build simulator tests
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -1654,9 +1728,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1678,7 +1750,7 @@ jobs:
           tool: just
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
           shared-key: simulator-tests
@@ -1693,7 +1765,7 @@ jobs:
         run: python3 scripts/ci_runner.py manifest simulator.tar.zst
 
       - name: Upload simulator test archive
-        if: needs.changes.outputs.ci_mode == 'full'
+        if: inputs.canary_partitions || needs.changes.outputs.ci_mode == 'full'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: simulator-tests
@@ -1717,21 +1789,22 @@ jobs:
   conformance:
     name: Simulator and vectors (${{ matrix.lane }})
     needs: [changes, conformance-build]
-    if: needs.changes.outputs.ci_mode == 'full'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode == 'full'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions && needs.conformance-build.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
+      max-parallel: ${{ inputs.canary_partitions && 2 || 3 }}
       fail-fast: false
-      # Three jobs, balanced by measured runtime, keep this matrix off the
-      # critical path while holding fewer of the organization's runner slots.
       matrix:
         include:
-          - lane: offline-history
-            groups: offline-history
+          - lane: offline-history, process
+            groups: offline-history process
           - lane: smoke-1, models
             groups: smoke-1 models
-          - lane: smoke-2, process
-            groups: smoke-2 process
+          - lane: smoke-2
+            groups: smoke-2
 
     steps:
       - name: Check out repository
@@ -1839,7 +1912,9 @@ jobs:
   conformance-extras:
     name: Convergence gates and simulator doctests
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -1852,9 +1927,7 @@ jobs:
       - name: Prepare runner disk
         env:
           MDK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci_runner.py prepare
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
+        run: python3 scripts/ci_runner.py prepare-build
 
       - name: Install Rust toolchain
         run: |
@@ -1876,7 +1949,7 @@ jobs:
           tool: just
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -1892,9 +1965,6 @@ jobs:
       - name: Run simulator doctests
         run: cargo test -p cgka-conformance-simulator --doc --locked
 
-      - name: Verify TLA liveness and counterexample
-        run: just tla-liveness tla-liveness-counterexample
-
       - name: Upload runner diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -1904,10 +1974,35 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  tla-liveness:
+    name: TLA+ liveness and counterexample
+    needs: changes
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode == 'full'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Install just
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5 # just
+        with:
+          tool: just
+
+      - name: Verify TLA liveness and counterexample
+        run: just tla-liveness tla-liveness-counterexample
+
   formal:
     name: Tamarin proofs
     needs: changes
-    if: needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_formal == 'true'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_formal == 'true'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -1977,115 +2072,14 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  hermes-installer-auth:
-    name: Hermes installer auth
-    needs: changes
-    if: needs.changes.outputs.ci_mode == 'full' && needs.changes.outputs.run_hermes == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.source_sha }}
-
-      - name: Install system dependencies
-        timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          venv_check_dir="${RUNNER_TEMP}/hermes-venv-check"
-          if command -v python3 >/dev/null \
-            && command -v git >/dev/null \
-            && python3 -m venv "$venv_check_dir"; then
-            rm -rf "$venv_check_dir"
-            exit 0
-          fi
-          rm -rf "$venv_check_dir"
-          for attempt in 1 2 3; do
-            if sudo timeout --kill-after=15s 180s apt-get \
-              -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 \
-              -o Acquire::https::Timeout=30 \
-              update; then
-              break
-            fi
-            if [[ "$attempt" == 3 ]]; then
-              echo "apt-get update failed after $attempt attempts" >&2
-              exit 1
-            fi
-            echo "apt-get update attempt $attempt failed; retrying" >&2
-          done
-          sudo apt-get \
-            -o Acquire::Retries=3 \
-            -o Acquire::http::Timeout=30 \
-            -o Acquire::https::Timeout=30 \
-            -o DPkg::Lock::Timeout=60 \
-            install -y --no-install-recommends python3 python3-venv git
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
-
-      - name: Hermes Python unit tests
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          uv venv "$RUNNER_TEMP/hermes-doctor-oracle"
-          uv pip install --python "$RUNNER_TEMP/hermes-doctor-oracle/bin/python" python-dotenv==1.2.2
-          env -i HOME="$HOME" PATH="$PATH" USER="${USER:-runner}" \
-            "$RUNNER_TEMP/hermes-doctor-oracle/bin/python" -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(120, exit=True); unittest.main(module=None)' discover -s integrations/hermes/tests/marmot -v
-
-      - name: Prepare isolated Hermes environment for authorization E2E
-        run: |
-          set -euo pipefail
-          ./scripts/hermes_marmot_dev_setup.sh \
-            --root "$RUNNER_TEMP/hermes-installer-auth" \
-            --install-pinned-wheel
-
-      - name: Pinned Hermes approval host contract
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/hermes-installer-auth/env.sh"
-          HERMES_APPROVAL_CONTRACT=1 PYTHONPATH="$HERMES_AGENT_REPO" \
-            "$HERMES_AGENT_REPO/.venv/bin/python" -m unittest discover \
-            -s integrations/hermes/tests/marmot -p test_approval_host_contract.py -v
-
-      - name: Hermes installer unit and mock regressions
-        run: |
-          set -euo pipefail
-          bash -n scripts/install-hermes-marmot.sh
-          bash -n integrations/hermes/tests/marmot/test_installer_env.sh
-          bash -n scripts/hermes_marmot_deterministic_e2e.sh
-          python3 -m py_compile scripts/hermes_marmot_configure_gateway.py integrations/hermes/tests/marmot/e2e_gateway_auth.py
-          integrations/hermes/tests/marmot/test_dev_scripts.sh
-
-      - name: Pinned Hermes presence host contracts
-        timeout-minutes: 3
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/hermes-installer-auth/env.sh"
-          HERMES_PRESENCE_CONTRACT=1 PYTHONPATH="$HERMES_AGENT_REPO" \
-            "$HERMES_AGENT_REPO/.venv/bin/python" -m unittest discover \
-            -s integrations/hermes/tests/marmot -p test_presence_host_contract.py -v
-
-      - name: Real Hermes authorization and deterministic Marmot E2E
-        # About 10 s of work; bound a hang well inside the job's 30 minutes.
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          # The deterministic runner sources the pinned dev root, runs
-          # test_installer_env.sh against its real GatewayRunner, then runs the
-          # adapter E2E. A missing Hermes venv is a hard failure, not a skip.
-          ./scripts/hermes_marmot_deterministic_e2e.sh --root "$RUNNER_TEMP/hermes-installer-auth"
-
   # Platform-neutral workspace dependencies reach this code too, so every full
   # run includes it rather than a Windows path filter.
   windows-filesystem:
     name: Windows filesystem contracts
     needs: changes
-    if: needs.changes.outputs.ci_mode != 'fast'
+    if: >-
+      (success() && (needs.changes.outputs.ci_mode != 'fast'))
+      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -2095,9 +2089,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha }}
-
-      - name: Install pinned Odin
-        uses: ./.github/actions/setup-odin
 
       # On Windows, SChannel fails the TLS handshake whenever the certificate
       # authority's revocation server is unreachable
@@ -2126,7 +2117,7 @@ jobs:
           "$directory/cargo-nextest.exe" nextest --version | grep -F "cargo-nextest $version ("
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
@@ -2158,10 +2149,8 @@ jobs:
     needs:
       - signatures
       - changes
-      - pr-trailers
       - rust-format
       - rust-audit
-      - terminal-harness-installers
       - rust-wasm-check
       - rust-android-check
       - rust-clippy
@@ -2180,22 +2169,25 @@ jobs:
       - conformance-build
       - conformance
       - conformance-extras
+      - tla-liveness
       - formal
-      - hermes-installer-auth
       - windows-filesystem
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      # A full run selects every job, so a skip there means a broken condition
-      # rather than an unaffected lane. External/fork PRs and `ci:full` PRs must
+      # Full runs require every lane. Only a planned Canary skips signatures
+      # and classification. External/fork PRs and `ci:full` PRs must
       # be full runs; team PRs in fast mode must still pass signatures, changes,
-      # pr-trailers, rust-format, and rust-audit.
+      # trailer validation, rust-format, and rust-audit.
       - name: Require every selected core CI job to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT_NAME: ${{ github.event_name }}
-          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
+          CANARY_SHARDS: ${{ inputs.rust_test_shards }}
+          CANARY_PARTITIONS: ${{ inputs.canary_partitions }}
+          CANARY: ${{ github.event_name != 'pull_request' && inputs.canary_partitions != '' }}
+          CI_MODE: ${{ needs.changes.outputs.ci_mode || (inputs.canary_partitions && 'full') }}
           IS_TEAM_PR: ${{ needs.changes.outputs.is_team_pr }}
           APPLE_OPT_IN: ${{ needs.changes.outputs.apple_opt_in }}
           RUN_C: ${{ needs.changes.outputs.run_c }}
@@ -2213,15 +2205,31 @@ jobs:
             echo "error: non-team pull request selected CI mode '$CI_MODE', not full" >&2
             exit 1
           fi
+          if [[ "$EVENT_NAME" == pull_request ]] && ! jq -e '.changes.outputs.trailer_verdict == "success"' <<<"$NEEDS" >/dev/null; then
+            echo "error: PR commit trailers did not pass. See Classify CI changes." >&2
+            exit 1
+          fi
           case "$CI_MODE" in
             full)
-              jq --exit-status 'all(.[]; .result == "success")' <<<"$NEEDS"
+              if [[ "$EVENT_NAME" != pull_request && "${CANARY:-false}" == true ]]; then
+                # A successful matrix only accounts for the slices the caller supplied.
+                if [[ "$CANARY_SHARDS" != 6 ]] || ! jq -en --argjson slices "$CANARY_PARTITIONS" \
+                    '$slices == [1,2,3,4,5,6]' >/dev/null; then
+                  echo "error: Canary requires six shards and exactly partitions 1 through 6" >&2
+                  exit 1
+                fi
+                jq --exit-status '
+                  .signatures.result == "skipped" and .changes.result == "skipped"
+                  and (del(.signatures, .changes) | all(.[]; .result == "success"))
+                ' <<<"$NEEDS"
+              else
+                jq --exit-status 'all(.[]; .result == "success")' <<<"$NEEDS"
+              fi
               ;;
             fast)
               jq --exit-status --arg apple "$APPLE_OPT_IN" --arg c "${RUN_C:-false}" '
                 .signatures.result == "success"
                 and .changes.result == "success"
-                and .["pr-trailers"].result == "success"
                 and .["rust-format"].result == "success"
                 and .["rust-audit"].result == "success"
                 and ($c != "true" or .["c-smoke"].result == "success")

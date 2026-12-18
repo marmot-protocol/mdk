@@ -1,14 +1,14 @@
-//! CommonMark and Nostr-aware Markdown parsing with an Odin core.
+//! CommonMark and Nostr-aware Markdown parser in pure safe Rust.
 //!
-//! The Rust layer exposes an owned, serde-friendly AST. Parsing and untrusted
-//! destination classification run in Odin; the private native bridge copies the
-//! result into Rust-owned values before releasing the per-parse arena.
+//! Produces an owned, serde-friendly AST (`Document`, `Block`, `Inline`) with
+//! zero `unsafe` code and minimal dependencies (`marmot-markdown-ast` / `serde`).
 //!
 //! ## Architecture
 //!
-//! Two separate passes: block structure first, then inline tokenization and
-//! reference resolution. The implementation lives in `odin/block.odin` and
-//! `odin/inline.odin`; `odin/details.odin` handles bounded disclosures.
+//! Two separate passes:
+//! 1. [`block`] builds borrowed/CoW block structure and harvests link reference definitions.
+//! 2. [`inline`] tokenizes inlines directly into owned AST nodes with reusable scratch buffers.
+//!    [`details`] implements the bounded `<details>` / `<summary>` grammar.
 //!
 //! ## HTML is not parsed
 //!
@@ -32,9 +32,16 @@
 //!
 //! All AST types implement `Serialize` and `Deserialize` unconditionally.
 
+#![forbid(unsafe_code)]
+
 pub use marmot_markdown_ast as ast;
-#[allow(unsafe_code)]
-mod native;
+
+mod block;
+mod details;
+mod entities;
+mod inline;
+mod nostr;
+mod tables;
 
 /// Maximum nested block-container depth emitted by the parser.
 pub const MAX_CONTAINER_DEPTH: usize = 96;
@@ -53,7 +60,7 @@ pub use ast::{
 /// fetch a destination. Keep dangerous and sensitive destinations inert unless
 /// the client explicitly permits them.
 pub fn classify_link_destination(destination: &str) -> LinkDestinationKind {
-    native::classify(destination)
+    nostr::classify_link_destination(destination)
 }
 
 /// Parse CommonMark 0.31 with Marmot's display extensions into an owned AST.
@@ -83,5 +90,25 @@ pub fn classify_link_destination(destination: &str) -> LinkDestinationKind {
 /// become ergonomic Nostr references; explicit destinations containing them
 /// are preserved with [`LinkDestinationKind::Sensitive`].
 pub fn parse(input: &str) -> Document {
-    native::parse(input)
+    assert!(
+        input.len() <= i32::MAX as usize,
+        "marmot-markdown input exceeds i32::MAX bytes"
+    );
+    let (raw, refs) = block::parse_blocks::<false>(input);
+    inline::materialize_doc(raw, &refs)
+}
+
+/// Visit every inline Nostr entity (`Inline::NostrMention` and
+/// `Inline::NostrUri`) in exact AST traversal order without allocating a
+/// `Document` / `Block` / `Inline` tree.
+///
+/// Uses the exact same block structure, code/math exclusion, link/reference
+/// resolution, `<details>` disclosure, and bech32 rules as [`parse`].
+pub fn for_each_inline_nostr_entity(input: &str, mut visitor: impl FnMut(NostrHrp, &str)) {
+    assert!(
+        input.len() <= i32::MAX as usize,
+        "marmot-markdown input exceeds i32::MAX bytes"
+    );
+    let (raw, refs) = block::parse_blocks::<true>(input);
+    inline::visit_doc_nostr_entities(&raw, &refs, &mut visitor);
 }

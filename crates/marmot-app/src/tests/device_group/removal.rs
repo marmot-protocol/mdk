@@ -114,7 +114,12 @@ pub(super) async fn chat_with_both(devices: &mut Devices) -> GroupId {
 /// leaf from it with a same-account removal.
 async fn chat_without_account_devices(devices: &mut Devices) -> (tempfile::TempDir, GroupId) {
     let mut laptop_cursor = published_count(&devices.relay);
-    let laptop_key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
+    // Bob's legacy KeyPackage is classical, so the chat is too.
+    let laptop_key_package = crate::tests::canonical_membership::published_primary_key_package(
+        &mut devices.laptop,
+        &devices.relay,
+    )
+    .await;
     let (dir, chat) = found_chat_without_account_devices(
         &mut devices.phone,
         &devices.relay,
@@ -1042,6 +1047,15 @@ fn the_removal_look_needs_a_database_it_can_see() {
 /// goes out from it (D67).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_applied_before_a_restart_unlinks_before_catch_up() {
+    restart_after_removal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarting_a_removed_account_reports_unlinked_before_catch_up() {
+    restart_after_removal(true).await;
+}
+
+async fn restart_after_removal(targeted: bool) {
     let (devices, group) = tagging_devices().await;
     let mut laptop_cursor = published_count(&devices.relay);
     let Devices {
@@ -1082,7 +1096,16 @@ async fn a_removal_applied_before_a_restart_unlinks_before_catch_up() {
     let subscriptions = relay.subscription_count();
     let runtime = MarmotAppRuntime::new(laptop_app.clone());
     let mut events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
+    if targeted {
+        assert!(matches!(
+            runtime.accounts().restart_account(&account_id_hex).await,
+            Err(crate::AppError::AccountHome(
+                marmot_account::AccountHomeError::AccountUnlinked(_)
+            ))
+        ));
+    } else {
+        runtime.reconcile_accounts().await.unwrap();
+    }
     next_device_group_change(&mut events, "DeviceUnlinked", |event| {
         matches!(event, MarmotAppEvent::DeviceUnlinked {
             account_id_hex: unlinked,
@@ -2018,7 +2041,7 @@ async fn a_device_cannot_rewrite_its_key_to_escape_removal() {
         ..
     } = devices;
     let laptop_slot = slot_of(&laptop);
-    let leaf = laptop.runtime.own_signature_key();
+    let leaf = crate::tests::own_signature_key_in(&laptop, &group);
     for tag_signature_key in [Some(vec![0x41; 32]), None] {
         let entry = DeviceEntryV1 {
             tag_signature_key,
@@ -2093,17 +2116,22 @@ async fn unlinked_device(
     (dir, client, key_package)
 }
 
-/// The MLS signer `client`'s device signs its leaves, and so its tags, with.
-fn device_signer(client: &AppClient) -> openmls_basic_credential::SignatureKeyPair {
-    use cgka_traits::storage::{AccountDeviceSignerStorage as _, StorageProvider as _};
+/// The MLS signer `client`'s device signs its leaves in `ciphersuite` with,
+/// and so its tags in a device group of that suite.
+fn device_signer(
+    client: &AppClient,
+    ciphersuite: u16,
+) -> openmls_basic_credential::SignatureKeyPair {
+    use cgka_traits::storage::StorageProvider as _;
     let storage = client.app.account_storage("alice").unwrap();
-    let account = client.app.account_home().account("alice").unwrap();
-    let identity = MemberId::new(hex::decode(account.account_id_hex).unwrap());
-    let binding = storage.account_device_signer(&identity).unwrap().unwrap();
+    let suite = openmls::prelude::Ciphersuite::try_from(ciphersuite).unwrap();
     openmls_basic_credential::SignatureKeyPair::read(
         storage.mls_storage(),
-        &binding.mls_signature_public_key,
-        cgka_engine::DEFAULT_CIPHERSUITE.signature_algorithm(),
+        &client
+            .runtime
+            .own_signature_key_for_ciphersuite(ciphersuite)
+            .unwrap(),
+        suite.signature_algorithm(),
     )
     .unwrap()
 }
@@ -2128,7 +2156,6 @@ fn key_package_tagged_by(
     };
     use tls_codec::{Deserialize as _, Serialize as _};
 
-    let signer = device_signer(owner);
     let MlsMessageBodyIn::KeyPackage(template) = MlsMessageIn::tls_deserialize_exact(base.bytes())
         .unwrap()
         .extract()
@@ -2137,6 +2164,9 @@ fn key_package_tagged_by(
     };
     let crypto = cgka_engine::provider::new_crypto();
     let template = template.validate(&crypto, ProtocolVersion::Mls10).unwrap();
+    // Made again in `base`'s own suite, under the owner's key there.
+    let suite = template.ciphersuite();
+    let signer = device_signer(owner, u16::from(suite));
     let leaf = template.leaf_node();
     let mut dictionary = leaf
         .extensions()
@@ -2150,7 +2180,7 @@ fn key_package_tagged_by(
             &crypto,
             leaf_tag_key,
             slot,
-            tag_signer,
+            &tag_signer.signer(&crypto),
             signer.public(),
         )
         .unwrap(),
@@ -2166,14 +2196,17 @@ fn key_package_tagged_by(
     let bundle = MlsKeyPackage::builder()
         .leaf_node_capabilities(leaf.capabilities().clone())
         .leaf_node_extensions(extensions)
+        .key_package_extensions(
+            crate::tests::read_state::key_package_extensions_with_wrap_key(&template),
+        )
         .key_package_lifetime(Lifetime::init(now - 60, now + 30 * 24 * 60 * 60))
         .build(
-            cgka_engine::DEFAULT_CIPHERSUITE,
+            suite,
             &EngineOpenMlsProvider::<storage_sqlite::SqliteAccountStorage>::new(
                 &crypto,
                 storage.mls_storage(),
             ),
-            &signer,
+            &signer.signer(&crypto),
             CredentialWithKey {
                 credential: leaf.credential().clone(),
                 signature_key: signer.public().into(),
@@ -2207,7 +2240,11 @@ async fn a_tag_another_device_signed_makes_no_leaf_a_gone_devices() {
         &tablet_key_package,
         &roster(&devices.phone, &group).leaf_tag_key,
         &gone_slot,
-        &device_signer(&devices.laptop),
+        // Tags are signed under the device group's suite.
+        &device_signer(
+            &devices.laptop,
+            devices.laptop.runtime.group_ciphersuite_id(&group).unwrap(),
+        ),
     );
     let effects = devices
         .phone
@@ -2237,7 +2274,14 @@ async fn a_tag_another_device_signed_makes_no_leaf_a_gone_devices() {
         )],
     )
     .await;
-    let tablet_leaf = tablet.runtime.own_signature_key();
+    // The tablet never joins the chat: its leaf key is its key in the
+    // chat's suite.
+    let tablet_leaf = tablet
+        .runtime
+        .own_signature_key_for_ciphersuite(
+            devices.phone.runtime.group_ciphersuite_id(&chat).unwrap(),
+        )
+        .unwrap();
     let Devices {
         _dirs, mut phone, ..
     } = devices;
@@ -2314,11 +2358,27 @@ async fn a_leftover_read_by_an_older_key_of_its_slot_is_still_counted() {
     use cgka_traits::storage::RosterTagKeyStorage as _;
     let (mut devices, group) = tagging_devices().await;
     let laptop_slot = slot_of(&devices.laptop);
-    let (_tablet_dir, tablet, tablet_key_package) = unlinked_device(&devices).await;
-    let older = openmls_basic_credential::SignatureKeyPair::new(
-        cgka_engine::DEFAULT_CIPHERSUITE.signature_algorithm(),
+    let (_tablet_dir, mut tablet, _) = unlinked_device(&devices).await;
+    // Bob's legacy chat is classical, so the tablet joins it with its
+    // classical KeyPackage.
+    let tablet_key_package = crate::tests::canonical_membership::published_primary_key_package(
+        &mut tablet,
+        &devices.relay,
     )
-    .unwrap();
+    .await;
+    // A key of the slot signs tags under the device group's suite.
+    let older = {
+        use openmls::prelude::OpenMlsCrypto as _;
+        let scheme = openmls::prelude::Ciphersuite::try_from(
+            devices.phone.runtime.group_ciphersuite_id(&group).unwrap(),
+        )
+        .unwrap()
+        .signature_algorithm();
+        let (private, public) = cgka_engine::provider::new_crypto()
+            .signature_key_gen(scheme)
+            .unwrap();
+        openmls_basic_credential::SignatureKeyPair::from_raw(scheme, private, public)
+    };
     let forged = key_package_tagged_by(
         &tablet,
         &tablet_key_package,
@@ -2427,7 +2487,6 @@ async fn a_removed_devices_leftover_leaf_is_still_read_past_30_days() {
     assert_eq!(phone.removed_device_leftover_chats().unwrap(), 1);
 }
 
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_restart() {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
@@ -2459,7 +2518,7 @@ async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_r
     let laptop_pq_app = MarmotApp::with_relay_and_config(
         _dirs[1].path(),
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_device_groups(true)

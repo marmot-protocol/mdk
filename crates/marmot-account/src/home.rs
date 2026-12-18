@@ -23,8 +23,9 @@ use crate::secret_store::{
 };
 
 const ACCOUNT_RECORD_FILE: &str = "account.json";
-const EXTERNAL_DATABASE_CREDENTIAL_PREFIX: &str = ".external-sqlcipher/";
-const NIP46_CREDENTIAL_PREFIX: &str = ".nip46-client/";
+pub(crate) const EXTERNAL_DATABASE_CREDENTIAL_PREFIX: &str = ".external-sqlcipher/";
+pub(crate) const NIP46_CREDENTIAL_PREFIX: &str = ".nip46-client/";
+pub(crate) const ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX: &str = ".pq-identity-mldsa44/";
 const NIP46_SESSION_FILE: &str = ".nip46-session.json";
 const NIP46_REMOVING_FILE: &str = ".nip46-session-removing.json";
 const MAX_NIP46_RECORD_BYTES: u64 = 128 * 1024;
@@ -196,6 +197,22 @@ pub struct AccountSummary {
     pub unlinked: bool,
 }
 
+enum ExternalWrite<'a> {
+    Login,
+    Onboarding(Option<&'a AccountSummary>),
+}
+
+/// The account record change made by one external-signer setup attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalSetupOrigin {
+    /// The mutation created a new external-signing account record.
+    Created,
+    /// The mutation enabled external signing on a tracked account.
+    Promoted,
+    /// The account already supported external signing and was not changed.
+    Existing,
+}
+
 /// Nonsecret, versioned metadata for an account's remote-signing session.
 /// The communication key is stored separately through [`AccountSecretStore`].
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,7 +315,6 @@ pub enum ExternalSecretMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NostrAccountImport {
     account: AccountSummary,
-    reused_account_id_credential: bool,
 }
 
 /// Durable provenance and progress for an account setup that has not committed.
@@ -392,6 +408,12 @@ struct PendingCredentialCleanup {
     tombstone_name: Option<String>,
     remove_signing_secret: bool,
     remove_external_database_secret: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    remove_pq_identity_secret: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl PendingCredentialCleanup {
@@ -399,6 +421,7 @@ impl PendingCredentialCleanup {
         self.tombstone_name.is_some()
             || self.remove_signing_secret
             || self.remove_external_database_secret
+            || self.remove_pq_identity_secret
     }
 
     fn is_valid(&self) -> bool {
@@ -463,6 +486,18 @@ struct StoredKeySecurity {
 
 fn external_database_credential(account: &AccountSummary) -> AccountSummary {
     synthetic_credential(account, EXTERNAL_DATABASE_CREDENTIAL_PREFIX)
+}
+
+/// Keyed by account id as well as label, so a later account that reuses a
+/// wiped account's label never finds, and adopts, that account's seed.
+fn pq_identity_credential(account: &AccountSummary) -> AccountSummary {
+    synthetic_credential(
+        account,
+        &format!(
+            "{ACCOUNT_PQ_IDENTITY_CREDENTIAL_PREFIX}{}-",
+            account.account_id_hex
+        ),
+    )
 }
 
 fn synthetic_credential(account: &AccountSummary, prefix: &str) -> AccountSummary {
@@ -563,7 +598,7 @@ impl AccountHome {
         if self.account_record_path(&account.label).exists() {
             return Err(AccountHomeError::AccountExists(account.label));
         }
-        self.begin_account_setup_with(
+        self.begin_account_setup_locked(
             &account,
             false,
             AccountSetupKind::GeneratedIdentity,
@@ -782,10 +817,7 @@ impl AccountHome {
             if stored_keys.public_key() != keys.public_key() {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
-            return Ok(NostrAccountImport {
-                account,
-                reused_account_id_credential: setup.reused_account_id_credential,
-            });
+            return Ok(NostrAccountImport { account });
         }
         let account = AccountSummary {
             label: account_id_hex.clone(),
@@ -811,10 +843,7 @@ impl AccountHome {
                 Err(err) => return Err(err),
             }
             self.write_account_record(&account)?;
-            return Ok(NostrAccountImport {
-                account,
-                reused_account_id_credential: setup.reused_account_id_credential,
-            });
+            return Ok(NostrAccountImport { account });
         }
         if self.secret_store.has_secret_for_label(&account.label)? {
             return Err(AccountHomeError::AccountExists(account.label));
@@ -853,10 +882,7 @@ impl AccountHome {
             return Err(err);
         }
 
-        Ok(NostrAccountImport {
-            account,
-            reused_account_id_credential,
-        })
+        Ok(NostrAccountImport { account })
     }
 
     /// Create the durable setup journal for a newly-created account.
@@ -874,6 +900,17 @@ impl AccountHome {
     }
 
     pub fn begin_account_setup_with(
+        &self,
+        account: &AccountSummary,
+        reused_account_id_credential: bool,
+        kind: AccountSetupKind,
+        phase: AccountSetupPhase,
+    ) -> AccountHomeResult<AccountSetupState> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.begin_account_setup_locked(account, reused_account_id_credential, kind, phase)
+    }
+
+    fn begin_account_setup_locked(
         &self,
         account: &AccountSummary,
         reused_account_id_credential: bool,
@@ -913,8 +950,9 @@ impl AccountHome {
         account_ref: &str,
         phase: AccountSetupPhase,
     ) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
         let account = self.account(account_ref)?;
-        let Some(mut state) = self.account_setup_state(&account.label)? else {
+        let Some(mut state) = self.raw_account_setup_state(&account.label)? else {
             return Err(AccountHomeError::AccountSetupStateMissing);
         };
         if state.account_id_hex != account.account_id_hex {
@@ -934,6 +972,7 @@ impl AccountHome {
     }
 
     pub fn complete_account_setup(&self, account_ref: &str) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
         let account = self.account(account_ref)?;
         for path in [
             self.account_setup_state_path(&account.label),
@@ -956,6 +995,7 @@ impl AccountHome {
         account_ref: &str,
         bytes: &[u8],
     ) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
         let account = self.account(account_ref)?;
         if self.raw_account_setup_state(&account.label)?.is_none() {
             return Err(AccountHomeError::AccountSetupStateMissing);
@@ -990,6 +1030,30 @@ impl AccountHome {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Restore or remove an active onboarding checkpoint while rolling back an
+    /// uncommitted sign-in attempt. Only permitted while the account is signed
+    /// out so a live account can never lose its onboarding gate.
+    pub fn restore_account_onboarding(
+        &self,
+        account_ref: &str,
+        bytes: Option<&[u8]>,
+    ) -> AccountHomeResult<()> {
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.signed_out {
+            return Err(AccountHomeError::AccountExists(account.label));
+        }
+        let path = self.account_dir(&account.label).join("onboarding.json");
+        match bytes {
+            Some(bytes) => write_private_bytes(path, bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            },
         }
     }
 
@@ -1028,6 +1092,37 @@ impl AccountHome {
         }
         *floor = created_at;
         write_private_json(self.replaceable_record_floors_path(&account.label), &floors)
+    }
+
+    /// App-owned relay-list replication still owed: published records some
+    /// relay has not yet been seen serving. It outlives setup and is removed
+    /// with the account. Bytes are private and atomically replaced; this layer
+    /// assigns no meaning to their schema.
+    pub fn relay_list_replication(&self, account_ref: &str) -> AccountHomeResult<Option<Vec<u8>>> {
+        let account = self.account(account_ref)?;
+        match fs::read(self.relay_list_replication_path(&account.label)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Replace the owed relay-list replication, or remove it with `None`.
+    pub fn set_relay_list_replication(
+        &self,
+        account_ref: &str,
+        bytes: Option<&[u8]>,
+    ) -> AccountHomeResult<()> {
+        let account = self.account(account_ref)?;
+        let path = self.relay_list_replication_path(&account.label);
+        match bytes {
+            Some(bytes) => write_private_bytes(path, bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            },
+        }
     }
 
     /// Retain the last cancelled checkpoint while removing its active gate.
@@ -1182,6 +1277,34 @@ impl AccountHome {
         &self,
         public_key: &str,
     ) -> AccountHomeResult<AccountSummary> {
+        self.add_external_signer_account_with_origin(public_key)
+            .map(|(account, _)| account)
+    }
+
+    /// Create, promote, or adopt an external signer account. The origin describes
+    /// what this call changed under the account-home mutation lock.
+    pub fn add_external_signer_account_with_origin(
+        &self,
+        public_key: &str,
+    ) -> AccountHomeResult<(AccountSummary, ExternalSetupOrigin)> {
+        self.write_external_signer_account(public_key, ExternalWrite::Login)
+    }
+
+    /// Reject changes to the account since interactive setup checked it.
+    /// Write the journal before publishing the new account record.
+    pub fn prepare_external_signer_for_onboarding(
+        &self,
+        public_key: &str,
+        expected: Option<&AccountSummary>,
+    ) -> AccountHomeResult<(AccountSummary, ExternalSetupOrigin)> {
+        self.write_external_signer_account(public_key, ExternalWrite::Onboarding(expected))
+    }
+
+    fn write_external_signer_account(
+        &self,
+        public_key: &str,
+        mode: ExternalWrite<'_>,
+    ) -> AccountHomeResult<(AccountSummary, ExternalSetupOrigin)> {
         let account_id_hex = Self::account_id_for_public_key(public_key)?;
         let _guard = self
             .mutation_lock
@@ -1190,14 +1313,23 @@ impl AccountHome {
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account_id_hex).exists() {
             let mut account = self.account(&account_id_hex)?;
+            if let ExternalWrite::Onboarding(expected) = mode
+                && expected != Some(&account)
+            {
+                return Err(AccountHomeError::AccountExists(account_id_hex));
+            }
             if account.local_signing {
                 return Err(AccountHomeError::AccountExists(account_id_hex));
             }
-            if !account.external_signing {
-                account.external_signing = true;
-                self.write_account_record(&account)?;
+            if account.external_signing {
+                return Ok((account, ExternalSetupOrigin::Existing));
             }
-            return Ok(account);
+            account.external_signing = true;
+            self.write_account_record(&account)?;
+            return Ok((account, ExternalSetupOrigin::Promoted));
+        }
+        if let ExternalWrite::Onboarding(Some(_)) = mode {
+            return Err(AccountHomeError::UnknownAccount(account_id_hex));
         }
         let account = AccountSummary {
             label: account_id_hex.clone(),
@@ -1207,15 +1339,37 @@ impl AccountHome {
             signed_out: false,
             unlinked: false,
         };
-        self.write_account_record(&account)?;
-        Ok(account)
+        let mut wrote_journal = false;
+        if let ExternalWrite::Onboarding(None) = mode {
+            if let Some(state) = self.raw_account_setup_state(&account.label)? {
+                if state.account_id_hex != account.account_id_hex
+                    || state.kind != AccountSetupKind::InteractiveIdentity
+                    || state.phase != AccountSetupPhase::LocalStateCreated
+                    || state.reused_account_id_credential
+                {
+                    return Err(AccountHomeError::AccountExists(account.label));
+                }
+            } else {
+                self.begin_account_setup_locked(
+                    &account,
+                    false,
+                    AccountSetupKind::InteractiveIdentity,
+                    AccountSetupPhase::LocalStateCreated,
+                )?;
+                wrote_journal = true;
+            }
+        }
+        if let Err(error) = self.write_account_record(&account) {
+            if wrote_journal {
+                fs::remove_file(self.account_setup_state_path(&account.label))?;
+            }
+            return Err(error);
+        }
+        Ok((account, ExternalSetupOrigin::Created))
     }
 
-    /// Undo the `external_signing` promotion that [`Self::add_external_signer_account`]
-    /// applies to a pre-existing public/tracked account, so a failed external-signer
-    /// setup restores that account to its prior tracked state instead of leaving it
-    /// half-configured. A no-op for local accounts, and for accounts that were
-    /// already external (nothing was promoted).
+    /// Restore a promoted account to its prior tracked state. Setup rollback
+    /// must call this only for an attempt that received [`ExternalSetupOrigin::Promoted`].
     pub fn revert_external_signer_upgrade(&self, account_ref: &str) -> AccountHomeResult<()> {
         let _guard = self
             .mutation_lock
@@ -1352,6 +1506,133 @@ impl AccountHome {
             .try_into()
             .map_err(|_| AccountHomeError::InvalidSecretKey)?;
         Ok(Zeroizing::new(secret))
+    }
+
+    /// The account's stored `ML-DSA-44` (`0x8011`) seed, or `None` when the
+    /// secret store holds none.
+    pub fn pq_identity_seed(
+        &self,
+        account_ref: &str,
+    ) -> AccountHomeResult<Option<Zeroizing<[u8; 32]>>> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
+        }
+        self.load_pq_identity_seed_locked(&pq_identity_credential(&account))
+    }
+
+    /// Load this account's `ML-DSA-44` (`0x8011`) seed from the secret store,
+    /// or generate one from the OS CSPRNG (never from the `nsec`) when the
+    /// store holds none. A store that cannot answer, such as a locked vault,
+    /// fails the call instead of minting a key. A seed that is truly gone is
+    /// replaced, and peers that pinned the old key see a key change to accept.
+    pub fn ensure_pq_identity_seed(
+        &self,
+        account_ref: &str,
+    ) -> AccountHomeResult<Zeroizing<[u8; 32]>> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
+        }
+        let cred = pq_identity_credential(&account);
+        if let Some(seed) = self.load_pq_identity_seed_locked(&cred)? {
+            return Ok(seed);
+        }
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut *seed)
+            .map_err(|err| AccountHomeError::SecretStore(format!("OS CSPRNG failed: {err}")))?;
+        let stored = self
+            .secret_store
+            .write_raw_secret(&cred, &seed)
+            .and_then(|()| self.secret_store.load_raw_secret(&cred))
+            .and_then(|stored| {
+                if stored.as_slice() == seed.as_slice() {
+                    Ok(())
+                } else {
+                    Err(AccountHomeError::SecretStore(
+                        "stored account PQ identity seed did not read back".into(),
+                    ))
+                }
+            });
+        if let Err(err) = stored {
+            let _ = self.secret_store.remove_secret(&cred);
+            return Err(err);
+        }
+        Ok(seed)
+    }
+
+    /// Replace this account's `ML-DSA-44` (`0x8011`) seed with `seed`, the
+    /// account's seed another of its devices sent (kind `478`, mdk#4174).
+    /// Returns whether the stored seed changed. A write that does not read
+    /// back puts the previous seed back, or removes the new one when there
+    /// was none, before failing.
+    pub fn replace_pq_identity_seed(
+        &self,
+        account_ref: &str,
+        seed: &[u8; 32],
+    ) -> AccountHomeResult<bool> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let account = self.account(account_ref)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex));
+        }
+        let cred = pq_identity_credential(&account);
+        let previous = self.load_pq_identity_seed_locked(&cred)?;
+        if previous
+            .as_ref()
+            .is_some_and(|previous| previous.as_slice() == seed.as_slice())
+        {
+            return Ok(false);
+        }
+        let stored = self
+            .secret_store
+            .write_raw_secret(&cred, seed)
+            .and_then(|()| self.secret_store.load_raw_secret(&cred))
+            .and_then(|stored| {
+                if stored.as_slice() == seed.as_slice() {
+                    Ok(())
+                } else {
+                    Err(AccountHomeError::SecretStore(
+                        "stored account PQ identity seed did not read back".into(),
+                    ))
+                }
+            });
+        if let Err(err) = stored {
+            let _ = match previous {
+                Some(previous) => self.secret_store.write_raw_secret(&cred, &previous),
+                None => self.secret_store.remove_secret(&cred),
+            };
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn pq_identity_seed_stored(&self, cred: &AccountSummary) -> AccountHomeResult<bool> {
+        Ok(self.secret_store.has_secret_for_label(&cred.label)?
+            || self
+                .secret_store
+                .has_secret_for_account_id(&cred.account_id_hex)?)
+    }
+
+    fn load_pq_identity_seed_locked(
+        &self,
+        cred: &AccountSummary,
+    ) -> AccountHomeResult<Option<Zeroizing<[u8; 32]>>> {
+        if !self.pq_identity_seed_stored(cred)? {
+            return Ok(None);
+        }
+        self.secret_store.load_raw_secret(cred).map(Some)
     }
 
     /// Store a verified remote-signing session without storing its key in metadata.
@@ -1766,21 +2047,53 @@ impl AccountHome {
         self.remove_account_inner(account_ref, None, false)
     }
 
-    /// Roll back a runtime setup import using the provenance captured when the
-    /// account record was created.
+    /// Remove an unchanged, signed-in account whose setup is still in
+    /// `LocalStateCreated`. Keep any signing credential recovered from the
+    /// vault during setup.
     ///
-    /// If the import recovered an account-id-keyed credential, the filesystem
-    /// account state is removed while that pre-existing credential is retained.
-    /// Newly created credentials are removed with the account as usual.
+    /// `before_remove` runs only for an eligible account, under the same lock
+    /// as phase writes. Acquire any app locks that can lead back to an
+    /// account-home mutation before calling this method, not inside the hook.
+    pub fn rollback_account_setup<E>(
+        &self,
+        expected: &AccountSummary,
+        before_remove: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<AccountHomeError>,
+    {
+        if expected.signed_out {
+            return Ok(());
+        }
+        let _guard = self.mutation_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let account = match self.account(&expected.label) {
+            Ok(account) if &account == expected => account,
+            Ok(_) | Err(AccountHomeError::UnknownAccount(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(setup) = self.raw_account_setup_state(&account.label)? else {
+            return Ok(());
+        };
+        if setup.account_id_hex != account.account_id_hex {
+            return Err(AccountHomeError::AccountIdMismatch.into());
+        }
+        if setup.phase != AccountSetupPhase::LocalStateCreated {
+            return Ok(());
+        }
+
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
+        before_remove()?;
+        self.remove_account_locked(account, setup.reused_account_id_credential)
+            .map_err(E::from)
+    }
+
+    /// Roll back an unpublished import, keeping any signing credential
+    /// recovered from the vault during import.
     pub fn rollback_nostr_account_import(
         &self,
         imported: &NostrAccountImport,
     ) -> AccountHomeResult<()> {
-        self.remove_account_inner(
-            &imported.account.label,
-            Some(&imported.account),
-            imported.reused_account_id_credential,
-        )
+        self.rollback_account_setup(imported.account(), || Ok(()))
     }
 
     fn remove_account_inner(
@@ -1803,6 +2116,14 @@ impl AccountHome {
         if expected.is_some_and(|expected| expected != &account) {
             return Err(AccountHomeError::AccountExists(account.label));
         }
+        self.remove_account_locked(account, preserve_account_id_credential)
+    }
+
+    fn remove_account_locked(
+        &self,
+        account: AccountSummary,
+        preserve_account_id_credential: bool,
+    ) -> AccountHomeResult<()> {
         if preserve_account_id_credential {
             if !self
                 .secret_store
@@ -1836,6 +2157,13 @@ impl AccountHome {
 
         let live_dir = self.account_dir(&account.label);
         let live_dir_exists = live_dir.exists();
+        // Decide by what the vault holds, not by the account's signing mode,
+        // which a demoted external-signer account no longer has. A lookup that
+        // fails (locked vault) must not block removal or lose a seed: journal
+        // the cleanup, since removing an absent credential succeeds.
+        let remove_pq_identity_secret = self
+            .pq_identity_seed_stored(&pq_identity_credential(&account))
+            .unwrap_or(true);
         let tombstone_name = self.allocate_tombstone_name(&account.label)?;
         let mut pending = PendingCredentialCleanup {
             version: PENDING_CREDENTIAL_CLEANUP_VERSION,
@@ -1844,6 +2172,7 @@ impl AccountHome {
             tombstone_name: live_dir_exists.then(|| tombstone_name.clone()),
             remove_signing_secret,
             remove_external_database_secret: account.external_signing,
+            remove_pq_identity_secret,
         };
         if live_dir_exists {
             fs_private::create_dir_all_private(&self.wipe_tombstones_dir())?;
@@ -1902,6 +2231,26 @@ impl AccountHome {
                         "failed to remove independent credential after wipe commit"
                     );
                     post_commit_secret_err = Some(err);
+                }
+            }
+        }
+
+        if pending.remove_pq_identity_secret {
+            match self
+                .secret_store
+                .remove_secret(&pq_identity_credential(&account))
+            {
+                Ok(()) => pending.remove_pq_identity_secret = false,
+                Err(err) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "remove_account",
+                        kind = "pq_identity",
+                        "failed to remove independent credential after wipe commit"
+                    );
+                    if post_commit_secret_err.is_none() {
+                        post_commit_secret_err = Some(err);
+                    }
                 }
             }
         }
@@ -2091,6 +2440,32 @@ impl AccountHome {
                         target: TRACE_TARGET,
                         method = "reconcile_pending_credential_cleanups",
                         kind = "external_database",
+                        "failed to remove independent credential during cleanup reconciliation"
+                    );
+                }
+            }
+
+            // The PQ credential is per account id and minted only on open, so
+            // only a live re-import of the same account can own it; an
+            // unfinished directory never does.
+            let pq_identity_still_owned = inventory.accounts.iter().any(|other| {
+                other.can_sign()
+                    && other.label == record.label
+                    && other.account_id_hex == record.account_id_hex
+            });
+            if record.remove_pq_identity_secret {
+                if pq_identity_still_owned
+                    || self
+                        .secret_store
+                        .remove_secret(&pq_identity_credential(&synthetic_summary))
+                        .is_ok()
+                {
+                    record.remove_pq_identity_secret = false;
+                } else {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "reconcile_pending_credential_cleanups",
+                        kind = "pq_identity",
                         "failed to remove independent credential during cleanup reconciliation"
                     );
                 }
@@ -2595,6 +2970,10 @@ impl AccountHome {
         self.account_dir(label).join("replaceable-floors.json")
     }
 
+    fn relay_list_replication_path(&self, label: &str) -> PathBuf {
+        self.account_dir(label).join("relay-list-replication.json")
+    }
+
     fn account_setup_state_path(&self, label: &str) -> PathBuf {
         self.account_dir(label).join(ACCOUNT_SETUP_STATE_FILE)
     }
@@ -2605,6 +2984,10 @@ impl AccountHome {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
 

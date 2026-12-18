@@ -7,6 +7,26 @@ Versions track the workspace version; releases are tagged `marmotc-v<version>`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.23.0] - 2026-12-09
+
+### Breaking changes
+
+- Appended `MarmotStatus::RatchetTreeBlobUploadFailed = 136`, extended `MarmotAppInvitePlanSource` (`FoundingCreate`), `MarmotAppInviteTreeMode` (`Reference`), and `MarmotAppInvitePlanMemberFailureKind` (`MissingRequiredCapabilities`, `BlobUploadFailed`) (`#3516`).
+- `MarmotAppGroupHydrationQuarantineReason` adds `MARMOT_APP_GROUP_HYDRATION_QUARANTINE_REASON_UNSUPPORTED_CIPHERSUITE`; exhaustive C switches must handle it (`#3974`).
+- `MarmotInviteDeliveryProblem` adds `MARMOT_INVITE_DELIVERY_PROBLEM_PROOF_OF_WORK_REQUIRED` for Welcomes refused by all answering inbox relays for NIP-13 proof of work even after MDK's bounded PoW pre-check and retry; exhaustive C switches must handle it.
+
+### Added
+
+- `marmot_abandon_uploaded_media` is the C binding of `abandon_uploaded_media`. Requires the matching header and library (`#4102`).
+- `marmot_send_prepared_media_reply_with_client_token` is the C binding of `send_prepared_media_reply_with_client_token`; free its result with `marmot_local_send_acceptance_free`. Requires the matching header and library (`#4103`).
+- `marmot_submit_tagged_media` durably admits uploaded attachments and
+  application tags in a single kind-9 message with a client token.
+- Added `MarmotAppExpiredInvitation`, `MarmotAppExpiredInvitationList`, `marmot_app_expired_invitation_free`, `marmot_app_expired_invitation_list_free`, `marmot_expired_invitations`, and `marmot_dismiss_expired_invitation` (`#3516`).
+
+### Changed
+
+- `marmot_begin_recovery_words` now returns 24 BIP-39 words (Recovery Key v2) and `marmot_begin_backup_restore` accepts both 24-word v2 and legacy 12-word v1 phrases, with `recovery_public_key_hex` returning variable-length hex (`2,446` chars for v2, `64` chars for legacy v1) and no C ABI break (`#3975`).
+
 ## [0.22.0] - 2026-12-06
 
 ### Breaking changes
@@ -1436,7 +1456,8 @@ downgrade is unsupported. See the [cohort upgrade notes](../cli/CHANGELOG.md#092
   just a local account's. Both return `MarmotAccountRelayLists`.
   ([#1605](https://github.com/marmot-protocol/mdk/pull/1605))
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.22.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.23.0...HEAD
+[0.23.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.22.0...marmotc-v0.23.0
 [0.22.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.21.0...marmotc-v0.22.0
 [0.21.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.20.0...marmotc-v0.21.0
 [0.20.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.19.0...marmotc-v0.20.0

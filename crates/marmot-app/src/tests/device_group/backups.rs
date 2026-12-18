@@ -1,6 +1,6 @@
-//! Backups' recovery words (mdk#2628 item 4.4a, D75). Confirming 12 words
-//! makes their key the account's recovery key: kept by a device with no
-//! device group and carried into the roster it founds, and otherwise
+//! Backups' recovery words (mdk#2628 item 4.4a, D75, marmot#545). Confirming 24
+//! words makes their v2 key the account's recovery key: kept by a device with
+//! no device group and carried into the roster it founds, and otherwise
 //! committed to the roster's account entry as a compare-and-set over the
 //! entry this device read. Turning backups off clears the entry the same
 //! way. Nothing sends a change again but the engine's re-issue of a commit a
@@ -12,7 +12,10 @@ use super::devices::{edit_own_entry, exchange, published_count, refusal};
 use super::*;
 use crate::{BackupSettings, RecoveryWords};
 use bip39::{Language, Mnemonic};
-use cgka_engine::recovery_key::derive_recovery_key_pair;
+use cgka_engine::recovery_key::{
+    RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN, RECOVERY_V2_ENTROPY_LEN, RecoveryKeyHpkeSuite,
+    derive_recovery_key_pair_v2, encode_recovery_v2_public_key,
+};
 use cgka_traits::app_components::AccountEntryV1;
 use openmls_rust_crypto::RustCrypto;
 use std::sync::Mutex;
@@ -26,8 +29,8 @@ pub(super) fn answers(shown: &RecoveryWords) -> Vec<String> {
         .collect()
 }
 
-/// The entropy `shown`'s words carry, read back through their checksum.
-pub(super) fn entropy_of(shown: &RecoveryWords) -> [u8; 16] {
+/// The 256-bit entropy `shown`'s 24 words carry, read back through their checksum.
+pub(super) fn entropy_of(shown: &RecoveryWords) -> [u8; RECOVERY_V2_ENTROPY_LEN] {
     Mnemonic::parse_in(Language::English, shown.words.join(" "))
         .unwrap()
         .to_entropy()
@@ -35,10 +38,17 @@ pub(super) fn entropy_of(shown: &RecoveryWords) -> [u8; 16] {
         .unwrap()
 }
 
-/// The recovery key pair `shown`'s words derive: (public, private).
+/// The Recovery Key v2 pair `shown`'s words derive: (`tagged_pk`, private).
 pub(super) fn key_pair_of(shown: &RecoveryWords) -> (Vec<u8>, Vec<u8>) {
-    let pair = derive_recovery_key_pair(&RustCrypto::default(), &entropy_of(shown)).unwrap();
-    (pair.public, pair.private.to_vec())
+    let pair = derive_recovery_key_pair_v2(
+        &RustCrypto::default(),
+        &entropy_of(shown),
+        RecoveryKeyHpkeSuite::DEFAULT_V2,
+    )
+    .unwrap();
+    let tagged =
+        encode_recovery_v2_public_key(RecoveryKeyHpkeSuite::DEFAULT_V2, &pair.public).unwrap();
+    (tagged, pair.private.to_vec())
 }
 
 /// Make and confirm new words on `device`; the public key they derive.
@@ -138,9 +148,10 @@ async fn a_lone_device_keeps_its_key_and_founds_its_device_group_with_it() {
     assert_eq!(phone.backup_settings().unwrap(), BackupSettings::default());
 
     let shown = phone.begin_recovery_words().unwrap();
-    assert_eq!(shown.words.len(), 12);
+    assert_eq!(shown.words.len(), 24);
     assert_eq!(shown.confirm_positions.len(), 2);
     let public_key = key_pair_of(&shown).0;
+    assert_eq!(public_key.len(), RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN);
     phone
         .confirm_recovery_words(&answers(&shown))
         .await

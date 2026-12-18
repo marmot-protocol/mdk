@@ -356,89 +356,100 @@ impl SqliteAppStorage {
         now: u64,
         max_bytes: u64,
     ) -> StorageResult<AvatarAssetRead> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let mut state = status(&tx, reference, now)?;
-        if state.byte_count > max_bytes && state.byte_count <= MAX_AVATAR_BYTES as u64 {
-            return Ok(AvatarAssetRead {
-                status: state,
-                image: None,
-                file: None,
-                repaired: false,
-            });
-        }
-        let mut image = None;
-        let mut file = None;
-        let mut repaired = false;
-        if matches!(
-            state.availability,
-            AvatarAvailability::Ready | AvatarAvailability::Stale
-        ) && let Some(stored) = stored_file(&tx, &reference.token)?
-        {
-            match stored {
-                StoredFile::Ready(stored) => {
-                    let accessed = next_access(&tx)?;
-                    touch_access(&tx, &reference.token, accessed)?;
-                    file = Some(stored);
+        let run = |tx: &rusqlite::Connection| -> StorageResult<AvatarAssetRead> {
+            let mut state = status(tx, reference, now)?;
+            if state.byte_count > max_bytes && state.byte_count <= MAX_AVATAR_BYTES as u64 {
+                return Ok(AvatarAssetRead {
+                    status: state,
+                    image: None,
+                    file: None,
+                    repaired: false,
+                });
+            }
+            let mut image = None;
+            let mut file = None;
+            let mut repaired = false;
+            if matches!(
+                state.availability,
+                AvatarAvailability::Ready | AvatarAvailability::Stale
+            ) && let Some(stored) = stored_file(tx, &reference.token)?
+            {
+                match stored {
+                    StoredFile::Ready(stored) => {
+                        let accessed = next_access(tx)?;
+                        touch_access(tx, &reference.token, accessed)?;
+                        file = Some(stored);
+                    }
+                    // A lost file (or an unreadable row) is a corrupt image:
+                    // cleared and fetched again, as a bad database body is.
+                    StoredFile::Gone => {
+                        clear_image(tx, &reference.token)?;
+                        state = status(tx, reference, now)?;
+                        repaired = true;
+                    }
                 }
-                // A lost file (or an unreadable row) is a corrupt image:
-                // cleared and fetched again, as a bad database body is.
-                StoredFile::Gone => {
-                    clear_image(&tx, &reference.token)?;
-                    state = status(&tx, reference, now)?;
+            } else if matches!(
+                state.availability,
+                AvatarAvailability::Ready | AvatarAvailability::Stale
+            ) {
+                let decoded = tx
+                    .query_row(
+                        "SELECT CASE WHEN length(bytes) <= ?1 THEN bytes ELSE NULL END,
+                        digest, media_type, width, height FROM avatar_assets WHERE token = ?2",
+                        params![MAX_AVATAR_BYTES as i64, reference.token],
+                        |row| {
+                            let bytes: Option<Vec<u8>> = row.get(0)?;
+                            let digest: Vec<u8> = row.get(1)?;
+                            let media_type: String = row.get(2)?;
+                            let width: u32 = row.get(3)?;
+                            let height: u32 = row.get(4)?;
+                            Ok(bytes.and_then(|bytes| {
+                                let bytes = Zeroizing::new(bytes);
+                                if Sha256::digest(&bytes).as_slice() != digest
+                                    || !valid_dimensions(width, height)
+                                {
+                                    return None;
+                                }
+                                let format = AvatarImageFormat::parse(&media_type)?;
+                                Some(AvatarImage {
+                                    bytes,
+                                    format,
+                                    width,
+                                    height,
+                                })
+                            }))
+                        },
+                    )
+                    .storage()?;
+                if let Some(value) = decoded {
+                    let accessed = next_access(tx)?;
+                    touch_access(tx, &reference.token, accessed)?;
+                    image = Some(value);
+                } else {
+                    clear_image(tx, &reference.token)?;
+                    state = status(tx, reference, now)?;
                     repaired = true;
                 }
             }
-        } else if matches!(
-            state.availability,
-            AvatarAvailability::Ready | AvatarAvailability::Stale
-        ) {
-            let decoded = tx
-                .query_row(
-                    "SELECT CASE WHEN length(bytes) <= ?1 THEN bytes ELSE NULL END,
-                    digest, media_type, width, height FROM avatar_assets WHERE token = ?2",
-                    params![MAX_AVATAR_BYTES as i64, reference.token],
-                    |row| {
-                        let bytes: Option<Vec<u8>> = row.get(0)?;
-                        let digest: Vec<u8> = row.get(1)?;
-                        let media_type: String = row.get(2)?;
-                        let width: u32 = row.get(3)?;
-                        let height: u32 = row.get(4)?;
-                        Ok(bytes.and_then(|bytes| {
-                            let bytes = Zeroizing::new(bytes);
-                            if Sha256::digest(&bytes).as_slice() != digest
-                                || !valid_dimensions(width, height)
-                            {
-                                return None;
-                            }
-                            let format = AvatarImageFormat::parse(&media_type)?;
-                            Some(AvatarImage {
-                                bytes,
-                                format,
-                                width,
-                                height,
-                            })
-                        }))
-                    },
-                )
-                .storage()?;
-            if let Some(value) = decoded {
-                let accessed = next_access(&tx)?;
-                touch_access(&tx, &reference.token, accessed)?;
-                image = Some(value);
-            } else {
-                clear_image(&tx, &reference.token)?;
-                state = status(&tx, reference, now)?;
-                repaired = true;
-            }
+            Ok(AvatarAssetRead {
+                repaired,
+                status: state,
+                image,
+                file,
+            })
+        };
+        let mut conn = self.lock()?;
+        if self.connection.is_current_thread_transaction_owner() {
+            let sp = conn.savepoint().storage()?;
+            let out = run(&sp)?;
+            sp.commit().storage()?;
+            Ok(out)
+        } else {
+            let tx = conn.transaction().storage()?;
+            let out = run(&tx)?;
+            tx.commit().storage()?;
+            Ok(out)
         }
-        tx.commit().storage()?;
-        Ok(AvatarAssetRead {
-            repaired,
-            status: state,
-            image,
-            file,
-        })
     }
 
     /// Reports that file `id`, returned by a read of `reference`, is missing
@@ -747,7 +758,10 @@ fn stored_file(conn: &Connection, token: &[u8]) -> StorageResult<Option<StoredFi
 mod tests;
 
 mod acquisition;
-pub use acquisition::{AvatarAcquisition, AvatarAcquisitionState, AvatarIdentityDemand};
+pub use acquisition::{
+    AvatarAcquisition, AvatarAcquisitionState, AvatarIdentityDemand, AvatarWorkFilter,
+    url_matches_trusted_origins,
+};
 
 pub(crate) mod access;
 pub use access::{AvatarAssetPresentation, AvatarAssetTarget};

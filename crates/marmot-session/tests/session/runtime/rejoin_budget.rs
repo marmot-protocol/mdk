@@ -1458,7 +1458,8 @@ async fn rejoin_expiry_is_due_before_a_later_retry() {
         peers.wall.clone(),
         peers.bob_adapter.clone(),
         RecordingKeyPackages::default(),
-    );
+    )
+    .with_maintenance_timing(marmot_session::MaintenanceTiming::immediate());
     assert!(peers.wall.now().0 < expires_at);
     let due = recipient.maintenance_due(&[]).unwrap();
     assert_eq!(due.at, Some(cgka_traits::Timestamp(expires_at)), "{due:?}");

@@ -199,7 +199,10 @@ wn --account <npub-or-hex> keys delete-all --confirm
 - `keys rotate` (alias `force-publish`) explicitly starts the same replacement when none is already pending. Routine
   replacement does not publish a kind-5 deletion.
 - `keys maintenance-status` shows the persisted slot, lifetime, refresh, replacement, retry, and
-  retained-private-material state.
+  retained-private-material state of the primary slot, and in `key_package_slots` each configured ciphersuite's slot
+  (primary `0x0001`, then secondary such as `0x0020`) with whether it is published and the SHA-256 of the account
+  quantum-safe key its KeyPackage carries. `key_package_slots` is `null` when they cannot be read, as while the device
+  group's roster is unreadable.
 - `keys list` returns the current winner per addressable slot (plus local-only rows).
 - `keys delete` and `keys delete-all` are explicit teardown/legacy-cleanup tools. `keys delete` publishes a Nostr
   deletion for one event id; pass a superseded event id to retire it without deleting the current slot winner.
@@ -598,7 +601,8 @@ local identity; recipients derive the media key from the delivering message's ep
 
 **Download.** `media download` resolves a projected media reference by plaintext hash, fetches, verifies, and decrypts
 the blob, and writes the plaintext file. `--output` is a file path or an existing directory (which receives the
-attachment's own file name); without it the file lands in the current directory. The file is written `0600`; existing
+attachment's own file name); without it the file lands in the current directory. On Unix, media and group-image
+downloads set the destination file to `0600` before writing and refuse a symlink in place of the file. Existing
 directories keep their permissions, and only directories the download creates are made private.
 
 **File paths.** `media upload`, `media download --output`, `groups set-image`, `groups create --image`, and
@@ -697,7 +701,11 @@ wn --account "$ACCOUNT" devices link status
 
 Both confirmations are required; either may happen first. The existing device shows `linking` until the new device's
 first selected change arrives, then `linked`; the new device also shows `linked`. Read `devices list` on both to see
-their own distinct slots. `devices link cancel` cancels on the new device. Approval uses the existing defaults of
+their own distinct slots. `devices status` shows what to compare after a link: the device group's id, ciphersuite and
+required components, the SHA-256 of the account quantum-safe key each device's leaf carries, this device's own key,
+and each of its KeyPackage slots. Both devices should show the same group. The new device's own key and slots move
+to the account key once it takes it from its linker; its leaf in the device group follows when the new device next
+refreshes that leaf, so re-run `devices status` until every device shows the same key. `devices link cancel` cancels on the new device. Approval uses the existing defaults of
 adding to existing chats and bringing history; `--no-add-to-all-chats` and `--no-bring-history` opt out individually.
 No command creates or authenticates a device by its account key alone.
 

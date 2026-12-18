@@ -16,9 +16,8 @@
 //! ([`SignInReads::adopt`]). Before the worker returns it cancels the read
 //! and waits for its task ([`SignInReads::end`]).
 
-use std::time::Instant;
-
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use super::AccountWorkerCommand;
 use crate::client::sign_ins::{RunningSlotRead, SlotReadEnd, SlotReadResult, SlotReadStart};
@@ -246,6 +245,7 @@ impl AccountWorkerCommand {
             Self::InviteDeliveries { group_id, .. } => group_id.is_none(),
             Self::InvitePlans { group_id, .. } => group_id.is_none(),
             Self::InvitePlan { .. } => false,
+            Self::ExpiredInvitations { group_id, .. } => group_id.is_none(),
             // Commands that name an existing group.
             Self::Members { .. }
             | Self::MemberIdsPage { .. }
@@ -266,6 +266,7 @@ impl AccountWorkerCommand {
             | Self::RemoveMembers { .. }
             | Self::LeaveGroup { .. }
             | Self::CancelLeave { .. }
+            | Self::DismissReInitSuccessorNotice { .. }
             | Self::LeaveGroupForSignOut { .. }
             | Self::SignOutAdminLeave { .. }
             | Self::ForgetGroupLocal { .. }
@@ -309,6 +310,7 @@ impl AccountWorkerCommand {
             Self::HoldMediaHttp { .. }
             | Self::UnhydratedGroupCount { .. }
             | Self::UnlinkDeviceForTest { .. }
+            | Self::ReInitForTest { .. }
             | Self::OverdueComponentRecheckForTest { .. }
             | Self::RecoveryRunnerPassForTest { .. }
             | Self::SubscribeReadStateForTest { .. } => false,
@@ -340,11 +342,15 @@ impl AccountWorkerCommand {
             | Self::StartedFresh { .. }
             | Self::CompromiseWarning { .. }
             | Self::DismissCompromiseWarning { .. }
+            | Self::PeerPqKeyAlerts { .. }
+            | Self::ConfirmPeerPqKey { .. }
+            | Self::DismissPeerPqKeyAlert { .. }
             | Self::RenameLinkedDevice { .. }
             | Self::UpdateLinkedDeviceSettings { .. }
             | Self::RemoveLinkedDevice { .. }
             | Self::RemovedDeviceLeftoverChats { .. }
             | Self::ChatsClosedToLinkedDevices { .. }
+            | Self::DeviceSecurityStatus { .. }
             | Self::SignOutThroughSiblingsStep { .. }
             | Self::BeginRecoveryWords { .. }
             | Self::ConfirmRecoveryWords { .. }
@@ -357,9 +363,14 @@ impl AccountWorkerCommand {
             | Self::WatchBackupRestore { .. }
             | Self::BackupSettings { .. }
             | Self::DismissHistoryNotice { .. }
+            | Self::DismissExpiredInvitation { .. }
             | Self::ConfirmGroupRejoin { .. }
             | Self::DeclineGroupRejoin { .. }
+            | Self::PendingExternalTreeInvites { .. }
+            | Self::AcceptExternalTreeInvite { .. }
+            | Self::DeclineExternalTreeInvite { .. }
             | Self::SweepExpiredRetention { .. }
+            | Self::NextRetentionSweepDue { .. }
             | Self::PendingWelcomeDeliveries { .. }
             | Self::RedeliverWelcome { .. }
             | Self::PublishKeyPackage { .. }
@@ -375,7 +386,8 @@ impl AccountWorkerCommand {
             | Self::ResumeMaintenance { .. }
             | Self::RunDueMaintenance { .. }
             | Self::SharePushRegistration { .. }
-            | Self::UpsertPushRegistration { .. }
+            | Self::SetPushServerKemPublicKey { .. }
+            | Self::UpsertPushRegistrationV2 { .. }
             | Self::ClearPushRegistration { .. }
             | Self::SetNativePushEnabled { .. }
             | Self::RemovePushRegistration { .. }

@@ -2,8 +2,10 @@
 //! does to Welcomes, without a signer. The engine never seals; these helpers
 //! stand in for the session around it.
 
-// Shared by every engine test binary; each uses only some of these.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by every engine test binary; each uses only some of these"
+)]
 
 use cgka_engine::Engine;
 use cgka_traits::engine::{CgkaEngine, OutboundWelcome, SealedWelcome};
@@ -55,6 +57,8 @@ pub fn raw_unseal(msg: &TransportMessage) -> PeeledMessage {
             bytes: msg.payload.clone(),
             key_package_event_id: None,
             ratchet_tree_reference: None,
+            key_package_ref: None,
+            pq_welcome: None,
         },
         origin: msg.clone(),
     }
@@ -70,6 +74,7 @@ pub fn seal_and_bind<S: StorageProvider + 'static>(
         .iter()
         .map(|welcome| SealedWelcome {
             local_id: welcome.local_id.clone(),
+            rewrap_material: None,
             message: raw_seal(welcome),
         })
         .collect();

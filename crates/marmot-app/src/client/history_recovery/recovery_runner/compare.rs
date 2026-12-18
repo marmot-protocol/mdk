@@ -376,7 +376,10 @@ struct Staged {
 /// Stage one batch: its events, and `covered` through `mark` when the window
 /// was certified. The events stay staged even when the mark is too old to
 /// record the coverage.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, unit key, deliveries and mark are separate staging inputs"
+)]
 fn stage(
     turn: &WorkerTurn<'_>,
     key: &UnitKey,

@@ -83,16 +83,36 @@ impl AppClient {
         false
     }
 
-    /// Whether push gossip waits on fetch time: a join window open, an
-    /// announce owed, or a repair ask held. The fetch clock counts only when
-    /// sampled, so the worker samples it every 15 s while this holds.
+    /// Whether push gossip waits on fetch time or jitter: a join window open,
+    /// an announce owed, a repair ask held, or an inviter push snapshot waiting
+    /// on its jitter window. The fetch clock counts only when sampled, so the
+    /// worker samples it every 15 s (or sooner when a jitter deadline arrives).
     pub(crate) fn push_timing_owed(&self) -> bool {
         self.push_repairs.holds_asks()
+            || self.has_pending_push_snapshot_jitter()
             || self
                 .app
                 .account_storage(&self.state.label)
                 .and_then(|storage| Ok(storage.app_storage().push_gossip_timing_pending()?))
                 .unwrap_or(true)
+    }
+
+    /// Next deadline for `Job::Push`: `None` when nothing is owed, otherwise
+    /// the earlier of the 15 s fallback `retry` and any pending jittered
+    /// snapshot or repair-reply deadline.
+    pub(crate) fn next_push_job_deadline(
+        &self,
+        now: tokio::time::Instant,
+        fallback: Option<tokio::time::Instant>,
+    ) -> Option<tokio::time::Instant> {
+        if !self.push_timing_owed() {
+            return None;
+        }
+        let jitter_deadline = self.next_push_jitter_wait().map(|wait| now + wait);
+        match (fallback, jitter_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// When the KeyPackage catch-up next comes due by time alone, in unix
@@ -264,6 +284,12 @@ impl AppClient {
         if let Some(expiry) = self.runtime.private_key_packages_next_expiry()? {
             at(expiry);
         }
+        if !self.runtime.maintenance_is_paused()
+            && self.maintenance_passes()? == super::MaintenancePasses::Run
+            && let Some(next) = self.app.relay_list_replication_due_at(&self.state.label)?
+        {
+            at(next);
+        }
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         if let Some(expiry) = storage.received_private_key_packages_next_expiry()? {
             at(expiry);
@@ -337,8 +363,8 @@ impl AppClient {
     /// group also its heartbeat, small-state broadcast, private KeyPackage
     /// request pacing, a leaving sibling's decision, gap filling and a
     /// recently linked device's inventory pages. Times a week or more out
-    /// (history expiry, inactivity, takeover) ride the run the hourly
-    /// heartbeat brings, at most an hour late.
+    /// (history expiry, inactivity, takeover) ride the run the jittered
+    /// heartbeat brings, at most 75 minutes late.
     ///
     /// Owed with no time: an invitation decision changed or held, and with a
     /// trusted device group device-group work stored unsent or undone, a
@@ -366,7 +392,7 @@ impl AppClient {
         let account_id_hex = hex::encode(self.runtime.self_id().as_slice());
         if let Some(next) = self.sign_in_schedule.next_due_unix(
             self.app.inner.sign_in_nudges.peek(&account_id_hex),
-            std::time::Instant::now(),
+            tokio::time::Instant::now(),
             crate::unix_now_seconds(),
         ) {
             at(next);
@@ -392,10 +418,9 @@ impl AppClient {
                     .is_empty();
             let group_id_hex = hex::encode(group_id.as_slice());
             let heartbeat = match storage.device_heartbeat_sent()? {
-                Some(sent) if sent.group_id_hex == group_id_hex => Some(
-                    sent.sent_at
-                        .saturating_add(super::device_heartbeats::HEARTBEAT_INTERVAL_SECS),
-                ),
+                Some(sent) if sent.group_id_hex == group_id_hex => {
+                    Some(self.next_device_heartbeat_at(&sent))
+                }
                 // None sent from this group yet: owed once the device tags
                 // from it, which settling its join or its tag commit sets.
                 _ if self.runtime.device_tag_group() == Some(&group_id) => Some(0),
@@ -422,6 +447,9 @@ impl AppClient {
                 .chain(self.sibling_chat_gaps.next_due())
                 .chain(self.device_group_retry_at)
                 .chain(self.link_chat_progress.next_due())
+                .chain(self.link_chat_add_due_at)
+                .chain(self.link_chat_add_failed_until.values().copied())
+                .chain(self.account_pq_seed.next_due())
             {
                 at(next);
             }

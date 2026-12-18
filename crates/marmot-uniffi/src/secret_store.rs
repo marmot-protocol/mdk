@@ -109,6 +109,40 @@ impl AccountSecretStore for ForeignSecretStore {
             .map_err(|_| marmot_account::AccountHomeError::InvalidSecretKey)
     }
 
+    fn write_raw_secret(
+        &self,
+        account: &AccountSummary,
+        secret: &[u8; 32],
+    ) -> marmot_account::AccountHomeResult<()> {
+        let secret_hex = Zeroizing::new(hex::encode(secret));
+        self.store
+            .write_secret(
+                account.label.clone(),
+                account.account_id_hex.clone(),
+                secret_hex.to_string(),
+            )
+            .map_err(account_home_error)
+    }
+
+    fn load_raw_secret(
+        &self,
+        account: &AccountSummary,
+    ) -> marmot_account::AccountHomeResult<Zeroizing<[u8; 32]>> {
+        let secret_hex = Zeroizing::new(
+            self.store
+                .load_secret(account.label.clone(), account.account_id_hex.clone())
+                .map_err(account_home_error)?,
+        );
+        let trimmed = secret_hex.trim();
+        if trimmed.len() != 64 {
+            return Err(marmot_account::AccountHomeError::InvalidSecretKey);
+        }
+        let mut raw = Zeroizing::new([0_u8; 32]);
+        hex::decode_to_slice(trimmed, &mut *raw)
+            .map_err(|_| marmot_account::AccountHomeError::InvalidSecretKey)?;
+        Ok(raw)
+    }
+
     fn remove_secret(&self, account: &AccountSummary) -> marmot_account::AccountHomeResult<()> {
         self.store
             .remove_secret(account.label.clone(), account.account_id_hex.clone())

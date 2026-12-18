@@ -41,6 +41,67 @@ def _job_block(workflow: str, job_name: str) -> str:
     return "\n".join(lines[start:end])
 
 
+_BLOCK_FIELD = re.compile(
+    r"""(?P<key>[A-Za-z0-9_-]+|'[A-Za-z0-9_-]+'|"[A-Za-z0-9_-]+")[ \t]*:[ \t]*"""
+)
+
+
+def _check_audit_fields(job: str) -> None:
+    unsupported_layout = (
+        "rust-audit job and steps must use block mappings with simple keys "
+        "to enforce the continue-on-error policy"
+    )
+    job_indent = steps_indent = step_field_indent = None
+    in_steps = False
+    for line in job.splitlines()[1:]:
+        content = line.lstrip()
+        if not content or content.startswith("#"):
+            continue
+        field = line.lstrip(" ")
+        indent = len(line) - len(field)
+        if indent <= 2:
+            raise PolicyError(unsupported_layout)
+        if job_indent is None:
+            job_indent = indent
+
+        if (
+            in_steps
+            and (steps_indent is None or indent == steps_indent)
+            and (field == "-" or field.startswith("- "))
+        ):
+            steps_indent = indent
+            field = field[1:].lstrip(" ")
+            if not field or field.startswith("#"):
+                step_field_indent = None
+                continue
+            step_field_indent = len(line) - len(field)
+        elif indent == job_indent:
+            in_steps = False
+        elif not in_steps:
+            continue
+        elif steps_indent is None or indent <= steps_indent:
+            raise PolicyError(unsupported_layout)
+        elif step_field_indent is None:
+            step_field_indent = indent
+        elif indent != step_field_indent:
+            continue
+
+        match = _BLOCK_FIELD.match(field)
+        if match is None:
+            raise PolicyError(unsupported_layout)
+        key = match.group("key").strip("'\"").lower()
+        if key == "if":
+            raise PolicyError("rust-audit job and steps must not have an if condition except the warm-mode skip")
+        if key == "continue-on-error":
+            raise PolicyError("rust-audit job and steps must not use continue-on-error")
+        if not in_steps and key == "steps":
+            value = field[match.end():]
+            if value and not value.startswith("#"):
+                raise PolicyError(unsupported_layout)
+            in_steps = True
+            steps_indent = step_field_indent = None
+
+
 def validate(workflow_path: Path, audit_config_path: Path) -> None:
     if not audit_config_path.is_file():
         raise PolicyError(f"missing repository audit.toml: {audit_config_path}")
@@ -57,9 +118,17 @@ def validate(workflow_path: Path, audit_config_path: Path) -> None:
 
     workflow = workflow_path.read_text(encoding="utf-8")
     job = _job_block(workflow, "rust-audit")
-
-    if re.search(r"(?m)^\s+(?:if|'if'|\"if\")\s*:", job):
-        raise PolicyError("rust-audit job and steps must not have an if condition")
+    job = re.sub(
+        r"(?m)^" + re.escape(
+            "    if: >-\n"
+            "      (success() && (needs.changes.outputs.ci_mode != 'warm'))\n"
+            "      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions)\n"
+        ) + r"(?=    \S)",
+        "",
+        job,
+        count=1,
+    )
+    _check_audit_fields(job)
 
     if "uses: actions/checkout@" not in job:
         raise PolicyError("rust-audit job must check out the repository")
@@ -67,8 +136,6 @@ def validate(workflow_path: Path, audit_config_path: Path) -> None:
         raise PolicyError("rust-audit job must install and activate the repository Rust toolchain")
     if "tool: cargo-audit@0.22.1" not in job:
         raise PolicyError("rust-audit job must install cargo-audit@0.22.1")
-    if re.search(r"(?m)^\s*continue-on-error:\s*true\s*$", job):
-        raise PolicyError("rust-audit job must not use continue-on-error")
     if re.search(r"(?m)^\s*working-directory:", job):
         raise PolicyError("rust-audit must run at the repository root so .cargo/audit.toml is loaded")
 

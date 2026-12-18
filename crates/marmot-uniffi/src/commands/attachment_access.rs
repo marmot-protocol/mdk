@@ -10,8 +10,10 @@ use std::sync::Arc;
 #[uniffi::export]
 impl Marmot {
     /// Local-only metadata for up to 64 original source slots in one group.
-    /// Results preserve input order/duplicates. No bytes are loaded, jobs queued,
-    /// downloads started or engine state hydrated. Requires no runtime start.
+    /// Results preserve input order/duplicates. Each available asset carries
+    /// its verified type, sniffed from a bounded header of its bytes. No jobs
+    /// are queued, downloads started or engine state hydrated. Requires no
+    /// runtime start.
     pub async fn attachment_local_assets(
         &self,
         account_ref: String,

@@ -28,8 +28,8 @@ Tests: `tests/home.rs` (account home).
 
 ## Rules
 
-- Depend on no protocol crate: no `cgka-*` crate, no `marmot-forensics`, no storage crate (mdk#2602). The bindings,
-  the CLI and the agent connector use this crate for identity alone.
+- Depend on no protocol crate: no `cgka-*` crate, no `marmot-forensics`, no storage crate (mdk#2602). The bindings
+  and the CLI use this crate for identity alone.
 - Keep CLI account-selection ergonomics and relay-list repair out of this crate; those belong in `wn` and `marmot-app`.
 - Replace account-home files only through the `io.rs` writers, and never change a published file in place while a reader
   can still open it. Owner-only files that hold no key material (setup journal and context, onboarding checkpoints,

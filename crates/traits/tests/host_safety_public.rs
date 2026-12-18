@@ -57,31 +57,55 @@ fn shared_host_safety_classifies_canonical_ipv4_ranges() {
 
 #[test]
 fn shared_host_safety_classifies_canonical_ipv6_ranges() {
-    assert!(is_public_ipv6("2606:4700::1".parse().unwrap()));
-    assert!(is_public_ipv6("::ffff:93.184.216.34".parse().unwrap()));
-    assert!(is_public_ip(IpAddr::V6("2606:4700::1".parse().unwrap())));
-    assert!(is_public_ipv6("3ffe::1".parse().unwrap()));
-    assert!(is_public_ipv6("3fff:1000::1".parse().unwrap()));
-    assert!(is_public_ipv6("2001:200::1".parse().unwrap()));
+    for raw in [
+        "::ffff:93.184.216.34", // mapped public IPv4
+        "2001:200::",           // first allocation after 2001::/23
+        "2001:db7::1",          // allocated on both sides of 2001:db8::/32
+        "2001:db9::1",
+        "2001:1200::", // first allocation after the 2001:1000:: gap
+        "2003:3fff:ffff:ffff:ffff:ffff:ffff:ffff", // end of 2003::/18
+        "2410::1",     // APNIC's newer /12 allocation
+        "2606:4700::1",
+        "2610:1ff:ffff:ffff:ffff:ffff:ffff:ffff", // end of 2610::/23
+        "2620:1ff:ffff:ffff:ffff:ffff:ffff:ffff", // end of 2620::/23
+        "2620:4f:8000::1",                        // direct AS112 delegation within ARIN space
+        "2001:3fff::1",                           // inside the expanded 2001:2000::/19 allocation
+        "2630::1",                                // ARIN's newer /12 allocation
+        "2a10::1",                                // RIPE NCC's newer /12 allocation
+        "2c0f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // end of 2c00::/12
+    ] {
+        let addr: Ipv6Addr = raw.parse().expect("test IPv6 literal parses");
+        assert!(is_public_ipv6(addr), "{raw} should be accepted");
+        assert!(is_public_ip(IpAddr::V6(addr)), "{raw} should be accepted");
+    }
 
     for raw in [
-        "::1",              // loopback
-        "::",               // unspecified
-        "ff00::1",          // multicast
-        "::ffff:127.0.0.1", // mapped loopback IPv4
-        "::ffff:10.0.0.1",  // mapped private IPv4
-        "fc00::1",          // unique-local
-        "fe80::1",          // link-local
-        "2002::1",          // 6to4 transition prefix
-        "2001::1",          // Teredo 2001:0000::/32
-        "2001:1::1",        // PCP anycast in IANA special-purpose 2001::/23
-        "2001:2::1",        // IPv6 benchmarking
-        "2001:4:112::1",    // AS112-v6
-        "2001:20::1",       // ORCHIDv2
-        "2001:1ff:ffff::1", // end of IANA special-purpose 2001::/23
-        "2001:db8::1",      // documentation
-        "3fff::1",          // documentation 3fff::/20
-        "4000::1",          // outside global-unicast 2000::/3
+        "::1",                                    // loopback
+        "::",                                     // unspecified
+        "ff00::1",                                // multicast
+        "::ffff:127.0.0.1",                       // mapped loopback IPv4
+        "::ffff:10.0.0.1",                        // mapped private IPv4
+        "fc00::1",                                // unique-local
+        "fe80::1",                                // link-local
+        "2002::1",                                // 6to4 transition prefix
+        "2001::1",                                // Teredo 2001:0000::/32
+        "2001:1::1",                              // PCP anycast in IANA special-purpose 2001::/23
+        "2001:2::1",                              // IPv6 benchmarking
+        "2001:4:112::1",                          // AS112-v6
+        "2001:20::1",                             // ORCHIDv2
+        "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff", // end of IANA special-purpose 2001::/23
+        "2001:db8::1",                            // documentation
+        "2001:1000::",                            // unallocated gap between RIR allocations
+        "2003:4000::",                            // immediately after 2003::/18
+        "2610:200::",                             // immediately after 2610::/23
+        "2611::",                                 // unallocated
+        "2620:200::",                             // immediately after 2620::/23
+        "2621::",                                 // unallocated
+        "2c10::",                                 // immediately after 2c00::/12
+        "3ffe::1",                                // returned 6bone space
+        "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", // end of documentation 3fff::/20
+        "3fff:1000::",                            // unallocated, not documentation
+        "4000::1",                                // outside global-unicast 2000::/3
     ] {
         let addr: Ipv6Addr = raw.parse().expect("test IPv6 literal parses");
         assert!(!is_public_ipv6(addr), "{raw} should be rejected");
@@ -118,12 +142,19 @@ fn shared_dial_gate_rejects_non_public_addresses() {
         "fc00::1",          // unique-local
         "fe80::1",          // link-local
         "2001:2::1",        // IPv6 benchmarking
+        "3ffe::1",          // returned 6bone space
+        "3fff:1000::1",     // reserved for future allocation
         "::ffff:10.0.0.1",  // mapped private IPv4
         "::ffff:127.0.0.1", // mapped loopback
     ] {
         let addr: IpAddr = raw.parse().expect("test IP literal parses");
-        assert!(reject_non_public_ip(addr, false).is_err(), "{raw}");
-        assert!(reject_non_public_ip(addr, true).is_err(), "{raw}");
+        for allow_loopback in [false, true] {
+            assert_eq!(
+                reject_non_public_ip(addr, allow_loopback),
+                Err("address is not a public unicast address".into()),
+                "{raw}, allow_loopback={allow_loopback}"
+            );
+        }
     }
 }
 

@@ -1,12 +1,9 @@
 //! Account-private NIP-51 state. Never stored in the shared directory database.
 #[cfg(test)]
 use crate::SqliteAccountStorage;
-use crate::{
-    SqliteAppStorage, SqliteResultExt,
-    base::connection::{canonical_group_id_hex, retry_on_busy},
-};
+use crate::{SqliteAppStorage, SqliteResultExt, base::connection::canonical_group_id_hex};
 use cgka_traits::storage::StorageResult;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,14 +85,55 @@ impl SqliteAppStorage {
         self.lock()?.query_row("SELECT NOT EXISTS(SELECT 1 FROM user_blocks WHERE public_key=?1) AND NOT EXISTS(SELECT 1 FROM blocked_pending_invites WHERE group_id_hex=?2)",params![sender,group_id_hex.as_ref()],|r|r.get(0)).storage()
     }
 
+    /// Whether this account blocked the author of `message_id_hex`, found in
+    /// whichever hop of `group_id_hex`'s ReInit lineage stores it, as the
+    /// carrier of the attachment `ciphertext_sha256_hex` from `source_epoch`
+    /// (mdk#4230). `None` unless that stored message, of any kind, has an
+    /// `imeta` tag naming the ciphertext and (when it records one) the epoch,
+    /// so a message cannot vouch for an attachment it does not carry.
+    pub fn message_carrier_author_blocked(
+        &self,
+        group_id_hex: &str,
+        message_id_hex: &str,
+        source_epoch: u64,
+        ciphertext_sha256_hex: &str,
+    ) -> StorageResult<Option<bool>> {
+        let message_id_hex = message_id_hex.to_ascii_lowercase();
+        let Some(origin) = self.message_origin_group_id_hex(group_id_hex, &message_id_hex)? else {
+            return Ok(None);
+        };
+        let epoch = crate::u64_to_i64(source_epoch)?;
+        let field = format!(
+            "ciphertext_sha256 {}",
+            ciphertext_sha256_hex.to_ascii_lowercase()
+        );
+        self.connection.with_read_only(|conn| {
+            conn.query_row(
+                "SELECT a.sender IN (SELECT public_key FROM user_blocks) FROM app_events a
+                 WHERE a.group_id_hex=?1 AND a.message_id_hex=?2
+                   AND (a.source_epoch IS NULL OR a.source_epoch=?3)
+                   AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(a.tags_json)
+                                AND json_type(a.tags_json)='array' THEN a.tags_json ELSE '[]' END) t,
+                            json_each(CASE WHEN t.type='array' THEN t.value ELSE '[]' END) f
+                        WHERE json_extract(t.value,'$[0]')='imeta' AND f.key>0
+                          AND f.type='text' AND lower(f.value)=?4)",
+                params![origin, message_id_hex, epoch, field],
+                |r| r.get(0),
+            )
+            .optional()
+            .storage()
+        })
+    }
+
     pub fn is_user_blocked(&self, public_key: &str) -> StorageResult<bool> {
-        self.lock()?
-            .query_row(
+        self.connection.with_read_only(|conn| {
+            conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM user_blocks WHERE public_key=?1)",
                 [public_key],
                 |r| r.get(0),
             )
             .storage()
+        })
     }
 
     pub fn stored_block_list(&self) -> StorageResult<StoredBlockList> {
@@ -131,11 +169,9 @@ impl SqliteAppStorage {
         local_account_id: &str,
         mention_classifier: &crate::app::chat_list::MentionClassifier<'_>,
     ) -> StorageResult<bool> {
-        retry_on_busy(|| {
+        self.connection.with_transaction(|| {
             let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
+            let tx = conn.savepoint().storage()?;
             let (id, at): (String, i64) = tx
                 .query_row(
                     "SELECT event_id,event_created_at FROM user_block_list",
@@ -249,6 +285,22 @@ impl SqliteAppStorage {
                 |r| r.get(0),
             )
             .storage()
+    }
+}
+
+impl cgka_traits::peeler::WelcomeAuthorBlockChecker for SqliteAppStorage {
+    fn is_welcome_author_blocked(
+        &self,
+        author: &cgka_traits::types::MemberId,
+    ) -> StorageResult<bool> {
+        self.is_user_blocked(&hex::encode(author.as_slice()))
+    }
+
+    fn record_blocked_welcome_dismissed(
+        &self,
+        welcome_message_id: &cgka_traits::types::MessageId,
+    ) -> StorageResult<()> {
+        self.dismiss_blocked_welcome(&hex::encode(welcome_message_id.as_slice()))
     }
 }
 

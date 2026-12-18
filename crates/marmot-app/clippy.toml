@@ -9,7 +9,7 @@ enum-variant-size-threshold = 128
 # this device (mdk#2628 D67). Build account publishers only through
 # `MarmotApp::relay_client_for_account_id`, which gates them. The one
 # anonymous publisher (moderation reports) and the push-trigger funnel check
-# the unlink themselves and allow these lints there.
+# the unlink themselves and expect these lints there.
 disallowed-methods = [
     { path = "nostr_sdk::client::Client::builder", reason = "use crate::network_proxy::nostr_builder()" },
     { path = "nostr_sdk::client::Client::new", reason = "use crate::network_proxy::nostr_builder()" },
@@ -19,8 +19,29 @@ disallowed-methods = [
     { path = "reqwest::ClientBuilder::new", reason = "wrap with crate::network_proxy::http_builder()" },
     { path = "reqwest::get", reason = "wrap with crate::network_proxy::http_builder()" },
     { path = "transport_nostr::MarmotRelayPlane::account_publish_client", reason = "use MarmotApp::relay_client_for_account_id, which refuses an unlinked account and events over known relay limits" },
-    { path = "transport_nostr::MarmotRelayPlaneAccountAdapter::publish_signed_event", reason = "publish push triggers through Client::publish_notification_trigger_tokens, which refuses an unlinked account" },
+    { path = "transport_nostr::MarmotRelayPlaneAccountAdapter::publish_signed_event", reason = "publish ephemeral gift wraps through AppClient::publish_anonymous_gift_wrap, which refuses an unlinked account" },
     { path = "transport_nostr_adapter::NostrSdkRelayClient::new", reason = "use MarmotApp::relay_client_for_account_id, which refuses an unlinked account" },
     { path = "transport_nostr_adapter::NostrSdkRelayClient::from_builder", reason = "use MarmotApp::relay_client_for_account_id, which refuses an unlinked account" },
     { path = "transport_nostr_adapter::NostrSdkRelayClient::with_account_signer", reason = "use MarmotApp::relay_client_for_account_id, which refuses an unlinked account" },
+    # Workspace-wide fs-private bans (see the root clippy.toml).
+    { path = "std::fs::File::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "std::fs::File::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "std::fs::OpenOptions::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "std::fs::OpenOptions::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "std::fs::write", reason = "write files through fs_private::write_private (0600 at creation)" },
+    { path = "std::fs::copy", reason = "copy keeps the source's mode; write the copy through fs-private" },
+    { path = "std::fs::create_dir", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "std::fs::create_dir_all", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "std::fs::DirBuilder::create", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "std::os::unix::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private", allow-invalid = true },
+    { path = "tokio::fs::File::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "tokio::fs::File::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "tokio::fs::OpenOptions::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "tokio::fs::OpenOptions::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "tokio::fs::write", reason = "write files through fs_private::write_private (0600 at creation)" },
+    { path = "tokio::fs::copy", reason = "copy keeps the source's mode; write the copy through fs-private" },
+    { path = "tokio::fs::create_dir", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "tokio::fs::create_dir_all", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "tokio::fs::DirBuilder::create", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "tokio::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private", allow-invalid = true },
 ]

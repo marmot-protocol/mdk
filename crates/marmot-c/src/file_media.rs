@@ -209,7 +209,6 @@ pub unsafe extern "C" fn marmot_upload_media_files(
 /// # Safety
 /// Same input/lifetime requirements as marmot_upload_media_files, plus a valid client_token string.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)] // Borrowed C ABI inputs and required out-pointer.
 pub unsafe extern "C" fn marmot_upload_media_files_with_client_token(
     client: *const MarmotClient,
     account_ref: *const c_char,

@@ -8,7 +8,8 @@ use cgka_traits::transport::{TransportEnvelope, TransportSource};
 use cgka_traits::{
     GroupId, MemberId, MessageId, TransportAccountActivation, TransportAdapter,
     TransportAdapterError, TransportEndpoint, TransportEndpointFailure, TransportEndpointReceipt,
-    TransportGroupSubscription, TransportPublishRequest, TransportPublishTarget,
+    TransportEndpointRejectionCategory, TransportGroupSubscription, TransportPublishRequest,
+    TransportPublishTarget,
 };
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -42,6 +43,7 @@ fn failure(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
     TransportEndpointFailure {
         pre_send: false,
         size_class: None,
+        required_pow_difficulty: None,
         endpoint: endpoint.clone(),
         reason: "rejected".to_owned(),
         kind: Default::default(),
@@ -51,17 +53,23 @@ fn failure(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_fanout_counts_once() {
-    use nostr_relay_builder::builder::{RelayBuilderNip42, RelayBuilderNip42Mode};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::local_relay::LocalRelayBuilderNip42;
     use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag};
 
-    let public = LocalRelay::new(RelayBuilder::default());
-    let authenticated = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Write,
-    }));
+    let public = LocalRelay::builder().build();
+    let second_public = LocalRelay::builder().build();
+    let authenticated = LocalRelay::builder()
+        .nip42(LocalRelayBuilderNip42::write())
+        .build();
     public.run().await.unwrap();
+    second_public.run().await.unwrap();
     authenticated.run().await.unwrap();
-    let endpoints = vec![
+    let public_endpoints = vec![
+        TransportEndpoint(public.url().await.to_string()),
+        TransportEndpoint(second_public.url().await.to_string()),
+    ];
+    let mixed_endpoints = vec![
         TransportEndpoint(public.url().await.to_string()),
         TransportEndpoint(authenticated.url().await.to_string()),
     ];
@@ -89,12 +97,12 @@ async fn signed_fanout_counts_once() {
     let report = timeout(
         Duration::from_secs(10),
         adapter.publish(TransportPublishRequest {
-            account_id,
-            message,
+            account_id: account_id.clone(),
+            message: message.clone(),
             target: TransportPublishTarget::Group {
                 group_id: GroupId::new(vec![0xC3; 32]),
-                transport_group_id,
-                endpoints: endpoints.clone(),
+                transport_group_id: transport_group_id.clone(),
+                endpoints: public_endpoints.clone(),
             },
             required_acks: 2,
         }),
@@ -103,7 +111,7 @@ async fn signed_fanout_counts_once() {
     .unwrap()
     .unwrap();
     assert!(report.met_required_acks());
-    for endpoint in &endpoints {
+    for endpoint in &public_endpoints {
         assert!(
             report
                 .accepted
@@ -112,6 +120,30 @@ async fn signed_fanout_counts_once() {
         );
     }
     assert_eq!(counts(&plane).await, (1, 1, 0, 0));
+
+    // Auth-required relay in a fanout counts as one failed logical attempt
+    // when quorum is unmet, without falling back to NIP-42 authentication.
+    let err = timeout(
+        Duration::from_secs(10),
+        adapter.publish(TransportPublishRequest {
+            account_id,
+            message,
+            target: TransportPublishTarget::Group {
+                group_id: GroupId::new(vec![0xC3; 32]),
+                transport_group_id,
+                endpoints: mixed_endpoints.clone(),
+            },
+            required_acks: 2,
+        }),
+    )
+    .await
+    .unwrap()
+    .expect_err("auth-required relay must not satisfy quorum via NIP-42 fallback");
+    assert!(err.publish_endpoint_failures().iter().any(|failure| {
+        failure.endpoint == mixed_endpoints[1]
+            && failure.rejection_category == Some(TransportEndpointRejectionCategory::AuthRequired)
+    }));
+    assert_eq!(counts(&plane).await, (2, 1, 1, 0));
     plane.shutdown().await;
 }
 

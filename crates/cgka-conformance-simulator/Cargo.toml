@@ -11,6 +11,8 @@ app-performance-telemetry = ["marmot-app/app-performance-telemetry"]
 # Long-running property-based tests (1000+ iterations). Quick CI runs the
 # default profile; nightly CI runs with this feature enabled.
 conformance-slow = []
+# Backwards-compatible forwarding feature; PQ simulator tests run unconditionally.
+pq-ciphersuites-experimental = ["cgka-engine/pq-ciphersuites-experimental"]
 # Full-engine A/B campaigns that disable only application-message witness
 # admission. This is a simulator experiment, not a supported wire policy.
 test-policy-overrides = [
@@ -59,6 +61,7 @@ marmot-account.workspace = true
 marmot-forensics.workspace = true
 storage-sqlite = { workspace = true, features = ["test-conformance-replay", "test-support"] }
 fs-private.workspace = true
+futures.workspace = true
 transport-nostr-peeler.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
@@ -73,7 +76,9 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "p
 tracing.workspace = true
 rand.workspace = true
 nostr.workspace = true
-nostr-relay-builder.workspace = true
+nostr-database.workspace = true
+nostr-memory.workspace = true
+nostr-sdk.workspace = true
 proptest.workspace = true
 hex.workspace = true
 sha2.workspace = true
@@ -84,8 +89,10 @@ libc.workspace = true
 # Recovery scorecards sample app metrics in-process and from Cargo's test binaries.
 marmot-app = { workspace = true, features = ["app-performance-telemetry"] }
 tokio = { workspace = true, features = ["test-util"] }
-nostr-sdk.workspace = true
 tracing-subscriber.workspace = true
 rusqlite.workspace = true
 stateright.workspace = true
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

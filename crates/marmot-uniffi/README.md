@@ -12,7 +12,8 @@ Read the documentation at the tag matching your binaries; `master` can describe 
 - [Integration guide and API reference](#integration-guide-and-api-reference): documentation map, ownership, API
   selection, lifecycle, snapshots, diagnostics and compatibility
 - Runtime setup: [runtime options and client label](#runtime-options-and-client-label),
-  [device groups](#device-groups),
+  [device groups](#device-groups), [peer key alerts](#peer-key-alerts),
+  [external ratchet-tree invite consent](#external-ratchet-tree-invite-consent),
   [exclusive root ownership](#exclusive-root-ownership), [threading model](#threading-model),
   [service endpoint defaults](#service-endpoint-defaults)
 - Accounts and identity: [interactive account onboarding](#interactive-account-onboarding),
@@ -41,7 +42,9 @@ Read the documentation at the tag matching your binaries; `master` can describe 
   [group reporting](#group-reporting),
   [moderation reports to the operator](#moderation-reports-to-the-operator),
   [stickers](#stickers), [emoji sets](#emoji-sets),
-  [history may be incomplete notices](#history-may-be-incomplete-notices)
+  [history may be incomplete notices](#history-may-be-incomplete-notices),
+  [ReInit lineage and continuity](#reinit-lineage-and-continuity),
+  [Push v2 server KEM configuration](#push-v2-server-kem-configuration)
 - Media: [file-backed media upload](#file-backed-media-upload),
   [account attachment history](#account-attachment-history),
   [bounded attachment history](#bounded-attachment-history), [local attachment access](#local-attachment-access)
@@ -112,6 +115,7 @@ screen API exists. The method reference marks explicit alternatives individually
 | Interactive imported-account onboarding | `beginOnboarding` / `beginExternalSignerOnboarding`, workflow snapshots and revision/epoch-aware approvals | `login` / `loginExternalSigner` remain compatible direct flows; they do not implement the interactive repair/notice UI for you. |
 | Group administration | Detailed mutation methods where available, plus `groupManagementState` | Shorter mutation methods remain supported; use detailed results when the UI needs operation outcomes. |
 | Start a direct chat | `startDirectConversation(accountRef, peerAccountId)` | `existingDirectConversation` is lookup-only. Generic `createGroup` remains supported and retains creator-only founding admins. |
+| Decode a Nostr reference token | `decodeReference(reference, context)` for a typed target plus untrusted relay/author/kind hints, with no network I/O | Feature methods parse only their own reference arguments; use `decodeReference` to decode any supported `npub`/`nprofile`/`note`/`nevent`/`naddr`/hex token per context. |
 
 ### Start a direct chat
 
@@ -355,6 +359,44 @@ description. Keep the timestamp and typed style in display caches rather than
 persisting formatted strings. The native renderer is supplied by the host app,
 not this crate.
 
+#### Link safety
+
+Every `Link` and `Autolink` carries a `MarkdownLinkVerdictFfi` that decides what a tap does, so every client treats a
+hostile link the same way. This covers message text and the Nostr event text a host renders through `parseMarkdown`.
+Act on the verdict alone; do not reclassify the destination.
+
+- `Inert`: render the label as plain text with no tap action. Only `http`, `https` and `mailto` open outside the app,
+  and only the app's own routes open inside it. `tel:`, `intent:`, `file:`, `smb:`, `afp:`, `javascript:`, `data:`,
+  custom schemes, relative paths, private-key references and unparseable web URLs are all inert.
+- `InApp { url }`: a `marmot:`, `whitenoise:`, `whitenoise-staging:` or `nostr:` route, or a bare public Nostr entity.
+  Navigate without confirmation; any state change behind the route needs its own confirmation screen. Other schemes
+  that carry a Nostr reference (`web+nostr:`) are inert.
+- `External { url, displayHost, confirmationReasons }`: open `url`, never the source `dest`. It is the destination as
+  the WHATWG URL parser serializes it, so the host the user confirms is the host that opens even where platform URL
+  parsers disagree. With no reasons, open on tap. Otherwise show a confirmation naming `displayHost` (both `ascii` and
+  `unicode` when they differ) and `url`, and open only when the user confirms. For `mailto` the display host is the
+  first recipient's domain, and the host reasons below cover every recipient in the address list and in `to`, `cc`
+  and `bcc`; a recipient without a parseable domain, or a `mailto://host` authority, makes the link inert.
+
+`confirmationReasons` lists every reason that applies, in this order:
+
+| Reason | When |
+| --- | --- |
+| `LabelNotUrl` | The visible text is not the URL (below). |
+| `LabelHiddenCharacters` | The visible text has bidirectional controls, invisible characters or other control characters. |
+| `InternationalizedHost` | A host label is punycode (`xn--`). Every mixed-script host is internationalized. |
+| `IpAddressHost` | The host is an IPv4 or IPv6 literal, in any form the URL parser accepts (`0x7f.1` is `127.0.0.1`). |
+| `NonPublicHost` | The host is outside MDK's public address set, a single-label name, or a local-only name (`localhost`, `.local`, `.internal`, `home.arpa`). |
+| `Userinfo` | The URL has a user name or password before the host. |
+| `NonDefaultPort` | The URL names a port other than the scheme's default. |
+
+The visible text is the URL when, trimmed, it parses to exactly `url`, either as written or with the destination's
+scheme in front. `[example.com](https://example.com)` and `[HTTPS://Example.com](https://example.com/)` open on tap.
+A bare host counts only for that host's root, so `[github.com](https://github.com/someone/repo)` asks.
+`www.example.com` does not stand for `example.com`, an explicit `http://` label does not stand for an `https`
+destination, and text with whitespace or anything besides text, code and emphasis (an image, mention, timestamp or
+math) never counts as the URL. Autolinks show their own destination by construction.
+
 ### Compatibility
 
 Generated source, DTOs, enums, errors, headers and native code form one versioned contract.
@@ -452,6 +494,14 @@ none, and a call that returns relay errors then fails with `EventTooLarge`
 (see [errors](#runtime-lifecycle-threads-and-errors)); a relay with no known limit gets every event, and
 its own size refusal reaches such a call as the same error. A group create or invite whose Welcome fits none of an
 invitee's inbox relays fails the same way before anything is created or sent.
+
+`pushServerKems` lists each push server's `marmot-push-v2` key (`0x647a`) as the server publishes it: its Nostr
+pubkey, KEM public key and key id, in hex. A key that does not hash to its key id is dropped. A device registered
+with a listed server encrypts its token to that key with no `setPushServerKemPublicKey` call; a key set that way wins
+(see [push v2](#push-v2-server-kem-configuration)). The White Noise preset lists its staging and production push
+servers. A post-quantum group takes push v2 only, so while native push is registered with a server the
+device has no key for, the device founds new groups on a classical suite and holds its automatic post-quantum
+upgrades, logging the reason `push_v2_server_kem_missing`.
 
 ```swift
 let options = MarmotOptions(clientName: "whitenoise", deployment: marmotDeploymentWhiteNoise())
@@ -1317,6 +1367,18 @@ budget. Ready or stale images can render offline. Decode and render on the
 host, caching decoded images by reference plus content revision. Screen subscriptions update metadata when acquisition
 completes. `clearAvatarCache` clears durable bytes and demand. Later visible requests can acquire eligible avatars again.
 
+MDK does not fetch a held chat's avatars on its own: a pending invitation, or a chat the account declined, left or was
+removed from. Their `avatarAsset` stays without bytes until the host passes that target to `requestAvatarAssets`, which
+fetches it as usual. Accepting the invitation (or rejoining) restores automatic fetching. A host that loads such
+pictures only on the user's click should hold their targets back from `requestAvatarAssets` until then.
+
+A blocked account's pictures are never fetched while the block stands: a blocked member's own avatar, a direct chat's
+whose peer is blocked, and `downloadProfileImage` for a URL from a blocked account's kind:0. The block list is read
+when the fetch would start, so a request made before the block stops too; a fetch already running when the block
+lands may finish. Avatar assets report the `HeldForBlockedAccount` acquisition state and `downloadProfileImage`
+fails with `HeldForBlockedAccount`; show a placeholder. Bytes already held still read. Unblocking restores fetching;
+request a member's own avatar again to refetch it.
+
 Keep host persistent caches until migration and device validation are complete. See
 [the avatar contract](../../docs/marmot-architecture/further-context/avatar-cache-storage.md)
 for source/account fencing, result states and lifecycle rules.
@@ -1515,7 +1577,8 @@ said no for any reason (including rate-limited and auth-required), `unreachable`
 `untried` relays it did not try. `last_problem` says why the latest attempt fell short: `NoInboxRelays`,
 `InboxLookupFailed` (no usable inbox relay is known and MDK's latest lookup of the recipient's inbox relay list
 failed; MDK looks it up again at its next retry), `RefusedByRelays` (every relay tried said no, possibly only for now),
-`RelaysUnreachable` or `Mixed`. `Sending` can briefly show an accepted relay: MDK saves a relay's acceptance before it marks the
+`ProofOfWorkRequired` (every relay tried refused the Welcome for insufficient NIP-13 proof of work even after MDK's
+bounded PoW pre-check and retry), `RelaysUnreachable` or `Mixed`. `Sending` can briefly show an accepted relay: MDK saves a relay's acceptance before it marks the
 Welcome delivered, and until that mark lands (in the same pass, or on the next maintenance pass if it failed) MDK may
 still send it; the state then becomes `RelayAccepted` and an `InviteDeliveryChanged` follows.
 
@@ -1656,10 +1719,11 @@ moderation team, in addition to in-group reporting. Group reporting is unchanged
 and remains the primary path. The report is a NIP-56 kind-1984 rumor, sealed by
 the account key and gift-wrapped per NIP-59 to the configured reports key. It
 carries only the reported key, the report type from `ReportReasonFfi`, the
-`ModerationReportOriginFfi` label and the trimmed explanation (at most 1,000
-characters). It never carries message or group identifiers. "Block and Report"
-sends `BlockAndReport` with `Other` unless the user chose a reason, and still calls
-`block_user` separately.
+deployment's `report` label and the trimmed explanation (at most 1,000
+characters), with a NIP-59-randomized `created_at` timestamp. It never carries
+message or group identifiers or reveals whether the reporter also blocked the
+account. "Block and Report" sends `BlockAndReport` with `Other` unless the user
+chose a reason, and still calls `block_user` separately.
 
 Set `MarmotOptions.moderation_report_config` per build flavor, or call
 `configure_moderation_reporting` to see why a destination was rejected. Show the
@@ -1819,6 +1883,21 @@ the device group this device trusts, for a Devices screen:
 - The device group's own events never reach hosts. Re-read on `MarmotEventFfi::LinkedDevicesChanged`, which carries no
   device or group identities. With device groups on, it also fires once each time the account's worker opens or reconnects, so it may fire
   with no visible change.
+
+`device_security_status(account_ref)` returns a `DeviceSecurityStatusFfi` for a device-group security screen, so a
+user can check after each link that every device ended on the same post-quantum setup:
+
+- `device_group` is the device group this device trusts, `None` until it trusts one: its `group_id_hex`, MLS
+  `ciphersuite` (`0x0020` is post-quantum, also flagged by `post_quantum`), the `required_app_components` every member
+  must support, and each roster device's `account_pq_key_hash_hex`, verified against its leaf. A device has none until
+  its leaf is tagged with its slot. A newly linked device's leaf keeps the key it was linked with until that device
+  takes the account key and refreshes its leaf on a later maintenance pass, so the keys can differ for a while after a
+  link; its own `account_pq_key_hash_hex` and KeyPackage slots change first.
+- `account_pq_key_hash_hex` is the account post-quantum key this device's own proofs carry.
+- `key_package_slots` lists the primary (`0x0001`) slot first, then each configured secondary ciphersuite's slot, with
+  whether it is `published`, its event, `replacement_pending`, and the account key its current KeyPackage carries.
+- Keys are SHA-256 hashes in lowercase hex, as `peer_pq_key_alerts` shows them; show a short prefix side by side. The
+  read returns no secret. Re-read it on `LinkedDevicesChanged`; it is not otherwise evented.
 
 Chat history from another device: each imported `TimelineMessageRecordFfi` names its source in `imported_from`, and
 `chat_history_imports(account_ref)` lists each held chat's history as `Receiving` (`retrying` once an attempt to get its
@@ -2030,6 +2109,11 @@ which carries no device or group identities and, with device groups on, also fir
   the context, conservatively including older departures of the same slot/key. Incomplete records, expired evidence,
   slot reuse and discovery also bound it. False means no affirmative local context, not “never linked.” Keep existing Not now/dismiss behavior; silence/decryption failure is not a reset
   signal. The user can explicitly choose [local reset](#explicit-local-device-group-reset-before-fresh-pairing).
+- `other_pq_key` means its KeyPackage carries another post-quantum key than the account's, or none, so contacts who
+  pinned the account's key will see a security warning. Offer "Another device is using your account. Link it, or your
+  contacts will see a security warning." and lead "that was me" into linking it from this device, which hands it the
+  account's key. It is set only while this device holds that key in a post-quantum device group, where linking fixes
+  it; it is always false with a classical device group.
 - `answer_sign_in(account_ref, slot_id_hex, response)` takes `NotNow`, `Reject` or `Dismiss`. `Reject` drops the sign-in
   from this device's list and records its slot as rejected in the device group's roster; with no device group yet, it
   waits on this device. On another device, a new sign-in whose prompt still waits there turns `RejectedElsewhere` and
@@ -2066,6 +2150,34 @@ which carries no device or group identities and, with device groups on, also fir
 - Re-read on `MarmotEventFfi::CompromiseWarningChanged`, which carries no slots. With device groups on, it also fires once each
   time the account's worker opens, so it may fire with no visible change.
 
+## Peer key alerts
+
+`peer_pq_key_alerts(account_ref)` returns the peer key alerts on this device as `PeerPqKeyAlertFfi` records, the
+earliest first. This device pins each peer account to every post-quantum key it verifies for it on first contact, and
+each key the user confirms since; an alert names a peer later seen with another key, or with none while pinned. That may
+be someone holding the peer's signing key, a contact who lost their key, or another of the contact's devices that does
+not hold its account's key yet, so ask the user to check with them:
+
+- `KeyPackage`: the KeyPackage was not used to invite; an account left with none reports `InvalidKeyPackage`.
+- `Welcome`: `accept_group_invite` fails with `MarmotKitError::PeerPqKeyUnconfirmed` until the key is confirmed; the
+  invite stays pending.
+- `Commit`: another member added or replaced the leaf; the change applied. The alert leaves with the leaf, or with the
+  group when this device's copy of it ends.
+- `confirm_peer_pq_key(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)` adds the key seen to the account's
+  pinned keys and drops the account's alerts for it; a held invite is accepted once each of its keys is pinned.
+  `dismiss_peer_pq_key_alert` hides them and keeps the pins. A key the contact's devices all moved off is unpinned by
+  itself.
+- Re-read on `MarmotEventFfi::PeerPqKeyAlertsChanged`, which carries no peer or group.
+
+## External ratchet-tree invite consent
+
+When an incoming Welcome carries its ratchet tree by reference and none of its locators belong to the deployment's own media servers (`MarmotDeployment::new_group_media_endpoints`), MDK does not contact those external hosts automatically. Instead, it persists the invite without consuming any KeyPackage and surfaces it for explicit user consent:
+
+- `pending_external_tree_invites(account_ref)` returns the consent-pending invites as `PendingExternalTreeInviteFfi` records, oldest first, with no network I/O. Each record includes `delivery_id_hex`, `transport_sender_hex` (when sender-identified), unverified group metadata (`unverified_group_id_hex`, `unverified_group_name`, `unverified_group_description`), deduplicated display-safe `external_hosts` (show `unicode` beside `ascii` when they differ), `blob_size`, `received_at`, and `available_until`.
+- Before calling `accept_external_tree_invite(account_ref, delivery_id_hex)`, show the user the `external_hosts` that will be contacted and explain that the group metadata cannot be MLS-authenticated until the fetch succeeds. On success, MDK fetches and verifies the ratchet tree off the account worker and returns `ExternalTreeInviteAcceptOutcomeFfi` (`Joined`, `RejoinOfferCreated`, or `AlreadyProcessed`). On transient network failure, the invite remains pending and retryable; if expired, MDK removes it and records an expired-invite notice.
+- `decline_external_tree_invite(account_ref, delivery_id_hex)` removes the pending invite and marks only its delivery wrapper rejected without contacting any external host or consuming any KeyPackage.
+- Re-read on `MarmotEventFfi::PendingExternalTreeInvitesChanged`, which carries no host, sender, or group.
+
 ## Linking a new device
 
 After pairing reaches `Linked`, read `chat_progress` on each `DeviceLinkChanged`. Each entry identifies the new device by
@@ -2077,8 +2189,9 @@ say how many stayed behind; the approver lists them, each with its reason, throu
 An absent entry means progress is unavailable, including before a complete report arrives, with older peers, after opt-out,
 or when the direct-add window expires. History import and chats known only to other siblings have their own lifecycles.
 
-Linking a new device of the account shows the same seven emoji on both devices, and each user confirms. Every call
-returns a `DeviceLinkSnapshotFfi`; a runtime with device groups off refuses every call with `pairing_unsupported`:
+Linking a new device of the account shows the same seven emoji on both devices, and each user confirms.
+Interactive pairing calls return a `DeviceLinkSnapshotFfi`. A runtime with device groups off refuses those calls
+with `pairing_unsupported`.
 
 - The new device calls `start_device_link(account_ref)` and shows `new_device`: `WaitingForAnswer` (ask the user to
   open the app on a device already signed in), then `Comparing` with the code. Offer "They match"
@@ -2089,11 +2202,26 @@ returns a `DeviceLinkSnapshotFfi`; a runtime with device groups off refuses ever
   (`decline_device_link`). After Link device it shows `Linking` until the new device's first change in the device group
   arrives, then `Linked`; with none within an hour, the device is removed again and both sides show `LinkFailed`.
   Other states say why Link isn't offered, or `AddedElsewhere`: "<device_label> was added by <added_by_label>".
+- Post-quantum is on by default, so a first link founds the device group only at `0x0020`, with no classical
+  fallback.
+  The refusal names the device whose app must update. The prompt shows `UpdateNewDevice` when the new device offers only
+  a classical KeyPackage, or `UpdateThisDevice` when it asks with a post-quantum suite this device lacks. A new device
+  whose post-quantum request is refused before any answer ends with `UpdateOtherDevice`. A device group from before
+  post-quantum linking keeps linking classical-only devices, and refuses post-quantum ones until it is relinked.
 - Each emoji carries an English `description` for screen readers. Users compare the pictures, not the descriptions.
-- `device_link_snapshot(account_ref)` reads linking without changing it. Re-read on `MarmotEventFfi::DeviceLinkChanged`,
+- `device_link_snapshot(account_ref)` drives pending pairing work and returns the interactive view. Re-read on
+  `MarmotEventFfi::DeviceLinkChanged`,
   which carries no device, session or group identities. With device groups on, it also fires once each time the
   account's worker opens or reconnects. Live comparison sessions are lost then; admitted moves resume from durable progress. Inspect `moves`
   rather than assuming an interrupted comparison undid an admitted move.
+- For an incoming-link notice, use `device_link_activity(account_ref)` on initial load and after
+  `MarmotEventFfi::DeviceLinkActivityChanged`, which fires before the worker waits on an external signer to send
+  its reply. `DeviceLinkChanged` keeps its timing for the interactive snapshot. It reads the latest published activity without driving pairing or invoking an external signer.
+  A missing value means the view is unavailable, including when device groups are off. The list can be empty
+  before the worker first checks for attempts. Entries omit comparison codes and roster identities. `Linking` and `Linked`
+  come only from links this device approved; an attempt for a device another device added is omitted unless this device has
+  attempt-level evidence about it (it ended, was superseded, or was a move for a slot already listed), so a `Pending` entry
+  can disappear once another device adds the new device.
 
 ## Backup recovery and background conditions
 
@@ -2102,9 +2230,10 @@ Backup setup and manual restore need device groups, which every constructor turn
 `roster_unsupported`. MDK owns backup selection, due work, download limits, import validation and membership checks;
 the host supplies platform facts, renders status and obtains recovery words from the user.
 
-Use `beginRecoveryWords(accountRef)` to generate 12 new words for backup setup. Display them once, then ask for the
+Use `beginRecoveryWords(accountRef)` to generate 24 new BIP-39 words for Recovery Key v2 backup setup (`MLKEM768-X25519` / `HKDF-SHA384` / `ChaCha20Poly1305`, stored as tagged `0x02 || ...` `recovery_public_key`). Display them once, then ask for the
 words at the two returned **1-based** `confirmPositions`, in order, and pass those answers to `confirmRecoveryWords`.
-`cancelRecoveryWords` forgets the pending setup; `backupSettings` reads selected account settings.
+`cancelRecoveryWords` forgets the pending setup; `backupSettings` reads selected account settings. Existing unreplaced
+32-byte v1 roster keys continue writing v1 backups until replaced with new 24-word v2 words.
 `turnOffBackups` disables future account backups without deleting existing archives. A busy or failed confirmation
 keeps the core setup available for another try. Read settings again rather than treating a submitted choice as settled.
 
@@ -2123,11 +2252,11 @@ bounds its OS execution opportunity, since a queued caller's wait has no additio
 to each new runtime. Disabled device-group support returns
 `NotStarted` without starting a worker; the fact-report method itself is local and available.
 
-`beginBackupRestore(accountRef, words)` starts one manual history-only operation per account and returns its status.
+`beginBackupRestore(accountRef, words)` starts one manual history-only operation per account and returns its status, accepting both 24-word Recovery Key v2 and legacy 12-word v1 phrases.
 Old words remain usable independently of the current backup key; restore never enables backups or changes that key.
 Only chats whose current selected MLS tree contains this device's own leaf can receive history. Unknown chats retain
 private availability metadata, without creating or joining a chat. After a real join, `backupHistoryAvailability`
-returns words-again hints for that current chat. Archived preferences and invitation decisions are not applied.
+returns words-again hints for that current chat (`recoveryPublicKeyHex` is variable-length hex: 2,446 chars for v2 `tagged_pk`, 64 chars for legacy v1). Archived preferences and invitation decisions are not applied.
 
 Use `backupRestoreStatus` or `watchBackupRestore` for aggregate progress. A watch offers its initial snapshot once and
 then `next` updates; closing it does **not** cancel work. `Complete` means eligible work settled, not that all history
@@ -2277,8 +2406,9 @@ per-endpoint network deadlines still apply.
 
 `maxFileMediaCiphertextBytes` includes a 16-byte AEAD tag for each attachment in
 the batch. This is a finite implementation bound, not a claimed server maximum.
-Uploads try policy endpoints in order; ordinary rejection or invalid descriptors
-fall through, while signer denial and cancellation stop the operation. An
+Uploads try policy endpoints in order. A server rejection or invalid descriptor
+moves the upload to the next endpoint, with the same ciphertext and upload key.
+MDK never falls back to the account key. Cancellation stops the operation. An
 explicit endpoint override intentionally selects only that endpoint. Receiver
 acquisition streams large bodies into private files, resumes protected ciphertext
 where valid, and authenticates before publishing bounded readable local assets.
@@ -2396,20 +2526,18 @@ source in `MarmotKit.swift`; Kotlin needs no matching adapter.
 - `./crates/marmot-uniffi/kotlin-bindings.sh` builds `output/android/kotlin/dev/ipf/marmotkit/marmot_uniffi.kt` plus
   Android `jniLibs` shared libraries.
 
-Building from source also requires Odin `dev-2026-10` at the pinned revision, because Markdown parsing is compiled from
-Odin. Install it with `bash scripts/install-odin.sh <dir>` and set `ODIN` to the compiler, as the
-[workspace README](../../README.md#development) shows. Published artifacts already contain the compiled parser.
-
 The generated Swift file is platform-independent: `output/MarmotKit.swift` and `output/macos/MarmotKit.swift` are the
 same UniFFI surface, and releases publish it once. The Kotlin binding is generated from the same host library metadata,
 so it exposes the same `Marmot` object, subscription objects, records, enums, and error variants.
 
-Generate Swift with this crate's `uniffi-bindgen`: it rewrites UniFFI's async helper so throwing calls forward task
+Generate Swift with `uniffi-bindgen` from `cargo build --locked -p marmot-uniffi-bindgen`: it rewrites UniFFI's async helper so throwing calls forward task
 cancellation, which UniFFI's own generator does not. Its output still lacks the Swift cancellation adapters. Use the
 packaged `MarmotKit.swift`, or concatenate the generated Swift and the matching support source into one file.
 Run `bash crates/marmot-uniffi/subscription-cancellation-smoke.sh` to exercise Swift cancellation against
-real native subscription futures. It builds the native library with `--release`, matching the Apple artifacts,
-and requires `swiftc` and the native build prerequisites above.
+real native subscription futures. It requires `swiftc` and the native build prerequisites above. The default
+release profile keeps release coverage in CI. Set `MDK_SWIFT_SMOKE_PROFILE=debug` to compare Cargo's dev
+profile with the same Swift smoke. Compare the Rust build, generation, compilation and execution times
+on equivalent hosts with matching cache conditions. Use shell `time` around the script for the total.
 
 No generated Swift or Kotlin files are committed here; the output directories are ignored because generated bindings
 and packaged native libraries are derived artifacts. Regenerate them from this crate before vendoring into an app
@@ -2580,3 +2708,20 @@ integration changes, and unresolved release questions.
 ## Account attachment history
 
 `account_attachment_history_page` reads bounded indexed attachment candidates across one local account. Original album slots retain source identity and shared-parser metadata; group/sender selections and inclusive dates bind the cursor. Empty filtered pages may still continue, and destructive source changes require replacing loaded rows; additions offer a separate head refresh. Reads perform no acquisition or decryption. See [Account attachment history](ACCOUNT-ATTACHMENT-HISTORY.md) for integration and bounds.
+
+## ReInit lineage and continuity
+
+When a non-device group upgrades across an authenticated MLS `ReInit` (`G_old -> G_new`), continuity surfaces keep one conversation identity while retiring the superseded copy:
+
+- `AppGroupRecordFfi::reinitialized` and `GroupLifecycleStateFfi::Reinitialized` expose the terminal state of a reinitialized predecessor when no live successor is joined yet; hide the message composer and disable ordinary and admin group actions whenever either is set (matching `AppGroupRecordFfi::disbanded`).
+- Push registration queues, per-group push gossip state, and cached tokens for a reinitialized predecessor are retired atomically on transition and excluded from subsequent push registration sharing; joining a verified `ReInit` successor schedules a fresh `SignedRecord` share for the new group's rotated `nostr_group_id`.
+- When an already accepted non-device group is followed by a cryptographically verified `ReInit` Welcome (`0x8010` matching the stored `cgka_group_reinit_lineage` transition) that has not been declined or locally deleted, the successor clears `pending_confirmation` automatically while preserving explicit `archived` standing; pending, declined, or locally deleted predecessors and ordinary non-`ReInit` invites remain `pending_confirmation = true`.
+- Once an authenticated successor joins and stitches, predecessor groups drop out of group/chat lists while timelines, reactions, moderation deletes, drafts (and staged files), pin/mute/archive/read markers, and media epoch secrets resolve seamlessly under the current head.
+- Until its successor joins on this device, a reinitialized group's record carries `successor_group_id_hex`, the id the chat moves to, and `successor_status`. MDK keeps its own per-chat state with the chat; a host that keys state of its own by group id (shortcuts, per-chat alert settings, folders) moves it to the successor's id once the old id leaves group lists. After that, `group` given the old id returns the successor's record, so a record whose `group_id_hex` differs from the id asked for tells the host the chat moved.
+- `successor_status` is `Awaiting` while the successor may still arrive, and `NotReceived` once a day has passed since the group was reinitialized or the successor can no longer arrive. Show the "successor group not received" notice then, and offer `dismiss_reinit_successor_notice`, after which it reads `Dismissed` and the chat stays read-only history (`delete_group_local` removes it). MDK computes the status when the record is read and does not announce the day passing, so read the record again when the chat opens.
+- Callers passing a retired predecessor `group_id_hex` to read, write, draft, window, subscription, or send commands continue targeting the current head transparently across multi-hop upgrades. A draft revision read before a stitch names the hop it was read from, so a save or attachment stage made with it after the stitch fails as stale; read the draft again and retry.
+- Attachments follow the same chat identity. Attachment history pages every hop of the chain, newest hop first, and its version and cursors restart once the chat is stitched again; the account-wide history selects every hop of a selected chat and names entries by the current head. Local asset lookups, handoffs, transfer snapshots and subscriptions, download requests and `download_media` accept the head or any predecessor and reach the hop each attachment was sent in, including its media epoch secret. Storage usage reports a stitched chat once under its head, and removing a chat's attachments covers every hop.
+
+## Push v2 server KEM configuration
+
+To publish `marmot-push-v2` token records (`0x647a` `MLKEM768-X25519` encrypted tokens signed under `LeafNode.signature_key`), hosts supply an application-authenticated `1,216`-byte `server_kem_pk` bound to `server_pubkey_hex` via `set_push_server_kem_public_key` or inline via `upsert_push_registration_v2`, or list it in the deployment's [`pushServerKems`](#deployment), which a key set either way overrides. MDK derives and persists `server_key_id_hex`, fails closed on unauthenticated/malformed key lengths, re-queues group shares automatically on key rotation, and falls back to `marmot-push-v1` only in coexistence groups that do not require `0x8011` or post-quantum ciphersuites. Never supply peer- or relay-supplied KEM keys that have not been authenticated to `server_pubkey_hex`.

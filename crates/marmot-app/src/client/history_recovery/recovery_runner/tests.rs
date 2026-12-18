@@ -48,6 +48,7 @@ use crate::runtime::account_worker::recovery_credits::{
 mod audit_rows;
 mod comparison;
 mod epoch_gap;
+mod held_frames_priority;
 mod inbox;
 
 const RELAY: &str = "wss://a.example";
@@ -896,7 +897,7 @@ impl ModelRelay {
             SecondReply::Unproven
         } else if self
             .withholding
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok()
@@ -1408,7 +1409,7 @@ impl RunnerHost for TestHost {
     {
         let failing = self
             .failing_turns
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |turns| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |turns| {
                 turns.checked_sub(1)
             })
             .is_ok();
@@ -8346,3 +8347,5 @@ async fn tail_less_group_does_not_repoll_rolling_windows_across_idle_timers_unre
         "ConnectivityRestored must renew tail-less windows"
     );
 }
+
+mod tx_batching;

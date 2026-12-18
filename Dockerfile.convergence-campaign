@@ -1,22 +1,19 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.97.1-bookworm@sha256:14bc9c5966e7b3a385794b3d5389a8765668342025fbcc7b2e3d2866ac4bd8c3 AS builder
-
-COPY scripts/install-odin.sh /tmp/install-odin.sh
-RUN bash /tmp/install-odin.sh /opt/odin
-ENV ODIN=/opt/odin/odin
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 WORKDIR /workspace
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo ./.cargo
 COPY crates ./crates
-COPY integrations ./integrations
 COPY fuzz ./fuzz
 COPY docs/marmot-architecture/product-event-catalogue.json ./docs/marmot-architecture/
+ARG CARGO_FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/workspace/target \
     cargo build --locked --release -p convergence-campaign-runner \
+      ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
       --bin cgka-conformance-node --bin cgka-conformance-relay \
     && mkdir -p /campaign-bin \
     && cp target/release/cgka-conformance-node target/release/cgka-conformance-relay /campaign-bin/

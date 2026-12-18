@@ -129,15 +129,37 @@ pub(crate) struct StartedWelcomeWave {
 /// answered its host, across every client of one app (mdk#3466 L3). Runtime
 /// shutdown keeps the relay plane up while any counts.
 #[derive(Clone)]
-pub(crate) struct WelcomeWavesInFlight(Arc<watch::Sender<usize>>);
+pub(crate) struct WelcomeWavesInFlight(
+    Arc<watch::Sender<usize>>,
+    #[cfg(test)] Arc<std::sync::Mutex<Option<Arc<WaveStart>>>>,
+);
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct WaveStart {
+    pub(crate) ready: tokio::sync::Notify,
+    pub(crate) resume: tokio::sync::Notify,
+    pub(crate) polled: tokio::sync::Notify,
+}
 
 impl Default for WelcomeWavesInFlight {
     fn default() -> Self {
-        Self(Arc::new(watch::channel(0).0))
+        Self(
+            Arc::new(watch::channel(0).0),
+            #[cfg(test)]
+            Default::default(),
+        )
     }
 }
 
 impl WelcomeWavesInFlight {
+    #[cfg(test)]
+    pub(crate) fn hold_next_start(&self) -> Arc<WaveStart> {
+        let start = Arc::<WaveStart>::default();
+        *self.1.lock().unwrap() = Some(start.clone());
+        start
+    }
+
     fn hold(&self) -> WelcomeWaveHold {
         self.0.send_modify(|running| *running += 1);
         WelcomeWaveHold(self.0.clone())
@@ -193,6 +215,23 @@ fn spawn_welcome_wave(
     let in_flight = in_flight.clone();
     let run = WelcomeWaveRun(tokio::spawn(async move {
         let _hold = hold;
+        #[cfg(test)]
+        let publishes = async {
+            let start = in_flight.1.lock().unwrap().take();
+            if let Some(start) = start {
+                start.ready.notify_one();
+                start.resume.notified().await;
+                tokio::pin!(publishes);
+                futures::future::poll_fn(|cx| {
+                    let result = publishes.as_mut().poll(cx);
+                    start.polled.notify_one();
+                    result
+                })
+                .await
+            } else {
+                publishes.await
+            }
+        };
         let mut completed = publishes.await;
         let remaining = completed
             .iter_mut()

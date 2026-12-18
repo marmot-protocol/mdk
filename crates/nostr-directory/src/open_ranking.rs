@@ -179,7 +179,10 @@ async fn open_ranking_http_client(
     {
         return Err("Open Ranking provider URL is unsafe".to_owned());
     }
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the builder is handed straight to http_builder, which applies the proxy policy"
+    )]
     let builder = reqwest::Client::builder()
         .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config());
     let mut builder = http_builder(builder)

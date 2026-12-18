@@ -28,7 +28,11 @@ pub use key_package::{
     KeyPackagePublishReceipt, KeyPackagePublisher, KeyPackageSlotWithdrawal,
     NoopKeyPackagePublisher,
 };
-pub use recovery_key::seal_to_recovery_key;
+pub use recovery_key::{
+    DecodedRecoveryPublicKey, RECOVERY_KEY_V1_PUBLIC_LEN, RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN,
+    RecoveryKeyHpkeSuite, RecoveryKeyVersion, parse_recovery_public_key, recovery_key_version,
+    seal_to_recovery_key,
+};
 pub use routing::{
     MissingInboxRouteCause, StaticTransportRouting, TransportRoutingError, TransportRoutingPolicy,
 };
@@ -41,13 +45,16 @@ pub use runtime::{
     MaintenanceDue, MaintenanceTiming, OversizedArtifact, OversizedEvent, PendingCommit,
     PendingCommitState, PendingResolution, PreparedOutboundFanoutTail, PreparedSessionCommit,
     PreparedSessionSend, PreparedWelcomePublishTask, PublishFailure, PublishedApplicationMessage,
-    UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish, UnresolvedPublishReason,
-    WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome, WelcomeRouteLookup,
-    WelcomeRouteLookupPlan,
+    ReInitAutoUpgradeTiers, UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish,
+    UnresolvedPublishReason, WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome,
+    WelcomeRouteLookup, WelcomeRouteLookupPlan, reinit_upgrade_target,
 };
 pub use session::{
-    CreateGroupEffects, GroupAuthorityView, HydrationProgress, PublishWork, QueuedIntentRef,
-    SessionConfig, SessionEffects, SessionError, SessionOpenTimings, SessionResult,
+    CreateGroupEffects, FoundingInlineMeasurement, GroupAuthorityView, HydrationProgress,
+    PublishWork, QueuedIntentRef, RatchetTreeCustodyReconcileSummary,
+    ReInitPhase2DeliveryMeasurement, ReInitPhase2InlineMeasurement, SessionConfig, SessionEffects,
+    SessionError, SessionOpenTimings, SessionPreparedFoundingCreate, SessionPreparedReInitPhase2,
+    SessionResult,
 };
 // The session and the types only its own API hands out, for tests that drive
 // it directly. Production reaches the session only through the runtime.
@@ -55,15 +62,24 @@ pub use session::{
 pub use session::{AccountDeviceSession, IngestEffects};
 // Engine items the session's API exposes, re-exported so hosts need not name
 // the engine (mdk#2602).
-pub use session::RECOVERY_ENTROPY_LEN;
+pub use cgka_engine::engine::preferred_ciphersuite_ids;
+pub use cgka_engine::reinit::{
+    KIND_REINIT_KEY_PACKAGE_OFFER, KIND_REINIT_KEY_PACKAGE_REQUEST,
+    reinit_tombstone_encrypted_media_v2_blossom_endpoints,
+};
+pub use cgka_engine::{is_post_quantum_ciphersuite_id, known_secondary_ciphersuite_ids};
+pub use cgka_traits::peeler::WelcomeReceivePolicy;
 pub use session::{
-    AccountIdentityProofRequest, AccountIdentityProofSigner, CanonicalGroupMembership,
-    CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot, KeyPackageMetadata,
-    KeyPackageRequirements, OwedSiblingWelcome, RatchetTreeBlobError, RatchetTreeBlobKey,
-    RatchetTreeFetchInspection, RejoinRatchetTreeResolution, SiblingWelcomeResendOutcome,
-    V1_SETTLEMENT_QUIESCENCE_MS, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
+    AccountIdentityProofRequest, AccountIdentityProofSigner, AccountIdentityProofV3ClassicalSigner,
+    AccountIdentityProofV3Request, AccountIdentityProofV3Signer, CanonicalGroupMembership,
+    CanonicalPushLeafV2, CanonicalizationPolicy, FeatureRegistry, GroupAuthoritySnapshot,
+    GroupLeafPqKeyInfo, GroupPushV2Context, KeyPackageMetadata, KeyPackageRequirements,
+    MlDsa44ProofKeyPair, OwedSiblingWelcome, PushRecordV2VerificationInput, RatchetTreeBlobError,
+    RatchetTreeBlobKey, RatchetTreeFetchInspection, RejoinRatchetTreeResolution,
+    SiblingWelcomeResendOutcome, SignedPushRecordV2, V1_SETTLEMENT_QUIESCENCE_MS,
+    VerifiedPushRecordV2, WelcomeDeliveryIndex, WelcomeWithdrawal, application_message_len,
     decrypt_and_verify_ratchet_tree_blob, durably_owned_key_packages, encrypt_ratchet_tree_blob,
-    key_package_metadata, padded_len,
+    key_package_metadata, padded_len, private_key_package_metadata,
 };
 pub use session::{
     KIND_PRIVATE_KEY_PACKAGE_HAND_OFF, KIND_PRIVATE_KEY_PACKAGE_REQUEST, KIND_SIBLING_WELCOME,
@@ -74,6 +90,7 @@ pub use session::{
     private_key_package_stock_for_ciphersuite, validate_received_private_key_package,
     validate_received_private_key_package_for_ciphersuite,
 };
+pub use session::{RECOVERY_V1_ENTROPY_LEN, RECOVERY_V2_ENTROPY_LEN};
 pub use time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
 };

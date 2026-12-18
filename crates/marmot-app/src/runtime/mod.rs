@@ -17,7 +17,7 @@ use cgka_traits::{GroupId, MemberId, SecretBytes, TransportAdapterError, Transpo
 use futures::stream::{FuturesUnordered, StreamExt};
 use marmot_account::{
     AccountHome, AccountHomeError, AccountSetupKind, AccountSetupPhase, AccountSummary,
-    Nip46Removal, NostrAccountImport,
+    ExternalSetupOrigin, Nip46Removal,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
@@ -48,10 +48,11 @@ use crate::{
     MessageDraft, MessageDraftAttachment, MessageDraftSummary, NotificationCollectionStatus,
     NotificationSettings, NotificationUpdate, NotificationWakeSource, PendingWelcomeDelivery,
     PushPlatform, PushRegistration, PushRegistrationShareOutcome, PushRegistrationSyncResult,
-    ReceivedMessage, RecoveryWords, RelayTelemetryExportConfig, RelayTelemetryRuntimeConfig,
-    RelayTelemetrySettings, RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
-    TimelineMessageQuery, TimelineMessageRecord, TimelinePage, UserDirectoryRefresh,
-    UserProfileMetadata, WELCOME_WAVE_SHUTDOWN_WAIT, default_profile_pseudonym, unix_now_seconds,
+    PushServerKemConfig, ReceivedMessage, RecoveryWords, RelayTelemetryExportConfig,
+    RelayTelemetryRuntimeConfig, RelayTelemetrySettings, RetentionSweepReport,
+    SecureDeleteExpiredResult, SendSummary, TimelineMessageQuery, TimelineMessageRecord,
+    TimelinePage, UserDirectoryRefresh, UserProfileMetadata, WELCOME_WAVE_SHUTDOWN_WAIT,
+    default_profile_pseudonym, unix_now_seconds,
 };
 use marmot_observability::{
     AppPerformanceOperation, AppPerformanceTelemetry, SyncErrorClass, SyncFailureClassification,
@@ -99,7 +100,7 @@ mod attachment_access;
 mod attachment_history;
 mod attachment_storage;
 pub use attachment_access::{
-    AttachmentAssetRef, AttachmentLocalTarget, MAX_ATTACHMENT_ASSET_LOOKUPS,
+    AttachmentAssetRef, AttachmentLocalAsset, AttachmentLocalTarget, MAX_ATTACHMENT_ASSET_LOOKUPS,
     MAX_ATTACHMENT_LOCAL_READ_BYTES, RetainedAttachmentAsset,
 };
 pub use attachment_storage::{
@@ -188,7 +189,7 @@ use crate::TimelineMessageChange;
 
 #[derive(Clone)]
 pub struct MarmotAppRuntime {
-    events: broadcast::Sender<MarmotAppEvent>,
+    pub(crate) events: broadcast::Sender<MarmotAppEvent>,
     /// The listener every notification wake of a wake-collection runtime
     /// (`CursorPersistence::Frozen`) drains; `None` for any other runtime,
     /// whose wakes each listen for themselves. See `WakeNotificationListener`.
@@ -285,9 +286,30 @@ impl WorkerReconcileReport {
     }
 }
 
-struct AccountTeardownGuard<'a> {
+pub(super) struct AccountTeardownGuard<'a> {
     manager: &'a AccountManager,
     account_id: String,
+}
+
+pub(super) struct Nip46RemovalGuard {
+    _transaction: tokio::sync::OwnedMutexGuard<()>,
+    adoptions: Arc<StdMutex<crate::Nip46Adoptions>>,
+    account_id: String,
+}
+
+impl Drop for Nip46RemovalGuard {
+    fn drop(&mut self) {
+        let mut adoptions = self
+            .adoptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = adoptions.removing.get_mut(&self.account_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                adoptions.removing.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -297,7 +319,7 @@ struct TrackedWorkerReaper {
 }
 
 impl<'a> AccountTeardownGuard<'a> {
-    fn new(manager: &'a AccountManager, account_id: String) -> Self {
+    pub(super) fn new(manager: &'a AccountManager, account_id: String) -> Self {
         manager.set_account_tearing_down(&account_id, true);
         Self {
             manager,
@@ -471,6 +493,15 @@ impl BackupBackgroundConditions {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveReceiptFaultTarget {
+    pub(crate) account_label: String,
+    /// `Some(route)` matches a group delivery for that 32-byte transport route;
+    /// `None` matches an account-inbox (`Welcome`) delivery.
+    pub(crate) transport_group_id: Option<Vec<u8>>,
+}
+
 #[derive(Clone)]
 pub struct RuntimeSharedServices {
     /// Every production runtime points at the same process capacity. The
@@ -479,10 +510,19 @@ pub struct RuntimeSharedServices {
     /// One exact ordinary SDK delivery may be omitted before worker ingest.
     #[cfg(test)]
     pub(crate) ordinary_drop_once: Arc<StdMutex<Option<OrdinaryDeliveryDropTarget>>>,
+    /// One exact live group delivery may hit a transient `StorageError::Busy`
+    /// during receipt synchronization at the ingest boundary (mdk#4018).
+    #[cfg(test)]
+    pub(crate) fail_live_receipt_check_once: Arc<StdMutex<Option<LiveReceiptFaultTarget>>>,
+    #[cfg(test)]
+    pub(crate) isolation_probe:
+        Arc<std::sync::OnceLock<Arc<account_worker::isolation_tests::Probe>>>,
     #[cfg(test)]
     pub(crate) ordinary_drop_witness: Arc<StdMutex<Option<String>>>,
     #[cfg(test)]
     pub(crate) ordinary_delivery_dropped: Arc<Notify>,
+    #[cfg(test)]
+    pub(crate) after_external_setup_lookup: Arc<StdMutex<Option<ExternalSetupLookupHook>>>,
     local_submission_wakeups: watch::Sender<()>,
     // Private bounded observations and weak per-account gate lookup. This
     // global mutex is never held during storage, engine, or network work.
@@ -526,6 +566,9 @@ pub struct RuntimeSharedServices {
 /// One account's held catch-up: its account id and the rendezvous barrier.
 #[cfg(any(test, feature = "test-policy-overrides"))]
 type AccountCatchUpBarrier = (String, Arc<tokio::sync::Barrier>);
+
+#[cfg(test)]
+type ExternalSetupLookupHook = Box<dyn FnOnce() + Send>;
 
 const MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT: usize = MAX_SEEN_EVENT_IDS;
 
@@ -601,9 +644,15 @@ impl Default for RuntimeSharedServices {
             #[cfg(test)]
             ordinary_drop_once: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            fail_live_receipt_check_once: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            isolation_probe: Default::default(),
+            #[cfg(test)]
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             ordinary_delivery_dropped: Arc::new(Notify::new()),
+            #[cfg(test)]
+            after_external_setup_lookup: Default::default(),
             attachment_transfer: Arc::new(tokio::sync::Semaphore::new(ATTACHMENT_TRANSFER_LIMIT)),
             attachment_limit_bound: Default::default(),
             local_submission_wakeups: watch::channel(()).0,
@@ -639,6 +688,14 @@ impl Default for RuntimeSharedServices {
 }
 
 impl RuntimeSharedServices {
+    #[cfg(test)]
+    fn run_external_setup_hook(&self) {
+        let hook = self.after_external_setup_lookup.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     fn report_backup_background_conditions(
         &self,
         wifi: bool,
@@ -708,9 +765,15 @@ impl RuntimeSharedServices {
             #[cfg(test)]
             ordinary_drop_once: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            fail_live_receipt_check_once: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            isolation_probe: Default::default(),
+            #[cfg(test)]
             ordinary_drop_witness: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             ordinary_delivery_dropped: Arc::new(Notify::new()),
+            #[cfg(test)]
+            after_external_setup_lookup: Default::default(),
             attachment_transfer: Arc::new(tokio::sync::Semaphore::new(ATTACHMENT_TRANSFER_LIMIT)),
             attachment_limit_bound: Default::default(),
             attachment_updates: Default::default(),
@@ -1365,9 +1428,8 @@ pub struct SignOutOutcome {
     /// this outcome.
     pub key_package_failures: Vec<RelayFailure>,
     /// Result of the always-run local teardown (worker shutdown, subscription
-    /// deactivation, in-memory cache eviction). Unlike a wipe this never
-    /// deletes on-disk state, so `completed` is `true` whenever the teardown
-    /// ran; `reason` carries a privacy-safe summary on the rare failure.
+    /// deactivation, in-memory cache eviction). An incomplete cleanup
+    /// includes a privacy-safe reason and does not undo the sign-out.
     pub local_cleanup: LocalCleanupReport,
 }
 
@@ -1419,6 +1481,7 @@ pub(crate) fn wipe_failure_reason(err: &AppError) -> String {
         AppError::Publish(_) | AppError::EventTooLarge { .. } | AppError::NoUsableRelay => {
             "relay publish failed"
         }
+        AppError::RatchetTreeBlobUploadFailed => "ratchet tree blob upload failed",
         AppError::Storage(_) | AppError::Sqlite(_) | AppError::SqlcipherKeyDerivation(_) => {
             "local storage error"
         }
@@ -1539,12 +1602,6 @@ enum ExternalSetupSigner {
         session: crate::Nip46Session,
         generation: u64,
     },
-}
-
-enum ExternalSetupOrigin {
-    Created,
-    Promoted,
-    Existing,
 }
 
 struct Nip46Binding {
@@ -1708,10 +1765,10 @@ impl RuntimeMessageUpdate {
         }
     }
 }
-// Boxing the heavier variants would ripple through every public consumer of
-// this fan-out event type; the small overhead in the lighter variants is the
-// intentional trade-off.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the heavier variants would ripple through every public consumer of this event"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarmotAppEvent {
     GroupJoined {
@@ -1863,6 +1920,22 @@ pub enum MarmotAppEvent {
         account_id_hex: String,
         account_label: String,
     },
+    /// The account's peer post-quantum key alerts may have changed: re-read
+    /// `peer_pq_key_alerts` (mdk#4157). Fires when a scan or KeyPackage
+    /// check raises or drops one, and after a confirmation or dismissal.
+    /// Carries no peer or group identities, and may fire with no visible
+    /// change.
+    PeerPqKeyAlertsChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
+    /// The account's consent-pending external ratchet-tree invites may have
+    /// changed: re-read `pending_external_tree_invites` (mdk#4312). Carries no
+    /// host, sender, or group identities, and may fire with no visible change.
+    PendingExternalTreeInvitesChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// Linking a new device may have changed as this device shows it:
     /// re-read `device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -1870,6 +1943,17 @@ pub enum MarmotAppEvent {
     /// device, session or group identities, and may fire with no visible
     /// change.
     DeviceLinkChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
+    /// Incoming link activity changed: re-read `device_link_activity`. Fires
+    /// as soon as the worker has the new activity, before it waits on an
+    /// external signer or relay to send its pairing reply, so a host can
+    /// show a notice that a device asked to link. Also fires when a
+    /// reconnect drops the account's client, whose requests then read as
+    /// unavailable, and once each time the account's worker opens or
+    /// reconnects. Carries no device, session or group identities.
+    DeviceLinkActivityChanged {
         account_id_hex: String,
         account_label: String,
     },
@@ -1963,6 +2047,26 @@ impl MarmotAppRuntime {
             .app
             .directory()
             .cached_identity_projections_for_account_ids(account_id_hexes)?)
+    }
+
+    /// Fetch and cache Nostr kind:0 profiles for up to
+    /// [`crate::MAX_CACHED_IDENTITY_PAGE_SIZE`] account IDs in one batched
+    /// relay lookup using MDK-selected relays for `account_ref`, returning one
+    /// refreshed [`crate::CachedIdentityProjection`] row per input in order.
+    pub async fn refresh_profiles_for_account_ids(
+        &self,
+        account_ref: &str,
+        account_id_hexes: &[String],
+    ) -> Result<Vec<crate::CachedIdentityProjection>, AppError> {
+        let accounts = self.accounts.clone();
+        let account_ref = account_ref.to_owned();
+        let account = blocking_app_task(move || accounts.resolve(&account_ref)).await?;
+        Ok(self
+            .accounts
+            .app
+            .directory()
+            .refresh_profiles_for_account_ids(&account.account_id_hex, account_id_hexes)
+            .await?)
     }
 
     pub fn accounts(&self) -> AccountManager {
@@ -2845,6 +2949,25 @@ impl MarmotAppRuntime {
         self.accounts.cancel_leave(account_ref, group_id).await
     }
 
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group, on this device. Offer it while the group's
+    /// [`crate::AppGroupRecord::successor_status`] is
+    /// [`crate::AppReInitSuccessorStatus::NotReceived`]; afterwards it reads
+    /// `Dismissed`. The successor can no longer be joined here, and an
+    /// ordinary invitation can bring the account back. `group_id` is the
+    /// reinitialized group's own id. A group that was not reinitialized is
+    /// refused (`EngineError::ReInitAuthorizationFailed`); nothing is
+    /// published.
+    pub async fn dismiss_reinit_successor_notice(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .dismiss_reinit_successor_notice(account_ref, group_id)
+            .await
+    }
+
     pub async fn forget_group_local(
         &self,
         account_ref: &str,
@@ -3030,6 +3153,52 @@ impl MarmotAppRuntime {
         self.accounts.dismiss_compromise_warning(account_ref).await
     }
 
+    /// The peer post-quantum key alerts on this device (mdk#4157), the
+    /// earliest first: each peer account seen with another `ML-DSA-44` key
+    /// than the one this device pinned for it on first contact, or without a
+    /// `0x8011` proof while pinned. It may be a key substitution by someone
+    /// holding the peer's `secp256k1` key, or a contact who lost their key
+    /// and made a new one; the host asks the user to check with them. While
+    /// an invite's group holds such a leaf, `accept_group_invite` is refused
+    /// with `PeerPqKeyUnconfirmed`, and a KeyPackage with such a key is not
+    /// used to invite. An alert from a Commit stays until its leaf goes or
+    /// the user answers. Refresh on `PeerPqKeyAlertsChanged`.
+    pub async fn peer_pq_key_alerts(
+        &self,
+        account_ref: &str,
+    ) -> Result<Vec<crate::PeerPqKeyAlert>, AppError> {
+        self.accounts.peer_pq_key_alerts(account_ref).await
+    }
+
+    /// Accept the key an alert observed for `peer_account_id_hex`: pin
+    /// `observed_pq_key_hash_hex`, or for `None` (no `0x8011` seen) forget
+    /// the pin until the account shows a key again. Drops the account's
+    /// alerts for that key; a held invite can then be accepted.
+    pub async fn confirm_peer_pq_key(
+        &self,
+        account_ref: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .confirm_peer_pq_key(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)
+            .await
+    }
+
+    /// Hide the alerts for `observed_pq_key_hash_hex` on
+    /// `peer_account_id_hex` without accepting the key: the pin stays, so a
+    /// held invite stays refused and its KeyPackages stay unused.
+    pub async fn dismiss_peer_pq_key_alert(
+        &self,
+        account_ref: &str,
+        peer_account_id_hex: &str,
+        observed_pq_key_hash_hex: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .dismiss_peer_pq_key_alert(account_ref, peer_account_id_hex, observed_pq_key_hash_hex)
+            .await
+    }
+
     /// Rename one of this account's devices, this one included, by its
     /// `slot_id_hex` from `linked_devices`: one roster commit in the device
     /// group. Any device may rename any device. The label is at most 64
@@ -3137,6 +3306,22 @@ impl MarmotAppRuntime {
         self.accounts
             .chats_closed_to_linked_devices(account_ref)
             .await
+    }
+
+    /// What a device-group security screen shows: the device group this
+    /// device trusts (its ciphersuite, required app components, and the
+    /// account post-quantum key each roster device's leaf carries), this
+    /// device's own account post-quantum key, and each of its KeyPackage
+    /// slots, primary first. Keys are SHA-256 hashes, as peer key alerts
+    /// show them; nothing secret is read. `device_group` is `None` until this
+    /// device trusts one, and unless the host turns device groups on. An
+    /// unreadable roster is `DeviceGroupRefused("roster_unavailable")`.
+    /// Refresh on `LinkedDevicesChanged`; it is not otherwise evented.
+    pub async fn device_security_status(
+        &self,
+        account_ref: &str,
+    ) -> Result<crate::DeviceSecurityStatus, AppError> {
+        self.accounts.device_security_status(account_ref).await
     }
 
     /// Make new recovery words for the account's backups (mdk#2628 item
@@ -3460,6 +3645,49 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// List incoming invites whose external ratchet tree is hosted only outside
+    /// the deployment's media servers and therefore await explicit user consent
+    /// before any external host is contacted (`marmot-protocol/mdk#4312`).
+    /// Refresh on `PendingExternalTreeInvitesChanged`.
+    pub async fn pending_external_tree_invites(
+        &self,
+        account_ref: &str,
+    ) -> Result<Vec<crate::PendingExternalTreeInvite>, AppError> {
+        self.accounts
+            .pending_external_tree_invites(account_ref)
+            .await
+    }
+
+    /// Consent to fetch the external ratchet tree for `delivery_id_hex` from
+    /// its external host(s) and complete the MLS join (`marmot-protocol/mdk#4312`).
+    ///
+    /// Call only after showing the user the invite's `external_hosts` and
+    /// explaining that the group metadata cannot be MLS-authenticated until the
+    /// fetch succeeds. If the fetch fails transiently, the invite remains
+    /// pending and retryable.
+    pub async fn accept_external_tree_invite(
+        &self,
+        account_ref: &str,
+        delivery_id_hex: &str,
+    ) -> Result<crate::ExternalTreeInviteAcceptOutcome, AppError> {
+        self.accounts
+            .accept_external_tree_invite(account_ref, delivery_id_hex)
+            .await
+    }
+
+    /// Decline a consent-pending external ratchet-tree invite without
+    /// contacting any external host or consuming any KeyPackage
+    /// (`marmot-protocol/mdk#4312`).
+    pub async fn decline_external_tree_invite(
+        &self,
+        account_ref: &str,
+        delivery_id_hex: &str,
+    ) -> Result<bool, AppError> {
+        self.accounts
+            .decline_external_tree_invite(account_ref, delivery_id_hex)
+            .await
+    }
+
     pub async fn accept_group_invite(
         &self,
         account_ref: &str,
@@ -3504,19 +3732,13 @@ impl MarmotAppRuntime {
             Ok(row) => row,
             Err(_) => return Ok(summary),
         };
-        let _ = self
-            .events
-            .send(MarmotAppEvent::ProjectionUpdated(RuntimeProjectionUpdate {
-                account_id_hex: account.account_id_hex,
-                account_label: account.label,
-                update: AppProjectionUpdate {
-                    group_id_hex,
-                    timeline_messages: Vec::new(),
-                    timeline_changes: Vec::new(),
-                    chat_list_row,
-                    chat_list_trigger: ChatListUpdateTrigger::SnapshotRefresh,
-                },
-            }));
+        self.publish_chat_list_projection_update(
+            account.account_id_hex,
+            account.label,
+            group_id_hex,
+            chat_list_row,
+            ChatListUpdateTrigger::SnapshotRefresh,
+        );
         Ok(summary)
     }
 
@@ -3742,7 +3964,10 @@ impl MarmotAppRuntime {
 
     /// Create a poll with reply, thread, or effect tags. Caller tags cannot
     /// contain poll fields or `imeta`; the complete poll is limited to 32 tags.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per poll field"
+    )]
     pub async fn create_tagged_poll(
         &self,
         account_ref: &str,
@@ -4394,11 +4619,11 @@ impl MarmotAppRuntime {
             let row = self
                 .accounts
                 .app
-                .refresh_chat_list_row(&account.label, group_id_hex)?;
+                .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                settings.group_id_hex.clone(),
                 row,
                 ChatListUpdateTrigger::MuteChanged,
             );
@@ -4426,11 +4651,11 @@ impl MarmotAppRuntime {
             let row = self
                 .accounts
                 .app
-                .refresh_chat_list_row(&account.label, group_id_hex)?;
+                .refresh_chat_list_row(&account.label, &settings.group_id_hex)?;
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                settings.group_id_hex.clone(),
                 row,
                 ChatListUpdateTrigger::MuteChanged,
             );
@@ -4470,6 +4695,27 @@ impl MarmotAppRuntime {
         self.accounts.app.push_registration(account_ref)
     }
 
+    pub fn push_server_kem_config(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+    ) -> Result<Option<PushServerKemConfig>, AppError> {
+        self.accounts
+            .app
+            .push_server_kem_config(account_ref, server_pubkey_hex)
+    }
+
+    pub async fn set_push_server_kem_public_key(
+        &self,
+        account_ref: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: &[u8],
+    ) -> Result<PushServerKemConfig, AppError> {
+        self.accounts
+            .set_push_server_kem_public_key(account_ref, server_pubkey_hex, server_kem_pk)
+            .await
+    }
+
     pub async fn upsert_push_registration(
         &self,
         account_ref: &str,
@@ -4484,6 +4730,27 @@ impl MarmotAppRuntime {
                 platform,
                 raw_token,
                 server_pubkey_hex,
+                relay_hint,
+            )
+            .await
+    }
+
+    pub async fn upsert_push_registration_v2(
+        &self,
+        account_ref: &str,
+        platform: PushPlatform,
+        raw_token: &str,
+        server_pubkey_hex: &str,
+        server_kem_pk: Option<&[u8]>,
+        relay_hint: Option<String>,
+    ) -> Result<PushRegistrationSyncResult, AppError> {
+        self.accounts
+            .upsert_push_registration_v2(
+                account_ref,
+                platform,
+                raw_token,
+                server_pubkey_hex,
+                server_kem_pk,
                 relay_hint,
             )
             .await
@@ -4834,14 +5101,23 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Fetch and decrypt one encrypted-media reference. MDK refuses the fetch
+    /// with [`AppError::HeldForBlockedAccount`] while this account blocks the
+    /// author of the message carrying it, reading the block list right before
+    /// the transfer starts (mdk#4230); a transfer already running when the
+    /// block lands may finish. `message_id_hex` names that message; `None`
+    /// (an agent's request) finds it by the reference's ciphertext in the
+    /// chat's attachment history. A reference no stored message carries fails
+    /// with [`AppError::MediaUnfetchable`].
     pub async fn download_media(
         &self,
         account_ref: &str,
         group_id: &GroupId,
+        message_id_hex: Option<&str>,
         reference: MediaAttachmentReference,
     ) -> Result<MediaDownloadResult, AppError> {
         self.accounts
-            .download_media(account_ref, group_id, reference)
+            .download_media(account_ref, group_id, message_id_hex, reference)
             .await
     }
 
@@ -4871,6 +5147,22 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// When the account's disappearing-message sweep next has work to do, in
+    /// Unix milliseconds, so the host can schedule the sweep rather than poll
+    /// it: `None` when nothing will expire, at or before `now_ms` when a sweep
+    /// would prune now. Expired rows the sweep defers as unread wait for a
+    /// read and are left out (mdk#3986). See
+    /// [`crate::AppClient::next_retention_sweep_due`].
+    pub async fn next_retention_sweep_due(
+        &self,
+        account_ref: &str,
+        now_ms: u64,
+    ) -> Result<Option<u64>, AppError> {
+        self.accounts
+            .next_retention_sweep_due(account_ref, now_ms)
+            .await
+    }
+
     pub async fn retry_group_convergence(
         &self,
         account_ref: &str,
@@ -4891,6 +5183,29 @@ impl MarmotAppRuntime {
         account_ref: &str,
     ) -> Result<Vec<PendingWelcomeDelivery>, AppError> {
         self.accounts.pending_welcome_deliveries(account_ref).await
+    }
+
+    /// Durable sender-side expired invitation notices (`R12`, `#3516` PR 5)
+    /// for `group_id` (or across all visible groups when `group_id` is `None`).
+    pub async fn expired_invitations(
+        &self,
+        account_ref: &str,
+        group_id: Option<&GroupId>,
+    ) -> Result<Vec<crate::AppExpiredInvitation>, AppError> {
+        self.accounts
+            .expired_invitations(account_ref, group_id)
+            .await
+    }
+
+    /// Dismiss one durable sender-side expired invitation notice (`R12`).
+    pub async fn dismiss_expired_invitation(
+        &self,
+        account_ref: &str,
+        custody_id: &str,
+    ) -> Result<(), AppError> {
+        self.accounts
+            .dismiss_expired_invitation(account_ref, custody_id)
+            .await
     }
 
     /// Whether each of this account's invites reached the invited account's
@@ -5049,6 +5364,20 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Observe an existing account worker's last published incoming link requests.
+    ///
+    /// No worker is started and no pairing, signing, publication, or storage
+    /// work is scheduled. `None` means the activity view is unavailable, as
+    /// while a reconnect waits to reopen the account's client. A present
+    /// empty list means the worker knows of no incoming requests.
+    /// Re-read on `DeviceLinkActivityChanged`. This is an in-memory view, not an audit log.
+    pub async fn device_link_activity(
+        &self,
+        account_ref: &str,
+    ) -> Result<Option<Vec<crate::DeviceLinkAttempt>>, AppError> {
+        self.accounts.device_link_activity(account_ref).await
+    }
+
     async fn device_link(
         &self,
         account_ref: &str,
@@ -5164,6 +5493,12 @@ impl MarmotAppRuntime {
         self.accounts.run_due_maintenance(account_ref).await
     }
 
+    /// Wait for every background generated setup task to end on its own.
+    #[cfg(test)]
+    pub(crate) async fn join_generated_setup_tasks_for_test(&self) {
+        self.setup.join_generated_setup_tasks_for_test().await;
+    }
+
     pub async fn account_key_packages(
         &self,
         account_ref: &str,
@@ -5275,20 +5610,20 @@ impl MarmotAppRuntime {
     /// mdk#477 / parent mdk-android#347.
     ///
     /// Steps:
-    /// 1. **Local teardown (always).** Shut the managed account worker down
-    ///    (which deactivates its transport subscriptions) and evict the
-    ///    account's in-memory storage/directory caches. This mirrors what
-    ///    today's logout already does. It does **NOT** call `remove_account`,
-    ///    so the SQLCipher session database (MLS state + projections), the
-    ///    cached media/source-epoch secrets, the on-disk KeyPackage material,
-    ///    the SQL account record, and the secret-store nsec all stay on disk.
-    ///    The account remains a live record in the picker and can be
-    ///    re-activated with its groups, message history, and drafts intact.
-    /// 2. **KeyPackage hygiene (when `delete_key_packages`).** Ask the relays
+    /// 1. **KeyPackage hygiene (when `delete_key_packages`).** Ask the relays
     ///    to delete this device's KeyPackage slot, and only it
     ///    (`foundation/key-packages.md`, "Stopping publication"), so inviters
     ///    stop selecting a device that is signed out. The account's other
     ///    devices keep their slots. Signing back in republishes.
+    /// 2. **Local teardown (always).** Persist sign-out, then shut down the
+    ///    worker and its subscriptions and evict the account's in-memory caches.
+    ///    The account directory and signing secret stay on disk.
+    ///    The account remains a live record in the picker and can be
+    ///    re-activated with its groups, message history, and drafts intact.
+    ///
+    /// An error before sign-out is persisted is returned to the caller. Once
+    /// persisted, a teardown error is reported in [`SignOutOutcome::local_cleanup`]
+    /// and the account stays signed out.
     ///
     /// # Invariants
     /// - The MLS state DB is never touched — that is the "sign back in and
@@ -5351,12 +5686,12 @@ impl MarmotAppRuntime {
                 .await;
             }
 
-            // Step 2 (local teardown): shut the worker down (deactivating its
-            // subscriptions) and drop in-memory caches. Crucially this does NOT
-            // remove the account directory, so all on-disk state survives for a
-            // later sign-in. Teardown is treated as completed whenever it runs; the
-            // rare error path records a privacy-safe reason without aborting.
-            match self.accounts.deactivate_account(account_ref).await {
+            // Only cleanup errors after the durable write belong in the report.
+            match self
+                .accounts
+                .deactivate_account_marking(account_ref, false)
+                .await?
+            {
                 Ok(()) => {
                     outcome.local_cleanup = LocalCleanupReport {
                         completed: true,
@@ -5925,6 +6260,37 @@ impl MarmotAppRuntime {
             .directory()
             .remember_directory_profile(&account.account_id_hex, &profile)?;
         Ok(profile)
+    }
+
+    /// Fetch `profile_account_id_hex`'s kind:0 `picture` URL with MDK's
+    /// dial-safe HTTPS policy, address pinning and bounded streaming, as the
+    /// viewing account `account_ref`. While that account blocks the profile's
+    /// owner MDK refuses with [`AppError::HeldForBlockedAccount`] and dials
+    /// nothing (mdk#4230): the URL is the blocked account's choice. The block
+    /// list is read right before the fetch starts.
+    pub async fn download_profile_image(
+        &self,
+        account_ref: &str,
+        profile_account_id_hex: &str,
+        url: String,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account_ref)?;
+        let owner = crate::parse_account_id_hex(profile_account_id_hex)?;
+        let app = self.accounts.app.clone();
+        let blocked = blocking_app_task(move || {
+            Ok::<_, AppError>(
+                app.account_storage(&account.label)?
+                    .app_storage()
+                    .is_user_blocked(&owner)?,
+            )
+        })
+        .await?;
+        if blocked {
+            return Err(AppError::HeldForBlockedAccount);
+        }
+        crate::media::download_profile_image(url, max_bytes).await
     }
 
     pub async fn upload_profile_image(
@@ -6587,7 +6953,11 @@ impl MarmotAppRuntime {
             .filter(|row| {
                 row.conversation_kind == crate::ChatConversationKind::Direct
                     && row.self_membership == crate::SelfMembership::Member
-                    && row.lifecycle_state != cgka_traits::GroupLifecycleState::Disbanded
+                    && !matches!(
+                        row.lifecycle_state,
+                        cgka_traits::GroupLifecycleState::Disbanded
+                            | cgka_traits::GroupLifecycleState::Reinitialized
+                    )
                     && !row.disbanding
                     && row.leave_requested_at_ms.is_none()
             })
@@ -6689,10 +7059,11 @@ impl MarmotAppRuntime {
     ) -> Result<ChatPinState, AppError> {
         let account = self.accounts.resolve(account_ref)?;
         let group_id_hex = normalize_group_id_hex_app(group_id_hex)?;
-        let state = self
-            .accounts
-            .app
-            .set_chat_pinned(&account.label, &group_id_hex, pinned)?;
+        let (state, group_id_hex) = self.accounts.app.set_chat_pinned_resolving_head(
+            &account.label,
+            &group_id_hex,
+            pinned,
+        )?;
         let row = self
             .accounts
             .app
@@ -6717,15 +7088,15 @@ impl MarmotAppRuntime {
         ordered_group_ids: Vec<String>,
     ) -> Result<ChatPinState, AppError> {
         let account = self.accounts.resolve(account_ref)?;
-        let ordered_group_ids = ordered_group_ids
+        let raw_ids = ordered_group_ids
             .into_iter()
             .map(|group_id_hex| normalize_group_id_hex_app(&group_id_hex))
             .collect::<Result<Vec<_>, _>>()?;
         let state = self
             .accounts
             .app
-            .set_pinned_chat_order(&account.label, &ordered_group_ids)?;
-        if let Some(group_id_hex) = ordered_group_ids.first() {
+            .set_pinned_chat_order(&account.label, &raw_ids)?;
+        if let Some(group_id_hex) = state.ordered_group_ids.first() {
             let row = self
                 .accounts
                 .app
@@ -6749,14 +7120,42 @@ impl MarmotAppRuntime {
         self.accounts.app.account_unread_summary()
     }
 
+    /// Archive or unarchive a chat, then tell hosts with `ArchiveChanged` and a
+    /// group-state update. The commit and its notifications run in a
+    /// runtime-owned task, so a caller that stops waiting (a dropped host-side
+    /// FFI future, say) cannot leave a committed archive unannounced.
     pub async fn set_group_archived(
         &self,
         account_ref: &str,
         group_id_hex: &str,
         archived: bool,
     ) -> Result<AppGroupRecord, AppError> {
+        let runtime = self.clone();
+        let account_ref = account_ref.to_owned();
+        let group_id_hex = group_id_hex.to_owned();
+        tokio::spawn(async move {
+            runtime
+                .set_group_archived_and_notify(&account_ref, &group_id_hex, archived)
+                .await
+        })
+        .await
+        .map_err(|err| AppError::BlockingTask(format!("archive task failed: {err}")))?
+    }
+
+    async fn set_group_archived_and_notify(
+        &self,
+        account_ref: &str,
+        group_id_hex: &str,
+        archived: bool,
+    ) -> Result<AppGroupRecord, AppError> {
         let account = self.accounts.resolve(account_ref)?;
-        let group_id_hex = normalize_group_id_hex_app(group_id_hex)?;
+        let app = self.accounts.app.clone();
+        let label = account.label.clone();
+        let requested_hex = normalize_group_id_hex_app(group_id_hex)?;
+        let group_id_hex = blocking_app_task(move || {
+            app.resolve_reinit_lineage_head_hex_rw(&label, &requested_hex)
+        })
+        .await?;
         let group_id = GroupId::new(hex::decode(&group_id_hex)?);
         // An account that signs on a worker archives through it, so the
         // worker's in-memory `AccountState` changes in place (mdk#178,
@@ -6765,10 +7164,11 @@ impl MarmotAppRuntime {
             .accounts
             .set_group_archived_on_worker(account_ref, &group_id, archived)
             .await?;
-        let chat_list_row = self
-            .accounts
-            .app
-            .refresh_chat_list_row(&account.label, &group_id_hex)?;
+        let app = self.accounts.app.clone();
+        let label = account.label.clone();
+        let refresh_hex = group_id_hex.clone();
+        let chat_list_row =
+            blocking_app_task(move || app.refresh_chat_list_row(&label, &refresh_hex)).await?;
         self.publish_chat_list_projection_update(
             account.account_id_hex.clone(),
             account.label.clone(),
@@ -6809,11 +7209,11 @@ impl MarmotAppRuntime {
             group_id_hex,
             message_id_hex,
         )?;
-        if row.is_some() {
+        if let Some(ref resolved_row) = row {
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                resolved_row.group_id_hex.clone(),
                 row.clone(),
                 ChatListUpdateTrigger::UnreadChanged,
             );
@@ -6833,11 +7233,11 @@ impl MarmotAppRuntime {
             group_id_hex,
             manually_unread,
         )?;
-        if row.is_some() {
+        if let Some(ref resolved_row) = row {
             self.publish_chat_list_projection_update(
                 account.account_id_hex,
                 account.label,
-                group_id_hex.to_owned(),
+                resolved_row.group_id_hex.clone(),
                 row.clone(),
                 ChatListUpdateTrigger::ManualUnreadChanged,
             );
@@ -6874,6 +7274,9 @@ impl MarmotAppRuntime {
         chat_list_row: Option<ChatListRow>,
         chat_list_trigger: ChatListUpdateTrigger,
     ) {
+        let group_id_hex = chat_list_row
+            .as_ref()
+            .map_or(group_id_hex, |row| row.group_id_hex.clone());
         let _ = self
             .events
             .send(MarmotAppEvent::ProjectionUpdated(RuntimeProjectionUpdate {
@@ -7771,12 +8174,12 @@ impl AccountManager {
         &self,
         gate: Arc<Mutex<()>>,
         account_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
+    ) -> Nip46RemovalGuard {
         let user = PublicKey::from_hex(account_id).ok();
         let acquisition = gate.lock_owned();
         tokio::pin!(acquisition);
         let ready = {
-            let adoptions = self
+            let mut adoptions = self
                 .app
                 .inner
                 .nip46_adoptions
@@ -7789,11 +8192,29 @@ impl AccountManager {
                     adoption.session.cancel();
                 }
             }
+            if ready.is_some() {
+                *adoptions.removing.entry(account_id.to_owned()).or_default() += 1;
+            }
             ready
         };
-        match ready {
+        let transaction = match ready {
             Some(guard) => guard,
-            None => acquisition.await,
+            None => {
+                let guard = acquisition.await;
+                let mut adoptions = self
+                    .app
+                    .inner
+                    .nip46_adoptions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *adoptions.removing.entry(account_id.to_owned()).or_default() += 1;
+                guard
+            }
+        };
+        Nip46RemovalGuard {
+            _transaction: transaction,
+            adoptions: Arc::clone(&self.app.inner.nip46_adoptions),
+            account_id: account_id.to_owned(),
         }
     }
 
@@ -8046,23 +8467,6 @@ impl AccountManager {
         .await
     }
 
-    /// Non-destructive deactivation of an account on this device: persist a
-    /// signed-out marker, shut its managed worker down (which deactivates the
-    /// worker's transport subscriptions), and evict its in-memory
-    /// storage/directory caches, but leave every byte of on-disk state in place.
-    ///
-    /// This is the teardown half of [`MarmotAppRuntime::sign_out`]. Unlike
-    /// [`remove_account`](Self::remove_account) it does **not** call
-    /// `account_home().remove_account`, so the account directory — the
-    /// SQLCipher session database (MLS state + projections), cached
-    /// media/source-epoch secrets, on-disk KeyPackage material, the SQL account
-    /// record, and the secret-store nsec — survives. The durable signed-out
-    /// marker prevents later [`reconcile`](Self::reconcile) /
-    /// [`restart_account`](Self::restart_account) calls from recreating the
-    /// worker until an explicit sign-in clears it.
-    ///
-    /// Dropping the in-memory caches is harmless when the directory is kept: a
-    /// later sign-in simply re-warms them from the unchanged on-disk database.
     /// Fence `account_ref`'s moderation reports for a teardown. An unknown
     /// account has none; the teardown reports that itself.
     async fn fence_moderation_reports(
@@ -8115,17 +8519,22 @@ impl AccountManager {
         ))
     }
 
+    /// Persist sign-out, stop the account worker and evict its caches without
+    /// removing its account directory. Reconciliation cannot restart the
+    /// worker until explicit sign-in clears the durable marker, even if
+    /// cleanup is cancelled or returns an error.
     pub async fn deactivate_account(&self, account_ref: &str) -> Result<(), AppError> {
-        self.deactivate_account_marking(account_ref, false).await
+        self.deactivate_account_marking(account_ref, false).await?
     }
 
-    /// [`Self::deactivate_account`], which also marks the account unlinked,
-    /// in the same write that signs it out, when `unlinked` (D67).
+    /// The outer result covers persisting sign-out intent; the inner result
+    /// covers cleanup after the write. When `unlinked` (D67), the same write
+    /// records both flags.
     async fn deactivate_account_marking(
         &self,
         account_ref: &str,
         unlinked: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<Result<(), AppError>, AppError> {
         let account = self.resolve(account_ref)?;
         self.finish_nip46_account(&account).await;
         // Acquire teardown fences in the same canonical order as removal
@@ -8143,25 +8552,30 @@ impl AccountManager {
         let _worker_transaction = self.worker_transactions.lock().await;
         lock_wait.finish(TelemetryOutcome::Success);
         self.shared.lifecycle().ensure_running()?;
-        let account = self.app.account_home().account(account_ref)?;
-        self.ensure_worker_reaped(&account.account_id_hex).await?;
+        let account = self.resolve_original(&account)?;
+
+        // Hold the worker map lock so the write and handoff to the reaper
+        // cannot be interrupted. If the write fails, leave the worker alone.
+        let mut workers = self.workers.lock().await;
+        let home = self.app.account_home();
+        if unlinked {
+            home.mark_account_unlinked(&account.label)?;
+            self.app
+                .stop_unlinked_account_publishing(&account.account_id_hex);
+        } else {
+            home.set_account_signed_out(&account.label, true)?;
+        }
         let _teardown = AccountTeardownGuard::new(self, account.account_id_hex.clone());
-        async {
-            let worker = self.workers.lock().await.remove(&account.account_id_hex);
-            if let Some(worker) = worker {
-                self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
-                self.ensure_worker_reaped(&account.account_id_hex).await?;
-            }
+        let worker = workers.remove(&account.account_id_hex);
+        drop(workers);
+        if let Some(worker) = worker {
+            self.register_worker_reapers(vec![(account.account_id_hex.clone(), worker)]);
+        }
+
+        let cleanup = async {
+            self.ensure_worker_reaped(&account.account_id_hex).await?;
             self.ensure_account_opens_drained(&account.account_id_hex)
                 .await?;
-            let home = self.app.account_home();
-            if unlinked {
-                self.app
-                    .stop_unlinked_account_publishing(&account.account_id_hex);
-                home.mark_account_unlinked(&account.label)?;
-            } else {
-                home.set_account_signed_out(&account.label, true)?;
-            }
             self.erase_nip46_session(&account.label, Nip46Removal::Recorded)?;
             self.clear_startup_retry(&account.account_id_hex);
             self.shared
@@ -8169,10 +8583,10 @@ impl AccountManager {
                 .forget_account(&account.account_id_hex);
             self.shared.attachment_cancellations.send_modify(|_| {});
             self.app.drop_account_caches(&account.label);
-            Ok::<(), AppError>(())
+            report_purge
         }
-        .await?;
-        report_purge
+        .await;
+        Ok(cleanup)
     }
 
     /// Deactivate the account once its worker reports that the device group
@@ -8198,6 +8612,7 @@ impl AccountManager {
             if let Err(error) = accounts
                 .deactivate_account_marking(&account_label, true)
                 .await
+                .and_then(std::convert::identity)
             {
                 tracing::warn!(
                     target: "marmot_app::runtime",
@@ -8614,7 +9029,7 @@ impl AccountManager {
                     )
                 });
             }
-            let mut failed_account_ids = Vec::new();
+            let mut workers_to_stop = Vec::new();
             while let Some((account_id, account_open_elapsed, ready_result, startup_progress)) =
                 ready_waits.next().await
             {
@@ -8682,18 +9097,29 @@ impl AccountManager {
                     classification,
                 );
                 if let Err(error) = outcome {
+                    workers_to_stop.push(account_id.clone());
+                    if matches!(
+                        error,
+                        AppError::AccountHome(AccountHomeError::AccountUnlinked(_))
+                    ) {
+                        // This account stopped by design; its siblings may still start.
+                        self.clear_startup_retry(&account_id);
+                        if target_account_id == Some(account_id.as_str()) {
+                            report.failures.insert(account_id, error);
+                        }
+                        continue;
+                    }
                     self.startup_retries
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .fail(account_id.clone(), tokio::time::Instant::now());
-                    failed_account_ids.push(account_id.clone());
                     report.failures.insert(account_id, error);
                 } else {
                     self.clear_startup_retry(&account_id);
                 }
             }
-            if !failed_account_ids.is_empty() {
-                self.shutdown_workers_for_account_ids(&failed_account_ids)
+            if !workers_to_stop.is_empty() {
+                self.shutdown_workers_for_account_ids(&workers_to_stop)
                     .await;
             }
             Ok(report)
@@ -9216,7 +9642,7 @@ impl AccountManager {
                     .as_ref()
                     .map(|value| value.as_str())
                     .or(request.identity.as_deref());
-                let (mut account, private_key_import) = if let Some(identity) = identity_key {
+                let mut account = if let Some(identity) = identity_key {
                     let account_id = if crate::is_nostr_secret(identity) {
                         AccountHome::account_id_for_secret(identity)?
                     } else {
@@ -9232,7 +9658,7 @@ impl AccountManager {
                         Err(error) => return Err(error.into()),
                     }
                     match self.signed_out_account_for_identity(identity)? {
-                        Some(account) => (account, None),
+                        Some(account) => account,
                         None => self.create_nostr_account_from_setup(&request, generated)?,
                     }
                 } else {
@@ -9269,17 +9695,7 @@ impl AccountManager {
                     {
                         Ok(result) => result,
                         Err(err) => {
-                            if self.setup_failure_can_roll_back(&account, reactivating_existing)? {
-                                return self.rollback_import_after_setup_failure(
-                                    &account,
-                                    private_key_import.as_ref(),
-                                    err,
-                                );
-                            }
-                            // Once the helper records publication intent, a relay may
-                            // hold one replaceable bootstrap record. Retain the
-                            // journaled identity and retry instead of deleting it.
-                            return Err(err);
+                            return self.rollback_import_after_setup_failure(&account, err);
                         }
                     }
                 } else {
@@ -9295,14 +9711,7 @@ impl AccountManager {
                     {
                         Ok(relay_lists) => relay_lists,
                         Err(err) => {
-                            if self.setup_failure_can_roll_back(&account, reactivating_existing)? {
-                                return self.rollback_import_after_setup_failure(
-                                    &account,
-                                    private_key_import.as_ref(),
-                                    err,
-                                );
-                            }
-                            return Err(err);
+                            return self.rollback_import_after_setup_failure(&account, err);
                         }
                     };
                     (relay_lists, None)
@@ -9332,14 +9741,7 @@ impl AccountManager {
                                 AccountSetupPhase::KeyPackagePublicationStarted,
                             )
                         {
-                            if self.setup_failure_can_roll_back(&account, reactivating_existing)? {
-                                return self.rollback_import_after_setup_failure(
-                                    &account,
-                                    private_key_import.as_ref(),
-                                    err.into(),
-                                );
-                            }
-                            return Err(err.into());
+                            return self.rollback_import_after_setup_failure(&account, err.into());
                         }
                         if account.signed_out {
                             account = self
@@ -9506,42 +9908,31 @@ impl AccountManager {
                     self.shared.lifecycle().ensure_running()?;
                     self.app.ensure_storage_open("NIP-46 adoption")?;
                 }
-                let (existing_account, previous_setup) =
-                    match self.app.account_home().account(&account_id_hex).ok() {
-                        Some(account) => {
-                            refuse_unlinked(&account)?;
-                            self.setup_records()
-                                .require_onboarding_complete(&account.label)?;
-                            let setup = self
-                                .app
-                                .account_home()
-                                .account_setup_state(&account.label)?;
-                            if account.external_signing && !account.local_signing && setup.is_none()
-                            {
-                                return self
-                                    .rebind_external_account(
-                                        account,
-                                        signer_public_key,
-                                        signer,
-                                        request,
-                                    )
-                                    .await;
-                            }
-                            (Some(account), setup)
+                let account_home = self.app.account_home();
+                let previous_setup = match account_home.account(&account_id_hex).ok() {
+                    Some(account) => {
+                        refuse_unlinked(&account)?;
+                        self.setup_records()
+                            .require_onboarding_complete(&account.label)?;
+                        let setup = account_home.account_setup_state(&account.label)?;
+                        if account.external_signing && !account.local_signing && setup.is_none() {
+                            return self
+                                .rebind_external_account(
+                                    account,
+                                    signer_public_key,
+                                    signer,
+                                    request,
+                                )
+                                .await;
                         }
-                        None => (None, None),
-                    };
-                let origin = match existing_account {
-                    None => ExternalSetupOrigin::Created,
-                    Some(account) if !account.external_signing && !account.local_signing => {
-                        ExternalSetupOrigin::Promoted
+                        setup
                     }
-                    Some(_) => ExternalSetupOrigin::Existing,
+                    None => None,
                 };
-                let mut account = self
-                    .app
-                    .account_home()
-                    .add_external_signer_account(&public_key)?;
+                #[cfg(test)]
+                self.shared.run_external_setup_hook();
+                let (mut account, origin) =
+                    account_home.add_external_signer_account_with_origin(&public_key)?;
                 self.app.inner.presentation_signals.catalog_changed();
                 let reactivating_existing = account.signed_out;
                 let mut binding = None;
@@ -10015,6 +10406,7 @@ impl AccountManager {
                         "could not prepare resumed public indexer copy"
                     ),
                 }
+                self.require_relay_lists_served(&account.label).await?;
                 return Ok((status, Some(profile)));
             }
             // The durable publication phase is authoritative, but the local
@@ -10072,22 +10464,26 @@ impl AccountManager {
         if let Some(copy) = publication.indexer_copy {
             self.app.spawn_public_indexer_copy(copy);
         }
+        self.require_relay_lists_served(&account.label).await?;
         Ok((publication.status, Some(publication.profile)))
     }
 
-    fn setup_failure_can_roll_back(
-        &self,
-        account: &AccountSummary,
-        reactivating_existing: bool,
-    ) -> Result<bool, AppError> {
-        if reactivating_existing {
-            return Ok(false);
+    /// Fail, leaving setup to retry, until an advertised relay is seen serving
+    /// both acknowledged relay lists (mdk#4202). Retries read back the same
+    /// signed lists; they never publish new ones.
+    async fn require_relay_lists_served(&self, label: &str) -> Result<(), AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        match self.app.replicate_relay_lists(label).await? {
+            // No record (a setup from before mdk#4202, or a damaged file)
+            // holds no signed lists to check: finish on the acknowledgements.
+            crate::relay_list_replication::RelayListAvailability::Served
+            | crate::relay_list_replication::RelayListAvailability::Untracked => Ok(()),
+            crate::relay_list_replication::RelayListAvailability::Unconfirmed => {
+                Err(AppError::Publish(
+                    "no advertised relay serves the account's relay lists yet".into(),
+                ))
+            }
         }
-        Ok(self
-            .app
-            .account_home()
-            .account_setup_state(&account.label)?
-            .is_some_and(|state| state.phase == AccountSetupPhase::LocalStateCreated))
     }
 
     async fn setup_relay_lists_for_account(
@@ -10371,7 +10767,7 @@ impl AccountManager {
         &self,
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
-    ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
+    ) -> Result<AccountSummary, AppError> {
         let result = self.create_nostr_account_from_setup_inner(request, generated);
         self.app.inner.presentation_signals.catalog_changed();
         result
@@ -10381,11 +10777,11 @@ impl AccountManager {
         &self,
         request: &AccountSetupRequest,
         generated: GeneratedIdentity<'_>,
-    ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
+    ) -> Result<AccountSummary, AppError> {
         let account_home = self.app.account_home();
         if let Some(nsec) = request.import_nsec.as_deref() {
             let imported = account_home.import_nostr_account_idempotent(nsec)?;
-            return Ok((imported.account().clone(), Some(imported)));
+            return Ok(imported.account().clone());
         }
         match request.identity.as_deref() {
             Some(value) => {
@@ -10399,7 +10795,7 @@ impl AccountManager {
                     let _ = account_home.remove_account(&account.label);
                     return Err(error.into());
                 }
-                Ok((account, None))
+                Ok(account)
             }
             None => {
                 let account = match generated {
@@ -10416,7 +10812,7 @@ impl AccountManager {
                             AccountHomeError::UnknownAccount(account_id_hex.to_owned())
                         })?,
                 };
-                Ok((account, None))
+                Ok(account)
             }
         }
     }
@@ -10475,27 +10871,9 @@ impl AccountManager {
     fn rollback_import_after_setup_failure<T>(
         &self,
         account: &AccountSummary,
-        private_key_import: Option<&NostrAccountImport>,
         source: AppError,
     ) -> Result<T, AppError> {
-        let Some(imported) = private_key_import else {
-            return self.rollback_account_after_setup_failure(&account.label, source);
-        };
-
-        self.app.drop_account_caches(&account.label);
-        if let Err(rollback) = self
-            .app
-            .remove_account_key_package_artifacts(&account.label)
-        {
-            return Err(AppError::RelayDirectory(format!(
-                "failed to roll back account after setup failure: {source}; rollback error: {rollback}"
-            )));
-        }
-        match self
-            .app
-            .account_home()
-            .rollback_nostr_account_import(imported)
-        {
+        match self.app.rollback_unpublished_account_setup(account) {
             Ok(()) => Err(source),
             Err(rollback) => Err(AppError::RelayDirectory(format!(
                 "failed to roll back account after setup failure: {source}; rollback error: {rollback}"
@@ -10709,7 +11087,7 @@ fn account_catch_up_metric_classification(error: &AppError) -> SyncFailureClassi
     }
 }
 
-async fn account_worker_response_with_wait<T>(
+pub(super) async fn account_worker_response_with_wait<T>(
     response: oneshot::Receiver<Result<T, AppError>>,
     wait: Duration,
 ) -> Result<T, AppError> {
@@ -10979,7 +11357,7 @@ fn merge_user_profile_update(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Whether a group's membership counts as social proximity for user search.
 ///

@@ -67,6 +67,10 @@ async fn keyed_group_matches_list() {
     let storage = app.account_storage("alice").unwrap();
     let parity = || {
         let keyed = app.group("alice", &id_hex).unwrap().unwrap();
+        let keyed_upper = app
+            .group("alice", &id_hex.to_ascii_uppercase())
+            .unwrap()
+            .unwrap();
         let listed = app
             .groups("alice")
             .unwrap()
@@ -75,6 +79,7 @@ async fn keyed_group_matches_list() {
             .unwrap();
         // AppGroupRecord deliberately omits Debug, so assert_eq! is unavailable.
         assert!(keyed == listed);
+        assert!(keyed_upper == listed);
         keyed
     };
     let initial = parity();

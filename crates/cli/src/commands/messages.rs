@@ -948,7 +948,10 @@ fn timeline_group_system_json(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per field of the system message being summarized"
+)]
 fn group_system_summary(
     system_type: &str,
     actor: Option<&str>,
@@ -1138,6 +1141,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
         let mut display_name_for_account = |account_id: &str| {
@@ -1200,6 +1204,7 @@ mod tests {
             history_import_provenance: None,
             agent_item: None,
             timeline_order_seq: 0,
+            lineage_hop_index: 0,
             agent_item_first_event_missing: false,
         };
 
@@ -1318,7 +1323,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let upstream = relay
             .url()
             .await

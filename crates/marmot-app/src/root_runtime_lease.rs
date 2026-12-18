@@ -141,6 +141,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixtures create files and directories under a temporary directory"
+    )]
     fn root_lease_rejects_symlink_root_and_lock_file() {
         use std::os::unix::fs::symlink;
 
@@ -255,6 +259,37 @@ mod tests {
                     })?
                     .clone();
                 nostr::prelude::Keys::parse(&secret).map_err(|_| AccountHomeError::InvalidSecretKey)
+            }
+
+            fn write_raw_secret(
+                &self,
+                account: &AccountSummary,
+                secret: &[u8; 32],
+            ) -> AccountHomeResult<()> {
+                self.keys
+                    .lock()
+                    .unwrap()
+                    .insert(account.account_id_hex.clone(), hex::encode(secret));
+                Ok(())
+            }
+
+            fn load_raw_secret(
+                &self,
+                account: &AccountSummary,
+            ) -> AccountHomeResult<zeroize::Zeroizing<[u8; 32]>> {
+                let secret = self
+                    .keys
+                    .lock()
+                    .unwrap()
+                    .get(&account.account_id_hex)
+                    .ok_or_else(|| {
+                        AccountHomeError::SecretNotFound(account.account_id_hex.clone())
+                    })?
+                    .clone();
+                let mut raw = zeroize::Zeroizing::new([0_u8; 32]);
+                hex::decode_to_slice(secret.trim(), &mut *raw)
+                    .map_err(|_| AccountHomeError::InvalidSecretKey)?;
+                Ok(raw)
             }
 
             fn remove_secret(&self, account: &AccountSummary) -> AccountHomeResult<()> {

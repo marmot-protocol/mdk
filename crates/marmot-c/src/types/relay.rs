@@ -80,8 +80,10 @@ c_enum! {
 c_enum! {
     /// Why a row is not `Unchecked` or `Healthy`. Later versions may append
     /// faults: keep a default case.
+    #[derive(Default)]
     MarmotRelayHealthFault from RelayHealthFaultFfi {
         /// `NotAllowed`: on the retired-relay list.
+        #[default]
         Retired,
         /// `NotAllowed`: not a relay URL.
         Invalid,
@@ -99,13 +101,6 @@ c_enum! {
         TimedOut,
         /// `Suspected`: ended without naming a refusal.
         Unexplained,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotRelayHealthFault {
-    fn default() -> Self {
-        Self::Retired
     }
 }
 
@@ -136,17 +131,12 @@ c_enum! {
 
 c_enum! {
     /// How loudly to present a relay warning, from the least severe.
+    #[derive(Default)]
     MarmotRelayWarningSeverity from RelayWarningSeverityFfi {
+        #[default]
         Notice,
         Warning,
         Critical,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotRelayWarningSeverity {
-    fn default() -> Self {
-        Self::Notice
     }
 }
 

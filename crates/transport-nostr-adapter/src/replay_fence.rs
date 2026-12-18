@@ -65,16 +65,29 @@ pub(super) struct GroupFence {
 struct FenceArming {
     request: Arc<str>,
     relay: RelayIndex,
-    serial: u64,
-    /// The endpoint's count id when it armed: once that moves, this count is
-    /// no longer the endpoint's, and unless it became a fact it fences
-    /// nothing.
-    count: u64,
     /// Its REQ's `since`: nothing older lies in the range it left unproven.
     since: u64,
-    /// The ticket from which an owner's observation sees this count as a
-    /// fact; `None` until its boundary is admitted.
-    answerable: Option<u64>,
+    state: FenceArmingState,
+}
+
+#[derive(Clone, Copy)]
+enum FenceArmingState {
+    Provisional { serial: u64, count: u64 },
+    Ticketed(ReplayFenceTicket),
+}
+
+impl FenceArming {
+    fn admit(&mut self, serial: u64, count: u64, ticket: ReplayFenceTicket) {
+        if matches!(self.state, FenceArmingState::Provisional { serial: s, count: c }
+            if s == serial && c == count)
+        {
+            self.state = FenceArmingState::Ticketed(ticket);
+        }
+    }
+
+    fn answered_by(&self, ticket: ReplayFenceTicket) -> bool {
+        matches!(self.state, FenceArmingState::Ticketed(admitted) if admitted.0 <= ticket.0)
+    }
 }
 
 impl GroupFence {
@@ -216,7 +229,7 @@ impl AccountReplayCoverage {
     /// supervisor admits boundaries without a send of its own, and an idle
     /// owner runs no periodic pass that would notice otherwise (mdk#3333,
     /// mdk#2923).
-    fn next_fence_ticket(&mut self) -> u64 {
+    fn next_fence_ticket(&mut self) -> ReplayFenceTicket {
         let ticket = self
             .changes
             .clock
@@ -225,7 +238,7 @@ impl AccountReplayCoverage {
             .expect("fence ticket exhausted");
         self.fence_ticket = ticket;
         self.changes.tx.send_replace(self.wire_generation);
-        ticket
+        ReplayFenceTicket(ticket)
     }
 
     /// `relay`'s EOSE for `id` just installed a live count: unless it is
@@ -249,7 +262,11 @@ impl AccountReplayCoverage {
         }
         let serial = endpoint.serial;
         let count = endpoint.count_id;
-        let answerable = endpoint.boundary_admitted.then(|| self.next_fence_ticket());
+        let state = if endpoint.boundary_admitted {
+            FenceArmingState::Ticketed(self.next_fence_ticket())
+        } else {
+            FenceArmingState::Provisional { serial, count }
+        };
         let since = self.windows.get(id).map_or(0, |window| window.since);
         let request: Arc<str> = Arc::from(id);
         let groups = self
@@ -266,10 +283,8 @@ impl AccountReplayCoverage {
             let arming = FenceArming {
                 request: request.clone(),
                 relay,
-                serial,
-                count,
                 since,
-                answerable,
+                state,
             };
             match group.fence.as_mut() {
                 Some(fence) => {
@@ -303,7 +318,7 @@ impl AccountReplayCoverage {
             };
             let held = fence.armed.len();
             fence.armed.retain(|arming| {
-                arming.answerable.is_some()
+                matches!(arming.state, FenceArmingState::Ticketed(_))
                     || arming.relay != relay
                     || arming.request.as_ref() != id
             });
@@ -354,13 +369,8 @@ impl AccountReplayCoverage {
                     continue;
                 };
                 for arming in &mut fence.armed {
-                    if arming.answerable.is_none()
-                        && arming.relay == *relay
-                        && arming.serial == *serial
-                        && arming.count == *count
-                        && arming.request.as_ref() == id.as_str()
-                    {
-                        arming.answerable = Some(ticket);
+                    if arming.relay == *relay && arming.request.as_ref() == id.as_str() {
+                        arming.admit(*serial, *count, ticket);
                     }
                 }
             }
@@ -380,14 +390,14 @@ impl AccountReplayCoverage {
                 continue;
             };
             let held = fence.armed.len();
-            fence.armed.retain(|arming| {
-                arming.answerable.is_some()
-                    || endpoints
-                        .get(arming.request.as_ref())
-                        .and_then(|relays| relays.get(&arming.relay))
-                        .is_some_and(|endpoint| {
-                            endpoint.serial == arming.serial && endpoint.count_id == arming.count
-                        })
+            fence.armed.retain(|arming| match arming.state {
+                FenceArmingState::Ticketed(_) => true,
+                FenceArmingState::Provisional { serial, count } => endpoints
+                    .get(arming.request.as_ref())
+                    .and_then(|relays| relays.get(&arming.relay))
+                    .is_some_and(|endpoint| {
+                        endpoint.serial == serial && endpoint.count_id == count
+                    }),
             });
             released |= fence.armed.len() != held;
             end_idle(group);
@@ -425,11 +435,9 @@ impl AccountReplayCoverage {
                 .min();
             match group.fence.as_mut() {
                 Some(fence) => {
-                    fence.armed.retain(|arming| {
-                        arming
-                            .answerable
-                            .is_none_or(|ticket| ticket > plan.ticket.0)
-                    });
+                    fence
+                        .armed
+                        .retain(|arming| !arming.answered_by(plan.ticket));
                     fence.owner = owner;
                     end_idle(group);
                 }
@@ -698,7 +706,7 @@ impl AccountReplayCoverage {
                                     && !stored
                                         .get(other_owner.request.as_ref())
                                         .and_then(|relays| relays.get(&other_owner.relay))
-                                        .is_some_and(|stored| stored.ended)
+                                        .is_some_and(StoredReply::wire_ended)
                             });
                         if replacement_waiting {
                             sources.push((group_id.clone(), owner.route, owner.relay));
@@ -819,7 +827,7 @@ impl AccountReplayCoverage {
                             && !stored
                                 .get(owner.request.as_ref())
                                 .and_then(|relays| relays.get(relay))
-                                .is_some_and(|stored| stored.ended)
+                                .is_some_and(StoredReply::wire_ended)
                     })
                 })
             });
@@ -1580,6 +1588,117 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn original_window_requires_an_intact_reply_below_the_cap() {
+        #[derive(Clone, Copy, Debug)]
+        enum Reply {
+            Short,
+            Capped,
+            Discarded,
+            Gap,
+        }
+        for reply in [Reply::Short, Reply::Capped, Reply::Discarded, Reply::Gap] {
+            let (mut coverage, id, losses) = fenced_coverage(false);
+            let (tx, _rx) = mpsc::channel(8);
+            let relay = RelayIndex(1);
+            let events = RELAY_REPLAY_PAGE_LIMIT - usize::from(!matches!(reply, Reply::Capped));
+            for index in 0..events {
+                let group = (index / 250) as u8;
+                let at = SINCE + index as u64;
+                coverage.record_stored_event(&id, relay, at);
+                coverage
+                    .stage_delivery(
+                        delivery(group, at, (index % 250 + 1) as u8, &id, 1),
+                        Some(relay),
+                        ReplayInput::History,
+                        &tx,
+                    )
+                    .unwrap();
+            }
+            match reply {
+                Reply::Discarded => {
+                    let owner = coverage.groups[&group_id(1)]
+                        .streams
+                        .keys()
+                        .find(|owner| owner.relay == relay)
+                        .unwrap()
+                        .clone();
+                    coverage.abandon_stream(&group_id(1), &owner, ReplayAbandon::Lost);
+                }
+                Reply::Gap => {
+                    coverage
+                        .restart_request(&id, relay, ReplayStart::Gap)
+                        .unwrap();
+                }
+                Reply::Short | Reply::Capped => {}
+            }
+            let intact = matches!(reply, Reply::Short | Reply::Capped);
+            let healthy = SINCE + RELAY_REPLAY_PAGE_LIMIT as u64;
+            if !intact {
+                // A second peer still supplies and admits history. A discarded
+                // reply leaves the uncompleted streams waiting for their lease.
+                coverage.record_stored_event(&id, RelayIndex(2), healthy);
+                coverage
+                    .stage_delivery(
+                        delivery(0, healthy, 251, &id, 1),
+                        Some(RelayIndex(2)),
+                        ReplayInput::History,
+                        &tx,
+                    )
+                    .unwrap();
+            }
+            coverage.record_eose(&id, relay);
+            coverage.record_eose(&id, RelayIndex(2));
+            assert!(
+                !coverage.snapshot().complete(),
+                "{reply:?}: before placement"
+            );
+            if matches!(reply, Reply::Discarded) {
+                tokio::time::advance(REPLAY_WAIT_LIMIT).await;
+                coverage.expire_replay(tokio::time::Instant::now());
+            }
+            let placed = coverage.take_ready_deliveries();
+            let expected = if intact {
+                SINCE..SINCE + events as u64
+            } else {
+                healthy..healthy + 1
+            };
+            assert!(
+                placed
+                    .iter()
+                    .map(|frame| frame.message.timestamp.0)
+                    .eq(expected),
+                "{reply:?}: released prefix",
+            );
+            for frame in placed {
+                coverage.ack_placement(&frame.message.id);
+            }
+            assert_eq!(
+                coverage.snapshot().complete(),
+                matches!(reply, Reply::Short),
+                "{reply:?}"
+            );
+            assert_eq!(
+                coverage.input_snapshot().complete,
+                matches!(reply, Reply::Short | Reply::Capped),
+                "{reply:?}"
+            );
+            assert_eq!(
+                coverage.endpoint_deadlines[&id][&relay]
+                    .live_count
+                    .map(|count| count.events),
+                matches!(reply, Reply::Short | Reply::Capped).then_some(events),
+                "{reply:?}",
+            );
+            assert_eq!(
+                pending_loss(&losses),
+                matches!(reply, Reply::Discarded | Reply::Gap)
+                    .then_some(NostrNotificationLossFloor::Since(SINCE)),
+                "{reply:?}"
+            );
+        }
+    }
+
     /// A plan computed before a count became a fact does not answer it: the
     /// owner's fences are a query of the counts it saw.
     #[tokio::test]
@@ -1587,12 +1706,15 @@ mod tests {
         let (mut coverage, id, _) = fenced_coverage(true);
         let (tx, _rx) = mpsc::channel(8);
         let stale = plan(&coverage, &[]);
-        replay(&mut coverage, &id, &[(0, 150)], &tx);
+        replay(&mut coverage, &id, &[(0, 150), (0, 180)], &tx);
+        coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Dropped);
         coverage.apply_fence_plan(&stale);
         assert_eq!(held_from(&coverage, 0), Some(SINCE));
         assert!(released(&mut coverage).is_empty());
-        coverage.apply_fence_plan(&plan(&coverage, &[]));
+        coverage.apply_fence_plan(&plan(&coverage, &[(0, 180)]));
         assert_eq!(released(&mut coverage), vec![(0, 150)]);
+        coverage.apply_fence_plan(&plan(&coverage, &[]));
+        assert_eq!(released(&mut coverage), vec![(0, 180)]);
     }
 
     /// A count whose generation ends before its boundary is admitted is no
@@ -1615,14 +1737,7 @@ mod tests {
         coverage.record_eose(&id, RelayIndex(1));
         assert_eq!(held_from(&coverage, 0), Some(SINCE), "armed at its EOSE");
         assert!(!coverage.endpoint_deadlines[&id][&RelayIndex(1)].boundary_admitted);
-        coverage.restart_relay(
-            RelayIndex(1),
-            ReplayRestart::Connection,
-            ReplayOrigin::Changed,
-            None,
-            None,
-        );
-        coverage.prune_fence_armings();
+        coverage.record_refusal(&id, RelayIndex(1), SubscriptionRefusalDisposition::Dropped);
         assert_eq!(held_from(&coverage, 0), None);
     }
 
@@ -1741,10 +1856,10 @@ mod tests {
                     coverage.groups[&group_id(0)]
                         .fence
                         .as_ref()
-                        .is_some_and(|fence| fence
-                            .armed
-                            .iter()
-                            .all(|arming| arming.answerable.is_none())),
+                        .is_some_and(|fence| fence.armed.iter().all(|arming| matches!(
+                            arming.state,
+                            FenceArmingState::Provisional { .. }
+                        ))),
                     "the ended count is no fact"
                 );
             }

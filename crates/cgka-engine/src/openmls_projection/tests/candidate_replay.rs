@@ -3007,29 +3007,13 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     let ledger = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let queued = storage.list_queued_outbound_intents(&group_id).unwrap();
     let observer = capture_fault_observer(root.path());
-    let key =
-        serde_json::to_vec(&openmls::group::GroupId::from_slice(group_id.as_slice())).unwrap();
-    let (version, label, storage_key, context): (i64, Vec<u8>, Vec<u8>, Vec<u8>) = observer
-        .query_row(
-            "SELECT provider_version, label, storage_key, value FROM openmls_values
-             WHERE CAST(label AS TEXT) = 'GroupContext' AND group_key = ?1",
-            [&key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .unwrap();
-    // The BFS above succeeded. Only its later capture replay sees this fault;
-    // restoring the exact source context stays possible.
+    // The BFS above succeeded. Because candidate peel context capture runs
+    // inside the read-only COW overlay, a write trigger on `openmls_values`
+    // never fires; inject a late read-path native storage failure by hiding
+    // `openmls_values`, verify propagation and budget accounting, then restore
+    // it and confirm the same genuine path is readable once storage recovers.
     observer
-        .execute_batch(&format!(
-            "CREATE TRIGGER fail_candidate_capture BEFORE INSERT ON openmls_values
-         WHEN NEW.provider_version = {version}
-          AND NEW.label = X'{}' AND NEW.storage_key = X'{}'
-          AND NEW.value <> X'{}'
-         BEGIN SELECT RAISE(ABORT, 'candidate-capture-storage-fault'); END;",
-            hex::encode(label),
-            hex::encode(storage_key),
-            hex::encode(context),
-        ))
+        .execute_batch("ALTER TABLE openmls_values RENAME TO openmls_values_hidden;")
         .unwrap();
     let consumed = budget.consumed;
     let failed = super::candidate_path_peel_context(
@@ -3044,10 +3028,14 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     );
     assert!(
         matches!(&failed, Err(super::OpenMlsProjectionError::Storage(detail))
-            if detail.contains("candidate-capture-storage-fault")),
-        "a new capture storage failure must propagate after successful BFS"
+            if detail.contains("openmls_values")),
+        "a new capture storage failure must propagate after successful BFS: {:?}",
+        failed.err()
     );
     assert_eq!(budget.consumed, consumed + 1);
+    observer
+        .execute_batch("ALTER TABLE openmls_values_hidden RENAME TO openmls_values;")
+        .unwrap();
     assert!(replay_state(&storage, &group_id) == before);
     assert_eq!(
         storage.group_replay_state_fingerprint(&group_id).unwrap(),
@@ -3055,9 +3043,6 @@ fn candidate_context_capture_keeps_a_late_native_storage_error() {
     );
     assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger);
     assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
-    observer
-        .execute_batch("DROP TRIGGER fail_candidate_capture")
-        .unwrap();
     let context = super::candidate_path_peel_context(
         &storage,
         &crate::snapshot_guard::Rewinds::default(),
@@ -3110,62 +3095,287 @@ fn candidate_survey_snapshot_failures_keep_state_and_consumed_work() {
     assert!(healthy.contested && healthy.contexts.len() >= 2);
     assert!(healthy.replay_probe_count > 0);
     assert!(replay_state(&storage, &group_id) == before);
-    let guard_name = crate::snapshot_guard::RewindSite::CandidateBranchSweep
-        .snapshot_name(&super::rewind_probe_snapshot_suffix(&group_id, 1));
     let observer = capture_fault_observer(root.path());
     let native_before = capture_native_fingerprint(&observer);
-    for (operation, expected_count) in [("INSERT", 0), ("DELETE", healthy.replay_probe_count)] {
-        let row = if operation == "INSERT" { "NEW" } else { "OLD" };
-        observer
-            .execute_batch(&format!(
-                "CREATE TRIGGER fail_survey_snapshot BEFORE {operation} ON cgka_group_snapshots
-             WHEN {row}.group_id = X'{}' AND {row}.name = '{guard_name}'
-             BEGIN SELECT RAISE(ABORT, 'candidate-survey-snapshot-fault'); END;",
-                hex::encode(group_id.as_slice()),
-            ))
-            .unwrap();
-        let failed = match survey() {
-            Err(failure) => failure,
-            Ok(_) => panic!("the real outer snapshot fault must reach its caller"),
-        };
-        assert!(
-            matches!(&failed.error, super::OpenMlsProjectionError::Snapshot(detail)
-            if detail.contains("candidate-survey-snapshot-fault"))
-        );
-        assert_eq!(
-            failed.replay_probe_count, expected_count,
-            "snapshot failure must retain the probes actually consumed before its stage"
-        );
-        assert_eq!(capture_native_fingerprint(&observer), native_before);
-        assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger);
-        assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
-        let mut expected_snapshots = before.2.clone();
-        if operation == "DELETE" {
-            // Rollback succeeded, but both explicit release and Drop cleanup
-            // meet the same persistent backend refusal. Own that exact residue.
-            expected_snapshots.push(guard_name.clone());
-            expected_snapshots.sort();
+
+    // On SQLite (`has_atomic_group_savepoints() == true`), candidate-branch
+    // surveys roll back via SQLite savepoints and must write zero rows to
+    // `cgka_group_snapshots`.
+    observer
+        .execute_batch(
+            "CREATE TRIGGER fail_survey_snapshot_insert BEFORE INSERT ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected-survey-snapshot-insert'); END;
+             CREATE TRIGGER fail_survey_snapshot_update BEFORE UPDATE ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected-survey-snapshot-update'); END;
+             CREATE TRIGGER fail_survey_snapshot_delete BEFORE DELETE ON cgka_group_snapshots
+             BEGIN SELECT RAISE(ABORT, 'unexpected-survey-snapshot-delete'); END;",
+        )
+        .unwrap();
+    let zero_snapshot_survey = survey().expect("SQLite survey must not touch cgka_group_snapshots");
+    assert!(zero_snapshot_survey.contested);
+    assert_eq!(branch_ids(&zero_snapshot_survey), branch_ids(&healthy));
+    assert_eq!(
+        zero_snapshot_survey.replay_probe_count,
+        healthy.replay_probe_count
+    );
+    assert_eq!(capture_native_fingerprint(&observer), native_before);
+    assert!(replay_state(&storage, &group_id) == before);
+
+    // An anchor-rewind failure inside the savepoint must surface as a snapshot
+    // error, preserve exact live state and work rows, and leave recovery clean.
+    storage.fail_snapshot_restores_for_test(Some(std::sync::Arc::new(|_, name, _| {
+        if name.starts_with("openmls-retained-anchor-") {
+            return Err(cgka_traits::storage::StorageError::Busy(
+                "candidate-survey-anchor-fault".into(),
+            ));
         }
-        let actual = replay_state(&storage, &group_id);
-        assert_eq!(actual.0, before.0);
-        assert_eq!(actual.1, before.1);
-        assert_eq!(actual.2, expected_snapshots);
-        observer
-            .execute_batch("DROP TRIGGER fail_survey_snapshot")
+        Ok(())
+    })));
+    let failed = match survey() {
+        Err(failure) => failure,
+        Ok(_) => panic!("anchor rewind fault must reach its caller"),
+    };
+    storage.fail_snapshot_restores_for_test(None);
+    assert!(
+        matches!(&failed.error, super::OpenMlsProjectionError::Snapshot(detail)
+        if detail.contains("candidate-survey-anchor-fault"))
+    );
+    assert_eq!(failed.replay_probe_count, 0);
+    assert_eq!(capture_native_fingerprint(&observer), native_before);
+    assert!(storage.list_messages(&group_id, EpochId(0)).unwrap() == ledger);
+    assert!(storage.list_queued_outbound_intents(&group_id).unwrap() == queued);
+    assert!(replay_state(&storage, &group_id) == before);
+
+    let recovered = survey().unwrap();
+    assert!(recovered.contested);
+    assert_eq!(branch_ids(&recovered), branch_ids(&healthy));
+    assert_eq!(recovered.replay_probe_count, healthy.replay_probe_count);
+    assert!(replay_state(&storage, &group_id) == before);
+    assert_eq!(
+        storage.group_replay_state_fingerprint(&group_id).unwrap(),
+        fingerprint
+    );
+}
+
+#[test]
+fn candidate_probe_drops_forbidden_safe_aad_proposal_without_blocking_honest_commit() {
+    use openmls::component::ComponentData;
+    use openmls::framing::SafeAadItem;
+    use openmls::messages::proposals::AppDataUpdateOperation;
+    use openmls::prelude::LeafNodeParameters;
+    use std::collections::BTreeSet;
+
+    let (mut alice, alice_storage) = build_client(b"safe-aad-replay-alice");
+    let (mut bob, bob_storage) = build_client(b"safe-aad-replay-bob");
+    let group_id = group_with(&mut alice, &mut [&mut bob]);
+
+    let alice_crypto = new_crypto();
+    let alice_provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+        &alice_crypto,
+        alice_storage.mls_storage(),
+    );
+    let alice_binding = alice_storage
+        .account_device_signer(&alice.self_id())
+        .unwrap()
+        .unwrap();
+    let alice_signer = SignatureKeyPair::read(
+        alice_storage.mls_storage(),
+        &alice_binding.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
+    let mut alice_mls = MlsGroup::load(alice_provider.storage(), &mls_gid)
+        .unwrap()
+        .unwrap();
+
+    // Advance both parties one epoch with SAFE_AAD_COMPONENT_ID active in GroupContext
+    // so OpenMLS attaches parsed Safe AAD items to processed messages.
+    let (_prop, _) = alice_mls
+        .propose_app_data_update(
+            &alice_provider,
+            &alice_signer,
+            cgka_traits::app_components::SAFE_AAD_COMPONENT_ID,
+            AppDataUpdateOperation::Update(
+                cgka_traits::app_components::encode_components_list(&BTreeSet::new()).into(),
+            ),
+        )
+        .unwrap();
+    let mut builder = alice_mls
+        .commit_builder()
+        .consume_proposal_store(true)
+        .load_psks(
+            <EngineOpenMlsProvider<'_, SqliteAccountStorage> as openmls_traits::OpenMlsProvider>::storage(
+                &alice_provider,
+            ),
+        )
+        .unwrap();
+    let mut updater = builder.app_data_dictionary_updater();
+    updater.set(ComponentData::from_parts(
+        cgka_traits::app_components::SAFE_AAD_COMPONENT_ID,
+        cgka_traits::app_components::encode_components_list(&BTreeSet::new()).into(),
+    ));
+    let app_data_changes = updater.changes();
+    builder.with_app_data_dictionary_updates(app_data_changes);
+    let (enable_commit, _, _) = builder
+        .build(
+            <EngineOpenMlsProvider<'_, SqliteAccountStorage> as openmls_traits::OpenMlsProvider>::crypto(
+                &alice_provider,
+            ),
+            &alice_signer,
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&alice_provider)
+        .unwrap()
+        .into_messages();
+    alice_mls.merge_pending_commit(&alice_provider).unwrap();
+    assert!(alice_mls.extensions().iter().any(|ext| matches!(
+        ext,
+        openmls::extensions::Extension::AppDataDictionary(dict)
+            if dict.dictionary().get(&cgka_traits::app_components::SAFE_AAD_COMPONENT_ID).is_some()
+    )));
+
+    let bob_crypto = new_crypto();
+    let bob_provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&bob_crypto, bob_storage.mls_storage());
+    let mut bob_mls = MlsGroup::load(bob_provider.storage(), &mls_gid)
+        .unwrap()
+        .unwrap();
+    let commit_in =
+        MlsMessageIn::tls_deserialize_exact(enable_commit.tls_serialize_detached().unwrap())
+            .unwrap()
+            .try_into_protocol_message()
             .unwrap();
-        if operation == "DELETE" {
-            storage
-                .release_group_snapshot(&group_id, &guard_name)
-                .unwrap();
+    let processed = bob_mls.process_message(&bob_provider, commit_in).unwrap();
+    let resolved = match processed.content() {
+        ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) => {
+            let updates: Vec<_> = unresolved.app_data_update_proposals().cloned().collect();
+            let mut updater = bob_mls.app_data_dictionary_updater();
+            for proposal in updates {
+                match proposal.operation() {
+                    openmls::messages::proposals::AppDataUpdateOperation::Update(data) => {
+                        updater.set(openmls::component::ComponentData::from_parts(
+                            proposal.component_id(),
+                            data.clone(),
+                        ));
+                    }
+                    openmls::messages::proposals::AppDataUpdateOperation::Remove => {
+                        updater.remove(&proposal.component_id());
+                    }
+                }
+            }
+            bob_mls
+                .resolve_app_data_commit(&bob_provider, processed, updater.changes())
+                .unwrap()
         }
-        let recovered = survey().unwrap();
-        assert!(recovered.contested);
-        assert_eq!(branch_ids(&recovered), branch_ids(&healthy));
-        assert_eq!(recovered.replay_probe_count, healthy.replay_probe_count);
-        assert!(replay_state(&storage, &group_id) == before);
-        assert_eq!(
-            storage.group_replay_state_fingerprint(&group_id).unwrap(),
-            fingerprint
+        _ => processed,
+    };
+    let ProcessedMessageContent::StagedCommitMessage(staged) = resolved.into_content() else {
+        panic!("expected staged commit enabling Safe AAD");
+    };
+    bob_mls.merge_staged_commit(&bob_provider, *staged).unwrap();
+    let base_epoch = bob_mls.epoch().as_u64();
+    drop(bob_mls);
+
+    // 1. Author a proposal carrying forbidden NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID in Safe AAD.
+    alice_mls
+        .set_safe_aad(vec![SafeAadItem::new(
+            cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID,
+            vec![0x01],
+        )])
+        .unwrap();
+    let (forbidden_prop, _) = alice_mls
+        .propose_self_update(
+            &alice_provider,
+            &alice_signer,
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    alice_mls
+        .clear_pending_proposals(alice_provider.storage())
+        .unwrap();
+    let forbidden_bytes = forbidden_prop.tls_serialize_detached().unwrap();
+    let forbidden_msg = transport_message(
+        &forbidden_bytes,
+        TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+    );
+    let forbidden_hex = hex::encode(forbidden_msg.id.as_slice());
+
+    // 2. Author an honest same-epoch commit that does not reference the forbidden proposal.
+    let honest_commit = alice_mls
+        .self_update(
+            &alice_provider,
+            &alice_signer,
+            LeafNodeParameters::default(),
+        )
+        .unwrap()
+        .into_messages()
+        .0;
+    let honest_bytes = honest_commit.tls_serialize_detached().unwrap();
+    let honest_msg = transport_message(
+        &honest_bytes,
+        TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+    );
+    let honest_digest = super::project_mls_message(&honest_msg.payload)
+        .unwrap()
+        .message_digest;
+
+    // Candidate probe drops the forbidden-AAD proposal individually while still materializing the commit.
+    let mut budget = super::ReplayBudget::for_pass(1, V1_MAX_REWIND_COMMITS);
+    let mut rejected_proposals = Vec::new();
+    let probe = super::probe_candidate_path(
+        &bob_storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        &group_id,
+        vec![honest_msg.clone()],
+        &[honest_digest],
+        &super::PendingReplayMessages::new(std::slice::from_ref(&forbidden_msg)).unwrap(),
+        &super::PrevalidatedOwnCommits::default(),
+        &mut budget,
+        ReplayProfilePolicy::default(),
+        &mut rejected_proposals,
+    )
+    .unwrap();
+    let super::CandidatePathProbeResult::Materialized(Some(candidate)) = probe else {
+        panic!(
+            "honest commit must still materialize alongside forbidden Safe AAD proposal: {probe:?}"
         );
-    }
+    };
+    assert_eq!(candidate.tip_epoch, base_epoch + 1);
+    assert!(
+        candidate
+            .observations
+            .contains(&super::OpenMlsReplayObservation::Ignored {
+                message_id: forbidden_hex.clone(),
+                kind: super::OpenMlsContentKind::Proposal,
+            })
+    );
+    assert!(rejected_proposals.iter().any(|drop| {
+        drop.message_id == forbidden_hex
+            && drop.kind == super::MessageKind::Proposal
+            && drop.rejection_category
+                == Some(cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding)
+    }));
+
+    // Direct replay without a candidate drop sink still fails closed.
+    let direct = super::replay_openmls_messages_prevalidated_output(
+        &bob_storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        &group_id,
+        std::slice::from_ref(&forbidden_msg),
+        &super::PrevalidatedOwnCommits::default(),
+        ReplayProfilePolicy::default(),
+    );
+    assert!(matches!(
+        direct,
+        Err(super::OpenMlsProjectionError::RejectedProposal {
+            ref message_id,
+            category: cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
+        }) if message_id == &forbidden_hex
+    ));
 }

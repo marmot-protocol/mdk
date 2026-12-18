@@ -55,6 +55,8 @@ Default connection settings are privacy/durability oriented:
 
 - raw SQLCipher key provided by the caller
 - `journal_mode=WAL`
+- `wal_autocheckpoint=1000` (4 KiB pages: ~3.93 MiB per checkpoint cycle)
+- `journal_size_limit=4194304` (4 MiB; trims post-burst WAL spikes on the next WAL reset commit without truncating steady-state cycles)
 - `synchronous=FULL`
 - `busy_timeout=5000`
 - `foreign_keys=ON`
@@ -94,7 +96,7 @@ Rollbacks may also advance it; repeating an unchanged policy or mute value does 
 revision while holding SQLite's write lock, before commit. Pair it with `connection_serial()` when caching across
 opens. It is not persisted; writes through unwrapped connections or other processes are not observed.
 
-The shared store is unencrypted and owner-only, with WAL, `synchronous=NORMAL`, a 5-second busy timeout, foreign keys
+The shared store is unencrypted and owner-only, with WAL (`wal_autocheckpoint=250`, `journal_size_limit=1048576` — 1 MiB), `synchronous=NORMAL`, a 5-second busy timeout, foreign keys
 ON, `trusted_schema=OFF`, `temp_store=MEMORY`, and terminal close. See the
 [app storage boundaries](../../docs/marmot-architecture/further-context/app-sqlite-storage-boundaries.md).
 
@@ -336,6 +338,17 @@ A sibling's read position (small state, mdk#2628 item 4.3) advances the read mar
 manual-unread reminder. It may name a message this device does not hold yet: unread counts compare canonical order
 keys, not ids. The position this device sends is the furthest delivered message, other than an edit, at or before its
 read marker, so a marker on a synthesized group system row or an undelivered send still has one.
+
+When non-device chats stitch across authenticated `ReInit` lineage edges (`app_group_reinit_continuity`, `[G1, ..., Gk]`
+oldest to head), `conversation_read_state` and `chat_list_unread_messages` live on the head conversation `Gk` and encode
+per-hop chronology in `last_read_order_class` and `timeline_order_class` as `hop_idx * 4 + base_class` (where
+`base_class` is `0..=3`, capped in `u8` at stride `REINIT_HOP_ORDER_CLASS_STRIDE = 4`). Timeline reads, window opening,
+edits, reactions, poll tallies/votes, moderation reports, cache rebuilds, and visible `app_messages` queries resolve across
+the full stitched chain while keeping raw replay per-group and stamping returned rows' `group_id_hex` to `Gk` (preserving
+each row's hop in `TimelineMessageRecord::lineage_hop_index` so `canonical_order_key()` retains hop-aware ordering).
+Timeline reconciliation (`synchronize_read_marker_tx`), timeline rebuilds, small-state read-position sync, lineage
+stitching, and prefix wipe/forget detachment preserve this shifted order-class invariant so pre-upgrade and post-upgrade
+reads stay strictly ordered.
 
 Selected composer reads and revision-checked mutations share the encrypted draft tables; migration 0073 tracks legacy
 writes too, and queued/fanout acceptance clears only its submitted revision atomically. See the

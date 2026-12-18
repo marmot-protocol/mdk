@@ -6,13 +6,15 @@
 //!   not deleted, valid, current profile, fresh. Nothing else raises a prompt,
 //!   and a `client` tag only labels one. A check that reached no relay proves
 //!   nothing.
-//! - **When.** At open, every six hours, on a live KeyPackage of this account
+//! - **When.** After a randomized 5–45 s startup delay when opened, then every
+//!   six hours plus 0–30 min jitter, on a live KeyPackage of this account
 //!   from the directory subscription or a Welcome delivery naming another
 //!   KeyPackage of this account (nudges only: the check's read is the
 //!   evidence), and when the host asks. A KeyPackage is addressable, so one
 //!   a Welcome names is still served only as its slot's newest publication,
 //!   which the check reads. A nudge before the first check counts for
-//!   nothing: the first check comes anyway and takes the baseline.
+//!   nothing: the first check comes after its startup delay and takes the
+//!   baseline.
 //! - **Before or after this device.** This device's first check takes a
 //!   baseline: every slot its read returns, whether or not the slot counts
 //!   then, is a device that was here first ("do you still have it?"). Every
@@ -79,9 +81,10 @@
 //! Everything here runs only while device groups are on.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use cgka_traits::app_components::{
@@ -95,7 +98,10 @@ use cgka_traits::{
 };
 use marmot_session::{ForeignSlotOutcome, ForeignSlotPublication};
 use nostr_directory::{AccountKeyPackageSlots, Directory, OwnSlotRead, SlotKeyPackage};
-use storage_sqlite::{ObservedSignIn, SignInAnswer, SignInCheck, SignInRecord, SqliteAppStorage};
+use storage_sqlite::{
+    ObservedSignIn, PqKeyHash, SignInAnswer, SignInCheck, SignInPqKey, SignInRecord,
+    SqliteAppStorage,
+};
 
 use super::device_group::device_slot;
 use super::{AppClient, LaneStep};
@@ -104,13 +110,23 @@ use transport_nostr::MarmotRelayPlane;
 
 /// How often a running device reads its account's slots.
 const SIGN_IN_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Randomized jitter added on top of [`SIGN_IN_CHECK_INTERVAL`].
+const SIGN_IN_CHECK_JITTER_MAX: Duration = Duration::from_secs(30 * 60);
 /// How soon a check that failed runs again.
 const SIGN_IN_CHECK_RETRY: Duration = Duration::from_secs(10 * 60);
+/// Randomized jitter added on top of [`SIGN_IN_CHECK_RETRY`].
+const SIGN_IN_CHECK_RETRY_JITTER_MAX: Duration = Duration::from_secs(2 * 60);
 /// The least time between two checks a live KeyPackage asked for.
 const SIGN_IN_NUDGE_INTERVAL: Duration = Duration::from_secs(60);
 /// How soon a check runs again when some relay did not finish reading this
 /// device's own slot.
 const OWN_SLOT_READ_RETRY: Duration = Duration::from_secs(60 * 60);
+/// Randomized jitter added on top of [`OWN_SLOT_READ_RETRY`].
+const OWN_SLOT_READ_RETRY_JITTER_MAX: Duration = Duration::from_secs(10 * 60);
+/// Randomized delay before the first sign-in / own-slot read after opening an
+/// account, breaking exact 0 ms startup beacons while staying under a minute.
+pub(crate) const SIGN_IN_STARTUP_JITTER_MIN: Duration = Duration::from_secs(5);
+pub(crate) const SIGN_IN_STARTUP_JITTER_MAX: Duration = Duration::from_secs(45);
 
 /// A sign-in this device does not recognize, as the host lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +157,13 @@ pub struct UnrecognizedSignIn {
     /// not authenticate the currently publishing key or prove permanent loss.
     /// False means no affirmative local context, not that it was never linked.
     pub previously_linked_here: bool,
+    /// Its newest KeyPackage carries another post-quantum key than the
+    /// account's, or none (mdk#4241): contacts who pinned the account's key
+    /// see a key change, hold its invites and leave it out of theirs. Linking
+    /// it from this device hands it the account's key. Set only while this
+    /// device holds that key in a post-quantum device group, so linking
+    /// would fix it, and never once another device linked or rejected it.
+    pub other_pq_key: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,7 +195,6 @@ pub enum SignInResponse {
 
 /// How a check classified one slot. Only [`SlotOutcome::Unrecognized`]
 /// reaches the host; Scene 8's warning (3.7) reads the others.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SlotOutcome {
     /// This device's slot, holding a KeyPackage it made.
@@ -189,7 +211,6 @@ pub(crate) enum SlotOutcome {
 }
 
 /// What one check found: each slot's outcome, by slot.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SignInCheckReport {
     pub(crate) slots: BTreeMap<String, SlotOutcome>,
@@ -206,7 +227,9 @@ pub(crate) struct SignInCheckReport {
 }
 
 /// When an account's devices next check for sign-ins. Ephemeral: a new
-/// client checks on its first maintenance pass.
+/// client defers its initial read by `[5 s, 45 s]` when jitter is enabled
+/// (or runs immediately otherwise) and records trusted roster removals on its
+/// first maintenance pass before session maintenance can expire them.
 #[derive(Debug, Default)]
 pub(crate) struct SignInSchedule {
     due: Option<Instant>,
@@ -223,14 +246,34 @@ pub(crate) struct SignInSchedule {
     /// as it did while the read held the worker: the read may have started
     /// before what nudged it.
     reading: bool,
+    /// Whether this client has already persisted `removed` roster slots from
+    /// its trusted device group on startup, before session maintenance can
+    /// expire them while the initial network slot read is jitter-deferred.
+    removals_recorded: bool,
 }
 
 impl SignInSchedule {
+    /// Initial schedule when an account client opens: randomized `[5 s, 45 s]`
+    /// startup delay when `jitter_enabled` is true, or immediate otherwise.
+    pub(crate) fn new_startup(jitter_enabled: bool) -> Self {
+        if !jitter_enabled {
+            return Self::default();
+        }
+        let min_ms = u64::try_from(SIGN_IN_STARTUP_JITTER_MIN.as_millis()).unwrap_or(0);
+        let max_ms = u64::try_from(SIGN_IN_STARTUP_JITTER_MAX.as_millis()).unwrap_or(min_ms);
+        let delay_ms =
+            cgka_traits::EntropySource::sample_inclusive(&cgka_traits::OsEntropy, min_ms, max_ms);
+        Self {
+            due: Some(Instant::now() + Duration::from_millis(delay_ms)),
+            ..Self::default()
+        }
+    }
+
     /// When the next check comes due, in unix seconds as of `now_unix` and
     /// `now`, brought forward a minute after the last when `nudged`
-    /// (mdk#3265). `Some(0)` before the first check. `None` while the
-    /// worker's read is requested or in flight: its settling re-reads what
-    /// maintenance owes.
+    /// (mdk#3265). `Some(0)` before the first check when unjittered. `None`
+    /// while the worker's read is requested or in flight: its settling
+    /// re-reads what maintenance owes.
     pub(crate) fn next_due_unix(&self, nudged: bool, now: Instant, now_unix: u64) -> Option<u64> {
         if self.requested || self.reading {
             return None;
@@ -238,8 +281,9 @@ impl SignInSchedule {
         let Some(mut due) = self.due else {
             return Some(0);
         };
-        if nudged {
-            due = due.min(self.last.map_or(now, |last| last + SIGN_IN_NUDGE_INTERVAL));
+        // A nudge before the first check does not pull the startup jitter back to 0 ms.
+        if nudged && let Some(last) = self.last {
+            due = due.min(last + SIGN_IN_NUDGE_INTERVAL);
         }
         let ahead = due.saturating_duration_since(now);
         Some(now_unix.saturating_add(ahead.as_secs() + u64::from(ahead.subsec_nanos() > 0)))
@@ -319,29 +363,25 @@ pub(crate) struct OwnKeyPackages {
 }
 
 impl AppClient {
-    /// Check for sign-ins when one is due: at the first maintenance pass, six
-    /// hours after the last, and within a minute of a live KeyPackage of this
-    /// account. Then commit any rejection the roster still lacks.
+    /// Check for sign-ins when one is due: after the randomized 5–45 s startup
+    /// window, every six hours (+0–30 min jitter) after the last, and within a
+    /// minute of a live KeyPackage of this account once the baseline has run.
+    /// Records trusted roster removals locally before session maintenance can
+    /// drop expired entries even while the startup network read is deferred.
+    /// Then commit any rejection the roster still lacks.
     pub(crate) async fn drive_sign_ins(&mut self) {
         if !self.app.device_groups_enabled() || self.runtime.maintenance_is_paused() {
             return;
         }
-        let now = Instant::now();
-        let account_id_hex = hex::encode(self.runtime.self_id().as_slice());
-        if !self.sign_in_schedule.reading && self.app.inner.sign_in_nudges.take(&account_id_hex) {
-            let schedule = &mut self.sign_in_schedule;
-            let earliest = schedule
-                .last
-                .map_or(now, |last| last + SIGN_IN_NUDGE_INTERVAL);
-            schedule.due = Some(schedule.due.map_or(earliest, |due| due.min(earliest)));
-        }
-        if self.sign_in_schedule.due.is_none_or(|due| now >= due) {
-            if self.sign_in_schedule.detached {
-                // The worker reads beside the writer and runs the rest of
-                // the check, the schedule's included, once the read returns.
-                // Its read begins after this pass, whose session maintenance
-                // can drop an expired `removed` record: record them now.
-                if let Err(error) = self.record_trusted_sign_in_removals() {
+        // Record any `removed` roster entries before this pass's session
+        // maintenance can expire them (e.g. after upgrading from pre-0211),
+        // even while startup jitter defers the network slot read. Runs once
+        // per opened client against the trusted roster so settled passes take
+        // no SQLite writer.
+        if !self.sign_in_schedule.removals_recorded {
+            match self.record_trusted_sign_in_removals() {
+                Ok(recorded) => self.sign_in_schedule.removals_recorded = recorded,
+                Err(error) => {
                     tracing::warn!(
                         target: "marmot_app::client::sign_ins",
                         method = "drive_sign_ins",
@@ -349,6 +389,26 @@ impl AppClient {
                         "could not record removed devices' slots; the check retries"
                     );
                 }
+            }
+        }
+        let now = Instant::now();
+        let account_id_hex = hex::encode(self.runtime.self_id().as_slice());
+        if !self.sign_in_schedule.reading && self.app.inner.sign_in_nudges.take(&account_id_hex) {
+            // A nudge before the first check counts for nothing: keep the
+            // startup jitter window intact until the baseline read runs.
+            if let Some(last) = self.sign_in_schedule.last {
+                let earliest = last + SIGN_IN_NUDGE_INTERVAL;
+                self.sign_in_schedule.due = Some(
+                    self.sign_in_schedule
+                        .due
+                        .map_or(earliest, |due| due.min(earliest)),
+                );
+            }
+        }
+        if self.sign_in_schedule.due.is_none_or(|due| now >= due) {
+            if self.sign_in_schedule.detached {
+                // The worker reads beside the writer and runs the rest of
+                // the check, the schedule's included, once the read returns.
                 self.sign_in_schedule.requested = true;
             } else {
                 let report = self.check_sign_ins().await;
@@ -396,18 +456,22 @@ impl AppClient {
         if !self.app.device_groups_enabled() {
             return Ok(None);
         }
-        self.record_trusted_sign_in_removals()?;
+        if self.record_trusted_sign_in_removals()? {
+            self.sign_in_schedule.removals_recorded = true;
+        }
         self.start_sign_in_slot_read()
     }
 
     /// Record the removed slots of the trusted roster, if this device trusts
-    /// a device group ([`Self::record_sign_in_removals`]).
-    fn record_trusted_sign_in_removals(&mut self) -> Result<(), AppError> {
-        if let Some((_, roster)) = self.trusted_device_roster()? {
-            let storage = self.app.account_storage(&self.state.label)?.app_storage();
-            self.record_sign_in_removals(&storage, &roster)?;
-        }
-        Ok(())
+    /// a device group ([`Self::record_sign_in_removals`]). Returns `true` when
+    /// a trusted roster was observed and recorded.
+    fn record_trusted_sign_in_removals(&mut self) -> Result<bool, AppError> {
+        let Some((_, roster)) = self.trusted_device_roster()? else {
+            return Ok(false);
+        };
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        self.record_sign_in_removals(&storage, &roster)?;
+        Ok(true)
     }
 
     /// The look before a slot read: this device's own KeyPackages, and the
@@ -691,6 +755,16 @@ impl AppClient {
 
         let mut effective_present_slots = read.current_slots.clone();
         let mut effective_returned_slots = read.returned_slots.clone();
+        // This device's own slots are never a device that was here before it:
+        // a fresh device publishes every suite's KeyPackage before its first
+        // check, and a later foreign publication in one of them is a new
+        // sign-in.
+        if let Some(slot) = own.slot.as_deref() {
+            effective_returned_slots.remove(slot);
+        }
+        for state in own.secondary.values() {
+            effective_returned_slots.remove(state.slot.as_str());
+        }
         let mut unrecognized = Vec::new();
         let mut paired_secondary_slots = Vec::new();
 
@@ -727,11 +801,13 @@ impl AppClient {
                 continue;
             }
             if sec_kp.fresh {
+                let pq_key_hash = pq_key_hash(&sec_kp.fetched);
                 unrecognized.push(ObservedSignIn {
                     slot_id_hex: sec_slot_hex.clone(),
                     client: sec_kp.client.unwrap_or_default(),
                     published_at: sec_kp.fetched.created_at,
                     key_package_event_id_hex: sec_kp.fetched.key_package_event_id,
+                    pq_key_hash,
                     key_package_ref_hex: sec_kp.fetched.key_package_ref_hex,
                     ciphersuite: cs,
                 });
@@ -741,6 +817,7 @@ impl AppClient {
         for primary in primaries {
             if primary.kp.fresh || primary.paired_fresh {
                 let fetched = primary.kp.fetched;
+                let pq_key_hash = pq_key_hash(&fetched);
                 let slot_hex = fetched.key_package_id;
                 unrecognized.push(ObservedSignIn {
                     slot_id_hex: slot_hex.clone(),
@@ -751,6 +828,7 @@ impl AppClient {
                         .unwrap_or_default(),
                     published_at: fetched.created_at.max(primary.paired_max_created_at),
                     key_package_event_id_hex: fetched.key_package_event_id,
+                    pq_key_hash,
                     key_package_ref_hex: fetched.key_package_ref_hex,
                     ciphersuite: primary.kp.ciphersuite,
                 });
@@ -760,12 +838,14 @@ impl AppClient {
         for slot_kp in non_canonical_unrecognized {
             if slot_kp.fresh {
                 let fetched = slot_kp.fetched;
+                let pq_key_hash = pq_key_hash(&fetched);
                 let slot_hex = fetched.key_package_id;
                 unrecognized.push(ObservedSignIn {
                     slot_id_hex: slot_hex.clone(),
                     client: slot_kp.client.unwrap_or_default(),
                     published_at: fetched.created_at,
                     key_package_event_id_hex: fetched.key_package_event_id,
+                    pq_key_hash,
                     key_package_ref_hex: fetched.key_package_ref_hex,
                     ciphersuite: slot_kp.ciphersuite,
                 });
@@ -970,8 +1050,9 @@ impl AppClient {
         let now = Instant::now();
         let report = self.check_sign_ins().await?;
         if !self.runtime.maintenance_is_paused() {
+            let next = self.next_sign_in_check_after(&report);
             self.sign_in_schedule.last = Some(now);
-            self.sign_in_schedule.due = Some(now + next_check_after(&report));
+            self.sign_in_schedule.due = Some(now + next);
         }
         self.unrecognized_sign_ins()
     }
@@ -998,6 +1079,32 @@ impl AppClient {
         self.app.device_groups_enabled() && !self.runtime.maintenance_is_paused()
     }
 
+    fn jittered_sign_in_delay(&self, base: Duration, max_jitter: Duration) -> Duration {
+        if max_jitter.is_zero()
+            || self
+                .runtime
+                .maintenance_timing()
+                .contention_jitter_max
+                .is_zero()
+        {
+            return base;
+        }
+        let max_ms = u64::try_from(max_jitter.as_millis()).unwrap_or(u64::MAX);
+        let jitter_ms =
+            cgka_traits::EntropySource::sample_inclusive(&cgka_traits::OsEntropy, 0, max_ms);
+        base.saturating_add(Duration::from_millis(jitter_ms))
+    }
+
+    fn next_sign_in_check_after(&self, report: &SignInCheckReport) -> Duration {
+        let base = next_check_after(report);
+        let max_jitter = if report.own_slot_complete {
+            SIGN_IN_CHECK_JITTER_MAX
+        } else {
+            OWN_SLOT_READ_RETRY_JITTER_MAX
+        };
+        self.jittered_sign_in_delay(base, max_jitter)
+    }
+
     /// The scheduled check's tail: restart the schedule from the check, as
     /// [`Self::drive_sign_ins`] does.
     pub(crate) fn scheduled_sign_in_check_ended(
@@ -1006,7 +1113,7 @@ impl AppClient {
         report: Result<&SignInCheckReport, &AppError>,
     ) {
         let next = match report {
-            Ok(report) => next_check_after(report),
+            Ok(report) => self.next_sign_in_check_after(report),
             Err(error) => {
                 tracing::warn!(
                     target: "marmot_app::client::sign_ins",
@@ -1014,7 +1121,7 @@ impl AppClient {
                     error_kind = error.privacy_safe_kind(),
                     "could not check the account's key packages for new sign-ins; retrying later"
                 );
-                SIGN_IN_CHECK_RETRY
+                self.jittered_sign_in_delay(SIGN_IN_CHECK_RETRY, SIGN_IN_CHECK_RETRY_JITTER_MAX)
             }
         };
         self.sign_in_schedule.last = Some(started);
@@ -1031,8 +1138,9 @@ impl AppClient {
     ) -> Result<Vec<UnrecognizedSignIn>, AppError> {
         let report = report?;
         if !self.runtime.maintenance_is_paused() {
+            let next = self.next_sign_in_check_after(&report);
             self.sign_in_schedule.last = Some(started);
-            self.sign_in_schedule.due = Some(started + next_check_after(&report));
+            self.sign_in_schedule.due = Some(started + next);
         }
         self.unrecognized_sign_ins()
     }
@@ -1114,6 +1222,17 @@ impl AppClient {
             .map_or_else(BTreeSet::new, |(group, roster)| {
                 self.previously_linked_sign_in_slots(&storage, group, roster, &records)
             });
+        // The flag is advice: a device group this device cannot read yet
+        // leaves it off rather than failing the list.
+        let account_pq_key = self.account_pq_key_to_hand_over().unwrap_or_else(|error| {
+            tracing::debug!(
+                target: "marmot_app::client::sign_ins",
+                method = "unrecognized_sign_ins",
+                error_kind = error.privacy_safe_kind(),
+                "could not read the account's post-quantum key"
+            );
+            None
+        });
         Ok(records
             .into_iter()
             .filter_map(|record| {
@@ -1122,6 +1241,18 @@ impl AppClient {
                 }
                 let state = listed_state(&record, roster, own_slot.as_deref())?;
                 let previously_linked_here = prior.contains(&record.slot_id_hex);
+                // Another device's answer ends what this one recorded: a
+                // check no longer refreshes a slot the roster holds.
+                let unanswered = matches!(
+                    state,
+                    UnrecognizedSignInState::Prompt | UnrecognizedSignInState::NotNow
+                );
+                let other_pq_key = unanswered
+                    && account_pq_key.is_some_and(|account| match record.pq_key {
+                        SignInPqKey::NotRecorded => false,
+                        SignInPqKey::Absent => true,
+                        SignInPqKey::Key(key) => key != account,
+                    });
                 Some(UnrecognizedSignIn {
                     slot_id_hex: record.slot_id_hex,
                     client: record.client,
@@ -1131,6 +1262,7 @@ impl AppClient {
                     signed_in: record.signed_in,
                     state,
                     previously_linked_here,
+                    other_pq_key,
                 })
             })
             .collect())
@@ -1687,6 +1819,12 @@ fn matching_publication_targets<'a>(
         .collect()
 }
 
+/// The `0x8011` key of a KeyPackage the directory validated, if it carries one.
+fn pq_key_hash(fetched: &nostr_directory::FetchedKeyPackage) -> Option<PqKeyHash> {
+    let metadata = marmot_session::key_package_metadata(&fetched.key_package).ok()?;
+    super::peer_pq_keys::key_hash(metadata.pq_pubkey.as_deref())
+}
+
 /// The roster's name for `slot_hex`: only a `d` of 32 bytes in lowercase
 /// hex, so no other spelling of a device's slot passes for it.
 fn roster_slot(slot_hex: &str) -> Option<DeviceSlotId> {
@@ -1978,6 +2116,7 @@ mod tests {
             answered_at: (answer != SignInAnswer::Unanswered).then_some(3),
             roster_pending: answer == SignInAnswer::Rejected,
             ciphersuite: cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            pq_key: storage_sqlite::SignInPqKey::NotRecorded,
         }
     }
 

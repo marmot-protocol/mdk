@@ -161,8 +161,8 @@ impl Marmot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_relay_builder::builder::{PolicyResult, QueryPolicy};
-    use nostr_relay_builder::{LocalRelay, RelayBuilder};
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
     use std::future::Future;
     use std::net::SocketAddr;
     use std::pin::Pin;
@@ -178,9 +178,9 @@ mod tests {
     impl QueryPolicy for HeldPointer {
         fn admit_query<'a>(
             &'a self,
-            query: &'a nostr_relay_builder::prelude::Filter,
+            query: &'a mut nostr::prelude::Filter,
             _: &'a SocketAddr,
-        ) -> Pin<Box<dyn Future<Output = PolicyResult> + Send + 'a>> {
+        ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
             Box::pin(async move {
                 if query
                     .kinds
@@ -190,7 +190,7 @@ mod tests {
                     self.entered.notify_one();
                     self.release.notified().await;
                 }
-                PolicyResult::Accept
+                QueryPolicyResult::Accept
             })
         }
     }
@@ -232,7 +232,7 @@ mod tests {
         }
 
         let policy = HeldPointer::default();
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(policy.clone()));
+        let relay = LocalRelay::builder().query_policy(policy.clone()).build();
         relay.run().await.unwrap();
         let root = tempfile::tempdir().unwrap();
         marmot_account::AccountHome::open(root.path())
@@ -276,7 +276,7 @@ mod tests {
             Err(MarmotKitError::InvalidHex { ref details }) if details == "invalid backup restore operation token")
         );
         let words = kit.begin_recovery_words("alice".into()).await.unwrap();
-        assert_eq!(words.words.len(), 12);
+        assert_eq!(words.words.len(), 24);
         assert_eq!(words.confirm_positions.len(), 2);
         let redaction_probe = RecoveryWordsFfi {
             words: vec!["<private-probe>".into(); words.words.len()],

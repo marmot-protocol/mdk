@@ -58,6 +58,71 @@ const EXAMPLE: &str = r#"
             [".config/nextest.toml", "1"], [".github/workflows/ci.yml", "1"], ["Justfile", "2"],
         ])
 
+    def test_rejects_white_noise_with_loopback_blob_without_deployment_override(self):
+        self.write("crates/example/src/lib.rs", """\
+#[cfg(test)]
+mod fixture;
+
+pub fn prod() {
+    let _ = MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true);
+}
+
+#[test]
+fn inline_test_ok() {
+    let _ = MarmotAppConfig::white_noise();
+    let _ = MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true);
+    let _ = MarmotAppConfig::white_noise()
+        .with_deployment(MarmotDeployment::neutral())
+        .with_allow_loopback_blob_endpoints(true);
+    let _ = MarmotAppConfig {
+        allow_loopback_blob_endpoints: true,
+        deployment: MarmotDeployment::neutral(),
+        ..MarmotAppConfig::white_noise()
+    };
+    let mut ok_mut = crate::MarmotAppConfig::white_noise();
+    ok_mut.allow_loopback_blob_endpoints = true;
+    ok_mut.deployment.new_group_media_endpoints = vec!["http://127.0.0.1:9".into()];
+    // allow-white-noise-loopback-blob: verifies White Noise default wiring
+    let _ = MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true);
+}
+""")
+        self.write("crates/example/src/fixture.rs", """\
+fn chain() {
+    let _ = crate::MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_allow_loopback_blob_endpoints(true);
+}
+
+fn bare_override() {
+    let _ = MarmotAppConfig::white_noise()
+        .with_deployment(crate::MarmotDeployment::white_noise())
+        .with_allow_loopback_blob_endpoints(true);
+}
+
+fn struct_update() {
+    let _ = MarmotAppConfig {
+        allow_loopback_blob_endpoints: true,
+        ..MarmotAppConfig::white_noise()
+    };
+}
+
+fn mut_binding() {
+    let mut cfg = crate::MarmotAppConfig::white_noise();
+    cfg.allow_loopback_blob_endpoints = true;
+}
+""")
+        errors = check(self.root)
+        self.assertEqual(
+            [error.split(":", 2)[:2] for error in errors],
+            [
+                ["crates/example/src/fixture.rs", "2"],
+                ["crates/example/src/fixture.rs", "8"],
+                ["crates/example/src/fixture.rs", "16"],
+                ["crates/example/src/fixture.rs", "21"],
+            ],
+            errors,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

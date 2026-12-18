@@ -58,6 +58,20 @@ operations; the screen never downloads them. Low-level timeline queries still
 provide their original raw fields and collections, including raw media JSON when
 a caller needs to inspect a rejected attachment beyond its typed rejection outcome.
 
+Each message's `references` carries `mentions_viewer` (Swift/Kotlin
+`mentionsViewer`). Use this flag instead of scanning rendered text or the
+bounded `references.mentions` display list to decide whether a message mentions
+the viewing account. It reuses MDK's shared mention classifier (protocol `p`
+tags and bounded inline mentions), stays accurate when the viewer falls outside
+the capped display list or tag-scan limit without adding an extra identity
+entry, and evaluates the original message body for edited rows so unread
+eligible rows agree with `read_state.unread_mention_count`.
+
+Regenerate native sources and use matching libraries when adopting this field:
+it changes the UniFFI `ConversationMessageReferencesFfi` record schema and the
+C `MarmotConversationMessageReferences` (and enclosing `MarmotConversationMessage`)
+layout.
+
 Each displayed `references.reactions.items` entry includes `viewer_reacted`
 (Swift/Kotlin `viewerReacted`). Use this flag to highlight the viewing account's
 active reaction for that emoji. It uses the complete active reactor list, not the

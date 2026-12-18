@@ -388,6 +388,10 @@ pub fn run_replay_one_bounded(
 pub fn write_worker_progress_file(path: &Path, started: u64, completed: u64) -> Result<(), String> {
     ensure_private_parent(path)?;
     let mut opts = OpenOptions::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "one 16-byte write per progress step, without fs_private::write_private's fsync; set_private_file_mode creates it 0600"
+    )]
     opts.write(true).create(true).truncate(true);
     set_private_file_mode(&mut opts);
     let mut file = opts
@@ -745,6 +749,10 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
     ensure_private_parent(&spec.result_path)?;
 
     let mut progress_opts = OpenOptions::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
+    )]
     progress_opts.write(true).create(true).truncate(true);
     set_private_file_mode(&mut progress_opts);
     let mut progress_file = progress_opts.open(&spec.progress_path).map_err(|err| {
@@ -786,6 +794,10 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
             Some(file) => file,
             None => {
                 let mut inflight_opts = OpenOptions::new();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the handle is rewritten in place; fs_private::set_private_file_mode creates it 0600"
+                )]
                 inflight_opts.write(true).create(true).truncate(true);
                 set_private_file_mode(&mut inflight_opts);
                 let opened = inflight_opts.open(&spec.inflight_path).map_err(|err| {
@@ -1393,6 +1405,7 @@ fn seam_tokens(target: TargetId) -> &'static [&'static [u8]] {
             b"\"kind\":445",
             b"\"kind\":1059",
             b"\"kind\":444",
+            b"\"kind\":442",
             b"\"kind\":1159",
             b"[\"h\",\"",
             b"[\"p\",\"",
@@ -1424,10 +1437,188 @@ fn seam_tokens(target: TargetId) -> &'static [&'static [u8]] {
             b"\"kind\":9",
             b"\"kind\":1111",
         ],
+        TargetId::MarmotMarkdown => &[
+            b"**",
+            b"__",
+            b"~~",
+            b"`",
+            b"\n```\n",
+            b"$$",
+            b"[",
+            b"](",
+            b"![",
+            b"]: ",
+            b"<",
+            b">",
+            b"\\",
+            b"\n> ",
+            b"\n- ",
+            b"\n1. ",
+            b"\n    ",
+            b"\n| a | b |\n|---|:-:|\n",
+            b"- [x] ",
+            b"\n<details>\n<summary>",
+            b"</summary>\n",
+            b"\n</details>\n",
+            b"<t:1700000000:R>",
+            b"&#x",
+            b"&amp;",
+            b"<https://a.example/",
+            b"www.",
+            b"mailto:",
+            b"javascript:",
+            b"nostr:",
+            b"note1",
+            b"ncryptsec1",
+            b"\xe2\x80\xae",
+            b"\xf0\x9f\xa6\xab",
+        ],
+        TargetId::ImageHeaders => &[
+            b"\x89PNG\r\n\x1a\n",
+            b"\x00\x00\x00\x0dIHDR",
+            b"acTL",
+            b"fcTL",
+            b"IDAT",
+            b"IEND",
+            b"GIF89a",
+            b"\x21\xf9\x04",
+            b"\x2c",
+            b"\x3b",
+            b"RIFF",
+            b"WEBPVP8X",
+            b"VP8 ",
+            b"VP8L",
+            b"ANIM",
+            b"ANMF",
+            b"\xff\xd8\xff",
+            b"\xff\xc0\x00\x11",
+            b"\xff\xc2",
+            b"\xff\xda",
+            b"\xff\xd9",
+            b"\xff\xff\xff\xff",
+            b"\x00\x00\x10\x00",
+        ],
+        TargetId::Nip19References => &[
+            b"nostr:",
+            b"note1",
+            b"nevent1",
+            b"naddr1",
+            b"nprofile1",
+            b"nrelay1",
+            b"ncryptsec1",
+            b"qqqqqqqq",
+            b"\x00\x20",
+            b"\x01\x13wss://relay.example",
+            b"\x02\x20",
+            b"\x03\x04\x00\x00\x75\x27",
+            b"\x00\xff",
+            b" \t\n",
+        ],
+        TargetId::AttachmentSniff => &[
+            b"PK\x03\x04",
+            b"PK\x01\x02",
+            b"PK\x05\x06",
+            b"AndroidManifest.xml",
+            b"Payload/A.app/",
+            b"\x00\x00\x00\x18ftyp",
+            b"heic",
+            b"M4A ",
+            b"qt  ",
+            b"isom",
+            b"moov",
+            b"OggS\x00",
+            b"OpusHead",
+            b"ID3\x04",
+            b"\xff\xf1",
+            b"\xff\xfb",
+            b"%PDF-",
+            b"\x7fELF",
+            b"MZ",
+            b"PE\x00\x00",
+            b"#!",
+            b"xar!",
+            b"koly",
+            b"\xef\xbb\xbf",
+            b".apk",
+            b".command",
+            b"\xe2\x80\xae",
+            b"\xff\xff\xff\xff",
+        ],
+        TargetId::PqWelcome => &[
+            b"\x64\x7a\x44\xc0",
+            b"\x01\x64\x7a",
+            b"\x00\x00\x00\x20",
+            b"\x00\x01",
+            b"\x01\x01",
+            b"\x40\x00",
+            b"\x80\x00\x00\x00",
+            b"\x00\x00\x00\x40",
+            b"blossom-v1",
+            b"https://blossom.example/",
+            b"\x00\x00\x00\x00\x00\x00\x00\x00",
+            b"\xff\xff\xff\xff",
+            b"\x0d\x01",
+        ],
+        TargetId::MarmotPairing => &[
+            b"\"v\":1",
+            b"\"v\":2",
+            b"\"session\":\"",
+            b"\"key_package_event\":\"",
+            b"\"key_package_ref\":\"",
+            b"\"commitment\":\"",
+            b"\"slot\":\"",
+            b"\"answer_slot\":\"",
+            b"\"key\":\"",
+            b"\"from\":\"new_device\"",
+            b"\"from\":\"existing_device\"",
+            b"\"device_group\":\"",
+            b"\"signature_key\":\"",
+            b"\"mac\":\"",
+            b"\"reason\":\"user\"",
+            b"\"reason\":\"timeout\"",
+            b"\"extra\":1",
+        ],
+        TargetId::AppComponents => &[
+            b"\x01\x00\x20",
+            b"\x00\x20",
+            b"\x09\x04",
+            b"\x08\x07",
+            b"\x40\x00",
+            b"\x40\x40",
+            b"\x60\x00",
+            b"\x60\x01",
+            b"\x80\x00\x00\x00",
+            b"\x00\x1f\xff\xff\xff\xff\xff\xff",
+            b"\x00\x20\x00\x00\x00\x00\x00\x00",
+            b"\"target_ciphersuite\":32",
+            b"\"request_id\":\"",
+        ],
+        TargetId::PqAppWire => &[
+            b"\"v\":\"marmot-push-v2\"",
+            b"\"tokens\":[",
+            b"\"removals\":[",
+            b"\"have\":[",
+            b"\"platform\":\"apns\"",
+            b"\"platform\":\"fcm\"",
+            b"\"relay_hint\":\"wss://relay.example\"",
+            b"\x64\x7a",
+            b"\"v\":1",
+            b"\"to\":\"",
+            b"\"seed\":\"",
+            b"\"from\":\"",
+            b"\"chat\":\"",
+            b"\"sealed\":\"",
+            b"\"bundle\":\"",
+            b"\"blossom\":[\"https://blossom.example/\"]",
+        ],
     }
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
     use crate::privacy::check_report_json;

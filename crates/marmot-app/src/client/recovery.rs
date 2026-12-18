@@ -14,17 +14,11 @@ pub(crate) struct AccountRecoveryOwner {
     pub(super) retained_spill: std::collections::HashMap<cgka_traits::MessageId, i64>,
     pub(super) native_cursor_target: Option<u64>,
     pub(super) native_receive_pending: bool,
-    replay_generation: Option<u64>,
+    replay_sync: ReplaySynchronization,
     /// The replay generation the last full synchronization saw, authorized or
     /// not. The adapter bumps its generation only when its replay sources
     /// change; native progress re-sends the same one (mdk#2923 telemetry).
     replay_observed_generation: Option<u64>,
-    replay_complete: bool,
-    /// The generation the last full synchronization finished while the
-    /// adapter was inactive (offline, or no relays). It never authorizes, but
-    /// a repeat pass on it, still inactive, has nothing new to record
-    /// (mdk#3238).
-    replay_inactive_generation: Option<u64>,
     /// The adapter's fence ticket at the last synchronization. It moves when
     /// a live count is admitted, which can be after its generation was
     /// synchronized (mdk#3333).
@@ -34,6 +28,13 @@ pub(crate) struct AccountRecoveryOwner {
     /// armed fence, so a `CursorPersistence::Frozen` wake-collection runner
     /// wakes to fetch only that held group.
     replay_fence_held_generation: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplaySynchronization {
+    Owed,
+    Inactive(u64),
+    Authorized(u64),
 }
 
 /// Wall-clock milliseconds, the precision recovery timestamps are stored at.
@@ -61,7 +62,7 @@ impl AccountRecoveryOwner {
     }
 
     pub(super) fn native_replay_authorizes(&self, generation: u64) -> bool {
-        self.replay_generation == Some(generation) && self.replay_complete
+        self.replay_sync == ReplaySynchronization::Authorized(generation)
     }
 
     /// Whether a full synchronization of `generation` would repeat the last
@@ -69,7 +70,7 @@ impl AccountRecoveryOwner {
     /// is still inactive. Activation re-runs it even without a new generation.
     fn native_replay_synchronized(&self, generation: u64, active: bool) -> bool {
         self.native_replay_authorizes(generation)
-            || (!active && self.replay_inactive_generation == Some(generation))
+            || (!active && self.replay_sync == ReplaySynchronization::Inactive(generation))
     }
 
     pub(crate) fn open() -> Self {
@@ -79,10 +80,8 @@ impl AccountRecoveryOwner {
             retained_spill: std::collections::HashMap::new(),
             native_cursor_target: None,
             native_receive_pending: false,
-            replay_generation: None,
+            replay_sync: ReplaySynchronization::Owed,
             replay_observed_generation: None,
-            replay_complete: false,
-            replay_inactive_generation: None,
             replay_fence_ticket: None,
             replay_fence_held_generation: None,
         }
@@ -90,7 +89,7 @@ impl AccountRecoveryOwner {
 
     #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) fn test_replay_complete(&self) -> bool {
-        self.replay_complete
+        matches!(self.replay_sync, ReplaySynchronization::Authorized(_))
     }
 }
 
@@ -104,10 +103,8 @@ impl AppClient {
         observation: transport_nostr_adapter::ReplayAdmissionStatus<'_>,
     ) -> Result<(), AppError> {
         let generation = observation.generation();
-        let changed_generation = self.recovery_owner.replay_generation != Some(generation);
-        self.recovery_owner.replay_generation = None;
-        self.recovery_owner.replay_complete = false;
-        self.recovery_owner.replay_inactive_generation = None;
+        let changed_generation = !self.recovery_owner.native_replay_authorizes(generation);
+        self.recovery_owner.replay_sync = ReplaySynchronization::Owed;
         let active = observation.active();
         let floor = unix_now_seconds()
             .saturating_sub(storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS);
@@ -161,9 +158,11 @@ impl AppClient {
         self.record_native_coverage(&app).await;
         // Permission means the input is placed or durably owed, never that a
         // full live EOSE proved complete history. A stale generation cannot seal.
-        self.recovery_owner.replay_generation = active.then_some(generation);
-        self.recovery_owner.replay_complete = active;
-        self.recovery_owner.replay_inactive_generation = (!active).then_some(generation);
+        self.recovery_owner.replay_sync = if active {
+            ReplaySynchronization::Authorized(generation)
+        } else {
+            ReplaySynchronization::Inactive(generation)
+        };
         Ok(())
     }
 
@@ -631,7 +630,7 @@ mod tests {
 
         let (retries, retry_successes) = spans(Op::ReplaySyncRetry);
         let changed = spans(Op::ReplaySyncSourcesChanged);
-        client.recovery_owner.replay_generation = Some(generation.wrapping_sub(1));
+        client.recovery_owner.replay_sync = ReplaySynchronization::Owed;
         client.synchronize_native_replay().await.unwrap();
         assert_eq!(
             spans(Op::ReplaySyncRetry),
@@ -733,7 +732,7 @@ mod tests {
 
         // A full pass on the first generation, which the adapter leaves for
         // the second while the pass is paused after its snapshot.
-        client.recovery_owner.replay_generation = Some(first.wrapping_sub(1));
+        client.recovery_owner.replay_sync = ReplaySynchronization::Owed;
         let (reached_tx, reached) = tokio::sync::oneshot::channel();
         let (release, release_rx) = tokio::sync::oneshot::channel();
         client.test_replay_sync_gate = Some((reached_tx, release_rx));
@@ -751,9 +750,22 @@ mod tests {
             Some(first)
         );
 
+        assert!(!client.recovery_owner.native_replay_authorizes(second));
+        assert_eq!(
+            client
+                .adapter
+                .seal_transport_cursor(Some(unix_now_seconds()), |status| {
+                    client
+                        .recovery_owner
+                        .native_replay_authorizes(status.generation())
+                }),
+            None,
+            "the stale pass cannot authorize a save on the replacement source"
+        );
         let before = changed();
         client.synchronize_native_replay().await.unwrap();
         assert_eq!(changed(), before + 1, "the second generation's first pass");
+        assert!(client.recovery_owner.native_replay_authorizes(second));
     }
 
     /// Neither an active sleeping `EpochGap` (driven by the recovery runner on
@@ -812,13 +824,13 @@ mod tests {
             .clear();
         assert!(!client.recovery_owed());
 
-        let saved_complete = client.recovery_owner.replay_complete;
-        client.recovery_owner.replay_complete = false;
+        let saved_sync = client.recovery_owner.replay_sync;
+        client.recovery_owner.replay_sync = ReplaySynchronization::Owed;
         assert!(
             client.recovery_owed(),
             "unsettled replay must keep recovery owed"
         );
-        client.recovery_owner.replay_complete = saved_complete;
+        client.recovery_owner.replay_sync = saved_sync;
         assert!(!client.recovery_owed());
 
         client.delivery_overflow_recovery_pending = true;

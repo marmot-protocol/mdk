@@ -87,6 +87,7 @@ fn message(group: &str, sender: &str) -> TimelineMessageRecord {
         history_import_provenance: None,
         agent_item: None,
         timeline_order_seq: 0,
+        lineage_hop_index: 0,
         agent_item_first_event_missing: false,
     }
 }
@@ -209,6 +210,13 @@ fn conversation_capabilities_follow_membership_and_lifecycle_without_profiles() 
             false,
             AppGroupLifecycleState::Disbanded,
             ConversationParticipation::Disbanded,
+        ),
+        (
+            SelfMembership::Member,
+            false,
+            false,
+            AppGroupLifecycleState::Reinitialized,
+            ConversationParticipation::Unavailable,
         ),
     ] {
         let a = ConversationAuthority {
@@ -791,4 +799,224 @@ fn custom_emoji_reaction_names_its_earliest_event() {
     let result = project(&app, &input, &page(vec![row]));
     let cat = &result.messages[0].reactions.items[0];
     assert_eq!(cat.reaction_message_id_hex.as_deref(), Some("first-cat"));
+}
+
+#[test]
+fn conversation_mentions_viewer_matches_shared_classifier_across_bounds_accounts_and_edits() {
+    use cgka_traits::MARMOT_APP_EVENT_KIND_POLL;
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_EDIT};
+
+    let (_dir, app, input) = setup();
+    let viewer = app.account_home().account("alice").unwrap().account_id_hex;
+    let viewer_npub = npub_for_account_id(&viewer).unwrap();
+    let peer = "bb".repeat(32);
+    let peer_npub = npub_for_account_id(&peer).unwrap();
+
+    // 1. Ordinary message, inline mention, tag-only mention, duplicate references.
+    let ordinary = message(&input.group_id_hex, &peer);
+    let mut inline = message(&input.group_id_hex, &peer);
+    inline.message_id_hex = "02".repeat(32);
+    inline.plaintext = format!("hello @{viewer_npub}");
+    let mut tag_only = message(&input.group_id_hex, &peer);
+    tag_only.message_id_hex = "03".repeat(32);
+    tag_only.plaintext = "plain text without handle".into();
+    tag_only.tags = vec![vec!["p".into(), viewer.to_uppercase()]];
+    let mut duplicate = message(&input.group_id_hex, &peer);
+    duplicate.message_id_hex = "04".repeat(32);
+    duplicate.plaintext = format!("@{viewer_npub} @{viewer_npub}");
+    duplicate.tags = vec![
+        vec!["p".into(), viewer.clone()],
+        vec!["p".into(), viewer_npub.clone()],
+    ];
+
+    // 2. Bounded reference overflow: inline (> MAX_CONVERSATION_MENTIONS) and p-tag (> MAX_CONVERSATION_TAG_SCAN).
+    let other_ids: Vec<_> = (100..100 + MAX_CONVERSATION_MENTIONS)
+        .map(|i| format!("{i:064x}"))
+        .collect();
+    let mut inline_overflow = message(&input.group_id_hex, &peer);
+    inline_overflow.message_id_hex = "05".repeat(32);
+    inline_overflow.plaintext = other_ids
+        .iter()
+        .chain(std::iter::once(&viewer))
+        .map(|id| format!("@{}", npub_for_account_id(id).unwrap()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut tag_overflow = message(&input.group_id_hex, &peer);
+    tag_overflow.message_id_hex = "06".repeat(32);
+    tag_overflow.plaintext = "plain overflow".into();
+    for i in 0..=MAX_CONVERSATION_TAG_SCAN {
+        tag_overflow
+            .tags
+            .push(vec!["p".into(), format!("{:064x}", 1000 + i)]);
+    }
+    tag_overflow.tags.push(vec!["p".into(), viewer.clone()]);
+
+    // 3. Thread message (kind 1111 with lowercase `e`), non-chat kind (poll), and deleted row.
+    let mut thread_mention = message(&input.group_id_hex, &peer);
+    thread_mention.message_id_hex = "07".repeat(32);
+    thread_mention.kind = cgka_traits::NIP22_COMMENT_KIND;
+    thread_mention.tags = vec![
+        vec!["e".into(), "01".repeat(32)],
+        vec!["p".into(), viewer.clone()],
+    ];
+    let mut poll_non_chat = message(&input.group_id_hex, &peer);
+    poll_non_chat.message_id_hex = "08".repeat(32);
+    poll_non_chat.kind = MARMOT_APP_EVENT_KIND_POLL;
+    poll_non_chat.tags = vec![vec!["p".into(), viewer.clone()]];
+    let mut deleted = message(&input.group_id_hex, &peer);
+    deleted.message_id_hex = "09".repeat(32);
+    deleted.deleted = true;
+    deleted.tags = vec![vec!["p".into(), viewer.clone()]];
+    deleted.plaintext = format!("@{viewer_npub}");
+    let mut other_mention = message(&input.group_id_hex, &peer);
+    other_mention.message_id_hex = "0a".repeat(32);
+    other_mention.plaintext = format!("hello @{peer_npub}");
+    other_mention.tags = vec![vec!["p".into(), peer.clone()]];
+
+    let rows = vec![
+        ordinary,
+        inline,
+        tag_only,
+        duplicate,
+        inline_overflow.clone(),
+        tag_overflow.clone(),
+        thread_mention,
+        poll_non_chat,
+        deleted,
+        other_mention,
+    ];
+    let result = project(&app, &input, &page(rows.clone()));
+    let flags: Vec<bool> = result.messages.iter().map(|m| m.mentions_viewer).collect();
+    assert_eq!(
+        flags,
+        vec![
+            false, true, true, true, true, true, true, false, false, false
+        ]
+    );
+    // Duplicate references stay deduplicated in display mentions.
+    assert_eq!(result.messages[3].mentions, vec![viewer.clone()]);
+    assert!(!result.messages[3].mentions_truncated);
+    // Overflow cases keep display limits and do not hydrate an extra identity slot for the viewer.
+    for overflow_row in [&result.messages[4], &result.messages[5]] {
+        assert!(overflow_row.mentions_truncated);
+        assert_eq!(overflow_row.mentions.len(), MAX_CONVERSATION_MENTIONS);
+        assert!(!overflow_row.mentions.contains(&viewer));
+    }
+    let overflow_only = project(&app, &input, &page(vec![inline_overflow, tag_overflow]));
+    assert!(overflow_only.messages.iter().all(|m| m.mentions_viewer));
+    assert!(!overflow_only.identities.contains_key(&viewer));
+
+    // Account isolation: the same rows viewed by a different account do not mention that viewer.
+    let (_other_dir, other_app, other_input) = setup();
+    let other_result = project(&other_app, &other_input, &page(rows));
+    assert!(other_result.messages.iter().all(|m| !m.mentions_viewer));
+
+    // Edits: mention classification follows the original message body, matching unread_mention_count.
+    let store = app.account_storage("alice").unwrap().app_storage();
+    let classifier = MarmotApp::chat_list_mention_classifier(&viewer);
+    store
+        .save_account_projection_state(
+            &storage_sqlite::StoredAccountState {
+                label: "alice".into(),
+                groups: vec![storage_sqlite::StoredAccountGroup {
+                    group_id_hex: input.group_id_hex.clone(),
+                    endpoint: "wss://relay.example".into(),
+                    profile_name: "Team".into(),
+                    profile_description: String::new(),
+                    image_hash_hex: String::new(),
+                    image_key_hex: String::new(),
+                    image_nonce_hex: String::new(),
+                    image_upload_key_hex: String::new(),
+                    image_media_type: None,
+                    admin_keys_hex: String::new(),
+                    archived: false,
+                    pending_confirmation: false,
+                    member_count: Some(2),
+                    direct_member_ids_hex: None,
+                    presentation_member_ids_hex: None,
+                    welcomer_account_id_hex: None,
+                    via_welcome_message_id_hex: None,
+                    nostr_routing_last_epoch: 0,
+                    prior_nostr_routes: Vec::new(),
+                    self_membership: SelfMembership::Member,
+                    reinitialized: false,
+                    components: Vec::new(),
+                }],
+                ..storage_sqlite::StoredAccountState::default()
+            },
+            256,
+            300,
+        )
+        .unwrap();
+    store
+        .initialize_chat_read_state(&viewer, &input.group_id_hex, &classifier)
+        .unwrap();
+    let record = |id: &str, kind: u64, at: u64, plaintext: &str, tags: Vec<Vec<String>>| {
+        store
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: input.group_id_hex.clone(),
+                message_id_hex: id.into(),
+                source_message_id_hex: Some(format!("src-{id}")),
+                source_epoch: Some(1),
+                direction: "received".into(),
+                sender: peer.clone(),
+                plaintext: plaintext.into(),
+                kind,
+                tags,
+                recorded_at: at,
+                received_at: at,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+    };
+    // Message A: inline-only mention edited away -> still counts as mention.
+    record(
+        "m-removed",
+        MARMOT_APP_EVENT_KIND_CHAT,
+        10,
+        &format!("hey @{viewer_npub}"),
+        vec![],
+    );
+    record(
+        "e-removed",
+        MARMOT_APP_EVENT_KIND_EDIT,
+        11,
+        "hey everyone",
+        vec![vec!["e".into(), "m-removed".into()]],
+    );
+    // Message B: ordinary message edited to include inline mention -> still not counted.
+    record("m-added", MARMOT_APP_EVENT_KIND_CHAT, 12, "plain", vec![]);
+    record(
+        "e-added",
+        MARMOT_APP_EVENT_KIND_EDIT,
+        13,
+        &format!("edited @{viewer_npub}"),
+        vec![vec!["e".into(), "m-added".into()]],
+    );
+    let chat_row = store
+        .refresh_chat_list_row(&viewer, &input.group_id_hex, &classifier)
+        .unwrap()
+        .expect("chat row");
+    assert_eq!(chat_row.unread_mention_count, 1);
+    let stored_page = store
+        .message_timeline(storage_sqlite::TimelineMessageQuery {
+            group_id_hex: Some(input.group_id_hex.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let edited_presentation = project(&app, &input, &stored_page);
+    let by_id: BTreeMap<_, _> = edited_presentation
+        .messages
+        .iter()
+        .map(|m| (m.message_id_hex.as_str(), m.mentions_viewer))
+        .collect();
+    assert_eq!(by_id.get("m-removed"), Some(&true));
+    assert_eq!(by_id.get("m-added"), Some(&false));
+    let counted = edited_presentation
+        .messages
+        .iter()
+        .filter(|m| m.mentions_viewer)
+        .count() as u64;
+    assert_eq!(counted, chat_row.unread_mention_count);
 }

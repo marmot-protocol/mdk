@@ -545,7 +545,10 @@ fn setup_without_victim(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scenario builders and each cycle parameter are separate inputs"
+)]
 fn remove_and_readd(
     steps: &mut Vec<ScenarioStep>,
     expected: &mut Vec<TraceExpectation>,
@@ -584,7 +587,10 @@ fn remove_and_readd(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scenario builders and each cycle parameter are separate inputs"
+)]
 fn readd_and_probe(
     steps: &mut Vec<ScenarioStep>,
     expected: &mut Vec<TraceExpectation>,

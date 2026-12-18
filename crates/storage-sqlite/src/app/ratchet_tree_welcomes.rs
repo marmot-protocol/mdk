@@ -10,6 +10,33 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+/// Partition prefix stored in `held_ratchet_tree_welcomes.transport_sender_hex`
+/// for identity-free (`kind 442`) external-ratchet-tree Welcomes so they are
+/// bounded separately from sender-identified deliveries.
+pub const IDENTITY_FREE_HELD_SENDER_PREFIX: &str = "kp:";
+/// Default maximum held identity-free external-tree Welcomes retained per target KeyPackage.
+pub const DEFAULT_MAX_HELD_IDENTITY_FREE_PER_KEY_PACKAGE: usize = 4;
+/// Default maximum total held identity-free external-tree Welcomes retained per account.
+pub const DEFAULT_MAX_HELD_IDENTITY_FREE_PER_ACCOUNT: usize = 16;
+
+/// Construct the partitioned lookup key stored in
+/// `held_ratchet_tree_welcomes.transport_sender_hex` for an identity-free
+/// (`kind 442`) Welcome targeting `key_package_ref`.
+#[must_use]
+pub fn identity_free_held_partition_key(key_package_ref: &[u8]) -> String {
+    format!(
+        "{IDENTITY_FREE_HELD_SENDER_PREFIX}{}",
+        hex::encode(key_package_ref)
+    )
+}
+
+/// Whether `transport_sender_hex` belongs to the isolated identity-free
+/// (`kind 442`) held-delivery sub-bound partition.
+#[must_use]
+pub fn is_identity_free_held_partition(transport_sender_hex: &str) -> bool {
+    transport_sender_hex.starts_with(IDENTITY_FREE_HELD_SENDER_PREFIX)
+}
+
 /// Origin category for a held or expired external-ratchet-tree Welcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +85,8 @@ pub struct HeldRatchetTreeWelcome {
     pub next_attempt_at: u64,
     pub attempts: u32,
     pub payload_json: String,
+    #[serde(default)]
+    pub awaiting_consent: bool,
 }
 
 /// Counts of older held deliveries evicted under R10 per-sender and
@@ -94,6 +123,7 @@ fn decode_held_row(
     let next_attempt_at_i64: i64 = row.get(7)?;
     let attempts_i64: i64 = row.get(8)?;
     let payload_json: String = row.get(9)?;
+    let awaiting_consent_i64: i64 = row.get(10)?;
     Ok((|| {
         let blob_size = u32::try_from(i64_to_u64(blob_size_i64)?).map_err(|_| {
             StorageError::Serialization("held ratchet tree blob_size overflow".into())
@@ -112,6 +142,7 @@ fn decode_held_row(
             next_attempt_at: i64_to_u64(next_attempt_at_i64)?,
             attempts,
             payload_json,
+            awaiting_consent: awaiting_consent_i64 != 0,
         })
     })())
 }
@@ -139,29 +170,67 @@ fn decode_expired_row(
 
 impl SqliteAppStorage {
     /// Store a newly held external-ratchet-tree Welcome while enforcing R10
-    /// per-sender and per-account held caps by evicting the oldest entries
-    /// first. Does not overwrite an already-held delivery with the same id.
+    /// per-bucket (`sender` or `kp:<ref>`) and per-account-partition held caps
+    /// by evicting the oldest entries first. Does not overwrite an already-held
+    /// delivery with the same id.
+    ///
+    /// Identity-free (`kind 442`, `"kp:<ref>"`) entries are automatically
+    /// partitioned from sender-identified deliveries so a flood of forged
+    /// `kind 442` deliveries cannot evict sender-identified deliveries.
     pub fn upsert_held_ratchet_tree_welcome(
         &self,
         row: &HeldRatchetTreeWelcome,
-        max_per_sender: usize,
+        max_per_bucket: usize,
         max_per_account: usize,
     ) -> StorageResult<HeldRatchetTreeUpsertOutcome> {
-        if max_per_sender == 0 || max_per_account == 0 {
+        let identity_free = is_identity_free_held_partition(&row.transport_sender_hex);
+        self.upsert_held_ratchet_tree_welcome_in_partition(
+            row,
+            max_per_bucket,
+            max_per_account,
+            identity_free,
+        )
+    }
+
+    fn upsert_held_ratchet_tree_welcome_in_partition(
+        &self,
+        row: &HeldRatchetTreeWelcome,
+        max_per_bucket: usize,
+        max_per_account_partition: usize,
+        identity_free_partition: bool,
+    ) -> StorageResult<HeldRatchetTreeUpsertOutcome> {
+        if max_per_bucket == 0 || max_per_account_partition == 0 {
             return Ok(HeldRatchetTreeUpsertOutcome::default());
         }
         self.with_transaction(|| {
             let conn = self.lock()?;
-            let already_exists: bool = conn
+            let existing_awaiting_consent: Option<i64> = conn
                 .query_row_cached(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM held_ratchet_tree_welcomes WHERE delivery_id_hex = ?1
-                    )",
+                    "SELECT awaiting_consent FROM held_ratchet_tree_welcomes WHERE delivery_id_hex = ?1",
                     params![&row.delivery_id_hex],
                     |r| r.get(0),
                 )
+                .optional()
                 .storage()?;
-            if already_exists {
+            if let Some(existing_consent) = existing_awaiting_consent {
+                if existing_consent != 0 && !row.awaiting_consent {
+                    conn.execute_cached(
+                        "UPDATE held_ratchet_tree_welcomes
+                         SET awaiting_consent = 0, next_attempt_at = ?2, payload_json = ?3
+                         WHERE delivery_id_hex = ?1",
+                        params![
+                            &row.delivery_id_hex,
+                            u64_to_i64(row.next_attempt_at)?,
+                            &row.payload_json,
+                        ],
+                    )
+                    .storage()?;
+                    return Ok(HeldRatchetTreeUpsertOutcome {
+                        inserted_or_updated: true,
+                        evicted_sender: 0,
+                        evicted_account: 0,
+                    });
+                }
                 return Ok(HeldRatchetTreeUpsertOutcome::default());
             }
 
@@ -169,8 +238,8 @@ impl SqliteAppStorage {
                 "INSERT INTO held_ratchet_tree_welcomes (
                     delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
                     blob_size, available_until, received_at, next_attempt_at,
-                    attempts, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    attempts, payload_json, awaiting_consent
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     row.delivery_id_hex,
                     row.kind.as_str(),
@@ -182,6 +251,7 @@ impl SqliteAppStorage {
                     u64_to_i64(row.next_attempt_at)?,
                     u64_to_i64(u64::from(row.attempts))?,
                     row.payload_json,
+                    i64::from(u8::from(row.awaiting_consent)),
                 ],
             )
             .storage()?;
@@ -198,8 +268,8 @@ impl SqliteAppStorage {
             .map_err(|_| StorageError::Serialization("sender count overflow".into()))?;
 
             let mut evicted_sender = 0usize;
-            if sender_count > max_per_sender {
-                let excess = sender_count - max_per_sender;
+            if sender_count > max_per_bucket {
+                let excess = sender_count - max_per_bucket;
                 evicted_sender = conn
                     .execute_cached(
                         "DELETE FROM held_ratchet_tree_welcomes
@@ -218,26 +288,44 @@ impl SqliteAppStorage {
                     .storage()?;
             }
 
-            let total_count: usize = usize::try_from(i64_to_u64(
-                conn.query_row_cached("SELECT COUNT(*) FROM held_ratchet_tree_welcomes", [], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .storage()?,
+            let (count_sql, evict_sql) = if identity_free_partition {
+                (
+                    "SELECT COUNT(*) FROM held_ratchet_tree_welcomes
+                     WHERE transport_sender_hex GLOB 'kp:*'",
+                    "DELETE FROM held_ratchet_tree_welcomes
+                     WHERE delivery_id_hex IN (
+                         SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
+                         WHERE transport_sender_hex GLOB 'kp:*' AND delivery_id_hex != ?1
+                         ORDER BY received_at ASC, delivery_id_hex ASC
+                         LIMIT ?2
+                     )",
+                )
+            } else {
+                (
+                    "SELECT COUNT(*) FROM held_ratchet_tree_welcomes
+                     WHERE transport_sender_hex NOT GLOB 'kp:*'",
+                    "DELETE FROM held_ratchet_tree_welcomes
+                     WHERE delivery_id_hex IN (
+                         SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
+                         WHERE transport_sender_hex NOT GLOB 'kp:*' AND delivery_id_hex != ?1
+                         ORDER BY received_at ASC, delivery_id_hex ASC
+                         LIMIT ?2
+                     )",
+                )
+            };
+
+            let partition_count: usize = usize::try_from(i64_to_u64(
+                conn.query_row_cached(count_sql, [], |r| r.get::<_, i64>(0))
+                    .storage()?,
             )?)
             .map_err(|_| StorageError::Serialization("account held count overflow".into()))?;
 
             let mut evicted_account = 0usize;
-            if total_count > max_per_account {
-                let excess = total_count - max_per_account;
+            if partition_count > max_per_account_partition {
+                let excess = partition_count - max_per_account_partition;
                 evicted_account = conn
                     .execute_cached(
-                        "DELETE FROM held_ratchet_tree_welcomes
-                         WHERE delivery_id_hex IN (
-                             SELECT delivery_id_hex FROM held_ratchet_tree_welcomes
-                             WHERE delivery_id_hex != ?1
-                             ORDER BY received_at ASC, delivery_id_hex ASC
-                             LIMIT ?2
-                         )",
+                        evict_sql,
                         params![&row.delivery_id_hex, usize_to_i64(excess)?],
                     )
                     .storage()?;
@@ -261,7 +349,7 @@ impl SqliteAppStorage {
             .query_row_cached(
                 "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
                         blob_size, available_until, received_at, next_attempt_at,
-                        attempts, payload_json
+                        attempts, payload_json, awaiting_consent
                  FROM held_ratchet_tree_welcomes
                  WHERE delivery_id_hex = ?1",
                 params![delivery_id_hex],
@@ -280,7 +368,7 @@ impl SqliteAppStorage {
             .prepare_cached(
                 "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
                         blob_size, available_until, received_at, next_attempt_at,
-                        attempts, payload_json
+                        attempts, payload_json, awaiting_consent
                  FROM held_ratchet_tree_welcomes
                  ORDER BY next_attempt_at ASC, received_at ASC, delivery_id_hex ASC",
             )
@@ -293,7 +381,66 @@ impl SqliteAppStorage {
         rows.into_iter().collect()
     }
 
-    /// Return up to `limit` held deliveries whose `next_attempt_at <= now`.
+    /// Return held external-ratchet-tree Welcomes awaiting explicit user consent,
+    /// oldest first.
+    pub fn list_consent_pending_ratchet_tree_welcomes(
+        &self,
+    ) -> StorageResult<Vec<HeldRatchetTreeWelcome>> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
+                        blob_size, available_until, received_at, next_attempt_at,
+                        attempts, payload_json, awaiting_consent
+                 FROM held_ratchet_tree_welcomes
+                 WHERE awaiting_consent = 1
+                 ORDER BY received_at ASC, delivery_id_hex ASC",
+            )
+            .storage()?;
+        let rows = stmt
+            .query_map([], decode_held_row)
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter().collect()
+    }
+
+    /// Transition a held delivery into or out of `awaiting_consent`, optionally
+    /// updating its stored payload JSON.
+    pub fn set_held_ratchet_tree_awaiting_consent(
+        &self,
+        delivery_id_hex: &str,
+        awaiting_consent: bool,
+        payload_json: Option<&str>,
+    ) -> StorageResult<bool> {
+        let updated = match payload_json {
+            Some(payload) => self
+                .lock()?
+                .execute_cached(
+                    "UPDATE held_ratchet_tree_welcomes
+                     SET awaiting_consent = ?2, payload_json = ?3
+                     WHERE delivery_id_hex = ?1",
+                    params![
+                        delivery_id_hex,
+                        i64::from(u8::from(awaiting_consent)),
+                        payload
+                    ],
+                )
+                .storage()?,
+            None => self
+                .lock()?
+                .execute_cached(
+                    "UPDATE held_ratchet_tree_welcomes
+                     SET awaiting_consent = ?2
+                     WHERE delivery_id_hex = ?1",
+                    params![delivery_id_hex, i64::from(u8::from(awaiting_consent))],
+                )
+                .storage()?,
+        };
+        Ok(updated > 0)
+    }
+
+    /// Return up to `limit` automatic-fetch held deliveries whose `next_attempt_at <= now`.
     pub fn due_held_ratchet_tree_welcomes(
         &self,
         now: u64,
@@ -307,9 +454,9 @@ impl SqliteAppStorage {
             .prepare_cached(
                 "SELECT delivery_id_hex, kind, transport_sender_hex, blob_sha256_hex,
                         blob_size, available_until, received_at, next_attempt_at,
-                        attempts, payload_json
+                        attempts, payload_json, awaiting_consent
                  FROM held_ratchet_tree_welcomes
-                 WHERE next_attempt_at <= ?1
+                 WHERE awaiting_consent = 0 AND next_attempt_at <= ?1
                  ORDER BY next_attempt_at ASC, received_at ASC, delivery_id_hex ASC
                  LIMIT ?2",
             )
@@ -325,13 +472,14 @@ impl SqliteAppStorage {
         rows.into_iter().collect()
     }
 
-    /// Earliest unix-second timestamp at which a held external-ratchet-tree
-    /// delivery is next due for retry or expiry cleanup.
+    /// Earliest unix-second timestamp at which an automatic-fetch held
+    /// external-ratchet-tree delivery is next due for retry or expiry cleanup.
     pub fn held_ratchet_tree_next_due(&self) -> StorageResult<Option<u64>> {
         let conn = self.lock()?;
         let next: Option<i64> = conn
             .query_row_cached(
-                "SELECT MIN(next_attempt_at) FROM held_ratchet_tree_welcomes",
+                "SELECT MIN(next_attempt_at) FROM held_ratchet_tree_welcomes
+                 WHERE awaiting_consent = 0",
                 [],
                 |row| row.get(0),
             )
@@ -339,8 +487,9 @@ impl SqliteAppStorage {
         next.map(i64_to_u64).transpose()
     }
 
-    /// Earliest unix-second timestamp at which a held external-ratchet-tree
-    /// delivery not in `excluded` is next due for retry or expiry cleanup.
+    /// Earliest unix-second timestamp at which an automatic-fetch held
+    /// external-ratchet-tree delivery not in `excluded` is next due for retry
+    /// or expiry cleanup.
     pub fn held_ratchet_tree_next_due_excluding(
         &self,
         excluded: &std::collections::HashSet<String>,
@@ -353,6 +502,7 @@ impl SqliteAppStorage {
             .prepare_cached(
                 "SELECT delivery_id_hex, next_attempt_at
                  FROM held_ratchet_tree_welcomes
+                 WHERE awaiting_consent = 0
                  ORDER BY next_attempt_at ASC",
             )
             .storage()?;
@@ -747,6 +897,7 @@ mod tests {
             next_attempt_at,
             attempts: 0,
             payload_json: format!("{{\"id\":{id}}}"),
+            awaiting_consent: false,
         }
     }
 
@@ -1330,5 +1481,172 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![HeldRatchetTreeWelcomeKind::External]
         );
+    }
+
+    #[test]
+    fn identity_free_held_sub_bound_isolates_floods_from_sender_identified_welcomes() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+
+        // Fill two sender-identified held rows at full sender-identified cap (= 2).
+        for idx in 1..=2 {
+            let outcome = app
+                .upsert_held_ratchet_tree_welcome(
+                    &held_row(
+                        idx,
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        100 + idx as u64,
+                        200,
+                        HeldRatchetTreeWelcomeKind::External,
+                    ),
+                    2,
+                    2,
+                )
+                .unwrap();
+            assert!(outcome.inserted_or_updated);
+            assert_eq!(outcome.evicted_sender, 0);
+            assert_eq!(outcome.evicted_account, 0);
+        }
+
+        // Flood identity-free `kind 442` holds across distinct KeyPackageRefs with
+        // per-KP cap = 2 and identity-free per-account cap = 3.
+        let kp_a = identity_free_held_partition_key(&[0x11; 32]);
+        let kp_b = identity_free_held_partition_key(&[0x22; 32]);
+        for idx in 10..=12 {
+            app.upsert_held_ratchet_tree_welcome(
+                &held_row(
+                    idx,
+                    &kp_a,
+                    300 + idx as u64,
+                    400,
+                    HeldRatchetTreeWelcomeKind::External,
+                ),
+                2,
+                3,
+            )
+            .unwrap();
+        }
+        // Only the 2 newest rows for kp_a should remain.
+        assert!(
+            app.get_held_ratchet_tree_welcome(&format!("{:064x}", 10))
+                .unwrap()
+                .is_none()
+        );
+        for idx in 13..=14 {
+            app.upsert_held_ratchet_tree_welcome(
+                &held_row(
+                    idx,
+                    &kp_b,
+                    500 + idx as u64,
+                    600,
+                    HeldRatchetTreeWelcomeKind::External,
+                ),
+                2,
+                3,
+            )
+            .unwrap();
+        }
+
+        // Sender-identified rows must remain untouched! Identity-free partition has 3 rows.
+        let held = app.list_held_ratchet_tree_welcomes().unwrap();
+        let sender_rows: Vec<_> = held
+            .iter()
+            .filter(|r| !is_identity_free_held_partition(&r.transport_sender_hex))
+            .map(|r| r.delivery_id_hex.as_str())
+            .collect();
+        let kp_rows: Vec<_> = held
+            .iter()
+            .filter(|r| is_identity_free_held_partition(&r.transport_sender_hex))
+            .map(|r| r.delivery_id_hex.as_str())
+            .collect();
+        assert_eq!(sender_rows.len(), 2);
+        assert_eq!(kp_rows.len(), 3);
+        assert!(
+            held.iter()
+                .any(|r| r.delivery_id_hex == format!("{:064x}", 1))
+        );
+        assert!(
+            held.iter()
+                .any(|r| r.delivery_id_hex == format!("{:064x}", 2))
+        );
+        assert!(
+            app.get_held_ratchet_tree_welcome(&format!("{:064x}", 11))
+                .unwrap()
+                .is_none(),
+            "oldest remaining identity-free row should be evicted by kp_b flood"
+        );
+    }
+
+    #[test]
+    fn consent_pending_rows_are_excluded_from_due_queries_survive_reopen_and_promote_to_automatic()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consent_pending.sqlite");
+        let key = SqlCipherKey::raw([7; 32]);
+        let alice = "aa".repeat(32);
+
+        let mut consent_row = held_row(1, &alice, 100, 100, HeldRatchetTreeWelcomeKind::External);
+        consent_row.awaiting_consent = true;
+
+        {
+            let store = SqliteAccountStorage::open_encrypted(&path, &key)
+                .unwrap()
+                .app_storage();
+            let outcome = store
+                .upsert_held_ratchet_tree_welcome(&consent_row, 8, 64)
+                .unwrap();
+            assert!(outcome.inserted_or_updated);
+            assert!(
+                store
+                    .due_held_ratchet_tree_welcomes(10_000, 16)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(store.held_ratchet_tree_next_due().unwrap(), None);
+            assert_eq!(
+                store
+                    .held_ratchet_tree_next_due_excluding(&std::collections::HashSet::new())
+                    .unwrap(),
+                None
+            );
+            let pending = store.list_consent_pending_ratchet_tree_welcomes().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].delivery_id_hex, consent_row.delivery_id_hex);
+            assert!(pending[0].awaiting_consent);
+        }
+
+        // Survives reopen and promotes cleanly when re-upserted as automatic.
+        {
+            let store = SqliteAccountStorage::open_encrypted(&path, &key)
+                .unwrap()
+                .app_storage();
+            let pending = store.list_consent_pending_ratchet_tree_welcomes().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert!(
+                store
+                    .due_held_ratchet_tree_welcomes(10_000, 16)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let mut promoted = consent_row.clone();
+            promoted.awaiting_consent = false;
+            promoted.next_attempt_at = 150;
+            let outcome = store
+                .upsert_held_ratchet_tree_welcome(&promoted, 8, 64)
+                .unwrap();
+            assert!(outcome.inserted_or_updated);
+            assert!(
+                store
+                    .list_consent_pending_ratchet_tree_welcomes()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(store.held_ratchet_tree_next_due().unwrap(), Some(150));
+            assert_eq!(
+                store.due_held_ratchet_tree_welcomes(200, 16).unwrap().len(),
+                1
+            );
+        }
     }
 }

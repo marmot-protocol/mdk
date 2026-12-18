@@ -6,7 +6,6 @@ use super::*;
 use async_trait::async_trait;
 use cgka_traits::TransportEndpoint;
 use nostr::prelude::EventId;
-use nostr_relay_builder::MockRelay;
 use nostr_sdk::prelude::{Event, RelayUrl};
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::compare::{
@@ -85,7 +84,7 @@ async fn run_group_comparison(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn comparison_result_waits_for_worker_submission_before_durable_admission() {
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::tests::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());

@@ -51,13 +51,14 @@ impl WireError {
             "account_session_busy" => AppError::AccountSessionBusy,
             "runtime_busy" => AppError::RuntimeBusy,
             "unknown_group" => AppError::UnknownGroup(String::new()),
+            "peer_pq_key_unconfirmed" => AppError::PeerPqKeyUnconfirmed,
             _ => AppError::Io(std::io::Error::other(self)),
         }
     }
 }
 impl From<AppError> for WireError {
     fn from(error: AppError) -> Self {
-        let kind = super::app_error_kind(&error).to_owned();
+        let kind = super::app_error_kind(&error).into_owned();
         let retryable = super::app_error_retryable(&error);
         let error = super::app_error(error);
         Self {
@@ -333,18 +334,16 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Vec<u8>, WireError> {
     Ok(bytes)
 }
 fn resolve_node() -> std::io::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("MDK_APP_PROCESS_NODE") {
+    // Cargo sets this in integration tests; nextest remaps it for test archives.
+    if let Some(path) = std::env::var_os("MDK_APP_PROCESS_NODE")
+        .or_else(|| std::env::var_os("CARGO_BIN_EXE_cgka-conformance-node"))
+    {
         return std::fs::canonicalize(path);
     }
     let exe = std::env::current_exe()?;
-    let mut parent = exe
+    let parent = exe
         .parent()
         .ok_or_else(|| std::io::Error::other("executable has no parent"))?;
-    if parent.file_name().is_some_and(|name| name == "deps") {
-        parent = parent
-            .parent()
-            .ok_or_else(|| std::io::Error::other("deps has no parent"))?;
-    }
     std::fs::canonicalize(parent.join(format!(
         "cgka-conformance-node{}",
         std::env::consts::EXE_SUFFIX
@@ -569,6 +568,13 @@ mod tests {
             AppError::RuntimeBusy,
             AppError::UnknownGroup("synthetic-secret".into()),
             AppError::GroupInviteNotPending,
+            AppError::AccountCatchUp(marmot_app::AccountCatchUpFailure::new(
+                "synthetic-secret".into(),
+                marmot_app::SyncFailureClassification::new(
+                    marmot_app::SyncFailureStage::AccountWorker,
+                    marmot_app::SyncErrorClass::Timeout,
+                ),
+            )),
         ] {
             let original = WireError::from(error);
             let restored = WireError::from(original.clone().app());
@@ -582,5 +588,20 @@ mod tests {
                     .contains("synthetic-secret")
             );
         }
+        let catch_up = WireError::from(AppError::AccountCatchUp(
+            marmot_app::AccountCatchUpFailure::new(
+                "synthetic-secret".into(),
+                marmot_app::SyncFailureClassification::new(
+                    marmot_app::SyncFailureStage::AccountWorker,
+                    marmot_app::SyncErrorClass::Timeout,
+                ),
+            ),
+        ));
+        assert_eq!(catch_up.kind, "account_catch_up(account_worker:timeout)");
+        assert!(
+            catch_up
+                .message
+                .contains("account_catch_up(account_worker:timeout)")
+        );
     }
 }

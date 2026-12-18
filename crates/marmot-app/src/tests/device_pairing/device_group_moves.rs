@@ -72,6 +72,10 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             );
         }
         let old = link(&relay, &mut original, &mut moving, "Moving").await;
+        // The moving device takes its linker's account seed, which it waits
+        // for before it issues stock (mdk#4174).
+        boxed(|| original.client.account_pq_seed_upkeep(&[])).await;
+        boxed(|| deliver_new(&mut moving.client, &relay, &mut moving.cursor)).await;
         let target = link(
             &relay,
             &mut destination,
@@ -388,7 +392,7 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
         let target_roster = moving.roster(&target);
         assert_eq!(
             target_roster.devices[&slot].tag_signature_key.as_ref(),
-            Some(&moving.client.runtime.own_signature_key()),
+            Some(&crate::tests::own_signature_key_in(&moving.client, &target)),
             "actual first own Commit preceded the failed local checkpoint"
         );
         fault

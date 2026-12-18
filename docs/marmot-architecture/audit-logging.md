@@ -1,7 +1,7 @@
 ---
 title: "Forensic Audit Logging Inventory"
 created: 2026-06-10
-updated: 2026-11-21
+updated: 2026-12-11
 tags: [marmot, architecture, audit, forensics, jsonl, privacy]
 status: current
 ---
@@ -278,7 +278,7 @@ and retain the raw line for forward-compatible reprocessing.
 | `transport` | `delivery_plane` | Delivery plane: `discovery`, `account_inbox`, `group`, or `ephemeral`. |
 | `transport` | `relay_url` | Full transport endpoint string when supplied by the adapter. For Nostr this is the relay URL. |
 | `transport` | `subscription_id` | Adapter subscription id when supplied by the delivery source. |
-| `engine` | `ciphersuite` | OpenMLS ciphersuite numeric id. |
+| `engine` | `ciphersuite` | The engine's primary OpenMLS ciphersuite id, the default where a caller names none. Not any group's suite: see `group.ciphersuite`. |
 | `engine` | `max_past_epochs` | Engine retained-history limit. |
 | `engine` | `convergence_max_rewind_commits` | Current convergence rewind policy. |
 | `engine` | `supported_app_component_count` | Number of supported app components on this engine. |
@@ -288,6 +288,7 @@ and retain the raw line for forward-compatible reprocessing.
 | `group` | `required_app_component_count` | Number of required app components mirrored from group state. |
 | `group` | `admin_count` | Current admin count when readable. |
 | `group` | `convergence_max_rewind_commits` | Group-specific convergence rewind policy when set, otherwise current default context. |
+| `group` | `ciphersuite` | The group's own OpenMLS ciphersuite id, read from its live state, so a reader can tell post-quantum groups apart. v5 only (a v4 recorder drops it). Absent on rows from older producers and when the suite was unreadable. |
 
 ## Event catalogue
 

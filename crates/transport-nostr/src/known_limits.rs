@@ -44,6 +44,17 @@ pub trait RelayEventLimits: Send + Sync {
     /// The endpoint's limit as [`Self::max_event_bytes`] last found it, read
     /// without I/O (mdk#3499); `None` when unknown, or not looked up yet.
     fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize>;
+
+    /// The endpoint's minimum NIP-13 proof-of-work difficulty as cached from
+    /// its NIP-11 document or learned from a prior `pow:` refusal, read without
+    /// I/O. `None` when unknown or zero.
+    fn cached_min_pow_difficulty(&self, _endpoint: &TransportEndpoint) -> Option<u8> {
+        None
+    }
+
+    /// Remember a minimum NIP-13 proof-of-work difficulty learned from a
+    /// relay's `pow:` refusal.
+    fn note_min_pow_difficulty(&self, _endpoint: &TransportEndpoint, _difficulty: u8) {}
 }
 
 /// An account adapter's cached limits, judged on the endpoints its publish
@@ -66,9 +77,11 @@ impl EventSizeLimits for CachedEventLimits {
 /// The largest commit sent to a relay whose event limit is unknown
 /// (mdk#2332). A frame over a relay's limit closes the socket mid-send, which
 /// leaves the commit possibly seen and so pending for good; refused before
-/// sending, it rolls back instead. 64 KiB is strfry's default
-/// `events.maxEventSize`, the smallest event limit relays use.
-pub const COMMIT_SIZE_FLOOR_BYTES: usize = 64 * 1024;
+/// sending, it rolls back instead. strfry's default `events.maxEventSize` is
+/// 64 KiB, but relays in practice accept at least 128 KiB, and a relay that
+/// advertises a smaller limit has it looked up and honored for any event over
+/// 64 KiB.
+pub const COMMIT_SIZE_FLOOR_BYTES: usize = 128 * 1024;
 
 /// `,"sig":"` and a 64-byte hex signature with its closing quote: what
 /// signing adds to an unsigned event's JSON.
@@ -219,6 +232,7 @@ pub(crate) async fn commit_size_verdict(
                 kind: TransportEndpointFailureKind::RetryableUnavailable,
                 rejection_category: None,
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: true,
             }),
         },

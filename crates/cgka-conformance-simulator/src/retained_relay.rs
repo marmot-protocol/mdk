@@ -8,13 +8,14 @@
 use crate::{
     BidirectionalDecryptabilityObservation, ClientObservation, ConvergenceSubject,
     EngineHarnessSubject, HarnessStorageMode, ScenarioAdminPolicyObservation,
-    ScenarioMessageSelectorV2, ScenarioPredicateObservationV2, ScenarioPredicateV2,
-    ScenarioRelayV2, ScenarioTopologyV2, ScenarioTransportClass, SubjectCapability,
-    SubjectCreateGroup, SubjectDescriptor, SubjectError, SubjectFailureCategory,
-    SubjectInviteMembers, SubjectOutboundArtifact, SubjectOutboundKind, SubjectOutboundOutcome,
-    SubjectProgressSnapshot, SubjectRemoveMembers, SubjectRemoveOwnAccountDevices,
-    SubjectRequireAccountDevices, SubjectSelfUpdate, SubjectSendApplication,
-    SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
+    ScenarioGroupCiphersuiteObservation, ScenarioMessageSelectorV2, ScenarioPredicateObservationV2,
+    ScenarioPredicateV2, ScenarioRelayV2, ScenarioTopologyV2, ScenarioTransportClass,
+    SubjectCapability, SubjectCompleteReinit, SubjectConfigureClientCapabilities,
+    SubjectCreateGroup, SubjectDescriptor, SubjectError, SubjectExchangeReinitOffers,
+    SubjectFailureCategory, SubjectInviteMembers, SubjectOutboundArtifact, SubjectOutboundKind,
+    SubjectOutboundOutcome, SubjectPrepareReinitCommit, SubjectProgressSnapshot,
+    SubjectRemoveMembers, SubjectRemoveOwnAccountDevices, SubjectRequireAccountDevices,
+    SubjectSelfUpdate, SubjectSendApplication, SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
 };
 use async_trait::async_trait;
 use cgka_traits::group::ProtocolProfile;
@@ -298,6 +299,28 @@ impl RetainedRelaySubject {
                     .insert(artifact.outbound_id.clone(), action_id.into());
                 self.semantic_classes.insert(artifact.outbound_id, class);
             }
+        }
+        Ok(())
+    }
+
+    async fn publish_new_outbound(
+        &mut self,
+        client: &str,
+        before: &BTreeSet<String>,
+        action_id: &str,
+        class: ScenarioTransportClass,
+    ) -> Result<(), SubjectError> {
+        let new_ids = self
+            .engine
+            .poll_outbound(client)?
+            .into_iter()
+            .filter(|artifact| !before.contains(&artifact.outbound_id))
+            .map(|artifact| artifact.outbound_id)
+            .collect::<Vec<_>>();
+        self.tag_new_outbound(client, before, action_id, class)?;
+        for outbound_id in new_ids {
+            self.acknowledge_outbound(client, &outbound_id, SubjectOutboundOutcome::Accepted)
+                .await?;
         }
         Ok(())
     }
@@ -665,6 +688,99 @@ impl ConvergenceSubject for RetainedRelaySubject {
         self.tag_new_outbound(&client, &before, &action_id, ScenarioTransportClass::Commit)
     }
 
+    fn configure_client_capabilities(
+        &mut self,
+        action: SubjectConfigureClientCapabilities<'_>,
+    ) -> Result<(), SubjectError> {
+        self.engine.configure_client_capabilities(action)
+    }
+
+    async fn exchange_reinit_offers(
+        &mut self,
+        action: SubjectExchangeReinitOffers<'_>,
+    ) -> Result<(), SubjectError> {
+        let requester = action.requester.to_owned();
+        let action_id = action.action_id.to_owned();
+        let before = self.unresolved_ids(&requester)?;
+        self.engine
+            .send_reinit_request_for_client(&requester, action.target_ciphersuite)?;
+        self.publish_new_outbound(
+            &requester,
+            &before,
+            &action_id,
+            ScenarioTransportClass::Application,
+        )
+        .await?;
+        for peer in action.peers {
+            if !self.online.contains(peer) {
+                continue;
+            }
+            self.sync_one(peer, &ScenarioRelaySyncModeV2::Incremental)?;
+            self.tick(std::slice::from_ref(peer)).await?;
+            let peer_before = self.unresolved_ids(peer)?;
+            self.engine.respond_to_reinit_requests_for_client(peer)?;
+            self.publish_new_outbound(
+                peer,
+                &peer_before,
+                &action_id,
+                ScenarioTransportClass::Application,
+            )
+            .await?;
+        }
+        if self.online.contains(&requester) {
+            self.sync_one(&requester, &ScenarioRelaySyncModeV2::Incremental)?;
+            self.tick(std::slice::from_ref(&requester)).await?;
+        }
+        Ok(())
+    }
+
+    async fn prepare_reinit_commit(
+        &mut self,
+        action: SubjectPrepareReinitCommit<'_>,
+    ) -> Result<(), SubjectError> {
+        let initiator = action.initiator.to_owned();
+        let action_id = action.action_id.to_owned();
+        let before = self.unresolved_ids(&initiator)?;
+        self.engine.prepare_reinit_commit(action).await?;
+        self.tag_new_outbound(
+            &initiator,
+            &before,
+            &action_id,
+            ScenarioTransportClass::Commit,
+        )
+    }
+
+    async fn complete_reinit(
+        &mut self,
+        action: SubjectCompleteReinit<'_>,
+    ) -> Result<(), SubjectError> {
+        let initiator = action.initiator.to_owned();
+        let action_id = action.action_id.to_owned();
+        let before = self.unresolved_ids(&initiator)?;
+        let phase2 = self
+            .engine
+            .complete_reinit_phase2_and_publish(&initiator, action.inline_ratchet_tree)
+            .await?;
+        self.publish_new_outbound(
+            &initiator,
+            &before,
+            &action_id,
+            ScenarioTransportClass::Welcome,
+        )
+        .await?;
+        let ext_tree = phase2.external_ratchet_tree.as_deref();
+        for peer in action.peers {
+            if !self.online.contains(peer) {
+                continue;
+            }
+            self.sync_one(peer, &ScenarioRelaySyncModeV2::Incremental)?;
+            self.engine
+                .tick_client_with_ratchet_tree(peer, ext_tree)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn send_application(
         &mut self,
         action: SubjectSendApplication<'_>,
@@ -861,6 +977,13 @@ impl ConvergenceSubject for RetainedRelaySubject {
         clients: &[String],
     ) -> Result<Vec<ScenarioAdminPolicyObservation>, SubjectError> {
         self.engine.observe_admin_policy(clients)
+    }
+
+    fn observe_group_ciphersuite(
+        &self,
+        clients: &[String],
+    ) -> Result<Vec<ScenarioGroupCiphersuiteObservation>, SubjectError> {
+        self.engine.observe_group_ciphersuite(clients)
     }
 
     fn evaluate_predicate(
@@ -1642,6 +1765,9 @@ mod tests {
                         snapshot,
                     ) => snapshot.sorted_member_identities_hex.clone(),
                     cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Disbanded(
+                        _,
+                    )
+                    | cgka_engine::conformance_snapshot::ConformanceCanonicalStateSnapshot::Reinitialized(
                         _,
                     ) => panic!("identity compatibility scenario remains live"),
                 }

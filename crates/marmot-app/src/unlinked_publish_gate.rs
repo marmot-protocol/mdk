@@ -289,6 +289,24 @@ impl crate::MarmotApp {
         }
     }
 
+    /// A publish gate callback enforcing the same unlinked refusal (including
+    /// transient lookup recovery and `SIGN_OUT_STEP` permits) on the account
+    /// adapter's anonymous SDK publish pools (mdk#2628 D67).
+    pub(crate) fn account_publish_gate(
+        &self,
+        account_id_hex: &str,
+    ) -> Arc<dyn Fn() -> Result<(), TransportAdapterError> + Send + Sync> {
+        let entry = self.account_publish_stop_entry_resolved(account_id_hex);
+        let check = PublishStopCheck::for_account(self.clone(), account_id_hex.to_owned(), entry);
+        Arc::new(move || {
+            if check.stopped() {
+                Err(unlinked_refusal())
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     /// How many times this process has looked for the account's stored
     /// removal.
     #[cfg(all(test, feature = "test-policy-overrides"))]
@@ -322,32 +340,19 @@ struct PublishStopRecheck {
     entry: AccountPublishStop,
 }
 
-/// An account publisher that refuses to publish once `unlinked` is set.
-pub(crate) struct UnlinkedPublishGate {
-    inner: Arc<dyn NostrRelayClient>,
+struct PublishStopCheck {
     unlinked: Arc<AtomicBool>,
     recheck: Option<PublishStopRecheck>,
 }
 
-impl UnlinkedPublishGate {
-    #[cfg(test)]
-    pub(crate) fn new(inner: Arc<dyn NostrRelayClient>, unlinked: Arc<AtomicBool>) -> Self {
-        Self {
-            inner,
-            unlinked,
-            recheck: None,
-        }
-    }
-
-    pub(crate) fn for_account(
-        inner: Arc<dyn NostrRelayClient>,
+impl PublishStopCheck {
+    fn for_account(
         app: crate::MarmotApp,
         account_id_hex: String,
         entry: AccountPublishStop,
     ) -> Self {
         let unlinked = entry.stop.clone();
         Self {
-            inner,
             unlinked,
             recheck: Some(PublishStopRecheck {
                 app,
@@ -375,6 +380,41 @@ impl UnlinkedPublishGate {
             && !SIGN_OUT_STEP
                 .try_with(|stop| Arc::ptr_eq(stop, &self.unlinked))
                 .unwrap_or(false)
+    }
+}
+
+/// An account publisher that refuses to publish once `unlinked` is set.
+pub(crate) struct UnlinkedPublishGate {
+    inner: Arc<dyn NostrRelayClient>,
+    check: PublishStopCheck,
+}
+
+impl UnlinkedPublishGate {
+    #[cfg(test)]
+    pub(crate) fn new(inner: Arc<dyn NostrRelayClient>, unlinked: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            check: PublishStopCheck {
+                unlinked,
+                recheck: None,
+            },
+        }
+    }
+
+    pub(crate) fn for_account(
+        inner: Arc<dyn NostrRelayClient>,
+        app: crate::MarmotApp,
+        account_id_hex: String,
+        entry: AccountPublishStop,
+    ) -> Self {
+        Self {
+            inner,
+            check: PublishStopCheck::for_account(app, account_id_hex, entry),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.check.stopped()
     }
 }
 

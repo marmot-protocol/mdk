@@ -2,9 +2,9 @@
 
 use marmot_app::{
     ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, DeviceGroupMoveSibling,
-    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkEmoji, DeviceLinkEndReason,
-    DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot, LinkChatProgress,
-    NewDeviceLinkState,
+    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkAttempt, DeviceLinkAttemptState,
+    DeviceLinkEmoji, DeviceLinkEndReason, DeviceLinkPrompt, DeviceLinkPromptState,
+    DeviceLinkSnapshot, LinkChatProgress, NewDeviceLinkState,
 };
 
 use crate::conversions::AccountDevicesActivationFfi;
@@ -44,6 +44,12 @@ pub enum DeviceLinkEndReasonFfi {
     AnsweredElsewhere,
     /// The sign-in's client can't join the device group.
     CannotLink,
+    /// The device that answered can't add this device with the post-quantum
+    /// suite linking requires: ask the user to update the app there. Only a
+    /// device that asked with a post-quantum KeyPackage ends this way. A
+    /// device that is already up to date says on its own screen what stops
+    /// it, such as a device group from before post-quantum linking.
+    UpdateOtherDevice,
     /// The sign-in was rejected on one of this account's devices.
     Rejected,
     /// Both users confirmed, but adding or joining failed, or the new device's
@@ -62,6 +68,7 @@ impl From<DeviceLinkEndReason> for DeviceLinkEndReasonFfi {
             DeviceLinkEndReason::TimedOut => Self::TimedOut,
             DeviceLinkEndReason::AnsweredElsewhere => Self::AnsweredElsewhere,
             DeviceLinkEndReason::CannotLink => Self::CannotLink,
+            DeviceLinkEndReason::UpdateOtherDevice => Self::UpdateOtherDevice,
             DeviceLinkEndReason::Rejected => Self::Rejected,
             DeviceLinkEndReason::LinkFailed => Self::LinkFailed,
         }
@@ -130,6 +137,12 @@ pub enum DeviceLinkPromptStateFfi {
     CannotLink {
         missing: Vec<String>,
     },
+    /// Linking needs the post-quantum suite and the sign-in's app doesn't
+    /// offer it: ask the user to update the app on the new device.
+    UpdateNewDevice,
+    /// The sign-in asked to link with a post-quantum suite this device
+    /// doesn't support: ask the user to update the app here.
+    UpdateThisDevice,
     /// The account has 20 linked devices. Remove one first.
     TooManyDevices,
     /// This user chose Link device. Waiting for the new device's
@@ -160,6 +173,8 @@ impl From<DeviceLinkPromptState> for DeviceLinkPromptStateFfi {
             DeviceLinkPromptState::CompetingRequests => Self::CompetingRequests,
             DeviceLinkPromptState::RateLimited { retry_at } => Self::RateLimited { retry_at },
             DeviceLinkPromptState::CannotLink { missing } => Self::CannotLink { missing },
+            DeviceLinkPromptState::UpdateNewDevice => Self::UpdateNewDevice,
+            DeviceLinkPromptState::UpdateThisDevice => Self::UpdateThisDevice,
             DeviceLinkPromptState::TooManyDevices => Self::TooManyDevices,
             DeviceLinkPromptState::Linking => Self::Linking,
             DeviceLinkPromptState::Linked => Self::Linked,
@@ -197,6 +212,53 @@ impl From<DeviceLinkPrompt> for DeviceLinkPromptFfi {
             slot_id_hex: value.slot_id_hex,
             requested_at: value.requested_at,
             state: value.state.into(),
+        }
+    }
+}
+
+/// Activity of one incoming request. It contains no pairing code.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceLinkAttemptFfi {
+    /// Opaque id scoped to the account worker's lifetime.
+    pub attempt_id: String,
+    /// When this device read the request, in Unix seconds by its own clock.
+    pub received_at: u64,
+    pub state: DeviceLinkAttemptStateFfi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceLinkAttemptStateFfi {
+    /// Waiting for the code comparison or the user's choice.
+    Pending,
+    /// This device chose to link it, but the new device has not yet joined
+    /// and made its first change in the device group. The link can still fail.
+    Linking,
+    /// This device linked it, and the new device joined the device group and
+    /// made its first change there.
+    Linked,
+    /// The new device can't join, one device's app must update first, or the
+    /// account has no free device slot.
+    CannotLink,
+    Ended {
+        reason: DeviceLinkEndReasonFfi,
+    },
+}
+
+impl From<DeviceLinkAttempt> for DeviceLinkAttemptFfi {
+    fn from(value: DeviceLinkAttempt) -> Self {
+        let state = match value.state {
+            DeviceLinkAttemptState::Pending => DeviceLinkAttemptStateFfi::Pending,
+            DeviceLinkAttemptState::Linking => DeviceLinkAttemptStateFfi::Linking,
+            DeviceLinkAttemptState::Linked => DeviceLinkAttemptStateFfi::Linked,
+            DeviceLinkAttemptState::CannotLink => DeviceLinkAttemptStateFfi::CannotLink,
+            DeviceLinkAttemptState::Ended { reason } => DeviceLinkAttemptStateFfi::Ended {
+                reason: reason.into(),
+            },
+        };
+        Self {
+            attempt_id: value.attempt_id,
+            received_at: value.received_at,
+            state,
         }
     }
 }
@@ -392,6 +454,10 @@ mod tests {
                 DeviceLinkEndReasonFfi::CannotLink,
             ),
             (
+                DeviceLinkEndReason::UpdateOtherDevice,
+                DeviceLinkEndReasonFfi::UpdateOtherDevice,
+            ),
+            (
                 DeviceLinkEndReason::Rejected,
                 DeviceLinkEndReasonFfi::Rejected,
             ),
@@ -435,6 +501,14 @@ mod tests {
             (
                 DeviceLinkPromptState::CompetingRequests,
                 DeviceLinkPromptStateFfi::CompetingRequests,
+            ),
+            (
+                DeviceLinkPromptState::UpdateNewDevice,
+                DeviceLinkPromptStateFfi::UpdateNewDevice,
+            ),
+            (
+                DeviceLinkPromptState::UpdateThisDevice,
+                DeviceLinkPromptStateFfi::UpdateThisDevice,
             ),
             (
                 DeviceLinkPromptState::TooManyDevices,

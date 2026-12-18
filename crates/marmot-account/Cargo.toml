@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 fs-private.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 keyring-core.workspace = true
 libc.workspace = true
@@ -36,3 +37,6 @@ zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] 
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-native-keyring-store = "1"
+
+[lints]
+workspace = true

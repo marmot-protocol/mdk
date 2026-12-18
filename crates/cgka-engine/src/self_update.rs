@@ -143,58 +143,6 @@ impl<S: StorageProvider> Engine<S> {
             crate::group_lifecycle::build_group_context_snapshot(&mls_group, &provider)?;
 
         let leaf_node_parameters = self.own_leaf_refresh_parameters(&mls_group)?;
-        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
-        let commit_bundle = mls_group
-            .commit_builder()
-            .consume_proposal_store(false)
-            .force_self_update(true)
-            .leaf_node_parameters(leaf_node_parameters)
-            .load_psks(provider.storage())
-            .map_err(|e| EngineError::Backend(format!("self_update load_psks: {e:?}")))?
-            .build(provider.crypto(), &signer, |_| true)
-            .map_err(|e| EngineError::Backend(format!("self_update build: {e:?}")))?
-            .stage_commit(&provider)
-            .map_err(|e| EngineError::Backend(format!("self_update stage: {e:?}")))?;
-        let commit_out = commit_bundle.into_commit();
-        let staged_commit = mls_group
-            .pending_commit()
-            .ok_or_else(|| EngineError::Backend("self update produced no pending commit".into()))?;
-        crate::commit_class::authorize_own_staged_commit(
-            &mls_group,
-            &group_id,
-            self.identity.self_id(),
-            staged_commit,
-        )?;
-        crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-            staged_commit,
-            &mls_group,
-            self.identity.self_id(),
-            mls_group.ciphersuite(),
-        )?;
-        crate::app_components::validate_current_profile_invariants_for_staged_commit(
-            &mls_group,
-            staged_commit,
-            mls_group.own_leaf_index(),
-        )?;
-        let commit_bytes = commit_out
-            .tls_serialize_detached()
-            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let wrapped = self
-            .peeler
-            .wrap_group_message(
-                &EncryptedPayload {
-                    ciphertext: commit_bytes.clone(),
-                    aad: Vec::new(),
-                },
-                &pre_commit_ctx,
-            )
-            .map_err(EngineError::Peeler)?;
-        let wrapped =
-            crate::message_processor::route_wrapped_group_message(wrapped, &pre_commit_ctx);
-
-        evolution.phase = GroupEvolutionPhase::Prepared;
-        evolution.signed_message_id = Some(wrapped.id.clone());
-
         let prepared_pending = self.epoch_manager.prepare_pending(
             group_id.clone(),
             source_epoch,
@@ -204,11 +152,62 @@ impl<S: StorageProvider> Engine<S> {
             self.current_audit_context.clone(),
         )?;
         let pending_ref = prepared_pending.pending_ref();
-        evolution.pending_ref = Some(pending_ref);
-        // A Prepared descriptor and its exact signed Commit/content marker
-        // are one staging unit. Preparing predates the transport await; the
-        // guards compensate that intent and native pending state on failure.
-        let content_id = self.storage.with_transaction(|storage| {
+        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
+        // Batch OpenMLS commit staging with the Prepared descriptor and sent
+        // Commit/content markers into one SQLite transaction.
+        let (wrapped, content_id) = self.storage.with_transaction(|storage| {
+            let tx_provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            let commit_bundle = mls_group
+                .commit_builder()
+                .consume_proposal_store(false)
+                .force_self_update(true)
+                .leaf_node_parameters(leaf_node_parameters)
+                .load_psks(tx_provider.storage())
+                .map_err(|e| EngineError::Backend(format!("self_update load_psks: {e:?}")))?
+                .build(tx_provider.crypto(), &signer, |_| true)
+                .map_err(|e| EngineError::Backend(format!("self_update build: {e:?}")))?
+                .stage_commit(&tx_provider)
+                .map_err(|e| EngineError::Backend(format!("self_update stage: {e:?}")))?;
+            let commit_out = commit_bundle.into_commit();
+            let staged_commit = mls_group.pending_commit().ok_or_else(|| {
+                EngineError::Backend("self update produced no pending commit".into())
+            })?;
+            crate::commit_class::authorize_own_staged_commit(
+                &mls_group,
+                &group_id,
+                self.identity.self_id(),
+                staged_commit,
+            )?;
+            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
+                staged_commit,
+                &mls_group,
+                self.identity.self_id(),
+                mls_group.ciphersuite(),
+            )?;
+            crate::app_components::validate_current_profile_invariants_for_staged_commit(
+                &mls_group,
+                staged_commit,
+                mls_group.own_leaf_index(),
+            )?;
+            let commit_bytes = commit_out
+                .tls_serialize_detached()
+                .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+            let wrapped = self
+                .peeler
+                .wrap_group_message(
+                    &EncryptedPayload {
+                        ciphertext: commit_bytes.clone(),
+                        aad: Vec::new(),
+                    },
+                    &pre_commit_ctx,
+                )
+                .map_err(EngineError::Peeler)?;
+            let wrapped =
+                crate::message_processor::route_wrapped_group_message(wrapped, &pre_commit_ctx);
+
+            evolution.phase = GroupEvolutionPhase::Prepared;
+            evolution.signed_message_id = Some(wrapped.id.clone());
+            evolution.pending_ref = Some(pending_ref);
             let content_id = self.persist_sent_openmls_message_with_application_stamp(
                 &wrapped,
                 &commit_bytes,
@@ -220,7 +219,7 @@ impl<S: StorageProvider> Engine<S> {
                 .maintenance_storage()
                 .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))?
                 .put_group_evolution(&evolution)?;
-            Ok::<_, EngineError>(content_id)
+            Ok::<_, EngineError>((wrapped, content_id))
         })?;
         self.invalidate_deferred_peel_candidate_cache(&group_id);
         self.epoch_manager.commit_pending(prepared_pending);

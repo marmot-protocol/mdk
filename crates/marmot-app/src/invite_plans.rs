@@ -5,7 +5,7 @@
 //! batch at a time. These types expose the durable plan, batch state, and
 //! typed per-invitee outcomes without revealing relay URLs or raw payloads.
 
-use cgka_traits::{EventSizeClass, OversizedArtifact};
+use cgka_traits::{EventSizeClass, OversizedArtifact, RatchetTreeInviteCustodyRecord};
 use storage_sqlite::{
     StoredInvitePlan, StoredInvitePlanBatch, StoredInvitePlanHoldReason, StoredInvitePlanInFlight,
     StoredInvitePlanInFlightState, StoredInvitePlanMember, StoredInvitePlanMemberFailure,
@@ -18,12 +18,14 @@ use storage_sqlite::{
 #[non_exhaustive]
 pub enum AppInvitePlanSource {
     Invite,
+    FoundingCreate,
 }
 
 impl From<StoredInvitePlanSource> for AppInvitePlanSource {
     fn from(value: StoredInvitePlanSource) -> Self {
         match value {
             StoredInvitePlanSource::Invite => Self::Invite,
+            StoredInvitePlanSource::FoundingCreate => Self::FoundingCreate,
         }
     }
 }
@@ -33,12 +35,14 @@ impl From<StoredInvitePlanSource> for AppInvitePlanSource {
 #[non_exhaustive]
 pub enum AppInviteTreeMode {
     Inline,
+    Reference,
 }
 
 impl From<StoredInviteTreeMode> for AppInviteTreeMode {
     fn from(value: StoredInviteTreeMode) -> Self {
         match value {
             StoredInviteTreeMode::Inline => Self::Inline,
+            StoredInviteTreeMode::Reference => Self::Reference,
         }
     }
 }
@@ -157,6 +161,8 @@ pub enum AppInvitePlanMemberFailure {
     GroupUnavailable,
     NoUsableRelay,
     StageFailed,
+    MissingRequiredCapabilities,
+    BlobUploadFailed,
 }
 
 impl From<StoredInvitePlanMemberFailure> for AppInvitePlanMemberFailure {
@@ -182,6 +188,10 @@ impl From<StoredInvitePlanMemberFailure> for AppInvitePlanMemberFailure {
             StoredInvitePlanMemberFailure::GroupUnavailable => Self::GroupUnavailable,
             StoredInvitePlanMemberFailure::NoUsableRelay => Self::NoUsableRelay,
             StoredInvitePlanMemberFailure::StageFailed => Self::StageFailed,
+            StoredInvitePlanMemberFailure::MissingRequiredCapabilities => {
+                Self::MissingRequiredCapabilities
+            }
+            StoredInvitePlanMemberFailure::BlobUploadFailed => Self::BlobUploadFailed,
         }
     }
 }
@@ -290,4 +300,41 @@ pub struct AppInviteMembersOutcome {
     /// Present whenever the invite created a durable multi-batch or queued
     /// invite plan; `None` on the zero-overhead single-Commit fast path.
     pub plan: Option<AppInvitePlan>,
+}
+
+/// Durable per-invitee sender-side expiration observation (`R12`, `#3516` PR 5):
+/// recorded once an external ratchet-tree delivery's `available_until` deadline
+/// passes without MLS-authenticated Commit or application completion evidence
+/// from that invited leaf on the canonical branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppExpiredInvitation {
+    pub custody_id: String,
+    pub group_id_hex: String,
+    pub invitee_account_id_hex: String,
+    pub key_package_event_id_hex: String,
+    pub commit_id_hex: Option<String>,
+    pub target_epoch: u64,
+    pub leaf_index: u32,
+    pub is_own_device: bool,
+    pub released_at: u64,
+    pub available_until: u64,
+    pub observed_at: u64,
+}
+
+impl From<RatchetTreeInviteCustodyRecord> for AppExpiredInvitation {
+    fn from(value: RatchetTreeInviteCustodyRecord) -> Self {
+        Self {
+            custody_id: value.custody_id,
+            group_id_hex: hex::encode(value.group_id.as_slice()),
+            invitee_account_id_hex: hex::encode(&value.invitee_identity),
+            key_package_event_id_hex: hex::encode(value.key_package_event_id.as_slice()),
+            commit_id_hex: value.commit_id.map(|id| hex::encode(id.as_slice())),
+            target_epoch: value.target_epoch.0,
+            leaf_index: value.leaf_index,
+            is_own_device: value.is_own_device,
+            released_at: value.released_at,
+            available_until: value.available_until,
+            observed_at: value.observed_at,
+        }
+    }
 }

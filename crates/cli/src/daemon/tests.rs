@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
 use cgka_traits::GroupId;
 #[cfg(unix)]
@@ -878,7 +883,8 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
         .expect_err("connect to missing socket must be recoverable");
 
     assert!(matches!(recover.err, DaemonClientError::Connect { .. }));
-    assert!(recover.cli.json);
+    let cli = *recover.cli;
+    assert!(cli.json);
     let recovered = recover
         .import_nsec
         .expect("import_nsec sidecar")
@@ -2154,13 +2160,15 @@ async fn daemon_stale_socket_probe_times_out_without_unlinking_a_live_peer() {
     use std::os::unix::fs::MetadataExt;
 
     let home = tempfile::tempdir().expect("tempdir");
-    let socket = home.path().join("wnd.sock");
+    let socket_dir = home.path().join("dev");
+    let directory = prepare_socket_dir(&socket_dir, home.path()).expect("socket directory");
+    let socket = socket_dir.join("wnd.sock");
     let (peer, entered, release) = unresponsive_daemon_peer(&socket);
     let _peer_guard = AbortDaemonTaskOnDrop(peer.abort_handle());
     let original_socket = std::fs::symlink_metadata(&socket).expect("peer socket metadata");
     let mut probe = {
         let socket = socket.clone();
-        tokio::spawn(async move { remove_stale_socket(&socket).await })
+        tokio::spawn(async move { claim_daemon_socket(&socket, &directory).await })
     };
     let _probe_guard = AbortDaemonTaskOnDrop(probe.abort_handle());
     let request = tokio::time::timeout(Duration::from_secs(5), entered)
@@ -2180,18 +2188,75 @@ async fn daemon_stale_socket_probe_times_out_without_unlinking_a_live_peer() {
     let error = result
         .expect("stale check must finish within the readiness budget (mdk#2957)")
         .expect_err("an unresponsive peer must block socket replacement");
-    let error = error.downcast_ref::<std::io::Error>().expect("I/O error");
     assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     assert!(error.to_string().contains("did not respond"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_recovers_a_stale_socket_only_after_the_lease_is_released() {
+    use std::os::unix::fs::MetadataExt;
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket_dir = home.path().join("dev");
+    let directory = prepare_socket_dir(&socket_dir, home.path()).expect("socket directory");
+    let socket = socket_dir.join("wnd.sock");
+    drop(
+        fs_private::bind_unix_listener_private(&socket, DAEMON_SOCKET_MODE)
+            .expect("closed listener leaves a stale socket"),
+    );
+    let original = socket.symlink_metadata().expect("stale socket metadata");
+    let owner = directory
+        .try_acquire_private_exclusive_file_lease(std::ffi::OsStr::new("wnd.sock.lock"))
+        .expect("first starter owns the socket lease");
+
+    let error = claim_daemon_socket(&socket, &directory)
+        .await
+        .expect_err("a second starter cannot claim an owned socket");
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    assert_eq!(
+        socket
+            .symlink_metadata()
+            .expect("stale socket retained")
+            .ino(),
+        original.ino()
+    );
+
+    drop(owner);
+    let _lease = claim_daemon_socket(&socket, &directory)
+        .await
+        .expect("the next starter can recover the stale socket");
+    assert!(!socket.exists(), "stale socket was removed");
+}
+
+#[tokio::test]
+async fn daemon_rejects_and_preserves_a_regular_file_at_the_socket_path() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let socket_dir = home.path().join("dev");
+    let directory = prepare_socket_dir(&socket_dir, home.path()).expect("socket directory");
+    let socket = socket_dir.join("wnd.sock");
+    write_private_file(&socket, b"keep").expect("write regular file");
+
+    let error = claim_daemon_socket(&socket, &directory)
+        .await
+        .expect_err("a regular file is not a stale socket");
+    assert_eq!(error.kind(), ErrorKind::AddrInUse, "{error}");
+    assert!(
+        error.to_string().contains("is not a Unix socket"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(&socket).expect("regular file retained"),
+        b"keep"
+    );
 }
 
 #[tokio::test]
 async fn daemon_existing_socket_checks_distinguish_ready_refused_and_absent() {
     let home = tempfile::tempdir().expect("tempdir");
+    let socket_dir = home.path().join("dev");
+    let directory = prepare_socket_dir(&socket_dir, home.path()).expect("socket directory");
     for stale in [false, true] {
-        let socket = home
-            .path()
-            .join(if stale { "stale.sock" } else { "absent.sock" });
+        let socket = socket_dir.join(if stale { "stale.sock" } else { "absent.sock" });
         if stale {
             drop(
                 fs_private::bind_unix_listener_private(&socket, DAEMON_SOCKET_MODE)
@@ -2199,13 +2264,13 @@ async fn daemon_existing_socket_checks_distinguish_ready_refused_and_absent() {
             );
             assert!(socket.exists(), "closed listener leaves its socket file");
         }
-        remove_stale_socket(&socket)
+        let _lease = claim_daemon_socket(&socket, &directory)
             .await
             .expect("stale or absent socket is safe");
         assert!(!socket.exists(), "stale socket is removed");
     }
 
-    let socket = home.path().join("ready.sock");
+    let socket = socket_dir.join("ready.sock");
     let peer = fake_daemon_status(&socket, Some(std::process::id()), 0);
     let _peer_guard = AbortDaemonTaskOnDrop(peer.abort_handle());
     let output = start_daemon(
@@ -2229,10 +2294,9 @@ async fn daemon_existing_socket_checks_distinguish_ready_refused_and_absent() {
     assert_eq!(value["result"]["running"], true, "{value}");
     assert_eq!(value["result"]["pid"], std::process::id(), "{value}");
 
-    let error = remove_stale_socket(&socket)
+    let error = claim_daemon_socket(&socket, &directory)
         .await
         .expect_err("ready socket remains occupied");
-    let error = error.downcast_ref::<std::io::Error>().expect("I/O error");
     assert_eq!(error.kind(), ErrorKind::AddrInUse, "{error}");
     assert!(
         error.to_string().contains("daemon already running"),

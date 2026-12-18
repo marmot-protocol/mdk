@@ -215,6 +215,8 @@ impl InboxSealer for MockSealer {
                 bytes: msg.payload.clone(),
                 key_package_event_id: None,
                 ratchet_tree_reference: None,
+                key_package_ref: None,
+                pq_welcome: None,
             },
             origin: msg.clone(),
         })
@@ -433,14 +435,35 @@ async fn welcome_for_key_package(
     key_package: cgka_traits::engine::KeyPackage,
     name: &str,
 ) -> TransportMessage {
+    welcome_for_key_package_with_admins(
+        inviter,
+        recipient,
+        key_package,
+        name,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await
+}
+
+/// [`welcome_for_key_package`] for a group whose admins are `initial_admins`
+/// besides the inviter, and that requires `required_features`.
+async fn welcome_for_key_package_with_admins(
+    inviter: &mut AccountDeviceSession,
+    recipient: &MemberId,
+    key_package: cgka_traits::engine::KeyPackage,
+    name: &str,
+    initial_admins: Vec<MemberId>,
+    required_features: Vec<Feature>,
+) -> TransportMessage {
     let created = inviter
         .create_group(CreateGroupRequest {
             name: name.into(),
             description: String::new(),
             members: vec![key_package],
-            required_features: Vec::new(),
+            required_features,
             app_components: Vec::new(),
-            initial_admins: Vec::new(),
+            initial_admins,
         })
         .await
         .unwrap();
@@ -515,6 +538,9 @@ struct RecordingAdapterInner {
     welcome_too_large: Mutex<Vec<TransportEndpoint>>,
     /// The relays whose limits warm-ups have looked up (mdk#3499).
     looked_up: Mutex<Vec<TransportEndpoint>>,
+    /// Those relays' limit: none of an event's bytes fit unless a test
+    /// raises it.
+    welcome_limit: Mutex<usize>,
     /// Each warm-up's endpoints, in order.
     warm_ups: Mutex<Vec<Vec<TransportEndpoint>>>,
     /// Fail every warm-up's lookups, leaving the limits unknown.
@@ -663,9 +689,20 @@ impl RecordingAdapter {
 
     /// Give every Welcome a known limit at `endpoints` that it is over, once
     /// a warm-up looks it up, so a Welcome whose inbox relays are all among
-    /// them fits none.
+    /// them fits none. A relay left out of `endpoints` forgets its limit.
     fn refuse_welcomes_as_too_large(&self, endpoints: Vec<TransportEndpoint>) {
+        self.inner
+            .looked_up
+            .lock()
+            .unwrap()
+            .retain(|endpoint| endpoints.contains(endpoint));
         *self.inner.welcome_too_large.lock().unwrap() = endpoints;
+    }
+
+    /// Raise the limit of each relay [`Self::refuse_welcomes_as_too_large`]
+    /// names to `max_event_bytes`, so only larger Welcomes are over it.
+    fn limit_welcomes_to(&self, max_event_bytes: usize) {
+        *self.inner.welcome_limit.lock().unwrap() = max_event_bytes;
     }
 
     /// Each warm-up's endpoints, in order.
@@ -873,6 +910,7 @@ impl TransportAdapter for RecordingAdapter {
                             // failure: nothing was sent.
                             pre_send: kind == TransportEndpointFailureKind::RetryableUnavailable,
                             size_class: None,
+                            required_pow_difficulty: None,
                             reason: reasons
                                 .iter()
                                 .find(|(reasoned, _)| reasoned == &endpoint)
@@ -936,6 +974,7 @@ impl TransportAdapter for RecordingAdapter {
                     .map(|endpoint| TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
+                        required_pow_difficulty: None,
                         endpoint,
                         reason: "injected explicit relay rejection".into(),
                         kind: TransportEndpointFailureKind::TerminalRejected,
@@ -1003,7 +1042,10 @@ impl TransportAdapter for RecordingAdapter {
     }
 
     fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
-        Arc::new(LookedUpLimits(self.inner.looked_up.lock().unwrap().clone()))
+        Arc::new(LookedUpLimits(
+            self.inner.looked_up.lock().unwrap().clone(),
+            *self.inner.welcome_limit.lock().unwrap(),
+        ))
     }
 
     async fn read_back(
@@ -1398,13 +1440,14 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
     assert_eq!(staged_welcome_publishes(&adapter).len(), 2);
 }
 
-/// [`RecordingAdapter`]'s cached limits: every event is over the limit of
-/// each looked-up relay, and every other limit is unknown.
-struct LookedUpLimits(Vec<TransportEndpoint>);
+/// [`RecordingAdapter`]'s cached limits: each looked-up relay's is the
+/// second field (0 unless a test raises it), and every other limit is
+/// unknown.
+struct LookedUpLimits(Vec<TransportEndpoint>, usize);
 
 impl cgka_traits::EventSizeLimits for LookedUpLimits {
     fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
-        self.0.contains(endpoint).then_some(0)
+        self.0.contains(endpoint).then_some(self.1)
     }
 }
 
@@ -1572,6 +1615,7 @@ include!("runtime/recovery_eligibility.rs");
 include!("runtime/rejoin_budget.rs");
 include!("runtime/account_devices_advertising.rs");
 include!("runtime/account_devices_auto_activation.rs");
+include!("runtime/reinit_auto_upgrade.rs");
 include!("runtime/welcome_withdrawal.rs");
 include!("runtime/detached_welcome_waves.rs");
 include!("runtime/staged_invite_welcome.rs");
@@ -3225,19 +3269,25 @@ async fn delayed_welcome_for_replaced_key_package_keeps_current_consumption() {
         "the delayed Welcome must not replace the current package's marker"
     );
     assert!(retained_entry(&lifecycle, &first).consumed);
+    let due_at = runtime
+        .maintenance_due(&[])
+        .unwrap()
+        .at
+        .expect("consumed current KeyPackage must schedule a jittered replacement");
+    wall.set(due_at.0);
     assert!(runtime.key_package_network_maintenance_due().unwrap());
 
-    wall.set(now + 10);
+    let replace_at = due_at.0;
     runtime.publish_fresh_key_package().await.unwrap();
     let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
     let replaced = retained_entry(&lifecycle, &second);
     assert!(replaced.consumed);
     assert_eq!(
         replaced.delete_at().0,
-        now + 10 + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS
+        replace_at + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS
     );
 
-    wall.set(now + 10 + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS);
+    wall.set(replace_at + cgka_traits::KEY_PACKAGE_REPLACEMENT_GRACE_SECS);
     assert_eq!(
         runtime
             .sweep_expired_key_package_private_material()
@@ -3365,11 +3415,17 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
     let alice_id = initial.session().self_id();
     drop(initial);
 
+    let wall = Arc::new(TestWallClock::new(unix_now()));
     let mut runtime = AccountDeviceRuntime::new(
         session(alice_database, &key, b"alice"),
         RecordingAdapter::default(),
         policy,
         FlakyKeyPackages::new(1),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
     );
     runtime
         .publish_fresh_key_package()
@@ -3405,6 +3461,12 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
         Some(key_package_ref(&pending))
     );
     assert!(!retained_entry(&lifecycle, &first).consumed);
+    let due_at = runtime
+        .maintenance_due(&[])
+        .unwrap()
+        .at
+        .expect("promoted consumed KeyPackage must schedule a jittered replacement");
+    wall.set(due_at.0);
     assert!(runtime.key_package_network_maintenance_due().unwrap());
 }
 
@@ -5109,6 +5171,7 @@ async fn legacy_self_update_fanout_retries_after_lost_confirmation_marker() {
             group_id: Some(group_id.clone()),
             evolution_id: Some(evolution.id.clone()),
             exact_message: commit.clone(),
+            pow_message: None,
             target: TransportPublishTarget::Group {
                 group_id: group_id.clone(),
                 transport_group_id: group_id.as_slice().to_vec(),
@@ -5258,6 +5321,7 @@ async fn legacy_self_update_stays_pending_when_a_retry_reaches_no_relay() {
             group_id: Some(group_id.clone()),
             evolution_id: Some(evolution.id.clone()),
             exact_message: commit.clone(),
+            pow_message: None,
             target: TransportPublishTarget::Group {
                 group_id: group_id.clone(),
                 transport_group_id: group_id.as_slice().to_vec(),
@@ -6392,6 +6456,10 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
         )),
         "carol's exposed Welcome retained its delivered fanout state"
     );
+    assert!(
+        carol_fanout.exact_message.payload.is_empty() && carol_fanout.pow_message.is_none(),
+        "carol's settled Welcome fanout compacted its payload bytes"
+    );
     let bob_fanout = runtime
         .session()
         .transport_fanout(&bob_welcome_id)
@@ -6406,11 +6474,14 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
     );
 
     // Across a restart only bob's Welcome remains an outstanding delivery
-    // obligation; carol's already-delivered Welcome is not republished.
+    // obligation; carol's already-delivered Welcome is not republished, and
+    // passing it again through `publish_welcome_messages_with_audit_context`
+    // returns idempotently without re-sending or erroring on compacted payload.
     drop(runtime);
-    let restarted = AccountDeviceRuntime::new(
+    let restarted_adapter = RecordingAdapter::default();
+    let mut restarted = AccountDeviceRuntime::new(
         current_session(&alice_path, &key, b"alice-finish"),
-        RecordingAdapter::default(),
+        restarted_adapter.clone(),
         policy,
         RecordingKeyPackages::default(),
     );
@@ -6418,6 +6489,23 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
     assert_eq!(outstanding.len(), 1);
     assert_eq!(outstanding[0].0, prepared.group_id);
     assert_eq!(outstanding[0].1.id, bob_welcome_id);
+
+    let replayed = restarted
+        .publish_welcome_messages_with_audit_context(
+            vec![welcomes[1].clone()],
+            Some(prepared.group_id.clone()),
+            marmot_forensics::AuditEventContext::default(),
+        )
+        .await
+        .expect("re-publishing a compacted settled Welcome must succeed idempotently");
+    assert!(replayed.failures.is_empty());
+    assert!(restarted_adapter.publishes().is_empty());
+    let carol_after = restarted
+        .session()
+        .transport_fanout(&carol_welcome_id)
+        .unwrap()
+        .expect("carol fanout stays persisted");
+    assert!(carol_after.exact_message.payload.is_empty());
 }
 
 #[tokio::test]
@@ -6782,7 +6870,12 @@ async fn drain_surfaces_hydration_quarantine_without_inbound_delivery() {
                 local_copy_install_epoch: EpochId(0),
                 self_removed_sibling_slots: Default::default(),
                 local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
                 device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: None,
+                reinit_origin: None,
             })
             .unwrap();
     }
@@ -6960,7 +7053,7 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
         "ingest should schedule the delayed auto-commit, not publish it immediately"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_050)).await;
     let advanced = runtime.advance_convergence(&group_id).await.unwrap();
 
     // The auto-published commit was accepted by a relay but missed required_acks
@@ -8931,5 +9024,538 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
             )
             .await
             .is_err()
+    );
+}
+
+/// mdk#2102: a retrying maintenance obligation with no in-flight evolution must
+/// reset back to `Quiet` when a peer's valid state-bearing input arrives, so
+/// held or failed committers do not keep hammering every 15 s behind peer traffic.
+#[tokio::test]
+async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_input() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let key = SqlCipherKey::new("marmot retry quiet reset key").unwrap();
+    let mut initial = AccountDeviceRuntime::new(
+        current_session(database.clone(), &key, b"alice"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![]),
+        RecordingKeyPackages::default(),
+    );
+    let (group_id, created) = initial
+        .create_group(CreateGroupRequest {
+            name: "retry quiet reset".into(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(created.failures.is_empty());
+    let mut maintenance_state = initial
+        .session()
+        .group_maintenance(&group_id)
+        .unwrap()
+        .unwrap();
+    maintenance_state.periodic_enrolled = false;
+    maintenance_state.next_periodic_rotation_at = None;
+    initial
+        .session()
+        .put_group_maintenance(&maintenance_state)
+        .unwrap();
+    let source_epoch = initial.session().epoch(&group_id).unwrap();
+    drop(initial);
+
+    let wall = Arc::new(TestWallClock::new(100_000));
+    let monotonic = Arc::new(TestMonotonicClock::default());
+    let mut runtime = AccountDeviceRuntime::new(
+        current_session(database, &key, b"alice"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![])
+            .required_acks(1)
+            .with_group_route(
+                group_id.clone(),
+                group_id.as_slice().to_vec(),
+                vec![TransportEndpoint("wss://group-a.example".into())],
+            ),
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        monotonic.clone(),
+        Arc::new(TestRandom::new(0)),
+    )
+    .with_maintenance_timing(MaintenanceTiming::default());
+
+    let obligation_id = cgka_traits::MessageId::new(vec![0x41; 32]);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: obligation_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Retry,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: 15_000,
+            not_before: None,
+            attempt_count: 1,
+            semantic_rearm_count: 0,
+            last_failure_code: Some("epoch_gap_hold".into()),
+        })
+        .unwrap();
+
+    // A valid peer commit/proposal resets the retrying obligation back to Quiet.
+    runtime.note_valid_state_bearing_input(&group_id).unwrap();
+    let after_reset = runtime
+        .session()
+        .maintenance_obligation(&obligation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_reset.phase, cgka_traits::MaintenancePhase::Quiet);
+    assert_eq!(after_reset.quiet_since, Some(wall.now()));
+    assert_eq!(after_reset.not_before, None);
+
+    // Maintenance does not send a SelfUpdate while the fresh 60 s quiet window lasts.
+    wall.set(100_015);
+    monotonic.set_millis(15_000);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
+    assert_eq!(
+        obligation_phase(&runtime, &obligation_id),
+        cgka_traits::MaintenancePhase::Quiet
+    );
+
+    // A retrying obligation that already owns an in-flight Attempting SelfUpdate
+    // evolution must remain in Retry so it keeps resuming until convergence supersedes it.
+    let in_flight_id = cgka_traits::MessageId::new(vec![0x43; 32]);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: in_flight_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Retry,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: 15_000,
+            not_before: None,
+            attempt_count: 1,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+    runtime
+        .session()
+        .put_group_evolution(&cgka_traits::maintenance::DurableGroupEvolution {
+            id: cgka_traits::MessageId::new(vec![0x44; 32]),
+            group_id: group_id.clone(),
+            source_epoch,
+            target_epoch: cgka_traits::EpochId(source_epoch.0 + 1),
+            phase: cgka_traits::GroupEvolutionPhase::Attempting,
+            semantic: cgka_traits::GroupEvolutionSemantic::SelfUpdate {
+                trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+                obligation_id: Some(in_flight_id.clone()),
+            },
+            own_leaf_before_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            removal_members: Vec::new(),
+            signed_message_id: None,
+            pending_ref: None,
+        })
+        .unwrap();
+    runtime.note_valid_state_bearing_input(&group_id).unwrap();
+    assert_eq!(
+        obligation_phase(&runtime, &in_flight_id),
+        cgka_traits::MaintenancePhase::Retry,
+        "in-flight Attempting SelfUpdate must not be reset to Quiet"
+    );
+}
+
+/// mdk#2102: in groups larger than 10 members, post-join contention jitter
+/// scales beyond the 30 s small-group window and stale jitter deadlines from an
+/// offline gap re-arm instead of firing simultaneously on reopen.
+#[tokio::test]
+async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_stale() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("founder.sqlite");
+    let key = SqlCipherKey::new("marmot large post join jitter key").unwrap();
+    let mut founder = AccountDeviceRuntime::new(
+        current_session(database.clone(), &key, b"founder"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]),
+        RecordingKeyPackages::default(),
+    );
+    let mut peers = Vec::new();
+    let mut peer_kps = Vec::new();
+    for idx in 1..=14u8 {
+        let peer_db = dir.path().join(format!("peer-{idx}.sqlite"));
+        let mut peer = current_session(peer_db, &key, &[idx; 8]);
+        peer_kps.push(peer.fresh_key_package().await.unwrap());
+        peers.push(peer);
+    }
+    let (group_id, _created) = founder
+        .create_group(CreateGroupRequest {
+            name: "fifteen members".into(),
+            description: String::new(),
+            members: peer_kps,
+            required_features: Vec::new(),
+            app_components: Vec::new(),
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let mut maintenance_state = founder
+        .session()
+        .group_maintenance(&group_id)
+        .unwrap()
+        .unwrap();
+    maintenance_state.periodic_enrolled = false;
+    maintenance_state.next_periodic_rotation_at = None;
+    founder
+        .session()
+        .put_group_maintenance(&maintenance_state)
+        .unwrap();
+    let source_epoch = founder.session().epoch(&group_id).unwrap();
+    assert_eq!(founder.group_record(&group_id).unwrap().members.len(), 15);
+    drop(founder);
+
+    let wall = Arc::new(TestWallClock::new(100_000));
+    let monotonic = Arc::new(TestMonotonicClock::default());
+    let mut runtime = AccountDeviceRuntime::new(
+        current_session(database, &key, b"founder"),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![])
+            .required_acks(1)
+            .with_group_route(
+                group_id.clone(),
+                group_id.as_slice().to_vec(),
+                vec![TransportEndpoint("wss://group-a.example".into())],
+            ),
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        monotonic.clone(),
+        Arc::new(TestRandom::new(0)),
+    )
+    .with_maintenance_timing(MaintenanceTiming::default());
+
+    let obligation_id = cgka_traits::MessageId::new(vec![0x42; 32]);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: obligation_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Quiet,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: Some(cgka_traits::Timestamp(99_900)),
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
+            not_before: None,
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+
+    // Quiet -> Jitter for 15 members scales max jitter to 15 * 3 s = 45 s (> 30 s).
+    runtime.run_due_maintenance().await.unwrap();
+    let jitter = runtime
+        .session()
+        .maintenance_obligation(&obligation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jitter.phase, cgka_traits::MaintenancePhase::Jitter);
+    let expected_not_before = cgka_traits::Timestamp(100_000 + 45);
+    assert_eq!(jitter.not_before, Some(expected_not_before));
+
+    // Simulate a 2-minute offline/restart gap where `not_before` expired > 30 s ago:
+    // tick 1 must re-arm into the future instead of firing at t = 0.
+    wall.set(expected_not_before.0 + 120);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
+    let rearmed = runtime
+        .session()
+        .maintenance_obligation(&obligation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rearmed.phase, cgka_traits::MaintenancePhase::Jitter);
+    assert_eq!(
+        rearmed.not_before,
+        Some(cgka_traits::Timestamp(wall.now().0 + 45))
+    );
+
+    // A second stale wake (for example under a coarse 60 s cadence where each
+    // pass lands > 30 s past the re-armed deadline) must NOT re-arm again — it
+    // executes and completes instead of postponing forever.
+    wall.set(rearmed.not_before.unwrap().0 + 60);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        obligation_phase(&runtime, &obligation_id),
+        cgka_traits::MaintenancePhase::Complete
+    );
+    assert_eq!(
+        runtime.session().epoch(&group_id).unwrap().0,
+        source_epoch.0 + 1
+    );
+
+    // An overdue obligation (`operational_target_at <= now`) never re-arms on a
+    // stale wake, even on its very first stale pass in this runtime.
+    let overdue_id = cgka_traits::MessageId::new(vec![0x45; 32]);
+    let overdue_now = wall.now().0 + 1_000;
+    wall.set(overdue_now);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: overdue_id.clone(),
+            group_id: group_id.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Jitter,
+            created_at: cgka_traits::Timestamp(99_000),
+            operational_target_at: Some(cgka_traits::Timestamp(overdue_now - 1)),
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
+            sampled_jitter_ms: cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
+            not_before: Some(cgka_traits::Timestamp(overdue_now - 120)),
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        obligation_phase(&runtime, &overdue_id),
+        cgka_traits::MaintenancePhase::Complete
+    );
+    assert_eq!(
+        runtime.session().epoch(&group_id).unwrap().0,
+        source_epoch.0 + 2
+    );
+}
+
+/// Paused prepared-only publication and paused `run_due_maintenance` must
+/// enforce the expiry check inside the session before staging: if the wall
+/// clock reaches `pending.not_after` between the eligibility read and
+/// preparation, no fresh private material is staged until `resume_maintenance`
+/// (`mdk#2923`).
+#[tokio::test]
+async fn paused_prepared_only_publish_and_maintenance_defer_when_clock_hits_not_after_between_reads()
+ {
+    use std::collections::VecDeque;
+
+    #[derive(Debug)]
+    struct ScriptedWallClock {
+        default_now: AtomicU64,
+        queued: Mutex<VecDeque<u64>>,
+        reads: AtomicU64,
+    }
+
+    impl ScriptedWallClock {
+        fn new(now: u64) -> Self {
+            Self {
+                default_now: AtomicU64::new(now),
+                queued: Mutex::new(VecDeque::new()),
+                reads: AtomicU64::new(0),
+            }
+        }
+
+        fn set_script(&self, queued: Vec<u64>, default_now: u64) {
+            *self.queued.lock().unwrap() = queued.into_iter().collect();
+            self.default_now.store(default_now, Ordering::Relaxed);
+            self.reads.store(0, Ordering::Relaxed);
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::Relaxed)
+        }
+    }
+
+    impl WallClock for ScriptedWallClock {
+        fn now(&self) -> Timestamp {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(next) = self.queued.lock().unwrap().pop_front() {
+                Timestamp(next)
+            } else {
+                Timestamp(self.default_now.load(Ordering::Relaxed))
+            }
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.now().0.saturating_mul(1_000)
+        }
+    }
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("marmot kp paused prepared-only boundary").unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let publisher = FlakyKeyPackages::new(1);
+    let start = unix_now();
+    let wall = Arc::new(ScriptedWallClock::new(start));
+    let routing = StaticTransportRouting::new(vec![])
+        .key_package_endpoints(vec![TransportEndpoint("wss://keys-a.example".into())]);
+    let mut runtime = AccountDeviceRuntime::new(
+        session(database, &key, b"alice"),
+        RecordingAdapter::default(),
+        routing,
+        publisher.clone(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(29)),
+    );
+
+    // Stage one pending replacement whose initial publish fails so its private
+    // material stays persisted awaiting retry, then give it a short expiry
+    // (`start + 300`) well past retry backoff and well before any newly
+    // generated KeyPackage's lifetime.
+    assert!(
+        runtime.publish_fresh_key_package().await.is_err(),
+        "initial publish failure stages a pending replacement"
+    );
+    assert_eq!(publisher.publications().len(), 1);
+    let mut lifecycle = runtime
+        .key_package_maintenance_status()
+        .unwrap()
+        .expect("lifecycle staged");
+    let not_after = start + 300;
+    let old_ref = {
+        let staged = lifecycle
+            .pending_replacement
+            .as_mut()
+            .expect("pending replacement staged");
+        staged.not_after = Timestamp(not_after);
+        staged.key_package_ref.clone()
+    };
+    runtime
+        .session()
+        .put_key_package_lifecycle_for(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
+    let owned_before = runtime.durably_owned_key_packages().unwrap();
+    assert_eq!(owned_before.len(), 1);
+
+    runtime.pause_maintenance();
+
+    // 1) Direct caller: `has_prepared_key_package_replacement_for` reads
+    //    `not_after - 1` (eligible), then `publish_prepared_key_package` reads
+    //    `not_after` (expired) and returns `Ok(None)` without staging fresh
+    //    private material.
+    wall.set_script(vec![not_after - 1], not_after);
+    assert!(
+        runtime
+            .has_prepared_key_package_replacement_for(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap(),
+        "prepared replacement is still usable at not_after - 1"
+    );
+    let retried = runtime
+        .publish_prepared_key_package()
+        .await
+        .expect("prepared-only publish defers cleanly when expired");
+    assert!(
+        retried.is_none(),
+        "prepared-only publish must return Ok(None) instead of staging fresh material"
+    );
+    assert_eq!(publisher.publications().len(), 1);
+    assert_eq!(
+        runtime.durably_owned_key_packages().unwrap(),
+        owned_before,
+        "no fresh private material staged while paused"
+    );
+    assert_eq!(
+        runtime
+            .key_package_maintenance_status()
+            .unwrap()
+            .expect("lifecycle")
+            .pending_replacement
+            .as_ref()
+            .map(|pending| pending.key_package_ref.as_slice()),
+        Some(old_ref.as_slice()),
+        "expired pending replacement stays untouched while paused"
+    );
+
+    // 2) Scheduled `run_due_maintenance()` while paused: start with the clock
+    //    at `not_after - 1` for the initial expiry sweep (so the staged
+    //    replacement is not swept) and `not_after` thereafter to record the
+    //    baseline read count when `has_prepared_key_package_replacement_for`
+    //    skips publication. Then step the flip point forward one `now()` read
+    //    at a time until `has_prepared_key_package_replacement_for` reads
+    //    `not_after - 1` and `prepare_key_package_replacement_for` reads
+    //    `not_after` (observing one extra clock read without publishing or
+    //    staging fresh private material).
+    wall.set_script(vec![not_after - 1], not_after);
+    runtime.run_due_maintenance().await.unwrap();
+    let mut prev_reads = wall.reads();
+    assert_eq!(publisher.publications().len(), 1);
+
+    let mut hit_boundary = false;
+    for flip_after in 2..=prev_reads + 4 {
+        wall.set_script(vec![not_after - 1; flip_after as usize], not_after);
+        runtime.run_due_maintenance().await.unwrap();
+        assert_eq!(
+            publisher.publications().len(),
+            1,
+            "paused run_due_maintenance must not publish after clock hits not_after (flip_after={flip_after})"
+        );
+        assert_eq!(
+            runtime.durably_owned_key_packages().unwrap(),
+            owned_before,
+            "paused run_due_maintenance must not stage fresh private material (flip_after={flip_after})"
+        );
+        assert_eq!(
+            runtime
+                .key_package_maintenance_status()
+                .unwrap()
+                .expect("lifecycle")
+                .pending_replacement
+                .as_ref()
+                .map(|pending| pending.key_package_ref.as_slice()),
+            Some(old_ref.as_slice()),
+            "paused run_due_maintenance must leave staged ref unchanged (flip_after={flip_after})"
+        );
+        let reads = wall.reads();
+        if reads > prev_reads {
+            hit_boundary = true;
+            break;
+        }
+        prev_reads = reads;
+    }
+    assert!(
+        hit_boundary,
+        "expected paused run_due_maintenance to enter PreparedOnly preparation at not_after"
+    );
+
+    // 3) Resuming maintenance allows fresh staging and publication at `not_after`.
+    runtime.resume_maintenance();
+    wall.set_script(vec![], not_after);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(publisher.publications().len(), 2);
+    let resumed = runtime
+        .key_package_maintenance_status()
+        .unwrap()
+        .expect("lifecycle after resume");
+    assert!(resumed.pending_replacement.is_none());
+    assert_ne!(
+        resumed.current_key_package_ref.as_deref(),
+        Some(old_ref.as_slice()),
+        "resumed maintenance staged and published a fresh KeyPackage"
     );
 }

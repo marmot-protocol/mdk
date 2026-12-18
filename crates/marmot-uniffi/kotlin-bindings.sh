@@ -50,20 +50,7 @@ source "$TOOL_DIR/marmotkit-endpoints.env"
 CRATE_NAME="marmot-uniffi"
 LIB_BASENAME="marmot_uniffi"
 
-FEATURE_ARGS=()
-BINDGEN_FEATURES="cli"
-if [[ "${OTLP_EXPORT:-0}" == "1" || "${OTLP_EXPORT:-}" == "true" ]]; then
-  FEATURE_ARGS=(--features otlp-export)
-  BINDGEN_FEATURES="cli,otlp-export"
-fi
-if [[ "${PRODUCT_ANALYTICS_EXPORT:-0}" == "1" || "${PRODUCT_ANALYTICS_EXPORT:-}" == "true" ]]; then
-  FEATURE_ARGS+=(--features product-analytics-export)
-  BINDGEN_FEATURES="${BINDGEN_FEATURES},product-analytics-export"
-fi
-if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
-  FEATURE_ARGS+=(--features app-performance-telemetry)
-  BINDGEN_FEATURES="${BINDGEN_FEATURES},app-performance-telemetry"
-fi
+source "$TOOL_DIR/binding-features.sh"
 
 ANDROID_API="${ANDROID_API:-26}"
 ANDROID_ABIS="${ANDROID_ABIS:-arm64-v8a armeabi-v7a x86 x86_64}"
@@ -238,7 +225,7 @@ if [[ "$MODE" != native ]]; then
   RUSTFLAGS="" cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Kotlin bindings"
-  RUSTFLAGS="" cargo run --locked --release --timings -p "$CRATE_NAME" --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- \
+  RUSTFLAGS="" cargo run --locked --release --timings "${BINDGEN_ARGS[@]}" --bin uniffi-bindgen -- \
     generate \
     --library "$(host_dylib_path)" \
     --language kotlin \

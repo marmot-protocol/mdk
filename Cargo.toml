@@ -13,8 +13,6 @@ members = [
     "crates/transport-nostr-peeler",
     "crates/transport-nostr-adapter",
     "crates/transport-nostr",
-    "crates/agent-control",
-    "crates/agent-connector",
     "crates/marmot-forensics",
     "crates/marmot-markdown-ast",
     "crates/marmot-markdown",
@@ -24,26 +22,29 @@ members = [
     "crates/marmot-app",
     "crates/marmot-app/tests",
     "crates/marmot-uniffi",
+    "crates/marmot-uniffi/bindgen",
     "crates/marmot-uniffi-macros",
     "crates/marmot-c",
     "crates/cli",
     "crates/workspace-hack",
-    "integrations/terminal-harness",
-    "integrations/claude/marmot",
-    "integrations/codex/marmot",
-    "integrations/opencode/marmot",
-    "integrations/pi/marmot",
-    "integrations/goose/marmot",
     "fuzz",
 ]
 
 [workspace.package]
 edition = "2024"
-version = "0.23.0-dev"
+version = "0.24.0-dev"
 license = "MIT"
 publish = false
 
+[workspace.lints.clippy]
+# Members inherit these with `[lints] workspace = true`. A lint escape is
+# `#[expect(lint, reason = "...")]`: the reason stays on the escape, and the
+# escape fails once the code it excused no longer trips the lint.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
 [workspace.dependencies]
+uniffi = "0.29.4"
 # Offline audit-schema validation; never enable remote reference resolution.
 jsonschema = { version = "0.56.0", default-features = false }
 # OpenMLS family — exact-pinned to an upstream main commit. It carries the
@@ -65,6 +66,9 @@ openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev
 openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
 openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
 openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", features = ["extensions-draft"] }
+hpke-rs = { version = "0.8", default-features = false, features = ["hazmat", "serialization"] }
+hpke-rs-crypto = "0.8"
+hpke-rs-rust-crypto = { version = "0.8", default-features = false, features = ["experimental"] }
 tls_codec = "~0.5"
 
 # async
@@ -79,7 +83,7 @@ quote = "1"
 syn = { version = "2", features = ["full"] }
 
 # utils
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -95,7 +99,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 clap = { version = "4.6", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+crc32fast = "1"
 # General-category lookups for the terminal untrusted-text sanitizer (drop the
 # whole Cf format class instead of a drifting hardcoded denylist).
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
@@ -118,6 +122,10 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 webpki-roots = "1"
 libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["mlkem768"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 zeroize = "1"
 # Recovery words for backups (mdk#2628 4.4): 12 BIP-39 English words. Already
 # in the lockfile through nostr's NIP-06 support.
@@ -126,7 +134,8 @@ keyring-core = "1"
 nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["std", "rand", "os-rng", "nip04", "nip49", "nip59"] }
 nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
 nostr-gossip = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
-nostr-relay-builder = "0.44"
+nostr-database = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
+nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 # OTLP export (behind the marmot-app `otlp-export` feature): map pre-aggregated
 # relay telemetry straight to the OTLP protobuf and POST it over the existing
 # reqwest/rustls stack, so the SDK's record-time histogram API is not needed.
@@ -134,14 +143,13 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
 prost = "0.14"
 rusqlite = { version = "0.41.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "trace"] }
 tempfile = "3"
-flate2 = "1"
-uuid = { version = "1", features = ["v4"] }
+miniz_oxide = "0.8"
 
 # test
 proptest = "1"
 insta = { version = "1", features = ["json"] }
 stateright = "0.31.0"
-criterion = { version = "0.5", features = ["async_tokio"] }
+criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support", "rayon"] }
 
 # workspace-internal
 fs-private = { path = "crates/fs-private" }
@@ -156,7 +164,6 @@ cgka-conformance-simulator = { path = "crates/cgka-conformance-simulator" }
 transport-nostr-peeler = { path = "crates/transport-nostr-peeler" }
 transport-nostr-adapter = { path = "crates/transport-nostr-adapter" }
 transport-nostr = { path = "crates/transport-nostr" }
-agent-control = { path = "crates/agent-control" }
 marmot-forensics = { path = "crates/marmot-forensics" }
 marmot-markdown-ast = { path = "crates/marmot-markdown-ast" }
 marmot-markdown = { path = "crates/marmot-markdown" }
@@ -166,7 +173,6 @@ marmot-observability = { path = "crates/marmot-observability" }
 marmot-app = { path = "crates/marmot-app" }
 marmot-uniffi = { path = "crates/marmot-uniffi" }
 marmot-uniffi-macros = { path = "crates/marmot-uniffi-macros" }
-marmot-terminal-harness = { path = "integrations/terminal-harness" }
 # Generated feature unification (`just workspace-hack`, .config/hakari.toml).
 workspace-hack = { path = "crates/workspace-hack" }
 

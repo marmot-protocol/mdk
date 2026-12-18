@@ -7,11 +7,11 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 
 ## Integration binaries (6)
 
-- `app_runtime_journeys/main.rs` — public-runtime journeys (root), `app_runtime_interaction_journeys`, `app_runtime_adapter`, `public_app_families`, `app_generated_variance`
+- `app_runtime_journeys/main.rs` — public-runtime journeys (root), `app_runtime_interaction_journeys`, `app_runtime_adapter`, `public_app_families`, `app_generated_variance`, `app_reinit_auto_upgrade` (`test-policy-overrides`), `pq_multi_device_journeys` (PQ multi-device journeys; ReInit journeys gated on `test-policy-overrides`)
 - `convergence_verification/main.rs` — `adversarial_reliability_campaigns`, `independent_reference_model`, `lifecycle_model`, `mutation_adequacy`, `policy_sweeps` (`test-policy-overrides`), `protocol_decision_gate`, `route_assurance`, `semantic_reduction`
 - `process_orchestrator.rs` — standalone process-group orchestrator (exclusive nextest group)
 - `proptest_invariants.rs` — standalone property suite (`conformance-slow`)
-- `simulator/main.rs` — remaining simulator harnesses (23 modules sharing `support/offline_catchup.rs`)
+- `simulator/main.rs` — remaining simulator harnesses (24 modules sharing `support/offline_catchup.rs`)
 - `tracing_audit.rs` — standalone std-only static tracing audit (`just tracing-audit`)
 
 ## Files
@@ -62,6 +62,22 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
     one device with a removal and reopen, two admins editing different profile fields at the same instant, a
     concurrent invite plus rename, a member removed while its device is closed, a voluntary leave with three
     remaining auto-committers, and the explicit slow manual self-update. Same harness and evidence layout as `app_runtime_journeys.rs`; see `../APP_PATH_COVERAGE.md`.
+
+- **File:** `app_runtime_journeys/app_reinit_auto_upgrade.rs`
+  - **Owns:** The public automatic `ReInit` upgrade journey (mdk#3976): a direct message with only the direct-message
+    tier on, then a three-member group whose two co-admins reopen with MDK's default tiers and run their passes at
+    once, each settle on one post-quantum successor
+    (the two-commit race itself is marmot-session's), with chat lists,
+    unread counts and timelines free of kinds 462/463 and messaging afterwards. Ignored without
+    `test-policy-overrides` (`just simulator-pq-auto-upgrade`).
+
+- **File:** `app_runtime_journeys/pq_multi_device_journeys.rs`
+  - **Owns:** Five post-quantum multi-device public-app acceptance journeys on loopback relay + loopback Blossom:
+    PQ device pairing (`0x0020` device group + `0x800e`/`0x8011`/`0x800d` + `kind 478` seed sync across offline/restart +
+    unlinked sign-in `other_pq_key` alert), multi-device staggered `ReInit` (`0x0001 -> 0x0020`, `test-policy-overrides`),
+    `0x800d` same-account device removal races across separate OS processes, multi-device peer PQ key pinning
+    (`PeerPqKeyUnconfirmed`, reorg-back Commit alert clearing, and confirmation), and push-v2 KEM hold & ReInit
+    unblock (`post_quantum_push_hold`, `test-policy-overrides`).
 
 - **File:** `convergence_verification/adversarial_reliability_campaigns.rs`
   - **Owns:** `adversarial-reliability/v1` catalog coverage, small headline regressions, and the ignored sustained,
@@ -149,7 +165,13 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
   - **Owns:** `test-policy-overrides` one-variable policy curves and named boundary failures.
 
 - **File:** `simulator/openmls_replay_probe.rs`
-  - **Owns:** OpenMLS replay and candidate materialization probes.
+  - **Owns:** OpenMLS replay and candidate materialization probes (classical `0x0001` and native PQ `0x0020`).
+
+- **File:** `simulator/pq_pressure_and_chaos.rs`
+  - **Owns:** Native PQ (`0x0020` + `0x8011` + `0x8014`) v3 preflight, file-backed `0x8011` restart persistence,
+    `pq-large-group-pressure/v1` and `pq-offline-catchup-pressure/v1` family contracts and strict-oracle canaries,
+    native `0x0020` `RecoverMembers` recovery, `RetainedRelaySubject` PQ ReInit chaos, and multi-device `0x800d`
+    sibling mutual-removal + ReInit offline catch-up.
 
 - **File:** `proptest_invariants.rs`
   - **Owns:** Property tests for selector order, canonicalization, capability matrices, lifecycle/restart behavior,

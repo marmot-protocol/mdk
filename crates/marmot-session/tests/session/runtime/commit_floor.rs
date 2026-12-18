@@ -158,6 +158,47 @@ async fn a_commit_every_relay_refuses_for_size_rolls_back_unsent() {
     assert!(runtime.session().outbound_fanouts().unwrap().is_empty());
 }
 
+/// A maintenance self-update every relay refuses for its size does not build
+/// the same commit again on the next pass (mdk#4282). Its UpdatePath shrinks
+/// only when other members' commits fill in the tree, so it waits for a
+/// peer's commit, or an hour in case a relay's limit changes.
+#[tokio::test]
+async fn a_self_update_every_relay_refuses_for_size_waits_for_the_tree_to_change() {
+    let relay = TransportEndpoint("wss://floor-self-update.example".into());
+    let (fixture, alice) = FloorFixture::new("floor-self-update", &[&relay]).await;
+    let adapter = RecordingAdapter::default();
+    adapter.refuse_commits_as_too_large(vec![relay.clone()]);
+    let mut runtime = fixture
+        .runtime(alice, &adapter)
+        .with_maintenance_timing(MaintenanceTiming::immediate());
+    let obligation = runtime.schedule_manual_self_update(&fixture.group_id).unwrap();
+    let built = |adapter: &RecordingAdapter| adapter.commit_size_checks().len();
+    for _ in 0..3 {
+        runtime.run_due_maintenance().await.unwrap();
+    }
+    assert_eq!(built(&adapter), 1, "refused once");
+    let waiting = runtime.session().maintenance_obligation(&obligation).unwrap().unwrap();
+    assert_eq!(waiting.last_failure_code.as_deref(), Some("event_too_large"));
+
+    for _ in 0..3 {
+        runtime.run_due_maintenance().await.unwrap();
+    }
+    assert_eq!(built(&adapter), 1, "not rebuilt over the same tree");
+
+    runtime.note_valid_state_bearing_input(&fixture.group_id).unwrap();
+    for _ in 0..3 {
+        runtime.run_due_maintenance().await.unwrap();
+    }
+    assert_eq!(built(&adapter), 2, "a peer's commit brings it back");
+
+    fixture.wall.set(fixture.wall.now().0 + HOUR);
+    for _ in 0..3 {
+        runtime.run_due_maintenance().await.unwrap();
+    }
+    assert_eq!(built(&adapter), 3, "and so does the hour");
+    assert_eq!(runtime.session().epoch(&fixture.group_id).unwrap().0, 1);
+}
+
 /// One relay refuses the commit for its size and the other accepts it: the
 /// commit confirms, and the refused relay ends `Failed` with the size proof.
 /// Commits go through the commit entry point; application messages do not,
@@ -467,6 +508,7 @@ async fn a_relay_that_answered_rate_limited_keeps_the_commit_pending() {
         kind,
         rejection_category: Some(category),
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: false,
     };
     let adapter = RecordingAdapter::default();
@@ -524,6 +566,7 @@ async fn a_held_relay_keeps_the_exposure_it_had() {
         kind: TransportEndpointFailureKind::RetryableUnavailable,
         rejection_category: None,
         size_class: None,
+        required_pow_difficulty: None,
         pre_send: true,
     };
     let adapter = RecordingAdapter::default();
@@ -536,6 +579,7 @@ async fn a_held_relay_keeps_the_exposure_it_had() {
                 kind: TransportEndpointFailureKind::PossiblyExposed,
                 rejection_category: None,
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send: false,
             },
             hold(&exposed),
@@ -601,6 +645,7 @@ async fn a_relay_answer_stored_before_the_upgrade_keeps_the_commit_pending() {
                 kind,
                 rejection_category: category,
                 size_class: None,
+                required_pow_difficulty: None,
                 pre_send,
             }
         };

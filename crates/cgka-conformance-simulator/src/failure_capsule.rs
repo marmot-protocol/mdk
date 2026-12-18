@@ -437,7 +437,7 @@ pub fn promote_failure_capsule_to_vector(
             .generated
             .as_ref()
             .map(|generated| generated.seed),
-        application_profile: None,
+        application_profile: crate::family::scenario_application_profile_contract(&scenario),
         scenario,
         expected_trace,
         expected_outcomes: capsule.report.expected_outcomes.clone(),

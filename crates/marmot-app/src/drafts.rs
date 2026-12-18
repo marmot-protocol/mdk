@@ -41,9 +41,10 @@ impl fmt::Debug for MessageDraftAttachment {
 /// attachment already in the draft, kept as stored, or the id of one to
 /// remove. Retaining places a kept attachment in the save's order without
 /// its bytes crossing again.
-// Public request DTO shared directly with C/UniFFI bindings; keeping `Inline`
-// unboxed preserves the crate boundary without adding host-facing allocation churn.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI/C request DTO crosses the FFI by value; boxing `Inline` changes the binding shape"
+)]
 #[derive(Clone, PartialEq)]
 pub enum MessageDraftAttachmentInput {
     Inline(MessageDraftAttachment),
@@ -381,10 +382,15 @@ impl MarmotApp {
         expected: &MessageDraftRevision,
         content: &str,
         reply: Option<&str>,
-        attachments: Vec<MessageDraftAttachmentInput>,
+        mut attachments: Vec<MessageDraftAttachmentInput>,
         keep_unnamed: bool,
     ) -> Result<SelectedMessageDraft, AppError> {
         validate_message_draft_inputs(&attachments)?;
+        for input in &mut attachments {
+            if let MessageDraftAttachmentInput::Inline(attachment) = input {
+                sanitize_draft_inline_attachment(&mut attachment.plaintext);
+            }
+        }
         let storage = self.draft_storage(account_ref)?;
         let attachments = attachments.into_iter().map(Into::into).collect::<Vec<_>>();
         let group = expected.group_id_hex();
@@ -428,7 +434,7 @@ impl MarmotApp {
     ) -> Result<T, AppError> {
         let files = self.draft_files(storage, group);
         let result = write()?;
-        self.unlink_released_draft_files(account_ref, storage, &files);
+        self.unlink_released_media_files(account_ref, storage, &files);
         Ok(result)
     }
     /// The staged files a group's draft owns now. Best effort: a failed read
@@ -445,7 +451,7 @@ impl MarmotApp {
     }
     /// Unlinks those of `files` whose rows are gone. Best effort; the sweep
     /// removes anything left. Blocking.
-    pub(crate) fn unlink_released_draft_files(
+    pub(crate) fn unlink_released_media_files(
         &self,
         account_ref: &str,
         storage: &storage_sqlite::SqliteAccountStorage,
@@ -537,11 +543,14 @@ impl MarmotApp {
         group_id_hex: &str,
         content: &str,
         reply_to_message_id_hex: Option<&str>,
-        media_attachments: Vec<MessageDraftAttachment>,
+        mut media_attachments: Vec<MessageDraftAttachment>,
     ) -> Result<MessageDraft, AppError> {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
         validate_message_draft_attachments(&media_attachments)?;
+        for attachment in &mut media_attachments {
+            sanitize_draft_inline_attachment(&mut attachment.plaintext);
+        }
         let attachments = media_attachments
             .into_iter()
             .map(Into::into)
@@ -555,11 +564,11 @@ impl MarmotApp {
             &attachments,
         );
         if result.is_ok() {
-            self.unlink_released_draft_files(&account.label, &storage, &files);
+            self.unlink_released_media_files(&account.label, &storage, &files);
         }
         match result {
             Ok(draft) => {
-                self.notify_draft_changed(&account.label, group_id_hex);
+                self.notify_draft_changed(&account.label, &draft.group_id_hex);
                 Ok(draft.into())
             }
             Err(StorageError::NotFound) => Err(AppError::UnknownGroup(group_id_hex.to_owned())),
@@ -576,10 +585,12 @@ impl MarmotApp {
         let account = self.account_home().account(account_ref)?;
         self.ensure_account_state(&account.label)?;
         let storage = self.account_storage(&account.label)?;
-        self.releasing_draft_files(&account.label, &storage, group_id_hex, || {
-            Ok(storage.app_storage().delete_message_draft(group_id_hex)?)
+        let head = self.releasing_draft_files(&account.label, &storage, group_id_hex, || {
+            Ok(storage
+                .app_storage()
+                .delete_message_draft_at_head(group_id_hex)?)
         })?;
-        self.notify_draft_changed(&account.label, group_id_hex);
+        self.notify_draft_changed(&account.label, &head);
         Ok(())
     }
 }
@@ -610,6 +621,17 @@ fn validate_message_draft_inputs(inputs: &[MessageDraftAttachmentInput]) -> Resu
         }
     }
     Ok(())
+}
+
+/// Strip metadata from valid inline draft images on save, while leaving a
+/// malformed container untouched so saving the user's draft text is not
+/// blocked; upload staging still fails closed before any bytes leave the device.
+fn sanitize_draft_inline_attachment(plaintext: &mut Vec<u8>) {
+    if let Ok(std::borrow::Cow::Owned(cleaned)) =
+        crate::media::image_sanitize::sanitize_attachment_bytes(plaintext)
+    {
+        *plaintext = cleaned;
+    }
 }
 
 fn validate_attachment_id<'a>(ids: &mut HashSet<&'a str>, id: &'a str) -> Result<(), AppError> {

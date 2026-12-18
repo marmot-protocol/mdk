@@ -230,7 +230,13 @@ pub(crate) fn encode_small_state_items(items: &[SmallStateItem]) -> String {
 
 /// The items [`encode_small_state_items`] wrote, read as an update's are,
 /// from content of at most `limit` bytes. Unlike an update, it may hold none.
-#[cfg_attr(not(test), allow(dead_code))] // Restoring backups (mdk#2628 4.4c) opens them.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "restoring backups (mdk#2628 4.4c) opens them; only tests do so far"
+    )
+)]
 pub(crate) fn decode_small_state_items(
     content: &str,
     limit: usize,

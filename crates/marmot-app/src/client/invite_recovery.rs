@@ -32,7 +32,7 @@ impl AppClient {
             .account_storage(&self.state.label)?
             .list_welcomes()?
             .into_iter()
-            .filter(|offer| offer.rejoin.is_some())
+            .filter(|offer| offer.rejoin.is_some() && offer.reinit_deferred.is_none())
             .map(|offer| (offer.message_id, offer.group_id))
             .collect())
     }
@@ -59,6 +59,7 @@ impl AppClient {
         group_id: &cgka_traits::GroupId,
     ) -> Result<crate::GroupRecoveryStatus, AppError> {
         let read = self.read_recovery()?;
+        let group_id = &self.resolve_group_id(group_id)?;
         let group = self.runtime.group_record(group_id)?;
         let judged_at = crate::client::read_state::system_clock_now();
         self.group_recovery_status_in(group_id, &group, &read, &LiveFacts(self), None, judged_at)
@@ -190,7 +191,13 @@ impl AppClient {
     /// `spawn_media_http` + [`Self::finish_confirm_group_rejoin_step`] instead
     /// so any external ratchet-tree Blossom fetch runs off-worker under a
     /// media permit.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "production workers split confirm_group_rejoin across off-worker media fetches; only tests and test-support call the synchronous helper"
+        )
+    )]
     pub async fn confirm_group_rejoin(
         &mut self,
         welcome_id: &cgka_traits::MessageId,
@@ -502,8 +509,18 @@ impl AppClient {
                         .await;
                     resolution.finish(&resolved);
                     let resolved = match resolved {
-                        Ok(resolved) => {
+                        Ok(mut resolved) => {
                             self.record_key_package_read_coverage(resolved.stats.key_package_reads);
+                            // An account whose KeyPackages are all refused
+                            // against its pin has none to reissue with, as
+                            // when it published none: the reissue needs
+                            // every invitee (`reissue_invite_with_key_packages`).
+                            if self.check_selected_pq_keys(
+                                &mut resolved.key_packages,
+                                &mut resolved.member_outcomes,
+                            )? {
+                                break;
+                            }
                             resolved.key_packages
                         }
                         Err(_) => break,
@@ -873,36 +890,30 @@ mod tests {
         )
         .unwrap();
         let before_events = relay.published_event_ids().len();
-        let before_kp = client
-            .runtime
-            .key_package_maintenance_status()
-            .unwrap()
-            .and_then(|s| s.authored_event_id);
+        // The Challenge answers with a KeyPackage in the chat's suite.
+        use cgka_traits::MaintenanceStorage as _;
+        let suite = client.runtime.group_ciphersuite_id(&group).unwrap();
+        let chat_suite_kp = |client: &crate::AppClient| {
+            client
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .key_package_lifecycle(suite)
+                .unwrap()
+                .and_then(|lifecycle| lifecycle.authored_event_id)
+        };
+        let before_kp = chat_suite_kp(&client);
 
         client.advance_auto_recovery().await.unwrap();
         let after_auto_recovery = storage.list_group_recoveries().unwrap();
         assert_eq!(after_auto_recovery[0].phase, GroupRecoveryPhase::Challenge);
         assert_eq!(relay.published_event_ids().len(), before_events);
-        assert_eq!(
-            client
-                .runtime
-                .key_package_maintenance_status()
-                .unwrap()
-                .and_then(|s| s.authored_event_id),
-            before_kp
-        );
+        assert_eq!(chat_suite_kp(&client), before_kp);
 
         // Once interactive onboarding completes, recovery proceeds and publishes.
         home.complete_account_setup("alice").unwrap();
         client.advance_auto_recovery().await.unwrap();
-        assert_ne!(
-            client
-                .runtime
-                .key_package_maintenance_status()
-                .unwrap()
-                .and_then(|s| s.authored_event_id),
-            before_kp
-        );
+        assert_ne!(chat_suite_kp(&client), before_kp);
         assert!(relay.published_event_ids().len() > before_events);
     }
 }

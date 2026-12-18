@@ -7,7 +7,8 @@ use marmot_app::{
     AppError, AppMessageQuery, MarmotApp, MarmotAppConfig, MarmotAppEvent,
     RuntimeTimelineMessagesSubscription, TimelineMessageQuery, TimelinePage,
 };
-use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, RelayBuilder};
+use nostr_memory::MemoryDatabase;
+use std::num::NonZeroUsize;
 
 use crate::limited_relay;
 
@@ -175,10 +176,8 @@ async fn members_share_real_activity_targets_and_reactions_after_reopen() {
 async fn scoped_reactions_after_reopen() {
     storage_sqlite::relax_storage_for_test_process();
     let (_relay, url) = limited_relay::relay_publishing_with(
-        RelayBuilder::default().database(MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(256),
-        })),
+        limited_relay::app_relay_builder()
+            .database(MemoryDatabase::bounded(NonZeroUsize::new(256).unwrap())),
         Some(500),
     )
     .await;
@@ -191,9 +190,14 @@ async fn scoped_reactions_after_reopen() {
         .account_id_hex;
     let bob_home = AccountHome::open(bob_dir.path());
     let bob_id = bob_home.create_account("bob").unwrap().account_id_hex;
-    AccountHome::open(sibling_dir.path())
+    let sibling_home = AccountHome::open(sibling_dir.path());
+    sibling_home
         .import_account("bob", &bob_home.reveal_nsec("bob").unwrap())
         .unwrap();
+    // A sibling holds the account's post-quantum key, as linking leaves it;
+    // peers' pins treat another key as a key change (mdk#4157).
+    let seed = bob_home.ensure_pq_identity_seed("bob").unwrap();
+    sibling_home.replace_pq_identity_seed("bob", &seed).unwrap();
     let alice_app = open(&alice_dir, &url);
     let bob_app = open(&bob_dir, &url);
     let sibling_app = open(&sibling_dir, &url);

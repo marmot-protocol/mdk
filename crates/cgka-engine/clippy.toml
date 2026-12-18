@@ -4,20 +4,20 @@
 # retained anchor's, not live state (mdk#3272). A read that needs a
 # quarantined group's raw record (open-time recovery and hydration, forget,
 # routing and retention of its input, code inside an already gated pass or
-# window) allows this lint at the site and says why.
+# window) expects this lint at the site with its `reason`.
 #
 # Engine paths load a group's OpenMLS state only through
 # `Engine::load_mls_group_in` (and `load_mls_group` / `take_mls_group` above
 # it), which refuses a group whose rewind restore failed: until the next open
 # its OpenMLS state is that anchor's too (mdk#3280). A load that may skip the
 # check (hydration, a cleanup of state its own operation made, code inside a
-# rewind window or an already gated pass) allows this lint and says why.
+# rewind window or an already gated pass) expects this lint with its `reason`.
 #
 # Engine code reads time through its injected clocks: `Engine::monotonic` for
 # in-process budgets, deadlines and duration metrics, `wall_clock` for
 # timestamps, `convergence_clock` for convergence scheduling. Code with no
 # engine in scope takes the reading as an argument (mdk#3496). Only the system
-# clock implementations allow this lint, and `key_package::lifetime_clock_now`,
+# clock implementations expect this lint, and `key_package::lifetime_clock_now`,
 # which has to agree with the clock OpenMLS checks a KeyPackage lifetime
 # against.
 disallowed-methods = [
@@ -26,4 +26,25 @@ disallowed-methods = [
     { path = "openmls::group::MlsGroup::load", reason = "load through Engine::load_mls_group_in, which refuses a group whose rewind restore failed" },
     { path = "std::time::Instant::now", reason = "read Engine::monotonic, or take a MonotonicClock reading as an argument" },
     { path = "std::time::SystemTime::now", reason = "read Engine::wall_clock, or take a Timestamp as an argument" },
+    # Workspace-wide fs-private bans (see the root clippy.toml).
+    { path = "std::fs::File::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "std::fs::File::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "std::fs::OpenOptions::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "std::fs::OpenOptions::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "std::fs::write", reason = "write files through fs_private::write_private (0600 at creation)" },
+    { path = "std::fs::copy", reason = "copy keeps the source's mode; write the copy through fs-private" },
+    { path = "std::fs::create_dir", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "std::fs::create_dir_all", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "std::fs::DirBuilder::create", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "std::os::unix::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private", allow-invalid = true },
+    { path = "tokio::fs::File::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "tokio::fs::File::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "tokio::fs::OpenOptions::create", reason = "create files through fs-private (0600 at creation)" },
+    { path = "tokio::fs::OpenOptions::create_new", reason = "create files through fs_private::create_new_private (0600 at creation)" },
+    { path = "tokio::fs::write", reason = "write files through fs_private::write_private (0600 at creation)" },
+    { path = "tokio::fs::copy", reason = "copy keeps the source's mode; write the copy through fs-private" },
+    { path = "tokio::fs::create_dir", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "tokio::fs::create_dir_all", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "tokio::fs::DirBuilder::create", reason = "create directories through fs_private::create_dir_all_private (0700 at creation)" },
+    { path = "tokio::net::UnixListener::bind", reason = "bind sockets through fs_private::bind_unix_listener_private", allow-invalid = true },
 ]

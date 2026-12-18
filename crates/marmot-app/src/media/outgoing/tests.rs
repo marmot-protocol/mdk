@@ -1,8 +1,15 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::*;
+use crate::media::UploadRules;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use media_store::memory::MemoryCatalog;
 use std::path::PathBuf;
+use transport_nostr_peeler::MarmotNostrSigner;
 
 fn store() -> (tempfile::TempDir, MemoryCatalog, MediaStore<MemoryCatalog>) {
     let directory = tempfile::tempdir().unwrap();
@@ -174,13 +181,18 @@ enum Reply {
     Descriptor,
     DescriptorWithoutHash,
     DescriptorWrongSize,
+    /// `{}`: a server that omits every BUD-02 field.
+    BareDescriptor,
 }
 
 /// One connection per scripted reply, in order. Every request body is read
 /// completely and its SHA-256 reported, so tests can prove identical retries.
 async fn scripted_upload_server(
     replies: Vec<Reply>,
-) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<(String, nostr::prelude::PublicKey)>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -217,12 +229,14 @@ async fn scripted_upload_server(
                 request.extend_from_slice(&buffer[..count]);
             }
             let hash = hex::encode(Sha256::digest(&request[end..end + size]));
-            let _ = bodies.send(hash.clone());
+            let author = crate::media::tests::blossom_upload_author(&headers, &server_url, &hash);
+            let _ = bodies.send((hash.clone(), author));
             let (status, body) = match reply {
                 Reply::Status(status) => (status, String::new()),
                 Reply::Descriptor => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "sha256": hash, "size": size}).to_string()),
                 Reply::DescriptorWithoutHash => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "size": size}).to_string()),
                 Reply::DescriptorWrongSize => (200, serde_json::json!({"url": format!("{server_url}/{hash}"), "sha256": hash, "size": size + 1}).to_string()),
+                Reply::BareDescriptor => (200, "{}".to_owned()),
             };
             let _ = socket
                 .write_all(format!("HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
@@ -238,6 +252,16 @@ async fn upload_with(
     sources: Vec<StagedSource>,
     control: Arc<MediaFileTransferControl>,
 ) -> Result<MediaUploadResult, AppError> {
+    upload_with_rules(media, servers, sources, control, UploadRules::File).await
+}
+
+async fn upload_with_rules(
+    media: &MediaStore<MemoryCatalog>,
+    servers: &[String],
+    sources: Vec<StagedSource>,
+    control: Arc<MediaFileTransferControl>,
+    rules: UploadRules,
+) -> Result<MediaUploadResult, AppError> {
     let allowed = ["blossom-v1".to_owned()];
     upload_staged(
         media,
@@ -245,7 +269,6 @@ async fn upload_with(
         servers,
         42,
         &[7u8; 32],
-        &nostr::prelude::Keys::generate(),
         MediaOperationPolicy {
             version: EncryptedMediaVersion::V2,
             default_endpoints: &[],
@@ -254,6 +277,7 @@ async fn upload_with(
         },
         &BlossomHttpTransport::new(true),
         control,
+        rules,
         &crate::runtime::account_worker::WorkerTaskScope::new(),
     )
     .await
@@ -285,11 +309,9 @@ async fn staged_upload_fails_over_413_then_500_then_succeeds_with_identical_ciph
         second.recv().await.unwrap(),
         third.recv().await.unwrap(),
     ];
-    assert!(
-        bodies
-            .iter()
-            .all(|hash| *hash == reference.ciphertext_sha256)
-    );
+    assert_eq!(bodies[0].0, reference.ciphertext_sha256);
+    assert_eq!(bodies[1], bodies[0]);
+    assert_eq!(bodies[2], bodies[0]);
     let digest = <[u8; 32]>::from(Sha256::digest(&plain));
     assert_eq!(reference.plaintext_sha256, hex::encode(digest));
     // The streamed body is exactly the in-memory cipher's wire bytes.
@@ -371,6 +393,141 @@ async fn staged_upload_fails_over_missing_or_mismatched_descriptor_and_reports_a
     );
 }
 
+/// A staged upload keeps the rules of the payload the host handed over: file
+/// rules refuse a descriptor without `sha256` and `size`, while byte rules
+/// accept it at the server's blob URL, as the first byte upload did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn byte_rules_accept_a_bare_descriptor_that_file_rules_refuse() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let (path, _) = generated_source(directory.path(), 1024);
+    let (bare, _a) = scripted_upload_server(vec![Reply::BareDescriptor]).await;
+    let refused = upload_with_rules(
+        &media,
+        &[bare],
+        vec![stage_generated(&catalog, &media, &path, 0)],
+        Arc::default(),
+        UploadRules::File,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&refused, AppError::BlobStore(detail) if detail.contains("omitted size or hash")),
+        "{refused:?}"
+    );
+    let (bare, _b) = scripted_upload_server(vec![Reply::BareDescriptor]).await;
+    let result = upload_with_rules(
+        &media,
+        std::slice::from_ref(&bare),
+        vec![stage_generated(&catalog, &media, &path, 1)],
+        Arc::default(),
+        UploadRules::Bytes,
+    )
+    .await
+    .unwrap();
+    let reference = &result.attachments[0].reference;
+    assert_eq!(
+        reference.locators[0].value,
+        format!("{bare}/{}", reference.ciphertext_sha256)
+    );
+}
+
+/// An account signer whose signature requests never answer, or, with a
+/// `refusal`, fail with it at once. It counts the requests it gets.
+#[derive(Debug)]
+pub(crate) struct StubSigner {
+    keys: nostr::prelude::Keys,
+    refusal: Option<String>,
+    /// Signature requests received so far.
+    pub(crate) signs: std::sync::atomic::AtomicUsize,
+}
+
+impl StubSigner {
+    /// A signer for `keys` that never answers, or fails with `refusal`.
+    pub(crate) fn new(keys: &nostr::prelude::Keys, refusal: Option<String>) -> Self {
+        Self {
+            keys: keys.clone(),
+            refusal,
+            signs: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl MarmotNostrSigner for StubSigner {
+    fn get_public_key(
+        &self,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::PublicKey, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::get_public_key(&self.keys)
+    }
+
+    fn sign_event(
+        &self,
+        _unsigned: nostr::prelude::UnsignedEvent,
+    ) -> transport_nostr_peeler::SignerFuture<
+        '_,
+        Result<nostr::prelude::Event, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        self.signs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match &self.refusal {
+            Some(refusal) => {
+                let refusal = refusal.clone();
+                Box::pin(
+                    async move { Err(transport_nostr_peeler::MarmotSignerError::from(refusal)) },
+                )
+            }
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
+    fn nip04_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip04_encrypt(&self.keys, public_key, content)
+    }
+
+    fn nip04_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip04_decrypt(&self.keys, public_key, payload)
+    }
+
+    fn nip44_encrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        content: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip44_encrypt(&self.keys, public_key, content)
+    }
+
+    fn nip44_decrypt<'a>(
+        &'a self,
+        public_key: &'a nostr::prelude::PublicKey,
+        payload: &'a str,
+    ) -> transport_nostr_peeler::SignerFuture<
+        'a,
+        Result<String, transport_nostr_peeler::MarmotSignerError>,
+    > {
+        MarmotNostrSigner::nip44_decrypt(&self.keys, public_key, payload)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_upload_or_a_lost_staged_file_never_dials() {
     let directory = tempfile::tempdir().unwrap();
@@ -425,4 +582,46 @@ fn a_full_disk_refuses_staging_with_the_storage_full_error() {
         error,
         AppError::Storage(cgka_traits::StorageError::Capacity(_))
     ));
+}
+
+#[test]
+fn staging_a_host_image_file_strips_exif_and_matches_plaintext_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_store_dir, catalog, media) = store();
+    let jpeg =
+        crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:37.3346,-122.0090;HostFile\0");
+    let path = directory.path().join("photo.jpg");
+    std::fs::write(&path, &jpeg).unwrap();
+
+    let control = Arc::new(MediaFileTransferControl::default());
+    let mut source = HostSource::open(&path, Some(jpeg.len() as u64), control.clone()).unwrap();
+    let (plan, sanitized_len) = source.plan_sanitization().unwrap();
+    assert!(sanitized_len < jpeg.len() as u64);
+    let (file, staged_digest) =
+        stage_host_source_with_plan(&media, &catalog.stage_target(0), source, plan).unwrap();
+    assert_eq!(control.processed_bytes(), sanitized_len);
+
+    let mut staged = Vec::new();
+    media
+        .open_staged_reader(&file)
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut staged)
+        .unwrap();
+    assert_eq!(staged.len() as u64, sanitized_len);
+    for secret in [
+        b"GPS:37.3346" as &[u8],
+        b"HostFile",
+        b"SecretJpegComment",
+        b"TrailingMotionSecret",
+    ] {
+        assert!(!staged.windows(secret.len()).any(|w| w == secret));
+    }
+
+    // `HostSource::plaintext_digest` (used for client-token replay) matches the
+    // sanitized bytes staged into the media store.
+    let replay_source = HostSource::open(&path, Some(jpeg.len() as u64), Arc::default()).unwrap();
+    let (replay_len, replay_digest) = replay_source.plaintext_digest().unwrap();
+    assert_eq!(replay_len, sanitized_len);
+    assert_eq!(replay_digest, hex::encode(staged_digest));
 }

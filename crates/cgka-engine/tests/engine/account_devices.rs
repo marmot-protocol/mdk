@@ -22,8 +22,10 @@
 //! refuses a crafted Welcome). Before a group requires 0x800d, its data is
 //! accepted like any unknown component's, and only an admin's Welcome joins.
 
-// Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
+)]
 
 use cgka_engine::account_identity_proof::account_identity_proof_component;
 use cgka_engine::canonicalization::{CanonicalizationResult, DroppedMessageReason};
@@ -2266,7 +2268,7 @@ fn the_stamp_and_replay_give_every_class_the_same_priority() {
     };
     let leave = route_to_group(&msg, &gid);
     m.alice.engine.ingest(leave.clone()).unwrap();
-    clock.advance_ms(75);
+    clock.advance_ms(2_000);
     // Explicit clock time, through the same drain: the host entry point's
     // wall-clock slice can expire on a loaded runner before this work lands.
     assert!(

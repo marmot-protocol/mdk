@@ -10,7 +10,7 @@ use marmot_uniffi::conversions::{
 use super::account::MarmotSendSummary;
 use super::group::MarmotEncryptedMediaVersion;
 use crate::MarmotStatus;
-use crate::macros::{c_enum, c_mirror};
+use crate::macros::{CEnum, c_enum, c_mirror};
 use crate::memory::{CFree, c_bool, optional_str, required_str};
 use crate::status::set_last_error;
 
@@ -51,6 +51,10 @@ c_mirror! {
         opt_str source_epoch_identity,
         opt_str dim,
         opt_str thumbhash,
+        /// file_name made safe to show (no path, control, bidirectional or
+        /// invisible characters, at most 128 bytes). Output only: ignored,
+        /// and may be NULL, on input. Show this, never file_name.
+        str display_name,
     }
 }
 
@@ -86,6 +90,7 @@ impl MarmotMediaAttachmentReference {
             source_epoch_identity: unsafe { optional_str(self.source_epoch_identity) }?,
             dim: unsafe { optional_str(self.dim) }?,
             thumbhash: unsafe { optional_str(self.thumbhash) }?,
+            display_name: String::new(),
         })
     }
 }
@@ -278,6 +283,8 @@ c_mirror! {
         str file_name,
         str media_type,
         copy size_bytes: u64,
+        /// What the downloaded bytes really are.
+        rec verification: crate::attachment_access::MarmotAttachmentVerification,
     }
 }
 

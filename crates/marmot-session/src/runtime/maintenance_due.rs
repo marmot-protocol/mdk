@@ -23,7 +23,7 @@ pub struct MaintenanceDue {
 
 impl MaintenanceDue {
     /// Owed work with no stored time.
-    fn owed(&mut self) {
+    pub(super) fn owed(&mut self) {
         self.retry_while_owed = true;
     }
 
@@ -65,7 +65,11 @@ where
         self.watched_welcomes_due(now, &mut due);
         // An unfinished search for unrecorded Welcome expiries is owed too,
         // retried on each pass until it reads (`welcome_delivery`).
+        if !self.maintenance_paused {
+            self.reinit_offers_due(now, &mut due);
+        }
         if !self.pending_leaf_reconciliations.is_empty()
+            || (!self.maintenance_paused && self.reinit_work_owed())
             || self.welcome_expiries_unfinished()
             || !self.sealing_commits.is_empty()
             || self.seal_rollback_batch.is_some()
@@ -130,6 +134,11 @@ where
                         None => due.owed(),
                     }
                 }
+                due.at_opt(self.reinit_auto_upgrade_due_at(
+                    &group_id,
+                    state.and_then(|state| state.reinit_auto_upgrade.as_ref()),
+                    held,
+                ));
                 let Some(state) = state.filter(|state| state.periodic_enrolled) else {
                     continue;
                 };
@@ -322,6 +331,11 @@ where
         let primary = lifecycles.get(&cgka_traits::DEFAULT_CIPHERSUITE_ID);
         for ciphersuite in active_suites {
             if !self.ciphersuite_ready_for_lifecycle_schedule(primary, ciphersuite) {
+                // A first KeyPackage waiting for siblings to learn the suite
+                // goes out when the wait ends.
+                if let Some(group_id) = self.key_package_announcement_group.as_ref() {
+                    due.at_opt(self.secondary_advertisement_dwell_ends(group_id, ciphersuite));
+                }
                 continue;
             }
             let Some(lifecycle) = lifecycles.get(&ciphersuite) else {
@@ -379,17 +393,26 @@ where
                     }
                 }
                 None if self.maintenance_paused => {}
-                None if lifecycle.last_consumed_key_package_ref
-                    == lifecycle.current_key_package_ref
-                    || self.current_key_package_replacement_due_for(
-                        ciphersuite,
-                        lifecycle,
-                        now,
-                    ) =>
+                None if self.current_key_package_replacement_due_for(
+                    ciphersuite,
+                    lifecycle,
+                    now,
+                ) =>
                 {
                     due.owed();
                 }
-                None => due.at_opt(super::key_package_refresh_next_due(lifecycle)),
+                None => {
+                    if let Some(consumed_due) =
+                        self.consumed_key_package_replacement_due_at(ciphersuite, lifecycle, now)
+                    {
+                        if consumed_due <= now {
+                            due.owed();
+                        } else {
+                            due.at(consumed_due);
+                        }
+                    }
+                    due.at_opt(super::key_package_refresh_next_due(lifecycle));
+                }
             }
         }
         Ok(())

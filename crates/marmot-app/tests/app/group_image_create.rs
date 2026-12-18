@@ -8,23 +8,17 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use image::ImageEncoder as _;
 use marmot_account::AccountHome;
 use marmot_app::{
     AppPreparedGroupImageUploadState, MAX_GROUP_IMAGE_BYTES, MarmotApp, MarmotAppConfig,
     MarmotAppRuntime,
 };
-use nostr_relay_builder::MockRelay;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const BENCH_ACCOUNT: &str = "bench";
 
 fn one_pixel_png() -> Vec<u8> {
-    let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
-        .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
-        .unwrap();
-    bytes
+    include_bytes!("../fixtures/images/1x1.png").to_vec()
 }
 
 async fn read_blossom_upload(stream: &mut tokio::net::TcpStream) -> String {
@@ -148,14 +142,19 @@ async fn measure_prepared_group_image_case(
 }
 
 async fn run_measurement_matrix() {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let relay_url = relay.url().await.to_string();
     let blossom = spawn_benchmark_blossom_server().await;
     let dir = tempfile::tempdir().unwrap();
     AccountHome::open(dir.path())
         .create_account(BENCH_ACCOUNT)
         .unwrap();
-    let config = MarmotAppConfig::white_noise()
+    let config = MarmotAppConfig::default()
+        .with_deployment(marmot_app::MarmotDeployment {
+            new_group_media_endpoints: vec![blossom.url.clone()],
+            group_image_endpoint: Some(blossom.url.clone()),
+            ..marmot_app::MarmotDeployment::neutral()
+        })
         .with_allow_loopback_blob_endpoints(true)
         .with_allow_loopback_relay_endpoints(true)
         .with_open_ranking_provider(None, Vec::new());

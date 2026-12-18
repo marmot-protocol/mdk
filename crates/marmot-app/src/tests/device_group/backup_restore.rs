@@ -3,6 +3,7 @@
 
 use super::super::history_delivery::add_laptop;
 use super::*;
+use crate::history_bundle::ReInitLink;
 use crate::{BackupRestorePhase, BackupRestoreWords, HistoryImportProvenance};
 use cgka_traits::storage::GroupStorage as _;
 use std::collections::HashMap;
@@ -409,7 +410,7 @@ async fn backup_restore_imports_only_current_memberships_and_catalog_survives_a_
 }
 
 async fn remove_reader_leaf(devices: &mut Devices, chat: &GroupId) {
-    let key = devices.laptop.runtime.own_signature_key();
+    let key = crate::tests::own_signature_key_in(&devices.laptop, chat);
     let effects = devices
         .phone
         .runtime
@@ -650,7 +651,8 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
                     thumbhash: None,
                 }],
                 caption: None,
-                send: false,
+                // Sent, so a stored message vouches for its author (mdk#4230).
+                send: true,
                 blossom_server: Some(blossom.url.clone()),
                 message_tags: Vec::new(),
             },
@@ -658,6 +660,7 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
         .await
         .unwrap();
     let media_reference = uploaded.attachments[0].reference.clone();
+    let media_message = uploaded.sent.expect("sent").message_ids[0].clone();
     let Devices {
         _dirs,
         relay,
@@ -680,9 +683,10 @@ async fn manual_backup_restore_cancels_and_closes_while_a_blob_is_held() {
         let download_runtime = runtime.clone();
         let group = media_chat.clone();
         let reference = media_reference.clone();
+        let message = media_message.clone();
         downloads.push(tokio::spawn(async move {
             download_runtime
-                .download_media("alice", &group, reference)
+                .download_media("alice", &group, Some(&message), reference)
                 .await
         }));
         tokio::time::timeout(Duration::from_secs(5), held.entered())
@@ -829,7 +833,7 @@ async fn a_partial_backup_restore_keeps_its_prefix_and_retries_older_unique_hist
     // derived key; no fixed AEAD key/nonce pair is reused for changed bytes.
     old_index.written_at -= 2 * DAY;
     let key_bytes = zeroize::Zeroizing::new(opened_archive_key(&head, &words));
-    let key = ArchiveKey::from_opened(&key_bytes).unwrap();
+    let key = ArchiveKey::from_opened(head.version, &key_bytes).unwrap();
     let older_id = crate::backup_archive::new_backup_id();
     let old_head = BackupHead::seal(older_id, &key, &words.public, &old_index)
         .unwrap()
@@ -920,5 +924,388 @@ async fn a_partial_backup_restore_keeps_its_prefix_and_retries_older_unique_hist
     assert_eq!(row.plaintext, "before the backup");
     assert!(
         matches!(row.history_import_provenance, Some(HistoryImportProvenance::Backup(source)) if source.backup_id == older_id)
+    );
+}
+
+/// A legacy 12-word v1 key in storage/roster continues writing `"v": 1` backups
+/// that restore cleanly via the 12-word BIP-39 phrase on another device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_12_word_v1_backup_writes_and_restores_end_to_end() {
+    let blossom = local_blossom();
+    let mut devices = phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let v1_words = legacy_v1_words([0x15; RECOVERY_V1_ENTROPY_LEN]);
+    storage(&devices.phone_app)
+        .keep_recovery_key(&v1_words.public)
+        .unwrap();
+    let chat = devices
+        .phone
+        .create_group("legacy v1 chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let message_id = send_text(&mut devices.phone, &chat, "from legacy v1 backup").await;
+    write_backup(&mut devices.phone).await;
+
+    add_laptop(&mut devices, &chat).await;
+    let status = restore(&mut devices.laptop, &v1_words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 1);
+
+    let reader = storage(&devices.laptop_app);
+    let row = reader
+        .timeline_message(&hex::encode(chat.as_slice()), &message_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.plaintext, "from legacy v1 backup");
+    assert!(matches!(
+        row.history_import_provenance,
+        Some(HistoryImportProvenance::Backup(source))
+            if source.recovery_public_key == v1_words.public
+    ));
+    let availability = devices.laptop.backup_history_availability(&chat).unwrap();
+    assert_eq!(availability.len(), 1);
+    assert_eq!(availability[0].recovery_public_key, v1_words.public);
+    assert_eq!(availability[0].recovery_public_key.len(), 32);
+}
+
+/// Upgrading recovery words from 12-word v1 to 24-word v2 keeps both keys'
+/// backup catalogs and provenance independent: restoring old v1 words and new
+/// v2 words both work on the same account and expose distinct availability hints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrading_v1_to_v2_preserves_independent_catalogs_and_restores_both() {
+    let blossom = local_blossom();
+    let mut devices = phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let v1_words = legacy_v1_words([0x21; RECOVERY_V1_ENTROPY_LEN]);
+    storage(&devices.phone_app)
+        .keep_recovery_key(&v1_words.public)
+        .unwrap();
+    let chat = devices
+        .phone
+        .create_group("upgraded chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let v1_message_id = send_text(&mut devices.phone, &chat, "history before v2 upgrade").await;
+    write_backup(&mut devices.phone).await;
+
+    // Upgrade to 24-word v2 recovery words and write a fresh v2 backup with new history.
+    let v2_words = confirm_words(&mut devices.phone).await;
+    assert_eq!(
+        v2_words.public.len(),
+        cgka_engine::recovery_key::RECOVERY_KEY_V2_DEFAULT_TAGGED_LEN
+    );
+    let v2_message_id = send_text(&mut devices.phone, &chat, "history after v2 upgrade").await;
+    due_now(&devices.phone);
+    write_backup(&mut devices.phone).await;
+
+    add_laptop(&mut devices, &chat).await;
+    let v1_status = restore(&mut devices.laptop, &v1_words).await;
+    assert_eq!(v1_status.phase, BackupRestorePhase::Complete);
+    assert_eq!(v1_status.imported_events, 1);
+
+    let v2_status = restore(&mut devices.laptop, &v2_words).await;
+    assert_eq!(v2_status.phase, BackupRestorePhase::Complete);
+    assert_eq!(v2_status.imported_events, 1);
+
+    let reader = storage(&devices.laptop_app);
+    let chat_hex = hex::encode(chat.as_slice());
+    let row_v1 = reader
+        .timeline_message(&chat_hex, &v1_message_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_v1.plaintext, "history before v2 upgrade");
+    assert!(matches!(
+        row_v1.history_import_provenance,
+        Some(HistoryImportProvenance::Backup(source)) if source.recovery_public_key == v1_words.public
+    ));
+    let row_v2 = reader
+        .timeline_message(&chat_hex, &v2_message_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_v2.plaintext, "history after v2 upgrade");
+    assert!(matches!(
+        row_v2.history_import_provenance,
+        Some(HistoryImportProvenance::Backup(source)) if source.recovery_public_key == v2_words.public
+    ));
+
+    let availability = devices.laptop.backup_history_availability(&chat).unwrap();
+    let mut keys: Vec<Vec<u8>> = availability
+        .into_iter()
+        .map(|entry| entry.recovery_public_key)
+        .collect();
+    let mut expected = vec![v1_words.public, v2_words.public];
+    keys.sort();
+    expected.sort();
+    assert_eq!(keys, expected);
+}
+
+/// After an MLS `ReInit`, a backup carries the link from the replaced group
+/// to the one that replaced it, and a device that joined only the newer
+/// group restores both groups' history as one conversation. An archive
+/// written before the link restores as before: the replaced group's history
+/// stays out. A restore stopped after its first import keeps that import
+/// whole, link and rows together, and the next restore adds nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_written_after_a_reinit_restores_both_groups_as_one_conversation() {
+    use super::super::history_delivery::conversation;
+    use crate::tests::reinit_continuity::{record_and_stitch_reinit, record_reinit_origin};
+    let blossom = local_blossom();
+    let (mut devices, old, words) = lone_writer(&blossom).await;
+    let before = first_message(&devices.phone, &old);
+    let new = devices
+        .phone
+        .create_group("team, upgraded", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let after = send_text(&mut devices.phone, &new, "after the upgrade").await;
+    let (old_hex, new_hex) = (hex::encode(old.as_slice()), hex::encode(new.as_slice()));
+    write_backup(&mut devices.phone).await;
+    let (_, unlinked) = read_backup(
+        &blossom,
+        &pointer(&devices.relay, &words.public)[0],
+        &words.public,
+    );
+    assert_eq!((unlinked.v, unlinked.lineage), (1, None));
+
+    record_and_stitch_reinit(&mut devices.phone, &old, &new, 0x0021);
+    let old_epoch = storage(&devices.phone_app)
+        .list_reinit_continuity_edges()
+        .unwrap()[0]
+        .old_group_epoch;
+    add_laptop(&mut devices, &new).await;
+    record_reinit_origin(&devices.laptop, &new, &old, old_epoch);
+    let status = restore(&mut devices.laptop, &words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 1, "only the held group's history");
+    let reader = storage(&devices.laptop_app);
+    assert!(
+        reader
+            .timeline_message(&old_hex, &before)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        conversation(&devices.laptop_app, &new_hex),
+        vec![after.clone()]
+    );
+
+    age_backups(&devices.phone, &devices.relay, &words.public, 2 * DAY).await;
+    due_now(&devices.phone);
+    write_backup(&mut devices.phone).await;
+    // List only the new backup: the re-dated old one no longer matches its
+    // own index.
+    let (entry, linked) = pointer(&devices.relay, &words.public)
+        .into_iter()
+        .map(|entry| {
+            let index = read_backup(&blossom, &entry, &words.public).1;
+            (entry, index)
+        })
+        .find(|(_, index)| index.lineage.is_some())
+        .expect("the new backup links the groups");
+    publish_pointer(&devices.phone, &devices.relay, &words.public, vec![entry]).await;
+    assert_eq!(linked.v, 2);
+    assert_eq!(
+        linked.lineage(),
+        [ReInitLink {
+            predecessor: old_hex.clone(),
+            successor: new_hex.clone(),
+            old_epoch,
+            ciphersuite: 0x0021,
+        }]
+    );
+
+    devices
+        .laptop
+        .begin_backup_restore(BackupRestoreWords::new(words.phrase.clone()))
+        .unwrap();
+    while devices.laptop.backup_restore_status().imported_events == 0 {
+        let work = devices
+            .laptop
+            .prepare_backup_restore()
+            .unwrap()
+            .expect("the replaced group's blob is still to come");
+        devices.laptop.finish_backup_restore(work.run().await);
+    }
+    assert_eq!(
+        reader.reinit_lineage_chain_hex(&new_hex).unwrap(),
+        vec![old_hex.clone(), new_hex.clone()]
+    );
+    assert!(
+        reader
+            .timeline_message(&old_hex, &before)
+            .unwrap()
+            .is_some()
+    );
+    // The laptop's own backup, written before it opens again, carries the
+    // group it just linked and that link.
+    let laptop_words = confirm_words(&mut devices.laptop).await;
+    write_backup(&mut devices.laptop).await;
+    let (_, laptop_index) = read_backup(
+        &blossom,
+        &pointer(&devices.relay, &laptop_words.public)[0],
+        &laptop_words.public,
+    );
+    assert!(laptop_index.chats.iter().any(|chat| chat.chat == old_hex));
+    assert_eq!(laptop_index.lineage(), linked.lineage());
+
+    drop(devices.laptop);
+    devices.laptop_app.close_storage().unwrap();
+    let reopened = device_group_app_at(&devices._dirs[1], devices.relay.clone());
+    let plane = MarmotRelayPlane::new(None, devices.relay.clone());
+    devices.laptop = reopened
+        .local_client_with_relay_plane_and_hydration("alice", &plane, None, true, None)
+        .await
+        .unwrap();
+    devices.laptop_app = reopened;
+    let status = restore(&mut devices.laptop, &words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 0, "everything was already restored");
+    assert_eq!(
+        conversation(&devices.laptop_app, &new_hex),
+        vec![before.clone(), after]
+    );
+    assert!(matches!(
+        storage(&devices.laptop_app)
+            .app_event_import_provenance(&old_hex, &before)
+            .unwrap(),
+        Some(HistoryImportProvenance::Backup(_))
+    ));
+    assert!(
+        devices
+            .laptop_app
+            .groups("alice")
+            .unwrap()
+            .iter()
+            .all(|group| group.group_id_hex != old_hex),
+        "the replaced group is no chat of its own"
+    );
+}
+
+/// A post-quantum account's backup (mdk#4233). The writer sits in a `0x0020`
+/// device group whose roster carries its Recovery Key v2, and backs up its
+/// `0x0020` chat; the device group itself is not in the backup. A laptop in
+/// that device group, added to the chat, restores the chat's history from the
+/// words and keeps messaging there in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pq_backup_restores_a_pq_chat_and_the_restored_device_keeps_messaging() {
+    const PQ_SUITE: u16 = 0x0020;
+    let blossom = local_blossom();
+    let mut devices = pq_phone_and_laptop_on(MarmotDeployment {
+        new_group_media_endpoints: vec![blossom.url.clone()],
+        ..MarmotDeployment::white_noise()
+    })
+    .await;
+    let words = confirm_words(&mut devices.phone).await;
+    let chat = devices
+        .phone
+        .create_group("team", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    assert_eq!(
+        devices.phone.runtime.group_ciphersuite_id(&chat).unwrap(),
+        PQ_SUITE
+    );
+    let chat_hex = hex::encode(chat.as_slice());
+    let first = send_text(&mut devices.phone, &chat, "before the backup").await;
+
+    devices
+        .laptop
+        .dev_record_confirmed_device_link(devices.link.clone())
+        .unwrap();
+    let group = devices
+        .phone
+        .dev_create_device_group(devices.link.clone())
+        .await
+        .unwrap();
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    for device in [&devices.phone, &devices.laptop] {
+        assert_eq!(
+            device.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+    }
+    let account = roster(&devices.laptop, &group).account;
+    assert_eq!(account.backup_writer, Some(slot_of(&devices.phone)));
+    let recovery_key = account
+        .recovery_public_key
+        .expect("the founding carries the kept recovery key");
+    assert_eq!(recovery_key, words.public);
+    assert_eq!(
+        recovery_key_version(&recovery_key),
+        Some(RecoveryKeyVersion::V2)
+    );
+
+    write_backup(&mut devices.phone).await;
+    let entries = pointer(&devices.relay, &words.public);
+    assert_eq!(entries.len(), 1);
+    let (_, index) = read_backup(&blossom, &entries[0], &words.public);
+    assert_eq!(
+        index
+            .chats
+            .iter()
+            .map(|entry| entry.chat.as_str())
+            .collect::<Vec<_>>(),
+        [chat_hex.as_str()],
+        "the backup holds the chat, not the device group"
+    );
+
+    add_laptop(&mut devices, &chat).await;
+    assert_eq!(
+        devices.laptop.runtime.group_ciphersuite_id(&chat).unwrap(),
+        PQ_SUITE
+    );
+    let reader = storage(&devices.laptop_app);
+    assert!(
+        reader
+            .timeline_message(&chat_hex, &first)
+            .unwrap()
+            .is_none(),
+        "the laptop joined after the message"
+    );
+    let status = restore(&mut devices.laptop, &words).await;
+    assert_eq!(status.phase, BackupRestorePhase::Complete);
+    assert_eq!(status.imported_events, 1);
+    assert_eq!(
+        reader
+            .timeline_message(&chat_hex, &first)
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        "before the backup"
+    );
+
+    let reply = send_text(&mut devices.laptop, &chat, "after the restore").await;
+    deliver_all(&mut devices.phone, &devices.relay).await;
+    assert_eq!(
+        storage(&devices.phone_app)
+            .timeline_message(&chat_hex, &reply)
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        "after the restore"
+    );
+    let next = send_text(&mut devices.phone, &chat, "and back").await;
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    assert_eq!(
+        reader
+            .timeline_message(&chat_hex, &next)
+            .unwrap()
+            .unwrap()
+            .plaintext,
+        "and back"
     );
 }

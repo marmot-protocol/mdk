@@ -167,6 +167,7 @@ pub fn materialize_release_campaign(
                 id: id.clone(),
                 build_id: build_id.into(),
                 container_image: Some(image.into()),
+                ciphersuite_mode: Default::default(),
             }
         })
         .collect();
@@ -185,6 +186,7 @@ pub fn materialize_release_campaign(
             allow_mutable_image_references: false,
             allow_cleartext_isolated_relay: true,
             enable_retained_relay_control: true,
+            enable_blossom_sidecar: false,
             default_participant_image: current_image.into(),
             relay_image: current_image.into(),
             relay_command: vec![

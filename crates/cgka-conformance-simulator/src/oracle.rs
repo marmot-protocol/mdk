@@ -20,6 +20,7 @@ pub enum ScenarioStimulus {
     GroupDataUpdate,
     AdminPolicyUpdate,
     AccountDevicesActivation,
+    GroupReinit,
     PublishConfirm,
     PublishFail,
     AppMessage,
@@ -59,6 +60,7 @@ pub enum OracleBehavior {
     PendingRolledBack,
     ExpectedError,
     AdminPolicyObserved,
+    GroupCiphersuiteObserved,
     ClientState,
     ClientConvergence,
     ExactStateEquivalence,
@@ -380,7 +382,7 @@ pub fn scenario_stimuli(spec: &ScenarioSpec) -> Vec<ScenarioStimulus> {
             ScenarioStep::CreateGroup { .. } => {
                 stimuli.insert(ScenarioStimulus::CreateGroup);
             }
-            ScenarioStep::InviteMembers { .. } => {
+            ScenarioStep::InviteMembers { .. } | ScenarioStep::ExpectInviteMembersError { .. } => {
                 stimuli.insert(ScenarioStimulus::InviteMembers);
             }
             ScenarioStep::RemoveMembers { .. } | ScenarioStep::RemoveOwnAccountDevices { .. } => {
@@ -456,8 +458,17 @@ pub fn scenario_stimuli(spec: &ScenarioSpec) -> Vec<ScenarioStimulus> {
             ScenarioStep::InterruptRelay { .. } => {
                 stimuli.insert(ScenarioStimulus::OfflineReconnect);
             }
-            ScenarioStep::RestartClient { .. } | ScenarioStep::SetAccountDevicesSupport { .. } => {
+            ScenarioStep::RestartClient { .. }
+            | ScenarioStep::SetAccountDevicesSupport { .. }
+            | ScenarioStep::ConfigureClientCapabilities { .. } => {
                 stimuli.insert(ScenarioStimulus::Restart);
+            }
+            ScenarioStep::ExchangeReinitOffers { .. } | ScenarioStep::CompleteReinit { .. } => {
+                stimuli.insert(ScenarioStimulus::GroupReinit);
+            }
+            ScenarioStep::PrepareReinitCommit { .. } => {
+                stimuli.insert(ScenarioStimulus::GroupReinit);
+                commits += 1;
             }
             ScenarioStep::SetClientOffline { .. } | ScenarioStep::ReconnectClient { .. } => {
                 stimuli.insert(ScenarioStimulus::OfflineReconnect);
@@ -490,6 +501,7 @@ pub fn scenario_stimuli(spec: &ScenarioSpec) -> Vec<ScenarioStimulus> {
             | ScenarioStep::Observe { .. }
             | ScenarioStep::ObserveExact { .. }
             | ScenarioStep::ObserveAdminPolicy { .. }
+            | ScenarioStep::ObserveGroupCiphersuite { .. }
             | ScenarioStep::ClearEvents { .. }
             | ScenarioStep::Barrier { .. }
             | ScenarioStep::Assert { .. } => {}
@@ -590,6 +602,9 @@ pub fn trace_behaviors(trace: &ScenarioTrace) -> Vec<OracleBehavior> {
     }
     if evidence.admin_policy_observations > 0 {
         behaviors.insert(OracleBehavior::AdminPolicyObserved);
+    }
+    if !trace.group_ciphersuites.is_empty() {
+        behaviors.insert(OracleBehavior::GroupCiphersuiteObserved);
     }
     if evidence.delivered_payloads > 0 || evidence.decryptability_probe_edges_delivered > 0 {
         behaviors.insert(OracleBehavior::DeliveredPayload);
@@ -762,6 +777,9 @@ fn expectation_behaviors(expectation: &TraceExpectation) -> BTreeSet<OracleBehav
         TraceExpectation::GroupProfile { .. } | TraceExpectation::AccountDevicesState { .. } => {
             behaviors.insert(OracleBehavior::ClientState);
         }
+        TraceExpectation::GroupCiphersuite { .. } => {
+            behaviors.insert(OracleBehavior::GroupCiphersuiteObserved);
+        }
         TraceExpectation::ClientsConverged { member_count, .. } => {
             behaviors.insert(OracleBehavior::ClientConvergence);
             if member_count.is_some_and(|count| count >= 20) {
@@ -879,6 +897,12 @@ fn recommended_behaviors(stimulus: ScenarioStimulus) -> Vec<OracleBehavior> {
             OracleBehavior::EpochChanged,
             OracleBehavior::ClientConvergence,
         ],
+        ScenarioStimulus::GroupReinit => vec![
+            OracleBehavior::GroupCiphersuiteObserved,
+            OracleBehavior::PendingConfirmed,
+            OracleBehavior::ClientConvergence,
+            OracleBehavior::ClientState,
+        ],
         ScenarioStimulus::PublishConfirm => vec![OracleBehavior::PendingConfirmed],
         ScenarioStimulus::PublishFail => vec![OracleBehavior::PendingRolledBack],
         ScenarioStimulus::AppMessage => {
@@ -987,6 +1011,7 @@ mod tests {
             pending_resolutions: Vec::new(),
             errors: Vec::new(),
             admin_policies: Vec::new(),
+            group_ciphersuites: Vec::new(),
             decryptability_probes: Vec::new(),
             observations,
         }

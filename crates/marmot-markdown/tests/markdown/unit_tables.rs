@@ -214,3 +214,19 @@ fn table_cell_contains_nostr_mention() {
         )]
     );
 }
+
+#[test]
+fn table_delimiter_cells_trim_form_feed_and_vertical_tab() {
+    for ws in ['\u{000c}', '\u{000b}'] {
+        let input = format!("| Name |\n| {ws}--- |\n| Alice |");
+        assert_eq!(
+            parse_blocks(&input),
+            vec![table(
+                vec![Alignment::None],
+                vec![cell("Name")],
+                vec![vec![cell("Alice")]],
+            )],
+            "delimiter row with {ws:?} must parse as a table"
+        );
+    }
+}

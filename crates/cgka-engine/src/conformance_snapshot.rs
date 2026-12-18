@@ -192,6 +192,17 @@ pub struct ConformanceAppComponent {
     pub data_hex: String,
 }
 
+/// Shared cross-client `ReInit` predecessor lineage projected on `G_new`.
+///
+/// Device-local fields (such as whether this device created `G_new` or joined
+/// via Welcome, or locally retained external ratchet trees) are deliberately
+/// excluded so equivalent peers compare equal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceReInitOriginSnapshot {
+    pub old_group_id_hex: String,
+    pub old_group_epoch: u64,
+}
+
 /// Canonical live-group state needed by the engine simulator's exact oracle.
 ///
 /// Hashes and public protocol values are safe to serialize into synthetic test
@@ -200,6 +211,8 @@ pub struct ConformanceAppComponent {
 pub struct ConformanceGroupSnapshot {
     pub group_id_hex: String,
     pub epoch: u64,
+    #[serde(default)]
+    pub ciphersuite: u16,
     pub group_context_sha256: String,
     /// The GroupContext hash is also the branch identity used by this local
     /// black-box oracle. It names selected protocol state, not a transport row.
@@ -215,6 +228,8 @@ pub struct ConformanceGroupSnapshot {
     pub group_name: String,
     pub group_description: String,
     pub admin_identities_hex: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinit_origin: Option<ConformanceReInitOriginSnapshot>,
 }
 
 /// Canonical terminal evidence retained after live MLS state is deleted.
@@ -235,13 +250,35 @@ pub struct ConformanceDisbandedGroupSnapshot {
     pub convergence_status: GroupLifecycleState,
 }
 
-/// Exact canonical state for either a live MLS group or its terminal
-/// authenticated disband tombstone.
+/// Canonical terminal evidence retained after a settled `ReInit` Commit
+/// deletes live MLS state on `G_old`.
+///
+/// Excludes secrets (`openmls_reinit_info`), device-local staging/delivery
+/// state, and wall-clock timestamps so equivalent account devices compare
+/// equal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceReinitializedGroupSnapshot {
+    pub group_id_hex: String,
+    pub epoch: u64,
+    pub old_ciphersuite: u16,
+    pub new_group_id_hex: String,
+    pub new_version: u16,
+    pub new_ciphersuite: u16,
+    pub primary_creator_identity_hex: String,
+    pub old_creator_leaf_index: u32,
+    pub commit_digest_hex: String,
+    pub former_member_identities_hex: Vec<String>,
+    pub convergence_status: GroupLifecycleState,
+}
+
+/// Exact canonical state for a live MLS group or its terminal authenticated
+/// disband or `ReInit` tombstone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "snapshot", rename_all = "snake_case")]
 pub enum ConformanceCanonicalStateSnapshot {
     Live(Box<ConformanceGroupSnapshot>),
     Disbanded(ConformanceDisbandedGroupSnapshot),
+    Reinitialized(ConformanceReinitializedGroupSnapshot),
 }
 
 /// Aggregate work that must be resolved before a simulator may call one
@@ -313,10 +350,10 @@ pub struct ConformanceStructuralProgressSnapshot {
     pub terminal_unrecoverable: bool,
 }
 
-// The conformance snapshot reports the stored record as it is (see
-// clippy.toml). Its OpenMLS state loads through the engine's gate, so a group
-// whose rewind restore failed never reports its anchor's epoch.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the snapshot reports the stored record as it is; OpenMLS state loads through the gate"
+)]
 pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     engine: &crate::Engine<S>,
     group_id: &GroupId,
@@ -477,6 +514,7 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     Ok(ConformanceGroupSnapshot {
         group_id_hex: hex::encode(group_id.as_slice()),
         epoch: group_context.epoch().as_u64(),
+        ciphersuite: u16::from(mls_group.ciphersuite()),
         selected_branch_id: group_context_sha256.clone(),
         group_context_sha256,
         exporter_commitment_sha256,
@@ -490,6 +528,12 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
         group_name: group.name,
         group_description: group.description,
         admin_identities_hex,
+        reinit_origin: group
+            .reinit_origin
+            .map(|origin| ConformanceReInitOriginSnapshot {
+                old_group_id_hex: hex::encode(origin.old_group_id.as_slice()),
+                old_group_epoch: origin.old_group_epoch.0,
+            }),
     })
 }
 
@@ -517,6 +561,33 @@ pub(crate) fn capture_disbanded_group_snapshot(
         former_member_identities_hex,
         protocol_lifecycle: GroupLifecycleV1::Disbanded,
         convergence_status: GroupLifecycleState::Disbanded,
+    }
+}
+
+pub(crate) fn capture_reinitialized_group_snapshot(
+    group_id: &GroupId,
+    tombstone: &cgka_traits::group::ReInitTombstone,
+) -> ConformanceReinitializedGroupSnapshot {
+    let mut former_member_identities_hex = tombstone
+        .former_members
+        .iter()
+        .map(|member| hex::encode(member.id.as_slice()))
+        .collect::<Vec<_>>();
+    former_member_identities_hex.sort();
+    former_member_identities_hex.dedup();
+
+    ConformanceReinitializedGroupSnapshot {
+        group_id_hex: hex::encode(group_id.as_slice()),
+        epoch: tombstone.old_group_epoch.0,
+        old_ciphersuite: tombstone.old_ciphersuite,
+        new_group_id_hex: hex::encode(tombstone.new_group_id.as_slice()),
+        new_version: tombstone.new_version,
+        new_ciphersuite: tombstone.new_ciphersuite,
+        primary_creator_identity_hex: hex::encode(tombstone.primary_creator.as_slice()),
+        old_creator_leaf_index: tombstone.old_creator_leaf_index,
+        commit_digest_hex: hex::encode(tombstone.commit_digest),
+        former_member_identities_hex,
+        convergence_status: GroupLifecycleState::Reinitialized,
     }
 }
 
@@ -557,13 +628,16 @@ fn capture_pending_work_snapshot_from<S: StorageProvider>(
     // quiescent. Content-derived `Retryable` rows on the same copy still count:
     // they are convergence inputs the re-join's pass owns, and removal never
     // retires them.
-    // The snapshot reports stored state as it is (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
-    let removed = match engine.storage.get_group(group_id) {
-        Ok(group) => group.removed,
-        Err(StorageError::NotFound) => false,
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the snapshot reports stored state as it is"
+    )]
+    let (removed, reinitialized) = match engine.storage.get_group(group_id) {
+        Ok(group) => (group.removed, group.reinitialized.is_some()),
+        Err(StorageError::NotFound) => (false, false),
         Err(error) => return Err(EngineError::Storage(error)),
     };
+    let terminated = disbanded || reinitialized;
     let parked_on_removed_copy = |message: &MessageRecord| {
         removed
             && StoredMessagePayload::decode(&message.payload)
@@ -595,12 +669,14 @@ fn capture_pending_work_snapshot_from<S: StorageProvider>(
     Ok(ConformancePendingWorkSnapshot {
         non_stable_epoch_state: usize::from(!matches!(
             lifecycle,
-            GroupLifecycleState::Stable | GroupLifecycleState::Disbanded
+            GroupLifecycleState::Stable
+                | GroupLifecycleState::Disbanded
+                | GroupLifecycleState::Reinitialized
         )),
         recovering_buffered_messages,
         active_convergence_passes: usize::from(active_pass.is_some()),
         active_convergence_pass_members: active_pass.map_or(0, |pass| pass.members.len()),
-        unresolved_convergence_inputs: usize::from(if disbanded {
+        unresolved_convergence_inputs: usize::from(if terminated {
             false
         } else {
             engine.has_pending_convergence_inputs(group_id)?
@@ -983,11 +1059,11 @@ mod tests {
             ("E6.candidate_replay_budget_floor".to_owned(), 32_u64),
             (
                 "E7.self_remove_auto_commit_jitter_min_ms".to_owned(),
-                10_u64,
+                250_u64,
             ),
             (
                 "E7.self_remove_auto_commit_jitter_max_ms".to_owned(),
-                50_u64,
+                2_000_u64,
             ),
             (
                 "E8.max_deferred_peel_residence_ms".to_owned(),

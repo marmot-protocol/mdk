@@ -1,0 +1,15 @@
+Web: [site](https://site.example/a?b=c#d) and <https://auto.example/path> and www.bare.example/x.
+Contact: [mail](mailto:someone@mail.example) <someone@mail.example> [call](tel:+15555550100) <tel:+15555550100>
+App: [open](marmot://group/abc) <whitenoise://chat/1> [stage](whitenoise-staging://x/y) marmot://bare/link
+Nostr: [event](nostr:nevent1qqspzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygpzdmhxue69uhhyetvv9ujuetcv9khqmr9qgszyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsrqsqqqqqpey95dd) [note](note1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsglnzgl) <nostr:naddr1qqghx7tww35x2arfvvkkzun5d93kcegpzdmhxue69uhhyetvv9ujuetcv9khqmr9qgszyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsrqsqqqa28xfn0r3> [who](nostr:nprofile1qqszyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspzdmhxue69uhhyetvv9ujuetcv9khqmr9gshlt8) [plus](web+nostr://note1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsglnzgl)
+Relative: [rel](/path/to/thing) [dot](./x) [frag](#section) [q](?a=b) [colonless](just-text)
+Unknown: [ftp](ftp://files.example/f) [irc](irc:chan) <gopher:hole> [nostr-unknown](nostr:garbage)
+Dangerous: [js](javascript:alert(1)) [JS](JaVaScRiPt:void(0)) [data](data:text/html;base64,PGI+) [vb](vbscript:msgbox) [file](file:///etc/hosts) <javascript:alert(2)>
+Sensitive: [secret](nostr:ncryptsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq) [bare](ncryptsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq) <nostr://ncryptsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq>
+Spaces: [sp]( <https://space.example/a b> "title") [t](https://t.example/x 'single') [p](https://p.example/x (paren))
+Images: ![alt](https://img.example/i.png) ![js](javascript:x) ![nested ![inner](https://in.example/i)](https://out.example/o)
+Reference: [ref][r1] [collapsed][] [shortcut] ![img][r1]
+
+[r1]: https://ref.example/one "One"
+[collapsed]: <mailto:c@mail.example>
+[shortcut]: javascript:alert(3)

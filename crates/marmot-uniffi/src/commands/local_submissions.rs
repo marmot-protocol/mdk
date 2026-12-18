@@ -30,8 +30,9 @@ pub enum LocalSendStatusFfi {
         summary: SendSummaryFfi,
     },
     Rejected,
-    /// Not sent: the group gained a member account the send's member list
-    /// leaves out. Final.
+    /// Not sent: an account outside the send's allowed member list was present
+    /// in the selected encryption epoch when the engine was about to encrypt.
+    /// Final.
     RefusedNewMembers,
 }
 
@@ -158,7 +159,10 @@ impl Marmot {
     }
 
     /// Durably admit a NIP-22 thread message using [`Marmot::send_thread_message`]'s input rules.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
     pub async fn submit_thread_message(
         &self,
         account_ref: String,
@@ -177,6 +181,33 @@ impl Marmot {
                 parent_message_id,
                 text,
                 attachments.into_iter().map(Into::into).collect(),
+                tags,
+                client_token,
+            )
+            .await?
+            .into())
+    }
+
+    /// Durably admit a kind-9 message carrying ordered, uploaded attachments
+    /// and application tags under [`Marmot::send_tagged_media`]'s rules.
+    /// Preserve each reference's upload epoch identity. The original payload
+    /// and token recover the same local send identity after restart.
+    pub async fn submit_tagged_media(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        attachments: Vec<MediaAttachmentReferenceFfi>,
+        caption: Option<String>,
+        tags: Vec<Vec<String>>,
+        client_token: String,
+    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .submit_tagged_media(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                attachments.into_iter().map(Into::into).collect(),
+                caption,
                 tags,
                 client_token,
             )
@@ -232,6 +263,45 @@ impl Marmot {
             .into())
     }
 
+    /// [`Marmot::send_custom_event_with_client_token`] for an event only
+    /// `members` may receive: account pubkeys in hex, the sending account's
+    /// included. Right before encrypting, the engine checks the member accounts
+    /// present in the selected encryption epoch; if an unlisted account is
+    /// present in that epoch, the event is not sent and
+    /// [`Marmot::local_send_status`] reports
+    /// [`LocalSendStatusFfi::RefusedNewMembers`]. An account that joined and
+    /// left before encryption does not cause refusal. The list limits accounts,
+    /// not devices; history delivery to a device linked later is governed
+    /// separately. The list is part of the request (case and order ignored).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
+    pub async fn send_custom_event_to_members_with_client_token(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        kind: u64,
+        tags: Vec<Vec<String>>,
+        content: String,
+        members: Vec<String>,
+        client_token: String,
+    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .submit_custom_event_to_members(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                kind,
+                tags,
+                content,
+                members,
+                client_token,
+            )
+            .await?
+            .into())
+    }
+
     /// Atomically consume this draft revision and admit its token-bound message.
     pub async fn send_message_draft_with_client_token(
         &self,
@@ -269,6 +339,38 @@ impl Marmot {
             .submit_prepared_media_snapshot(
                 &account_ref,
                 &group_id_from_hex(&group_id_hex)?,
+                attachments.into_iter().map(Into::into).collect(),
+                caption,
+                client_token,
+                consuming_draft.map(|draft| draft.inner.clone()),
+            )
+            .await?
+            .into())
+    }
+
+    /// [`Marmot::send_prepared_media_with_client_token`] as a reply, with the reply tags and
+    /// target rule of [`Marmot::reply_to_message_with_client_token`]. A captured draft is
+    /// consumed only while that revision is current and replies to the same target.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
+    pub async fn send_prepared_media_reply_with_client_token(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        target_message_id: String,
+        attachments: Vec<MediaAttachmentReferenceFfi>,
+        caption: Option<String>,
+        client_token: String,
+        consuming_draft: Option<Arc<MessageDraftRevisionFfi>>,
+    ) -> Result<LocalSendAcceptanceFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .submit_prepared_media_reply_snapshot(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                target_message_id,
                 attachments.into_iter().map(Into::into).collect(),
                 caption,
                 client_token,
@@ -329,6 +431,25 @@ impl Marmot {
             upload: upload.try_into()?,
             acceptance: acceptance.map(Into::into),
         })
+    }
+
+    /// Release the staging of uploaded `attachments` this host will not admit, such as a
+    /// send cancelled after its upload returned or one refused for good. An attachment a
+    /// pending or engine-owned message already owns keeps its staging. Repeating it is safe.
+    pub async fn abandon_uploaded_media(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        attachments: Vec<MediaAttachmentReferenceFfi>,
+    ) -> Result<(), MarmotKitError> {
+        Ok(self
+            .runtime
+            .abandon_uploaded_media(
+                &account_ref,
+                &group_id_from_hex(&group_id_hex)?,
+                attachments.into_iter().map(Into::into).collect(),
+            )
+            .await?)
     }
 
     /// Local-only status lookup, including after restart. Timeline subscriptions

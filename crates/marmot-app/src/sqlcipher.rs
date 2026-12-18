@@ -746,6 +746,10 @@ pub(crate) fn remove_sqlite_file_set(path: &Path) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 mod tests {
     use super::*;
 

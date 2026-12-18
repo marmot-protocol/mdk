@@ -75,7 +75,15 @@ async fn encrypted_texts(
     sender: &mut AppClient,
     group: &GroupId,
 ) -> (Vec<NostrRelayEvent>, BTreeMap<String, String>) {
-    let mut events = Vec::with_capacity(TEXTS);
+    encrypted_text_prefix(sender, group, TEXTS).await
+}
+
+async fn encrypted_text_prefix(
+    sender: &mut AppClient,
+    group: &GroupId,
+    count: usize,
+) -> (Vec<NostrRelayEvent>, BTreeMap<String, String>) {
+    let mut events = Vec::with_capacity(count);
     let mut expected = BTreeMap::new();
     let author = sender
         .app
@@ -84,7 +92,7 @@ async fn encrypted_texts(
         .unwrap()
         .account_id_hex;
     let since = unix_now_seconds().saturating_sub(30);
-    for index in 0..TEXTS {
+    for index in 0..count {
         let text = format!("mixed ingress real plaintext {index:03}");
         // Keep at most forty generations in each timestamp bucket. Random
         // outer event IDs can then reorder a bucket without exceeding the

@@ -179,6 +179,22 @@ impl From<RetentionSweepReport> for RetentionSweepReportFfi {
     }
 }
 
+/// When the account's retention sweep next has work to do (mdk#3986).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RetentionSweepDueFfi {
+    /// Unix milliseconds at which a sweep could first prune something; at or
+    /// before the time asked about when a sweep would prune now. `None` when
+    /// nothing will expire. Expired rows the sweep defers as unread wait for a
+    /// read and are left out.
+    pub due_at_ms: Option<u64>,
+}
+
+impl From<Option<u64>> for RetentionSweepDueFfi {
+    fn from(due_at_ms: Option<u64>) -> Self {
+        Self { due_at_ms }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct ReceivedMessageFfi {
     pub message_id_hex: String,

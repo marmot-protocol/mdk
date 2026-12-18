@@ -61,16 +61,50 @@ pub(crate) fn disbanding_group_ids_hex_with_requests_tx(
     Ok(group_ids)
 }
 
+pub(crate) fn disband_request_tx(
+    conn: &Connection,
+    group_id: &GroupId,
+) -> StorageResult<Option<DisbandRequest>> {
+    conn.query_row_cached(
+        "SELECT record FROM cgka_disband_requests WHERE group_id = ?1",
+        params![group_id.as_slice()],
+        |row| row.get::<_, Vec<u8>>(0),
+    )
+    .optional()
+    .storage()?
+    .map(|bytes| deserialize(&bytes))
+    .transpose()
+}
+
+pub(crate) fn has_disband_candidates_tx(
+    conn: &Connection,
+    group_id: &GroupId,
+) -> StorageResult<bool> {
+    conn.query_row_cached(
+        "SELECT EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE group_id = ?1)",
+        params![group_id.as_slice()],
+        |row| row.get(0),
+    )
+    .storage()
+}
+
+pub(crate) fn has_disband_tombstone_tx(
+    conn: &Connection,
+    group_id: &GroupId,
+) -> StorageResult<bool> {
+    conn.query_row_cached(
+        "SELECT EXISTS(SELECT 1 FROM cgka_disband_tombstones WHERE group_id = ?1)",
+        params![group_id.as_slice()],
+        |row| row.get(0),
+    )
+    .storage()
+}
+
 impl SqliteAccountStorage {
     /// Whether an authenticated terminal candidate awaits convergence for this group.
     pub fn has_disband_candidates(&self, group_id: &GroupId) -> StorageResult<bool> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM cgka_disband_candidates WHERE group_id = ?1)",
-                params![group_id.as_slice()],
-                |row| row.get(0),
-            )
-            .storage()
+        let conn = self.lock()?;
+        has_disband_candidates_tx(&conn, group_id)
     }
 
     pub fn disband_requests_by_group_hex(&self) -> StorageResult<HashMap<String, DisbandRequest>> {
@@ -98,16 +132,8 @@ impl DisbandRequestStorage for SqliteAccountStorage {
     }
 
     fn disband_request(&self, group_id: &GroupId) -> StorageResult<Option<DisbandRequest>> {
-        self.lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_disband_requests WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()
-            .storage()?
-            .map(|bytes| deserialize(&bytes))
-            .transpose()
+        let conn = self.lock()?;
+        disband_request_tx(&conn, group_id)
     }
 
     fn clear_disband_request(&self, group_id: &GroupId) -> StorageResult<()> {

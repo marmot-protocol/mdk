@@ -98,6 +98,19 @@ impl RelayEventLimits for AppRelayEventLimits {
             .cached_max_message_length_with_policy(endpoint.as_str(), &self.relay_safety);
         effective_limit(self.configured_limit(endpoint), advertised)
     }
+
+    fn cached_min_pow_difficulty(&self, endpoint: &TransportEndpoint) -> Option<u8> {
+        self.caps
+            .cached_min_pow_difficulty_with_policy(endpoint.as_str(), &self.relay_safety)
+    }
+
+    fn note_min_pow_difficulty(&self, endpoint: &TransportEndpoint, difficulty: u8) {
+        self.caps.note_min_pow_difficulty_with_policy(
+            endpoint.as_str(),
+            &self.relay_safety,
+            difficulty,
+        );
+    }
 }
 
 /// The smaller of a configured event limit and the event room an advertised

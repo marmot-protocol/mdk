@@ -3,15 +3,18 @@
 //! The survey and the begin turn run on the worker and read debt with that
 //! turn's live tails. The order runs off the worker over the survey's facts
 //! and the runner's memory: the class (held open conversation windows, then
-//! open conversation windows and the inbox, then background held groups, then
-//! everything else, then best-effort relays), then units not yet served this
+//! open conversation windows and the inbox, then background groups with
+//! buffered live frames held behind a fence, then quiet fenced background
+//! groups, then other unfenced healthy required relays, then demoted slow
+//! background relays, then best-effort relays), then units not yet served this
 //! round, then healthy relays (`unreachable_streak == 0`) ahead of degraded
 //! relays (`unreachable_streak > 0`), then the smallest route debt, then the
 //! relay furthest behind on its route, then the least recently served. A class
 //! always goes before the next one. Within a class, every eligible unit runs
 //! once per round, so a large group is served every round and cannot starve
-//! small debts. A held group stays ahead of unfenced peers in its tier only
-//! until its fence clears, which bounds its debt. A re-check
+//! small debts. A held group stays ahead of quiet fenced and unfenced peers in
+//! its tier only until its fence clears (or slow-route demotion / per-route
+//! quotas / backoff pause it), which bounds its debt. A re-check
 //! ([`super::recheck`]) runs only when no debt unit is eligible, healthy
 //! relays first and least recently served first.
 
@@ -117,6 +120,10 @@ pub(super) struct PickedWork {
     /// Additional eligible group-route candidates on `primary.key.relay` with
     /// overlapping owed windows, up to `max_quiet_sweep_batch_routes - 1`.
     pub(super) batch_peers: Vec<Candidate>,
+    /// Whether `primary` (and every same-class, same-fence-state batch peer)
+    /// is serving a live fence (`hints.held` or `survey.fenced`), for
+    /// `RecoveryRunnerPurpose::Fenced` audit attribution.
+    pub(super) fenced: bool,
 }
 
 pub(super) enum PickMany {
@@ -812,26 +819,33 @@ pub(super) fn survey<'t>(
 }
 
 /// The class a unit is served in, first to last:
-/// 0: an open conversation window whose live frames a fence holds,
+/// 0: an open conversation window with buffered live frames (or explicit held hint),
 /// 1: open conversation windows and the inbox,
-/// 2: healthy background groups whose live frames a fence holds,
-/// 3: other healthy required relays,
-/// 4: demoted slow background required relays,
-/// 5: best-effort relays.
-fn class(candidate: &Candidate, hints: &PriorityHints) -> u8 {
+/// 2: healthy background groups with buffered live frames (or explicit held hint),
+/// 3: quiet fenced healthy background groups (sharing a live REQ fence without buffered frames),
+/// 4: other unfenced healthy required relays,
+/// 5: demoted slow background required relays,
+/// 6: best-effort relays.
+fn class(
+    candidate: &Candidate,
+    hints: &PriorityHints,
+    fenced: &BTreeSet<TransportReconciliationRoute>,
+) -> u8 {
     let route = &candidate.key.route;
     if candidate.best_effort {
-        5
+        6
     } else if hints.window.contains(route) && hints.held.contains(route) {
         0
     } else if hints.window.contains(route) || *route == TransportReconciliationRoute::Inbox {
         1
     } else if candidate.route_demoted {
-        4
+        5
     } else if hints.held.contains(route) {
         2
-    } else {
+    } else if fenced.contains(route) {
         3
+    } else {
+        4
     }
 }
 
@@ -852,7 +866,10 @@ fn is_epoch_gap(candidate: &Candidate, epoch_gap_groups: &BTreeSet<Vec<u8>>) -> 
 /// has been served; without it (an explicit pass) every eligible unit of every
 /// class is served once, and then the pick ends. Re-checks run only when NO
 /// debt unit is eligible on any relay (including relays in `excluded_relays`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "survey, memory, hints and limits are separate pick inputs"
+)]
 pub(super) fn pick_many(
     survey: Survey,
     memory: &mut Memory,
@@ -875,6 +892,7 @@ pub(super) fn pick_many(
     let mut next_due = survey.probe_due;
     let mut all_eligible = Vec::new();
     let rechecks = survey.rechecks;
+    let fenced = survey.fenced;
     let epoch_gap_groups = survey.epoch_gap_groups;
     for candidate in survey.candidates {
         let tried = candidate.best_effort
@@ -943,10 +961,10 @@ pub(super) fn pick_many(
             // each of its units has been served, the class starts a new round.
             let first = eligible
                 .iter()
-                .map(|candidate| class(candidate, hints))
+                .map(|candidate| class(candidate, hints, &fenced))
                 .min()
                 .expect("eligible is not empty");
-            eligible.retain(|candidate| class(candidate, hints) == first);
+            eligible.retain(|candidate| class(candidate, hints, &fenced) == first);
             if eligible
                 .iter()
                 .all(|candidate| memory.served.contains(&candidate.key))
@@ -958,7 +976,7 @@ pub(super) fn pick_many(
         }
         let order = |candidate: &Candidate| {
             (
-                class(candidate, hints),
+                class(candidate, hints, &fenced),
                 memory.served.contains(&candidate.key),
                 candidate.relay_unreachable_streak > 0,
                 route_size
@@ -980,7 +998,9 @@ pub(super) fn pick_many(
             .map(|(index, _)| index)
             .expect("eligible is not empty");
         let primary = eligible.swap_remove(chosen);
-        let primary_class = class(&primary, hints);
+        let primary_class = class(&primary, hints, &fenced);
+        let primary_fenced =
+            hints.held.contains(&primary.key.route) || fenced.contains(&primary.key.route);
         let mut batch_peers = Vec::new();
         if max_batch_routes > 1
             && !primary.best_effort
@@ -997,7 +1017,10 @@ pub(super) fn pick_many(
                         && !candidate.best_effort
                         && !candidate.route_demoted
                         && matches!(candidate.key.route, TransportReconciliationRoute::Group(_))
-                        && class(candidate, hints) == primary_class
+                        && class(candidate, hints, &fenced) == primary_class
+                        && (hints.held.contains(&candidate.key.route)
+                            || fenced.contains(&candidate.key.route))
+                            == primary_fenced
                         && !is_epoch_gap(candidate, &epoch_gap_groups)
                         && memory.batch_allowed(&candidate.key, now)
                         && candidate.position <= primary.first_until
@@ -1022,6 +1045,7 @@ pub(super) fn pick_many(
         picked.push(PickedWork {
             primary,
             batch_peers,
+            fenced: primary_fenced,
         });
     }
     if picked.is_empty() {
@@ -1038,7 +1062,10 @@ pub(super) fn pick_many(
 /// `excluded_relays`), healthy non-demoted routes first and least recently
 /// served first, once no debt unit is eligible. `next_due` is the debt's; the
 /// re-checks' due times join it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "candidates, memory, clock and limits are separate pick inputs"
+)]
 fn pick_rechecks_many(
     rechecks: Vec<Candidate>,
     memory: &mut Memory,
@@ -1109,6 +1136,7 @@ fn pick_rechecks_many(
         picked.push(PickedWork {
             primary: chosen,
             batch_peers: Vec::new(),
+            fenced: false,
         });
     }
     if picked.is_empty() {
@@ -1166,7 +1194,10 @@ pub(super) enum BegunBatch {
 }
 
 /// Plan one unit without recording caps or charging an attempt yet.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, admission and unit inputs stay separate borrows"
+)]
 fn plan_unit(
     turn: &DebtTurn<'_>,
     admission: &mut Admission<'_>,
@@ -1304,7 +1335,10 @@ fn plan_unit(
 /// Peers that require NIP-77 comparison, no longer owe overlapping windows,
 /// are blocked/ineligible, or would exceed the remaining hourly attempt cap
 /// are skipped without charging attempts.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn, admission and candidate inputs stay separate borrows"
+)]
 pub(super) fn begin_batch(
     turn: &DebtTurn<'_>,
     admission: &mut Admission<'_>,

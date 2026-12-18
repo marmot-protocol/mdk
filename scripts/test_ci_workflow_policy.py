@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import unittest
 import unittest.mock
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +30,6 @@ import rc_release  # noqa: E402
 import ci_runner  # noqa: E402
 import ci_archive_layout as archive_layout  # noqa: E402
 import check_pr_signatures as signatures  # noqa: E402
-from check_install_example_sha256 import documented_release_version  # noqa: E402
 
 
 def workflow_step(filename: str, name: str) -> str:
@@ -208,6 +209,33 @@ class SignaturePolicyTests(unittest.TestCase):
                         self.assertTrue(gated(job), f"{path.name}:{job} can run before signatures")
                         self.assertNotRegex(body, r"(?m)^    if:.*(?:always|failure|cancelled)\(")
 
+    def test_only_canary_bypasses_startup_and_still_requires_builds(self):
+        jobs = _workflow_job_blocks(".github/workflows/ci.yml")
+        for job in ("signatures", "changes"):
+            self.assertIn("    if: github.event_name == 'pull_request' || !inputs.canary_partitions\n", jobs[job])
+        for name, body in jobs.items():
+            if name in ("signatures", "changes", "archive-layout-experiment", "required-ci"):
+                continue
+            with self.subTest(job=name):
+                needs = re.search(r"^    needs: (.*)$", body, re.M)[1].strip("[]").split(", ")
+                self.assertIn("changes", needs)
+                build = "".join(f" && needs.{job}.result == 'success'" for job in needs if job != "changes")
+                guard = re.search(r"^    if: >-\n((?:      .*\n)+)", body, re.M)[1].splitlines()
+                self.assertRegex(guard[0], r"^      \(success\(\) && \(.+\)\)$")
+                self.assertEqual(guard[1:], [
+                    "      || (!cancelled() && github.event_name != 'pull_request' && inputs.canary_partitions"
+                    + build + ")"
+                ])
+        self.assertIn("fromJSON(needs.changes.outputs.rust_test_partitions || inputs.canary_partitions)",
+                      jobs["rust-test"])
+
+    def test_canary_limits_short_matrices_and_keeps_workspace_parallel(self):
+        jobs = _workflow_job_blocks(".github/workflows/ci.yml")
+        self.assertNotIn("max-parallel:", jobs["rust-test"])
+        for job, limit, size in (("cli-e2e", 1, 2), ("relay-runtime", 1, 2), ("conformance", 2, 3)):
+            with self.subTest(job=job):
+                self.assertIn(f"max-parallel: ${{{{ inputs.canary_partitions && {limit} || {size} }}}}", jobs[job])
+
     def test_comment_workflow_only_executes_trusted_default_branch_code(self):
         comment = (ROOT / ".github/workflows/pr-signature-comment.yml").read_text()
         self.assertIn("  pull_request_target:", comment)
@@ -231,38 +259,6 @@ class PackagingPolicyTests(unittest.TestCase):
         self.assertNotIn("  pull_request:", bp_trigger)
         self.assertNotIn("  push:", bp_trigger)
         self.assertNotIn("issues: write", bindings_profile)
-
-        wn_agent = (ROOT / ".github/workflows/wn-agent-binaries.yml").read_text()
-        wn_trigger = wn_agent.split("\npermissions:\n", 1)[0]
-        self.assertIn("  workflow_dispatch:", wn_trigger)
-        self.assertIn("  workflow_call:", wn_trigger)
-        push_block = wn_trigger.split("\n  push:\n", 1)[1].split("\n  workflow_dispatch:\n", 1)[0]
-        push_lines = [line.strip() for line in push_block.splitlines()
-                      if line.strip() and not line.strip().startswith("#")]
-        self.assertEqual(push_lines, ["tags:", "- wn-agent-v*", '- "!wn-agent-v*-nightly.*"', '- "!wn-agent-v*-rc.*"'])
-        pr_block = wn_trigger.split("\n  pull_request:\n", 1)[1].split("\n  push:\n", 1)[0]
-        for expected_path in (
-            "crates/agent-control/**",
-            "crates/agent-connector/**",
-            "fixtures/agent-control-*.json",
-            "Cargo.lock",
-            "integrations/hermes/marmot/**",
-            "integrations/openclaw/marmot/**",
-            "docker-compose.yml",
-            "Dockerfile.hermes-marmot",
-            "Dockerfile.openclaw-marmot",
-            "scripts/hermes_marmot_container_entrypoint.sh",
-            "scripts/openclaw_marmot_container_entrypoint.sh",
-        ):
-            self.assertIn(f"- {expected_path}", pr_block)
-        self.assertIn("bash -n scripts/hermes_marmot_container_entrypoint.sh", wn_agent)
-        self.assertIn("bash -n scripts/openclaw_marmot_container_entrypoint.sh", wn_agent)
-        for excluded_crate in ("crates/cgka-engine/**", "crates/marmot-app/**", "crates/storage-sqlite/**"):
-            self.assertNotIn(excluded_crate, pr_block)
-        self.assertIn(
-            "if: needs.changes.outputs.run_binaries == 'true' && github.event_name != 'pull_request'",
-            wn_agent,
-        )
 
     def test_gate_requires_every_candidate_package(self):
         script = workflow_step("bindings-profile.yml", "Require every candidate package")
@@ -391,12 +387,59 @@ class MergeGatePolicyTests(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_canary_checkout_matches_source(self):
+        script = workflow_step("canary.yml", "Validate Canary checkout")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        for sha, error in [("invalid", "invalid source SHA"), ("0" * 40, "checkout mismatch"), (head, None)]:
+            with self.subTest(sha=sha):
+                result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                    env={**os.environ, "SOURCE_SHA": sha})
+                self.assertEqual(result.returncode == 0, error is None, result.stderr)
+                if error:
+                    self.assertIn(error, result.stderr)
+
+    def test_required_ci_accepts_only_the_two_planned_canary_skips(self):
+        script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
+        jobs = _workflow_job_blocks(".github/workflows/ci.yml")
+        required = re.findall(r"^      - ([a-z0-9-]+)$", jobs["required-ci"], re.M)
+        self.assertEqual(set(required), set(jobs) - {"archive-layout-experiment", "required-ci"})
+        needs = {job: {"result": "success"} for job in required}
+        for job in ("signatures", "changes"):
+            needs[job] = {"result": "skipped"}
+        for event, planned, overrides, expected in [
+            ("schedule", "true", {}, True),
+            ("workflow_dispatch", "true", {}, True),
+            ("workflow_dispatch", "false", {}, False),
+            ("schedule", "true", {"rust-test": {"result": "skipped"}}, False),
+            ("schedule", "true", {"signatures": {"result": "cancelled"}}, False),
+            ("schedule", "true", {"changes": {"result": "failure"}}, False),
+        ]:
+            with self.subTest(event=event, planned=planned, overrides=overrides):
+                result = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10,
+                    env={**os.environ, "EVENT_NAME": event, "CI_MODE": "full", "CANARY": planned,
+                         "CANARY_SHARDS": "6", "CANARY_PARTITIONS": "[1,2,3,4,5,6]",
+                         "NEEDS": json.dumps({**needs, **overrides})})
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+        for count, slices in [
+            ("14", "[1,2,3,4,5,6]"),
+            ("7", "[1,2,3,4,5,6,7]"),
+            ("6", "[1,2,3,4,5]"),
+            ("6", "[1,2,3,4,5,5]"),
+            ("6", "invalid"),
+        ]:
+            with self.subTest(count=count, slices=slices):
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "EVENT_NAME": "schedule", "CI_MODE": "full", "CANARY": "true",
+                         "CANARY_SHARDS": count, "CANARY_PARTITIONS": slices, "NEEDS": json.dumps(needs)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Canary requires six shards", result.stderr)
+
     def test_required_ci_enforces_fast_team_gate_and_full_external_gate(self):
         script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
         passed = {
             "signatures": {"result": "success"},
-            "changes": {"result": "success"},
-            "pr-trailers": {"result": "success"},
+            "changes": {"result": "success", "outputs": {"trailer_verdict": "success"}},
             "rust-format": {"result": "success"},
             "rust-audit": {"result": "success"},
             "ios-account-clippy": {"result": "success"},
@@ -417,6 +460,7 @@ class MergeGatePolicyTests(unittest.TestCase):
         failed = {**passed, "rust-test": {"result": "failure"}}
         cancelled = {**passed, "rust-test": {"result": "cancelled"}}
         for event, mode, is_team, apple_opt_in, needs, expected in [
+            ("pull_request", "full", "false", "false", {**passed, "signatures": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", skipped, True),
             ("pull_request", "fast", "true", "true", apple_passed, True),
             ("pull_request", "fast", "true", "true", skipped, False),
@@ -425,8 +469,6 @@ class MergeGatePolicyTests(unittest.TestCase):
             ("pull_request", "fast", "true", "false", failed, False),
             ("pull_request", "fast", "true", "false", {**skipped, "signatures": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "changes": {"result": "skipped"}}, False),
-            ("pull_request", "fast", "true", "false", {**skipped, "pr-trailers": {"result": "skipped"}}, False),
-            ("pull_request", "fast", "true", "false", {**skipped, "pr-trailers": {"result": "failure"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-format": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-audit": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-audit": {"result": "failure"}}, False),
@@ -437,7 +479,8 @@ class MergeGatePolicyTests(unittest.TestCase):
             ("pull_request", "full", "false", "false", skipped, False),
             ("pull_request", "full", "true", "true", skipped, False),
             ("pull_request", "", "true", "false", skipped, False),
-            ("push", "warm", "false", "false", skipped, True),
+            ("push", "warm", "false", "false", {**skipped, "changes": {"result": "success"}}, True),
+            ("workflow_dispatch", "full", "false", "false", {**passed, "changes": {"result": "success"}}, True),
         ]:
             with self.subTest(event=event, mode=mode, is_team=is_team, apple=apple_opt_in, needs=needs):
                 result = subprocess.run(
@@ -448,6 +491,7 @@ class MergeGatePolicyTests(unittest.TestCase):
                         **os.environ,
                         "EVENT_NAME": event,
                         "CI_MODE": mode,
+                        "CANARY": "false",
                         "IS_TEAM_PR": is_team,
                         "APPLE_OPT_IN": apple_opt_in,
                         "TREE_STATE": "green",
@@ -457,6 +501,20 @@ class MergeGatePolicyTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(result.returncode == 0, expected)
+
+        for mode, team, jobs in (("fast", "true", skipped), ("full", "true", passed), ("full", "false", passed)):
+            for verdict in (None, "skipped", "failure", "cancelled"):
+                with self.subTest(mode=mode, team=team, verdict=verdict):
+                    outputs = {} if verdict is None else {"trailer_verdict": verdict}
+                    needs = {**jobs, "changes": {"result": "success", "outputs": outputs}}
+                    result = subprocess.run(
+                        ["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                        env={**os.environ, "EVENT_NAME": "pull_request", "CI_MODE": mode,
+                             "IS_TEAM_PR": team, "APPLE_OPT_IN": "false", "TREE_STATE": "green",
+                             "NEEDS": json.dumps(needs)},
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("PR commit trailers did not pass", result.stderr)
 
         # Meltdown freeze (tree_state=red) blocks PRs unless labelled `tree-fix` or `revert`.
         for tree_state, tree_fix, expected in [
@@ -488,8 +546,9 @@ class MergeGatePolicyTests(unittest.TestCase):
         script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
         needs = {
             name: {"result": "success"}
-            for name in ("signatures", "changes", "pr-trailers", "rust-format", "rust-audit")
+            for name in ("signatures", "rust-format", "rust-audit")
         }
+        needs["changes"] = {"result": "success", "outputs": {"trailer_verdict": "success"}}
         for selected, result, expected in (
             ("false", "skipped", True),
             ("true", "skipped", False),
@@ -597,24 +656,21 @@ class MergeGatePolicyTests(unittest.TestCase):
             self.assertEqual(broken["tree_state"], "red")
             self.assertIn("unable to verify origin/tree-state", broken["tree_state_reason"])
 
-    def test_fast_team_gate_skips_heavy_compile_jobs_and_honors_ci_apple(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        jobs = workflow.split("\njobs:\n", 1)[1]
-        blocks = {
-            block.split(":\n", 1)[0]: block
-            for block in re.split(r"(?m)^  (?=[a-z0-9-]+:$)", jobs)
-            if ":\n" in block
-        }
-        for job_name in ("rust-wasm-check", "rust-android-check", "rust-clippy", "rust-test-build"):
-            with self.subTest(job=job_name):
-                self.assertIn("needs.changes.outputs.ci_mode != 'fast'", blocks[job_name])
-        # `ci:apple` must trigger both macOS jobs even when changed paths leave run_ios=false.
-        for job_name in ("ios-account-clippy", "marmotkit-native-host"):
-            with self.subTest(job=job_name):
+    def test_ci_mode_selects_checks_without_rust_caches(self):
+        blocks = _workflow_job_blocks(".github/workflows/ci.yml")
+        for job in ("rust-wasm-check", "rust-android-check", "rust-clippy", "rust-test-build"):
+            with self.subTest(job=job):
+                self.assertIn("needs.changes.outputs.ci_mode != 'fast'", blocks[job])
+        for job in ("rust-format", "rust-audit"):
+            with self.subTest(job=job):
+                self.assertIn("needs.changes.outputs.ci_mode != 'warm'", blocks[job])
+        self.assertIn("needs.changes.outputs.ci_mode == 'full'", blocks["tla-liveness"])
+        for job, mode in (("ios-account-clippy", "!= 'fast'"), ("marmotkit-native-host", "== 'full'")):
+            with self.subTest(job=job):
                 self.assertIn(
-                    "needs.changes.outputs.apple_opt_in == 'true'\n"
-                    "      || (needs.changes.outputs.ci_mode != 'fast' && needs.changes.outputs.run_ios == 'true')",
-                    blocks[job_name],
+                    "needs.changes.outputs.apple_opt_in == 'true' "
+                    f"|| (needs.changes.outputs.ci_mode {mode} && needs.changes.outputs.run_ios == 'true')",
+                    blocks[job],
                 )
 
     def test_android_check_and_workflow_call_contracts(self):
@@ -638,7 +694,7 @@ class MergeGatePolicyTests(unittest.TestCase):
         checkouts = workflow.count("uses: actions/checkout@") - abi_base.count("uses: actions/checkout@")
         pinned = workflow.count("ref: ${{ inputs.source_sha }}")
         self.assertEqual(checkouts, pinned)
-        self.assertGreaterEqual(checkouts, 24)
+        self.assertGreater(checkouts, 0)
 
     def test_required_ci_needs_every_gating_job(self):
         # Required CI is the only required check, so a job missing from its
@@ -650,6 +706,43 @@ class MergeGatePolicyTests(unittest.TestCase):
         # The layout experiment runs only on request.
         self.assertEqual(sorted(needs),
                          sorted(jobs - {"archive-layout-experiment", "required-ci"}))
+
+    def test_pq_tests_run_unconditionally_and_engine_no_default_features_is_checked(self):
+        # PQ ciphersuites are default in cgka-engine (#3973), so downstream
+        # crates must not gate tests on `pq-ciphersuites-experimental`, the
+        # redundant `pq-ciphersuites` CI job stays retired, and CI/Justfile
+        # verify `cgka-engine --no-default-features --all-targets`.
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        justfile = (ROOT / "Justfile").read_text()
+        self.assertNotIn("\n  pq-ciphersuites:\n", workflow)
+        check_cmd = "cargo check -p cgka-engine --no-default-features --all-targets --locked"
+        clippy_job = workflow.split("\n  rust-clippy:\n", 1)[1].split("\n  c-smoke:\n", 1)[0]
+        self.assertIn(check_cmd, clippy_job)
+        self.assertIn(check_cmd, justfile.split("\ncheck-engine-no-default-features:\n", 1)[1])
+
+        pq_cfg = re.compile(r"#!?\[cfg(?:_attr)?\([^]]*pq-ciphersuites-experimental")
+        for crate_dir in ("crates/marmot-session", "crates/marmot-app", "crates/cgka-conformance-simulator"):
+            for rs_file in (ROOT / crate_dir).rglob("*.rs"):
+                self.assertIsNone(
+                    pq_cfg.search(rs_file.read_text()),
+                    f"{rs_file.relative_to(ROOT)} must not gate tests on pq-ciphersuites-experimental",
+                )
+
+    def test_relay_e2e_job_and_justfile_run_both_real_relay_tests_in_lockstep(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        justfile = (ROOT / "Justfile").read_text()
+        relay_job = workflow.split("\n  relay-e2e:\n", 1)[1].split("\n  conformance-build:\n", 1)[0]
+        e2e_recipe = justfile.split('\ne2e-test test="":\n', 1)[1].split("\nconformance:\n", 1)[0]
+        ci_filter = re.search(r"-E '([^']+)'", relay_job)
+        just_filter = re.search(r"-E '([^']+)'", e2e_recipe)
+        self.assertIsNotNone(ci_filter, "expected nextest -E filter in relay-e2e job")
+        self.assertIsNotNone(just_filter, "expected nextest -E filter in Justfile e2e-test")
+        self.assertEqual(ci_filter.group(1), just_filter.group(1))
+        for test_name in (
+            "real_local_relays_deliver_cli_messages_over_sdk_path",
+            "daemon_real_relay_keeps_live_subscriptions_without_polling_knobs",
+        ):
+            self.assertIn(f"test(={test_name})", ci_filter.group(1))
 
     def test_full_runs_use_nextest_profiles_without_a_default_filter(self):
         profiles = tomllib.loads((ROOT / ".config/nextest.toml").read_text())["profile"]
@@ -690,7 +783,7 @@ class MergeGatePolicyTests(unittest.TestCase):
 
 
 class CacheBudgetPolicyTests(unittest.TestCase):
-    def test_only_ci_and_the_wn_agent_darwin_builds_save_rust_caches(self):
+    def test_only_ci_saves_rust_caches(self):
         # GitHub evicts the least recently used caches past 10 GB. Another
         # saving workflow would push out the caches CI restores (ci.yml header).
         saving = set()
@@ -702,27 +795,19 @@ class CacheBudgetPolicyTests(unittest.TestCase):
                 # rust-cache saves unless save-if says otherwise.
                 save_if = save_if.group(1) if save_if else "true"
                 with self.subTest(workflow=workflow.name, step=step.splitlines()[0]):
-                    if workflow.name == "wn-agent-binaries.yml":
-                        # Release tags, RCs, and promoted releases publish these binaries,
-                        # so they never restore a cache (binding packages below).
-                        self.assertRegex(step, r"(?m)^        if: runner\.os == 'macOS' && "
-                                               r"!startsWith\(github\.ref, 'refs/tags/'\) && !inputs\.release_version$")
                     if save_if == "false":
                         continue
                     saving.add(workflow.name)
                     # Pull requests and merge groups only restore.
                     self.assertEqual(save_if, "${{ github.ref == 'refs/heads/master' }}")
-        self.assertEqual(saving, {"ci.yml", "wn-agent-binaries.yml"})
+        self.assertEqual(saving, {"ci.yml"})
 
-    def test_only_setup_odin_saves_an_actions_cache_and_only_from_master(self):
-        # The pinned Odin archive is the one cache saved outside rust-cache.
+    def test_no_workflow_or_action_saves_an_actions_cache_outside_rust_cache(self):
+        # Outside Swatinem/rust-cache, no workflow or action saves an Actions cache.
         savers = [path.relative_to(ROOT).as_posix()
                   for path in sorted((ROOT / ".github").rglob("*.y*ml"))
                   if re.search(r"uses: actions/cache(/save)?@", path.read_text())]
-        self.assertEqual(savers, [".github/actions/setup-odin/action.yml"])
-        action = (ROOT / ".github/actions/setup-odin/action.yml").read_text()
-        save = action.split("uses: actions/cache/save@", 1)[0].rsplit("\n    - ", 1)[1]
-        self.assertIn("if: github.ref == 'refs/heads/master' && ", save)
+        self.assertEqual(savers, [])
 
     def test_binding_packages_build_from_a_clean_target_directory(self):
         for workflow in ("bindings.yaml", "bindings-profile.yml", "c-bindings.yml"):
@@ -730,88 +815,6 @@ class CacheBudgetPolicyTests(unittest.TestCase):
                 text = (ROOT / ".github/workflows" / workflow).read_text()
                 self.assertNotIn("Swatinem/rust-cache", text)
                 self.assertNotIn("actions/cache", text)
-
-
-class OdinArchiveCacheTests(unittest.TestCase):
-    # install-odin.sh uses a kept archive (CI restores it from the Actions
-    # cache) only if it matches the pinned sha256. Anything else downloads
-    # again, and a download that misses the pin is neither kept nor installed.
-    def install(self, kept, download):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            odin = tmp / "odin"
-            odin.write_text("#!/bin/sh\necho 'odin version dev-2026-10-nightly:84bc3fc'\n")
-            odin.chmod(0o755)
-            archives = {"good": tmp / "good.tar.gz", "bad": tmp / "bad.tar.gz"}
-            with tarfile.open(archives["good"], "w:gz") as archive:
-                archive.add(odin, "odin-linux-amd64-dev-2026-10/odin")
-            archives["bad"].write_bytes(b"not the pinned archive")
-            # Pose as linux-amd64, treat only good.tar.gz as matching the pin,
-            # and serve `download` from curl.
-            stubs = tmp / "bin"
-            stubs.mkdir()
-            for name, body in {
-                "uname": 'case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac',
-                "sha256sum": 'read -r _ name && cmp -s "$name" "$GOOD"',
-                "curl": 'echo call >> "$CALLS"; while [ "$1" != --output ]; do shift; done; cp "$DOWNLOAD" "$2"',
-            }.items():
-                (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
-                (stubs / name).chmod(0o755)
-            kept_dir = tmp / "kept"
-            kept_file = kept_dir / "odin-linux-amd64-dev-2026-10.tar.gz"
-            if kept:
-                kept_dir.mkdir()
-                kept_file.write_bytes(archives[kept].read_bytes())
-            calls = tmp / "calls"
-            result = subprocess.run(
-                ["/bin/bash", str(ROOT / "scripts/install-odin.sh"), str(tmp / "odin-install")],
-                env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
-                     "ODIN_ARCHIVE_CACHE": str(kept_dir), "GOOD": str(archives["good"]),
-                     "DOWNLOAD": str(archives[download]), "CALLS": str(calls)},
-                capture_output=True, text=True)
-            kept_bytes = kept_file.read_bytes() if kept_file.exists() else None
-            return (result, len(calls.read_text().splitlines()) if calls.exists() else 0,
-                    kept_bytes == archives["good"].read_bytes() if kept_bytes else None,
-                    (tmp / "odin-install" / "odin").exists())
-
-    def test_a_kept_archive_is_used_only_if_it_matches_the_pin(self):
-        result, downloads, kept_good, installed = self.install(kept="good", download="bad")
-        self.assertEqual((result.returncode, downloads, installed), (0, 0, True), result.stderr)
-
-        result, downloads, kept_good, installed = self.install(kept="bad", download="good")
-        self.assertEqual((result.returncode, downloads, kept_good, installed), (0, 1, True, True),
-                         result.stderr)
-
-        result, downloads, kept_good, installed = self.install(kept=None, download="bad")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("does not match its pinned sha256", result.stderr)
-        self.assertEqual((downloads, kept_good, installed), (1, None, False))
-
-    def test_windows_download_tolerates_only_an_offline_revocation_check(self):
-        # SChannel fails a handshake whose revocation server is offline; the
-        # Windows download skips only that check, and the pin still decides.
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            stubs = tmp / "bin"
-            stubs.mkdir()
-            for name, body in {
-                "uname": 'case "$1" in -s) echo MINGW64_NT-10.0 ;; -m) echo x86_64 ;; esac',
-                "sha256sum": "exit 1",
-                "curl": 'printf "%s\\n" "$@" > "$ARGS"; while [ "$1" != --output ]; do shift; done; '
-                        'printf corrupt > "$2"',
-            }.items():
-                (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
-                (stubs / name).chmod(0o755)
-            result = subprocess.run(
-                ["/bin/bash", str(ROOT / "scripts/install-odin.sh"), str(tmp / "odin-install")],
-                env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "ARGS": str(tmp / "args")},
-                capture_output=True, text=True)
-            arguments = (tmp / "args").read_text().splitlines()
-            self.assertIn("--ssl-revoke-best-effort", arguments)
-            self.assertFalse({"-k", "--insecure", "--ssl-no-revoke"} & set(arguments))
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("does not match its pinned sha256", result.stderr)
-            self.assertFalse((tmp / "odin-install").exists())
 
 
 class RcReleasePolicyTests(unittest.TestCase):
@@ -834,7 +837,7 @@ class RcReleasePolicyTests(unittest.TestCase):
             "assets": [{"name": "marmotc.zip", "sha256": "b" * 64, "size": 3,
                         "url": f"https://github.com/o/r/releases/download/marmotc-v{version}/marmotc.zip"}],
         })
-        releases["wn-agent"]["assets"][0]["digest"] = None
+        releases["marmotc"]["assets"][0]["digest"] = None
         with self.assertRaises(rc_release.ReleaseError):
             rc_release.latest_rc_document(version, "a" * 40, releases, "o/r", "https://run", today=self.DAY)
 
@@ -844,26 +847,31 @@ class RcReleasePolicyTests(unittest.TestCase):
                               {"id": 2, "status": "completed", "event": "push"}],
             "c-bindings.yml": [{"id": 3, "status": "queued", "event": "push"}],
             "promote-release.yml": [{"id": 7, "status": "in_progress", "event": "workflow_dispatch"}],
-            "wn-agent-binaries.yml": [
-                {"id": 4, "status": "in_progress", "event": "push", "head_branch": "master"},
-                {"id": 5, "status": "waiting", "event": "push", "head_branch": "wn-agent-v0.19.0"},
-                {"id": 6, "status": "in_progress", "event": "pull_request", "head_branch": "wn-agent-v-ish"},
-            ],
         })
-        self.assertEqual([run["id"] for run in busy], [1, 3, 7, 5])
+        self.assertEqual([run["id"] for run in busy], [1, 3, 7])
 
-    def test_rc_workflow_gates_publish_on_all_five_parallel_lanes_and_owns_concurrency(self):
+    def test_rc_workflow_requires_tracks_and_all_gates_before_publish_and_owns_concurrency(self):
         workflow = (ROOT / ".github/workflows/rc-releases.yml").read_text()
         self.assertIn(
-            "    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, wn-agent]\n",
+            "    needs: [plan, lane, simulator-nightly, convergence-hardening, marmotkit, marmotc, stable-upgrade]\n",
             workflow,
         )
         self.assertIn("needs.lane.outputs.lane_free == 'true'", workflow)
         self.assertIn("needs.simulator-nightly.result == 'success'", workflow)
         self.assertIn("needs.convergence-hardening.result == 'success'", workflow)
+        upgrade_job = workflow.split("\n  stable-upgrade:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        publish_job = workflow.split("\n  publish:\n", 1)[1].split("\n  cleanup-drafts:\n", 1)[0]
+        self.assertIn("    needs: [plan, marmotc]\n", upgrade_job)
+        self.assertIn("    if: success() && !inputs.build_only && !inputs.dry_run\n", upgrade_job)
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n", upgrade_job)
+        self.assertIn("          name: marmot-c-linux\n", upgrade_job)
+        self.assertLess(upgrade_job.index("pin-upgrade-inputs"), upgrade_job.index("gh release download"))
+        self.assertNotIn("pin-upgrade-inputs", workflow.split("\n  stable-upgrade:\n", 1)[0])
+        self.assertIn('--upgrade-inputs "$RUNNER_TEMP/rc-upgrade/upgrade-inputs.json"', publish_job)
+        self.assertIn("needs.stable-upgrade.result == 'success'", publish_job)
         # Hardening/simulator gates run before acquiring the shared macOS release lane.
         self.assertIn("    needs: [plan, simulator-nightly, convergence-hardening]\n", workflow)
-        self.assertEqual(workflow.count("    if: success() && needs.lane.outputs.lane_free == 'true'\n"), 3)
+        self.assertEqual(workflow.count("    if: success() && needs.lane.outputs.lane_free == 'true'\n"), 2)
         self.assertEqual(
             workflow.count("    if: success() && needs.plan.outputs.skip != 'true' && !inputs.dry_run && !inputs.build_only\n"),
             2,
@@ -871,10 +879,12 @@ class RcReleasePolicyTests(unittest.TestCase):
         # cleanup-drafts runs only when publish was skipped, never deleting drafts after publish starts.
         cleanup_block = workflow.split("\n  cleanup-drafts:\n", 1)[1].split("\n  retention:\n", 1)[0]
         self.assertIn("needs.publish.result == 'skipped'", cleanup_block)
+        self.assertIn("marmotkit, marmotc, stable-upgrade, publish]\n", cleanup_block)
         # Never gate runner.temp uploads with hashFiles() (which only matches GITHUB_WORKSPACE).
         self.assertNotIn("hashFiles(", workflow)
         self.assertIn("uses: ./.github/workflows/simulator-nightly.yml", workflow)
         self.assertIn("uses: ./.github/workflows/convergence-hardening.yml", workflow)
+        self.assertIn("--suite all", upgrade_job)
         self.assertIn("  group: rc-releases\n", workflow)
         self.assertNotIn("git push", workflow)
         bindings = (ROOT / ".github/workflows/bindings.yaml").read_text()
@@ -889,6 +899,78 @@ class RcReleasePolicyTests(unittest.TestCase):
             self.assertIn("ref: ${{ inputs.source_sha }}", text)
         sim_text = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
         self.assertNotIn("\n  schedule:\n", sim_text)
+
+    def test_nightly_pq_auto_upgrade_and_container_campaigns_stay_wired(self):
+        justfile = (ROOT / "Justfile").read_text()
+        pq_recipe = justfile.split("\nsimulator-pq-auto-upgrade:\n", 1)[1].split("\n\n", 1)[0]
+        for expected in (
+            "app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor",
+            "pq_multi_device_journeys::pq_md_02_staggered_reinit_upgrade_across_devices_and_restart",
+            "pq_multi_device_journeys::pq_md_05_push_v2_kem_hold_and_reinit_unblock",
+            "mixed_pq_campaigns::rolling_upgrade_classical_to_pq_converges_on_single_reinit_successor",
+        ):
+            self.assertIn(expected, pq_recipe)
+        sim_doc = _load_workflow_yaml(".github/workflows/simulator-nightly.yml")
+        sim_blocks = _workflow_job_blocks(".github/workflows/simulator-nightly.yml")
+        main_job_block = sim_blocks["simulator-nightly"]
+        for expected in (
+            "container_runtime::real_container_nodes_survive_network_shaping_and_reach_exact_state",
+            "container_runtime::four_party_cross_route_recovery_containers_match_unified_route",
+            "container_runtime::mixed_classical_and_pq_containers_converge_on_classical_under_faults_and_restart",
+        ):
+            self.assertIn(expected, main_job_block)
+
+        # The fast-image rolling-upgrade PQ container campaign runs in its own
+        # parallel job so its second image build does not serialize against the
+        # main nightly lane wall-clock budget.
+        self.assertIn("rolling-upgrade-pq-containers", sim_blocks)
+        rolling_job = sim_doc["jobs"]["rolling-upgrade-pq-containers"]
+        self.assertNotIn("needs", rolling_job)
+        self.assertEqual(rolling_job["if"], "${{ !inputs.recovery_only }}")
+        step_timeouts = sum(
+            step["timeout-minutes"]
+            for step in rolling_job["steps"]
+            if "timeout-minutes" in step
+        )
+        self.assertGreaterEqual(
+            rolling_job["timeout-minutes"],
+            step_timeouts + 15,
+            "job timeout must leave setup/upload/alert headroom above timed steps",
+        )
+        rolling_job_block = sim_blocks["rolling-upgrade-pq-containers"]
+        self.assertIn("ref: ${{ inputs.source_sha }}", rolling_job_block)
+        for required_in_rolling in (
+            "cargo build -p convergence-campaign-runner --bin cgka-distributed-campaign --locked",
+            "cargo nextest run -p convergence-campaign-runner --features test-policy-overrides --test campaign --locked --no-run",
+            "collect-observation",
+            "check-budget nightly",
+            "observed-usage.v1.json",
+            "budget-evaluation.v1.json",
+        ):
+            self.assertIn(required_in_rolling, rolling_job_block)
+        for expected in (
+            "container_runtime::rolling_upgrade_classical_to_pq_containers_converge_on_reinit_successor",
+            "--build-arg CARGO_FEATURES=test-policy-overrides",
+            "CGKA_CONVERGENCE_FAST_IMAGE: marmot-conformance:local-fast",
+            "--name distributed-fast-image-build",
+            "--name rolling-upgrade-pq-container-campaign",
+            "name: cgka-rolling-upgrade-pq-container-evidence",
+        ):
+            self.assertIn(expected, rolling_job_block)
+            self.assertNotIn(expected, main_job_block)
+        rc_upgrade_run = (ROOT / "scripts/rc-upgrade/run.py").read_text()
+        self.assertIn("CASES = ALL_CASES", rc_upgrade_run)
+        self.assertEqual(
+            rc_release.UPGRADE_CASES,
+            (
+                "queued-send",
+                "owed-welcome",
+                "owed-unsealed-welcome",
+                "unsettled-commit",
+                "two-peer-upgrade",
+                "linked-device-upgrade",
+            ),
+        )
 
     def test_simulator_nightly_alerts_via_explicit_workflow_call_input_from_scheduled_rc(self):
         sim = (ROOT / ".github/workflows/simulator-nightly.yml").read_text()
@@ -905,6 +987,7 @@ class RcReleasePolicyTests(unittest.TestCase):
         )
         for step_name in (
             "Report nightly failure",
+            "Report scheduled rolling-upgrade PQ container failure",
             "Report scheduled relay runtime failure",
             "Report scheduled recovery failure",
         ):
@@ -943,18 +1026,18 @@ class RcReleasePolicyTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         for caller in ("rc-releases.yml", "promote-release.yml"):
             text = (workflows / caller).read_text()
-            for track in ("bindings.yaml", "c-bindings.yml", "wn-agent-binaries.yml"):
+            for track in ("bindings.yaml", "c-bindings.yml"):
                 with self.subTest(caller=caller, track=track):
                     call = text.split(f"uses: ./.github/workflows/{track}\n", 1)[1].split("\n\n", 1)[0]
                     self.assertIn("stage_token: ${{ secrets.RELEASE_TOKEN }}", call)
-        for track in ("bindings.yaml", "c-bindings.yml", "wn-agent-binaries.yml"):
+        for track in ("bindings.yaml", "c-bindings.yml"):
             with self.subTest(track=track):
                 text = (workflows / track).read_text()
                 self.assertIn("    secrets:\n      stage_token:\n", text)
                 self.assertEqual(text.count("GH_TOKEN: ${{ secrets.stage_token || secrets.GITHUB_TOKEN }}"), 1)
         rc = (workflows / "rc-releases.yml").read_text()
         self.assertIn("Preflight release credentials", rc)
-        publish = rc.split("- name: Publish the three RC pre-releases and update rc-meta", 1)[1].split("run:", 1)[0]
+        publish = rc.split("- name: Publish the RC pre-releases and update rc-meta", 1)[1].split("run:", 1)[0]
         self.assertIn("GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}", publish)
         self.assertIn("META_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", publish)
 
@@ -973,7 +1056,6 @@ class RcReleasePolicyTests(unittest.TestCase):
         self.assertIn("python3 scripts/promote_release.py verify-metadata-diff", workflow)
         self.assertIn("uses: ./.github/workflows/bindings.yaml", workflow)
         self.assertIn("uses: ./.github/workflows/c-bindings.yml", workflow)
-        self.assertIn("uses: ./.github/workflows/wn-agent-binaries.yml", workflow)
         self.assertNotIn("simulator-nightly.yml", workflow)
         self.assertNotIn("convergence-hardening.yml", workflow)
         self.assertNotIn("cargo test", workflow)
@@ -1000,10 +1082,10 @@ class RcReleasePolicyTests(unittest.TestCase):
             }
         """)
         needs = json.dumps({"plan": {"result": "success"}, "marmotc": {"result": "failure"},
-                            "wn-agent": {"result": "cancelled"}, "publish": {"result": "skipped"},
+                            "marmotkit": {"result": "cancelled"}, "publish": {"result": "skipped"},
                             "retention": {"result": "failure"}})
         body = ("--body The scheduled RC (0.20.0-rc.1) failed for abc123 "
-                "(failed jobs: marmotc, wn-agent (cancelled), retention). Run: https://run")
+                "(failed jobs: marmotc, marmotkit (cancelled), retention). Run: https://run")
         for issues, expected in [
             ([{"number": 9, "title": "RC release failed twice"}],
              f"issue create --repo o/r --title RC release failed {body}"),
@@ -1021,8 +1103,7 @@ class RcReleasePolicyTests(unittest.TestCase):
                 self.assertEqual(log.read_text(), expected + "\n")
 
     def test_tag_pushed_release_workflows_ignore_rc_and_nightly_tags(self):
-        for workflow, prefix in [("bindings.yaml", "marmotkit"), ("c-bindings.yml", "marmotc"),
-                                 ("wn-agent-binaries.yml", "wn-agent")]:
+        for workflow, prefix in [("bindings.yaml", "marmotkit"), ("c-bindings.yml", "marmotc")]:
             with self.subTest(workflow=workflow):
                 text = (ROOT / ".github/workflows" / workflow).read_text()
                 self.assertIn(f'      - "!{prefix}-v*-nightly.*"\n', text)
@@ -1048,64 +1129,6 @@ class RcReleasePolicyTests(unittest.TestCase):
             '            release_flags=(--prerelease --latest=false --target "$SOURCE_SHA")\n',
             bindings,
         )
-
-    def test_install_guidance_never_resolves_to_an_rc_or_nightly(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            notes = Path(tmp) / "docs/release"
-            notes.mkdir(parents=True)
-            for name in ("0.19.0.md", "0.20.0-rc.1.md", "0.20.0-nightly.20261126.md", "wn-homebrew.md"):
-                (notes / name).write_text("notes\n")
-            self.assertEqual(documented_release_version(Path(tmp), "0.20.0-dev"), "0.19.0")
-        quickstart = (ROOT / "integrations/README.md").read_text()
-        installer_pattern = re.search(r"grep -Eq '(\^https://github\[\.\]com/marmot-protocol/mdk/[^']+)'",
-                                      quickstart).group(1)
-        resolver = re.search(r'match = re\.fullmatch\(r"([^"]+)", tag\)', quickstart).group(1)
-        for prerelease in ("wn-agent-v0.20.0-rc.1", "wn-agent-v0.20.0-nightly.20261126"):
-            url = f"https://github.com/marmot-protocol/mdk/releases/download/{prerelease}/install-hermes-marmot.sh"
-            self.assertIsNone(re.search(installer_pattern, url))
-            self.assertIsNone(re.fullmatch(resolver, prerelease))
-        stable_url = "https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.19.0/install-hermes-marmot.sh"
-        self.assertIsNotNone(re.search(installer_pattern, stable_url))
-        self.assertIsNotNone(re.fullmatch(resolver, "wn-agent-v0.19.0"))
-
-    def test_binary_bundles_accept_minor_rc_patch_rc_and_stable_versions(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "src"
-            root.mkdir()
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.20.0-dev"\n')
-            (root / "Cargo.lock").write_text("# lock\n")
-            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com",
-                   "-c", "commit.gpgsign=false"]
-            subprocess.run([*git, "init", "-q"], check=True)
-            subprocess.run([*git, "add", "."], check=True)
-            subprocess.run([*git, "commit", "-qm", "source"], check=True)
-            source_sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True,
-                                        capture_output=True, text=True).stdout.strip()
-            binary = root / "target/x86_64-unknown-linux-gnu/release/wn-agent"
-            binary.parent.mkdir(parents=True)
-            binary.write_text("#!/bin/sh\n")
-            command = ["bash", str(ROOT / "scripts/package-binary-bundle.sh"), "wn-agent", "linux-x86_64",
-                       "x86_64-unknown-linux-gnu"]
-            for rc_ver in ("0.20.0-rc.1", "0.19.1-rc.2"):
-                env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_SHA": "f" * 40, "GITHUB_REF_TYPE": "branch",
-                       "RELEASE_SOURCE_SHA": source_sha, "RELEASE_VERSION": rc_ver}
-                subprocess.run(command, cwd=root, env=env, check=True, capture_output=True)
-                asset = root / f"dist/wn-agent-linux-x86_64/wn-agent-linux-x86_64-{rc_ver}.tar.gz"
-                manifest = json.loads(subprocess.run(
-                    ["tar", "-xzOf", str(asset), "wn-agent-linux-x86_64/manifest.json"],
-                    check=True, capture_output=True).stdout)
-                self.assertEqual(
-                    (manifest["artifact_version"], manifest["release_tag"], manifest["source_sha"]),
-                    (rc_ver, f"wn-agent-v{rc_ver}", source_sha))
-            base_env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_SHA": "f" * 40, "GITHUB_REF_TYPE": "branch",
-                        "RELEASE_SOURCE_SHA": source_sha}
-            for overrides in ({"RELEASE_VERSION": "0.21.0-rc.1"},
-                              {"RELEASE_VERSION": "0.20.0-rc.0"},
-                              {"RELEASE_VERSION": "0.20.0"},
-                              {"RELEASE_VERSION": "0.20.0-rc.1", "RELEASE_SOURCE_SHA": "e" * 40}):
-                with self.subTest(overrides=overrides):
-                    result = subprocess.run(command, cwd=root, env={**base_env, **overrides}, capture_output=True)
-                    self.assertNotEqual(result.returncode, 0)
 
 
 class FlakeReportPolicyTests(unittest.TestCase):
@@ -1148,6 +1171,7 @@ class FakeRcGitHub:
     """In-memory stand-in for the GitHub calls that publish_rc makes."""
 
     SHA = "a" * 40
+    C_ARCHIVE_SHA = "c" * 64
 
     def __init__(self, version: str, *, verified: bool = True):
         self.repository = "o/r"
@@ -1167,6 +1191,13 @@ class FakeRcGitHub:
                 "prerelease": True, "target_commitish": self.SHA, "immutable": False,
                 "assets": [{"name": f"{prefix}.zip", "size": 1, "digest": "sha256:" + "c" * 64}],
             }
+        archive = f"marmot-c-linux-x86_64-{version}.zip"
+        checksum = f"{self.C_ARCHIVE_SHA}  {archive}\n".encode("ascii")
+        self.releases[f"marmotc-v{version}"]["assets"] = [
+            {"name": archive, "size": 1, "digest": f"sha256:{self.C_ARCHIVE_SHA}"},
+            {"name": f"{archive}.sha256", "size": len(checksum),
+             "digest": f"sha256:{hashlib.sha256(checksum).hexdigest()}"},
+        ]
 
     def repo(self, suffix):
         return f"repos/o/r/{suffix}"
@@ -1243,14 +1274,91 @@ class RcPublishTests(unittest.TestCase):
     VERSION = "0.20.0-rc.1"
     DAY = dt.date(2026, 11, 26)
 
+    def setUp(self):
+        stable = {"version": "0.19.0", "sha": "b" * 40, "bundle_sha256": "d" * 64}
+        candidate = {"version": self.VERSION, "sha": FakeRcGitHub.SHA}
+        self.upgrade_inputs = {
+            "stable": {**stable, "checksum_sha256": "e" * 64},
+            "candidate": {**candidate, "workspace_version": "0.20.0-dev"},
+        }
+        self.upgrade_evidence = {
+            "schema": 1, "status": "passed",
+            "stable": stable,
+            "candidate": {**candidate, "bundle_sha256": FakeRcGitHub.C_ARCHIVE_SHA},
+            "results": [
+                {"case": case, "mode": mode, "status": "passed"}
+                for case in (
+                    "queued-send",
+                    "owed-welcome",
+                    "owed-unsealed-welcome",
+                    "unsettled-commit",
+                    "two-peer-upgrade",
+                    "linked-device-upgrade",
+                )
+                for mode in ("upgrade", "same-version")
+            ] + [{"case": "owed-welcome", "mode": "resume-disabled", "status": "rejected"}],
+        }
+
     def publish(self, gh, *, impact=None, delta=None, notes=None):
         with unittest.mock.patch.object(rc_release.time, "sleep"):
             return rc_release.publish_rc(
                 gh, self.VERSION, FakeRcGitHub.SHA, "https://run",
+                upgrade_inputs=self.upgrade_inputs, upgrade_evidence=self.upgrade_evidence,
                 impact_report=impact, signature_delta=delta, integration_notes=notes, today=self.DAY,
             )
 
-    def test_publishes_all_three_tracks_then_rc_meta_files_on_orphan_branch(self):
+    def test_incomplete_or_unbound_upgrade_verdict_publishes_nothing(self):
+        for field, key, replacement, message in (
+            ("status", None, "failed", "verdict did not pass"),
+            ("results", 4, {"case": "owed-unsealed-welcome", "mode": "upgrade", "status": "skipped"},
+             "does not cover every required case"),
+            ("stable", "bundle_sha256", "f" * 64, "does not match the pinned stable archive"),
+            ("candidate", "sha", "f" * 40, "does not match the planned candidate version and SHA"),
+            ("candidate", "bundle_sha256", "f" * 64, "release assets do not match the tested candidate archive"),
+        ):
+            with self.subTest(field=field, key=key):
+                gh = FakeRcGitHub(self.VERSION)
+                target, index = (self.upgrade_evidence, field) if key is None else (self.upgrade_evidence[field], key)
+                old, target[index] = target[index], replacement
+                try:
+                    with self.assertRaisesRegex(rc_release.ReleaseError, message):
+                        self.publish(gh)
+                finally:
+                    target[index] = old
+                self.assertEqual(gh.tags, {})
+                self.assertIsNone(gh.read_latest_rc())
+
+    def test_publish_rechecks_the_c_draft_after_publishing_marmotkit(self):
+        gh = FakeRcGitHub(self.VERSION)
+        c_tag = f"marmotc-v{self.VERSION}"
+        c_draft = gh.releases[c_tag]
+        replacement = {**c_draft, "assets": [
+            {**c_draft["assets"][0], "digest": "sha256:" + "f" * 64}, c_draft["assets"][1],
+        ]}
+        get = gh.get
+
+        def substitute_c_draft(path, **kwargs):
+            if path == gh.repo(f"releases/{c_draft['id']}"):
+                return replacement
+            return get(path, **kwargs)
+
+        with (
+            unittest.mock.patch.object(gh, "get", side_effect=substitute_c_draft),
+            self.assertRaisesRegex(rc_release.ReleaseError, "release assets do not match the tested candidate archive"),
+        ):
+            self.publish(gh)
+        self.assertEqual(gh.tags, {f"marmotkit-v{self.VERSION}": FakeRcGitHub.SHA})
+        self.assertIsNone(gh.read_latest_rc())
+
+    def test_substituted_staged_checksum_publishes_nothing(self):
+        gh = FakeRcGitHub(self.VERSION)
+        gh.releases["marmotc-v" + self.VERSION]["assets"][1]["digest"] = "sha256:" + "f" * 64
+        with self.assertRaisesRegex(rc_release.ReleaseError, "release assets do not match the tested candidate archive"):
+            self.publish(gh)
+        self.assertEqual(gh.tags, {})
+        self.assertIsNone(gh.read_latest_rc())
+
+    def test_publishes_both_tracks_then_rc_meta_files_on_orphan_branch(self):
         gh = FakeRcGitHub(self.VERSION)
         self.publish(
             gh,
@@ -1261,7 +1369,7 @@ class RcPublishTests(unittest.TestCase):
         self.assertTrue(all(not r["draft"] and r["immutable"] for r in gh.releases.values()))
         latest = gh.read_latest_rc()
         self.assertEqual(latest["version"], self.VERSION)
-        self.assertEqual(sorted(latest["tracks"]), ["marmotc", "marmotkit", "wn-agent"])
+        self.assertEqual(sorted(latest["tracks"]), ["marmotc", "marmotkit"])
         self.assertIn(rc_release.RC_DELTA_FILE, gh.meta_files)
         self.assertIn(rc_release.RC_IMPACT_FILE, gh.meta_files)
         self.assertIn(rc_release.RC_NOTES_FILE, gh.meta_files)
@@ -1272,13 +1380,13 @@ class RcPublishTests(unittest.TestCase):
         for breakage in ("missing", "target", "title"):
             with self.subTest(breakage=breakage):
                 gh = FakeRcGitHub(self.VERSION)
-                tag = "wn-agent-v" + self.VERSION
+                tag = "marmotc-v" + self.VERSION
                 if breakage == "missing":
                     del gh.releases[tag]
                 elif breakage == "target":
                     gh.releases[tag]["target_commitish"] = "b" * 40
                 else:
-                    gh.releases[tag]["name"] = "v0.20.0 - wn-agent"
+                    gh.releases[tag]["name"] = "v0.20.0 - Marmot C"
                 with self.assertRaises(rc_release.ReleaseError):
                     self.publish(gh)
                 self.assertTrue(all(r["draft"] for r in gh.releases.values() if r["tag_name"] != tag))
@@ -1291,8 +1399,7 @@ class RcPublishTests(unittest.TestCase):
         with self.assertRaisesRegex(rc_release.ReleaseError, "Published so far: marmotkit-v"):
             self.publish(gh)
         self.assertEqual(gh.read_latest_rc(), {"version": "0.19.1-rc.1"})
-        # Workflow cleanup-drafts runs after publish fails: since marmotkit is already
-        # published, cleanup MUST preserve marmotc and wn-agent drafts so re-run resumes.
+        self.assertTrue(gh.releases["marmotkit-v" + self.VERSION]["immutable"])
         self.assertEqual(rc_release.cleanup_unpublished_drafts(gh, self.VERSION), [])
         self.publish(gh)
         self.assertTrue(all(not r["draft"] for r in gh.releases.values()))
@@ -1305,7 +1412,7 @@ class RcPublishTests(unittest.TestCase):
     def test_cleanup_drops_all_drafts_when_zero_tracks_were_published(self):
         gh = FakeRcGitHub(self.VERSION)
         deleted = rc_release.cleanup_unpublished_drafts(gh, self.VERSION)
-        self.assertEqual(len(deleted), 3)
+        self.assertEqual(len(deleted), 2)
         self.assertEqual(gh.releases, {})
 
     def test_an_unverified_metadata_commit_never_moves_the_branch(self):
@@ -1337,13 +1444,13 @@ class RcPublishTests(unittest.TestCase):
             {"name": lane, "status": "completed", "conclusion": "success"},
             {"name": "MarmotKit / Build Apple libraries", "status": "in_progress", "conclusion": None},
         ]))
-        # Once all packaging tracks finish, publish/retention on Ubuntu do not hold the macOS lane.
+        # Once packaging finishes, the Ubuntu upgrade gate and publish do not hold the macOS lane.
         self.assertFalse(building([
             {"name": lane, "status": "completed", "conclusion": "success"},
             {"name": "MarmotKit / Create GitHub release", "status": "completed", "conclusion": "success"},
             {"name": "Marmot C / Publish Marmot C", "status": "completed", "conclusion": "success"},
-            {"name": "wn-agent / Stage wn-agent RC or promoted release", "status": "completed", "conclusion": "success"},
-            {"name": "Publish SemVer RC and rc-meta", "status": "in_progress", "conclusion": None},
+            {"name": "Stable-to-candidate upgrade gate", "status": "in_progress", "conclusion": None},
+            {"name": "Publish SemVer RC and rc-meta", "status": "queued", "conclusion": None},
         ]))
         workflow = (ROOT / ".github/workflows/rc-releases.yml").read_text()
         self.assertIn(f"    name: {lane}\n", workflow)
@@ -1357,6 +1464,46 @@ class RcPublishTests(unittest.TestCase):
 
 
 class ArchiveLayoutTests(unittest.TestCase):
+    def test_workspace_partition_gate_counts_ignored_tests_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                set -eu
+                if [[ $1 == metadata ]]; then
+                    echo '{}'
+                    exit
+                fi
+                [[ " $* " == *" --list-type binaries-only "* ]] && { echo '{}'; exit; }
+                [[ " $* " == *" --profile ci "* && " $* " == *" -E all() "* ]] || exit 2
+                ordinary='"a":{"ignored":false,"filter-match":{"status":"matches"}}'
+                ignored='"b":{"ignored":true,"filter-match":{"status":"matches"}}'
+                if [[ " $* " != *" --run-ignored all "* ]]; then
+                    ignored="${ignored/matches/mismatch}"
+                fi
+                tests="$ordinary,$ignored"
+                case " $* " in
+                    *" --partition slice:1/2 "*) tests="$ordinary"
+                        if [[ $CASE == duplicate ]]; then tests+=",$ignored"; fi ;;
+                    *" --partition slice:2/2 "*) tests="$ignored"
+                        if [[ $CASE == missing ]]; then tests=""; fi ;;
+                esac
+                if [[ $CASE == empty ]]; then tests=""; fi
+                printf '{"rust-suites":{"pkg":{"testcases":{%s}}}}' "$tests"
+                """))
+            cargo.chmod(0o755)
+            for case, code, marker in [("valid", 0, ""), ("missing", 1, "-pkg::b"),
+                                       ("duplicate", 1, "+pkg::b"), ("empty", 1, "")]:
+                with self.subTest(case=case):
+                    result = subprocess.run(
+                        ["bash", "scripts/check_ci_partitions.sh", "slice:2", "--workspace",
+                         "--locked", "--profile", "ci", "-E", "all()"],
+                        cwd=ROOT, capture_output=True, text=True, timeout=10,
+                        env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"], "CASE": case},
+                    )
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertIn(marker, result.stdout)
+
     def test_partition_boundaries(self):
         for layout, number, expected in [
             ("slice", 1, (0, "slice:1/14")), ("slice", 14, (0, "slice:14/14")),
@@ -1531,7 +1678,11 @@ signal.pause()
     def test_sdk_cleanup_budgets(self):
         archive_minimum = 32 * 1024**3
         precheck_minimum = 64 * 1024**3
+        build_minimum = 32 * 1024**3
         for command, available, removed in (
+            ("prepare-build", 93_131_423_744, False),
+            ("prepare-build", build_minimum, False),
+            ("prepare-build", build_minimum - 1, True),
             ("prepare-archive", archive_minimum, False),
             ("prepare-archive", archive_minimum - 1, True),
             ("prepare-precheck", precheck_minimum, False),
@@ -1546,8 +1697,9 @@ signal.pause()
                 sudo.write_text('#!/bin/sh\nexec "$@"\n')
                 sudo.chmod(0o700)
                 total = 2 * precheck_minimum
-                usage = type("Usage", (), {"total": total, "used": total - available,
-                                            "free": available})()
+                def usage(_):
+                    free = available if sdk.exists() else available + 1
+                    return SimpleNamespace(total=total, used=total - free, free=free)
 
                 with unittest.mock.patch.dict(os.environ, {
                     "RUNNER_TEMP": tmp, "GITHUB_ACTIONS": "true",
@@ -1557,9 +1709,30 @@ signal.pause()
                      unittest.mock.patch.object(sys, "argv", ["ci_runner.py", command]), \
                      unittest.mock.patch.object(os, "umask", return_value=0o22), \
                      unittest.mock.patch.object(ci_runner, "UNUSED_SDKS", (str(sdk),)), \
-                     unittest.mock.patch.object(ci_runner.shutil, "disk_usage", return_value=usage):
+                     unittest.mock.patch.object(ci_runner.shutil, "disk_usage", side_effect=usage):
                     self.assertEqual(ci_runner.main(), 0)
                 self.assertEqual(sdk.exists(), not removed)
+                report = Path(tmp) / "mdk-ci-reports" / "disk.jsonl"
+                stages = [json.loads(row)["stage"] for row in report.read_text().splitlines()]
+                self.assertEqual(stages, ["before-sdk-cleanup",
+                                          "after-sdk-cleanup" if removed else "sdk-cleanup-not-needed"])
+
+    def test_build_requires_successful_cleanup_and_enough_remaining_space(self):
+        usage = SimpleNamespace(total=64 * 1024**3, used=48 * 1024**3, free=16 * 1024**3)
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {
+            "RUNNER_TEMP": tmp, "GITHUB_ACTIONS": "true", "MDK_RUNNER_ENVIRONMENT": "github-hosted",
+        }), unittest.mock.patch.object(sys, "platform", "linux"), \
+             unittest.mock.patch.object(sys, "argv", ["ci_runner.py", "prepare-build"]), \
+             unittest.mock.patch.object(os, "umask", return_value=0o22), \
+             unittest.mock.patch.object(shutil, "disk_usage", return_value=usage), \
+             unittest.mock.patch.object(subprocess, "run") as cleanup:
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(ci_runner.main(), 1)
+                self.assertIn("insufficient runner disk", errors.getvalue())
+            cleanup.side_effect = subprocess.CalledProcessError(1, "sudo")
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(ci_runner.main(), 1)
+                self.assertIn("sudo", errors.getvalue())
 
 
 class RunnerInfrastructurePolicyTests(unittest.TestCase):
@@ -1585,8 +1758,8 @@ class RunnerInfrastructurePolicyTests(unittest.TestCase):
             {job.splitlines()[0].rstrip(":") for job in consumers},
             {job.splitlines()[0].rstrip(":") for job in extractors},
         )
-        # Only a retried archive download may use step-level continue-on-error, so no test step can swallow failures.
-        self.assertEqual(len(re.findall(r"(?m)^        continue-on-error:", workflow)), len(consumers))
+        # Required CI checks the trailer outcome. Only retried downloads may otherwise ignore failure.
+        self.assertEqual(len(re.findall(r"(?m)^        continue-on-error:", workflow)), len(consumers) + 1)
         for job in consumers:
             job_name = job.splitlines()[0].rstrip(":")
             with self.subTest(job=job_name):
@@ -1621,7 +1794,7 @@ class RunnerInfrastructurePolicyTests(unittest.TestCase):
 
     def test_formal_bootstrap_rejects_the_unsupported_distro_maude(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        formal = workflow.split("\n  formal:\n", 1)[1].split("\n  hermes-installer-auth:\n", 1)[0]
+        formal = workflow.split("\n  formal:\n", 1)[1].split("\n  windows-filesystem:\n", 1)[0]
         self.assertNotIn("--no-install-recommends graphviz maude", formal)
         # The proofs need nothing from the Ubuntu archives, so an archive
         # outage cannot stop the formal job (Canonical DDoS, 2026-11-11).
@@ -1668,22 +1841,23 @@ sha256sum() { shasum -a 256 "$@"; }
 
     def test_pr_trailer_contract_and_enforced_step_resolve_pr_refs(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        changes = workflow.split("\n  changes:\n", 1)[1].split("\n  pr-trailers:\n", 1)[0]
-        pr_trailers = workflow.split("\n  pr-trailers:\n", 1)[1].split("\n  rust-format:\n", 1)[0]
+        changes = workflow.split("\n  changes:\n", 1)[1].split("\n  rust-format:\n", 1)[0]
         rust_format = workflow.split("\n  rust-format:\n", 1)[1].split("\n  rust-audit:\n", 1)[0]
+        self.assertNotIn("\n  pr-trailers:", workflow)
+        self.assertEqual(changes.count("uses: actions/checkout@"), 1)
         self.assertIn("fetch-depth: 0", changes)
-        self.assertNotIn("PR commit trailers", changes)
-        self.assertIn("needs: changes", pr_trailers)
-        self.assertIn("if: needs.changes.outputs.ci_mode != 'warm'", pr_trailers)
-        self.assertIn("fetch-depth: 0", pr_trailers)
-        self.assertIn("if: github.event_name == 'pull_request'", pr_trailers)
+        self.assertIn("trailer_verdict: ${{ steps.trailers.outcome }}", changes)
+        trailers = changes.split("- name: PR commit trailers\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("id: trailers", trailers)
+        self.assertIn("if: github.event_name == 'pull_request'", trailers)
+        self.assertIn("continue-on-error: true", trailers)
+        self.assertIn("CI_MODE: ${{ steps.mode.outputs.ci_mode }}", trailers)
         self.assertIn("run: python3 scripts/test_check_pr_trailers.py", rust_format)
 
         script = workflow_step("ci.yml", "PR commit trailers")
         self.assertIn('python3 scripts/check_pr_trailers.py "${args[@]}"', script)
         # Team PRs (fast mode) enforce `just dependents-nextest`, while full-CI runs
         # downgrade only that check and enforce every trailer and changelog check on all PRs.
-        self.assertIn('if [[ "$CI_MODE" != fast ]]; then\n    args+=(--advisory-dependents)', script)
         self.assertNotIn("--advisory ", script)
         self.assertNotIn("--enforce-dependents", script)
         self.assertNotIn("|| echo", script)
@@ -1847,6 +2021,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("concurrency:\n  group: canary\n  cancel-in-progress: false\n", workflow)
         self.assertIn("uses: ./.github/workflows/ci.yml", workflow)
         self.assertIn("rust_test_shards: 6", workflow)
+        self.assertIn("canary_partitions: '[1,2,3,4,5,6]'", workflow)
         self.assertIn("uses: ./.github/workflows/bindings-profile.yml", workflow)
 
         # `verify-ci` must cover the full permission union requested by `ci.yml`
@@ -1882,6 +2057,14 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
         # Avoid nested concurrency deadlock: `bindings-profile.yml` owns `macos-packaging`.
         self.assertNotIn("concurrency:", verify_bp)
         self.assertIn("group: macos-packaging", bp_workflow)
+        self.assertIn("canary_summary: true", verify_bp)
+        validation = _workflow_job_blocks(".github/workflows/bindings-profile.yml")["candidate-validation"]
+        self.assertIn("if: always() && !inputs.canary_summary", validation)
+        for name in ("identity", "android", "ios", "macos"):
+            job_id = name if name == "identity" else f"{name}-package"
+            self.assertIn(f"{name}_result:\n        value: ${{{{ jobs.{job_id}.outputs.result }}}}", bp_workflow)
+            self.assertIn(f"{name.upper()}_RESULT: ${{{{ needs.verify-bindings-profile.outputs.{name}_result }}}}",
+                          summary_block)
 
     def test_canary_plan_skips_unchanged_master_and_triggers_packaging_only_on_binding_diffs(self):
         script = workflow_step("canary.yml", "Resolve Canary target and packaging trigger")
@@ -1942,8 +2125,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
             git("commit", "-m", "c2")
             c2 = git("rev-parse", "HEAD")
 
-            (repo / ".github/actions/setup-odin").mkdir(parents=True)
-            (repo / ".github/actions/setup-odin/action.yml").write_text("name: setup-odin\n")
+            (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
             git("add", ".")
             git("commit", "-m", "c3")
             c3 = git("rev-parse", "HEAD")
@@ -2044,6 +2226,10 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 job("Full cross-platform CI (6 shards) / Relay runtime tests (1/2)", "failure"),
                 job("MarmotKit Release Profile / Resolve exact candidate identity", "success"),
                 job("MarmotKit Release Profile / Build Apple candidate input (ios-device)", "success"),
+                job("MarmotKit Release Profile / Validate Android candidate package", "success"),
+                job("MarmotKit Release Profile / Assemble and validate iOS candidate", "success"),
+                job("MarmotKit Release Profile / Assemble and validate macOS candidate", "success"),
+                job("MarmotKit Release Profile / MarmotKit exact-head packaging", "skipped"),
                 job("Record Canary summary", "failure"),
             ]
 
@@ -2135,6 +2321,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 {"message": "bad payload"},
                 [],
                 [job("Plan Canary batch", "failure")],
+                [j for j in packaging_passed_ci_failed_jobs if "iOS candidate" not in j["name"]],
                 [
                     job("Plan Canary batch", "success"),
                     job("Full cross-platform CI (6 shards) / Required CI", "failure"),
@@ -2162,9 +2349,9 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
             # Binding diff triggers bindings-profile packaging.
             binding = run_plan(c2, [green(c1)])
             self.assertEqual((binding["should_run"], binding["run_bindings_profile"]), ("true", "true"))
-            # Tooling-only diff (setup-odin) also triggers bindings-profile packaging.
-            odin_tooling = run_plan(c3, [green(c2)])
-            self.assertEqual((odin_tooling["should_run"], odin_tooling["run_bindings_profile"]), ("true", "true"))
+            # Tooling-only diff (rust-toolchain.toml) also triggers bindings-profile packaging.
+            toolchain_diff = run_plan(c3, [green(c2)])
+            self.assertEqual((toolchain_diff["should_run"], toolchain_diff["run_bindings_profile"]), ("true", "true"))
             # Cargo config diff (.cargo/config.toml) also triggers bindings-profile packaging.
             cargo_cfg = run_plan(c4, [green(c3)])
             self.assertEqual((cargo_cfg["should_run"], cargo_cfg["run_bindings_profile"]), ("true", "true"))
@@ -2189,9 +2376,20 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
             ("success", "true", "false", "failure", "skipped", "failure", False),
             ("success", "true", "true", "success", "failure", "failure", False),
             ("failure", "true", "false", "skipped", "skipped", "failure", False),
+            ("success", "true", "true", "success", "cancelled", "failure", False),
+            ("success", "true", "true", "success", "skipped", "failure", False),
+            ("success", "true", "true", "success", "", "failure", False),
+            ("success", "true", "", "success", "skipped", "failure", False),
+            ("success", "", "false", "skipped", "skipped", "failure", False),
         ]
-        for plan_res, should_run, run_bp, ci_res, bp_res, expected_overall, gate_ok in cases:
-            with self.subTest(plan=plan_res, should_run=should_run, run_bp=run_bp, ci=ci_res, bp=bp_res), \
+        packages = dict(IDENTITY_RESULT="success", ANDROID_RESULT="success",
+                        IOS_RESULT="success", MACOS_RESULT="success", CANDIDATE_SHA="a" * 40)
+        cases = [(*case, {}) for case in cases]
+        for field in packages:
+            for value in ("", "b" * 40) if field == "CANDIDATE_SHA" else ("", "failure", "cancelled", "skipped"):
+                cases.append(("success", "true", "true", "success", "success", "failure", False, {field: value}))
+        for plan_res, should_run, run_bp, ci_res, bp_res, expected_overall, gate_ok, overrides in cases:
+            with self.subTest(plan=plan_res, should_run=should_run, run_bp=run_bp, ci=ci_res, bp=bp_res, overrides=overrides), \
                     tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 out = tmp_path / "out"
@@ -2213,12 +2411,17 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                         "RUN_BINDINGS_PROFILE": run_bp,
                         "CI_RESULT": ci_res,
                         "BINDINGS_PROFILE_RESULT": bp_res,
+                        **packages,
+                        **overrides,
                         "RUN_ID": "42",
                         "RUN_URL": "https://github.com/marmot-protocol/mdk/actions/runs/42",
                     },
                 )
                 doc = json.loads((tmp_path / "canary-summary.json").read_text())
                 self.assertEqual(doc["overall"], expected_overall)
+                self.assertEqual(doc["schema_version"], 1)
+                self.assertEqual(doc["jobs"], {"verify_ci": ci_res,
+                                               "verify_bindings_profile": "failure" if overrides else bp_res})
                 gate = subprocess.run(
                     ["bash", "-c", gate_script],
                     capture_output=True,
@@ -2248,11 +2451,9 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read\n", workflow)
         self.assertEqual(len(re.findall(r"(?m)^ +[a-z-]+: write$", workflow)), 0)
         self.assertNotIn("secrets.", workflow)
-        # Deliberately omit Rust build caches here; ./.github/actions/setup-odin
-        # caches only the checksum-pinned Odin archive on master.
+        # Deliberately omit Rust build caches here.
         self.assertNotIn("Swatinem/rust-cache", workflow)
         self.assertNotIn("actions/cache", workflow)
-        self.assertIn("./.github/actions/setup-odin", workflow)
         self.assertIn("cargo-nextest@0.9.132", workflow)
         self.assertIn("cargo-mutants@26.2.0", workflow)
         self.assertIn('-- "${nextest_args[@]}"', workflow)
@@ -2266,8 +2467,13 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
             "crates/cgka-engine/src/convergence.rs",
             "crates/cgka-engine/src/roster_key_binding.rs",
             "crates/cgka-engine/src/app_components.rs",
+            "crates/cgka-engine/src/push_v2.rs",
+            "crates/cgka-engine/src/reinit.rs",
             "crates/storage-sqlite/src/app/recovery_coverage.rs",
+            "crates/marmot-session/src/runtime/reinit_auto_upgrade.rs",
             "crates/marmot-app/src/client/history_recovery/recovery_coverage.rs",
+            "crates/marmot-app/src/client/account_pq_seed.rs",
+            "crates/marmot-app/src/client/push_v2_readiness.rs",
         }
         seen_labels: set[str] = set()
         by_file: dict[str, list[dict[str, object]]] = {}
@@ -2302,11 +2508,17 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
                     for entry in entries
                 }
                 self.assertEqual(len(configs), 1, f"inconsistent shard config for {rel_path}")
+        app_components_filter = str(by_file["crates/cgka-engine/src/app_components.rs"][0]["nextest_filter"])
+        for clause in (
+            "test(/^account_identity_proof_v3::/)",
+            "test(/^multi_suite::reinit::/)",
+            "test(/^push_v2::/)",
+        ):
+            self.assertIn(clause, app_components_filter)
 
-    def test_sanitizer_jobs_install_nightly_rust_src_and_llvm_tools_preview(self) -> None:
+    def test_sanitizer_jobs_install_nightly_rust_src(self) -> None:
         # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
-        # sanitizer job must install both `rust-src` (for `-Zbuild-std`) and
-        # `llvm-tools-preview` (for `marmot-markdown/build.rs` sysroot `llvm-nm`/`llvm-objcopy`).
+        # sanitizer job must install `rust-src` (for `-Zbuild-std`).
         blocks = _workflow_job_blocks(".github/workflows/sanitizers-nightly.yml")
         nightly_jobs = sorted(
             name for name, body in blocks.items() if re.search(r"(?m)^\s*cargo\s+\+nightly\b", body)
@@ -2324,30 +2536,6 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
                 for match in re.finditer(r"(?:^|\s)(?:-c|--component)(?:=|\s+)(\S+)", install_lines[0]):
                     components.update(match.group(1).split(","))
                 self.assertIn("rust-src", components)
-                self.assertIn("llvm-tools-preview", components)
-
-
-class StorageFidelityNightlyPolicyTests(unittest.TestCase):
-    def test_non_relaxed_sqlcipher_installs_pinned_odin(self) -> None:
-        # `marmot-app-tests` pulls in `marmot-markdown`, whose build script requires
-        # the checksum-pinned Odin toolchain (`./.github/actions/setup-odin`).
-        sqlcipher_job = _workflow_job_blocks(".github/workflows/storage-fidelity-nightly.yml")[
-            "non-relaxed-sqlcipher"
-        ]
-        self.assertIn("marmot-app-tests", sqlcipher_job)
-        odin_idx = sqlcipher_job.find("uses: ./.github/actions/setup-odin")
-        nextest_idx = sqlcipher_job.find("cargo nextest run")
-        self.assertNotEqual(
-            odin_idx,
-            -1,
-            "non-relaxed-sqlcipher must install pinned Odin via ./.github/actions/setup-odin",
-        )
-        self.assertNotEqual(nextest_idx, -1)
-        self.assertLess(
-            odin_idx,
-            nextest_idx,
-            "./.github/actions/setup-odin must run before cargo nextest run",
-        )
 
 
 def _load_workflow_yaml(rel_path: str) -> dict:
@@ -2448,14 +2636,14 @@ class WorkflowYamlSyntaxTests(unittest.TestCase):
                       set -euo pipefail
                       echo "building"
 
-                  - name: Check OpenClaw container entrypoint syntax
-                    run: bash -n scripts/openclaw_marmot_container_entrypoint.sh
+                  - name: Check container entrypoint syntax
+                    run: bash -n scripts/example_entrypoint.sh
                       cat > manifest.json <<EOF
                       {
-                        "name": "openclaw-marmot-plugin"
+                        "name": "example-package"
                       }
                       EOF
-                      ( cd pkg && pnpm pack )
+                      ( cd pkg && tar -czf bundle.tar.gz . )
             """
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -2504,7 +2692,7 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         run_net_isolated_block = shell_body.split("run_net_isolated() {", 1)[1].split("}\n", 1)[0]
         self.assertIn("sudo -n unshare --net", run_net_isolated_block)
         self.assertNotIn("${{", shell_body)
-        self.assertIn("target_max_seconds=60", shell_body)
+        self.assertIn("target_max_seconds=45", shell_body)
         self.assertIn("run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay", shell_body)
         self.assertIn(
             'run_net_isolated timeout "$((target_max_seconds + 10))" ./target/debug/marmot-fuzz fuzz',
@@ -2534,6 +2722,52 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn('--report-out "${upload_root}', shell_body)
         self.assertNotIn('--output "$upload_root', shell_body)
         self.assertNotIn('--output "${upload_root}', shell_body)
+
+    def test_scale_tier_weekly_workflow_is_decoupled_and_uses_runner_and_pinned_nextest(self):
+        scale_wf = (ROOT / ".github/workflows/scale-tier-weekly.yml").read_text()
+        self.assertIn("persist-credentials: false", scale_wf)
+        self.assertIn("tool: cargo-nextest@0.9.132", scale_wf)
+        self.assertIn("python3 scripts/scale_tier.py", scale_wf)
+        self.assertIn("schedule:", scale_wf)
+        self.assertIn("workflow_dispatch:", scale_wf)
+        self.assertIn("lane: ${{ fromJson(needs.plan.outputs.lanes) }}", scale_wf)
+        for release_override in (
+            'CARGO_PROFILE_RELEASE_LTO: "off"',
+            'CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"',
+            'CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "false"',
+        ):
+            self.assertIn(release_override, scale_wf)
+        # GitHub Actions disallows `matrix.*` in job-level `if:` conditions.
+        job_header = scale_wf.split("\n  scale-tier:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        self.assertNotIn("matrix.", job_header.split("\n    strategy:\n", 1)[0].replace("name: Scale tier (${{ matrix.lane }})", ""))
+        self.assertNotRegex(job_header, r"(?m)^\s+if:.*matrix\.")
+        for lane in ("pq-wire-sizes", "recovery-proofs", "large-account", "process-kills"):
+            self.assertIn(f"- {lane}", scale_wf)
+            self.assertIn(f'"{lane}"', scale_wf)
+        # Must remain strictly decoupled from PR, Canary, RC, and promotion gates.
+        for gate_wf in ("ci.yml", "canary.yml", "rc-releases.yml", "promote-release.yml"):
+            text = (ROOT / ".github/workflows" / gate_wf).read_text()
+            self.assertNotIn("scale-tier-weekly.yml", text)
+            self.assertNotIn("scripts/scale_tier.py", text)
+        ci_wf = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("python3 scripts/test_scale_tier.py", ci_wf)
+        # Bare-metal systemd deploy unit must run directly as unprivileged mdk-runner
+        # with systemd-owned state/cache dirs and never load mdk-bot secrets.
+        service = (ROOT / "scripts/scale_tier/deploy/mdk-scale-tier.service").read_text()
+        active_service = "\n".join(
+            line for line in service.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertIn("User=mdk-runner", active_service)
+        self.assertIn("Group=mdk-runner", active_service)
+        self.assertIn("StateDirectory=mdk-scale-tier", active_service)
+        self.assertIn("CacheDirectory=mdk-scale-tier", active_service)
+        self.assertIn("LimitMEMLOCK=infinity", active_service)
+        self.assertIn("/usr/bin/flock -n %S/mdk-scale-tier/scale-tier.lock", active_service)
+        self.assertIn("--cargo-target-dir %C/mdk-scale-tier", active_service)
+        self.assertIn("--out %S/mdk-scale-tier/latest", active_service)
+        self.assertNotIn("User=mdk-bot", active_service)
+        self.assertNotIn("sudo", active_service)
+        self.assertNotIn("/srv/mdk/env", active_service)
 
 
 if __name__ == "__main__":

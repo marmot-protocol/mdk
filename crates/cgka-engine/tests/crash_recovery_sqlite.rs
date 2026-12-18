@@ -7,8 +7,10 @@
 //! tests stop it at fixed debug-only crash points, then reopen and hydrate the
 //! database without running child destructors.
 
-// Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records and OpenMLS state directly to assert what the engine persisted"
+)]
 
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
@@ -73,7 +75,9 @@ const DATABASE_KEY: &str = "cgka convergence crash recovery key";
 const READY_PREFIX: &str = "MDK_CGKA_TEST_CRASH_READY:";
 const H5_POINT: &str = "historical-apply-before-commit";
 const H6_POINT: &str = "retained-anchor-after-rewind";
+const LEGACY_H6_POINT: &str = "legacy-retained-anchor-after-rewind";
 const CANDIDATE_BRANCH_POINT: &str = "candidate-branch-after-rewind";
+const LEGACY_CANDIDATE_BRANCH_POINT: &str = "legacy-candidate-branch-after-rewind";
 const PAST_PEEL_POINT: &str = "past-peel-after-rewind";
 const LEGACY_PAST_PEEL_POINT: &str = "legacy-past-peel-after-rewind";
 const DURABLE_TRANSITION_POINTS: &[&str] = &[
@@ -153,15 +157,28 @@ fn h5_kill_before_historical_apply_commit_preserves_live_inputs() {
     run_parent_case(H5_POINT, EpochId(2), None);
 }
 
+// Retained-anchor canonicalization and candidate-branch sweeps run inside
+// rolled-back SQLite savepoints, so a kill mid-rewind strands no guard
+// snapshot and leaves the committed live state intact.
 #[test]
 fn h6_kill_after_retained_anchor_rewind_recovers_live_snapshot() {
-    run_parent_case(H6_POINT, EpochId(1), Some("openmls-retained-probe-"));
+    run_parent_case(H6_POINT, EpochId(2), None);
+}
+
+#[test]
+fn legacy_retained_anchor_guard_recovers() {
+    run_parent_case(LEGACY_H6_POINT, EpochId(1), Some("openmls-retained-probe-"));
 }
 
 #[test]
 fn candidate_branch_kill_after_rewind_recovers_live_state_and_work_rows() {
+    run_parent_case(CANDIDATE_BRANCH_POINT, EpochId(2), None);
+}
+
+#[test]
+fn legacy_candidate_branch_guard_recovers() {
     run_parent_case(
-        CANDIDATE_BRANCH_POINT,
+        LEGACY_CANDIDATE_BRANCH_POINT,
         EpochId(1),
         Some("openmls-branch-probe-"),
     );
@@ -410,7 +427,7 @@ fn run_parent_case(point: &str, stranded_epoch: EpochId, stranded_snapshot: Opti
     }
     if matches!(
         point,
-        H6_POINT | CANDIDATE_BRANCH_POINT | LEGACY_PAST_PEEL_POINT
+        LEGACY_H6_POINT | LEGACY_CANDIDATE_BRANCH_POINT | LEGACY_PAST_PEEL_POINT
     ) {
         assert!(
             !stranded_group
@@ -420,10 +437,11 @@ fn run_parent_case(point: &str, stranded_epoch: EpochId, stranded_snapshot: Opti
             "retained-anchor crash must expose the historical membership before hydration"
         );
     }
-    let snapshot_prefix = stranded_snapshot.unwrap_or(if point == PAST_PEEL_POINT {
-        "peel-restore-"
-    } else {
-        "openmls-apply-"
+    let snapshot_prefix = stranded_snapshot.unwrap_or(match point {
+        PAST_PEEL_POINT => "peel-restore-",
+        H6_POINT => "openmls-retained-probe-",
+        CANDIDATE_BRANCH_POINT => "openmls-branch-probe-",
+        _ => "openmls-apply-",
     });
     assert_eq!(
         storage
@@ -436,7 +454,13 @@ fn run_parent_case(point: &str, stranded_epoch: EpochId, stranded_snapshot: Opti
     );
     if matches!(
         point,
-        H5_POINT | CANDIDATE_BRANCH_POINT | PAST_PEEL_POINT | LEGACY_PAST_PEEL_POINT
+        H5_POINT
+            | H6_POINT
+            | CANDIDATE_BRANCH_POINT
+            | LEGACY_H6_POINT
+            | LEGACY_CANDIDATE_BRANCH_POINT
+            | PAST_PEEL_POINT
+            | LEGACY_PAST_PEEL_POINT
     ) {
         assert_eq!(
             storage
@@ -796,18 +820,29 @@ fn run_child_case(database: &Path) {
             Timestamp(1),
         )
         .expect("historical apply reaches selected crash point");
-    } else if crash_point.as_deref() == Some(LEGACY_PAST_PEEL_POINT) {
-        // Persist the old committing implementation's interrupted storage shape.
-        store_past_expected(&carol_storage, &group_id);
+    } else if let Some((point, legacy_guard_name)) = match crash_point.as_deref() {
+        Some(LEGACY_PAST_PEEL_POINT) => Some((LEGACY_PAST_PEEL_POINT, "peel-restore-legacy-crash")),
+        Some(LEGACY_H6_POINT) => Some((LEGACY_H6_POINT, "openmls-retained-probe-legacy-crash")),
+        Some(LEGACY_CANDIDATE_BRANCH_POINT) => Some((
+            LEGACY_CANDIDATE_BRANCH_POINT,
+            "openmls-branch-probe-legacy-crash",
+        )),
+        _ => None,
+    } {
+        // Persist the old committing implementation's interrupted storage shape
+        // (0.23.0 / 0.24.0-rc.*) so open-time recovery stays verified.
+        if point == LEGACY_PAST_PEEL_POINT {
+            store_past_expected(&carol_storage, &group_id);
+        }
         carol_storage
-            .create_group_state_snapshot(&group_id, "peel-restore-legacy-crash")
+            .create_group_state_snapshot(&group_id, legacy_guard_name)
             .unwrap();
         carol_storage
             .rollback_group_state_keeping_live_records(&group_id, "openmls-retained-anchor-1")
             .unwrap();
         use std::io::Write as _;
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{READY_PREFIX}{LEGACY_PAST_PEEL_POINT}").unwrap();
+        writeln!(stdout, "{READY_PREFIX}{point}").unwrap();
         stdout.flush().unwrap();
         drop(stdout);
         loop {
@@ -1208,18 +1243,13 @@ fn resumable_slices_kill_with_live_state_restored_and_restart_from_durable_input
             &std::fs::read(database.with_extension("slice-expected.json")).unwrap(),
         )
         .unwrap();
-        if point.ends_with("-restored") {
-            assert!(
-                slice_state(&storage, &group) == expected,
-                "slice exposed speculative state or changed retained work before hydration"
-            );
-        } else {
-            assert_eq!(
-                storage.get_group(&group).unwrap().epoch,
-                EpochId(1),
-                "kill must actually strand the historical rewind"
-            );
-        }
+        // On SQLite, resumable slices run inside rolled-back savepoints, so
+        // killing either mid-rewind or after slice restoration leaves exact
+        // live state and zero stranded guard snapshots even before hydration.
+        assert!(
+            slice_state(&storage, &group) == expected,
+            "slice kill at {point} exposed speculative state or changed retained work before hydration"
+        );
         let mut restarted = build_client_with_storage(CAROL_SEED, storage.clone());
         restarted.hydrate_all_stored_groups().unwrap();
         assert!(
@@ -2455,6 +2485,7 @@ fn run_recovery_child(database: &Path) {
                 .iter()
                 .map(|welcome| SealedWelcome {
                     local_id: welcome.local_id.clone(),
+                    rewrap_material: None,
                     message: raw_seal(welcome),
                 })
                 .collect();

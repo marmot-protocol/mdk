@@ -22,6 +22,7 @@ pub struct SqliteAccountStorage {
     migration_duration: Duration,
     pub(crate) connection: SharedConnection,
     pub(crate) notification_revision: Arc<AtomicU64>,
+    pub(crate) recovery_fence_revision: Arc<AtomicU64>,
     /// See [`cgka_traits::storage::StorageProvider::group_write_generation`].
     pub(crate) group_writes: crate::cross::group_writes::GroupWriteCounter,
     pub(crate) openmls: SqliteOpenMlsStorage,
@@ -34,14 +35,20 @@ pub type SqliteStorage = SqliteAccountStorage;
 
 impl SqliteAccountStorage {
     pub(crate) fn from_opened(opened: OpenedAccount) -> StorageResult<Self> {
-        let notification_revision =
-            crate::cross::handles::notification_counter(&*opened.connection.lock()?)?;
+        let (notification_revision, recovery_fence_revision) = {
+            let conn = opened.connection.lock()?;
+            (
+                crate::cross::handles::notification_counter(&conn)?,
+                crate::cross::handles::recovery_fence_counter(&conn)?,
+            )
+        };
         let openmls = SqliteOpenMlsStorage::new(opened.connection.clone())?;
         crate::protocol::provider::install_openmls_write_epoch_tracker(&opened.connection)?;
         let group_writes = crate::cross::group_writes::install(&opened.connection)?;
         Ok(Self {
             connection: opened.connection,
             notification_revision,
+            recovery_fence_revision,
             group_writes,
             openmls,
             draft_commit_observer: Default::default(),
@@ -245,6 +252,14 @@ impl SqliteAccountStorage {
         callback: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
     ) -> StorageResult<()> {
         self.connection.trace_v2_for_test(mask, callback)
+    }
+
+    /// Cumulative row modifications made through this connection, including
+    /// statements later rolled back by a `SAVEPOINT` or `ROLLBACK`. Used by
+    /// regression tests to prove speculative probes execute zero SQLite DML.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn total_changes_for_test(&self) -> StorageResult<u64> {
+        Ok(self.lock()?.total_changes())
     }
 
     pub(crate) fn lock(&self) -> StorageResult<ConnectionGuard<'_>> {

@@ -38,9 +38,10 @@ fn group_id_from_event(event: &GroupEvent) -> &GroupId {
 }
 
 /// Top-level event firehose, FFI-shaped.
-// FFI enum: see `TimelineSubscriptionUpdateFfi` — UniFFI lowers each variant
-// by value, so boxing wouldn't change the wire size.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "UniFFI enums cross the FFI by value; boxing changes the binding shape"
+)]
 #[derive(Clone, Debug, uniffi::Enum)]
 pub enum MarmotEventFfi {
     GroupJoined {
@@ -178,6 +179,20 @@ pub enum MarmotEventFfi {
         account_id_hex: String,
         account_label: String,
     },
+    /// The account's peer key alerts may have changed: re-read
+    /// `peer_pq_key_alerts`. Carries no peer or group identities, and may
+    /// fire with no visible change.
+    PeerPqKeyAlertsChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
+    /// The account's consent-pending external ratchet-tree invites may have
+    /// changed: re-read `pending_external_tree_invites`. Carries no host,
+    /// sender, or group identities, and may fire with no visible change.
+    PendingExternalTreeInvitesChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// Linking a new device may have changed as this device shows it:
     /// re-read `device_link_snapshot`. Also fires once each time the
     /// account's worker opens or reconnects. Live comparison sessions are
@@ -185,6 +200,15 @@ pub enum MarmotEventFfi {
     /// device, session or group identities, and may fire with no visible
     /// change.
     DeviceLinkChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
+    /// Incoming link activity changed: re-read `device_link_activity`. Fires
+    /// as soon as the worker has the new activity, before it waits on an
+    /// external signer or relay to send its pairing reply, and once each
+    /// time the account's worker opens or reconnects. Carries no device,
+    /// session or group identities.
+    DeviceLinkActivityChanged {
         account_id_hex: String,
         account_label: String,
     },
@@ -348,6 +372,7 @@ fn group_state_change_tag(change: &GroupStateChange) -> &'static str {
         GroupStateChange::GroupAvatarChanged => "group_avatar_changed",
         GroupStateChange::MessageRetentionChanged { .. } => "disappearing_timer_changed",
         GroupStateChange::GroupDisbanded => "group_disbanded",
+        GroupStateChange::GroupReinitialized { .. } => "group_reinitialized",
     }
 }
 
@@ -645,10 +670,31 @@ impl From<MarmotAppEvent> for MarmotEventFfi {
                 account_id_hex,
                 account_label,
             },
+            MarmotAppEvent::PeerPqKeyAlertsChanged {
+                account_id_hex,
+                account_label,
+            } => Self::PeerPqKeyAlertsChanged {
+                account_id_hex,
+                account_label,
+            },
+            MarmotAppEvent::PendingExternalTreeInvitesChanged {
+                account_id_hex,
+                account_label,
+            } => Self::PendingExternalTreeInvitesChanged {
+                account_id_hex,
+                account_label,
+            },
             MarmotAppEvent::DeviceLinkChanged {
                 account_id_hex,
                 account_label,
             } => Self::DeviceLinkChanged {
+                account_id_hex,
+                account_label,
+            },
+            MarmotAppEvent::DeviceLinkActivityChanged {
+                account_id_hex,
+                account_label,
+            } => Self::DeviceLinkActivityChanged {
                 account_id_hex,
                 account_label,
             },
@@ -887,6 +933,13 @@ mod tests {
                 "disappearing_timer_changed",
             ),
             (GroupStateChange::GroupDisbanded, "group_disbanded"),
+            (
+                GroupStateChange::GroupReinitialized {
+                    new_group_id: GroupId::new(vec![0x22; 16]),
+                    new_ciphersuite: 0x0020,
+                },
+                "group_reinitialized",
+            ),
         ] {
             for (actor_present, origin_present) in
                 [(false, false), (true, false), (false, true), (true, true)]
@@ -1222,7 +1275,10 @@ mod tests {
         notice!(RelayHealthChanged);
         notice!(UnrecognizedSignInsChanged);
         notice!(CompromiseWarningChanged);
+        notice!(PeerPqKeyAlertsChanged);
+        notice!(PendingExternalTreeInvitesChanged);
         notice!(DeviceLinkChanged);
+        notice!(DeviceLinkActivityChanged);
         notice!(ChatHistoryImportsChanged);
         notice!(DeviceUnlinked);
         assert!(

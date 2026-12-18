@@ -1,8 +1,12 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use marmot_account::AccountHome;
 use marmot_app::{
     AuditLogDeleteOutcome, AuditLogSettings, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
 };
-use nostr_relay_builder::MockRelay;
 use serde_json::Value;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -266,7 +270,7 @@ async fn local_message_send_tags_engine_rows_with_human_action() {
     let tmp = tempfile::tempdir().unwrap();
     let home = AccountHome::open(tmp.path());
     let account = home.create_account("alice").unwrap();
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let relay_url = relay.url().await.to_string();
     let app = MarmotApp::with_relay_and_config(
         tmp.path(),

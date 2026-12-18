@@ -5,6 +5,11 @@
 //! confirmation named, and the commit's Welcome goes out only once the
 //! commit is confirmed.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
+
 use super::canonical_membership::{deliver_new, published_key_package};
 use super::*;
 use crate::client::boxed;
@@ -20,8 +25,10 @@ use cgka_traits::app_components::{
 use cgka_traits::engine::SendIntent;
 use storage_sqlite::{DeviceGroupTrust, DeviceLinkOutcome};
 
+mod account_pq_seed;
 mod device_group_moves;
 mod linked_device_chats;
+mod sibling_pq_keys;
 mod three_device_journeys;
 
 /// One of Alice's devices, with its own cursor over the shared relay.
@@ -91,40 +98,87 @@ impl Device {
 /// KeyPackage, sharing one scripted relay.
 fn alice_devices<const N: usize>()
 -> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
-    boxed(|| alice_devices_settling_after::<N>(0))
+    boxed(|| alice_devices_settling_after::<N>(0, None))
+}
+
+/// [`alice_devices`], all holding the account's post-quantum key, as linking
+/// them over a post-quantum device group leaves them
+/// ([`crate::tests::share_account_pq_key`]).
+fn alice_devices_sharing_key<const N: usize>()
+-> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
+    boxed(|| alice_devices_with::<N>(0, true, false, None))
+}
+
+/// [`alice_devices`] on a build without post-quantum (`0x0001` only), for
+/// tests whose subject is a classical device meeting a post-quantum one.
+fn classical_alice_devices<const N: usize>()
+-> impl Future<Output = (Arc<ScriptedPushRelayClient>, [Device; N])> {
+    boxed(|| alice_devices_with::<N>(0, false, true, None))
 }
 
 /// [`alice_devices`], with a settlement window of `settlement_ms`.
 async fn alice_devices_settling_after<const N: usize>(
     settlement_ms: u64,
+    external_signer: Option<&TestExternalAccountSigner>,
+) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
+    alice_devices_with::<N>(settlement_ms, false, false, external_signer).await
+}
+
+async fn alice_devices_with<const N: usize>(
+    settlement_ms: u64,
+    share_key: bool,
+    classical: bool,
+    external_signer: Option<&TestExternalAccountSigner>,
 ) -> (Arc<ScriptedPushRelayClient>, [Device; N]) {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let dirs: [tempfile::TempDir; N] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
     let home = AccountHome::open(dirs[0].path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let secret = home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
+    let (alice_id, phone_account_ref, keys) = if let Some(signer) = external_signer {
+        let account = home
+            .add_external_signer_account(&signer.keys.public_key().to_hex())
+            .unwrap();
+        (account.account_id_hex, account.label, signer.keys.clone())
+    } else {
+        let account = home.create_account("alice").unwrap();
+        let keys = home.load_signing_keys("alice").unwrap();
+        (account.account_id_hex, account.label, keys)
+    };
+    let secret = keys.secret_key().to_secret_hex();
     let mut devices = Vec::with_capacity(N);
     for (index, dir) in dirs.into_iter().enumerate() {
         if index > 0 {
-            AccountHome::open(dir.path())
-                .import_account("alice", &secret)
-                .unwrap();
+            let sibling = AccountHome::open(dir.path());
+            sibling.import_account("alice", &secret).unwrap();
+            if share_key {
+                crate::tests::share_account_pq_key(&home, &sibling, "alice");
+            }
         }
         let app = MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_dev_settlement_quiescence_ms(settlement_ms)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true),
+            if classical {
+                MarmotAppConfig::white_noise()
+                    .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID])
+            } else {
+                MarmotAppConfig::white_noise()
+            }
+            .with_dev_settlement_quiescence_ms(settlement_ms)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true),
         )
         .with_test_relay_client(relay.clone());
         remember_test_member_inbox(&app, &alice_id, "wss://relay.example");
-        let mut client = boxed(|| app.client("alice")).await.unwrap();
+        let account_ref = if index == 0 {
+            if let Some(signer) = external_signer {
+                app.register_external_signer(&phone_account_ref, signer.clone())
+                    .await
+                    .unwrap();
+            }
+            phone_account_ref.as_str()
+        } else {
+            "alice"
+        };
+        let mut client = boxed(|| app.client(account_ref)).await.unwrap();
         boxed(|| published_key_package(&mut client, &relay)).await;
         devices.push(Device {
             _dir: dir,
@@ -440,7 +494,15 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
         branch_epoch > linked_epoch,
         "the genuine sibling branch must be deeper"
     );
-    converge_device_group(&mut phone.client, &relay, &mut phone.cursor, &group, 8).await;
+    // Adopting the deeper branch waits for the convergence pass's cutoff, so
+    // a fixed number of passes can end before it on a fast run.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while phone.client.runtime.group_record(&group).unwrap().epoch < branch_epoch {
+            converge_device_group(&mut phone.client, &relay, &mut phone.cursor, &group, 1).await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let selected = phone.roster(&group);
     let selected_deeper_branch = selected
         .devices
@@ -470,14 +532,19 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
     // merely from another device selecting a branch it cannot follow.
     converge_device_group(&mut laptop.client, &relay, &mut laptop.cursor, &group, 8).await;
     let target_group_retained = laptop.client.runtime.group_record(&group).is_ok();
-    let target_lists_own_key =
-        laptop
-            .roster(&group)
-            .devices
-            .get(&laptop_slot)
-            .is_some_and(|entry| {
-                entry.tag_signature_key.as_ref() == Some(&laptop.client.runtime.own_signature_key())
-            });
+    // The laptop may have dropped the group: its key in the group's suite.
+    let laptop_key = laptop
+        .client
+        .runtime
+        .own_signature_key_for_ciphersuite(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        )
+        .unwrap();
+    let target_lists_own_key = laptop
+        .roster(&group)
+        .devices
+        .get(&laptop_slot)
+        .is_some_and(|entry| entry.tag_signature_key.as_ref() == Some(&laptop_key));
     let target_unlinked = laptop.client.device_unlinked();
     let target_still_trusts = laptop.trust(&group) == Some(DeviceGroupTrust::Linked);
     let target_view = laptop.op(DeviceLinkOp::Read).await;
@@ -647,7 +714,13 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
         private_init_present,
         "the fresh confirmed reference must still own its private OpenMLS bundle"
     );
-    let own_key = laptop.client.runtime.own_signature_key();
+    let own_key = laptop
+        .client
+        .runtime
+        .own_signature_key_for_ciphersuite(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        )
+        .unwrap();
     let selected_members = phone.client.runtime.group_record(&group).unwrap().members;
     let old_leaf_present = selected_members
         .iter()
@@ -902,10 +975,10 @@ async fn a_removed_and_relinked_device_is_not_a_rejected_sign_in() {
     }
 }
 
-/// A removal this device never recorded, as after an upgrade, is recorded by
-/// the maintenance pass that asks the worker for a sign-in read, before that
-/// pass's session maintenance can drop the expired record and before the
-/// read begins.
+/// A removal this device never recorded, as after an upgrade, is recorded on
+/// the first maintenance pass even while startup jitter defers the detached
+/// network slot read, before that pass's session maintenance can drop the
+/// expired record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_detached_check_records_a_removal_before_the_record_can_expire() {
     let (relay, [mut phone]) = alice_devices::<1>().await;
@@ -940,9 +1013,16 @@ async fn a_detached_check_records_a_removal_before_the_record_can_expire() {
             record.key_package_ref_hex,
         ))
         .unwrap();
+    // Default startup schedule: startup jitter defers the network read, yet
+    // local removal recording still runs before session maintenance can expire
+    // the roster record.
+    phone.client.sign_in_schedule = crate::client::sign_ins::SignInSchedule::new_startup(true);
     phone.client.detach_sign_in_reads();
     boxed(|| phone.client.drive_sign_ins()).await;
-    assert!(phone.client.take_sign_in_check_request());
+    assert!(
+        !phone.client.take_sign_in_check_request(),
+        "startup jitter must still defer the network slot read"
+    );
 
     // The pass's session maintenance drops the expired record; the read
     // comes after.
@@ -1006,16 +1086,48 @@ async fn a_sibling_adds_a_later_device_and_the_other_prompt_says_who() {
         committed.prompt_for_slot(&tablet.slot_hex()).unwrap().state,
         DeviceLinkPromptState::Linking
     );
+    // The phone applies the Add before the tablet has its Welcome. The
+    // observer already saw the session-scoped AnsweredElsewhere reveal and
+    // has only slot-level roster evidence for the Add, so passive link
+    // activity keeps AnsweredElsewhere instead of claiming Linking or Linked.
+    let added_elsewhere = DeviceLinkPromptState::AddedElsewhere {
+        device_label: "Tablet".into(),
+        added_by_label: "Laptop".into(),
+    };
+    let added = phone.step(&relay).await;
+    let tablet_prompt = added.prompt_for_slot(&tablet.slot_hex()).unwrap();
+    assert_eq!(tablet_prompt.state, added_elsewhere);
+    let tablet_attempt_id = tablet_prompt.prompt_id.clone();
+    let tablet_attempt = |phone: &Device| {
+        phone
+            .client
+            .device_link_activity()
+            .unwrap()
+            .into_iter()
+            .find(|attempt| attempt.attempt_id == tablet_attempt_id)
+            .map(|attempt| attempt.state)
+    };
+    assert_eq!(
+        tablet_attempt(&phone),
+        Some(crate::DeviceLinkAttemptState::Ended {
+            reason: DeviceLinkEndReason::AnsweredElsewhere,
+        })
+    );
     join_then_linked(&relay, &mut laptop, &mut tablet).await;
     assert_eq!(tablet.trust(&group), Some(DeviceGroupTrust::Linked));
 
+    // The tablet's first commit still gives the observer only slot-level
+    // evidence, so passive activity keeps AnsweredElsewhere rather than Linked.
     let added = phone.step(&relay).await;
     assert_eq!(
         added.prompt_for_slot(&tablet.slot_hex()).unwrap().state,
-        DeviceLinkPromptState::AddedElsewhere {
-            device_label: "Tablet".into(),
-            added_by_label: "Laptop".into(),
-        }
+        added_elsewhere
+    );
+    assert_eq!(
+        tablet_attempt(&phone),
+        Some(crate::DeviceLinkAttemptState::Ended {
+            reason: DeviceLinkEndReason::AnsweredElsewhere,
+        })
     );
     let tablet_slot: [u8; 32] = hex::decode(tablet.slot_hex()).unwrap().try_into().unwrap();
     for device in [&phone, &laptop, &tablet] {
@@ -1099,10 +1211,21 @@ async fn a_twenty_first_device_is_refused() {
         DeviceLinkPromptState::TooManyDevices
     );
     let ended = tablet.step(&relay).await;
+    // Known limit (D6, a follow-up): a post-quantum new device reads a
+    // `cannot_link` that comes before the reveal as an older existing device
+    // refusing its suite (mdk#4237), since today's token cannot say why. A
+    // classical one reads it as it is.
+    let suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &tablet.client.runtime.supported_ciphersuite_ids(),
+    );
     assert_eq!(
         ended.new_device,
         Some(NewDeviceLinkState::Ended {
-            reason: DeviceLinkEndReason::CannotLink
+            reason: if marmot_session::is_post_quantum_ciphersuite_id(suite) {
+                DeviceLinkEndReason::UpdateOtherDevice
+            } else {
+                DeviceLinkEndReason::CannotLink
+            }
         })
     );
 }
@@ -2409,11 +2532,27 @@ async fn links_again_after_a_failed_link(restart: bool) {
     if restart {
         laptop = reopen(laptop).await;
     }
-    // The KeyPackage the laptop joined by names no later link.
-    assert!(matches!(
-        laptop.client.device_link(DeviceLinkOp::Start).await,
-        Err(AppError::DeviceGroupRefused("key_package_not_published"))
-    ));
+    // The KeyPackage the laptop joined by names no later link. A classical
+    // laptop is refused until it announces another primary. A post-quantum
+    // one links by its `0x0020` KeyPackage, which starting a link replaces
+    // first (mdk#4237): the relinked record below names a fresh one.
+    let suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &laptop.client.runtime.supported_ciphersuite_ids(),
+    );
+    let current = laptop
+        .app
+        .account_storage("alice")
+        .unwrap()
+        .key_package_lifecycle(suite)
+        .unwrap()
+        .and_then(|lifecycle| lifecycle.current_key_package_ref)
+        .map(hex::encode);
+    if suite == cgka_traits::DEFAULT_CIPHERSUITE_ID && current.as_deref() == Some(used.as_str()) {
+        assert!(matches!(
+            laptop.client.device_link(DeviceLinkOp::Start).await,
+            Err(AppError::DeviceGroupRefused("key_package_not_published"))
+        ));
+    }
     published_key_package(&mut laptop.client, &relay).await;
 
     assert_eq!(link(&relay, &mut phone, &mut laptop, "Laptop").await, group);
@@ -3296,7 +3435,7 @@ async fn a_retained_link_commit_that_rolls_back_ends_the_link() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_link_commit_ends_the_link_on_both_devices() {
     let (relay, [mut phone, mut laptop, mut tablet]) =
-        boxed(|| alice_devices_settling_after::<3>(1_500)).await;
+        boxed(|| alice_devices_settling_after::<3>(1_500, None)).await;
     let (group, slot) =
         link_tablet_until_commit(&relay, &mut phone, &mut laptop, &mut tablet).await;
 
@@ -3414,7 +3553,9 @@ async fn linking_is_refused_without_device_groups() {
 /// raises none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_change_in_linking_is_announced_once() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let signer = TestExternalAccountSigner::new(nostr::prelude::Keys::generate());
+    let (relay, [mut phone, mut laptop]) =
+        boxed(|| alice_devices_settling_after::<2>(0, Some(&signer))).await;
     assert!(phone.client.take_device_link_changed());
     assert!(laptop.client.take_device_link_changed());
     phone.step(&relay).await;
@@ -3424,12 +3565,951 @@ async fn each_change_in_linking_is_announced_once() {
     assert!(laptop.client.take_device_link_changed());
     laptop.op(DeviceLinkOp::Read).await;
     assert!(!laptop.client.take_device_link_changed());
-    phone.step(&relay).await; // request in: a prompt
+    assert!(phone.client.take_device_link_activity_changed());
+    let before_receipt = unix_now_seconds();
+    let received = phone.step(&relay).await; // request in: a prompt
+    let after_receipt = unix_now_seconds();
     assert!(phone.client.take_device_link_changed());
+    assert!(phone.client.take_device_link_activity_changed());
+    let signer_calls = signer.call_count();
+    let publish_attempts = relay.attempted_event_ids().len();
+    let activity = phone.client.device_link_activity().unwrap();
+    let [attempt] = activity.as_slice() else {
+        panic!("expected exactly one incoming attempt: {activity:?}");
+    };
+    assert_eq!(attempt.attempt_id, received.prompts[0].prompt_id);
+    assert!((before_receipt..=after_receipt).contains(&attempt.received_at));
+    assert_eq!(attempt.state, crate::DeviceLinkAttemptState::Pending);
+    assert_eq!(phone.client.device_link_activity(), Some(activity.clone()));
+    assert_eq!(signer.call_count(), signer_calls);
+    assert_eq!(relay.attempted_event_ids().len(), publish_attempts);
+    assert!(!phone.client.take_device_link_changed());
+    assert!(!phone.client.take_device_link_activity_changed());
     laptop.step(&relay).await; // answer in: the code
     assert!(laptop.client.take_device_link_changed());
     laptop.step(&relay).await;
     assert!(!laptop.client.take_device_link_changed());
+}
+
+/// Link activity shows when this device read a request, by its own clock,
+/// not the older time its sender stamped on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn link_activity_shows_when_this_device_read_a_delayed_request() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    phone.step(&relay).await;
+    laptop.op(DeviceLinkOp::Start).await;
+    deliver_new(&mut phone.client, &relay, &mut phone.cursor).await;
+    let read_at = unix_now_seconds() + 90;
+    phone.client.drive_device_pairing_at(read_at).await;
+    let shown = phone.op(DeviceLinkOp::Read).await;
+    let [prompt] = shown.prompts.as_slice() else {
+        panic!("expected exactly one prompt: {shown:?}");
+    };
+    // The interactive prompt keeps the sender's time, which expiry uses.
+    assert!(prompt.requested_at < read_at);
+    assert_eq!(
+        phone.client.device_link_activity(),
+        Some(vec![crate::DeviceLinkAttempt {
+            attempt_id: prompt.prompt_id.clone(),
+            received_at: read_at,
+            state: crate::DeviceLinkAttemptState::Pending,
+        }])
+    );
+}
+
+/// A repair reset drops the requests link activity still shows, here the
+/// link it made, and raises `DeviceLinkActivityChanged` so hosts read the
+/// cleared list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_reset_announces_the_link_activity_it_clears() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    phone.step(&relay).await;
+    let activity = phone.client.device_link_activity().unwrap();
+    assert!(
+        matches!(
+            activity.as_slice(),
+            [attempt] if attempt.state == crate::DeviceLinkAttemptState::Linked
+        ),
+        "{activity:?}"
+    );
+    phone.client.take_device_link_activity_changed();
+
+    phone.op(DeviceLinkOp::ResetForRepair).await;
+    assert!(phone.client.take_device_link_activity_changed());
+    assert_eq!(phone.client.device_link_activity(), Some(Vec::new()));
+}
+
+/// A sign-in cancelled before it joined stays ended in link activity when
+/// the next sign-in from the same device reuses its KeyPackage and links:
+/// the roster's entry for that device is the later attempt's link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_attempt_stays_ended_when_the_next_one_links() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    phone.step(&relay).await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await; // request in, answer out
+    laptop.step(&relay).await; // answer in, reveal out
+    let shown = phone.step(&relay).await; // reveal in: the code
+    let (cancelled_id, _) = prompt_code(&shown, &laptop.slot_hex());
+    laptop.op(DeviceLinkOp::Cancel).await;
+    phone.step(&relay).await; // the cancel
+    let activity = phone.client.device_link_activity().unwrap();
+    let [cancelled] = activity.as_slice() else {
+        panic!("expected the cancelled attempt alone: {activity:?}");
+    };
+    assert_eq!(cancelled.attempt_id, cancelled_id);
+    assert!(
+        matches!(cancelled.state, crate::DeviceLinkAttemptState::Ended { .. }),
+        "{activity:?}"
+    );
+
+    link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    phone.step(&relay).await;
+    let activity = phone.client.device_link_activity().unwrap();
+    let [first, second] = activity.as_slice() else {
+        panic!("expected both attempts: {activity:?}");
+    };
+    assert_eq!(first, cancelled, "the cancelled attempt keeps its ending");
+    assert_ne!(second.attempt_id, cancelled_id);
+    assert_eq!(second.state, crate::DeviceLinkAttemptState::Linked);
+}
+
+/// A sibling that reads a cancel before its request misses the cancellation.
+/// Once another sibling links the retry, the old attempt is no longer pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_read_before_its_request_does_not_leave_a_pending_link_notice() {
+    use crate::DeviceLinkAttemptState;
+    let (relay, [mut phone, mut laptop, mut tablet]) = alice_devices::<3>().await;
+    link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    phone.step(&relay).await;
+    let start = relay.published_events.lock().unwrap().len();
+    let earlier = unix_now_seconds().saturating_sub(1);
+    boxed(|| tablet.client.device_link_at(DeviceLinkOp::Start, earlier))
+        .await
+        .unwrap();
+    boxed(|| tablet.client.device_link_at(DeviceLinkOp::Cancel, earlier))
+        .await
+        .unwrap();
+    let caught_up = {
+        let events = relay.published_events.lock().unwrap();
+        let wraps = events[start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+            .map(|(index, _)| start + index - phone.cursor)
+            .collect::<Vec<_>>();
+        let [request, cancel] = wraps.as_slice() else {
+            panic!("expected exactly the request and its cancel");
+        };
+        let mut caught_up = events[phone.cursor..].to_vec();
+        caught_up.swap(*request, *cancel);
+        phone.cursor = events.len();
+        caught_up
+    };
+    boxed(|| super::canonical_membership::deliver_events(&mut phone.client, &caught_up)).await;
+    let shown = phone.op(DeviceLinkOp::Read).await;
+    let first_id = shown
+        .prompt_for_slot(&tablet.slot_hex())
+        .unwrap()
+        .prompt_id
+        .clone();
+    let attempt = |phone: &Device, id: &str| {
+        phone
+            .client
+            .device_link_activity()
+            .unwrap()
+            .into_iter()
+            .find(|attempt| attempt.attempt_id == id)
+            .map(|attempt| attempt.state)
+    };
+    assert_eq!(
+        attempt(&phone, &first_id),
+        Some(DeviceLinkAttemptState::Pending)
+    );
+
+    // The laptop reads the original request and cancel in order, and links
+    // the retry. Deliver the Add and tablet's first commit to the phone
+    // BEFORE the retry Request: the phone still knows only the cancelled
+    // attempt, so it must NOT credit that attempt with `Linked`.
+    laptop.step(&relay).await;
+    let retry_start = relay.published_events.lock().unwrap().len();
+    let slot = boxed(|| choose_link(&relay, &mut laptop, &mut tablet)).await;
+    tablet.op(DeviceLinkOp::ConfirmMatch).await;
+    tablet.step(&relay).await;
+    laptop.step(&relay).await;
+    join_then_linked(&relay, &mut laptop, &mut tablet).await;
+
+    let (commits_only, retry_wraps) = {
+        let events = relay.published_events.lock().unwrap();
+        let slice = &events[retry_start..];
+        let mut commits = Vec::new();
+        let mut wraps = Vec::new();
+        for event in slice {
+            if event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP {
+                wraps.push(event.clone());
+            } else {
+                commits.push(event.clone());
+            }
+        }
+        phone.cursor = events.len();
+        (commits, wraps)
+    };
+    boxed(|| super::canonical_membership::deliver_events(&mut phone.client, &commits_only)).await;
+    let shown = phone.op(DeviceLinkOp::Read).await;
+    assert!(matches!(
+        shown
+            .prompts
+            .iter()
+            .find(|prompt| prompt.prompt_id == first_id)
+            .unwrap()
+            .state,
+        DeviceLinkPromptState::AddedElsewhere { .. }
+    ));
+    assert_ne!(
+        attempt(&phone, &first_id),
+        Some(DeviceLinkAttemptState::Linked),
+        "commits arriving before the retry Request must not credit the cancelled attempt as Linked"
+    );
+    assert_eq!(
+        attempt(&phone, &first_id),
+        None,
+        "slot-level Add evidence is omitted from per-attempt activity"
+    );
+
+    // Now deliver the retry Request and pairing wraps: the earlier attempt is
+    // superseded, and the retry also has only slot-level evidence (not Linked).
+    boxed(|| super::canonical_membership::deliver_events(&mut phone.client, &retry_wraps)).await;
+    let shown = phone.op(DeviceLinkOp::Read).await;
+    let second_id = shown.prompt_for_slot(&slot).unwrap().prompt_id.clone();
+    assert_ne!(first_id, second_id);
+    assert_eq!(
+        attempt(&phone, &first_id),
+        Some(DeviceLinkAttemptState::Ended {
+            reason: DeviceLinkEndReason::CancelledElsewhere,
+        })
+    );
+    assert_ne!(
+        attempt(&phone, &second_id),
+        Some(DeviceLinkAttemptState::Linked)
+    );
+
+    // The retry's row, ended when the phone read the laptop's reveal, expires
+    // on its own: the original attempt stays superseded without it.
+    phone
+        .client
+        .drive_device_pairing_at(unix_now_seconds() + marmot_pairing::SESSION_TTL_SECS + 1)
+        .await;
+    let activity = phone.client.device_link_activity().unwrap();
+    assert!(
+        activity
+            .iter()
+            .all(|attempt| attempt.attempt_id != second_id),
+        "the retry's row expired: {activity:?}"
+    );
+    assert_ne!(
+        attempt(&phone, &first_id),
+        Some(DeviceLinkAttemptState::Linked)
+    );
+}
+
+/// Two requests for one KeyPackage stamped in the same second cannot be told
+/// apart by arrival order. With the first's cancel missed, a catch-up in
+/// either order credits the link to neither, never to the cancelled attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_second_retries_are_not_credited_by_arrival_order() {
+    use crate::DeviceLinkAttemptState;
+    for retry_first in [true, false] {
+        let (relay, [mut phone, mut laptop, mut tablet]) = alice_devices::<3>().await;
+        link(&relay, &mut phone, &mut laptop, "Laptop").await;
+        phone.step(&relay).await;
+        let start = relay.published_events.lock().unwrap().len();
+        let now = unix_now_seconds();
+        boxed(|| tablet.client.device_link_at(DeviceLinkOp::Start, now))
+            .await
+            .unwrap();
+        boxed(|| tablet.client.device_link_at(DeviceLinkOp::Cancel, now))
+            .await
+            .unwrap();
+        boxed(|| tablet.client.device_link_at(DeviceLinkOp::Start, now))
+            .await
+            .unwrap();
+        // The phone misses the cancel; the other two attempts reach it in
+        // the order under test.
+        let caught_up = {
+            let events = relay.published_events.lock().unwrap();
+            let wraps = events[start..]
+                .iter()
+                .filter(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+                .cloned()
+                .collect::<Vec<_>>();
+            let [request, _cancel, retry] = wraps.as_slice() else {
+                panic!("expected a request, its cancel and a retry");
+            };
+            phone.cursor = events.len();
+            if retry_first {
+                vec![retry.clone(), request.clone()]
+            } else {
+                vec![request.clone(), retry.clone()]
+            }
+        };
+        boxed(|| super::canonical_membership::deliver_events(&mut phone.client, &caught_up)).await;
+        let shown = phone.op(DeviceLinkOp::Read).await;
+        let tablet_slot = tablet.slot_hex();
+        let tablet_prompts: Vec<_> = shown
+            .prompts
+            .iter()
+            .filter(|prompt| prompt.slot_id_hex.as_deref() == Some(tablet_slot.as_str()))
+            .collect();
+        let [first, second] = tablet_prompts.as_slice() else {
+            panic!("expected both tablet requests: {shown:?}");
+        };
+        assert_eq!(first.requested_at, second.requested_at, "same sender time");
+        let ids = [first.prompt_id.clone(), second.prompt_id.clone()];
+
+        // The laptop reads everything in order and links the retry.
+        laptop.step(&relay).await;
+        tablet.step(&relay).await;
+        let shown = laptop.step(&relay).await;
+        let (prompt_id, _) = prompt_code(&shown, &tablet.slot_hex());
+        laptop
+            .op(DeviceLinkOp::Link {
+                prompt_id,
+                choices: DeviceLinkChoices::new("Tablet"),
+            })
+            .await;
+        tablet.op(DeviceLinkOp::ConfirmMatch).await;
+        tablet.step(&relay).await;
+        laptop.step(&relay).await;
+        join_then_linked(&relay, &mut laptop, &mut tablet).await;
+        phone.step(&relay).await;
+        let activity = phone.client.device_link_activity().unwrap();
+        for id in ids {
+            let state = activity
+                .iter()
+                .find(|attempt| attempt.attempt_id == id)
+                .map(|attempt| attempt.state);
+            assert_ne!(
+                state,
+                Some(DeviceLinkAttemptState::Linked),
+                "retry_first={retry_first}: {activity:?}"
+            );
+        }
+    }
+}
+
+/// A device that is already linked can ask to move. A sibling in its old
+/// device group lists its slot already, but that Add is its old link: the
+/// request is not linked before the destination approves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_request_is_not_credited_with_the_devices_old_link() {
+    use crate::DeviceLinkAttemptState;
+    let (relay, [mut original, mut moving, _destination]) = alice_devices::<3>().await;
+    link(&relay, &mut original, &mut moving, "Moving").await;
+    original.step(&relay).await;
+    published_key_package(&mut moving.client, &relay).await;
+    moving.op(DeviceLinkOp::Start).await;
+    let shown = original.step(&relay).await;
+    let request = shown.prompts.last().unwrap();
+    assert!(
+        matches!(request.state, DeviceLinkPromptState::AddedElsewhere { .. }),
+        "the old roster entry matches the request: {request:?}"
+    );
+    let activity = original.client.device_link_activity().unwrap();
+    let attempt = activity
+        .iter()
+        .find(|attempt| attempt.attempt_id == request.prompt_id)
+        .unwrap();
+    assert_eq!(
+        attempt.state,
+        DeviceLinkAttemptState::Pending,
+        "{activity:?}"
+    );
+}
+
+/// A reconnect drops the client whose pairing sessions link activity lists.
+/// Until the reopened client publishes its own, the activity reads as
+/// unavailable and hosts are told, while the account's other answers still
+/// read from the versions the dropped client published.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_reconnect_withdraws_the_link_activity_of_the_client_it_drops() {
+    let (relay, [phone, mut laptop]) = alice_devices::<2>().await;
+    let Device {
+        _dir, app, client, ..
+    } = phone;
+    drop(client);
+    let account_id_hex = app.account_home().account("alice").unwrap().account_id_hex;
+    let runtime = MarmotAppRuntime::new(app.clone());
+    boxed(|| runtime.reconcile_accounts()).await.unwrap();
+    boxed(|| crate::worker_fences::worker_startup_finished(&runtime, "alice"))
+        .await
+        .unwrap();
+
+    let before_request = relay.published_event_ids().len();
+    laptop.op(DeviceLinkOp::Start).await;
+    let request = relay.published_events.lock().unwrap()[before_request..]
+        .iter()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+        .expect("the laptop publishes a pairing Request")
+        .clone();
+    let mut events = runtime.subscribe();
+    let activity_changed = |event: &MarmotAppEvent| {
+        matches!(event, MarmotAppEvent::DeviceLinkActivityChanged {
+            account_id_hex: changed, ..
+        } if *changed == account_id_hex)
+    };
+    app.inner
+        .relay_plane
+        .route_account_delivery_for_test(cgka_traits::TransportDelivery {
+            account_id: MemberId::new(hex::decode(&account_id_hex).unwrap()),
+            group_id_hint: None,
+            message: request.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                endpoint: None,
+                subscription_id: None,
+                wire: None,
+            },
+        });
+    // The worker publishes A before it announces a change.
+    let pending = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(event) if activity_changed(&event) => {
+                    if let Some(attempts) = runtime.device_link_activity("alice").await.unwrap()
+                        && !attempts.is_empty()
+                    {
+                        return attempts;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before the request")
+                }
+            }
+        }
+    })
+    .await
+    .expect("the worker publishes the incoming request");
+    assert!(
+        matches!(
+            pending.as_slice(),
+            [attempt] if attempt.state == crate::DeviceLinkAttemptState::Pending
+        ),
+        "{pending:?}"
+    );
+    let quarantined = runtime.quarantined_groups("alice").await.unwrap();
+    let maintenance = runtime
+        .key_package_maintenance_status("alice")
+        .await
+        .unwrap();
+
+    runtime
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (mut failed, mut announced) = (false, false);
+        while !(failed && announced) {
+            match events.recv().await {
+                Ok(MarmotAppEvent::AccountError(error))
+                    if error.message.starts_with("runtime receive failed") =>
+                {
+                    failed = true;
+                }
+                // The receive failure is reported before the client goes.
+                Ok(event) if failed && activity_changed(&event) => announced = true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before the reconnect")
+                }
+            }
+        }
+    })
+    .await
+    .expect("the failed receive drops the client and announces its activity gone");
+    // Inside the reconnect's backoff, with no client: these read A alone. A
+    // read that waited for the worker instead would let the reopened client
+    // publish its own activity before the last read below.
+    let quarantined_now = runtime.quarantined_groups("alice").await.unwrap();
+    let maintenance_now = runtime
+        .key_package_maintenance_status("alice")
+        .await
+        .unwrap();
+    let activity = runtime.device_link_activity("alice").await.unwrap();
+    assert_eq!(activity, None, "the dropped client's requests are gone");
+    assert_eq!(quarantined_now, quarantined);
+    assert_eq!(maintenance_now, maintenance);
+
+    // Advance the paused clock past the initial 2s + jitter reconnect backoff
+    // so the worker reopens only after the backoff assertions above finish.
+    tokio::time::advance(Duration::from_secs(5)).await;
+
+    // The reopened client publishes its own activity, and hosts are told.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(event) if activity_changed(&event) => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before the reopen")
+                }
+            }
+        }
+    })
+    .await
+    .expect("the reopened client announces its activity");
+    assert!(
+        runtime
+            .device_link_activity("alice")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    boxed(|| runtime.shutdown()).await;
+}
+
+/// An external signer can leave the Answer pending while the host needs
+/// to show the incoming request. The activity notice and its read must
+/// already work, while `DeviceLinkChanged`, which sends hosts to the
+/// interactive snapshot on this same worker, waits for the flush.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incoming_link_activity_is_published_while_its_answer_waits_for_the_signer() {
+    let signer = TestExternalAccountSigner::new(nostr::prelude::Keys::generate());
+    let (relay, [phone, mut laptop]) =
+        boxed(|| alice_devices_settling_after::<2>(0, Some(&signer))).await;
+    let Device {
+        _dir, app, client, ..
+    } = phone;
+    let account_label = client.state.label.clone();
+    drop(client);
+    let account_id_hex = signer.keys.public_key().to_hex();
+    let runtime = MarmotAppRuntime::new(app.clone());
+    boxed(|| runtime.reconcile_accounts()).await.unwrap();
+    boxed(|| crate::worker_fences::worker_startup_finished(&runtime, &account_label))
+        .await
+        .unwrap();
+    // Establish the initial interactive view and let the worker finish its
+    // change notifications before subscribing for the incoming request.
+    let initial = boxed(|| runtime.device_link_snapshot(&account_label))
+        .await
+        .unwrap();
+    assert!(initial.prompts.is_empty());
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.device_link_activity(&account_label).await.unwrap(),
+        Some(Vec::new())
+    );
+
+    let before_request = relay.published_event_ids().len();
+    laptop.op(DeviceLinkOp::Start).await;
+    let request = relay.published_events.lock().unwrap()[before_request..]
+        .iter()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+        .expect("the laptop publishes a pairing Request")
+        .clone();
+    let inbound = transport_nostr_adapter::pairing::unwrap_pairing_message(
+        Arc::new(signer.keys.clone()),
+        &request,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        inbound.message,
+        marmot_pairing::PairingMessage::Request(_)
+    ));
+
+    let mut events = runtime.subscribe();
+    let hold = signer.hold_next_pairing_answer();
+    let before_receipt = unix_now_seconds();
+    app.inner
+        .relay_plane
+        .route_account_delivery_for_test(cgka_traits::TransportDelivery {
+            account_id: MemberId::new(hex::decode(&account_id_hex).unwrap()),
+            group_id_hint: None,
+            message: request.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                endpoint: None,
+                subscription_id: None,
+                wire: None,
+            },
+        });
+    tokio::time::timeout(Duration::from_secs(15), hold.entered.notified())
+        .await
+        .expect("the worker begins wrapping the Answer");
+
+    let after_receipt = unix_now_seconds();
+    let early: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let activity_announced = early.iter().any(|event| {
+        matches!(event, MarmotAppEvent::DeviceLinkActivityChanged {
+            account_id_hex: changed, account_label: label,
+        } if *changed == account_id_hex && *label == account_label)
+    });
+    let link_announced_early = early
+        .iter()
+        .any(|event| matches!(event, MarmotAppEvent::DeviceLinkChanged { .. }));
+    let call_counts = || {
+        (
+            signer.call_count(),
+            relay.attempted_events.lock().unwrap().len(),
+            relay
+                .directory_read_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            relay.subscription_attempts.lock().unwrap().len(),
+        )
+    };
+    let before_reads = call_counts();
+    let reads = tokio::time::timeout(Duration::from_secs(5), async {
+        let first = runtime.device_link_activity(&account_label).await.unwrap();
+        let second = runtime.device_link_activity(&account_label).await.unwrap();
+        (first, second)
+    })
+    .await;
+    let after_reads = call_counts();
+    hold.release.notify_one();
+    // The interactive invalidation follows the flush.
+    let link_announced_after_flush = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::DeviceLinkChanged {
+                    account_id_hex: changed,
+                    ..
+                }) if changed == account_id_hex => return true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await;
+    boxed(|| runtime.shutdown()).await;
+
+    assert!(
+        activity_announced,
+        "the activity notice must arrive before the signer answers: {early:?}"
+    );
+    assert!(
+        !link_announced_early,
+        "DeviceLinkChanged must wait for the flush: {early:?}"
+    );
+    assert_eq!(
+        link_announced_after_flush,
+        Ok(true),
+        "DeviceLinkChanged must follow the flush"
+    );
+    let (first, second) = reads.expect("activity reads complete while the signer waits");
+    assert_eq!(first, second);
+    let attempts = first.expect("the worker's activity is available");
+    let [attempt] = attempts.as_slice() else {
+        panic!("expected exactly one incoming attempt");
+    };
+    assert!(!attempt.attempt_id.is_empty());
+    assert!((before_receipt..=after_receipt).contains(&attempt.received_at));
+    assert_eq!(attempt.state, crate::DeviceLinkAttemptState::Pending);
+    assert_eq!(before_reads, after_reads);
+    let answered = laptop.step(&relay).await;
+    assert!(matches!(
+        answered.new_device,
+        Some(NewDeviceLinkState::Comparing { .. })
+    ));
+}
+
+/// A validated incoming request must publish `DeviceLinkActivityChanged` before
+/// `decide_device_links` awaits removal of an unrelated failed link on the
+/// relay, while `DeviceLinkChanged` waits for the drive to finish.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn incoming_link_activity_is_published_before_failed_link_removal_publish() {
+    let (relay, [mut phone, mut laptop, mut tablet]) = alice_devices::<3>().await;
+    // Link laptop into phone's device group without laptop joining, then record
+    // laptop's link as Failed so `decide_device_links` will publish a removal
+    // commit on the next drive.
+    let laptop_slot = boxed(|| choose_link(&relay, &mut phone, &mut laptop)).await;
+    laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    laptop.step(&relay).await;
+    phone.step(&relay).await;
+    let group_id = phone.client.trusted_device_group().unwrap().unwrap();
+    let group_id_hex = hex::encode(group_id.as_slice());
+    let failed_record = link_record(&phone, &group_id, &laptop_slot);
+    assert_eq!(failed_record.outcome, DeviceLinkOutcome::Pending);
+
+    let Device {
+        _dir, app, client, ..
+    } = phone;
+    let account_label = client.state.label.clone();
+    drop(client);
+    let account_id_hex = app
+        .account_home()
+        .account(&account_label)
+        .unwrap()
+        .account_id_hex;
+    let runtime = MarmotAppRuntime::new(app.clone());
+    boxed(|| runtime.reconcile_accounts()).await.unwrap();
+    boxed(|| crate::worker_fences::worker_startup_finished(&runtime, &account_label))
+        .await
+        .unwrap();
+    let initial = boxed(|| runtime.device_link_snapshot(&account_label))
+        .await
+        .unwrap();
+    assert!(initial.prompts.is_empty());
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    // Prepare tablet's Request BEFORE flipping laptop's link to Failed so
+    // nothing can trigger removal before the Request is routed.
+    let before_request = relay.published_events.lock().unwrap().len();
+    tablet.op(DeviceLinkOp::Start).await;
+    let request = relay.published_events.lock().unwrap()[before_request..]
+        .iter()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+        .expect("the tablet publishes a pairing Request")
+        .clone();
+
+    // Flip the older link to Failed, hold its kind-445 removal publish, and
+    // immediately route tablet's Request so the same drive validates the new
+    // request and then blocks inside `decide_device_links` on the removal.
+    let app_storage = app.account_storage(&account_label).unwrap();
+    assert!(
+        app_storage
+            .app_storage()
+            .decide_device_link(
+                &failed_record.group_id_hex,
+                &failed_record.slot_hex,
+                DeviceLinkOutcome::Failed,
+                unix_now_seconds(),
+            )
+            .unwrap()
+    );
+    app_storage
+        .app_storage()
+        .mark_device_link_welcome_withdrawn(&failed_record.group_id_hex, &failed_record.slot_hex)
+        .unwrap();
+    let (removal_entered, removal_release) = relay.hold_next_publish_of_kind(445);
+
+    let mut events = runtime.subscribe();
+    app.inner
+        .relay_plane
+        .route_account_delivery_for_test(cgka_traits::TransportDelivery {
+            account_id: MemberId::new(hex::decode(&account_id_hex).unwrap()),
+            group_id_hint: None,
+            message: request.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                endpoint: None,
+                subscription_id: None,
+                wire: None,
+            },
+        });
+
+    tokio::time::timeout(Duration::from_secs(15), removal_entered.notified())
+        .await
+        .expect("decide_device_links enters removal publish for the older failed link");
+
+    let early: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let activity_announced = early.iter().any(|event| {
+        matches!(event, MarmotAppEvent::DeviceLinkActivityChanged {
+            account_id_hex: changed, account_label: label,
+        } if *changed == account_id_hex && *label == account_label)
+    });
+    let link_announced_early = early
+        .iter()
+        .any(|event| matches!(event, MarmotAppEvent::DeviceLinkChanged { .. }));
+    let activity_during_hold = runtime.device_link_activity(&account_label).await.unwrap();
+
+    removal_release.notify_one();
+    let link_announced_after = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(MarmotAppEvent::DeviceLinkChanged {
+                    account_id_hex: changed,
+                    ..
+                }) if changed == account_id_hex => return true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await;
+    let snapshot_after = boxed(|| runtime.device_link_snapshot(&account_label))
+        .await
+        .unwrap();
+    boxed(|| runtime.shutdown()).await;
+
+    assert!(
+        activity_announced,
+        "DeviceLinkActivityChanged must fire before settlement removal I/O ({group_id_hex}): early={early:?}, activity_during_hold={activity_during_hold:?}, link_after={link_announced_after:?}, snapshot_after={snapshot_after:?}"
+    );
+    assert!(
+        !link_announced_early,
+        "DeviceLinkChanged must wait for the drive to finish: {early:?}"
+    );
+    assert_eq!(link_announced_after, Ok(true));
+    let attempts = activity_during_hold.expect("activity available during removal hold");
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt.state == crate::DeviceLinkAttemptState::Pending),
+        "new validated request must be visible as Pending while removal publish waits: {attempts:?}"
+    );
+}
+
+/// An unanswered incoming request expiring on the scheduled `DevicePairing`
+/// timer (with an empty outbox and no command or delivery) must still emit
+/// `DeviceLinkActivityChanged` and update the passive view to `TimedOut`.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_unanswered_request_expiring_on_the_timer_emits_device_link_activity_changed() {
+    let (relay, [phone, mut laptop]) = alice_devices::<2>().await;
+    let Device {
+        _dir, app, client, ..
+    } = phone;
+    let account_label = client.state.label.clone();
+    drop(client);
+    let account_id_hex = app
+        .account_home()
+        .account(&account_label)
+        .unwrap()
+        .account_id_hex;
+    let runtime = MarmotAppRuntime::new(app.clone());
+    boxed(|| runtime.reconcile_accounts()).await.unwrap();
+    boxed(|| crate::worker_fences::worker_startup_finished(&runtime, &account_label))
+        .await
+        .unwrap();
+
+    // Stamp the request ~2 seconds before REQUEST_TTL_SECS and remove all
+    // KeyPackages from the relay so phone cannot answer it (keeping the outbox
+    // empty) while wall-clock expiry fires quickly.
+    let before_request = relay.published_events.lock().unwrap().len();
+    let near_expiry = unix_now_seconds().saturating_sub(marmot_pairing::REQUEST_TTL_SECS - 2);
+    boxed(|| {
+        laptop
+            .client
+            .device_link_at(DeviceLinkOp::Start, near_expiry)
+    })
+    .await
+    .unwrap();
+    let request = relay.published_events.lock().unwrap()[before_request..]
+        .iter()
+        .find(|event| event.kind == transport_nostr_peeler::KIND_NIP59_GIFT_WRAP)
+        .expect("the laptop publishes a pairing Request")
+        .clone();
+    relay
+        .published_events
+        .lock()
+        .unwrap()
+        .retain(|event| event.kind != 443 && event.kind != 30443);
+
+    let mut events = runtime.subscribe();
+    let activity_changed = |event: &MarmotAppEvent| {
+        matches!(event, MarmotAppEvent::DeviceLinkActivityChanged {
+            account_id_hex: changed, ..
+        } if *changed == account_id_hex)
+    };
+    app.inner
+        .relay_plane
+        .route_account_delivery_for_test(cgka_traits::TransportDelivery {
+            account_id: MemberId::new(hex::decode(&account_id_hex).unwrap()),
+            group_id_hint: None,
+            message: request.to_transport_message().unwrap(),
+            received_at: cgka_traits::Timestamp(unix_now_seconds()),
+            source: cgka_traits::TransportDeliverySource {
+                transport: cgka_traits::transport::TransportSource("nostr".into()),
+                plane: cgka_traits::TransportDeliveryPlane::AccountInbox,
+                endpoint: None,
+                subscription_id: None,
+                wire: None,
+            },
+        });
+
+    let pending = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(event) if activity_changed(&event) => {
+                    if let Some(attempts) =
+                        runtime.device_link_activity(&account_label).await.unwrap()
+                        && !attempts.is_empty()
+                    {
+                        return attempts;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before Pending")
+                }
+            }
+        }
+    })
+    .await
+    .expect("worker publishes Pending for the incoming request");
+    assert!(
+        matches!(
+            pending.as_slice(),
+            [attempt] if attempt.state == crate::DeviceLinkAttemptState::Pending
+        ),
+        "{pending:?}"
+    );
+    // Let the initial delivery finish flushing its Answer so the outbox is
+    // empty before the timer fires.
+    boxed(|| crate::worker_fences::worker_round_trip(&runtime, &account_label))
+        .await
+        .unwrap();
+    while events.try_recv().is_ok() {}
+
+    // Wait for wall clock to cross `near_expiry + REQUEST_TTL_SECS`, then
+    // advance the paused Tokio clock past `RETRY_WHILE_OWED` so only the
+    // scheduled `DevicePairing` timer runs (no command, no delivery).
+    let expiry_at = near_expiry.saturating_add(marmot_pairing::REQUEST_TTL_SECS);
+    while unix_now_seconds() <= expiry_at {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(20)).await;
+
+    let expired = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(event) if activity_changed(&event) => {
+                    return runtime.device_link_activity(&account_label).await.unwrap();
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before timer expiry notice")
+                }
+            }
+        }
+    })
+    .await;
+    let activity_now = runtime.device_link_activity(&account_label).await.unwrap();
+    let snapshot_now = boxed(|| runtime.device_link_snapshot(&account_label))
+        .await
+        .unwrap();
+    boxed(|| runtime.shutdown()).await;
+
+    let expired = expired.unwrap_or_else(|_| {
+        panic!(
+            "timer expiry emits DeviceLinkActivityChanged without a command or delivery: activity={activity_now:?}, snapshot={snapshot_now:?}"
+        )
+    });
+
+    let attempts = expired.expect("activity remains available after timer expiry");
+    assert!(
+        matches!(
+            attempts.as_slice(),
+            [attempt]
+                if attempt.state
+                    == crate::DeviceLinkAttemptState::Ended {
+                        reason: DeviceLinkEndReason::TimedOut,
+                    }
+        ),
+        "{attempts:?}"
+    );
 }
 
 /// The runtime announces linking when the account's worker opens, and after
@@ -3446,6 +4526,10 @@ async fn the_runtime_announces_linking() {
     let mut events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();
     next_device_link_changed(&mut events, &account_id_hex).await;
+    assert_eq!(
+        runtime.device_link_activity("alice").await.unwrap(),
+        Some(Vec::new())
+    );
 
     let started = runtime.start_device_link("alice").await.unwrap();
     assert_eq!(
@@ -3482,7 +4566,7 @@ async fn send_pq_pairing_request_and_assert_refusal(
     relay: &ScriptedPushRelayClient,
     slot_byte: u8,
     paired_with_primary: bool,
-    expected_missing: &str,
+    expected: DeviceLinkPromptState,
 ) {
     let account = phone.app.account_home().account("alice").unwrap();
     let account_bytes: [u8; 32] = hex::decode(&account.account_id_hex)
@@ -3525,12 +4609,7 @@ async fn send_pq_pairing_request_and_assert_refusal(
     let prompt = snap
         .prompt_for_slot(&slot_hex)
         .expect("prompt for PQ sign-in");
-    assert_eq!(
-        prompt.state,
-        DeviceLinkPromptState::CannotLink {
-            missing: vec![expected_missing.to_string()],
-        }
-    );
+    assert_eq!(prompt.state, expected);
 
     let outbound: Vec<NostrTransportEvent> =
         relay.published_events.lock().unwrap()[before_len..].to_vec();
@@ -3559,29 +4638,42 @@ async fn send_pq_pairing_request_and_assert_refusal(
     );
 }
 
+fn cannot_link(missing: &[&str]) -> DeviceLinkPromptState {
+    DeviceLinkPromptState::CannotLink {
+        missing: missing.iter().map(|m| (*m).to_owned()).collect(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_refuses_unsupported_ciphersuite_before_answering() {
-    let (relay, [mut phone]) = alice_devices::<1>().await;
+    // Classical pin: the subject is a phone without `0x0020`.
+    let (relay, [mut phone]) = classical_alice_devices::<1>().await;
     send_pq_pairing_request_and_assert_refusal(
         &mut phone,
         &relay,
         0xa1,
         true,
-        "mls_ciphersuite:0x0020",
+        // A device without the sign-in's post-quantum suite names itself as
+        // the one to update (mdk#4237).
+        DeviceLinkPromptState::UpdateThisDevice,
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pairing_refuses_ciphersuite_mismatch_with_existing_device_group() {
-    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    // Classical pin: the subject is a classical device group refusing a
+    // post-quantum sign-in.
+    let (relay, [mut phone, mut laptop]) = classical_alice_devices::<2>().await;
     let _group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
     send_pq_pairing_request_and_assert_refusal(
         &mut phone,
         &relay,
         0xa2,
         true,
-        "mls_ciphersuite:0x0001",
+        // The hand-built KeyPackage carries only `0x8009`; the device group
+        // the phone founded requires `0x8011` too.
+        cannot_link(&["mls_ciphersuite:0x0001", "app_component:0x8011"]),
     )
     .await;
 }
@@ -3609,22 +4701,7 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
             .with_test_relay_client(relay.clone());
     remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
 
-    let phone_client = match boxed(|| phone_app.client("alice")).await {
-        Ok(client) => client,
-        Err(error) => {
-            assert!(
-                matches!(
-                    error.as_engine_error(),
-                    Some(cgka_traits::error::EngineError::UnsupportedCiphersuite {
-                        got: PQ_SUITE,
-                        ..
-                    })
-                ),
-                "unexpected error without pq-ciphersuites-experimental: {error:?}"
-            );
-            return;
-        }
-    };
+    let phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
     let mut phone = Device {
         _dir: phone_dir,
         app: phone_app,
@@ -3640,7 +4717,9 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
         &relay,
         0xa3,
         false,
-        "primary_key_package_slot",
+        // The hand-built KeyPackage lacks the v3 proof a post-quantum device
+        // group requires (`0x8011`), and the prompt names every gap.
+        cannot_link(&["app_component:0x8011", "primary_key_package_slot"]),
     )
     .await;
 
@@ -3670,24 +4749,32 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
         client: laptop_client,
         cursor: 0,
     };
-    boxed(|| published_key_package(&mut laptop.client, &relay)).await;
+    // The laptop's own `0x0020` KeyPackage, in its derived suite slot: one
+    // minted beside it would race it for that slot (#3973).
+    let pq_kp = boxed(|| published_key_package(&mut laptop.client, &relay)).await;
+    assert_eq!(
+        marmot_session::key_package_metadata(&pq_kp)
+            .unwrap()
+            .ciphersuite,
+        PQ_SUITE
+    );
     let d_primary_hex = laptop.slot_hex();
     let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
     let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
-    let pq_kp = laptop
-        .client
-        .runtime
-        .session_mut()
-        .fresh_key_package_for_ciphersuite(PQ_SUITE)
+    let pq_event_id: [u8; 32] = pq_kp
+        .source
+        .as_ref()
+        .unwrap()
+        .event_id
+        .as_slice()
+        .try_into()
         .unwrap();
-    let (_kp, pq_event_id, pq_kp_ref) = super::device_group::sign_and_publish_key_package_event(
-        &laptop.app,
-        "alice",
-        &relay,
-        pq_kp,
-        d_s,
-        unix_now_seconds(),
-    );
+    let pq_kp_ref = hex::decode(
+        marmot_session::key_package_metadata(&pq_kp)
+            .unwrap()
+            .key_package_ref_hex,
+    )
+    .unwrap();
 
     let account = phone.app.account_home().account("alice").unwrap();
     let account_bytes: [u8; 32] = hex::decode(&account.account_id_hex)
@@ -3818,4 +4905,1129 @@ async fn pairing_completes_pq_device_group_from_derived_slot_and_refuses_unpaire
         final_snap.prompt_for_slot(&d_primary_hex).unwrap().state,
         DeviceLinkPromptState::Linked
     );
+}
+
+/// Two devices on the shipped default found their device group on the
+/// post-quantum suite (#3973).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_config_device_pairing_selects_post_quantum_ciphersuite() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        0x0020
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        0x0020
+    );
+}
+
+/// A new account for Alice: its directory, account id and secret key.
+fn new_alice_account() -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    (dir, alice_id, secret)
+}
+
+async fn multi_suite_alice_device(
+    relay: &Arc<ScriptedPushRelayClient>,
+    dir: tempfile::TempDir,
+    alice_id: &str,
+    secret: Option<&str>,
+    supported_ciphersuites: &[u16],
+) -> Device {
+    if let Some(secret) = secret {
+        AccountHome::open(dir.path())
+            .import_account("alice", secret)
+            .unwrap();
+    } else {
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+    }
+    open_alice_device(relay, dir, alice_id, supported_ciphersuites).await
+}
+
+/// Open Alice's account in `dir`, configured for `supported_ciphersuites`,
+/// and publish its KeyPackages.
+async fn open_alice_device(
+    relay: &Arc<ScriptedPushRelayClient>,
+    dir: tempfile::TempDir,
+    alice_id: &str,
+    supported_ciphersuites: &[u16],
+) -> Device {
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites(supported_ciphersuites.iter().copied()),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, alice_id, "wss://relay.example");
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    boxed(|| client.run_due_maintenance()).await.unwrap();
+    Device {
+        _dir: dir,
+        app,
+        client,
+        cursor: 0,
+    }
+}
+
+/// Once post-quantum is enabled, a first link founds the device group at
+/// `0x0020` and requires the whole device-group profile: the v3 account proof
+/// (`0x8011`), account-devices (`0x800d`) and the roster (`0x800e`)
+/// (mdk#4237, marmot#562 §1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_founds_pq_device_group_from_start() {
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+    };
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let both = [cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE];
+    let mut phone = open_alice_device(&relay, phone_dir, &alice_id, &both).await;
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &both,
+    )
+    .await;
+
+    let group = link(&relay, &mut phone, &mut laptop, "PQ Laptop").await;
+    for device in [&phone, &laptop] {
+        assert_eq!(
+            device.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+        let required = device
+            .client
+            .runtime
+            .session()
+            .group_record(&group)
+            .unwrap()
+            .required_capabilities
+            .app_components;
+        for component in [
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+        ] {
+            assert!(required.contains(component), "requires {component:#06x}");
+        }
+    }
+}
+
+/// A post-quantum device founds no classical device group: a sign-in that
+/// offers only a `0x0001` KeyPackage is told to update, and the refusal
+/// creates no group and leaves that KeyPackage unused (mdk#4237).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_first_link_refuses_a_classical_only_sign_in_and_names_it_to_update() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let mut phone = open_alice_device(
+        &relay,
+        phone_dir,
+        &alice_id,
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+    )
+    .await;
+
+    let started = laptop.op(DeviceLinkOp::Start).await;
+    assert_eq!(
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    let refused = phone.step(&relay).await;
+    assert_eq!(
+        refused.prompt_for_slot(&laptop.slot_hex()).unwrap().state,
+        DeviceLinkPromptState::UpdateNewDevice
+    );
+    let ended = laptop.step(&relay).await;
+    assert_eq!(
+        ended.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::CannotLink,
+        })
+    );
+
+    assert_eq!(phone.client.trusted_device_group().unwrap(), None);
+    assert_eq!(laptop.client.trusted_device_group().unwrap(), None);
+    let phone_storage = phone.app.account_storage("alice").unwrap();
+    assert!(
+        phone_storage
+            .app_storage()
+            .device_groups()
+            .unwrap()
+            .is_empty()
+    );
+    let laptop_key_package = laptop
+        .app
+        .account_storage("alice")
+        .unwrap()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(laptop_key_package.last_consumed_key_package_ref, None);
+}
+
+/// A post-quantum sign-in never retries with its classical KeyPackage
+/// (marmot#562 §1): a device without `0x0020` names itself to update, the new
+/// device is told to update the other one, and no device group is founded
+/// (mdk#4237).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_sign_in_does_not_fall_back_to_classical_when_the_approver_lacks_pq() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let mut phone = open_alice_device(
+        &relay,
+        phone_dir,
+        &alice_id,
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+    )
+    .await;
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+
+    let started = laptop.op(DeviceLinkOp::Start).await;
+    assert_eq!(
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    let refused = phone.step(&relay).await;
+    assert_eq!(refused.prompts.len(), 1);
+    assert_eq!(
+        refused.prompts[0].state,
+        DeviceLinkPromptState::UpdateThisDevice
+    );
+    let ended = laptop.step(&relay).await;
+    assert_eq!(
+        ended.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::UpdateOtherDevice,
+        })
+    );
+    // No classical request follows.
+    let after = phone.step(&relay).await;
+    assert_eq!(after.prompts, refused.prompts);
+
+    assert_eq!(phone.client.trusted_device_group().unwrap(), None);
+    assert_eq!(laptop.client.trusted_device_group().unwrap(), None);
+    let phone_storage = phone.app.account_storage("alice").unwrap();
+    assert!(
+        phone_storage
+            .app_storage()
+            .device_groups()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A device group founded classical before post-quantum was enabled keeps
+/// working once its device enables it: that device still links a
+/// classical-only device into it, and refuses a post-quantum sign-in instead
+/// of letting it fall back (marmot#562 §2 relinks such groups) (mdk#4237).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_classical_device_group_keeps_linking_after_its_device_enables_pq() {
+    const PQ_SUITE: u16 = 0x0020;
+    let classical = [cgka_traits::DEFAULT_CIPHERSUITE_ID];
+    let both = [cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE];
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (phone_dir, alice_id, secret) = new_alice_account();
+    let mut phone = open_alice_device(&relay, phone_dir, &alice_id, &classical).await;
+    let mut tablet = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &classical,
+    )
+    .await;
+    let group = link(&relay, &mut phone, &mut tablet, "Classical Tablet").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+
+    // The phone's app now enables post-quantum.
+    let Device {
+        _dir,
+        app,
+        client,
+        cursor,
+    } = phone;
+    drop(client);
+    drop(app);
+    let mut phone = open_alice_device(&relay, _dir, &alice_id, &both).await;
+    phone.cursor = cursor;
+
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &classical,
+    )
+    .await;
+    let joined = link(&relay, &mut phone, &mut laptop, "Classical Laptop").await;
+    assert_eq!(joined, group);
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        cgka_traits::DEFAULT_CIPHERSUITE_ID
+    );
+
+    let mut desktop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &both,
+    )
+    .await;
+    let _ = desktop.op(DeviceLinkOp::Start).await;
+    let refused = phone.step(&relay).await;
+    assert!(refused.prompts.iter().any(|prompt| matches!(
+        &prompt.state,
+        DeviceLinkPromptState::CannotLink { missing }
+            if missing.iter().any(|m| m == "mls_ciphersuite:0x0001")
+    )));
+    let ended = desktop.step(&relay).await;
+    assert_eq!(
+        ended.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::UpdateOtherDevice,
+        })
+    );
+    assert_eq!(desktop.client.trusted_device_group().unwrap(), None);
+    assert_eq!(phone.client.trusted_device_group().unwrap(), Some(group));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_new_device_pairing_joins_existing_pq_device_group() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_home = AccountHome::open(phone_dir.path());
+    let alice_id = phone_home.create_account("alice").unwrap().account_id_hex;
+    let secret = phone_home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let phone_app = MarmotApp::with_relay_and_config(
+        phone_dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&phone_app, &alice_id, "wss://relay.example");
+    let mut phone_client = boxed(|| phone_app.client("alice")).await.unwrap();
+    boxed(|| phone_client.run_due_maintenance()).await.unwrap();
+    let mut phone = Device {
+        _dir: phone_dir,
+        app: phone_app,
+        client: phone_client,
+        cursor: 0,
+    };
+
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    let existing_pq_group = link(&relay, &mut phone, &mut laptop, "PQ Laptop").await;
+    assert_eq!(
+        phone
+            .client
+            .runtime
+            .group_ciphersuite_id(&existing_pq_group)
+            .unwrap(),
+        PQ_SUITE
+    );
+
+    let mut tablet = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    let joined_group = link(&relay, &mut phone, &mut tablet, "PQ Tablet").await;
+    assert_eq!(joined_group, existing_pq_group);
+    assert_eq!(
+        tablet
+            .client
+            .runtime
+            .group_ciphersuite_id(&existing_pq_group)
+            .unwrap(),
+        PQ_SUITE
+    );
+}
+
+/// Alice's devices supporting `0x0020`, the first two linked into a
+/// post-quantum device group.
+async fn pq_device_group_and_new_devices<const N: usize>()
+-> (Arc<ScriptedPushRelayClient>, GroupId, [Device; N]) {
+    let both = [cgka_traits::DEFAULT_CIPHERSUITE_ID, 0x0020];
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (dir, alice_id, secret) = new_alice_account();
+    let mut devices = vec![open_alice_device(&relay, dir, &alice_id, &both).await];
+    for _ in 1..N {
+        let device = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &both,
+        )
+        .await;
+        devices.push(device);
+    }
+    let Ok(mut devices): Result<[Device; N], _> = devices.try_into() else {
+        unreachable!("N devices")
+    };
+    let (phone, others) = devices.split_at_mut(1);
+    let group = link(&relay, &mut phone[0], &mut others[0], "Laptop").await;
+    (relay, group, devices)
+}
+
+/// `sibling` records in the device group's roster that the user said the
+/// sign-in in `slot` was not them, as answering it Reject there does.
+async fn reject_in_roster(sibling: &mut Device, group: &GroupId, slot: [u8; 32]) {
+    use cgka_traits::app_components::{
+        AppComponentData, DeviceRosterUpdateV1, RejectedSlotReasonV1, RejectedSlotV1,
+        encode_device_roster_update_v1,
+    };
+    let update = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetRejectedSlot(
+        slot,
+        RejectedSlotV1 {
+            reason: RejectedSlotReasonV1::NotMe,
+            rejected_at: unix_now_seconds(),
+            tag_signature_key: None,
+        },
+    )])
+    .unwrap();
+    let effects = sibling
+        .client
+        .runtime
+        .send(SendIntent::UpdateAppComponents {
+            group_id: group.clone(),
+            updates: vec![AppComponentData {
+                component_id: DEVICE_ROSTER_COMPONENT_ID,
+                data: encode_device_roster_update_v1(&update).unwrap(),
+            }],
+        })
+        .await
+        .unwrap();
+    sibling
+        .client
+        .observe_drained_session_events(&effects)
+        .await
+        .unwrap();
+}
+
+/// The derived `0x0020` slot a device publishes its post-quantum
+/// KeyPackage in, which a standalone sign-in of it names.
+fn pq_secondary_slot(device: &Device) -> [u8; 32] {
+    let primary: [u8; 32] = hex::decode(device.slot_hex()).unwrap().try_into().unwrap();
+    cgka_traits::app_components::derive_suite_slot(&primary, 0x0020)
+}
+
+/// A sibling rejected a post-quantum device's secondary KeyPackage as a
+/// standalone sign-in, before its primary was visible. Once the primary is,
+/// a link request resolving to it is still refused: the approver checks the
+/// published slot as well as the primary (marmot#565, "Before answering",
+/// mdk#4292).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_siblings_rejection_of_a_secondary_slot_refuses_the_link_request() {
+    let (relay, group, [mut phone, mut laptop, mut tablet]) =
+        pq_device_group_and_new_devices::<3>().await;
+    reject_in_roster(&mut laptop, &group, pq_secondary_slot(&tablet)).await;
+    phone.step(&relay).await;
+    assert!(
+        phone
+            .roster(&group)
+            .rejected_slots
+            .contains_key(&pq_secondary_slot(&tablet))
+    );
+
+    tablet.op(DeviceLinkOp::Start).await;
+    let refused = phone.step(&relay).await;
+    assert_eq!(
+        refused.prompt_for_slot(&tablet.slot_hex()).unwrap().state,
+        REJECTED
+    );
+    assert_eq!(phone.roster(&group).devices.len(), 2);
+}
+
+/// A sibling's rejection of the secondary slot that arrives after this
+/// device confirmed the link stops it before its commit: the device is not
+/// added and the prompt ends rejected (marmot#565, "Before answering",
+/// mdk#4292).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejection_after_confirm_stops_the_link_before_its_commit() {
+    let (relay, group, [mut phone, mut laptop, mut tablet]) =
+        pq_device_group_and_new_devices::<3>().await;
+    tablet.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await; // request in, answer out
+    tablet.step(&relay).await; // answer in, reveal out
+    let prompt = phone.step(&relay).await; // reveal in: the code
+    let (prompt_id, _) = prompt_code(&prompt, &tablet.slot_hex());
+    tablet.op(DeviceLinkOp::ConfirmMatch).await;
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Tablet"),
+        })
+        .await;
+
+    reject_in_roster(&mut laptop, &group, pq_secondary_slot(&tablet)).await;
+    tablet.step(&relay).await; // phone's confirm in, its own out
+    let refused = phone.step(&relay).await; // the rejection, then that confirm
+    assert_eq!(
+        refused.prompt_for_slot(&tablet.slot_hex()).unwrap().state,
+        REJECTED
+    );
+    let tablet_slot: [u8; 32] = hex::decode(tablet.slot_hex()).unwrap().try_into().unwrap();
+    assert!(!phone.roster(&group).devices.contains_key(&tablet_slot));
+    tablet.step(&relay).await;
+    assert_eq!(tablet.client.trusted_device_group().unwrap(), None);
+}
+
+/// A routine refresh of the new device's primary publication while its link
+/// waits does not stop the link: the approver adds the confirmed secondary
+/// KeyPackage it holds (marmot#565, "Link conformance cases").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refreshed_primary_publication_leaves_the_held_link_to_complete() {
+    let (relay, group, [mut phone, _laptop, mut tablet]) =
+        pq_device_group_and_new_devices::<3>().await;
+    tablet.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await; // request in, answer out
+    tablet.step(&relay).await; // answer in, reveal out
+    let prompt = phone.step(&relay).await; // reveal in: the code
+    let (prompt_id, _) = prompt_code(&prompt, &tablet.slot_hex());
+    tablet.op(DeviceLinkOp::ConfirmMatch).await;
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Tablet"),
+        })
+        .await;
+
+    boxed(|| tablet.client.rotate_key_package()).await.unwrap();
+    tablet.step(&relay).await; // phone's confirm in, its own out
+    phone.step(&relay).await; // that confirm in: the commit
+    join_then_linked(&relay, &mut phone, &mut tablet).await;
+    assert_eq!(tablet.client.trusted_device_group().unwrap(), Some(group));
+}
+
+async fn multi_suite_phone_with_fetcher(
+    relay: &Arc<ScriptedPushRelayClient>,
+) -> (
+    Device,
+    Arc<super::device_group::LimitAndCompletionDirectoryFetcher>,
+    String,
+    String,
+) {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    let fetcher =
+        Arc::new(super::device_group::LimitAndCompletionDirectoryFetcher::new(relay.clone()));
+    let mut app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+    )
+    .with_test_relay_client(relay.clone());
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    super::device_group::remember_test_member_relay_lists(&app, &alice_id, "wss://relay.example");
+    let mut client = boxed(|| app.client("alice")).await.unwrap();
+    boxed(|| client.run_due_maintenance()).await.unwrap();
+    (
+        Device {
+            _dir: dir,
+            app,
+            client,
+            cursor: 0,
+        },
+        fetcher,
+        alice_id,
+        secret,
+    )
+}
+
+fn advance_pq_pairing_to_new_confirm<'a>(
+    relay: &'a ScriptedPushRelayClient,
+    existing: &'a mut Device,
+    new: &'a mut Device,
+    label: &'a str,
+) -> impl Future<Output = String> + 'a {
+    boxed(move || async move {
+        let started = new.op(DeviceLinkOp::Start).await;
+        assert_eq!(
+            started.new_device,
+            Some(NewDeviceLinkState::WaitingForAnswer)
+        );
+        existing.step(relay).await;
+        let revealed = new.step(relay).await;
+        let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
+        let prompt = existing.step(relay).await;
+        let slot_hex = new.slot_hex();
+        let (prompt_id, existing_code) = prompt_code(&prompt, &slot_hex);
+        assert_eq!(existing_code, new_code);
+        assert_eq!(
+            new.op(DeviceLinkOp::ConfirmMatch).await.new_device,
+            Some(NewDeviceLinkState::WaitingForOtherDevice)
+        );
+        let linking = existing
+            .op(DeviceLinkOp::Link {
+                prompt_id,
+                choices: DeviceLinkChoices::new(label),
+            })
+            .await;
+        assert_eq!(
+            linking.prompt_for_slot(&slot_hex).unwrap().state,
+            DeviceLinkPromptState::Linking
+        );
+        let joining = new.step(relay).await;
+        assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+        slot_hex
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_resolves_primary_outside_initial_12_event_page() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (mut phone, _fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    super::device_group::remember_test_member_relay_lists(
+        &laptop.app,
+        &alice_id,
+        "wss://relay.example",
+    );
+
+    let d_primary_hex = laptop.slot_hex();
+    let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+
+    let now = unix_now_seconds();
+    let old_primary_event = {
+        let mut events = relay.published_events.lock().unwrap();
+        let pos = events
+            .iter()
+            .position(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary KeyPackage event");
+        events.remove(pos)
+    };
+    let primary_kp =
+        nostr_directory::key_package_from_record(transport_nostr::DirectoryRelayEventRecord {
+            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            event: old_primary_event,
+        })
+        .unwrap()
+        .key_package;
+    let (_kp, aged_primary_event_id, _ref) =
+        super::device_group::sign_and_publish_key_package_event(
+            &laptop.app,
+            "alice",
+            &relay,
+            primary_kp,
+            d_primary,
+            now - 120,
+        );
+    let aged_primary_event_id_hex = hex::encode(aged_primary_event_id);
+
+    for idx in 0..15u8 {
+        let filler_kp = super::device_group::build_test_key_package(
+            &phone.app,
+            "alice",
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+            now - 60 + u64::from(idx),
+        );
+        let _ = super::device_group::sign_and_publish_key_package_event(
+            &phone.app,
+            "alice",
+            &relay,
+            filler_kp,
+            [0x70 + idx; 32],
+            now - 60 + u64::from(idx),
+        );
+    }
+
+    // Confirm d_primary sits past the top 12 newest publications.
+    let top_12_ids: Vec<String> = {
+        let mut kps: Vec<NostrTransportEvent> = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == alice_id)
+            .cloned()
+            .collect();
+        kps.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        kps.into_iter().take(12).map(|event| event.id).collect()
+    };
+    assert!(
+        !top_12_ids.contains(&aged_primary_event_id_hex),
+        "primary event must lie outside the initial 12-publication page"
+    );
+
+    let group = link(&relay, &mut phone, &mut laptop, "PQ Laptop Outside Page").await;
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    let roster = phone.roster(&group);
+    assert!(roster.devices.contains_key(&d_primary));
+    assert!(!roster.devices.contains_key(&d_s));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_retries_incomplete_primary_discovery_on_prompt_and_refuses_completed_missing()
+ {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+    let mut laptop = multi_suite_alice_device(
+        &relay,
+        tempfile::tempdir().unwrap(),
+        &alice_id,
+        Some(&secret),
+        &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+    )
+    .await;
+    super::device_group::remember_test_member_relay_lists(
+        &laptop.app,
+        &alice_id,
+        "wss://relay.example",
+    );
+
+    let d_primary_hex = laptop.slot_hex();
+    let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+    let primary_event_id = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event.kind == KIND_MARMOT_KEY_PACKAGE
+                && event.pubkey == alice_id
+                && event.tag_value("d") == Some(d_primary_hex.as_str())
+        })
+        .expect("laptop primary event")
+        .id
+        .clone();
+
+    // 1. Incomplete read with missing primary keeps the prompt in Preparing and sends no Cancel.
+    fetcher.hide_event(&primary_event_id);
+    fetcher.set_force_incomplete(true);
+    let started = laptop.op(DeviceLinkOp::Start).await;
+    assert_eq!(
+        started.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+    let prep = phone.step(&relay).await;
+    assert_eq!(prep.prompts.len(), 1);
+    assert_eq!(prep.prompts[0].state, DeviceLinkPromptState::Preparing);
+    assert_eq!(prep.prompts[0].slot_id_hex, None);
+    assert_eq!(
+        laptop.step(&relay).await.new_device,
+        Some(NewDeviceLinkState::WaitingForAnswer)
+    );
+
+    // 2. Next completed read reveals the primary and pairing finishes in 0x0020 under d_primary.
+    fetcher.unhide_event(&primary_event_id);
+    fetcher.set_force_incomplete(false);
+    boxed(|| {
+        phone
+            .client
+            .drive_device_pairing_at(crate::unix_now_seconds() + 10)
+    })
+    .await;
+    let revealed = laptop.step(&relay).await;
+    let new_code = comparing_code(revealed.new_device.as_ref().unwrap());
+    let prompt_snap = phone.step(&relay).await;
+    let (prompt_id, existing_code) = prompt_code(&prompt_snap, &d_primary_hex);
+    assert_eq!(existing_code, new_code);
+
+    let _ = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    let _ = phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("PQ Laptop Retried"),
+        })
+        .await;
+    let _ = laptop.step(&relay).await;
+    let _ = phone.step(&relay).await;
+    join_then_linked(&relay, &mut phone, &mut laptop).await;
+
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    assert_eq!(
+        phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    assert_eq!(
+        laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+        PQ_SUITE
+    );
+    let roster = phone.roster(&group);
+    assert!(roster.devices.contains_key(&d_primary));
+    assert!(!roster.devices.contains_key(&d_s));
+
+    // 3. A completed read establishing the primary is missing still refuses immediately.
+    let relay2 = Arc::new(ScriptedPushRelayClient::default());
+    let (mut phone2, _fetcher2, _alice_id2, _secret2) =
+        multi_suite_phone_with_fetcher(&relay2).await;
+    send_pq_pairing_request_and_assert_refusal(
+        &mut phone2,
+        &relay2,
+        0xa4,
+        false,
+        // The hand-built KeyPackage lacks the v3 proof a post-quantum device
+        // group requires (`0x8011`), and the prompt names every gap.
+        cannot_link(&["app_component:0x8011", "primary_key_package_slot"]),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_device_pairing_retries_incomplete_primary_discovery_during_founding_and_expires_at_deadline()
+ {
+    const PQ_SUITE: u16 = 0x0020;
+
+    // A. Incomplete read during founding retries (paced) and succeeds once the primary appears.
+    {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+        let mut laptop = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        )
+        .await;
+        super::device_group::remember_test_member_relay_lists(
+            &laptop.app,
+            &alice_id,
+            "wss://relay.example",
+        );
+
+        let d_primary_hex =
+            advance_pq_pairing_to_new_confirm(&relay, &mut phone, &mut laptop, "PQ Laptop A").await;
+        let d_primary: [u8; 32] = hex::decode(&d_primary_hex).unwrap().try_into().unwrap();
+        let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+        let primary_event_id = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary event")
+            .id
+            .clone();
+
+        fetcher.hide_event(&primary_event_id);
+        fetcher.set_force_incomplete(true);
+        boxed(|| deliver_new(&mut phone.client, &relay, &mut phone.cursor)).await;
+        let t0 = unix_now_seconds();
+        boxed(|| phone.client.drive_device_pairing_at(t0)).await;
+
+        let waiting = phone.op(DeviceLinkOp::Read).await;
+        assert_eq!(
+            waiting.prompt_for_slot(&d_primary_hex).unwrap().state,
+            DeviceLinkPromptState::Linking
+        );
+        assert_eq!(phone.client.trusted_device_group().unwrap(), None);
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .device_groups()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Before KEY_PACKAGE_RETRY_SECS (5s), retry pacing avoids redundant fetches.
+        let fetches_after_first = fetcher.key_package_fetch_count();
+        boxed(|| phone.client.drive_device_pairing_at(t0 + 2)).await;
+        assert_eq!(fetcher.key_package_fetch_count(), fetches_after_first);
+
+        // Once the primary becomes visible and the retry interval passes, founding completes.
+        fetcher.unhide_event(&primary_event_id);
+        fetcher.set_force_incomplete(false);
+        boxed(|| phone.client.drive_device_pairing_at(t0 + 5)).await;
+        assert!(fetcher.key_package_fetch_count() > fetches_after_first);
+
+        let group = phone
+            .client
+            .trusted_device_group()
+            .unwrap()
+            .expect("PQ device group created on retry");
+        assert_eq!(
+            phone.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+        let roster = phone.roster(&group);
+        assert!(roster.devices.contains_key(&d_primary));
+        assert!(!roster.devices.contains_key(&d_s));
+
+        join_then_linked(&relay, &mut phone, &mut laptop).await;
+        assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+        assert_eq!(
+            laptop.client.runtime.group_ciphersuite_id(&group).unwrap(),
+            PQ_SUITE
+        );
+    }
+
+    // B. Incomplete founding read that never recovers expires cleanly at the pairing deadline.
+    {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+        let mut laptop = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        )
+        .await;
+        super::device_group::remember_test_member_relay_lists(
+            &laptop.app,
+            &alice_id,
+            "wss://relay.example",
+        );
+
+        let d_primary_hex =
+            advance_pq_pairing_to_new_confirm(&relay, &mut phone, &mut laptop, "PQ Laptop B").await;
+        let primary_event_id = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary event")
+            .id
+            .clone();
+
+        fetcher.hide_event(&primary_event_id);
+        fetcher.set_force_incomplete(true);
+        boxed(|| deliver_new(&mut phone.client, &relay, &mut phone.cursor)).await;
+        let t0 = unix_now_seconds();
+        boxed(|| phone.client.drive_device_pairing_at(t0)).await;
+        assert_eq!(
+            phone
+                .op(DeviceLinkOp::Read)
+                .await
+                .prompt_for_slot(&d_primary_hex)
+                .unwrap()
+                .state,
+            DeviceLinkPromptState::Linking
+        );
+
+        boxed(|| phone.client.drive_device_pairing_at(t0 + WELCOME_WAIT_SECS)).await;
+        assert_eq!(
+            phone
+                .op(DeviceLinkOp::Read)
+                .await
+                .prompt_for_slot(&d_primary_hex)
+                .unwrap()
+                .state,
+            DeviceLinkPromptState::Ended {
+                reason: DeviceLinkEndReason::LinkFailed,
+            }
+        );
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .device_groups()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            laptop.step(&relay).await.new_device,
+            Some(NewDeviceLinkState::Ended {
+                reason: DeviceLinkEndReason::CannotLink,
+            })
+        );
+    }
+
+    // C. Completed founding read establishing the primary is missing refuses immediately.
+    {
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let (mut phone, fetcher, alice_id, secret) = multi_suite_phone_with_fetcher(&relay).await;
+        let mut laptop = multi_suite_alice_device(
+            &relay,
+            tempfile::tempdir().unwrap(),
+            &alice_id,
+            Some(&secret),
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE],
+        )
+        .await;
+        super::device_group::remember_test_member_relay_lists(
+            &laptop.app,
+            &alice_id,
+            "wss://relay.example",
+        );
+
+        let d_primary_hex =
+            advance_pq_pairing_to_new_confirm(&relay, &mut phone, &mut laptop, "PQ Laptop C").await;
+        let primary_event_id = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary event")
+            .id
+            .clone();
+
+        fetcher.hide_event(&primary_event_id);
+        fetcher.set_force_incomplete(false);
+        boxed(|| deliver_new(&mut phone.client, &relay, &mut phone.cursor)).await;
+        let t0 = unix_now_seconds();
+        boxed(|| phone.client.drive_device_pairing_at(t0)).await;
+
+        assert_eq!(
+            phone
+                .op(DeviceLinkOp::Read)
+                .await
+                .prompt_for_slot(&d_primary_hex)
+                .unwrap()
+                .state,
+            DeviceLinkPromptState::Ended {
+                reason: DeviceLinkEndReason::LinkFailed,
+            }
+        );
+        assert!(
+            phone
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .device_groups()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            laptop.step(&relay).await.new_device,
+            Some(NewDeviceLinkState::Ended {
+                reason: DeviceLinkEndReason::CannotLink,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_prompt_waiting_on_an_app_update_shows_as_cannot_link() {
+    for state in [
+        crate::DeviceLinkPromptState::UpdateNewDevice,
+        crate::DeviceLinkPromptState::UpdateThisDevice,
+    ] {
+        assert_eq!(
+            crate::DeviceLinkAttemptState::of_prompt(&state),
+            Some(crate::DeviceLinkAttemptState::CannotLink),
+            "{state:?}"
+        );
+    }
 }

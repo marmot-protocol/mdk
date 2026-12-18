@@ -1,11 +1,12 @@
-//! Backups' recovery words (mdk#2628 item 4.4a, D34 item 2, D75).
+//! Backups' recovery words (mdk#2628 item 4.4a, D34 item 2, D75, marmot#545).
 //!
-//! An account's backups are sealed to a recovery key that 12 BIP-39 English
-//! words derive, separate from the nsec. MDK makes the words and the host
-//! shows them once; the user types back the two at positions MDK picks. Only
-//! then does this device use anything: the key's public half. The words and
-//! the private half live in memory for the flow alone and never reach disk.
-//! A client that closes mid-flow starts over with new words.
+//! An account's backups are sealed to a Recovery Key v2 derived from 24 BIP-39
+//! English words (256 bits of entropy), separate from the nsec. MDK makes the
+//! words and the host shows them once; the user types back the two at
+//! positions MDK picks. Only then does this device use anything: the key's
+//! tagged public key (`tagged_pk`). The words and the private half live in
+//! memory for the flow alone and never reach disk. A client that closes
+//! mid-flow starts over with new words.
 //!
 //! The account's recovery key is its device group's roster account entry;
 //! backups are off while it holds none. A device that trusts no device group
@@ -30,7 +31,7 @@ use bip39::Mnemonic;
 use cgka_traits::GroupId;
 use cgka_traits::app_components::{AccountEntryV1, DeviceSlotId};
 use marmot_session::{
-    AccountResult, DeviceRosterEdit, DeviceRosterEditBlocked, RECOVERY_ENTROPY_LEN,
+    AccountResult, DeviceRosterEdit, DeviceRosterEditBlocked, RECOVERY_V2_ENTROPY_LEN,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -43,9 +44,9 @@ use crate::AppError;
 
 const TRACE_TARGET: &str = "marmot_app::client::backups";
 
-/// How many recovery words there are: 128 bits of entropy and a 4-bit
-/// checksum.
-const RECOVERY_WORD_COUNT: usize = 12;
+/// How many recovery words there are: 256 bits of entropy and an 8-bit
+/// checksum (Recovery Key v2).
+const RECOVERY_WORD_COUNT: usize = 24;
 /// How many of them the user types back to confirm.
 const CONFIRM_WORD_COUNT: usize = 2;
 
@@ -54,7 +55,7 @@ const CONFIRM_WORD_COUNT: usize = 2;
 /// cancelled.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecoveryWords {
-    /// The 12 words, in order.
+    /// The 24 words, in order.
     pub words: Vec<String>,
     /// The 1-based positions, ascending, of the two words the user types back.
     pub confirm_positions: Vec<u32>,
@@ -88,14 +89,14 @@ pub struct BackupSettings {
 
 /// Recovery words shown and not yet confirmed.
 pub(crate) struct PendingRecoveryWords {
-    entropy: Zeroizing<[u8; RECOVERY_ENTROPY_LEN]>,
+    entropy: Zeroizing<[u8; RECOVERY_V2_ENTROPY_LEN]>,
     /// The 0-based positions of the words the user types back, ascending.
     confirm: [usize; CONFIRM_WORD_COUNT],
 }
 
 impl PendingRecoveryWords {
     fn generate() -> Self {
-        let mut entropy = Zeroizing::new([0; RECOVERY_ENTROPY_LEN]);
+        let mut entropy = Zeroizing::new([0; RECOVERY_V2_ENTROPY_LEN]);
         OsRng.fill_bytes(entropy.as_mut_slice());
         let mut confirm = [0; CONFIRM_WORD_COUNT];
         for (slot, at) in
@@ -126,10 +127,10 @@ impl PendingRecoveryWords {
     }
 }
 
-/// The 12 BIP-39 English words `entropy` encodes, in order.
-fn recovery_words(entropy: &[u8; RECOVERY_ENTROPY_LEN]) -> Vec<String> {
+/// The 24 BIP-39 English words `entropy` encodes, in order.
+fn recovery_words(entropy: &[u8; RECOVERY_V2_ENTROPY_LEN]) -> Vec<String> {
     Mnemonic::from_entropy(entropy)
-        .expect("16 bytes of entropy encode 12 words")
+        .expect("32 bytes of entropy encode 24 words")
         .words()
         .map(str::to_owned)
         .collect()
@@ -187,7 +188,7 @@ impl AppClient {
         if !pending.confirmed_by(answers) {
             return Err(AppError::DeviceGroupRefused("recovery_words_mismatch"));
         }
-        let public_key = self.runtime.recovery_public_key(&pending.entropy)?;
+        let public_key = self.runtime.recovery_public_key_v2(&pending.entropy)?;
         let device_group = self.trusted_device_group().ok().flatten();
         self.sync_runtime_groups_for_send("confirm_recovery_words", device_group.as_ref())
             .await?;
@@ -390,31 +391,33 @@ impl AppClient {
 mod tests {
     use super::*;
 
-    /// The words of the spec's test vectors.
+    /// The 24-word v2 spec vectors (`marmot#545`).
     #[test]
     fn the_published_vectors_encode_their_words() {
-        let mut zero = vec!["abandon"; 11];
-        zero.push("about");
-        assert_eq!(recovery_words(&[0; RECOVERY_ENTROPY_LEN]), zero);
+        let mut zero = vec!["abandon"; 23];
+        zero.push("art");
+        assert_eq!(recovery_words(&[0; RECOVERY_V2_ENTROPY_LEN]), zero);
         assert_eq!(
-            recovery_words(&[0x7f; RECOVERY_ENTROPY_LEN]).join(" "),
-            "legal winner thank year wave sausage worth useful legal winner thank yellow"
+            recovery_words(&[0x7f; RECOVERY_V2_ENTROPY_LEN]).join(" "),
+            "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"
         );
     }
 
     #[test]
     fn confirming_takes_the_words_at_the_confirm_positions_in_order() {
         let pending = PendingRecoveryWords {
-            entropy: Zeroizing::new([0x7f; RECOVERY_ENTROPY_LEN]),
-            confirm: [2, 9],
+            entropy: Zeroizing::new([0x7f; RECOVERY_V2_ENTROPY_LEN]),
+            confirm: [2, 21],
         };
-        let words = recovery_words(&[0x7f; RECOVERY_ENTROPY_LEN]);
-        let (third, tenth) = (words[2].clone(), words[9].clone());
-        assert!(pending.confirmed_by(&[third.clone(), tenth.clone()]));
-        assert!(pending.confirmed_by(&[format!(" {} ", third.to_uppercase()), tenth.clone()]));
-        assert!(!pending.confirmed_by(&[tenth.clone(), third.clone()]));
+        let words = recovery_words(&[0x7f; RECOVERY_V2_ENTROPY_LEN]);
+        let (third, twenty_second) = (words[2].clone(), words[21].clone());
+        assert!(pending.confirmed_by(&[third.clone(), twenty_second.clone()]));
+        assert!(
+            pending.confirmed_by(&[format!(" {} ", third.to_uppercase()), twenty_second.clone(),])
+        );
+        assert!(!pending.confirmed_by(&[twenty_second.clone(), third.clone()]));
         assert!(!pending.confirmed_by(std::slice::from_ref(&third)));
-        assert!(!pending.confirmed_by(&[third.clone(), tenth.clone(), tenth]));
+        assert!(!pending.confirmed_by(&[third.clone(), twenty_second.clone(), twenty_second]));
         assert!(!pending.confirmed_by(&[third, "zoo".into()]));
     }
 
@@ -431,8 +434,8 @@ mod tests {
             assert!(first < second && second < RECOVERY_WORD_COUNT);
         }
         let shown = RecoveryWords {
-            words: recovery_words(&[0; RECOVERY_ENTROPY_LEN]),
-            confirm_positions: vec![1, 12],
+            words: recovery_words(&[0; RECOVERY_V2_ENTROPY_LEN]),
+            confirm_positions: vec![1, 24],
         };
         let printed = format!("{shown:?}");
         assert!(!printed.contains("abandon"), "{printed}");

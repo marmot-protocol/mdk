@@ -3,8 +3,10 @@
 //! flood cap on retained `PeelDeferred` rows, and post-peel pre-membership
 //! classification against `Group::join_epoch`.
 
-// Tests read stored records directly (see the crate clippy.toml).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_engine::message_processor::MAX_PEEL_DEFERRED_ROWS_PER_GROUP;
@@ -2677,10 +2679,22 @@ fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row_on_co
 }
 
 /// Carol follows alice to epoch 3, retaining the anchors of the epochs she
-/// left, then alice moves on to epoch 4 without her and sends `backlog`
-/// application messages carol cannot read under any state she holds.
+/// left, then alice moves on `withheld_epochs` epochs without her and sends
+/// `backlog` application messages carol cannot read under any state she holds.
 fn carol_parked_behind_retained_anchors(
     backlog: usize,
+) -> (
+    Engine<SqliteAccountStorage>,
+    SqliteAccountStorage,
+    GroupId,
+    Vec<TransportMessage>,
+) {
+    carol_parked_behind_withheld_epochs(backlog, 1)
+}
+
+fn carol_parked_behind_withheld_epochs(
+    backlog: usize,
+    withheld_epochs: usize,
 ) -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
@@ -2693,16 +2707,18 @@ fn carol_parked_behind_retained_anchors(
     carol.ingest(commit3).unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 
-    let (_withheld_commit, pending) = evolution(
-        alice
-            .send(SendIntent::UpdateGroupData {
-                group_id: group_id.clone(),
-                name: Some("alice moves on alone".into()),
-                description: None,
-            })
-            .unwrap(),
-    );
-    alice.confirm_published(pending).unwrap();
+    for withheld in 0..withheld_epochs {
+        let (_withheld_commit, pending) = evolution(
+            alice
+                .send(SendIntent::UpdateGroupData {
+                    group_id: group_id.clone(),
+                    name: Some(format!("alice moves on alone {withheld}")),
+                    description: None,
+                })
+                .unwrap(),
+        );
+        alice.confirm_published(pending).unwrap();
+    }
 
     let mut parked = Vec::with_capacity(backlog);
     for index in 0..backlog {
@@ -2747,37 +2763,44 @@ fn publish_cycle_replay_does_not_classify_rows_that_stay_parked() {
     }
 }
 
-/// Retained-anchor contexts one publish-cycle replay derives over a backlog of
-/// `backlog` unreadable rows.
-fn replay_context_derivations(backlog: usize) -> u64 {
+/// Retained-anchor contexts the fixture's warming sweep derived, and those one
+/// publish-cycle replay then derives over a backlog of `backlog` unreadable
+/// rows.
+fn replay_context_derivations(backlog: usize) -> (u64, u64) {
     let (mut carol, _carol_storage, group_id, _parked) =
         carol_parked_behind_retained_anchors(backlog);
     let pending = stage_publish_halting_ingest(&mut carol, &group_id);
     let before = carol.engine_metrics();
     carol.publish_failed(pending).unwrap();
-    carol.engine_metrics().past_peel_context_derivations - before.past_peel_context_derivations
+    (
+        before.past_peel_context_derivations,
+        carol.engine_metrics().past_peel_context_derivations - before.past_peel_context_derivations,
+    )
 }
 
-/// Deriving a retained anchor's peel context rewinds live group state. A
-/// replay offers the same anchors to every row it retries, so it pays that
-/// rewind once per anchor, never once per parked row.
+/// Deriving a retained anchor's peel context rewinds live group state. The
+/// replay's own rewinds leave the anchors' bytes unchanged, so it reuses the
+/// contexts the earlier sweep derived for every row it retries, however long
+/// the backlog.
 #[test]
-fn publish_cycle_replay_derives_each_anchor_context_once() {
-    let single_row = replay_context_derivations(1);
-    assert!(
-        single_row > 0,
-        "the fixture must leave anchors below the tip for the replay to try"
-    );
-    assert_eq!(
-        replay_context_derivations(8),
-        single_row,
-        "a longer backlog must not re-derive the same anchors"
-    );
+fn publish_cycle_replay_reuses_unchanged_anchor_contexts() {
+    for backlog in [1, 8] {
+        let (warmed, replayed) = replay_context_derivations(backlog);
+        assert!(
+            warmed > 0,
+            "the fixture must leave anchors below the tip for the replay to try"
+        );
+        assert_eq!(
+            replayed, 0,
+            "a replay over {backlog} rows must not re-derive unchanged anchors"
+        );
+    }
 }
 
 /// Fresh unreadable live input pays one rewind per retained anchor, not per
-/// input or unchanged sweep. Snapshot mutations invalidate those secrets even
-/// when the live epoch and an overwritten anchor's name remain unchanged.
+/// input or unchanged sweep. Replacing an anchor invalidates its secrets even
+/// when the live epoch and the anchor's name remain unchanged, and only its
+/// own: the other anchors' bytes, and so their contexts, still hold.
 #[test]
 fn live_peel_cache_invalidation() {
     let (mut carol, storage, group_id, parked) = carol_parked_behind_retained_anchors(1);
@@ -2816,8 +2839,8 @@ fn live_peel_cache_invalidation() {
         );
     }
 
-    // Replacing an existing name changes its identity even though neither the
-    // canonical epoch nor the anchor-name set moves.
+    // Replacing an existing name changes its fingerprint even though neither
+    // the canonical epoch nor the anchor-name set moves.
     storage
         .create_group_state_snapshot(&group_id, &anchors[0])
         .unwrap();
@@ -2828,7 +2851,11 @@ fn live_peel_cache_invalidation() {
         IngestOutcome::TransportDeferred { .. }
     ));
     let replaced = carol.engine_metrics().past_peel_context_derivations;
-    assert_eq!(replaced - warmed, anchors.len() as u64);
+    assert_eq!(
+        replaced - warmed,
+        1,
+        "only the replaced anchor is derived again"
+    );
 
     storage
         .release_group_snapshot(&group_id, &anchors[0])
@@ -2840,12 +2867,61 @@ fn live_peel_cache_invalidation() {
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
-        carol.engine_metrics().past_peel_context_derivations - replaced,
-        (anchors.len() - 1) as u64,
-        "pruning invalidates the old cache without restoring the released anchor"
+        carol.engine_metrics().past_peel_context_derivations,
+        replaced,
+        "pruning drops the released anchor's context and keeps the others"
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), epoch);
     assert_eq!(carol.group_context(&group_id).unwrap().epoch(), epoch);
+}
+
+/// Advancing the canonical epoch captures one new retained anchor and leaves
+/// the older anchors' bytes untouched. The retry of an unreadable backlog
+/// under the new context derives only that new anchor's peel context: the
+/// others are still the same secrets. Re-deriving every anchor on each epoch
+/// is what made a 50-member PQ group's members spend seconds per epoch
+/// rewinding snapshots of history they can never read.
+#[test]
+fn canonical_advance_derives_only_the_new_anchor_context() {
+    // Sealed three epochs ahead, so carol's own next epoch cannot read it.
+    let (mut carol, storage, group_id, parked) = carol_parked_behind_withheld_epochs(3, 3);
+    let anchors_before = storage.list_group_snapshots(&group_id).unwrap();
+
+    // The confirmation replay and the following sweep both retry the backlog.
+    let before = carol.engine_metrics().past_peel_context_derivations;
+    let (_commit, pending) = evolution(
+        carol
+            .send(SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .unwrap(),
+    );
+    carol.confirm_published(pending).unwrap();
+    let new_anchors = storage
+        .list_group_snapshots(&group_id)
+        .unwrap()
+        .into_iter()
+        .filter(|name| {
+            name.starts_with("openmls-retained-anchor-") && !anchors_before.contains(name)
+        })
+        .count() as u64;
+    assert_eq!(new_anchors, 1, "the self-update must retain one new anchor");
+
+    carol
+        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
+        .unwrap();
+    for message in &parked {
+        assert_eq!(
+            storage.get_message(&message.id).unwrap().state,
+            MessageState::PeelDeferred,
+            "the backlog stays sealed ahead of carol's new epoch"
+        );
+    }
+    assert_eq!(
+        carol.engine_metrics().past_peel_context_derivations - before,
+        new_anchors,
+        "only the newly retained anchor needs a rewind"
+    );
 }
 
 /// If account accounting was initialized by group A, a later deferral in

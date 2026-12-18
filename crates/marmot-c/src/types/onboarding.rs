@@ -53,6 +53,7 @@ c_mirror! { MarmotOnboardingSingleDeviceNotice from OnboardingSingleDeviceNotice
 #[cfg(all(test, feature = "alloc-audit"))]
 mod tests {
     use super::*;
+    use crate::macros::CEnum;
     use crate::memory::{audit, boxed, free_boxed};
     #[test]
     fn onboarding_snapshot_deep_free_releases_nested_proposal_and_actions() {

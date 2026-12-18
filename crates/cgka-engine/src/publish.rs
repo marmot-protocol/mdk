@@ -70,13 +70,14 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         pending: PendingStateRef,
     ) -> Result<GroupEvent, EngineError> {
-        self.do_confirm_published_with_fanout(pending, None)
+        self.do_confirm_published_with_fanout(pending, None, false)
     }
 
     pub(crate) fn do_confirm_published_with_fanout(
         &mut self,
         pending: PendingStateRef,
         mut fanout: Option<&mut OutboundFanout>,
+        retire_fanout: bool,
     ) -> Result<GroupEvent, EngineError> {
         let confirmed_fanout = fanout
             .as_deref()
@@ -90,6 +91,15 @@ impl<S: StorageProvider> Engine<S> {
                 confirmed.mark_mls_confirmed().map_err(|_| {
                     EngineError::Other("fanout MLS confirmation transition failed".into())
                 })?;
+                if retire_fanout
+                    && (!confirmed.outcome().fanout_complete
+                        || !confirmed.pending_post_confirmation_welcomes().is_empty()
+                        || confirmed.application_message().is_some())
+                {
+                    return Err(EngineError::Other(
+                        "cannot retire an unsettled fanout during publish confirmation".into(),
+                    ));
+                }
                 Ok(confirmed)
             })
             .transpose()?;
@@ -146,14 +156,6 @@ impl<S: StorageProvider> Engine<S> {
             (Vec::new(), Vec::new())
         };
 
-        // Snapshot the pre-commit epoch as a fork-recovery anchor. Done outside
-        // the durable transaction below; the write is keyed by epoch and
-        // idempotent (`INSERT OR REPLACE`), so a retried confirm re-running it
-        // is harmless.
-        if has_pending_commit {
-            self.retain_current_epoch_snapshot_for_group(&group_id)?;
-        }
-
         // One durable transaction for the plain-row writes this confirm performs
         // — merge the staged commit, mirror the Marmot record, and mark the
         // origin commit `Processed`. If the
@@ -166,26 +168,35 @@ impl<S: StorageProvider> Engine<S> {
         // `Processed` write ran AFTER the slot was consumed and a lock there
         // left an unrecoverable `UnknownPending` on retry.
         let mut membership_effects = None;
-        // The merge leaves a disband's committer alone in the tree. Its roster
-        // is the members it ends, read from the tree it is staged on before
-        // the merge, as its candidate holds them (`disband::former_members_of`).
-        let disband_roster =
-            (kind == crate::epoch_manager::PendingKind::Disband && has_pending_commit).then(|| {
+        // The merge leaves a disband's committer alone in the tree, and
+        // suspends a ReInit group (`Inactive`). Their committed roster is the
+        // pre-merge members, captured before the merge (`former_members_of`).
+        let disband_roster = (matches!(
+            kind,
+            crate::epoch_manager::PendingKind::Disband | crate::epoch_manager::PendingKind::ReInit
+        ) && has_pending_commit)
+            .then(|| {
                 cgka_traits::storage::CommittedMembers::of_members(
                     &crate::disband::former_members_of(&mls_group),
                 )
             });
+        let mut indexed_route = None;
         self.storage
             .with_transaction(|storage| -> Result<(), EngineError> {
                 let mut own_commit_stamp = None;
                 let mut sibling_slots = Vec::new();
+                let mut leaf_snapshot_before = None;
+                let mut removed_leaf_indices = std::collections::BTreeSet::new();
                 if has_pending_commit {
                     // `staged` borrows `mls_group`; scope it so the subsequent
                     // `merge_pending_commit` can take `&mut mls_group`.
-                    {
+                    let self_removed = {
                         let staged = mls_group
                             .pending_commit()
                             .expect("pending commit presence checked above");
+                        leaf_snapshot_before = Some(crate::reinit::snapshot_leaf_keys(&mls_group));
+                        removed_leaf_indices = crate::reinit::staged_removed_leaf_indices(staged);
+                        let self_removed = staged.self_removed();
                         crate::capability_manager::check_added_leaf_profiles(
                             storage, &group_id, staged,
                         )?;
@@ -210,7 +221,8 @@ impl<S: StorageProvider> Engine<S> {
                                     storage, message_id,
                                 )?);
                         }
-                    }
+                        self_removed
+                    };
                     let source_epoch = EpochId(mls_group.epoch().as_u64());
                     crate::openmls_projection::mark_consumed_proposal_records_processed(
                         storage,
@@ -236,14 +248,45 @@ impl<S: StorageProvider> Engine<S> {
                             source_epoch,
                             Some(origin_commit_id),
                             MessageState::Sent,
+                            self.wall_clock.now(),
+                            self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     }
+                    // Capture the leaving pre-commit epoch anchor inside this
+                    // transaction before merging. Some staging paths (such as
+                    // SelfRemove auto-commits) pre-project the target epoch onto
+                    // `cgka_groups` before confirm; align the record with
+                    // `source_epoch` before snapping so the anchor carries
+                    // matching pre-merge state (the final post-merge record is
+                    // written below in this same transaction). On SQLite,
+                    // `create_group_state_snapshot` skips the row rewrite when
+                    // the leaving state is byte-identical to the existing
+                    // anchor, while refreshing immediately whenever ratchets,
+                    // pending proposals, or ReInit offers changed during
+                    // `source_epoch`.
+                    let mut pre_record = self.live_group_record_in(storage, &group_id)?;
+                    if pre_record.epoch != source_epoch {
+                        pre_record.epoch = source_epoch;
+                        pre_record.members = crate::group_lifecycle::marmot_members(&mls_group);
+                        storage.put_group_keeping_roster(&pre_record)?;
+                    }
+                    self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
                     let tx_provider =
                         EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
                     let roster_before = crate::device_roster_departures::capture(&mls_group)?;
                     mls_group
                         .merge_pending_commit(&tx_provider)
                         .map_err(|e| EngineError::Backend(format!("merge_pending: {e:?}")))?;
+                    if self_removed && kind != crate::epoch_manager::PendingKind::ReInit {
+                        crate::reinit::delete_local_reinit_offers_for_group(storage, &group_id)?;
+                    }
+                    crate::ratchet_tree_custody::on_canonical_commit_applied(
+                        storage,
+                        &group_id,
+                        mls_group.own_leaf_index().u32(),
+                        &mls_group,
+                        self.wall_clock.now().0,
+                    )?;
                     if let Some(commit_id) = origin_commit_id.as_ref() {
                         crate::device_roster_departures::record(
                             storage,
@@ -298,12 +341,30 @@ impl<S: StorageProvider> Engine<S> {
                     context.clear_present(&mls_group, &mut g);
                 }
                 g.epoch = EpochId(mls_group.epoch().as_u64());
-                if kind != crate::epoch_manager::PendingKind::Disband {
+                let is_terminal_pending = matches!(
+                    kind,
+                    crate::epoch_manager::PendingKind::Disband
+                        | crate::epoch_manager::PendingKind::ReInit
+                );
+                if !is_terminal_pending {
                     g.members = crate::group_lifecycle::marmot_members(&mls_group);
+                    if let Some(before) = leaf_snapshot_before.as_ref() {
+                        let resulting_epoch = g.epoch;
+                        crate::reinit::apply_commit_incarnations_and_evict_offers(
+                            &mut g,
+                            before,
+                            &removed_leaf_indices,
+                            &mls_group,
+                            resulting_epoch,
+                        );
+                    } else if kind == crate::epoch_manager::PendingKind::CreateGroup {
+                        g.leaf_incarnations =
+                            crate::reinit::init_group_leaf_incarnations(&mls_group, g.epoch);
+                    }
                 }
                 g.required_capabilities = required_capabilities_from_group(&mls_group);
                 crate::group_lifecycle::mirror_app_components_into_record(&mls_group, &mut g);
-                if kind != crate::epoch_manager::PendingKind::Disband {
+                if !is_terminal_pending {
                     storage.put_group_with_roster(
                         &g,
                         &cgka_traits::storage::CommittedMembers::of_members(&g.members),
@@ -312,7 +373,7 @@ impl<S: StorageProvider> Engine<S> {
                     storage.put_group_with_roster(&g, roster)?;
                 } else {
                     // Nothing was merged here, so the roster already holds
-                    // whatever merged this disband.
+                    // whatever merged this disband/reinit.
                     storage.put_group_keeping_roster(&g)?;
                 }
                 if kind == crate::epoch_manager::PendingKind::CreateGroup {
@@ -368,13 +429,21 @@ impl<S: StorageProvider> Engine<S> {
                     storage.delete_queued_outbound_intent(intent_id)?;
                 }
                 if let Some(fanout) = confirmed_fanout.as_ref() {
-                    storage.put_outbound_fanout(fanout)?;
+                    if retire_fanout {
+                        storage.delete_outbound_fanout(fanout.message_id())?;
+                    } else {
+                        storage.put_outbound_fanout(fanout)?;
+                    }
                 }
                 // Anchor retention and native membership work can fail too.
                 // Keep them in the merge transaction so retry still sees the
                 // original source tree and attached staged commit.
                 self.retain_current_epoch_snapshot_on_storage(storage, &group_id)?;
-                if kind != crate::epoch_manager::PendingKind::Disband {
+                if !matches!(
+                    kind,
+                    crate::epoch_manager::PendingKind::Disband
+                        | crate::epoch_manager::PendingKind::ReInit
+                ) {
                     let after = crate::membership_effects::MembershipSnapshot::capture(
                         &mls_group,
                         self.identity.self_id(),
@@ -388,14 +457,17 @@ impl<S: StorageProvider> Engine<S> {
                             &after,
                         )?);
                 }
+                indexed_route =
+                    self.persist_transport_group_route_in(storage, &group_id, &mls_group);
                 Ok(())
             })?;
 
-        // #740 rotation: a confirmed local UpdateAppComponents commit may have
-        // changed this group's Nostr routing component; additively refresh the
-        // transport-id index so the new nostr_group_id resolves on the inbound
-        // path (the prior id stays mapped for the overlap window).
-        self.reindex_transport_group_id(&group_id);
+        // #740 rotation: mirror the transport route committed in the merge
+        // transaction into the in-memory fast-path map.
+        if let Some(route) = indexed_route {
+            self.transport_group_id_index
+                .insert(route, group_id.clone());
+        }
 
         // Durable state has committed. From here on the steps are in-memory
         // state-machine transitions (idempotent-unsafe but infallible w.r.t. the
@@ -461,7 +533,8 @@ impl<S: StorageProvider> Engine<S> {
                 from: EpochId(new_epoch.0.saturating_sub(1)),
                 to: new_epoch,
             },
-            crate::epoch_manager::PendingKind::Disband => GroupEvent::EpochChanged {
+            crate::epoch_manager::PendingKind::Disband
+            | crate::epoch_manager::PendingKind::ReInit => GroupEvent::EpochChanged {
                 group_id,
                 from: EpochId(new_epoch.0.saturating_sub(1)),
                 to: new_epoch,
@@ -474,7 +547,10 @@ impl<S: StorageProvider> Engine<S> {
             _ => unreachable!("confirm only emits create/evolution events"),
         };
         self.events_buf.push_back(event.clone());
-        if kind == crate::epoch_manager::PendingKind::Disband {
+        if matches!(
+            kind,
+            crate::epoch_manager::PendingKind::Disband | crate::epoch_manager::PendingKind::ReInit
+        ) {
             self.schedule_pending_convergence_group(&replay_group_id);
             return Ok(event);
         }
@@ -623,6 +699,8 @@ impl<S: StorageProvider> Engine<S> {
                             source_epoch,
                             origin_commit_id.as_ref(),
                             MessageState::Failed,
+                            self.wall_clock.now(),
+                            self.ratchet_tree_custody_policy.retention_secs,
                         )?;
                     } else if kind == crate::epoch_manager::PendingKind::CreateGroup
                         && rolled_back_fanout.is_none()
@@ -699,6 +777,8 @@ impl<S: StorageProvider> Engine<S> {
                         request.last_prepared_epoch = None;
                         storage.put_disband_request(&request)?;
                     }
+                } else if kind == crate::epoch_manager::PendingKind::ReInit {
+                    crate::reinit::clear_reinit_staging_in_storage(storage, &group_id, true, true)?;
                 }
                 Ok(())
             })?;
@@ -740,8 +820,19 @@ impl<S: StorageProvider> Engine<S> {
                 Some(crate::audit_helpers::pending_kind_str(kind)),
             ),
         );
-        if kind == crate::epoch_manager::PendingKind::Disband {
+        if matches!(
+            kind,
+            crate::epoch_manager::PendingKind::Disband | crate::epoch_manager::PendingKind::ReInit
+        ) {
             self.schedule_pending_convergence_group(&group_id);
+        }
+        if kind == crate::epoch_manager::PendingKind::ReInit {
+            if let Some(guards) = self.reinit_guard_groups.as_mut() {
+                guards.remove(&group_id);
+            }
+            if !self.deferred_reinit_welcome_ids.is_empty() {
+                self.reevaluate_deferred_reinit_welcomes(&group_id)?;
+            }
         }
         if let Some((queued_group_id, _)) = self.queued_intent_by_pending.remove(&pending) {
             self.schedule_pending_convergence_group(&queued_group_id);

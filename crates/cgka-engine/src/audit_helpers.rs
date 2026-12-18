@@ -52,6 +52,7 @@ pub(crate) fn pending_kind_str(kind: PendingKind) -> &'static str {
         PendingKind::CreateGroup => "create_group",
         PendingKind::GroupEvolution => "group_evolution",
         PendingKind::Disband => "disband",
+        PendingKind::ReInit => "reinit",
     }
 }
 
@@ -93,7 +94,10 @@ pub(crate) fn ingest_outcome_kind_str(outcome: &IngestOutcome) -> &'static str {
     }
 }
 
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "maps every StaleReason variant, deprecated ones included, to its audit string"
+)]
 pub(crate) fn stale_reason_str(reason: &StaleReason) -> &'static str {
     match reason {
         StaleReason::AlreadySeen => "already_seen",
@@ -252,6 +256,7 @@ pub(crate) fn group_state_change_kind_str(change: &GroupStateChange) -> &'static
         GroupStateChange::GroupAvatarChanged => "group_avatar_changed",
         GroupStateChange::MessageRetentionChanged { .. } => "message_retention_changed",
         GroupStateChange::GroupDisbanded => "group_disbanded",
+        GroupStateChange::GroupReinitialized { .. } => "group_reinitialized",
     }
 }
 
@@ -265,7 +270,9 @@ fn group_state_change_fields(change: &GroupStateChange) -> Vec<String> {
         GroupStateChange::GroupRenamed { .. } => &["name"],
         GroupStateChange::GroupAvatarChanged => &["avatar"],
         GroupStateChange::MessageRetentionChanged { .. } => &["message_retention"],
-        GroupStateChange::GroupDisbanded => &["lifecycle"],
+        GroupStateChange::GroupDisbanded | GroupStateChange::GroupReinitialized { .. } => {
+            &["lifecycle"]
+        }
     };
     fields.iter().map(|field| (*field).to_string()).collect()
 }
@@ -289,6 +296,9 @@ fn group_state_change_component_ids(change: &GroupStateChange) -> Vec<u16> {
                 GROUP_ADMIN_POLICY_COMPONENT_ID,
             ]
         }
+        GroupStateChange::GroupReinitialized { .. } => {
+            vec![cgka_traits::app_components::GROUP_REINIT_COMPONENT_ID]
+        }
         GroupStateChange::MemberAdded { .. }
         | GroupStateChange::MemberRemoved { .. }
         | GroupStateChange::MemberLeft { .. } => Vec::new(),
@@ -305,7 +315,8 @@ fn group_state_subject_member(change: &GroupStateChange) -> Option<&MemberId> {
         GroupStateChange::GroupRenamed { .. }
         | GroupStateChange::GroupAvatarChanged
         | GroupStateChange::MessageRetentionChanged { .. }
-        | GroupStateChange::GroupDisbanded => None,
+        | GroupStateChange::GroupDisbanded
+        | GroupStateChange::GroupReinitialized { .. } => None,
     }
 }
 
@@ -700,9 +711,16 @@ pub(crate) fn engine_error_detail(err: &EngineError) -> Option<String> {
         | EngineError::WelcomeRatchetTreeUnavailable
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
+        | EngineError::WelcomeAuthorBlocked
         | EngineError::WelcomeAlreadyProcessed
         | EngineError::SiblingWelcomeHeld { .. }
         | EngineError::SiblingWelcomePredatesForget
+        | EngineError::ReInitPredecessorMismatch
+        | EngineError::ReInitLeafMismatch
+        | EngineError::ReInitDeferred
+        | EngineError::ReInitDeferredCapacity { .. }
+        | EngineError::ReInitOfferLapsed
+        | EngineError::ReInitAuthorizationFailed(_)
         | EngineError::Backend(_)
         | EngineError::Other(_) => None,
     }
@@ -713,10 +731,13 @@ pub(crate) fn peeler_error_kind(err: &PeelerError) -> &'static str {
         PeelerError::Malformed(_) => "malformed",
         PeelerError::InvalidSignature => "invalid_signature",
         PeelerError::WrongRecipient => "wrong_recipient",
+        PeelerError::NotAddressedToThisDevice => "not_addressed_to_this_device",
+        PeelerError::LegacyWelcomeRejected => "legacy_welcome_rejected",
         PeelerError::DecryptFailed => "decrypt_failed",
         PeelerError::StaleEpoch { .. } => "stale_epoch",
         PeelerError::MissingContext { .. } => "missing_context",
         PeelerError::WrapFailed(_) => "wrap_failed",
+        PeelerError::Storage(_) => "storage",
         PeelerError::Backend(_) => "backend",
     }
 }
@@ -1161,5 +1182,69 @@ mod tests {
             !app_err.to_string().contains(sentinel_field),
             "EngineError::InvalidAppMessagePayload Display leaked plaintext token: {app_err}"
         );
+    }
+
+    /// ReInit and post-quantum Welcome failures keep their category on a v5
+    /// `ingest_error` row instead of being redacted to `unclassified`
+    /// (mdk#4239), so audit records can say why an upgrade failed.
+    #[test]
+    fn reinit_and_pq_welcome_error_kinds_survive_v5_recording() {
+        use marmot_forensics::v5::{self, BuildProfile, Platform, Producer};
+        use marmot_forensics::{AuditRecord, ForensicRecorder, JsonlRecorder};
+
+        let errors = [
+            EngineError::ReInitPredecessorMismatch,
+            EngineError::ReInitLeafMismatch,
+            EngineError::ReInitDeferred,
+            EngineError::ReInitDeferredCapacity {
+                group_id: cgka_traits::types::GroupId::new(vec![7; 16]),
+            },
+            EngineError::ReInitOfferLapsed,
+            EngineError::ReInitAuthorizationFailed("test"),
+            EngineError::WelcomeAuthorBlocked,
+            EngineError::WelcomeRatchetTreeUnavailable,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let engine_id = "11".repeat(16);
+        let path = marmot_forensics::default_v5_jsonl_path(dir.path(), &engine_id);
+        let recorder = JsonlRecorder::open_v5_with_account_ref(
+            &path,
+            engine_id,
+            None,
+            Producer {
+                mdk_revision: None,
+                build_profile: BuildProfile::Debug,
+                platform: Platform::Other,
+                host_build: None,
+            },
+        )
+        .unwrap();
+        for error in &errors {
+            recorder.record(AuditRecord::new(
+                None,
+                AuditEventKind::IngestError {
+                    msg_id: "ab".repeat(32),
+                    error_kind: engine_error_kind(error).to_owned(),
+                    detail: None,
+                },
+            ));
+        }
+        drop(recorder);
+
+        let recorded: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                v5::Record::from_json(line.as_bytes()).unwrap();
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                (row["event"]["type"] == "ingest_error")
+                    .then(|| row["event"]["error_kind"].as_str().unwrap().to_owned())
+            })
+            .collect();
+        let expected: Vec<String> = errors
+            .iter()
+            .map(|error| error.privacy_safe_kind().to_owned())
+            .collect();
+        assert_eq!(recorded, expected);
     }
 }

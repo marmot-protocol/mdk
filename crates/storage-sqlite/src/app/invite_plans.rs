@@ -4,7 +4,7 @@ use crate::base::connection::{CachedSql, canonical_group_id_hex};
 use crate::{SqliteAppStorage, SqliteResultExt, bool_i64, i64_to_u64, u64_to_i64};
 use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::{EventSizeClass, OversizedArtifact};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// Bounded cap on retained terminal invite plans per account database. Active
@@ -16,18 +16,21 @@ const MAX_TERMINAL_INVITE_PLANS: usize = 256;
 #[serde(rename_all = "snake_case")]
 pub enum StoredInvitePlanSource {
     Invite,
+    FoundingCreate,
 }
 
 impl StoredInvitePlanSource {
     fn as_str(self) -> &'static str {
         match self {
             Self::Invite => "invite",
+            Self::FoundingCreate => "founding_create",
         }
     }
 
     fn from_db(value: &str) -> StorageResult<Self> {
         match value {
             "invite" => Ok(Self::Invite),
+            "founding_create" => Ok(Self::FoundingCreate),
             other => Err(StorageError::Serialization(format!(
                 "unknown invite plan source: {other}"
             ))),
@@ -40,18 +43,21 @@ impl StoredInvitePlanSource {
 #[serde(rename_all = "snake_case")]
 pub enum StoredInviteTreeMode {
     Inline,
+    Reference,
 }
 
 impl StoredInviteTreeMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Inline => "inline",
+            Self::Reference => "reference",
         }
     }
 
     fn from_db(value: &str) -> StorageResult<Self> {
         match value {
             "inline" => Ok(Self::Inline),
+            "reference" => Ok(Self::Reference),
             other => Err(StorageError::Serialization(format!(
                 "unknown invite plan tree mode: {other}"
             ))),
@@ -168,12 +174,14 @@ pub enum StoredInvitePlanMemberFailure {
     ObsoleteKeyPackage,
     InvalidKeyPackage,
     IncompatibleKeyPackage,
+    MissingRequiredCapabilities,
     MissingInboxRoute,
     DirectoryLookupIncomplete,
     EventTooLarge {
         artifact: OversizedArtifact,
         size_class: EventSizeClass,
     },
+    BlobUploadFailed,
     NotGroupAdmin,
     GroupTerminal,
     GroupUnavailable,
@@ -188,9 +196,11 @@ impl StoredInvitePlanMemberFailure {
             Self::ObsoleteKeyPackage => "obsolete_key_package",
             Self::InvalidKeyPackage => "invalid_key_package",
             Self::IncompatibleKeyPackage => "incompatible_key_package",
+            Self::MissingRequiredCapabilities => "missing_required_capabilities",
             Self::MissingInboxRoute => "missing_inbox_route",
             Self::DirectoryLookupIncomplete => "directory_lookup_incomplete",
             Self::EventTooLarge { .. } => "event_too_large",
+            Self::BlobUploadFailed => "blob_upload_failed",
             Self::NotGroupAdmin => "not_group_admin",
             Self::GroupTerminal => "group_terminal",
             Self::GroupUnavailable => "group_unavailable",
@@ -223,8 +233,10 @@ impl StoredInvitePlanMemberFailure {
             "obsolete_key_package" => Ok(Self::ObsoleteKeyPackage),
             "invalid_key_package" => Ok(Self::InvalidKeyPackage),
             "incompatible_key_package" => Ok(Self::IncompatibleKeyPackage),
+            "missing_required_capabilities" => Ok(Self::MissingRequiredCapabilities),
             "missing_inbox_route" => Ok(Self::MissingInboxRoute),
             "directory_lookup_incomplete" => Ok(Self::DirectoryLookupIncomplete),
+            "blob_upload_failed" => Ok(Self::BlobUploadFailed),
             "event_too_large" => {
                 let artifact = match artifact {
                     Some("commit") => OversizedArtifact::Commit,
@@ -355,35 +367,32 @@ impl SqliteAppStorage {
     /// atomically before staging batch 1. Prunes oldest terminal plans past the
     /// bounded retention cap while leaving all `Active` plans untouched.
     pub fn create_invite_plan(&self, plan: &StoredInvitePlan) -> StorageResult<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        insert_or_replace_plan_tx(&tx, plan, true)?;
-        prune_terminal_invite_plans_tx(&tx)?;
-        tx.commit().storage()?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            insert_or_replace_plan_tx(tx, plan, true)?;
+            prune_terminal_invite_plans_tx(tx)
+        })
     }
 
     /// Update an existing durable invite plan and its member rows atomically.
     /// Returns [`StorageError::NotFound`] if the plan was deleted concurrently.
     pub fn save_invite_plan(&self, plan: &StoredInvitePlan) -> StorageResult<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let exists: bool = tx
-            .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM app_invite_plans WHERE plan_id = ?1)",
-                params![&plan.plan_id],
-                |row| row.get(0),
-            )
-            .storage()?;
-        if !exists {
-            return Err(StorageError::NotFound);
-        }
-        insert_or_replace_plan_tx(&tx, plan, false)?;
-        if plan.status != StoredInvitePlanStatus::Active {
-            prune_terminal_invite_plans_tx(&tx)?;
-        }
-        tx.commit().storage()?;
-        Ok(())
+        self.with_write_tx(|tx| {
+            let exists: bool = tx
+                .query_row_cached(
+                    "SELECT EXISTS(SELECT 1 FROM app_invite_plans WHERE plan_id = ?1)",
+                    params![&plan.plan_id],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if !exists {
+                return Err(StorageError::NotFound);
+            }
+            insert_or_replace_plan_tx(tx, plan, false)?;
+            if plan.status != StoredInvitePlanStatus::Active {
+                prune_terminal_invite_plans_tx(tx)?;
+            }
+            Ok(())
+        })
     }
 
     /// Read one invite plan with its ordered member rows.
@@ -406,22 +415,25 @@ impl SqliteAppStorage {
         Ok(Some(assemble_plan(header, members)))
     }
 
-    /// List every invite plan recorded for `group_id_hex`, oldest first.
+    /// List every invite plan recorded for the chat `group_id_hex` names, on
+    /// any hop of its `ReInit` chain, oldest first.
     pub fn list_invite_plans_for_group(
         &self,
         group_id_hex: &str,
     ) -> StorageResult<Vec<StoredInvitePlan>> {
-        let group_id_hex = canonical_group_id_hex(group_id_hex);
         let conn = self.lock()?;
+        // A chat's plans include those created on earlier hops of its `ReInit` chain.
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group_id_hex)?;
         let mut stmt = conn
             .prepare_cached(&format!(
                 "SELECT {PLAN_COLUMNS} FROM app_invite_plans
-                 WHERE group_id_hex = ?1
-                 ORDER BY created_at_ms ASC, plan_id ASC"
+                 WHERE {}
+                 ORDER BY created_at_ms ASC, plan_id ASC",
+                crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len())
             ))
             .storage()?;
         let headers = stmt
-            .query_map(params![group_id_hex.as_ref()], decode_plan_row)
+            .query_map(rusqlite::params_from_iter(&chain), decode_plan_row)
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?
@@ -529,6 +541,23 @@ impl SqliteAppStorage {
             )
             .storage()
     }
+
+    /// Delete one invite plan and its member rows atomically.
+    pub fn delete_invite_plan(&self, plan_id: &str) -> StorageResult<()> {
+        self.with_write_tx(|tx| {
+            tx.execute_cached(
+                "DELETE FROM app_invite_plan_members WHERE plan_id = ?1",
+                params![plan_id],
+            )
+            .storage()?;
+            tx.execute_cached(
+                "DELETE FROM app_invite_plans WHERE plan_id = ?1",
+                params![plan_id],
+            )
+            .storage()?;
+            Ok(())
+        })
+    }
 }
 
 const PLAN_COLUMNS: &str = "plan_id, group_id_hex, source, status, held_reason, created_at_ms, updated_at_ms, \
@@ -546,7 +575,7 @@ fn deserialize_json<T: serde::de::DeserializeOwned>(raw: &str) -> StorageResult<
 }
 
 fn insert_or_replace_plan_tx(
-    tx: &Transaction<'_>,
+    tx: &rusqlite::Connection,
     plan: &StoredInvitePlan,
     insert_only: bool,
 ) -> StorageResult<()> {
@@ -714,7 +743,7 @@ fn insert_or_replace_plan_tx(
     Ok(())
 }
 
-fn prune_terminal_invite_plans_tx(tx: &Transaction<'_>) -> StorageResult<()> {
+fn prune_terminal_invite_plans_tx(tx: &rusqlite::Connection) -> StorageResult<()> {
     tx.execute_cached(
         "DELETE FROM app_invite_plans
          WHERE plan_id IN (
@@ -997,6 +1026,32 @@ mod tests {
         }
     }
 
+    /// mdk#4181: a chat's invite plans include those created before a `ReInit`
+    /// stitch, whichever hop of the chat the query names.
+    #[test]
+    fn invite_plans_for_a_stitched_chat_cover_every_hop() {
+        let account = SqliteAccountStorage::in_memory().unwrap();
+        let store = account.app_storage();
+        let (old, new) = ("a1".repeat(16), "b2".repeat(16));
+        store
+            .create_invite_plan(&sample_plan("before", &old, 1_000))
+            .unwrap();
+        account.stitch_reinit_chat_for_test(&old, &new);
+        store
+            .create_invite_plan(&sample_plan("after", &new, 2_000))
+            .unwrap();
+
+        for hop in [&old, &new] {
+            let ids = store
+                .list_invite_plans_for_group(hop)
+                .unwrap()
+                .into_iter()
+                .map(|plan| plan.plan_id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, ["before", "after"]);
+        }
+    }
+
     #[test]
     fn round_trips_plan_across_encrypted_reopen_and_canonicalizes_hex() {
         let dir = tempfile::tempdir().unwrap();
@@ -1159,5 +1214,9 @@ mod tests {
         store.save_invite_plan(&transitioned).unwrap();
         assert!(store.get_invite_plan("plan-active").unwrap().is_some());
         assert!(store.get_invite_plan("plan-in-flight").unwrap().is_none());
+
+        store.delete_invite_plan("plan-active").unwrap();
+        assert!(store.get_invite_plan("plan-active").unwrap().is_none());
+        assert!(store.list_active_invite_plans().unwrap().is_empty());
     }
 }

@@ -187,7 +187,6 @@ impl AppClient {
             frames_processed = frames_processed.saturating_add(1);
             progressed = true;
         }
-        inventory.flush(self);
         // The source returns this suffix behind independent ready groups;
         // its one-outstanding-batch rule still prevents same-group overtaking.
         self.recovery_owner.native_batch = None;
@@ -203,8 +202,12 @@ impl AppClient {
             let generation = observation.generation();
             drop(observation);
             if drained {
-                self.synchronize_native_replay().await?;
+                if let Err(error) = self.synchronize_native_replay().await {
+                    inventory.flush(self);
+                    return Err(error);
+                }
                 if !self.recovery_owner.native_replay_authorizes(generation) {
+                    inventory.flush(self);
                     return Ok((progressed, frames_processed));
                 }
                 // Native-owned live tails do not pass through the ordinary
@@ -213,22 +216,29 @@ impl AppClient {
                 // the existing large-promotion rule avoids per-message audit rows.
                 let previous = self.checkpointed_transport_timestamp;
                 let sealed = self.seal_transport_cursor();
-                if let Err(error) =
+                let saved = if inventory.is_empty() {
                     self.save_state_with_pending_local_group_deletion_frontier_clears()
-                {
-                    self.abandon_transport_cursor(sealed);
-                    return Err(error);
-                }
-                self.record_transport_cursor_advanced(
+                } else {
+                    self.with_app_storage_tx(|this| {
+                        inventory.flush(this);
+                        this.save_state_with_pending_local_group_deletion_frontier_clears()
+                    })
+                };
+                self.finish_transport_cursor(
+                    Some(sealed),
                     marmot_forensics::TransportCursorTrigger::LivePromotion,
-                    &sealed,
-                );
+                    saved,
+                )?;
                 if self.recovery_owner.native_cursor_target <= self.checkpointed_transport_timestamp
                 {
                     self.recovery_owner.native_cursor_target = None;
                 }
                 progressed |= self.checkpointed_transport_timestamp != previous;
+            } else {
+                inventory.flush(self);
             }
+        } else {
+            inventory.flush(self);
         }
         Ok((progressed, frames_processed))
     }
@@ -296,6 +306,11 @@ impl AppClient {
         let Some(delivery) = batch.delivery() else {
             return Ok((false, None));
         };
+        #[cfg(test)]
+        crate::runtime::account_worker::isolation_tests::native_delivery(
+            &self.state.label,
+            delivery,
+        );
         let timestamp = delivery.message.timestamp.0;
         let result = async {
             let started = PerformanceTimer::start();
@@ -328,21 +343,10 @@ impl AppClient {
                     .retained_spill
                     .remove(&delivery.message.id);
             }
-            Ok((
-                ingested,
-                matches!(
-                    settled,
-                    super::RecoveredDelivery::AlreadyHeld
-                        | super::RecoveredDelivery::Ingested {
-                            unpersisted: false,
-                            ..
-                        }
-                ),
-                inventory_record,
-            ))
+            Ok((settled, inventory_record))
         }
         .await;
-        let (ingested, durable, inventory_record) = match result {
+        let (settled, inventory_record) = match result {
             Ok(settled) => settled,
             Err(error) => {
                 // Explicit callers keep the failed frame pinned and observe
@@ -353,8 +357,15 @@ impl AppClient {
             }
         };
         batch.acknowledge().await;
-        if durable {
-            if !ingested {
+        let ingested = matches!(settled, super::RecoveredDelivery::Ingested { .. });
+        if !matches!(
+            settled,
+            super::RecoveredDelivery::Ingested {
+                unpersisted: true,
+                ..
+            }
+        ) {
+            if matches!(settled, super::RecoveredDelivery::AlreadyHeld) {
                 self.remember_transport_cursor(timestamp);
             }
             if !suppress_cursor_promotion {

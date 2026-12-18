@@ -23,6 +23,7 @@
 pub mod app_runtime;
 mod assertion_wait;
 mod audit_capture;
+pub mod blossom_server;
 pub mod bus;
 mod campaign_metrics;
 pub mod client;
@@ -69,11 +70,13 @@ mod topology;
 pub mod vector;
 
 pub use app_runtime::{
-    APP_RUNTIME_OBSERVATION_SCHEMA_VERSION, AppRuntimeApplicationProjectionV1, AppRuntimeHarness,
-    AppRuntimeLocalDiagnosticsV1, AppRuntimeObservationV1, AppRuntimeProbe,
+    APP_RUNTIME_OBSERVATION_SCHEMA_VERSION, AppParticipantSpec, AppRuntimeApplicationProjectionV1,
+    AppRuntimeHarness, AppRuntimeLocalDiagnosticsV1, AppRuntimeObservationV1, AppRuntimeProbe,
     AppRuntimeProtocolProjectionV1, ConcurrentMutation, ConcurrentMutationOutcome,
-    ConcurrentMutationReport, SupersededGroupChange,
+    ConcurrentMutationReport, SupersededGroupChange, assert_default_protocol_projection_pq,
+    expected_default_app_ciphersuite_id,
 };
+pub use blossom_server::{BlossomOpLog, LoopbackBlossomMetrics, LoopbackBlossomServer};
 pub use bus::{ClientId, DeliveryPolicy, TransportBus};
 pub use campaign_metrics::{
     CampaignHistogramBucketV1, CampaignHistogramV1, CampaignMeasurementsV1,
@@ -82,11 +85,12 @@ pub use campaign_metrics::{
 pub use cgka_engine::conformance_snapshot::{
     ConformanceAppComponent, ConformanceCanonicalStateSnapshot, ConformanceConstantSnapshot,
     ConformanceDisbandedGroupSnapshot, ConformanceGroupSnapshot, ConformanceLeafCapabilities,
-    ConformanceLeafSnapshot, ConformancePendingWorkSnapshot, ConformanceRequiredCapabilities,
+    ConformanceLeafSnapshot, ConformancePendingWorkSnapshot, ConformanceReInitOriginSnapshot,
+    ConformanceReinitializedGroupSnapshot, ConformanceRequiredCapabilities,
     ConformanceStructuralProgressSnapshot, conformance_constant_snapshot,
 };
 pub use cgka_engine::{canonicalization, convergence, openmls_projection};
-pub use client::{ClientBuilder, HarnessClient, HarnessStorageMode};
+pub use client::{ClientBuilder, HarnessClient, HarnessStorageMode, POST_QUANTUM_CIPHERSUITE};
 pub use cross_route_scenario::{
     CROSS_ROUTE_RESTART_PERMUTATIONS_V1, CrossRouteRestartPermutationV1,
     cross_route_app_runtime_recovery_exact_scenario,
@@ -131,17 +135,24 @@ pub use family::{
 };
 pub use large_group_family::{
     LARGE_GROUP_PRESSURE_FAMILY, LARGE_GROUP_PRESSURE_GENERATOR_VERSION,
-    LARGE_GROUP_PRESSURE_PROFILE_VERSION, generate_large_group_pressure_case,
-    generate_large_group_pressure_family,
+    LARGE_GROUP_PRESSURE_PROFILE_VERSION, PQ_LARGE_GROUP_PRESSURE_FAMILY,
+    PQ_LARGE_GROUP_PRESSURE_GENERATOR_VERSION, generate_large_group_pressure_case,
+    generate_large_group_pressure_family, generate_pq_large_group_pressure_case,
+    generate_pq_large_group_pressure_family,
 };
 pub use membership_reentry_family::{
     MEMBERSHIP_REENTRY_FAMILY, MEMBERSHIP_REENTRY_GENERATOR_VERSION,
     generate_membership_reentry_case, generate_membership_reentry_family,
 };
+pub use node_protocol::{
+    DeviceLinkPromptV1, DeviceLinkSnapshotV1, LinkedDeviceV1, UnrecognizedSignInV1,
+};
 pub use offline_catchup_family::{
     OFFLINE_CATCHUP_PRESSURE_FAMILY, OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION,
-    OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION, generate_offline_catchup_pressure_case,
-    generate_offline_catchup_pressure_family,
+    OFFLINE_CATCHUP_PRESSURE_PROFILE_VERSION, PQ_OFFLINE_CATCHUP_PRESSURE_FAMILY,
+    PQ_OFFLINE_CATCHUP_PRESSURE_GENERATOR_VERSION, generate_offline_catchup_pressure_case,
+    generate_offline_catchup_pressure_family, generate_pq_offline_catchup_pressure_case,
+    generate_pq_offline_catchup_pressure_family,
 };
 pub use oracle::{
     BehaviorEvidenceSummary, CoverageMatrixEntry, OracleBehavior, OracleCoverageWarning,
@@ -223,11 +234,13 @@ pub use stateful_generator::{
 };
 pub use subject::{
     ConvergenceFaultSubject, ConvergenceSubject, EngineHarnessSubject, SubjectCapability,
-    SubjectCreateGroup, SubjectDescriptor, SubjectError, SubjectFailureCategory,
+    SubjectCompleteReinit, SubjectConfigureClientCapabilities, SubjectCreateGroup,
+    SubjectDescriptor, SubjectError, SubjectExchangeReinitOffers, SubjectFailureCategory,
     SubjectInviteMembers, SubjectOutboundArtifact, SubjectOutboundKind, SubjectOutboundOutcome,
-    SubjectRemoveMembers, SubjectRemoveOwnAccountDevices, SubjectRequireAccountDevices,
-    SubjectSelfUpdate, SubjectSendApplication, SubjectUpdateAdminPolicy, SubjectUpdateGroupData,
-    engine_harness_feature_registry, required_capabilities,
+    SubjectPrepareReinitCommit, SubjectRemoveMembers, SubjectRemoveOwnAccountDevices,
+    SubjectRequireAccountDevices, SubjectSelfUpdate, SubjectSendApplication,
+    SubjectUpdateAdminPolicy, SubjectUpdateGroupData, engine_harness_feature_registry,
+    required_capabilities,
 };
 pub use topology::{
     ScenarioAccountV2, ScenarioDeviceV2, ScenarioGroupV2, ScenarioProcessV2, ScenarioRelayV2,
@@ -237,8 +250,8 @@ pub use vector::{
     AppInvalidationObservation, ApplicationProfileContract, ClientEventCounts, ClientObservation,
     ConvergenceDecisionObservation, EpochChangeObservation, ExpectationFailure,
     PendingResolutionObservation, ScenarioAdminPolicyObservation, ScenarioErrorObservation,
-    ScenarioTrace, TraceExpectation, VectorFixture, VectorMismatch, compare_trace_expectations,
-    observe_client, observe_client_exact,
+    ScenarioGroupCiphersuiteObservation, ScenarioTrace, TraceExpectation, VectorFixture,
+    VectorMismatch, compare_trace_expectations, observe_client, observe_client_exact,
 };
 
 pub use stateful_generator::{PUBLIC_APP_LARGE_GROUP_FAMILY, generate_public_app_large_group_case};
@@ -249,6 +262,9 @@ pub use stateful_generator::{PUBLIC_APP_LARGE_GROUP_FAMILY, generate_public_app_
 #[cfg(test)]
 extern crate self as cgka_conformance_simulator;
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the binary's `main` and helpers are unused when it is compiled as a test module"
+)]
 #[path = "bin/cgka-conformance-campaign.rs"]
 mod campaign_bin;

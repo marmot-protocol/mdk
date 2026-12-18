@@ -28,3 +28,6 @@ workspace-hack.workspace = true
 # Pins ephemeral keys and session ids for dependents' tests. Release builds
 # never enable it.
 test-support = []
+
+[lints]
+workspace = true

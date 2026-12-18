@@ -7,7 +7,7 @@ publish.workspace = true
 description = "OpenMLS-backed CGKA engine implementation."
 
 [features]
-default = []
+default = ["pq-ciphersuites-experimental"]
 # Explicit escape hatch for engine/session integration tests that need custom
 # settlement or rewind policies. Production/app consumers must not enable it.
 test-policy-overrides = []
@@ -18,10 +18,12 @@ test-crash-hooks = []
 # public protocol state, never raw exporter material, and must not be enabled by
 # production/app consumers.
 test-conformance-snapshot = []
-# Opt-in experimental post-quantum MLS ciphersuites (marmot-protocol/mdk#3974, #3973 Option A).
-# Uses draft-ietf-mls-pq-ciphersuites-08 codepoints (0x0020/0x0021/0x0022); off by
-# default so production, WASM, and Android builds stay strictly on 0x0001 until
-# #3973 lifts the production rollout gate.
+# The post-quantum MLS ciphersuite 0x0020 (X-Wing + ML-DSA-44, draft-ietf-mls-pq-ciphersuites-08
+# codepoints; marmot-protocol/mdk#3974, #3973 Option A). On by default since #3973, so every
+# build that depends on this crate (bindings, CLI, WASM) operates and publishes it next
+# to 0x0001. `default-features = false` builds a classical-only engine, which no shipped artifact
+# uses; it treats a sibling's 0x0020 KeyPackage slot as retired. The marmot-session, marmot-app
+# and simulator features of the same name are backwards-compatible forwarding no-ops.
 pq-ciphersuites-experimental = [
   "openmls/draft-ietf-mls-pq-ciphersuites",
   "openmls_rust_crypto/draft-ietf-mls-pq-ciphersuites",
@@ -30,6 +32,9 @@ pq-ciphersuites-experimental = [
 
 [dependencies]
 cgka-traits.workspace = true
+hpke-rs.workspace = true
+hpke-rs-crypto.workspace = true
+hpke-rs-rust-crypto.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true
@@ -39,12 +44,18 @@ thiserror.workspace = true
 tracing.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
+rmp-serde = "1.3.1"
 hex.workspace = true
+base64.workspace = true
 marmot-forensics.workspace = true
 nostr.workspace = true
 sha2.workspace = true
 web-time.workspace = true
 chacha20poly1305.workspace = true
+ml-dsa.workspace = true
+ed25519-dalek.workspace = true
+p256.workspace = true
+p384.workspace = true
 zeroize.workspace = true
 # Pure-Rust secp256k1 used only to validate that a Marmot credential identity
 # is a well-formed BIP-340 x-only public key (foundation/identity.md) via the
@@ -76,3 +87,6 @@ workspace-hack.workspace = true
 [[bench]]
 name = "group_lifecycle"
 harness = false
+
+[lints]
+workspace = true

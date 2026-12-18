@@ -32,6 +32,12 @@ pub const SCENARIO_IR_V3_ONLY_STEP_KINDS: &[&str] = &[
     "require_account_devices",
     "expect_require_account_devices_error",
     "remove_own_account_devices",
+    "expect_invite_members_error",
+    "configure_client_capabilities",
+    "exchange_reinit_offers",
+    "prepare_reinit_commit",
+    "complete_reinit",
+    "observe_group_ciphersuite",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +223,7 @@ fn is_group_scoped(step: &ScenarioStep) -> bool {
         step,
         ScenarioStep::CreateGroup { .. }
             | ScenarioStep::InviteMembers { .. }
+            | ScenarioStep::ExpectInviteMembersError { .. }
             | ScenarioStep::RemoveMembers { .. }
             | ScenarioStep::SelfUpdate { .. }
             | ScenarioStep::UpdateGroupData { .. }
@@ -228,10 +235,14 @@ fn is_group_scoped(step: &ScenarioStep) -> bool {
             | ScenarioStep::RequireAccountDevices { .. }
             | ScenarioStep::ExpectRequireAccountDevicesError { .. }
             | ScenarioStep::RemoveOwnAccountDevices { .. }
+            | ScenarioStep::ExchangeReinitOffers { .. }
+            | ScenarioStep::PrepareReinitCommit { .. }
+            | ScenarioStep::CompleteReinit { .. }
             | ScenarioStep::SendAppMessage { .. }
             | ScenarioStep::Leave { .. }
             | ScenarioStep::ProbeBidirectionalDecryptability { .. }
             | ScenarioStep::ObserveAdminPolicy { .. }
+            | ScenarioStep::ObserveGroupCiphersuite { .. }
             | ScenarioStep::Observe { .. }
             | ScenarioStep::ObserveExact { .. }
             | ScenarioStep::ClearEvents { .. }
@@ -343,9 +354,12 @@ fn validate_step(
         }
         ScenarioStep::InviteMembers {
             inviter, invitees, ..
+        }
+        | ScenarioStep::ExpectInviteMembersError {
+            inviter, invitees, ..
         } => {
-            validate_client(step_index, inviter, clients, "member invitation")?;
-            validate_clients(step_index, invitees, clients, "member invitation")?;
+            validate_client(step_index, inviter, clients, step.kind())?;
+            validate_clients(step_index, invitees, clients, step.kind())?;
         }
         ScenarioStep::RemoveMembers {
             remover, members, ..
@@ -384,12 +398,28 @@ fn validate_step(
         | ScenarioStep::ExpectTickError { client, .. }
         | ScenarioStep::Leave { client }
         | ScenarioStep::SetAccountDevicesSupport { client, .. }
+        | ScenarioStep::ConfigureClientCapabilities { client, .. }
         | ScenarioStep::RequireAccountDevices { client, .. }
         | ScenarioStep::ExpectRequireAccountDevicesError { client, .. }
         | ScenarioStep::RestartClient { client }
         | ScenarioStep::SetClientOffline { client }
         | ScenarioStep::ReconnectClient { client } => {
             validate_client(step_index, client, clients, step.kind())?;
+        }
+        ScenarioStep::ExchangeReinitOffers {
+            requester, peers, ..
+        } => {
+            validate_client(step_index, requester, clients, step.kind())?;
+            validate_clients(step_index, peers, clients, step.kind())?;
+        }
+        ScenarioStep::PrepareReinitCommit { initiator, .. } => {
+            validate_client(step_index, initiator, clients, step.kind())?;
+        }
+        ScenarioStep::CompleteReinit {
+            initiator, peers, ..
+        } => {
+            validate_client(step_index, initiator, clients, step.kind())?;
+            validate_clients(step_index, peers, clients, step.kind())?;
         }
         ScenarioStep::UpdateAdminPolicy { client, admins, .. }
         | ScenarioStep::ExpectUpdateAdminPolicyError { client, admins, .. } => {
@@ -407,6 +437,7 @@ fn validate_step(
         | ScenarioStep::ObserveExact { clients: labels }
         | ScenarioStep::ProbeBidirectionalDecryptability { clients: labels }
         | ScenarioStep::ObserveAdminPolicy { clients: labels }
+        | ScenarioStep::ObserveGroupCiphersuite { clients: labels }
         | ScenarioStep::ClearEvents { clients: labels } => {
             validate_clients(step_index, labels, clients, step.kind())?;
         }

@@ -410,3 +410,136 @@ fn failed_compaction_preserves_full_auto_vacuum_mode_under_write_contention() {
             .incremental
     );
 }
+
+/// After a write burst pushes `session.sqlite-wal` past `journal_size_limit`
+/// (4 MiB), a pinned reader blocks reclamation without causing errors or stalls,
+/// and once the reader finishes, subsequent WAL-reset commits shrink the live
+/// `-wal` back to the 4 MiB cap without closing the database (mdk#4414).
+#[test]
+fn wal_journal_size_limit_trims_after_burst_and_respects_pinned_reader() {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let fixture = Fixture::new();
+    let path = fixture.dir.path().join("session.sqlite");
+    let wal_len = || {
+        std::fs::symlink_metadata(fixture.dir.path().join("session.sqlite-wal"))
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    };
+
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    crate::open_hardened_sqlcipher(&reader, &key(), crate::SqlCipherHardening::cipher_only())
+        .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM compaction_marker", [], |r| r.get(0))
+        .unwrap();
+
+    // ~6 MiB burst while a reader pins an older snapshot.
+    {
+        let conn = fixture.store.lock().unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO compaction_filler(body) SELECT randomblob(?2) FROM n",
+            rusqlite::params![1_600_i64, FILLER_BYTES],
+        )
+        .unwrap();
+    }
+    let burst_len = wal_len();
+    assert!(
+        burst_len > LIMIT,
+        "burst should exceed 4 MiB cap (got {burst_len})"
+    );
+
+    // Follow-up write while pinned must succeed without erroring, and cannot
+    // reclaim past the pinned snapshot.
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO compaction_marker VALUES('pinned')", [])
+        .unwrap();
+    assert!(wal_len() > LIMIT, "WAL stays pinned while reader is open");
+
+    reader.execute_batch("COMMIT").unwrap();
+
+    // First write completes the PASSIVE autocheckpoint; second restarts the WAL
+    // at frame 0 and triggers SQLite's `journal_size_limit` truncation on commit.
+    for tag in ["after-1", "after-2"] {
+        fixture
+            .store
+            .lock()
+            .unwrap()
+            .execute("INSERT INTO compaction_marker VALUES(?1)", [tag])
+            .unwrap();
+    }
+    let trimmed_len = wal_len();
+    assert!(
+        trimmed_len <= LIMIT,
+        "live WAL should shrink to <= {LIMIT} bytes after reader releases (got {trimmed_len}, burst was {burst_len})"
+    );
+}
+
+/// `truncate_wal_if_oversized` leaves in-memory and small (<= 4 MiB) WALs alone,
+/// truncates an unpinned idle burst (> 4 MiB) to zero, and defers without
+/// blocking or erroring when a reader pins the burst (mdk#4414).
+#[test]
+fn truncate_wal_if_oversized_skips_small_wal_and_truncates_idle_burst() {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let memory = SqliteAccountStorage::in_memory().unwrap();
+    assert!(memory.app_storage().truncate_wal_if_oversized().unwrap());
+    assert!(!memory.app_storage().wal_truncate_pending());
+
+    let fixture = Fixture::new();
+    let app = fixture.store.app_storage();
+    let path = fixture.dir.path().join("session.sqlite");
+    let wal_len = || {
+        std::fs::symlink_metadata(fixture.dir.path().join("session.sqlite-wal"))
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    };
+    assert!(app.truncate_wal().unwrap());
+    assert_eq!(wal_len(), 0);
+
+    // Small write (<= 4 MiB): skipped, no checkpoint or pending flag.
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO compaction_marker VALUES('small')", [])
+        .unwrap();
+    let small_len = wal_len();
+    assert!(small_len > 0 && small_len <= LIMIT);
+    assert!(app.truncate_wal_if_oversized().unwrap());
+    assert_eq!(wal_len(), small_len, "small WAL must not be truncated");
+    assert!(!app.wal_truncate_pending());
+
+    // Oversized burst (> 4 MiB) while a reader pins the snapshot: deferred
+    // immediately without error, and marks `wal_truncate_pending`.
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    crate::open_hardened_sqlcipher(&reader, &key(), crate::SqlCipherHardening::cipher_only())
+        .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM compaction_marker", [], |r| r.get(0))
+        .unwrap();
+    fixture
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO compaction_filler(body) SELECT randomblob(?2) FROM n",
+            rusqlite::params![1_600_i64, FILLER_BYTES],
+        )
+        .unwrap();
+    assert!(wal_len() > LIMIT);
+    assert!(!app.truncate_wal_if_oversized().unwrap());
+    assert!(app.wal_truncate_pending());
+    assert!(wal_len() > LIMIT);
+
+    // Once the reader finishes, an idle truncate shrinks the WAL to zero.
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(app.truncate_wal_if_oversized().unwrap());
+    assert!(!app.wal_truncate_pending());
+    assert_eq!(wal_len(), 0);
+}

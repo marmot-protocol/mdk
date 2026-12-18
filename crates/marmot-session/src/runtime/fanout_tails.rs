@@ -528,9 +528,10 @@ where
         let refusal = commit_refusal_of(fanout);
         let intent_retired = self.retire_drained_queued_intent(fanout);
         if intent_retired
-            && fanout_outcome.fanout_complete
-            && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
-            && !(fanout_outcome.accepted_targets > 0 && fanout.application_message().is_some())
+            && matches!(
+                fanout_retirement(fanout, fanout_outcome),
+                FanoutRetirement::Retire
+            )
         {
             self.session
                 .retire_outbound_fanout(fanout, refusal.as_ref())?;

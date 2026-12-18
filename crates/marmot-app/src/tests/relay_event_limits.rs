@@ -20,6 +20,10 @@ fn app_with_config_and_event_limits(
     config: MarmotAppConfig,
 ) -> MarmotApp {
     let deployment = MarmotDeployment {
+        // Clearing media endpoints keeps > 64 KiB founding creates inline and
+        // offline for the fixture boundary checks instead of uploading
+        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
+        new_group_media_endpoints: Vec::new(),
         relay_event_limits: limits
             .iter()
             .map(|(relay, max_event_bytes)| RelayEventLimit {
@@ -130,7 +134,7 @@ async fn a_create_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
             error,
             AppError::EventTooLarge {
                 artifact: OversizedArtifact::Welcome,
-                size_class: EventSizeClass::Under64Kib,
+                ..
             }
         ),
         "{error:?}"
@@ -229,7 +233,7 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
             error,
             AppError::EventTooLarge {
                 artifact: OversizedArtifact::Welcome,
-                size_class: EventSizeClass::Under64Kib,
+                ..
             }
         ),
         "{error:?}"
@@ -271,7 +275,12 @@ async fn an_invite_whose_welcome_fits_no_inbox_relay_is_refused_unsent() {
     );
     let withdrawn = &welcome_rows[2]["event"];
     assert_eq!(withdrawn["reason"], "welcome_too_large");
-    assert_eq!(withdrawn["oversized_size_class"], "under_64_kib");
+    // The class is the measured Welcome's, which the founding suite sizes.
+    assert_eq!(
+        withdrawn["oversized_size_class"],
+        welcome_rows[1]["event"]["event_size_class"]
+    );
+    assert!(withdrawn["oversized_size_class"].is_string());
     assert!(
         welcome_rows
             .iter()
@@ -383,12 +392,14 @@ fn remember_member_inbox_at(app: &MarmotApp, account_id_hex: &str, relay: &str, 
 /// after `sent_before` of the relay's attempted events. Every invitee's
 /// wrap has the same size; the first is opened with its recipient's keys.
 fn founding_welcome_size(
+    app: &MarmotApp,
     relay: &ScriptedPushRelayClient,
     sent_before: usize,
     members: usize,
-    keys: &std::collections::HashMap<String, nostr::prelude::Keys>,
+    keys: &std::collections::HashMap<String, (String, nostr::prelude::Keys)>,
 ) -> FoundingWelcomeSize {
     use base64::Engine as _;
+    use cgka_traits::peeler::InboxSealer as _;
 
     let wraps: Vec<_> = relay.attempted_events()[sent_before..]
         .iter()
@@ -401,7 +412,7 @@ fn founding_welcome_size(
         .map(|wrap| serde_json::to_vec(wrap).unwrap().len())
         .collect();
     assert_eq!(wrap_sizes.len(), 1, "every invitee's wrap is the same size");
-    let recipient = &keys[wraps[0].single_tag_value("p").unwrap()];
+    let (recipient_label, recipient) = &keys[wraps[0].single_tag_value("p").unwrap()];
     let wrap = wraps[0].to_verified_nostr_event().unwrap();
     let seal_json =
         nostr::nips::nip44::decrypt(recipient.secret_key(), &wrap.pubkey, &wrap.content).unwrap();
@@ -413,14 +424,35 @@ fn founding_welcome_size(
     )
     .unwrap();
     let rumor: NostrTransportEvent = serde_json::from_str(&rumor_json).unwrap();
-    assert_eq!(rumor.kind, 444);
+    assert_eq!(
+        rumor.kind,
+        u64::from(transport_nostr_peeler::KIND_MARMOT_PQ_WELCOME_RUMOR)
+    );
+    assert!(rumor.tags.is_empty());
+    let envelope = base64::engine::general_purpose::STANDARD
+        .decode(&rumor.content)
+        .unwrap();
+    assert!(!envelope.is_empty());
+    let sealer = transport_nostr_peeler::NostrInboxSealer::new(
+        Arc::new(recipient.clone()),
+        Arc::new(cgka_traits::SystemWallClock),
+    )
+    .with_welcome_wrap_key_source(Arc::new(app.account_storage(recipient_label).unwrap()));
+    let peeled = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current()
+            .block_on(sealer.unseal(&wraps[0].to_transport_message().unwrap()))
+    })
+    .unwrap();
+    let cgka_traits::ingest::PeeledContent::Welcome {
+        bytes: mls_welcome, ..
+    } = peeled.content
+    else {
+        panic!("expected peeled Welcome");
+    };
     let gift_wrap_json_bytes = wrap_sizes.into_iter().next().unwrap();
     FoundingWelcomeSize {
         members,
-        mls_welcome_bytes: base64::engine::general_purpose::STANDARD
-            .decode(&rumor.content)
-            .unwrap()
-            .len(),
+        mls_welcome_bytes: mls_welcome.len(),
         rumor_json_bytes: rumor_json.len(),
         seal_json_bytes: seal_json.len(),
         gift_wrap_json_bytes,
@@ -471,7 +503,13 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
         &dir,
         relay.clone(),
         &[(SMALL, SMALL_LIMIT), (LARGE, 2 * 1024 * 1024)],
-        MarmotAppConfig::white_noise().with_device_groups(device_groups),
+        // Classical founding, as with older peers or a device held off
+        // post-quantum (#4236): a two-member `0x0020` Welcome already passes
+        // 64 KiB, so no post-quantum roster fits inline; `pq_wire_sizes` owns
+        // those sizes (mdk#4238).
+        MarmotAppConfig::white_noise()
+            .with_device_groups(device_groups)
+            .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID]),
     );
     let mut keys = std::collections::HashMap::new();
     let mut invitees = Vec::new();
@@ -481,7 +519,10 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
         let account = home
             .import_account(&label, &member_keys.secret_key().to_secret_hex())
             .unwrap();
-        keys.insert(member_keys.public_key().to_hex(), member_keys);
+        keys.insert(
+            member_keys.public_key().to_hex(),
+            (label.clone(), member_keys),
+        );
         remember_member_inbox_at(&app, &account.account_id_hex, LARGE, 1);
         app.client(&label)
             .await
@@ -504,7 +545,13 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
             .unwrap()
             .operation
             .expect("eligible fixture members");
-        measured.push(founding_welcome_size(&relay, sent_before, members, &keys));
+        measured.push(founding_welcome_size(
+            &app,
+            &relay,
+            sent_before,
+            members,
+            &keys,
+        ));
     }
     let too_large_wrap = measured[1].gift_wrap_json_bytes;
 
@@ -563,7 +610,13 @@ async fn a_bulk_create_fits_a_known_limit_up_to_the_fixture_boundary(device_grou
             .all(|endpoints| endpoints == &[TransportEndpoint(SMALL.into())]),
         "{welcome_routes:?}"
     );
-    measured.push(founding_welcome_size(&relay, sent_before, fits, &keys));
+    measured.push(founding_welcome_size(
+        &app,
+        &relay,
+        sent_before,
+        fits,
+        &keys,
+    ));
 
     measured.sort_by_key(|row| row.members);
     assert!(measured[1].gift_wrap_json_bytes as u64 <= SMALL_LIMIT);
@@ -591,6 +644,10 @@ fn queueing_app_with_event_limits(
     quiescence_ms: u64,
 ) -> MarmotApp {
     let deployment = MarmotDeployment {
+        // Clearing media endpoints keeps > 64 KiB founding creates inline and
+        // offline for the fixture boundary checks instead of uploading
+        // ratchet-tree blobs to White Noise's live Blossom servers (#3516).
+        new_group_media_endpoints: Vec::new(),
         relay_event_limits: limits
             .iter()
             .map(|(relay, max_event_bytes)| RelayEventLimit {
@@ -662,17 +719,48 @@ fn queued_refusals(events: &[GroupEvent]) -> Vec<GroupEvent> {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_commit_too_large_for_every_group_relay_is_retired() {
+    use super::push_token_reshare::Device;
     const QUIESCENCE_MS: u64 = 2_000;
+    const GROUP_RELAY: &str = "wss://group.example";
+    // Only Alice knows the group relay's 5,000-byte limit. KeyPackages (about
+    // 8 KB with the `0x8011` proof) go to the uncapped default relay, and Bob,
+    // on his own app, sends his self-update (about 6.5 KB, its leaf carrying
+    // the proof) to the group relay unchecked. Alice's 4,096-byte description
+    // makes her profile commit about 6 KB.
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = queueing_app_with_event_limits(
-        &dir,
-        relay.clone(),
-        &[("wss://relay.example", 5_000)],
-        QUIESCENCE_MS,
-    );
-    let (mut alice, _bob, group) = chat_with_an_open_settlement_window(&home, &app, &relay).await;
+    let app =
+        queueing_app_with_event_limits(&dir, relay.clone(), &[(GROUP_RELAY, 5_000)], QUIESCENCE_MS);
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob_home = AccountHome::open(bob_dir.path());
+    let bob_app = queueing_app_with_event_limits(&bob_dir, relay.clone(), &[], QUIESCENCE_MS);
+    let mut alice = Device::create(&home, &app, "alice").await;
+    let mut bob = Device::create(&bob_home, &bob_app, "bob").await;
+    remember_member_inbox_at(&app, &bob.account_id_hex, "wss://inbox.example", 2);
+    let group = alice
+        .client
+        .create_group_with_options(
+            "queued",
+            &[&bob.account_id_hex],
+            AppCreateGroupOptions {
+                relays: Some(vec![GROUP_RELAY.to_owned()]),
+                ..AppCreateGroupOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    bob.join(&relay, &group).await;
+    bob.client
+        .runtime
+        .send(cgka_traits::engine::SendIntent::SelfUpdate {
+            group_id: group.clone(),
+        })
+        .await
+        .unwrap();
+    alice.receive(&relay).await;
     alice
         .client
         .update_group_profile(&group, None, Some(&"d".repeat(4_096)))
@@ -743,7 +831,9 @@ async fn a_queued_commit_too_large_for_every_group_relay_is_retired() {
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
-    const QUIESCENCE_MS: u64 = 2_000;
+    // Long enough to stay open across Alice receiving Bob's update and
+    // inviting Carol, which are slow post-quantum work on a loaded runner.
+    const QUIESCENCE_MS: u64 = 6_000;
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
     let relay = Arc::new(ScriptedPushRelayClient::default());
@@ -776,21 +866,31 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
     let sent_before = relay.attempted_events().len();
 
     tokio::time::sleep(Duration::from_millis(QUIESCENCE_MS + 200)).await;
-    let effects = alice
-        .client
-        .runtime
-        .advance_convergence(&group)
-        .await
-        .unwrap();
-
-    assert!(
-        !alice
-            .client
-            .runtime
-            .has_queued_outbound_intents(&group)
-            .unwrap()
-    );
-    let refusals = queued_refusals(&effects.events);
+    // A pass drains the queued invite once the window has closed.
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let effects = alice
+                .client
+                .runtime
+                .advance_convergence(&group)
+                .await
+                .unwrap();
+            events.extend(effects.events);
+            if !alice
+                .client
+                .runtime
+                .has_queued_outbound_intents(&group)
+                .unwrap()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queued invite drains once the settlement window closes");
+    let refusals = queued_refusals(&events);
     assert!(
         matches!(
             refusals.as_slice(),
@@ -798,7 +898,6 @@ async fn a_queued_invite_whose_welcome_fits_no_inbox_relay_is_retired_unsent() {
                 intent_kind,
                 reason,
                 artifact: Some(OversizedArtifact::Welcome),
-                size_class: Some(EventSizeClass::Under64Kib),
                 ..
             }] if intent_kind == "invite" && reason == "event_too_large"
         ),
@@ -1008,7 +1107,7 @@ async fn a_block_list_refused_for_size_fails_as_too_large() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sticker_list_refused_for_size_stays_owed_and_sync_reports_it() {
     // Sticker reads go to a real relay; publishes go to the scripted one.
-    let reads = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let reads = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let url = reads.url().await.to_string();
     let pack = format!("30031:{}:pack", Keys::generate().public_key().to_hex());
     for refusal in SizeRefusal::BOTH {

@@ -1,5 +1,5 @@
 //! C records for combined consent and finite product observations.
-use crate::macros::{c_enum, c_mirror};
+use crate::macros::{CEnum, c_enum, c_mirror};
 use crate::{
     MarmotStatus,
     memory::{c_bool, optional_str, required_str, str_array},

@@ -40,12 +40,14 @@ marmot-session.workspace = true
 cgka-traits.workspace = true
 chacha20poly1305.workspace = true
 bytes.workspace = true
+crc32fast.workspace = true
 fs-private.workspace = true
 futures.workspace = true
 hex.workspace = true
 hkdf.workspace = true
-image.workspace = true
-jsonschema.workspace = true
+hpke-rs.workspace = true
+hpke-rs-crypto.workspace = true
+hpke-rs-rust-crypto.workspace = true
 marmot-account.workspace = true
 marmot-forensics.workspace = true
 marmot-markdown.workspace = true
@@ -80,6 +82,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+jsonschema.workspace = true
 # Production code names no engine item; tests reach into the engine directly.
 cgka-engine.workspace = true
 transport-nostr = { workspace = true, features = ["test-support"] }
@@ -96,7 +99,7 @@ marmot-forensics.workspace = true
 # Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
 # and `app-performance-telemetry`; this enables the matching observability side.
 marmot-observability = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
-nostr-relay-builder.workspace = true
+nostr-memory.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true
@@ -117,3 +120,6 @@ required-features = ["media-benchmarks"]
 name = "android_media_download"
 harness = false
 required-features = ["media-benchmarks"]
+
+[lints]
+workspace = true

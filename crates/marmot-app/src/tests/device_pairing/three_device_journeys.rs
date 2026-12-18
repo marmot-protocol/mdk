@@ -116,7 +116,7 @@ fn assert_messages(client: &AppClient, chat: &GroupId, expected: &[(String, &str
 #[test]
 fn three_linked_devices_converge_after_competing_edits_and_a_durable_reopen() {
     run_composed_app_runtime_test("three-linked-devices-reopen", || async {
-        let (relay, [mut phone, mut tablet, mut laptop]) = alice_devices::<3>().await;
+        let (relay, [mut phone, mut tablet, mut laptop]) = alice_devices_sharing_key::<3>().await;
         let group = link(&relay, &mut phone, &mut tablet, "Tablet").await;
         assert_eq!(link(&relay, &mut phone, &mut laptop, "Laptop").await, group);
         settle(
@@ -141,7 +141,25 @@ fn three_linked_devices_converge_after_competing_edits_and_a_durable_reopen() {
         AccountHome::open(bob_dir.path())
             .create_account("bob")
             .unwrap();
-        let bob_app = crate::tests::canonical_membership::app_at(&bob_dir, relay.clone());
+        // The relay's limit is known, as the operated relays' is: four
+        // post-quantum leaves take an inline Welcome past the floor a relay of
+        // unknown limit gets, and this test has no blob server for a
+        // referenced tree.
+        let bob_app = MarmotApp::with_relay_and_config(
+            bob_dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig::white_noise()
+                .with_deployment(crate::MarmotDeployment {
+                    relay_event_limits: vec![crate::RelayEventLimit {
+                        relay: "wss://relay.example".into(),
+                        max_event_bytes: 2 * 1024 * 1024,
+                    }],
+                    ..crate::MarmotDeployment::white_noise()
+                })
+                .with_dev_settlement_quiescence_ms(0)
+                .with_dev_scheduled_convergence_delay_ms(0),
+        )
+        .with_test_relay_client(relay.clone());
         remember_test_member_inbox(&bob_app, &alice, "wss://relay.example");
         let mut bob = bob_app.client("bob").await.unwrap();
         let mut bob_cursor = 0;

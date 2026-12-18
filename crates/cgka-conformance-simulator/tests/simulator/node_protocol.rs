@@ -7,7 +7,7 @@ use cgka_conformance_simulator::node_protocol::{
     MAX_NODE_JSONL_BYTES, NODE_OBSERVATION_SCHEMA_VERSION, NodeCommandV1, NodeRequestV1,
     NodeResponseBodyV1, NodeResponseV1, NodeServer, run_node_jsonl,
 };
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::MockRelay;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// About five seconds of 100 ms observations.
@@ -31,6 +31,9 @@ async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
             participant: "alice".into(),
             root: root.path().to_path_buf(),
             relay_urls: vec![relay_url],
+            blossom_endpoints: Vec::new(),
+            relay_max_event_bytes: None,
+            import_nsec: None,
         },
     )
     .await
@@ -147,6 +150,7 @@ async fn node_wraps_one_runtime_and_defines_observable_quiescence() {
     );
     assert!(second.progress.stable_checkpoint_observations >= 2);
     assert_eq!(second.protocol.member_identities, vec!["alice"]);
+    cgka_conformance_simulator::assert_default_protocol_projection_pq(&second.protocol);
 
     server.shutdown().await;
 }
@@ -206,4 +210,140 @@ async fn oversized_jsonl_frame_is_discarded_as_one_request() {
     assert!(responses.next_line().await.unwrap().is_none());
     writer.await.unwrap();
     server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_protocol_supports_shared_account_devices_and_canonical_labels() {
+    use nostr::prelude::{Keys, ToBech32 as _};
+
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let shared_nsec = Keys::generate().secret_key().to_bech32().unwrap();
+    let phone_root = tempfile::tempdir().unwrap();
+    let laptop_root = tempfile::tempdir().unwrap();
+    let mut phone = NodeServer::new();
+    let mut laptop = NodeServer::new();
+
+    let phone_account = match request(
+        &mut phone,
+        "init-phone",
+        NodeCommandV1::Initialize {
+            participant: "alice:phone".into(),
+            root: phone_root.path().to_path_buf(),
+            relay_urls: vec![relay_url.clone()],
+            blossom_endpoints: Vec::new(),
+            relay_max_event_bytes: None,
+            import_nsec: Some(shared_nsec.clone()),
+        },
+    )
+    .await
+    {
+        NodeResponseBodyV1::Initialized { account_id } => account_id,
+        other => panic!("unexpected phone init: {other:?}"),
+    };
+    let laptop_account = match request(
+        &mut laptop,
+        "init-laptop",
+        NodeCommandV1::Initialize {
+            participant: "alice:laptop".into(),
+            root: laptop_root.path().to_path_buf(),
+            relay_urls: vec![relay_url],
+            blossom_endpoints: Vec::new(),
+            relay_max_event_bytes: None,
+            import_nsec: Some(shared_nsec),
+        },
+    )
+    .await
+    {
+        NodeResponseBodyV1::Initialized { account_id } => account_id,
+        other => panic!("unexpected laptop init: {other:?}"),
+    };
+    assert_eq!(phone_account, laptop_account);
+
+    // ConfigurePeers must accept multiple participant labels sharing an account.
+    let peers = BTreeMap::from([
+        ("alice:phone".into(), phone_account.clone()),
+        ("alice:laptop".into(), laptop_account.clone()),
+    ]);
+    assert!(matches!(
+        request(
+            &mut phone,
+            "peers-phone",
+            NodeCommandV1::ConfigurePeers {
+                accounts_by_participant: peers.clone(),
+            },
+        )
+        .await,
+        NodeResponseBodyV1::Ack { .. }
+    ));
+    assert!(matches!(
+        request(
+            &mut laptop,
+            "peers-laptop",
+            NodeCommandV1::ConfigurePeers {
+                accounts_by_participant: peers,
+            },
+        )
+        .await,
+        NodeResponseBodyV1::Ack { .. }
+    ));
+
+    // DeviceSecurityStatus works over the JSONL node protocol.
+    let status = match request(
+        &mut phone,
+        "sec-phone",
+        NodeCommandV1::DeviceSecurityStatus {
+            action_id: "sec".into(),
+        },
+    )
+    .await
+    {
+        NodeResponseBodyV1::DeviceSecurityStatus { status, .. } => status,
+        other => panic!("unexpected security status response: {other:?}"),
+    };
+    assert!(status.account_pq_key_hash_hex.is_some());
+
+    // Create a group and verify canonical multi-device account label in observe_node.
+    assert!(matches!(
+        request(
+            &mut phone,
+            "create",
+            NodeCommandV1::CreateGroup {
+                action_id: "create".into(),
+                group: "main".into(),
+                name: "shared account group".into(),
+                member_accounts: Vec::new(),
+                initial_admin_accounts: vec![phone_account],
+            },
+        )
+        .await,
+        NodeResponseBodyV1::Ack {
+            group_id_hex: Some(_),
+            ..
+        }
+    ));
+    let obs = match request(
+        &mut phone,
+        "observe",
+        NodeCommandV1::Observe {
+            action_id: "observe".into(),
+        },
+    )
+    .await
+    {
+        NodeResponseBodyV1::Observation { observation, .. } => observation,
+        other => panic!("unexpected observe response: {other:?}"),
+    };
+    assert_eq!(
+        obs.protocol.member_identities,
+        vec!["alice:laptop+alice:phone"]
+    );
+    assert_eq!(
+        obs.protocol.admin_identities,
+        vec!["alice:laptop+alice:phone"]
+    );
+    cgka_conformance_simulator::assert_default_protocol_projection_pq(&obs.protocol);
+
+    phone.shutdown().await;
+    laptop.shutdown().await;
 }

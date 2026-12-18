@@ -92,6 +92,7 @@ define_openmls_value_labels! {
     EPOCH_SECRETS_LABEL => secret(b"EpochSecrets");
     RESUMPTION_PSK_STORE_LABEL => secret(b"ResumptionPsk");
     MESSAGE_SECRETS_LABEL => secret(b"MessageSecrets");
+    WELCOME_WRAP_KEY_LABEL => secret(b"MarmotWelcomeWrapKey");
 }
 
 pub(super) const VALUE_STORAGE_KEY_V1: &[u8] = b"mdk.openmls.value-key.v1";
@@ -197,6 +198,7 @@ mod tests {
             (EPOCH_SECRETS_LABEL, Secret),
             (RESUMPTION_PSK_STORE_LABEL, Secret),
             (MESSAGE_SECRETS_LABEL, Secret),
+            (WELCOME_WRAP_KEY_LABEL, Secret),
         ];
         assert_eq!(
             ALL_LABELS.len(),

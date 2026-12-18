@@ -3,26 +3,24 @@
 //! Observations own no runtime resources and never change scheduling. Dropping
 //! one records cancellation, including cancellation before a queued command runs.
 use super::*;
-#[cfg(feature = "app-performance-telemetry")]
-use std::sync::atomic::{AtomicU64, Ordering};
 
 // Only age tracking is capped; all starts, outcomes and active counts remain exact.
 #[cfg(feature = "app-performance-telemetry")]
 const TRACKED_STARTS: usize = 64;
 
 macro_rules! operations {
-    ($($variant:ident => $name:literal),+ $(,)?) => {
+    ($($(#[$attr:meta])* $variant:ident => $name:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub enum RuntimePerformanceOperation { $($variant),+ }
+        pub enum RuntimePerformanceOperation { $($(#[$attr])* $variant),+ }
         impl RuntimePerformanceOperation {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub const ALL: &'static [Self] = &[$($(#[$attr])* Self::$variant),+];
             pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $name),+ }
+                match self { $($(#[$attr])* Self::$variant => $name),+ }
             }
             #[cfg(feature = "app-performance-telemetry")]
             pub(crate) const fn metric_names(self) -> [&'static str; 11] {
-                match self { $(Self::$variant => [
+                match self { $($(#[$attr])* Self::$variant => [
                     concat!("app_runtime_", $name, "_started"),
                     concat!("app_runtime_", $name, "_completed"),
                     concat!("app_runtime_", $name, "_successes"),
@@ -173,6 +171,7 @@ operations! {
     WorkerMaintenanceEffects => "worker_maintenance_effects",
     WorkerMaintenanceHistoryDispatch => "worker_maintenance_history_dispatch",
     WorkerMaintenanceRatchetTreeFetch => "worker_maintenance_ratchet_tree_fetch",
+    WorkerMaintenanceRatchetTreeCustody => "worker_maintenance_ratchet_tree_custody",
     // The read of when session maintenance next has work (mdk#3265), once
     // per wake that may have moved it.
     WorkerMaintenanceNextDue => "worker_maintenance_next_due",
@@ -195,6 +194,7 @@ operations! {
     WatchdogMissedWakePush => "watchdog_missed_wake_push",
     WatchdogMissedWakeHistoryDispatch => "watchdog_missed_wake_history_dispatch",
     WatchdogMissedWakeRatchetTreeFetch => "watchdog_missed_wake_ratchet_tree_fetch",
+    WatchdogMissedWakeRatchetTreeCustody => "watchdog_missed_wake_ratchet_tree_custody",
     // Session maintenance had work due that its deadline should already have
     // run, and the relay-config retry had no deadline (mdk#3265).
     WatchdogMissedWakeSessionMaintenance => "watchdog_missed_wake_session_maintenance",
@@ -211,6 +211,7 @@ operations! {
     ReplaySyncRetryPending => "replay_sync_retry_pending",
     Ingest => "ingest",
     StorageConnectionWait => "storage_connection_wait",
+    StorageReadOnlyConnectionWait => "storage_read_only_connection_wait",
     StorageTransaction => "storage_transaction",
     StorageWriteBegin => "storage_write_begin",
     StorageSessionWriteBegin => "storage_session_write_begin",
@@ -256,6 +257,10 @@ operations! {
     HostLinuxVaultCreate => "host_linux_vault_create",
     HostLinuxVaultPersist => "host_linux_vault_persist",
     HostSettingsSave => "host_settings_save",
+    #[cfg(any(test, feature = "test-support"))]
+    ForgetAdmissionToEngine => "forget_admission_to_engine",
+    #[cfg(any(test, feature = "test-support"))]
+    ForgetEngine => "forget_engine",
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,30 +373,17 @@ fn millis(duration: Duration) -> u64 {
     duration.as_millis().min(u64::MAX as u128) as u64
 }
 
-// Completed-only hot paths do not need live-start tracking or a mutex. Each
-// closed operation owns its counters; no lock serializes unrelated operations.
+// Each operation has a separate completed-only lock, independent of live-start
+// tracking. Counts, buckets and sums enter a snapshot as one complete sample.
 #[cfg(feature = "app-performance-telemetry")]
 #[derive(Debug, Default)]
 struct CompletedState {
-    outcomes: [AtomicU64; 5],
-    buckets: [AtomicU64; APP_DURATION_BUCKET_BOUNDS_MS.len()],
-    overflow: AtomicU64,
-    sum_ms: AtomicU64,
+    outcomes: [u64; 5],
+    duration: DurationHistogram,
 }
 #[cfg(feature = "app-performance-telemetry")]
 impl CompletedState {
-    fn record(&self, outcome: Outcome, duration: Duration) {
-        let duration_ms = millis(duration);
-        let bucket = APP_DURATION_BUCKET_BOUNDS_MS
-            .iter()
-            .position(|bound| duration_ms <= *bound)
-            .map_or(&self.overflow, |index| &self.buckets[index]);
-        bucket.fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .sum_ms
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
-                Some(sum.saturating_add(duration_ms))
-            });
+    fn record(&mut self, outcome: Outcome, duration: Duration) {
         let index = match outcome {
             Outcome::Success => 0,
             Outcome::Failure => 1,
@@ -399,13 +391,11 @@ impl CompletedState {
             Outcome::Timeout => 3,
             Outcome::NotReady => 4,
         };
-        self.outcomes[index].fetch_add(1, Ordering::Relaxed);
+        self.outcomes[index] += 1;
+        self.duration.record(duration);
     }
-    fn add_to(&self, snapshot: &mut RuntimePerformanceSnapshot) {
-        let [successes, failures, cancelled, timeouts, not_ready] = self
-            .outcomes
-            .each_ref()
-            .map(|count| count.load(Ordering::Relaxed));
+    fn add_to(&self, snapshot: &mut RuntimePerformanceSnapshot, observed_sum_us: u64) -> u64 {
+        let [successes, failures, cancelled, timeouts, not_ready] = self.outcomes;
         let completed = successes + failures + cancelled + timeouts + not_ready;
         snapshot.started += completed;
         snapshot.completed += completed;
@@ -414,14 +404,18 @@ impl CompletedState {
         snapshot.cancelled += cancelled;
         snapshot.timeouts += timeouts;
         snapshot.not_ready += not_ready;
-        for (bucket, count) in snapshot.duration_ms.buckets.iter_mut().zip(&self.buckets) {
-            bucket.count += count.load(Ordering::Relaxed);
-        }
-        snapshot.duration_ms.overflow_count += self.overflow.load(Ordering::Relaxed);
-        snapshot.duration_ms.sum_ms = snapshot
+        for (bucket, count) in snapshot
             .duration_ms
-            .sum_ms
-            .saturating_add(self.sum_ms.load(Ordering::Relaxed));
+            .buckets
+            .iter_mut()
+            .zip(&self.duration.buckets)
+        {
+            bucket.count += count;
+        }
+        snapshot.duration_ms.overflow_count += self.duration.overflow;
+        let sum_us = observed_sum_us.saturating_add(self.duration.sum_us);
+        snapshot.duration_ms.sum_ms = sum_us / 1_000;
+        sum_us
     }
 }
 
@@ -429,7 +423,7 @@ impl CompletedState {
 #[derive(Debug, Default)]
 struct OperationTelemetry {
     observed: Mutex<OperationState>,
-    recorded: CompletedState,
+    recorded: Mutex<CompletedState>,
 }
 #[cfg(feature = "app-performance-telemetry")]
 #[derive(Clone, Debug)]
@@ -459,19 +453,31 @@ impl RuntimeTelemetry {
     fn operation(&self, operation: RuntimePerformanceOperation) -> &OperationTelemetry {
         &self.0[operation as usize]
     }
+    #[cfg(test)]
     pub(super) fn snapshot(&self) -> Vec<RuntimePerformanceSnapshot> {
+        self.snapshot_with_sums(None)
+    }
+
+    pub(super) fn snapshot_with_sums(
+        &self,
+        mut sums: Option<&mut super::DurationSums>,
+    ) -> Vec<RuntimePerformanceSnapshot> {
         RuntimePerformanceOperation::ALL
             .iter()
             .map(|op| {
                 let state = self.operation(*op);
-                let mut snapshot = state
-                    .observed
+                let (mut snapshot, observed_sum_us) = {
+                    let observed = state.observed.lock().unwrap_or_else(|e| e.into_inner());
+                    (observed.snapshot(*op), observed.duration.sum_us)
+                };
+                let sum_us = state
+                    .recorded
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .snapshot(*op);
-                // Atomic completed-only fields are independently sampled. Counts
-                // are never lost, but a concurrent record may straddle a snapshot.
-                state.recorded.add_to(&mut snapshot);
+                    .add_to(&mut snapshot, observed_sum_us);
+                if let Some(sums) = sums.as_deref_mut() {
+                    sums.insert(op.metric_names()[7], sum_us);
+                }
                 snapshot
             })
             .collect()
@@ -583,6 +589,8 @@ impl AppPerformanceTelemetry {
         self.runtime
             .operation(operation)
             .recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .record(outcome, duration);
     }
 }
@@ -672,6 +680,8 @@ mod tests {
         let telemetry = AppPerformanceTelemetry::default();
         let recorder = crate::PerformanceRecorder::from(&telemetry);
         let operation = RuntimePerformanceOperation::StorageConnectionWait;
+        let boundary = std::sync::Barrier::new(6);
+        let mut captures = Vec::new();
         std::thread::scope(|scope| {
             for outcome in [
                 Outcome::Success,
@@ -681,13 +691,52 @@ mod tests {
                 Outcome::NotReady,
             ] {
                 let recorder = &recorder;
+                let boundary = &boundary;
                 scope.spawn(move || {
-                    for _ in 0..1_000 {
-                        recorder.record_runtime(operation, Duration::from_millis(2), outcome);
+                    for _ in 0..100 {
+                        boundary.wait();
+                        for _ in 0..10 {
+                            recorder.record_runtime(operation, Duration::from_micros(750), outcome);
+                        }
+                        boundary.wait();
                     }
                 });
             }
+            for _ in 0..100 {
+                boundary.wait();
+                for _ in 0..4 {
+                    let (snapshot, sums) = telemetry.snapshot_for_export();
+                    let sample = snapshot
+                        .runtime_operations
+                        .iter()
+                        .find(|s| s.operation == operation);
+                    captures.push((
+                        sample.map(|sample| sample.completed),
+                        sample.map(|sample| {
+                            sample.successes
+                                + sample.failures
+                                + sample.cancelled
+                                + sample.timeouts
+                                + sample.not_ready
+                        }),
+                        sample.map(|sample| sample.duration_ms.sample_count()),
+                        sums.get(operation.metric_names()[7]).copied(),
+                    ));
+                }
+                boundary.wait();
+            }
         });
+        // Assert after joining so a regression cannot strand writers at a barrier.
+        // Every capture is a possible export baseline: no partial sample may cross it.
+        for (completed, outcomes, count, sum) in captures {
+            let completed = completed.expect("snapshot must include the completed operation");
+            let outcomes = outcomes.expect("snapshot must include the outcome counts");
+            let count = count.expect("snapshot must include the sample count");
+            let sum = sum.expect("snapshot must include the precise sum");
+            assert_eq!(completed, count);
+            assert_eq!(outcomes, count);
+            assert_eq!(sum, count * 750);
+        }
         let snapshot = telemetry
             .runtime
             .snapshot()
@@ -708,12 +757,11 @@ mod tests {
             ],
             [1_000; 5]
         );
-        assert_eq!(snapshot.duration_ms.buckets[1].count, 5_000);
-        assert_eq!(snapshot.duration_ms.sum_ms, 10_000);
+        assert_eq!(snapshot.duration_ms.buckets[0].count, 5_000);
+        assert_eq!(snapshot.duration_ms.sum_ms, 3_750);
         assert_eq!(snapshot.duration_ms.overflow_count, 0);
 
-        // The completed-only path uses a separate histogram implementation;
-        // externally supplied host durations must saturate there as well.
+        // Externally supplied host durations must saturate on the completed path too.
         recorder.record_runtime(operation, Duration::MAX, Outcome::Success);
         recorder.record_runtime(operation, Duration::from_millis(2), Outcome::Success);
         let saturated = telemetry
@@ -722,13 +770,84 @@ mod tests {
             .into_iter()
             .find(|snapshot| snapshot.operation == operation)
             .unwrap();
-        assert_eq!(saturated.duration_ms.sum_ms, u64::MAX);
+        assert_eq!(saturated.duration_ms.sum_ms, u64::MAX / 1_000);
         assert_eq!(saturated.duration_ms.overflow_count, 1);
-        assert_eq!(saturated.duration_ms.buckets[1].count, 5_001);
+        assert_eq!(saturated.duration_ms.buckets[0].count, 5_000);
+        assert_eq!(saturated.duration_ms.buckets[1].count, 1);
         assert_eq!(
             (saturated.started, saturated.completed, saturated.successes),
             (5_002, 5_002, 1_002)
         );
+    }
+
+    #[test]
+    fn completed_runtime_histograms_preserve_microsecond_sum_and_full_duration_buckets() {
+        let telemetry = AppPerformanceTelemetry::default();
+        let recorder = crate::PerformanceRecorder::from(&telemetry);
+        for _ in 0..1_000 {
+            recorder.record_runtime(
+                RuntimePerformanceOperation::ReadStatePublish,
+                Duration::from_micros(500),
+                Outcome::Success,
+            );
+        }
+        for _ in 0..4 {
+            recorder.record_runtime(
+                RuntimePerformanceOperation::ConversationOpen,
+                Duration::from_micros(1_500),
+                Outcome::Success,
+            );
+        }
+
+        let snapshots = telemetry.runtime.snapshot();
+        let publish = snapshots
+            .iter()
+            .find(|s| s.operation == RuntimePerformanceOperation::ReadStatePublish)
+            .unwrap();
+        assert_eq!(publish.duration_ms.sample_count(), 1_000);
+        assert_eq!(publish.duration_ms.sum_ms, 500);
+        assert_eq!(publish.duration_ms.buckets[0].upper_bound_ms, 1);
+        assert_eq!(publish.duration_ms.buckets[0].count, 1_000);
+
+        let open = snapshots
+            .iter()
+            .find(|s| s.operation == RuntimePerformanceOperation::ConversationOpen)
+            .unwrap();
+        assert_eq!(open.duration_ms.sample_count(), 4);
+        assert_eq!(open.duration_ms.sum_ms, 6);
+        assert_eq!(open.duration_ms.buckets[0].count, 0);
+        assert_eq!(open.duration_ms.buckets[1].upper_bound_ms, 2);
+        assert_eq!(open.duration_ms.buckets[1].count, 4);
+
+        // The same two samples must give the same total regardless of the recording path.
+        for observed_samples in 0..=2 {
+            let mixed = AppPerformanceTelemetry::default();
+            for sample in 0..2 {
+                if sample < observed_samples {
+                    mixed
+                        .runtime
+                        .operation(RuntimePerformanceOperation::ConversationOpen)
+                        .observed
+                        .lock()
+                        .unwrap()
+                        .finish(Outcome::Success, Duration::from_micros(1_500));
+                } else {
+                    mixed.record_runtime(
+                        RuntimePerformanceOperation::ConversationOpen,
+                        Duration::from_micros(1_500),
+                        Outcome::Success,
+                    );
+                }
+            }
+            let snapshot = mixed
+                .snapshot()
+                .runtime_operations
+                .into_iter()
+                .find(|s| s.operation == RuntimePerformanceOperation::ConversationOpen)
+                .unwrap();
+            assert_eq!(snapshot.duration_ms.sum_ms, 3);
+            assert_eq!(snapshot.duration_ms.buckets[1].count, 2);
+        }
     }
 
     fn sample(t: &AppPerformanceTelemetry) -> RuntimePerformanceSnapshot {

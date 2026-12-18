@@ -1,5 +1,7 @@
 //! Daemon lifecycle: start/stop/status, pid/log/socket files, and process setup.
 
+use std::os::unix::fs::FileTypeExt;
+
 use super::*;
 
 #[derive(Parser, Debug)]
@@ -371,7 +373,7 @@ pub(crate) async fn start_daemon(
     // and the readiness hint point at the requested directory, not the default.
     let log_path = match &logs_dir {
         Some(dir) => {
-            if let Err(err) = std::fs::create_dir_all(dir) {
+            if let Err(err) = create_private_dir_all(dir) {
                 return daemon_error(cli.json, "daemon_start_failed", err.to_string());
             }
             dir.join("wnd.log")
@@ -858,56 +860,89 @@ pub(crate) fn unix_now() -> u64 {
         .as_secs()
 }
 
-pub(crate) async fn remove_stale_socket(
+pub(crate) async fn claim_daemon_socket(
     socket: &Path,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if !socket.exists() {
-        return Ok(());
-    }
+    directory: &fs_private::PreparedDirectory,
+) -> std::io::Result<fs_private::PrivateExclusiveFileLease> {
+    let mut lock_name = socket
+        .file_name()
+        .ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "socket path has no file name")
+        })?
+        .to_os_string();
+    lock_name.push(".lock");
 
-    // A connected peer may still be opening its accounts or may never finish
-    // its reply. Neither makes its socket stale or safe to replace.
-    let response = tokio::time::timeout(
-        DAEMON_START_TIMEOUT,
-        send_request(socket, &DaemonRequest::Ping),
-    )
+    tokio::time::timeout(DAEMON_START_TIMEOUT, async {
+        loop {
+            let lease = match directory.try_acquire_private_exclusive_file_lease(&lock_name) {
+                Ok(lease) => Some(lease),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => None,
+                Err(err) => return Err(err),
+            };
+            let stale = probe_daemon_socket(socket).await?;
+            if let Some(lease) = lease {
+                if stale {
+                    match std::fs::remove_file(socket) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                return Ok(lease);
+            }
+            // The owner may not have bound its socket yet. Wait for its Ping
+            // reply or for the lease, without touching the socket.
+            tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        }
+    })
     .await
     .map_err(|_| {
         std::io::Error::new(
             ErrorKind::TimedOut,
             format!(
-                "existing daemon socket at {} did not respond within {DAEMON_START_TIMEOUT:?}; the socket was left unchanged",
+                "daemon at {} did not respond within {DAEMON_START_TIMEOUT:?}; the socket was left unchanged",
                 socket.display()
             ),
         )
-    })?;
-    match response {
+    })?
+}
+
+/// `Ok(true)` means a socket exists but has no listening peer to preserve.
+async fn probe_daemon_socket(socket: &Path) -> std::io::Result<bool> {
+    match socket.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_socket() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                ErrorKind::AddrInUse,
+                format!(
+                    "{} already exists and is not a Unix socket",
+                    socket.display()
+                ),
+            ));
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+
+    // A connected peer can still be starting or fail to answer. Only a
+    // failed connect with no listener makes an existing socket stale.
+    match send_request(socket, &DaemonRequest::Ping).await {
         Ok(_) => Err(std::io::Error::new(
             ErrorKind::AddrInUse,
             format!("daemon already running at {}", socket.display()),
-        )
-        .into()),
-        Err(DaemonClientError::Connect { source, .. })
-            if matches!(
-                source.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::NotFound
-            ) =>
-        {
-            match std::fs::remove_file(socket) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(err.into()),
-            }
-        }
-        Err(DaemonClientError::Connect { source, .. }) => Err(source.into()),
+        )),
+        Err(DaemonClientError::Connect { source, .. }) => match source.kind() {
+            ErrorKind::ConnectionRefused => Ok(true),
+            ErrorKind::NotFound => Ok(false),
+            _ => Err(source),
+        },
         Err(err) => Err(std::io::Error::new(
             ErrorKind::AddrInUse,
             format!(
                 "socket already exists at {} but did not respond as wnd: {err}",
                 socket.display()
             ),
-        )
-        .into()),
+        )),
     }
 }
 

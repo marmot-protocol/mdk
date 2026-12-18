@@ -10,8 +10,8 @@ use marmot_account::{AccountHome, AccountSummary};
 
 use crate::{AccountRelayListStatus, AppError, MarmotApp, MissingRelayListKind};
 
-async fn mock_relay() -> (nostr_relay_builder::MockRelay, String) {
-    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+async fn mock_relay() -> (nostr_sdk::local_relay::MockRelay, String) {
+    let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let url = relay.url().await.to_string();
     (relay, url)
 }

@@ -6,12 +6,13 @@ use marmot_uniffi::conversions::{
     AppGroupHydrationQuarantineReasonFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
     AppGroupMlsStateFfi, AppGroupRecordFfi, AppProtocolProfileFfi, AppQuarantinedGroupFfi,
     CreatedGroupFfi, DisbandFailureReasonFfi, DisbandRequestFfi, EncryptedMediaVersionFfi,
-    GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupCommitRefusalCauseFfi,
-    GroupCommitRefusedRelayFfi, GroupConversationSnapshotFfi, GroupDetailsFfi,
-    GroupInviteDeclineResultFfi, GroupLifecycleStateFfi, GroupManagementStateFfi,
-    GroupMemberActionStateFfi, GroupMemberDetailsFfi, GroupMutationResultFfi,
-    GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi,
-    SelfMembershipFfi,
+    ExternalTreeInviteAcceptOutcomeFfi, ExternalTreeInviteHostFfi, GroupAppComponentFfi,
+    GroupCommitDeliveryFfi, GroupCommitRefusalCauseFfi, GroupCommitRefusedRelayFfi,
+    GroupConversationSnapshotFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi,
+    GroupLifecycleStateFfi, GroupManagementStateFfi, GroupMemberActionStateFfi,
+    GroupMemberDetailsFfi, GroupMutationResultFfi, GroupRecoveryStatusFfi,
+    GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi, PendingExternalTreeInviteFfi,
+    ReInitSuccessorStatusFfi, SelfMembershipFfi,
 };
 // Group-creation option/image records live on the command module rather
 // than `conversions`, because they are inputs, not projections.
@@ -23,12 +24,12 @@ use marmot_uniffi::{
 
 use super::account::MarmotSendSummary;
 use marmot_uniffi::conversions::{
-    AppInvitePlanBatchFfi, AppInvitePlanFfi, AppInvitePlanHoldReasonFfi, AppInvitePlanInFlightFfi,
-    AppInvitePlanInFlightStateFfi, AppInvitePlanMemberFailureFfi, AppInvitePlanMemberFfi,
-    AppInvitePlanMemberStatusFfi, AppInvitePlanSourceFfi, AppInvitePlanStatusFfi,
-    AppInviteTreeModeFfi, DetailedGroupCreationResultFfi, GroupCreationResultFfi,
-    GroupInviteResultFfi, InviteMembersResultFfi, InviteMembersWithPlanResultFfi,
-    MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
+    AppExpiredInvitationFfi, AppInvitePlanBatchFfi, AppInvitePlanFfi, AppInvitePlanHoldReasonFfi,
+    AppInvitePlanInFlightFfi, AppInvitePlanInFlightStateFfi, AppInvitePlanMemberFailureFfi,
+    AppInvitePlanMemberFfi, AppInvitePlanMemberStatusFfi, AppInvitePlanSourceFfi,
+    AppInvitePlanStatusFfi, AppInviteTreeModeFfi, DetailedGroupCreationResultFfi,
+    GroupCreationResultFfi, GroupInviteResultFfi, InviteMembersResultFfi,
+    InviteMembersWithPlanResultFfi, MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
 };
 
 c_enum! {
@@ -77,18 +78,13 @@ c_mirror! {
 
 c_enum! {
     /// What MDK was publishing when a relay refused the event as too large.
+    #[derive(Default)]
     MarmotOversizedArtifact from marmot_uniffi::OversizedArtifactFfi {
         Commit,
         Welcome,
         ApplicationMessage,
+        #[default]
         Other,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotOversizedArtifact {
-    fn default() -> Self {
-        Self::Other
     }
 }
 
@@ -96,6 +92,7 @@ c_enum! {
     /// Where a durable invite plan originated.
     MarmotAppInvitePlanSource from AppInvitePlanSourceFfi {
         Invite,
+        FoundingCreate,
     }
 }
 
@@ -103,6 +100,7 @@ c_enum! {
     /// How an invite batch or member delivers its ratchet tree.
     MarmotAppInviteTreeMode from AppInviteTreeModeFfi {
         Inline,
+        Reference,
     }
 }
 
@@ -118,16 +116,11 @@ c_enum! {
 
 c_enum! {
     /// Admission-gate reason pausing an active invite plan while waiting for acknowledgement.
+    #[derive(Default)]
     MarmotAppInvitePlanHoldReason from AppInvitePlanHoldReasonFfi {
+        #[default]
         GroupCommitUndelivered,
         GroupCatchingUp,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotAppInvitePlanHoldReason {
-    fn default() -> Self {
-        Self::GroupCommitUndelivered
     }
 }
 
@@ -141,6 +134,7 @@ c_enum! {
 
 c_enum! {
     /// Typed per-invitee failure kind recorded on a durable invite plan member.
+    #[derive(Default)]
     MarmotAppInvitePlanMemberFailureKind {
         MissingKeyPackage,
         ObsoleteKeyPackage,
@@ -153,14 +147,10 @@ c_enum! {
         GroupTerminal,
         GroupUnavailable,
         NoUsableRelay,
+        #[default]
         StageFailed,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotAppInvitePlanMemberFailureKind {
-    fn default() -> Self {
-        Self::StageFailed
+        MissingRequiredCapabilities,
+        BlobUploadFailed,
     }
 }
 
@@ -227,6 +217,14 @@ impl From<AppInvitePlanMemberFailureFfi> for MarmotAppInvitePlanMemberFailure {
             },
             Failure::NoUsableRelay => Self {
                 kind: MarmotAppInvitePlanMemberFailureKind::NoUsableRelay,
+                ..Default::default()
+            },
+            Failure::MissingRequiredCapabilities => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::MissingRequiredCapabilities,
+                ..Default::default()
+            },
+            Failure::BlobUploadFailed => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::BlobUploadFailed,
                 ..Default::default()
             },
             Failure::StageFailed => Self {
@@ -375,6 +373,26 @@ c_mirror! {
         opt_rec plan: MarmotAppInvitePlan,
     }
 }
+
+c_mirror! {
+    /// Durable R12 expired-invitation observation. Free with
+    /// `marmot_app_expired_invitation_free` (or `marmot_app_expired_invitation_list_free`).
+    MarmotAppExpiredInvitation from AppExpiredInvitationFfi,
+    free marmot_app_expired_invitation_free,
+    list(MarmotAppExpiredInvitationList, marmot_app_expired_invitation_list_free) {
+        str custody_id,
+        str group_id_hex,
+        str invitee_account_id_hex,
+        str key_package_event_id_hex,
+        opt_str commit_id_hex,
+        copy target_epoch: u64,
+        copy leaf_index: u32,
+        copy is_own_device: bool,
+        copy released_at: u64,
+        copy available_until: u64,
+        copy observed_at: u64,
+    }
+}
 use crate::MarmotStatus;
 use crate::macros::{c_enum, c_mirror};
 use crate::memory::{CFree, optional_str, required_str};
@@ -382,7 +400,9 @@ use crate::memory::{CFree, optional_str, required_str};
 c_enum! {
     /// Coarse serialized event size, not an inferred relay limit. Only read
     /// when the corresponding has_size_class flag is true.
+    #[derive(Default)]
     MarmotEventSizeClass from marmot_uniffi::EventSizeClassFfi {
+        #[default]
         Under64Kib,
         From64To128Kib,
         From128To256Kib,
@@ -391,13 +411,6 @@ c_enum! {
         From1To2Mib,
         From2To4Mib,
         Over4Mib,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotEventSizeClass {
-    fn default() -> Self {
-        Self::Under64Kib
     }
 }
 
@@ -421,8 +434,11 @@ c_enum! {
     /// `KeyPackageRetired` are not produced yet. `InboxLookupFailed`: no
     /// usable inbox relay is known for the recipient and MDK's latest lookup
     /// of their inbox relay list failed; MDK looks it up again at its next
-    /// retry.
+    /// retry. `ProofOfWorkRequired`: every relay tried refused the Welcome for
+    /// insufficient NIP-13 proof of work even after MDK's bounded PoW retry.
+    #[derive(Default)]
     MarmotInviteDeliveryProblem from marmot_uniffi::conversions::InviteDeliveryProblemFfi {
+        #[default]
         NoInboxRelays,
         RefusedByRelays,
         RelaysUnreachable,
@@ -430,13 +446,7 @@ c_enum! {
         TooLarge,
         KeyPackageRetired,
         InboxLookupFailed,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotInviteDeliveryProblem {
-    fn default() -> Self {
-        Self::NoInboxRelays
+        ProofOfWorkRequired,
     }
 }
 
@@ -678,7 +688,6 @@ c_enum! {
 }
 
 /// The unset value under `has_own_account == false`; read it only when set.
-#[allow(clippy::derivable_impls)]
 impl Default for MarmotAccountDevicesBlock {
     fn default() -> Self {
         Self::NeedsUpdate
@@ -718,16 +727,11 @@ c_enum! {
 
 c_enum! {
     /// Encrypted-media component version.
+    #[derive(Default)]
     MarmotEncryptedMediaVersion from EncryptedMediaVersionFfi {
+        #[default]
         V1,
         V2,
-    }
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for MarmotEncryptedMediaVersion {
-    fn default() -> Self {
-        Self::V1
     }
 }
 
@@ -753,6 +757,23 @@ c_enum! {
         Recovering,
         Unrecoverable,
         Disbanded,
+        Reinitialized,
+    }
+}
+
+c_enum! {
+    /// Where a reinitialized group's successor stands on this device, while
+    /// it has not joined. Read it only while `has_successor_status` is set.
+    #[derive(Default)]
+    MarmotReInitSuccessorStatus from ReInitSuccessorStatusFfi {
+        /// The successor may still arrive. The chat stays read-only.
+        #[default]
+        Awaiting,
+        /// The successor did not arrive. Show the "successor group not
+        /// received" notice and offer `marmot_dismiss_reinit_successor_notice`.
+        NotReceived,
+        /// The user dismissed the notice; the chat stays read-only history.
+        Dismissed,
     }
 }
 
@@ -881,6 +902,15 @@ c_mirror! {
         opt_rec disband_request: MarmotDisbandRequest,
         /// Hide the composer permanently for this group id when terminal.
         copy disbanded: bool,
+        /// Hide the composer permanently when this group has been upgraded via ReInit.
+        copy reinitialized: bool,
+        /// For a reinitialized group whose successor has not joined on this
+        /// device: the successor's group id, which this chat moves to when
+        /// it joins. NULL otherwise.
+        opt_str successor_group_id_hex,
+        /// Where that successor stands; set whenever
+        /// `successor_group_id_hex` is.
+        opt_copy has_successor_status/successor_status: MarmotReInitSuccessorStatus,
         opt_str welcomer_account_id_hex,
         opt_str via_welcome_message_id_hex,
         /// The pending leave is blocked: this account is the last active
@@ -1127,6 +1157,22 @@ mod tests {
                 },
                 MarmotInviteDeliveryStateKind::Undeliverable,
                 Some(MarmotInviteDeliveryProblem::RefusedByRelays),
+                None,
+            ),
+            (
+                State::Sending {
+                    last_problem: Some(Problem::ProofOfWorkRequired),
+                },
+                MarmotInviteDeliveryStateKind::Sending,
+                Some(MarmotInviteDeliveryProblem::ProofOfWorkRequired),
+                None,
+            ),
+            (
+                State::Undeliverable {
+                    cause: Problem::ProofOfWorkRequired,
+                },
+                MarmotInviteDeliveryStateKind::Undeliverable,
+                Some(MarmotInviteDeliveryProblem::ProofOfWorkRequired),
                 None,
             ),
             (
@@ -1584,6 +1630,9 @@ mod tests {
                 reason: DisbandFailureReasonFfi::NoLongerAdmin,
             }),
             disbanded: false,
+            reinitialized: true,
+            successor_group_id_hex: Some("22".repeat(16)),
+            successor_status: Some(ReInitSuccessorStatusFfi::NotReceived),
             welcomer_account_id_hex: None,
             via_welcome_message_id_hex: None,
             leave_blocked: true,
@@ -1602,6 +1651,17 @@ mod tests {
         assert!(mirror.has_leave_requested_at_ms);
         assert_eq!(mirror.leave_requested_at_ms, 1_700_000_000_123);
         assert!(mirror.leave_blocked);
+        assert!(mirror.reinitialized);
+        assert!(!mirror.successor_group_id_hex.is_null());
+        assert!(mirror.has_successor_status);
+        assert_eq!(
+            mirror.successor_status,
+            MarmotReInitSuccessorStatus::NotReceived
+        );
+        assert_eq!(
+            MarmotGroupLifecycleState::from(GroupLifecycleStateFfi::Reinitialized),
+            MarmotGroupLifecycleState::Reinitialized
+        );
         assert!(mirror.encrypted_media.has_version);
         assert_eq!(
             mirror.encrypted_media.version,
@@ -1641,6 +1701,86 @@ mod tests {
         assert_eq!(mirror.summary.message_ids_len, 1);
         let root = boxed(mirror);
         unsafe { marmot_group_invite_decline_result_free(root) };
+    }
+
+    #[test]
+    fn pending_external_tree_invite_and_accept_outcome_roundtrip_and_free_deeply() {
+        let _guard = crate::memory::audit::test_lock();
+        #[cfg(feature = "alloc-audit")]
+        let start = crate::memory::audit::live_allocations();
+
+        let text = |ptr: *const std::ffi::c_char| unsafe {
+            std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned()
+        };
+
+        let list: MarmotPendingExternalTreeInviteList = vec![PendingExternalTreeInviteFfi {
+            delivery_id_hex: "11".repeat(32),
+            transport_sender_hex: Some("22".repeat(32)),
+            unverified_group_id_hex: Some("33".repeat(16)),
+            unverified_group_name: Some("External Group".into()),
+            unverified_group_description: Some("Hosted elsewhere".into()),
+            external_hosts: vec![ExternalTreeInviteHostFfi {
+                ascii: "xn--pple-43d.example".into(),
+                unicode: "аpple.example".into(),
+            }],
+            blob_size: 4096,
+            received_at: 1_700_000_000,
+            available_until: 1_700_086_400,
+        }]
+        .into();
+        assert_eq!(list.len, 1);
+        let item = unsafe { &*list.items };
+        assert_eq!(text(item.delivery_id_hex), "11".repeat(32));
+        assert_eq!(text(item.transport_sender_hex), "22".repeat(32));
+        assert_eq!(text(item.unverified_group_id_hex), "33".repeat(16));
+        assert_eq!(text(item.unverified_group_name), "External Group");
+        assert_eq!(text(item.unverified_group_description), "Hosted elsewhere");
+        assert_eq!(item.external_hosts_len, 1);
+        let host = unsafe { &*item.external_hosts };
+        assert_eq!(text(host.ascii), "xn--pple-43d.example");
+        assert_eq!(text(host.unicode), "аpple.example");
+        assert_eq!(item.blob_size, 4096);
+        assert_eq!(item.received_at, 1_700_000_000);
+        assert_eq!(item.available_until, 1_700_086_400);
+        let list_root = boxed(list);
+        unsafe { marmot_pending_external_tree_invite_list_free(list_root) };
+
+        let joined: MarmotExternalTreeInviteAcceptOutcome =
+            ExternalTreeInviteAcceptOutcomeFfi::Joined {
+                group_id_hex: "aa".repeat(16),
+            }
+            .into();
+        match &joined {
+            MarmotExternalTreeInviteAcceptOutcome::Joined { group_id_hex } => {
+                assert_eq!(text(*group_id_hex), "aa".repeat(16));
+            }
+            _ => panic!("expected Joined variant"),
+        }
+        unsafe { marmot_external_tree_invite_accept_outcome_free(boxed(joined)) };
+
+        let rejoin: MarmotExternalTreeInviteAcceptOutcome =
+            ExternalTreeInviteAcceptOutcomeFfi::RejoinOfferCreated {
+                group_id_hex: "bb".repeat(16),
+            }
+            .into();
+        match &rejoin {
+            MarmotExternalTreeInviteAcceptOutcome::RejoinOfferCreated { group_id_hex } => {
+                assert_eq!(text(*group_id_hex), "bb".repeat(16));
+            }
+            _ => panic!("expected RejoinOfferCreated variant"),
+        }
+        unsafe { marmot_external_tree_invite_accept_outcome_free(boxed(rejoin)) };
+
+        let already: MarmotExternalTreeInviteAcceptOutcome =
+            ExternalTreeInviteAcceptOutcomeFfi::AlreadyProcessed.into();
+        assert!(matches!(
+            already,
+            MarmotExternalTreeInviteAcceptOutcome::AlreadyProcessed
+        ));
+        unsafe { marmot_external_tree_invite_accept_outcome_free(boxed(already)) };
+
+        #[cfg(feature = "alloc-audit")]
+        assert_eq!(crate::memory::audit::live_allocations(), start);
     }
 
     #[test]
@@ -1821,6 +1961,61 @@ mod tests {
             marmot_invite_members_with_plan_free(boxed(outcome));
             marmot_invite_members_with_plan_free(std::ptr::null_mut());
         }
+
+        let expired_ffi = AppExpiredInvitationFfi {
+            custody_id: "custody-1".into(),
+            group_id_hex: "aa".repeat(16),
+            invitee_account_id_hex: "bb".repeat(32),
+            key_package_event_id_hex: "cc".repeat(32),
+            commit_id_hex: Some("dd".repeat(32)),
+            target_epoch: 7,
+            leaf_index: 3,
+            is_own_device: false,
+            released_at: 1_700_000_000,
+            available_until: 1_702_592_000,
+            observed_at: 1_702_592_100,
+        };
+        let expired: MarmotAppExpiredInvitation = expired_ffi.clone().into();
+        unsafe {
+            assert_eq!(text(expired.custody_id), "custody-1");
+            assert_eq!(text(expired.commit_id_hex), "dd".repeat(32));
+            assert_eq!(expired.target_epoch, 7);
+            assert_eq!(expired.leaf_index, 3);
+            assert!(!expired.is_own_device);
+            marmot_app_expired_invitation_free(boxed(expired));
+            marmot_app_expired_invitation_free(std::ptr::null_mut());
+        }
+        let mut expired_none = expired_ffi.clone();
+        expired_none.commit_id_hex = None;
+        let expired_list: MarmotAppExpiredInvitationList = vec![expired_ffi, expired_none].into();
+        unsafe {
+            assert_eq!(expired_list.len, 2);
+            let items = std::slice::from_raw_parts(expired_list.items, expired_list.len);
+            assert!(items[1].commit_id_hex.is_null());
+            marmot_app_expired_invitation_list_free(boxed(expired_list));
+            marmot_app_expired_invitation_list_free(std::ptr::null_mut());
+        }
+
+        assert_eq!(
+            MarmotAppInvitePlanSource::from(AppInvitePlanSourceFfi::FoundingCreate),
+            MarmotAppInvitePlanSource::FoundingCreate
+        );
+        assert_eq!(
+            MarmotAppInviteTreeMode::from(AppInviteTreeModeFfi::Reference),
+            MarmotAppInviteTreeMode::Reference
+        );
+        assert_eq!(
+            MarmotAppInvitePlanMemberFailure::from(
+                AppInvitePlanMemberFailureFfi::MissingRequiredCapabilities
+            )
+            .kind,
+            MarmotAppInvitePlanMemberFailureKind::MissingRequiredCapabilities
+        );
+        assert_eq!(
+            MarmotAppInvitePlanMemberFailure::from(AppInvitePlanMemberFailureFfi::BlobUploadFailed)
+                .kind,
+            MarmotAppInvitePlanMemberFailureKind::BlobUploadFailed
+        );
 
         #[cfg(feature = "alloc-audit")]
         assert_eq!(crate::memory::audit::live_allocations(), start);
@@ -2026,4 +2221,93 @@ c_mirror! {
         copy history_may_be_incomplete: bool,
         str_vec history_notice_ids/history_notice_ids_len,
     }
+}
+
+c_mirror! {
+    /// Display-safe host an external ratchet-tree invite would contact if
+    /// accepted. Show `unicode` beside `ascii` when they differ.
+    MarmotExternalTreeInviteHost from ExternalTreeInviteHostFfi {
+        str ascii,
+        str unicode,
+    }
+}
+
+c_mirror! {
+    /// Incoming invite whose external ratchet tree is hosted only outside the
+    /// deployment's media servers and awaits explicit user consent before any
+    /// external host is contacted.
+    ///
+    /// The `unverified_*` fields cannot be MLS-authenticated until the ratchet
+    /// tree is fetched and verified.
+    MarmotPendingExternalTreeInvite from PendingExternalTreeInviteFfi,
+    list(
+        MarmotPendingExternalTreeInviteList,
+        marmot_pending_external_tree_invite_list_free
+    ) {
+        str delivery_id_hex,
+        opt_str transport_sender_hex,
+        opt_str unverified_group_id_hex,
+        opt_str unverified_group_name,
+        opt_str unverified_group_description,
+        vec external_hosts/external_hosts_len: MarmotExternalTreeInviteHost,
+        copy blob_size: u32,
+        copy received_at: u64,
+        copy available_until: u64,
+    }
+}
+
+/// Outcome of consenting to fetch an external ratchet-tree invite and
+/// completing the MLS Welcome ingest.
+#[repr(C)]
+pub enum MarmotExternalTreeInviteAcceptOutcome {
+    /// The ratchet tree was fetched and verified, and the Welcome joined the
+    /// group.
+    Joined { group_id_hex: *mut std::ffi::c_char },
+    /// The ratchet tree was fetched and verified, and the Welcome became a
+    /// rejoin offer for an already-active local group.
+    RejoinOfferCreated { group_id_hex: *mut std::ffi::c_char },
+    /// The Welcome was already settled by another delivery.
+    AlreadyProcessed,
+}
+
+impl From<ExternalTreeInviteAcceptOutcomeFfi> for MarmotExternalTreeInviteAcceptOutcome {
+    fn from(value: ExternalTreeInviteAcceptOutcomeFfi) -> Self {
+        match value {
+            ExternalTreeInviteAcceptOutcomeFfi::Joined { group_id_hex } => Self::Joined {
+                group_id_hex: crate::memory::owned_c_string(group_id_hex),
+            },
+            ExternalTreeInviteAcceptOutcomeFfi::RejoinOfferCreated { group_id_hex } => {
+                Self::RejoinOfferCreated {
+                    group_id_hex: crate::memory::owned_c_string(group_id_hex),
+                }
+            }
+            ExternalTreeInviteAcceptOutcomeFfi::AlreadyProcessed => Self::AlreadyProcessed,
+        }
+    }
+}
+
+impl crate::memory::CFree for MarmotExternalTreeInviteAcceptOutcome {
+    unsafe fn free_in_place(&mut self) {
+        unsafe {
+            match self {
+                Self::Joined { group_id_hex } | Self::RejoinOfferCreated { group_id_hex } => {
+                    crate::memory::free_c_string(*group_id_hex);
+                }
+                Self::AlreadyProcessed => {}
+            }
+        }
+    }
+}
+
+/// Deep-free a `MarmotExternalTreeInviteAcceptOutcome` returned by
+/// `marmot_accept_external_tree_invite`. NULL-safe.
+///
+/// # Safety
+/// `ptr` must be NULL or a pointer previously returned by
+/// `marmot_accept_external_tree_invite` and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_external_tree_invite_accept_outcome_free(
+    ptr: *mut MarmotExternalTreeInviteAcceptOutcome,
+) {
+    crate::memory::free_guard(|| unsafe { crate::memory::free_boxed(ptr) });
 }

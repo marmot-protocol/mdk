@@ -20,7 +20,6 @@ use std::time::{Duration, Instant};
 
 use marmot_account::AccountHome;
 use marmot_app::{AppPerformanceOperationSnapshot, MarmotApp, MarmotAppConfig, MarmotAppRuntime};
-use nostr_relay_builder::MockRelay;
 
 const BENCH_ACCOUNT: &str = "bench";
 
@@ -58,7 +57,7 @@ fn sum_ms(stage: &AppPerformanceOperationSnapshot) -> u64 {
 }
 
 async fn run_case(case: &str, existing_chats: usize) {
-    let relay = MockRelay::run().await.unwrap();
+    let relay = crate::limited_relay::app_relay().await;
     let url = relay.url().await.to_string();
 
     // Donor store: one peer for the existing chats, one per timed DM.

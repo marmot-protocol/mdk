@@ -1058,3 +1058,77 @@ fn completed_group_creation_keeps_its_context_until_it_returns() {
         "create_group",
     );
 }
+
+/// A group's audit context names the group's own ciphersuite, so records can
+/// tell post-quantum groups apart, while the engine context keeps naming the
+/// engine's primary suite (mdk#4239). Both rows decode as strict v5 records.
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[test]
+fn group_context_names_the_groups_own_ciphersuite() {
+    use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE};
+    use marmot_forensics::v5::{BuildProfile, Platform, Producer, Record};
+
+    const PQ_SUITE: Ciphersuite =
+        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("audit-v5.jsonl");
+    let recorder = JsonlRecorder::open_v5_with_account_ref(
+        &path,
+        "11".repeat(16),
+        None,
+        Producer {
+            mdk_revision: None,
+            build_profile: BuildProfile::Debug,
+            platform: Platform::Other,
+            host_build: None,
+        },
+    )
+    .unwrap();
+    let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+        .identity(valid_identity(b"group-suite"))
+        .account_identity_proof_signer(proof_signer(b"group-suite"))
+        .peeler(Box::new(StubPeeler))
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+        .recorder(Box::new(recorder))
+        .build()
+        .unwrap();
+    assert_eq!(engine.ciphersuite(), DEFAULT_CIPHERSUITE);
+    engine.audit_engine_context();
+    for suite in [DEFAULT_CIPHERSUITE, PQ_SUITE] {
+        engine
+            .create_group_with_ciphersuite(group_request(vec![]), suite)
+            .unwrap();
+    }
+    drop(engine);
+
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            Record::from_json(line.as_bytes()).expect("strict v5 record");
+            serde_json::from_str(line).unwrap()
+        })
+        .collect();
+    let suites = |pick: &dyn Fn(&serde_json::Value) -> Option<serde_json::Value>| {
+        rows.iter().filter_map(pick).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        suites(&|row| (row["event"]["type"] == "engine_context")
+            .then(|| row["event"]["context"]["ciphersuite"].clone())),
+        [u16::from(DEFAULT_CIPHERSUITE)],
+        "the engine context names the engine's primary suite"
+    );
+    let expected = [u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)];
+    assert_eq!(
+        suites(&|row| (row["event"]["type"] == "group_context")
+            .then(|| row["event"]["context"]["ciphersuite"].clone())),
+        expected,
+        "each group_context row names its group's suite"
+    );
+    assert_eq!(
+        suites(&|row| (row["event"]["type"] == "create_group_outcome")
+            .then(|| row["event"]["record_context"]["group"]["ciphersuite"].clone())),
+        expected,
+        "a row's group record context names its group's suite"
+    );
+}

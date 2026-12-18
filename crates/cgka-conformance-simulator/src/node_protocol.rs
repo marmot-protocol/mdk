@@ -13,7 +13,7 @@ use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_account::AccountHome;
 use marmot_app::{
     AccountSetupRequest, AppCreateGroupOptions, AppError, AppMessageQuery, MarmotApp,
-    MarmotAppConfig, MarmotAppRuntime, MemberResolutionPolicy, SendSummary,
+    MarmotAppRuntime, MemberResolutionPolicy, SendSummary,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,8 @@ use tokio::io::{
 use tokio::sync::broadcast;
 
 use crate::app_runtime::{
-    accept_group_invite_retrying_busy, opaque_public_identity, public_protocol_projection,
+    HARNESS_RELAY_MAX_EVENT_BYTES, accept_group_invite_retrying_busy, harness_app_config,
+    opaque_public_identity, public_protocol_projection,
 };
 use crate::{
     AppRuntimeApplicationProjectionV1, AppRuntimeProtocolProjectionV1, SubjectFailureCategory,
@@ -52,12 +53,209 @@ impl NodeRequestV1 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLinkPromptV1 {
+    pub prompt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id_hex: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLinkSnapshotV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_device_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_device_code: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<DeviceLinkPromptV1>,
+}
+
+fn device_link_end_reason_label(reason: marmot_app::DeviceLinkEndReason) -> &'static str {
+    use marmot_app::DeviceLinkEndReason;
+    match reason {
+        DeviceLinkEndReason::Cancelled => "cancelled",
+        DeviceLinkEndReason::CancelledElsewhere => "cancelled_elsewhere",
+        DeviceLinkEndReason::CodesDiffer => "codes_differ",
+        DeviceLinkEndReason::VerificationFailed => "verification_failed",
+        DeviceLinkEndReason::TimedOut => "timed_out",
+        DeviceLinkEndReason::AnsweredElsewhere => "answered_elsewhere",
+        DeviceLinkEndReason::CannotLink => "cannot_link",
+        DeviceLinkEndReason::UpdateOtherDevice => "update_other_device",
+        DeviceLinkEndReason::Rejected => "rejected",
+        DeviceLinkEndReason::LinkFailed => "link_failed",
+    }
+}
+
+impl From<&marmot_app::DeviceLinkSnapshot> for DeviceLinkSnapshotV1 {
+    fn from(snapshot: &marmot_app::DeviceLinkSnapshot) -> Self {
+        use marmot_app::{DeviceLinkPromptState, NewDeviceLinkState};
+        let (new_device_state, new_device_code) = match snapshot.new_device.as_ref() {
+            None => (None, None),
+            Some(NewDeviceLinkState::WaitingForAnswer) => (Some("waiting_for_answer".into()), None),
+            Some(NewDeviceLinkState::Comparing { code }) => (
+                Some("comparing".into()),
+                Some(code.iter().map(|e| e.emoji.clone()).collect()),
+            ),
+            Some(NewDeviceLinkState::WaitingForOtherDevice) => {
+                (Some("waiting_for_other_device".into()), None)
+            }
+            Some(NewDeviceLinkState::Joining) => (Some("joining".into()), None),
+            Some(NewDeviceLinkState::Linked) => (Some("linked".into()), None),
+            Some(NewDeviceLinkState::Ended { reason }) => (
+                Some(format!("ended:{}", device_link_end_reason_label(*reason))),
+                None,
+            ),
+        };
+        let prompts = snapshot
+            .prompts
+            .iter()
+            .map(|prompt| {
+                let (state, code) = match &prompt.state {
+                    DeviceLinkPromptState::Preparing => ("preparing".into(), None),
+                    DeviceLinkPromptState::Comparing { code } => (
+                        "comparing".into(),
+                        Some(code.iter().map(|e| e.emoji.clone()).collect()),
+                    ),
+                    DeviceLinkPromptState::CompetingRequests => ("competing_requests".into(), None),
+                    DeviceLinkPromptState::RateLimited { .. } => ("rate_limited".into(), None),
+                    DeviceLinkPromptState::CannotLink { .. } => ("cannot_link".into(), None),
+                    DeviceLinkPromptState::UpdateNewDevice => ("update_new_device".into(), None),
+                    DeviceLinkPromptState::UpdateThisDevice => ("update_this_device".into(), None),
+                    DeviceLinkPromptState::TooManyDevices => ("too_many_devices".into(), None),
+                    DeviceLinkPromptState::Linking => ("linking".into(), None),
+                    DeviceLinkPromptState::Linked => ("linked".into(), None),
+                    DeviceLinkPromptState::AddedElsewhere { .. } => {
+                        ("added_elsewhere".into(), None)
+                    }
+                    DeviceLinkPromptState::Ended { reason } => (
+                        format!("ended:{}", device_link_end_reason_label(*reason)),
+                        None,
+                    ),
+                };
+                DeviceLinkPromptV1 {
+                    prompt_id: prompt.prompt_id.clone(),
+                    slot_id_hex: prompt.slot_id_hex.clone(),
+                    state,
+                    code,
+                }
+            })
+            .collect();
+        Self {
+            new_device_state,
+            new_device_code,
+            prompts,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedDeviceV1 {
+    pub slot_id_hex: String,
+    pub is_this_device: bool,
+    pub label: String,
+    pub linked_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_by_slot_id_hex: Option<String>,
+    pub status: String,
+    pub add_to_all_chats: bool,
+    pub bring_history: bool,
+    pub removal_pending: bool,
+}
+
+impl From<&marmot_app::LinkedDevice> for LinkedDeviceV1 {
+    fn from(device: &marmot_app::LinkedDevice) -> Self {
+        use marmot_app::LinkedDeviceStatus;
+        let status = match device.status {
+            LinkedDeviceStatus::Active => "active",
+            LinkedDeviceStatus::Inactive => "inactive",
+            LinkedDeviceStatus::Leaving => "leaving",
+            LinkedDeviceStatus::Moved => "moved",
+        };
+        Self {
+            slot_id_hex: device.slot_id_hex.clone(),
+            is_this_device: device.is_this_device,
+            label: device.label.clone(),
+            linked_at: device.linked_at,
+            linked_by_slot_id_hex: device.linked_by_slot_id_hex.clone(),
+            status: status.into(),
+            add_to_all_chats: device.add_to_all_chats,
+            bring_history: device.bring_history,
+            removal_pending: device.removal_pending,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrecognizedSignInV1 {
+    pub slot_id_hex: String,
+    pub before_this_device: bool,
+    pub signed_in: bool,
+    pub state: String,
+    pub other_pq_key: bool,
+}
+
+impl From<&marmot_app::UnrecognizedSignIn> for UnrecognizedSignInV1 {
+    fn from(sign_in: &marmot_app::UnrecognizedSignIn) -> Self {
+        use marmot_app::UnrecognizedSignInState;
+        let state = match &sign_in.state {
+            UnrecognizedSignInState::Prompt => "prompt",
+            UnrecognizedSignInState::NotNow => "not_now",
+            UnrecognizedSignInState::LinkedElsewhere { .. } => "linked_elsewhere",
+            UnrecognizedSignInState::RejectedElsewhere => "rejected_elsewhere",
+        };
+        Self {
+            slot_id_hex: sign_in.slot_id_hex.clone(),
+            before_this_device: sign_in.before_this_device,
+            signed_in: sign_in.signed_in,
+            state: state.into(),
+            other_pq_key: sign_in.other_pq_key,
+        }
+    }
+}
+
+/// Deterministically maps each public account id to a scenario-level label.
+///
+/// Single-device accounts keep their sole participant label (preserving all
+/// single-device projections unchanged). Multi-device accounts map to their
+/// sorted participant labels joined by `+` so every node and adapter produces
+/// identical public protocol projections and state commitments.
+pub(crate) fn canonical_account_labels(
+    accounts_by_participant: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut participants_by_account: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (label, account) in accounts_by_participant {
+        participants_by_account
+            .entry(account.as_str())
+            .or_default()
+            .push(label.as_str());
+    }
+    participants_by_account
+        .into_iter()
+        .map(|(account, mut labels)| {
+            labels.sort_unstable();
+            (account.to_owned(), labels.join("+"))
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeCommandV1 {
     Initialize {
         participant: String,
         root: PathBuf,
         relay_urls: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blossom_endpoints: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_max_event_bytes: Option<u64>,
+        /// Optional Nostr secret key (`nsec1...` or hex) to sign this device
+        /// into an account shared with sibling participant nodes. Ignored when
+        /// `root` already holds a local identity (e.g. on process restart).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        import_nsec: Option<String>,
     },
     ConfigurePeers {
         accounts_by_participant: BTreeMap<String, String>,
@@ -120,6 +318,35 @@ pub enum NodeCommandV1 {
     ResumeMaintenance {
         action_id: String,
     },
+    RunDueMaintenance {
+        action_id: String,
+    },
+    StartDeviceLink {
+        action_id: String,
+    },
+    DeviceLinkSnapshot {
+        action_id: String,
+    },
+    LinkDevice {
+        action_id: String,
+        prompt_id: String,
+        label: String,
+        add_to_all_chats: bool,
+        bring_history: bool,
+    },
+    ConfirmDeviceLinkMatch {
+        action_id: String,
+    },
+    LinkedDevices {
+        action_id: String,
+    },
+    RemoveLinkedDevice {
+        action_id: String,
+        slot_id_hex: String,
+    },
+    DeviceSecurityStatus {
+        action_id: String,
+    },
     Barrier {
         action_id: String,
         barrier: String,
@@ -150,10 +377,24 @@ pub enum NodeResponseBodyV1 {
         message_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_id_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        welcome_count: Option<usize>,
     },
     Observation {
         action_id: String,
         observation: Box<NodeObservationV1>,
+    },
+    DeviceLink {
+        action_id: String,
+        snapshot: DeviceLinkSnapshotV1,
+    },
+    LinkedDevices {
+        action_id: String,
+        devices: Vec<LinkedDeviceV1>,
+    },
+    DeviceSecurityStatus {
+        action_id: String,
+        status: Box<marmot_app::DeviceSecurityStatus>,
     },
     BarrierReady {
         action_id: String,
@@ -263,8 +504,76 @@ impl NodeProgressV1 {
     }
 }
 
+/// Process-startup configuration for [`NodeServer`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeConfig {
+    pub default_blossom_endpoints: Vec<String>,
+    /// Optional override of supported MLS ciphersuite ids (16-bit IANA values).
+    /// `None` preserves [`marmot_app::MarmotAppConfig::default`].
+    pub supported_ciphersuites: Option<Vec<u16>>,
+    /// Zero maintenance quiet/jitter/ReInit windows while pinning the 1,000 ms
+    /// production settlement window. Honored only in `test-policy-overrides`
+    /// builds; fails closed otherwise.
+    pub immediate_maintenance: bool,
+}
+
+impl NodeConfig {
+    pub fn classical_only() -> Self {
+        Self {
+            supported_ciphersuites: Some(vec![cgka_traits::DEFAULT_CIPHERSUITE_ID]),
+            ..Self::default()
+        }
+    }
+}
+
+/// Whether this build honors [`NodeConfig::immediate_maintenance`].
+pub const fn honors_immediate_maintenance_override() -> bool {
+    cfg!(feature = "test-policy-overrides")
+}
+
+/// Parse a comma-separated list of known MLS ciphersuite ids (`0x0001,0x0020`
+/// or decimal `1,32`) for node CLI configuration.
+pub fn parse_ciphersuites_csv(raw: &str) -> Result<Vec<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("supported ciphersuites list must not be empty".into());
+    }
+    let mut suites = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("supported ciphersuites list contains an empty entry".into());
+        }
+        let id = if let Some(hex) = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+        {
+            u16::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex ciphersuite id: {token}"))?
+        } else {
+            token
+                .parse::<u16>()
+                .map_err(|_| format!("invalid ciphersuite id: {token}"))?
+        };
+        if cgka_engine::Ciphersuite::try_from(id)
+            .ok()
+            .and_then(cgka_engine::provider::ciphersuite_security_rank)
+            .is_none()
+        {
+            return Err(format!("unsupported MLS ciphersuite id: 0x{id:04x}"));
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate ciphersuite id: 0x{id:04x}"));
+        }
+        suites.push(id);
+    }
+    Ok(suites)
+}
+
 pub struct NodeServer {
     state: Option<NodeRuntimeState>,
+    config: NodeConfig,
 }
 
 struct NodeRuntimeState {
@@ -291,7 +600,21 @@ impl Default for NodeServer {
 
 impl NodeServer {
     pub fn new() -> Self {
-        Self { state: None }
+        Self::with_config(NodeConfig::default())
+    }
+
+    pub fn with_blossom_endpoints(default_blossom_endpoints: Vec<String>) -> Self {
+        Self::with_config(NodeConfig {
+            default_blossom_endpoints,
+            ..NodeConfig::default()
+        })
+    }
+
+    pub fn with_config(config: NodeConfig) -> Self {
+        Self {
+            state: None,
+            config,
+        }
     }
 
     pub async fn handle(&mut self, request: NodeRequestV1) -> NodeResponseV1 {
@@ -331,7 +654,20 @@ impl NodeServer {
                 participant,
                 root,
                 relay_urls,
-            } => self.initialize(participant, root, relay_urls).await,
+                blossom_endpoints,
+                relay_max_event_bytes,
+                import_nsec,
+            } => {
+                self.initialize(
+                    participant,
+                    root,
+                    relay_urls,
+                    blossom_endpoints,
+                    relay_max_event_bytes,
+                    import_nsec,
+                )
+                .await
+            }
             NodeCommandV1::Shutdown => {
                 self.shutdown().await;
                 Ok(NodeResponseBodyV1::Shutdown)
@@ -345,6 +681,9 @@ impl NodeServer {
         participant: String,
         root: PathBuf,
         relay_urls: Vec<String>,
+        blossom_endpoints: Vec<String>,
+        relay_max_event_bytes: Option<u64>,
+        import_nsec: Option<String>,
     ) -> Result<NodeResponseBodyV1, NodeErrorV1> {
         if self.state.is_some() {
             return Err(protocol_error(
@@ -359,12 +698,36 @@ impl NodeServer {
                 "node initialization requires at least one relay",
             ));
         }
+        if self.config.immediate_maintenance && !honors_immediate_maintenance_override() {
+            return Err(protocol_error(
+                "maintenance_timing_override_unavailable",
+                "immediate maintenance requires a test-policy-overrides build",
+            ));
+        }
+        let effective_blossom = if blossom_endpoints.is_empty() {
+            &self.config.default_blossom_endpoints
+        } else {
+            &blossom_endpoints
+        };
+        let mut config = harness_app_config(
+            &relay_urls,
+            relay_max_event_bytes.unwrap_or(HARNESS_RELAY_MAX_EVENT_BYTES),
+            effective_blossom,
+        );
+        if let Some(suites) = &self.config.supported_ciphersuites {
+            config = config.with_supported_ciphersuites(suites.iter().copied());
+        }
+        if self.config.immediate_maintenance {
+            config = config
+                .with_dev_settlement_quiescence_ms(1_000)
+                .with_dev_maintenance_timing(marmot_app::MaintenanceTiming::immediate());
+        }
         let home = AccountHome::open(&root);
         let app = MarmotApp::try_with_relays_and_account_home_and_config(
             &root,
             relay_urls.clone(),
             home,
-            MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+            config,
         )
         .map_err(app_node_error)?;
         let runtime = MarmotAppRuntime::new(app.clone());
@@ -383,18 +746,34 @@ impl NodeServer {
                 .cloned()
                 .map(TransportEndpoint::from)
                 .collect::<Vec<_>>();
-            runtime
-                .create_identity(AccountSetupRequest {
-                    default_relays: endpoints.clone(),
-                    bootstrap_relays: endpoints,
-                    publish_missing_relay_lists: true,
-                    publish_initial_key_package: true,
-                    ..AccountSetupRequest::default()
-                })
-                .await
-                .map_err(app_node_error)?
-                .account
-                .account_id_hex
+            if let Some(nsec) = import_nsec {
+                runtime
+                    .create_or_import_account(AccountSetupRequest {
+                        import_nsec: Some(nsec.into()),
+                        default_relays: endpoints.clone(),
+                        bootstrap_relays: endpoints,
+                        publish_missing_relay_lists: true,
+                        publish_initial_key_package: true,
+                        ..AccountSetupRequest::default()
+                    })
+                    .await
+                    .map_err(app_node_error)?
+                    .account
+                    .account_id_hex
+            } else {
+                runtime
+                    .create_identity(AccountSetupRequest {
+                        default_relays: endpoints.clone(),
+                        bootstrap_relays: endpoints,
+                        publish_missing_relay_lists: true,
+                        publish_initial_key_package: true,
+                        ..AccountSetupRequest::default()
+                    })
+                    .await
+                    .map_err(app_node_error)?
+                    .account
+                    .account_id_hex
+            }
         };
         let events = runtime.subscribe();
         self.state = Some(NodeRuntimeState {
@@ -428,17 +807,6 @@ impl NodeServer {
             NodeCommandV1::ConfigurePeers {
                 accounts_by_participant,
             } => {
-                if accounts_by_participant
-                    .values()
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    != accounts_by_participant.len()
-                {
-                    return Err(protocol_error(
-                        "duplicate_peer_account",
-                        "peer account aliases must be one-to-one",
-                    ));
-                }
                 state.accounts_by_participant = accounts_by_participant;
                 Ok(ack("configure_peers", 0, None))
             }
@@ -474,11 +842,22 @@ impl NodeServer {
                     .map_err(app_node_error)?;
                 state.groups.insert(group.clone(), group_id.clone());
                 state.active_group = Some(group);
+                let members = state
+                    .runtime
+                    .group_members(&state.account_id, &group_id)
+                    .await
+                    .map_err(app_node_error)?;
+                let founding_welcome_count: usize = members
+                    .iter()
+                    .filter(|member| !member.local)
+                    .map(|member| member.device_count as usize)
+                    .sum();
                 let message_ids = set_admins(state, &group_id, &initial_admin_accounts).await?;
-                Ok(ack_with_message_ids(
+                Ok(ack_with_create_group(
                     action_id,
                     message_ids,
-                    Some(hex::encode(group_id.as_slice())),
+                    hex::encode(group_id.as_slice()),
+                    founding_welcome_count,
                 ))
             }
             NodeCommandV1::InviteMembers {
@@ -636,6 +1015,105 @@ impl NodeServer {
                     .map_err(app_node_error)?;
                 Ok(ack(action_id, 0, None))
             }
+            NodeCommandV1::RunDueMaintenance { action_id } => {
+                state
+                    .runtime
+                    .run_due_maintenance(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(ack(action_id, 0, None))
+            }
+            NodeCommandV1::StartDeviceLink { action_id } => {
+                let snapshot = state
+                    .runtime
+                    .start_device_link(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::DeviceLinkSnapshot { action_id } => {
+                let snapshot = state
+                    .runtime
+                    .device_link_snapshot(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::LinkDevice {
+                action_id,
+                prompt_id,
+                label,
+                add_to_all_chats,
+                bring_history,
+            } => {
+                let snapshot = state
+                    .runtime
+                    .link_device(
+                        &state.account_id,
+                        &prompt_id,
+                        marmot_app::DeviceLinkChoices {
+                            label,
+                            add_to_all_chats,
+                            bring_history,
+                        },
+                    )
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::ConfirmDeviceLinkMatch { action_id } => {
+                let snapshot = state
+                    .runtime
+                    .confirm_device_link_match(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceLink {
+                    action_id,
+                    snapshot: DeviceLinkSnapshotV1::from(&snapshot),
+                })
+            }
+            NodeCommandV1::LinkedDevices { action_id } => {
+                let devices = state
+                    .runtime
+                    .linked_devices(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::LinkedDevices {
+                    action_id,
+                    devices: devices.iter().map(LinkedDeviceV1::from).collect(),
+                })
+            }
+            NodeCommandV1::RemoveLinkedDevice {
+                action_id,
+                slot_id_hex,
+            } => {
+                state
+                    .runtime
+                    .remove_linked_device(&state.account_id, slot_id_hex)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(ack(action_id, 0, None))
+            }
+            NodeCommandV1::DeviceSecurityStatus { action_id } => {
+                let status = state
+                    .runtime
+                    .device_security_status(&state.account_id)
+                    .await
+                    .map_err(app_node_error)?;
+                Ok(NodeResponseBodyV1::DeviceSecurityStatus {
+                    action_id,
+                    status: Box::new(status),
+                })
+            }
             NodeCommandV1::Barrier { action_id, barrier } => {
                 Ok(NodeResponseBodyV1::BarrierReady { action_id, barrier })
             }
@@ -652,13 +1130,45 @@ impl NodeServer {
     }
 }
 
-pub async fn run_node_jsonl<R, W>(reader: R, mut writer: W) -> std::io::Result<()>
+pub async fn run_node_jsonl<R, W>(reader: R, writer: W) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_node_jsonl_with_blossom(reader, writer, Vec::new()).await
+}
+
+pub async fn run_node_jsonl_with_blossom<R, W>(
+    reader: R,
+    writer: W,
+    blossom_endpoints: Vec<String>,
+) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_node_jsonl_with_config(
+        reader,
+        writer,
+        NodeConfig {
+            default_blossom_endpoints: blossom_endpoints,
+            ..NodeConfig::default()
+        },
+    )
+    .await
+}
+
+pub async fn run_node_jsonl_with_config<R, W>(
+    reader: R,
+    mut writer: W,
+    config: NodeConfig,
+) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut reader = reader;
-    let mut server = NodeServer::new();
+    let mut server = NodeServer::with_config(config);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -727,7 +1237,24 @@ where
 }
 
 pub async fn run_node_stdio() -> std::io::Result<()> {
-    run_node_jsonl(BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await
+    run_node_stdio_with_blossom(Vec::new()).await
+}
+
+pub async fn run_node_stdio_with_blossom(blossom_endpoints: Vec<String>) -> std::io::Result<()> {
+    run_node_stdio_with_config(NodeConfig {
+        default_blossom_endpoints: blossom_endpoints,
+        ..NodeConfig::default()
+    })
+    .await
+}
+
+pub async fn run_node_stdio_with_config(config: NodeConfig) -> std::io::Result<()> {
+    run_node_jsonl_with_config(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        config,
+    )
+    .await
 }
 
 async fn accept_active_invite(state: &mut NodeRuntimeState) -> Result<(), NodeErrorV1> {
@@ -762,11 +1289,7 @@ async fn observe_node(state: &mut NodeRuntimeState) -> Result<NodeObservationV1,
         .group_mls_state(&state.account_id, &group_id)
         .await
         .map_err(app_node_error)?;
-    let reverse = state
-        .accounts_by_participant
-        .iter()
-        .map(|(label, account)| (account.as_str(), label.as_str()))
-        .collect::<BTreeMap<_, _>>();
+    let reverse = canonical_account_labels(&state.accounts_by_participant);
     let mut members = state
         .runtime
         .group_members(&state.account_id, &group_id)
@@ -776,7 +1299,7 @@ async fn observe_node(state: &mut NodeRuntimeState) -> Result<NodeObservationV1,
         .map(|member| {
             reverse
                 .get(member.member_id_hex.as_str())
-                .map(|label| (*label).to_owned())
+                .cloned()
                 .unwrap_or_else(|| opaque_public_identity(&member.member_id_hex))
         })
         .collect::<Vec<_>>();
@@ -788,18 +1311,21 @@ async fn observe_node(state: &mut NodeRuntimeState) -> Result<NodeObservationV1,
         .map(|account| {
             reverse
                 .get(account.as_str())
-                .map(|label| (*label).to_owned())
+                .cloned()
                 .unwrap_or_else(|| opaque_public_identity(account))
         })
         .collect::<Vec<_>>();
     admins.sort();
     let protocol = public_protocol_projection(
         mls.epoch,
+        mls.ciphersuite,
+        mls.required_app_components,
         members,
         admins,
         group.profile.name.clone(),
         group.profile.description.clone(),
         mls.member_count,
+        mls.leaf_count,
     );
     let messages = state
         .app
@@ -1027,6 +1553,7 @@ fn ack(
         published,
         message_ids: Vec::new(),
         group_id_hex,
+        welcome_count: None,
     }
 }
 
@@ -1040,6 +1567,7 @@ fn ack_from_summary(
         published: summary.published,
         message_ids: summary.message_ids,
         group_id_hex,
+        welcome_count: None,
     }
 }
 
@@ -1053,6 +1581,22 @@ fn ack_with_message_ids(
         published: message_ids.len(),
         message_ids,
         group_id_hex,
+        welcome_count: None,
+    }
+}
+
+fn ack_with_create_group(
+    action_id: impl Into<String>,
+    message_ids: Vec<String>,
+    group_id_hex: String,
+    welcome_count: usize,
+) -> NodeResponseBodyV1 {
+    NodeResponseBodyV1::Ack {
+        action_id: action_id.into(),
+        published: message_ids.len(),
+        message_ids,
+        group_id_hex: Some(group_id_hex),
+        welcome_count: Some(welcome_count),
     }
 }
 
@@ -1087,6 +1631,10 @@ impl IntoAppNodeError for AppError {
         let retryable = is_retryable_app_error(&self);
         let resource_failure =
             retryable || matches!(&self, AppError::AccountWorkerResponseTimedOut);
+        let expected_refusal = matches!(
+            &self,
+            AppError::PeerPqKeyUnconfirmed | AppError::DeviceGroupRefused(_)
+        );
         let code = match self {
             AppError::AccountSessionBusy => "account_session_busy",
             AppError::AccountWorkerBusy => "account_worker_busy",
@@ -1097,17 +1645,32 @@ impl IntoAppNodeError for AppError {
             AppError::AccountCatchUp(_) => "account_catch_up",
             AppError::Publish(_) => "publish_failed",
             AppError::UnknownGroup(_) => "unknown_group",
+            AppError::PeerPqKeyUnconfirmed => "peer_pq_key_unconfirmed",
+            AppError::DeviceGroupRefused(_) => "device_group_refused",
             _ => "app_runtime_operation_failed",
+        };
+        let message = match &self {
+            AppError::AccountCatchUp(failure) => {
+                let classification = failure.classification();
+                format!(
+                    "application runtime operation failed ({}:{})",
+                    classification.failure_stage.as_str(),
+                    classification.error_class.as_str(),
+                )
+            }
+            _ => "application runtime operation failed".into(),
         };
         NodeErrorV1 {
             code: code.into(),
             category: if resource_failure {
                 SubjectFailureCategory::Resource
+            } else if expected_refusal {
+                SubjectFailureCategory::ExpectedRefusal
             } else {
                 SubjectFailureCategory::Environment
             },
             retryable,
-            message: "application runtime operation failed".into(),
+            message,
         }
     }
 }
@@ -1197,5 +1760,98 @@ mod tests {
             response.body,
             NodeResponseBodyV1::Error(NodeErrorV1 { code, .. }) if code == "wrong_protocol"
         ));
+    }
+
+    #[test]
+    fn account_catch_up_node_error_exposes_stage_and_error_class() {
+        let error = AppError::AccountCatchUp(marmot_app::AccountCatchUpFailure::new(
+            "account worker catch-up timed out".into(),
+            marmot_app::SyncFailureClassification::new(
+                marmot_app::SyncFailureStage::AccountWorker,
+                marmot_app::SyncErrorClass::Timeout,
+            ),
+        ));
+        let node_error = error.into_node_error();
+        assert_eq!(node_error.code, "account_catch_up");
+        assert!(
+            node_error.message.contains("account_worker") && node_error.message.contains("timeout"),
+            "expected privacy-safe stage and error class in message, got: {}",
+            node_error.message
+        );
+    }
+
+    #[test]
+    fn parse_ciphersuites_csv_accepts_known_hex_and_decimal_and_rejects_invalid() {
+        assert_eq!(parse_ciphersuites_csv("0x0001").unwrap(), vec![0x0001]);
+        assert_eq!(
+            parse_ciphersuites_csv("0x0001, 0x0020").unwrap(),
+            vec![0x0001, 0x0020]
+        );
+        assert_eq!(
+            parse_ciphersuites_csv("1,32").unwrap(),
+            vec![0x0001, 0x0020]
+        );
+        assert!(parse_ciphersuites_csv("").is_err());
+        assert!(parse_ciphersuites_csv("0x0001,").is_err());
+        assert!(parse_ciphersuites_csv("0x0001,0x0001").is_err());
+        assert!(parse_ciphersuites_csv("0x0002").is_err());
+        assert!(parse_ciphersuites_csv("0x9999").is_err());
+        assert!(parse_ciphersuites_csv("not-a-suite").is_err());
+    }
+
+    #[cfg(not(feature = "test-policy-overrides"))]
+    #[tokio::test]
+    async fn immediate_maintenance_fails_closed_without_test_policy_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = NodeServer::with_config(NodeConfig {
+            immediate_maintenance: true,
+            ..NodeConfig::default()
+        });
+        let response = server
+            .handle(NodeRequestV1::new(
+                "init",
+                NodeCommandV1::Initialize {
+                    participant: "alice".into(),
+                    root: root.path().to_path_buf(),
+                    relay_urls: vec!["ws://127.0.0.1:8080".into()],
+                    blossom_endpoints: Vec::new(),
+                    relay_max_event_bytes: None,
+                    import_nsec: None,
+                },
+            ))
+            .await;
+        assert!(matches!(
+            response.body,
+            NodeResponseBodyV1::Error(NodeErrorV1 { code, .. })
+                if code == "maintenance_timing_override_unavailable"
+        ));
+    }
+
+    #[test]
+    fn canonical_account_labels_preserve_single_device_and_sort_multi_device() {
+        let single = BTreeMap::from([
+            ("alice".into(), "acc_a".into()),
+            ("bob".into(), "acc_b".into()),
+        ]);
+        assert_eq!(
+            canonical_account_labels(&single),
+            BTreeMap::from([
+                ("acc_a".into(), "alice".into()),
+                ("acc_b".into(), "bob".into()),
+            ])
+        );
+
+        let multi = BTreeMap::from([
+            ("alice:phone".into(), "acc_a".into()),
+            ("alice:laptop".into(), "acc_a".into()),
+            ("bob:phone".into(), "acc_b".into()),
+        ]);
+        assert_eq!(
+            canonical_account_labels(&multi),
+            BTreeMap::from([
+                ("acc_a".into(), "alice:laptop+alice:phone".into()),
+                ("acc_b".into(), "bob:phone".into()),
+            ])
+        );
     }
 }

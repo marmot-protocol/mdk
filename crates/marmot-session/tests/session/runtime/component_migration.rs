@@ -548,3 +548,374 @@ async fn failing_self_updates_do_not_starve_healthy_groups_under_pass_cap() {
         assert_eq!(obligation.attempt_count, 2);
     }
 }
+
+#[tokio::test]
+async fn manual_self_update_promotes_periodic_leaf_refresh_out_of_periodic_jitter() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let key = SqlCipherKey::new("manual promotes periodic key").unwrap();
+    let mut old = AccountDeviceRuntime::new(
+        component_migration_session(database.clone(), &key, b"alice", false),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![]),
+        RecordingKeyPackages::default(),
+    );
+    let mut groups = Vec::new();
+    for name in ["immediate-jitter", "default-quiet", "default-nearly-due"] {
+        let (group_id, created) = old
+            .create_group(migration_group_request(name))
+            .await
+            .unwrap();
+        assert!(created.failures.is_empty());
+        let mut state = old.session().group_maintenance(&group_id).unwrap().unwrap();
+        state.periodic_enrolled = false;
+        state.next_periodic_rotation_at = None;
+        old.session().put_group_maintenance(&state).unwrap();
+        groups.push(group_id);
+    }
+    drop(old);
+    let [immediate_group, quiet_group, nearly_due_group] = groups.try_into().unwrap();
+
+    // Case 1: Under `MaintenanceTiming::immediate()`, background leaf-refresh
+    // queues a `Periodic` obligation in `Jitter` with a 10-minute delay. A
+    // manual self-update must coalesce onto that same obligation, promote it
+    // to `Manual`, cap its `not_before` to `now`, and rotate on the next pass.
+    let start = 100_000u64;
+    let wall = Arc::new(TestWallClock::new(start));
+    let mut runtime = migration_runtime(
+        database.clone(),
+        &key,
+        wall.clone(),
+        std::slice::from_ref(&immediate_group),
+        600_000,
+    );
+    let epoch_before = runtime.session().epoch(&immediate_group).unwrap().0;
+    runtime.run_due_maintenance().await.unwrap();
+    let periodic = runtime
+        .session()
+        .maintenance_obligations_for_group(&immediate_group)
+        .unwrap();
+    assert_eq!(periodic.len(), 1);
+    assert_eq!(periodic[0].trigger, cgka_traits::MaintenanceTrigger::Periodic);
+    assert_eq!(periodic[0].phase, cgka_traits::MaintenancePhase::Jitter);
+    let periodic_due = periodic[0]
+        .not_before
+        .expect("periodic leaf refresh must enter Jitter with a due time");
+    assert!(
+        periodic_due.0 >= start + 600 && periodic_due.0 <= start + 15 * 60,
+        "expected ~10m periodic jitter, got {periodic_due:?}"
+    );
+    assert_eq!(runtime.session().epoch(&immediate_group).unwrap().0, epoch_before);
+
+    let promoted_id = runtime
+        .schedule_manual_self_update(&immediate_group)
+        .unwrap();
+    assert_eq!(
+        promoted_id, periodic[0].id,
+        "manual request must coalesce onto the existing obligation id"
+    );
+    let after_promote = runtime
+        .session()
+        .maintenance_obligations_for_group(&immediate_group)
+        .unwrap();
+    assert_eq!(after_promote.len(), 1);
+    assert_eq!(
+        after_promote[0].trigger,
+        cgka_traits::MaintenanceTrigger::Manual
+    );
+    assert_eq!(after_promote[0].sampled_jitter_ms, 0);
+    assert_eq!(after_promote[0].not_before, Some(Timestamp(start)));
+
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        runtime.session().epoch(&immediate_group).unwrap().0,
+        epoch_before + 1,
+        "promoted manual self-update must rotate immediately instead of waiting 10 minutes"
+    );
+    assert!(
+        runtime
+            .session()
+            .own_leaf_missing_app_components(&immediate_group)
+            .unwrap()
+            .is_empty()
+    );
+    drop(runtime);
+
+    // Case 2 & 3: Under production `MaintenanceTiming::default()`:
+    // - A `Periodic` obligation still in `Quiet` gets manual jitter (<= 30 s)
+    //   instead of its original 10-minute periodic jitter.
+    // - A `Periodic` obligation already in `Jitter` with only 5 s left is NOT
+    //   pushed out to 25 s when promoted.
+    let monotonic = Arc::new(TestMonotonicClock::default());
+    let mut routing = StaticTransportRouting::new(vec![]).required_acks(1);
+    for group_id in [&quiet_group, &nearly_due_group] {
+        routing = routing.with_group_route(
+            group_id.clone(),
+            group_id.as_slice().to_vec(),
+            vec![TransportEndpoint("wss://group-a.example".into())],
+        );
+    }
+    let mut runtime = AccountDeviceRuntime::new(
+        component_migration_session(database, &key, b"alice", true),
+        RecordingAdapter::default(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        monotonic.clone(),
+        Arc::new(TestRandom::new(25_000)),
+    )
+    .with_maintenance_timing(MaintenanceTiming::default());
+
+    // Put `quiet_group` back into `Quiet` with a 10-minute Periodic jitter, and
+    // leave `nearly_due_group` in `Jitter` with 5 seconds left before `now`.
+    let mut quiet_ob = runtime
+        .session()
+        .maintenance_obligations_for_group(&quiet_group)
+        .unwrap()
+        .pop()
+        .unwrap();
+    quiet_ob.trigger = cgka_traits::MaintenanceTrigger::Periodic;
+    quiet_ob.phase = cgka_traits::MaintenancePhase::Quiet;
+    quiet_ob.quiet_since = Some(Timestamp(start));
+    quiet_ob.sampled_jitter_ms = 600_000;
+    quiet_ob.not_before = None;
+    runtime
+        .session()
+        .put_maintenance_obligation(&quiet_ob)
+        .unwrap();
+
+    let mut nearly_due_ob = runtime
+        .session()
+        .maintenance_obligations_for_group(&nearly_due_group)
+        .unwrap()
+        .pop()
+        .unwrap();
+    nearly_due_ob.trigger = cgka_traits::MaintenanceTrigger::Periodic;
+    nearly_due_ob.phase = cgka_traits::MaintenancePhase::Jitter;
+    nearly_due_ob.sampled_jitter_ms = 600_000;
+    nearly_due_ob.not_before = Some(Timestamp(start + 5));
+    runtime
+        .session()
+        .put_maintenance_obligation(&nearly_due_ob)
+        .unwrap();
+
+    let quiet_epoch_before = runtime.session().epoch(&quiet_group).unwrap().0;
+    let nearly_due_epoch_before = runtime.session().epoch(&nearly_due_group).unwrap().0;
+
+    assert_eq!(
+        runtime.schedule_manual_self_update(&quiet_group).unwrap(),
+        quiet_ob.id
+    );
+    assert_eq!(
+        runtime
+            .schedule_manual_self_update(&nearly_due_group)
+            .unwrap(),
+        nearly_due_ob.id
+    );
+
+    let promoted_quiet = runtime
+        .session()
+        .maintenance_obligation(&quiet_ob.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        promoted_quiet.trigger,
+        cgka_traits::MaintenanceTrigger::Manual
+    );
+    assert_eq!(promoted_quiet.phase, cgka_traits::MaintenancePhase::Quiet);
+    assert_eq!(promoted_quiet.sampled_jitter_ms, 25_000);
+
+    let promoted_nearly_due = runtime
+        .session()
+        .maintenance_obligation(&nearly_due_ob.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        promoted_nearly_due.trigger,
+        cgka_traits::MaintenanceTrigger::Manual
+    );
+    assert_eq!(
+        promoted_nearly_due.not_before,
+        Some(Timestamp(start + 5)),
+        "promotion must not push an earlier Jitter deadline further into the future"
+    );
+
+    // At `start + 5`, `nearly_due_group` rotates on its preserved deadline.
+    wall.set(start + 5);
+    monotonic.set_millis(5_000);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        runtime.session().epoch(&nearly_due_group).unwrap().0,
+        nearly_due_epoch_before + 1
+    );
+
+    // After the 60 s quiet window, `quiet_group` enters `Jitter` with the 25 s
+    // manual delay (not 600 s) and rotates at `start + 60 + 25`.
+    wall.set(start + 60);
+    monotonic.set_millis(60_000);
+    runtime.run_due_maintenance().await.unwrap();
+    let in_jitter = runtime
+        .session()
+        .maintenance_obligation(&quiet_ob.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(in_jitter.phase, cgka_traits::MaintenancePhase::Jitter);
+    assert_eq!(in_jitter.not_before, Some(Timestamp(start + 85)));
+    assert_eq!(
+        runtime.session().epoch(&quiet_group).unwrap().0,
+        quiet_epoch_before
+    );
+
+    wall.set(start + 85);
+    monotonic.set_millis(85_000);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        runtime.session().epoch(&quiet_group).unwrap().0,
+        quiet_epoch_before + 1
+    );
+}
+
+#[tokio::test]
+async fn manual_self_update_preserves_oversized_backoff_and_post_join_trigger() {
+    let dir = relaxed_storage_dir().unwrap();
+    let database = dir.path().join("alice.sqlite");
+    let key = SqlCipherKey::new("manual preserves guards key").unwrap();
+    let start = 100_000u64;
+    let wall = Arc::new(TestWallClock::new(start));
+    let mut runtime = AccountDeviceRuntime::new(
+        component_migration_session(database.clone(), &key, b"alice", true),
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![]).required_acks(1),
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    )
+    .with_maintenance_timing(MaintenanceTiming::immediate());
+
+    let (oversized_group, _) = runtime
+        .create_group(migration_group_request("oversized-backoff"))
+        .await
+        .unwrap();
+    let (post_join_group, _) = runtime
+        .create_group(migration_group_request("post-join-preserved"))
+        .await
+        .unwrap();
+    drop(runtime);
+
+    let mut runtime = migration_runtime(
+        database,
+        &key,
+        wall.clone(),
+        &[oversized_group.clone(), post_join_group.clone()],
+        0,
+    );
+
+    let oversized_id = cgka_traits::MessageId::new(vec![0x51; 32]);
+    let oversized_deadline = Timestamp(start + 3_600);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: oversized_id.clone(),
+            group_id: oversized_group.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::Periodic,
+            phase: cgka_traits::MaintenancePhase::Jitter,
+            created_at: Timestamp(start),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(
+                runtime.session().own_leaf_hash(&oversized_group).unwrap(),
+            ),
+            sampled_jitter_ms: 600_000,
+            not_before: Some(oversized_deadline),
+            attempt_count: 1,
+            semantic_rearm_count: 0,
+            last_failure_code: Some("event_too_large".into()),
+        })
+        .unwrap();
+
+    let post_join_id = cgka_traits::MessageId::new(vec![0x52; 32]);
+    let post_join_deadline = Timestamp(start + 600);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: post_join_id.clone(),
+            group_id: post_join_group.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
+            phase: cgka_traits::MaintenancePhase::Jitter,
+            created_at: Timestamp(start),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: None,
+            own_leaf_baseline_hash: Some(
+                runtime.session().own_leaf_hash(&post_join_group).unwrap(),
+            ),
+            sampled_jitter_ms: 600_000,
+            not_before: Some(post_join_deadline),
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+
+    let oversized_epoch_before = runtime.session().epoch(&oversized_group).unwrap().0;
+    let post_join_epoch_before = runtime.session().epoch(&post_join_group).unwrap().0;
+
+    assert_eq!(
+        runtime
+            .schedule_manual_self_update(&oversized_group)
+            .unwrap(),
+        oversized_id
+    );
+    assert_eq!(
+        runtime
+            .schedule_manual_self_update(&post_join_group)
+            .unwrap(),
+        post_join_id
+    );
+
+    let oversized = runtime
+        .session()
+        .maintenance_obligation(&oversized_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(oversized.trigger, cgka_traits::MaintenanceTrigger::Manual);
+    assert_eq!(oversized.sampled_jitter_ms, 0);
+    assert_eq!(
+        oversized.not_before,
+        Some(oversized_deadline),
+        "manual promotion must not bypass an event_too_large retry backoff"
+    );
+
+    let post_join = runtime
+        .session()
+        .maintenance_obligation(&post_join_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        post_join.trigger,
+        cgka_traits::MaintenanceTrigger::PostJoin,
+        "manual self-update must keep a PostJoin obligation's trigger intact"
+    );
+    assert_eq!(post_join.not_before, Some(post_join_deadline));
+
+    // Neither group rotates early at `start`.
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        runtime.session().epoch(&oversized_group).unwrap().0,
+        oversized_epoch_before
+    );
+    assert_eq!(
+        runtime.session().epoch(&post_join_group).unwrap().0,
+        post_join_epoch_before
+    );
+}

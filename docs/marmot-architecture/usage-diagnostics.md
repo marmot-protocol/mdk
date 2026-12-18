@@ -24,7 +24,7 @@ Shared-store migration 2 creates the sole consent receipt. The frozen v1 schema 
 unchanged. Existing enabled telemetry settings require acceptance of the expanded
 scope; `previously_enabled` supports a one-time explanation. Intervals, directory
 records, and audit settings survive. Consent belongs to the app root, not the
-machine; White Noise and `wn-agent` can ask separately.
+machine; separate host roots can ask independently.
 
 The legacy telemetry setter cannot grant consent. Its enable path requires an
 existing combined grant; its disable path revokes both pipelines. Endpoint,
@@ -76,18 +76,14 @@ The CLI hosts accept explicit `MARMOT_PRODUCT_ANALYTICS_EVENTS_ENDPOINT`,
 loopback override is `MARMOT_PRODUCT_ANALYTICS_ALLOW_LOOPBACK=1`; it permits only
 an exact loopback destination. Environment configuration never grants consent. Invalid optional analytics settings produce a fixed, redacted warning and leave host startup and diagnostic authorization intact.
 
-Use `wn [--json] usage-diagnostics show|enable|disable` or
-`wn-agent usage-diagnostics show|enable|disable [--home PATH] [--json]` for local
-controls. Active `wnd` owns its changes. `wn-agent` exposes a separate owner-only
-local management socket; its agent-control credentials and remote messages cannot
-accept this permission. Standalone `wn` collectors are silent. Frozen-cursor
-notification runtimes are always silent. The local controls report the
-saved permission separately from current exporter readiness. A standalone process
-can inspect a saved grant without loading the daemon's destination or registry;
-this does not authorize that process to export. Rust local administration uses
-`stored_usage_diagnostics_settings()`; normal export authorization still uses the
-effective settings and generation gate. Management connections have a separate
-four-client limit and cannot block regular agent-control admission.
+Use `wn [--json] usage-diagnostics show|enable|disable` for local CLI controls.
+Active `wnd` owns its changes. Standalone `wn` collectors are silent.
+Frozen-cursor notification runtimes are always silent. The local controls report
+the saved permission separately from current exporter readiness. A standalone
+process can inspect a saved grant without loading the daemon's destination or
+registry; this does not authorize that process to export. Rust local
+administration uses `stored_usage_diagnostics_settings()`; normal export
+authorization still uses the effective settings and generation gate.
 
 Report foreground/background/account-context boundaries through
 `set_product_analytics_activity`. Foreground sessions expire after 30 minutes of
@@ -270,9 +266,9 @@ platform jar, AndroidX annotations and kotlinx-coroutines. These are native/JVM
 record checks, not device consent-screen tests. C uses `just c-header`,
 `just c-parity-gate`, allocation-audit tests and `just c-smoke`.
 
-The published `wn-agent` build enables both optional exporters; configuration and
-consent still default off. Source builds of `wn`/`wnd` can enable both with
-`cargo build -p wn-cli --bins --features otlp-export,product-analytics-export`.
+Source builds of `wn`/`wnd` can enable both optional exporters with
+`cargo build -p wn-cli --bins --features otlp-export,product-analytics-export`;
+configuration and consent still default off.
 
 Connectivity coverage uses the latest bounded minute sample of app-wide relay
 health and emits one availability cell per sealed window. Quarantined groups are
@@ -297,7 +293,3 @@ A cumulative OTLP series first supplied after collection starts establishes its
 own baseline at first observation. Its initial exported count and histogram are
 zero; gauges remain current values. Temporarily absent series retain their
 baselines and previous values so later source resets are still detected.
-
-If the agent management socket is unavailable while a connector owns the root,
-local controls return an error instead of writing consent behind the active
-runtime. Stop the connector before using offline controls in this degraded case.

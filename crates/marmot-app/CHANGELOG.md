@@ -2,6 +2,42 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.23.0 - 2026-12-09
+
+### Breaking changes
+
+- Added public field `supported_ciphersuites: Vec<u16>` to `MarmotAppConfig` (use `MarmotAppConfig::white_noise().with_supported_ciphersuites(...)` or `..Default::default()`).
+- Changed `BackupHistoryAvailability.recovery_public_key` from `[u8; 32]` to `Vec<u8>`; `begin_recovery_words` now generates 24 BIP-39 English words (`RecoveryKeyVersion::V2`) when backups are newly enabled or recovery words are replaced (`#3975`).
+- Extended `AppInvitePlanSource` (`FoundingCreate`), `AppInviteTreeMode` (`Reference`), `AppInvitePlanMemberFailure` (`MissingRequiredCapabilities`, `BlobUploadFailed`), and `AppError` (`RatchetTreeBlobUploadFailed`) (`#3516`).
+- `AppGroupHydrationQuarantineReason` adds `UnsupportedCiphersuite` to mirror `GroupHydrationQuarantineReason::UnsupportedCiphersuite` for stored groups whose MLS ciphersuite is not enabled; exhaustive matches must handle it (`#3974`).
+- Re-exported `WelcomeDeliveryProblem` adds `ProofOfWorkRequired` when all answering inbox relays refuse an outbound Welcome for insufficient NIP-13 proof of work even after MDK's bounded PoW pre-check and retry; exhaustive matches must handle it.
+
+### Added
+
+- `MarmotAppConfig::with_supported_ciphersuites`, multi-suite KeyPackage inventory projection across primary and derived secondary slots, sign-in classification/pairing and compromise checks for secondary slots, and removed-device secondary slot withdrawal.
+- Wired creator ciphersuite selection into group creation, direct-conversation creation, own-account linked-sibling founding, and ordered multi-suite device pairing fallback while keeping default `supported_ciphersuites` strictly on `[0x0001]` under `#3973` Option A (`#3975`).
+- Added `kind 459` v2 (`want_private_key_packages_for_ciphersuite`) and `28 KiB` single-ciphersuite `kind 460` batching so siblings maintain, request, hand over, and admit private KeyPackages independently per ciphersuite without falling back to other suites or public KeyPackages (`#3975`).
+- Support Recovery Key v2 (`"v": 2` backup archives, heads, and `HKDF-SHA384` / `"marmot backup pointer v2"` pointers) while retaining legacy `"v": 1` writing for unreplaced 32-byte v1 roster keys and accepting both 24-word v2 and 12-word v1 phrases in `begin_backup_restore` (`marmot#545`).
+- `MarmotAppRuntime::abandon_uploaded_media` releases the staging rows of uploaded references a host will not admit, such as a `send = false` upload whose send was cancelled or refused for good, so those uploads no longer hold one of the account's 256 staging slots for seven days. References a pending or engine-owned message owns keep their staging (`#4102`).
+- `MarmotAppRuntime::submit_prepared_media_reply_snapshot` admits an uploaded media snapshot as a reply under a stable client token, with `submit_reply`'s `e` and `q` tags and target rule. It consumes the captured draft only while that revision is current and replies to the same target, so a newer or cleared composer draft no longer fails a media reply or its retry with `MessageDraftRevisionConflict` (`#4103`).
+- `MarmotAppRuntime::submit_tagged_media` durably admits uploaded attachments and application
+  tags in one message and recovers the same send with the original client token.
+- Added external ratchet-tree receive orchestration (`ratchet_tree_receive`), R10 download budget reservations and per-locator byte caps in bounded Blossom retrieval, off-worker rejoin confirmation (including startup-hydration deferral), `MarmotApp::expired_ratchet_tree_invites` / `dismiss_expired_ratchet_tree_invite`, and `0xF2E1` leaf capability registration (`#3516`).
+- Added `MarmotApp` send-by-reference upload/fallback orchestration, mixed-capability sequential invite splitting and Decision 9 Option A founding creation, `SiblingWelcomeV4` device-group Adds, off-worker `Job::RatchetTreeCustody` 30-day repair/deletion sweeps, and `expired_invitations` / `dismiss_expired_invitation` accessors returning `AppExpiredInvitation` (`#3516`).
+- Parse `limitation.min_pow_difficulty` from NIP-11 relay documents in `RelayCapsCache`, remember per-relay PoW difficulties learned from NIP-20 `pow:` rejections, and wire them through `AppRelayEventLimits` for outbound Welcome PoW pre-check and reactive retry.
+
+### Changed
+
+- Wired device-group history keys and `kind 473` deliveries to the active device group's ciphersuite, enforcing the `22 KiB` (`22,528`-byte) inline plaintext ceiling for `MLKEM768-X25519` and dynamically falling back to Blossom when oversized (`#3975`).
+- Enforced device-group ciphersuite matching and `own_signature_key_for_ciphersuite` selection in device pairing and device-group creation so new device groups adopt the confirmed KeyPackage's ciphersuite when supported (`#3975`).
+- Validated handed-over private KeyPackage device tags under the device group's active ciphersuite (`#3975`).
+
+### Fixed
+
+- Triggered external ratchet-tree Welcomes during founding group creation whenever inline Welcomes exceed a recipient relay's `max_event_bytes`, even when total size stays under the 64 KiB threshold (`#3975`).
+- Resolved canonical primary KeyPackage slots during post-quantum device pairing and device-group founding via the completion-aware account slot inventory, retrying incomplete reads within the pairing deadline while preserving refusal on completed missing-primary reads (`#4116`).
+- Durable batched invite plans now map unstarted caller-turn non-typed errors to per-member `StageFailed`, consolidate retry-cap handling across lookup/stage/drive errors, and re-queue rather than immediately failing with `EventTooLarge` when an interrupted multi-member size-refused batch shrinks to one invitee during roster reconciliation (`#3516`).
+
 ## 0.22.0 - 2026-12-06
 
 ### Fixed

@@ -28,8 +28,19 @@ impl MediaSubmissionGates {
 
 #[derive(Serialize, Deserialize)]
 struct MediaUploadReceipt {
+    #[serde(default = "MediaUploadReceipt::legacy_version")]
+    version: u8,
     fingerprint: [u8; 32],
     attachments: Vec<crate::media::MediaUploadAttachmentResult>,
+}
+
+impl MediaUploadReceipt {
+    const LEGACY_VERSION: u8 = 1;
+    const CURRENT_VERSION: u8 = 2;
+
+    const fn legacy_version() -> u8 {
+        Self::LEGACY_VERSION
+    }
 }
 
 enum MediaSendSources {
@@ -48,7 +59,18 @@ impl MediaSendSources {
         }
     }
 
-    fn fingerprint(&self, submission: &LocalMessageRequest) -> Result<Sha256, AppError> {
+    fn validate(&self) -> Result<(), AppError> {
+        match self {
+            Self::Bytes(request) => crate::media::validate_media_upload_batch(&request.attachments),
+            Self::Files(request, _) => request.validate(),
+        }
+    }
+
+    fn fingerprint(
+        &self,
+        submission: &LocalMessageRequest,
+        version: u8,
+    ) -> Result<Sha256, AppError> {
         macro_rules! descriptor {
             ($attachment:ident) => {
                 (
@@ -59,25 +81,28 @@ impl MediaSendSources {
                 )
             };
         }
+        let domain = match version {
+            MediaUploadReceipt::LEGACY_VERSION => b"mdk-local-media-upload-v1".as_slice(),
+            MediaUploadReceipt::CURRENT_VERSION => b"mdk-local-media-upload-v2".as_slice(),
+            _ => {
+                return Err(AppError::InvalidAppMessagePayload(
+                    "invalid media upload receipt".into(),
+                ));
+            }
+        };
         let (server, descriptors) = match self {
-            Self::Bytes(request) => {
-                crate::media::validate_media_upload_batch(&request.attachments)?;
-                (
-                    &request.blossom_server,
-                    request
-                        .attachments
-                        .iter()
-                        .map(|a| descriptor!(a))
-                        .collect::<Vec<_>>(),
-                )
-            }
-            Self::Files(request, _) => {
-                request.validate()?;
-                (
-                    &request.blossom_server,
-                    request.attachments.iter().map(|a| descriptor!(a)).collect(),
-                )
-            }
+            Self::Bytes(request) => (
+                &request.blossom_server,
+                request
+                    .attachments
+                    .iter()
+                    .map(|a| descriptor!(a))
+                    .collect::<Vec<_>>(),
+            ),
+            Self::Files(request, _) => (
+                &request.blossom_server,
+                request.attachments.iter().map(|a| descriptor!(a)).collect(),
+            ),
         };
         let input = serde_json::to_vec(&(
             submission.content.as_str(),
@@ -88,16 +113,38 @@ impl MediaSendSources {
         ))
         .map_err(|_| AppError::InvalidAppMessagePayload("invalid media submission".into()))?;
         let mut fingerprint = Sha256::new();
-        fingerprint.update(b"mdk-local-media-upload-v1");
+        fingerprint.update(domain);
         fingerprint.update(input);
         Ok(fingerprint)
     }
 
-    fn replay_fingerprint(self, mut fingerprint: Sha256) -> Result<[u8; 32], AppError> {
+    fn replay_fingerprint(
+        self,
+        mut fingerprint: Sha256,
+        version: u8,
+    ) -> Result<[u8; 32], AppError> {
+        let sanitize = match version {
+            MediaUploadReceipt::LEGACY_VERSION => false,
+            MediaUploadReceipt::CURRENT_VERSION => true,
+            _ => {
+                return Err(AppError::InvalidAppMessagePayload(
+                    "invalid media upload receipt".into(),
+                ));
+            }
+        };
         match self {
             Self::Bytes(request) => {
                 for attachment in request.attachments {
-                    fingerprint.update(hex::encode(Sha256::digest(&attachment.plaintext)));
+                    let digest = if sanitize {
+                        let sanitized = crate::media::image_sanitize::sanitize_attachment_bytes(
+                            &attachment.plaintext,
+                        )
+                        .map_err(|err| AppError::InvalidEncryptedMedia(err.message().into()))?;
+                        Sha256::digest(sanitized.as_ref())
+                    } else {
+                        Sha256::digest(&attachment.plaintext)
+                    };
+                    fingerprint.update(hex::encode(digest));
                 }
             }
             Self::Files(request, control) => {
@@ -108,13 +155,18 @@ impl MediaSendSources {
                         attachment.expected_size,
                         control.clone(),
                     )?;
-                    total += source.len() + MEDIA_AEAD_TAG_BYTES;
+                    let (len, digest) = if sanitize {
+                        source.plaintext_digest()?
+                    } else {
+                        source.raw_plaintext_digest()?
+                    };
+                    total += len + MEDIA_AEAD_TAG_BYTES;
                     if total > MAX_FILE_MEDIA_CIPHERTEXT_BYTES {
                         return Err(AppError::InvalidEncryptedMedia(
                             "file attachments exceed transfer bound".into(),
                         ));
                     }
-                    fingerprint.update(source.plaintext_digest()?);
+                    fingerprint.update(digest);
                 }
             }
         }
@@ -314,6 +366,13 @@ impl MarmotAppRuntime {
         let group = group.clone();
         tokio::spawn(async move {
             let owner = runtime.accounts.resolve(&account)?;
+            let app = runtime.accounts.app.clone();
+            let label = owner.label.clone();
+            let requested_group = group;
+            let group = crate::blocking_app_task(move || {
+                app.resolve_reinit_lineage_head_group_id(&label, &requested_group)
+            })
+            .await?;
             let Some(submission) = submission else {
                 let upload = runtime
                     .accounts
@@ -352,7 +411,7 @@ impl MarmotAppRuntime {
             let existing = runtime
                 .media_submission(&owner, &group_hex, &client_token)
                 .await?;
-            let fingerprint = sources.fingerprint(&submission)?;
+            sources.validate()?;
             if let Some(existing) = existing {
                 reject_media_replay_if_failed(&existing)?;
                 let receipt = existing
@@ -362,6 +421,8 @@ impl MarmotAppRuntime {
                 let receipt: MediaUploadReceipt = serde_json::from_str(receipt).map_err(|_| {
                     AppError::InvalidAppMessagePayload("invalid media upload receipt".into())
                 })?;
+                let receipt_version = receipt.version;
+                let fingerprint = sources.fingerprint(&submission, receipt_version)?;
                 let shared = &runtime.accounts.shared;
                 let permit = tokio::select! {
                     biased;
@@ -373,7 +434,7 @@ impl MarmotAppRuntime {
                 };
                 let fingerprint = blocking_app_task(move || {
                     let _permit = permit;
-                    sources.replay_fingerprint(fingerprint)
+                    sources.replay_fingerprint(fingerprint, receipt_version)
                 })
                 .await?;
                 if fingerprint != receipt.fingerprint {
@@ -400,11 +461,12 @@ impl MarmotAppRuntime {
                 ));
             }
 
+            let mut fingerprint =
+                sources.fingerprint(&submission, MediaUploadReceipt::CURRENT_VERSION)?;
             let upload = runtime
                 .accounts
                 .upload_media_payload(owner.clone(), &group, sources.into_payload())
                 .await?;
-            let mut fingerprint = fingerprint;
             for attachment in &upload.attachments {
                 fingerprint.update(&attachment.reference.plaintext_sha256);
             }
@@ -461,7 +523,10 @@ impl MarmotAppRuntime {
     /// Durable token admission after a completed upload. Shared validation in
     /// admission rejects a reference whose source epoch is no longer current.
     /// Any failure before acceptance releases the exact bound staging.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "owner, group, staging and message fields are separate admission inputs"
+    )]
     async fn admit_uploaded_media(
         &self,
         owner: AccountSummary,
@@ -478,6 +543,7 @@ impl MarmotAppRuntime {
             .map(|attachment| attachment.reference.clone())
             .collect();
         let receipt = MediaUploadReceipt {
+            version: MediaUploadReceipt::CURRENT_VERSION,
             fingerprint,
             attachments: upload.attachments.clone(),
         };
@@ -509,44 +575,79 @@ impl MarmotAppRuntime {
         match submission {
             Ok(accepted) => Ok((upload, Some(accepted))),
             Err(error) => {
-                let group_hex = hex::encode(group.as_slice());
-                let accounts = self.accounts.clone();
-                let admission = accounts
-                    .shared
-                    .local_submission_gate(&owner.account_id_hex)
-                    .lock_owned()
-                    .await;
-                let cleanup = blocking_app_task(move || {
-                    let _admission = admission;
-                    let account = accounts.resolve_original(&owner)?;
-                    let storage = if accounts.shared.lifecycle().is_stopping() {
-                        accounts
-                            .app
-                            .open_account_storage(&account.label)
-                            .ok_or(AppError::RuntimeStopping)?
-                    } else {
-                        accounts.app.account_storage(&account.label)?
-                    };
-                    let slots = upload
-                        .attachments
-                        .iter()
-                        .map(|attachment| {
-                            serde_json::to_value(attachment.reference.imeta_tag()).map_err(|_| {
-                                AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    storage
-                        .app_storage()
-                        .abandon_bound_attachment_uploads(&group_hex, &slots)?;
-                    Ok(())
-                })
-                .await;
+                let references = upload
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| attachment.reference)
+                    .collect();
+                let cleanup = self.release_bound_uploads(owner, group, references).await;
                 Err(crate::client::preserve_encrypted_media_upload_error(
                     error, cleanup,
                 ))
             }
         }
+    }
+
+    /// Release the staging of uploaded `attachments` the host will not admit:
+    /// a send cancelled after its upload returned, or one refused for good.
+    /// Staging a pending or engine-owned message owns is kept, so a reference
+    /// that was admitted after all, or is shared with an admitted send, stays.
+    /// Staged files are reclaimed by the media sweep. Repeating it is a no-op.
+    pub async fn abandon_uploaded_media(
+        &self,
+        account: &str,
+        group: &GroupId,
+        attachments: Vec<MediaAttachmentReference>,
+    ) -> Result<(), AppError> {
+        self.accounts.shared.lifecycle().ensure_running()?;
+        let owner = self.accounts.resolve(account)?;
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        self.release_bound_uploads(owner, group, attachments).await
+    }
+
+    /// Release the bound staging of `references`. The account's admission gate
+    /// is held throughout, so no admission can take ownership of a reference
+    /// between the ownership check and the release.
+    async fn release_bound_uploads(
+        &self,
+        owner: AccountSummary,
+        group: &GroupId,
+        references: Vec<MediaAttachmentReference>,
+    ) -> Result<(), AppError> {
+        let group_hex = hex::encode(group.as_slice());
+        let accounts = self.accounts.clone();
+        let admission = accounts
+            .shared
+            .local_submission_gate(&owner.account_id_hex)
+            .lock_owned()
+            .await;
+        blocking_app_task(move || {
+            let _admission = admission;
+            let account = accounts.resolve_original(&owner)?;
+            let storage = if accounts.shared.lifecycle().is_stopping() {
+                accounts
+                    .app
+                    .open_account_storage(&account.label)
+                    .ok_or(AppError::RuntimeStopping)?
+            } else {
+                accounts.app.account_storage(&account.label)?
+            };
+            let slots = references
+                .iter()
+                .map(|reference| {
+                    serde_json::to_value(reference.imeta_tag()).map_err(|_| {
+                        AppError::InvalidEncryptedMedia("invalid upload descriptor".into())
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            storage
+                .app_storage()
+                .abandon_bound_attachment_uploads(&group_hex, &slots)?;
+            Ok(())
+        })
+        .await
     }
 
     pub fn local_send_status(
@@ -619,6 +720,40 @@ impl MarmotAppRuntime {
         .await
     }
 
+    /// Durably admit the kind-9 payload accepted by `send_tagged_media`.
+    /// Keep the original caption, ordered upload references with their epoch
+    /// identities, and tags when replaying a client token.
+    pub async fn submit_tagged_media(
+        &self,
+        account: &str,
+        group: &GroupId,
+        attachments: Vec<MediaAttachmentReference>,
+        caption: Option<String>,
+        tags: Vec<Vec<String>>,
+        client_token: String,
+    ) -> Result<crate::LocalSendAcceptance, AppError> {
+        // An empty attachment list would otherwise admit a tagged text message.
+        if attachments.is_empty() {
+            return Err(AppError::InvalidAppMessagePayload(
+                "media message requires at least one attachment".into(),
+            ));
+        }
+        self.submit_local_message(
+            account,
+            group,
+            client_token,
+            LocalMessageRequest {
+                content: caption.unwrap_or_default(),
+                attachments,
+                tags,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Admit the captured ordinary-media payload, consuming only its unchanged draft.
     /// A newer or cleared draft never changes the payload or rejects admission.
     /// Retain the original revision and token for live retries. After restart,
@@ -639,6 +774,39 @@ impl MarmotAppRuntime {
             LocalMessageRequest {
                 content: caption.unwrap_or_default(),
                 reply_to: None,
+                attachments,
+                ..Default::default()
+            },
+            consuming_draft.map(LocalDraftAdmission::ConsumeIfCurrent),
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::submit_prepared_media_snapshot`] as a reply to `target_message_id`,
+    /// with [`Self::submit_reply`]'s target rule and `e` and `q` tags. The draft is
+    /// consumed only while that revision is current and replies to the same target.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per prepared media reply field"
+    )]
+    pub async fn submit_prepared_media_reply_snapshot(
+        &self,
+        account: &str,
+        group: &GroupId,
+        target_message_id: String,
+        attachments: Vec<MediaAttachmentReference>,
+        caption: Option<String>,
+        client_token: String,
+        consuming_draft: Option<crate::MessageDraftRevision>,
+    ) -> Result<crate::LocalSendAcceptance, AppError> {
+        self.submit_local_message(
+            account,
+            group,
+            client_token,
+            LocalMessageRequest {
+                content: caption.unwrap_or_default(),
+                reply_to: Some(target_message_id),
                 attachments,
                 ..Default::default()
             },
@@ -732,7 +900,10 @@ impl MarmotAppRuntime {
 
     /// Durably admit a NIP-22 thread message using [`Self::send_thread_message`]'s
     /// placement and tag rules. Attachment references must be in display order.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per thread message field"
+    )]
     pub async fn submit_thread_message(
         &self,
         account: &str,
@@ -824,7 +995,10 @@ impl MarmotAppRuntime {
     /// [`crate::LocalSendStatus::RefusedNewMembers`]. A listed account's
     /// devices, including ones it links later, receive it. The list is part
     /// of the request.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per custom event field plus the member list"
+    )]
     pub async fn submit_custom_event_to_members(
         &self,
         account: &str,
@@ -927,7 +1101,10 @@ impl MarmotAppRuntime {
 
     /// [`Self::submit_tagged_edit_for_local_send`] for an edit only `members`
     /// may receive, under [`Self::submit_custom_event_to_members`]'s rules.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API: one argument per edit field plus the member list"
+    )]
     pub async fn submit_tagged_edit_for_local_send_to_members(
         &self,
         account: &str,
@@ -999,6 +1176,7 @@ impl MarmotAppRuntime {
             let admission = gate.blocking_lock();
             shared.lifecycle().ensure_running()?;
             accounts.resolve_original(&account)?;
+            let group = app.resolve_reinit_lineage_head_group_id_rw(&account.label, &group)?;
             let (accepted, update) = app.admit_local_message_with_draft_policy_at(
                 &account.label,
                 &group,

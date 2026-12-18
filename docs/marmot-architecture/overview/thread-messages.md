@@ -108,10 +108,8 @@ A thread message counts wherever kind 9 does: chat-list preview, order, unread c
 edits of the chat-list preview, the sender's own read position, chat-list text search and timeline search, the
 `NewMessage` live update, Markdown content tokens and mention identities, local notifications, background-wake
 notifications, push to the other members (also when Linux sends it through `send_custom_event`, or the queue publishes
-it later), bringing back a locally deleted chat, author edits and deletes, history import, retention of its media
-keys in storage and in the engine, and the `wn-agent` feed (incoming messages with their parent as the reply target,
-edits and deletes, live and on replay; a message deleted before the agent sees it reaches the agent only as its
-deletion). The agent's own words in a thread under one of its items are the one exception: they send no
+it later), bringing back a locally deleted chat, author edits and deletes, history import, and retention of its media
+keys in storage and in the engine. The agent's own words in a thread under one of its items are the one exception: they send no
 notification, wake no one and are never unread, so they raise neither the unread count nor the @-badge
 ([above](#agent-items-in-threads)). They count everywhere else, the chat-list preview and order included.
 
@@ -119,10 +117,6 @@ A kind 1111 with a numeric `k` but no lowercase `e` is a comment without a paren
 author's edits and deletes and its attachments, and timeline search matches it as it matches every row. It stays a
 custom row, though: it is not chat activity, so the rest of the list does not apply. A kind 1111 with neither is a plain
 custom event.
-
-A deletion can reach the `wn-agent` feed after the message it deletes: a message deleted before the connector writes
-it is dropped, but one deleted after it was written arrives as the message followed by its deletion, live or on
-replay.
 
 Admin removal is the exception: a group admin removing another member's message applies to kind 9 only, on the sending
 and the receiving side. Extending it changes what receivers accept, so it needs its own change.

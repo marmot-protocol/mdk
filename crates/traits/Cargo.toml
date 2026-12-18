@@ -18,6 +18,7 @@ openmls_traits.workspace = true
 rand.workspace = true
 sha2.workspace = true
 web-time.workspace = true
+x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -31,3 +32,6 @@ workspace-hack.workspace = true
 [[bench]]
 name = "stored_message_codec"
 harness = false
+
+[lints]
+workspace = true

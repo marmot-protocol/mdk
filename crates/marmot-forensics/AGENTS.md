@@ -54,7 +54,8 @@ Shared JSONL forensic audit schema for Marmot incident capture.
   repin and receiver deployment before clients that emit it ship. See
   [Downstream: whitenoise-data](../../docs/marmot-architecture/audit-logging.md#downstream-whitenoise-data).
 - The v4 schema (`schema/audit-log-event.v4.schema.json`) is frozen: new fields go to v5 only, and
-  `AuditEventKind::without_v5_only_fields` strips any a v4 recorder cannot express (`publish_outcome.event_age_secs`).
+  `AuditEventKind::without_v5_only_fields` strips any a v4 recorder cannot express (`publish_outcome.event_age_secs`,
+  `group_context`'s `ciphersuite`); the v4 write path strips a record context's group `ciphersuite` the same way.
   Keep the frozen schema and the Rust kind catalog in lockstep. Two tests enforce
   two different halves of that, and both are load-bearing: `audit_log_event_schema_tracks_kind_catalog` compares the
   set of `type` tags, so it catches an added or removed *event kind* — it does not look at properties and passes

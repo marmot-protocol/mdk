@@ -51,3 +51,6 @@ tls_codec.workspace = true
 transport-nostr-adapter.workspace = true
 transport-nostr-peeler.workspace = true
 workspace-hack.workspace = true
+
+[lints]
+workspace = true

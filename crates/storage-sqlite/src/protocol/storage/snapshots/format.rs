@@ -2,6 +2,7 @@ use super::rows::{
     GroupStateCheckpoint, OpenMlsValueSnapshot, OrderedMessage, OrderedQueuedOutbound, Snapshot,
 };
 use crate::base::codec::{SensitiveBytes, serialize_sensitive};
+use crate::protocol::storage::record_codec::{decode_group_binary, encode_group};
 use crate::{deserialize, i64_to_u64, message_state_from_i64, message_state_to_i64, serialize};
 use cgka_traits::message::MessageRecord;
 use cgka_traits::storage::{StorageError, StorageResult};
@@ -9,7 +10,8 @@ use cgka_traits::types::{EpochId, GroupId, MessageId};
 use serde::de::DeserializeOwned;
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"MDKS";
-const SNAPSHOT_VERSION: u16 = 2;
+const SNAPSHOT_VERSION_V2: u16 = 2;
+const SNAPSHOT_VERSION: u16 = 3;
 const MAX_FIELD_LEN: usize = 1 << 30;
 const MAX_LIST_ITEMS: usize = 1 << 20;
 
@@ -41,7 +43,7 @@ fn encode_ref(snapshot: &SnapshotRef<'_>) -> StorageResult<SensitiveBytes> {
     let mut encoder = Encoder::new(encoded_len);
     encoder.bytes(SNAPSHOT_MAGIC)?;
     encoder.u16(SNAPSHOT_VERSION)?;
-    encoder.var(&prepared.group)?;
+    encoder.var(prepared.group.as_slice())?;
     encoder.option_list(snapshot.messages, |message, index, encoder| {
         encoder.u64(i64_to_u64(message.insert_order)?)?;
         encode_message(
@@ -74,12 +76,15 @@ pub(super) fn decode(bytes: &[u8]) -> StorageResult<Snapshot> {
     let mut decoder = Decoder::new(bytes);
     decoder.expect(SNAPSHOT_MAGIC, "snapshot magic")?;
     let version = decoder.u16("snapshot version")?;
-    if version != SNAPSHOT_VERSION {
-        return Err(serialization(format!(
-            "unsupported group snapshot version {version}"
-        )));
-    }
-    let group = decoder.json("group")?;
+    let group = match version {
+        SNAPSHOT_VERSION_V2 => decoder.json("group")?,
+        SNAPSHOT_VERSION => decode_group_binary(decoder.var("group")?)?,
+        _ => {
+            return Err(serialization(format!(
+                "unsupported group snapshot version {version}"
+            )));
+        }
+    };
     let messages = decoder.option_list("messages", |decoder| {
         let insert_order = decoder.i64_from_u64("message insert order")?;
         let id = MessageId::new(decoder.var("message id")?.to_vec());
@@ -164,7 +169,7 @@ pub(super) fn decode_checkpoint(bytes: &[u8]) -> StorageResult<GroupStateCheckpo
 }
 
 struct PreparedSnapshot {
-    group: Vec<u8>,
+    group: SensitiveBytes,
     message_deferred: Vec<Option<Vec<u8>>>,
     queued: Vec<SensitiveBytes>,
 }
@@ -172,7 +177,7 @@ struct PreparedSnapshot {
 impl PreparedSnapshot {
     fn new(snapshot: &SnapshotRef<'_>) -> StorageResult<Self> {
         Ok(Self {
-            group: serialize(&snapshot.group)?,
+            group: encode_group(snapshot.group)?,
             message_deferred: snapshot
                 .messages
                 .unwrap_or_default()
@@ -518,7 +523,7 @@ mod tests {
     use crate::base::test_support::{gid, sample_group};
 
     #[test]
-    fn state_scoped_v2_has_stable_golden_bytes() {
+    fn state_scoped_v2_golden_bytes_still_decode_and_v3_uses_binary_group() {
         let snapshot = Snapshot {
             group: sample_group(gid(1), 0, 0),
             messages: None,
@@ -527,11 +532,30 @@ mod tests {
             validated_tree_marker: None,
             openmls_values: Vec::new(),
         };
+        let legacy_v2 = hex::decode(
+            "4d444b530002410f7b226964223a5b312c312c312c315d2c226e616d65223a2273616d706c65222c226465736372697074696f6e223a2264657363222c2265706f6368223a302c226d656d62657273223a5b5d2c2272657175697265645f6361706162696c6974696573223a7b2270726f706f73616c73223a5b5d2c22657874656e73696f6e73223a5b5d2c226170705f636f6d706f6e656e7473223a7b22696473223a5b5d7d7d2c2270726f746f636f6c5f70726f66696c65223a226c6567616379222c2272656d6f766564223a66616c73652c22756e7265636f76657261626c65223a66616c73652c226a6f696e5f65706f6368223a302c226c6f63616c5f636f70795f696e7374616c6c5f65706f6368223a307d000000000000",
+        )
+        .unwrap();
+        let decoded_v2 = decode(&legacy_v2).unwrap();
+        assert_eq!(decoded_v2.group, snapshot.group);
+        assert!(decoded_v2.messages.is_none());
+        assert!(decoded_v2.queued_outbound.is_none());
+        assert!(decoded_v2.openmls_values.is_empty());
+
         let encoded = encode(&snapshot).unwrap();
-        assert_eq!(
-            hex::encode(encoded.as_slice()),
-            "4d444b530002410f7b226964223a5b312c312c312c315d2c226e616d65223a2273616d706c65222c226465736372697074696f6e223a2264657363222c2265706f6368223a302c226d656d62657273223a5b5d2c2272657175697265645f6361706162696c6974696573223a7b2270726f706f73616c73223a5b5d2c22657874656e73696f6e73223a5b5d2c226170705f636f6d706f6e656e7473223a7b22696473223a5b5d7d7d2c2270726f746f636f6c5f70726f66696c65223a226c6567616379222c2272656d6f766564223a66616c73652c22756e7265636f76657261626c65223a66616c73652c226a6f696e5f65706f6368223a302c226c6f63616c5f636f70795f696e7374616c6c5f65706f6368223a307d000000000000"
+        let expected_v3_hex = "4d444b53000340404d444b4752000104010101010673616d706c65046465736300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+        assert_eq!(hex::encode(encoded.as_slice()), expected_v3_hex);
+        assert!(
+            encoded.as_slice().len() < legacy_v2.len(),
+            "v3 binary group snapshot ({}) should be smaller than v2 JSON group ({})",
+            encoded.as_slice().len(),
+            legacy_v2.len()
         );
+        let decoded_v3 = decode(&hex::decode(expected_v3_hex).unwrap()).unwrap();
+        assert_eq!(decoded_v3.group, snapshot.group);
+        assert!(decoded_v3.messages.is_none());
+        assert!(decoded_v3.queued_outbound.is_none());
+        assert!(decoded_v3.openmls_values.is_empty());
     }
 
     #[test]
@@ -602,9 +626,9 @@ mod tests {
         // values list. The offsets below count back from the end.
         let good = encode(&snapshot).unwrap().as_slice().to_vec();
         let mut layout = [SNAPSHOT_MAGIC.as_slice(), &SNAPSHOT_VERSION.to_be_bytes()].concat();
-        let group = serialize(&snapshot.group).unwrap();
+        let group = encode_group(&snapshot.group).unwrap();
         cgka_traits::app_components::encode_quic_varint(group.len() as u64, &mut layout).unwrap();
-        layout.extend_from_slice(&group);
+        layout.extend_from_slice(group.as_slice());
         layout.extend_from_slice(&[0; 6]);
         assert_eq!(good, layout, "tail layout moved");
         let at = |offset: usize, tag: u8| {

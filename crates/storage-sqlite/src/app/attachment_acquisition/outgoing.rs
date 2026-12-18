@@ -103,15 +103,44 @@ impl SqliteAppStorage {
         tokens: &[Vec<u8>],
         slots: &[(serde_json::Value, [u8; 32])],
     ) -> StorageResult<()> {
+        self.bind_uploads(tokens, None, slots)
+    }
+
+    /// Rebind uploads encrypted again for `group` at `source_epoch` to their
+    /// new descriptors, as [`Self::bind_attachment_uploads`]. `group` is the
+    /// staged one, or the `ReInit` successor that replaced it. Ownership and
+    /// promotion match a row on its group, epoch and slot together, so all
+    /// three move in one savepoint: a failed row moves none of the batch,
+    /// even inside a caller's transaction that goes on to commit.
+    pub fn rebind_attachment_uploads(
+        &self,
+        tokens: &[Vec<u8>],
+        group: &str,
+        source_epoch: u64,
+        slots: &[(serde_json::Value, [u8; 32])],
+    ) -> StorageResult<()> {
+        self.bind_uploads(tokens, Some((group, source_epoch)), slots)
+    }
+
+    fn bind_uploads(
+        &self,
+        tokens: &[Vec<u8>],
+        rebind: Option<(&str, u64)>,
+        slots: &[(serde_json::Value, [u8; 32])],
+    ) -> StorageResult<()> {
         if tokens.len() != slots.len() {
             return Err(invalid("outgoing attachment completion mismatch"));
         }
-        self.connection.with_transaction(|| {
+        let group = rebind.map(|(group, _)| canonical_group_id_hex(group));
+        let source_epoch = rebind.map(|(_, epoch)| u64_to_i64(epoch)).transpose()?;
+        // A savepoint, so a failed row undoes the batch even inside a
+        // caller's transaction that goes on to commit.
+        self.connection.with_savepoint(|| {
             let conn=self.lock()?;
             for (token,(slot,digest)) in tokens.iter().zip(slots) {
                 let slot=serde_json::to_string(slot).map_err(|_|invalid("invalid outgoing attachment slot"))?;
                 if slot.len()>MAX_DESCRIPTOR_BYTES {return Err(invalid("outgoing attachment descriptor exceeds bound"));}
-                if conn.execute("UPDATE outgoing_attachment_uploads SET slot_json=?2 WHERE token=?1 AND plaintext_digest=?3",params![token,slot,&digest[..]]).storage()?!=1 {
+                if conn.execute("UPDATE outgoing_attachment_uploads SET slot_json=?2,source_epoch=coalesce(?4,source_epoch),group_id_hex=coalesce(?5,group_id_hex) WHERE token=?1 AND plaintext_digest=?3",params![token,slot,&digest[..],source_epoch,group.as_deref()]).storage()?!=1 {
                     return Err(invalid("outgoing attachment reservation unavailable"));
                 }
             }
@@ -278,19 +307,35 @@ impl SqliteAppStorage {
         group: &str,
         slots: &[serde_json::Value],
     ) -> StorageResult<()> {
-        let group = canonical_group_id_hex(group);
-        let group = group.as_ref();
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
+            // An upload binds its staging to the chat's head at upload time;
+            // the caller may name any hop of the chat's `ReInit` chain.
+            let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(&conn, group)?;
+            let sql = format!(
+                "SELECT token FROM outgoing_attachment_uploads WHERE slot_json=? AND {}",
+                crate::app::reinit_lineage::group_in_clause("group_id_hex", chain.len())
+            );
             for slot in slots {
                 let slot = serde_json::to_string(slot)
                     .map_err(|_| invalid("invalid outgoing attachment slot"))?;
-                let mut stmt = conn.prepare("SELECT token FROM outgoing_attachment_uploads WHERE group_id_hex=?1 AND slot_json=?2").storage()?;
-                let tokens = stmt.query_map(params![group,slot],|row|row.get::<_,Vec<u8>>(0)).storage()?.collect::<Result<Vec<_>,_>>().storage()?;
+                let mut stmt = conn.prepare(&sql).storage()?;
+                let tokens = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(std::iter::once(&slot).chain(&chain)),
+                        |row| row.get::<_, Vec<u8>>(0),
+                    )
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?;
                 drop(stmt);
                 for token in tokens {
-                    if !staging_has_unfulfilled_owner(&conn,&token,outgoing_now(),None)? {
-                        conn.execute("DELETE FROM outgoing_attachment_uploads WHERE token=?1",[token]).storage()?;
+                    if !staging_has_unfulfilled_owner(&conn, &token, outgoing_now(), None)? {
+                        conn.execute(
+                            "DELETE FROM outgoing_attachment_uploads WHERE token=?1",
+                            [token],
+                        )
+                        .storage()?;
                     }
                 }
             }

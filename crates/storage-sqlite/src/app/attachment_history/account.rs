@@ -45,6 +45,25 @@ impl AccountAttachmentQuery {
         result.senders.dedup();
         Ok(result)
     }
+    /// This canonical query with each selected group widened to every hop of
+    /// its `ReInit` chain.
+    fn with_lineage_hops(&self, conn: &Connection) -> Result<Self, StorageError> {
+        let mut result = self.clone();
+        if self.groups.is_empty() {
+            return Ok(result);
+        }
+        result.groups.clear();
+        for group in &self.groups {
+            result
+                .groups
+                .extend(crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(
+                    conn, group,
+                )?);
+        }
+        result.groups.sort();
+        result.groups.dedup();
+        Ok(result)
+    }
     fn accepts(&self, group: &str, sender: &str) -> bool {
         // Query IDs are canonical hex; imported historical rows can retain casing.
         // Keep the stored ordering key and returned identity intact for continuation.
@@ -69,6 +88,9 @@ pub struct AccountAttachmentVersion {
     revision: i64,
     additions: i64,
     expiry_watermark: Option<u64>,
+    /// Every stitched `ReInit` edge: a stitch changes which hops a selection
+    /// covers and which head names an entry.
+    lineage: Option<String>,
     pub next_expiry: Option<u64>,
 }
 impl PartialEq for AccountAttachmentVersion {
@@ -77,6 +99,7 @@ impl PartialEq for AccountAttachmentVersion {
             && self.revision == other.revision
             && self.additions == other.additions
             && self.expiry_watermark == other.expiry_watermark
+            && self.lineage == other.lineage
     }
 }
 impl Eq for AccountAttachmentVersion {}
@@ -86,6 +109,7 @@ impl AccountAttachmentVersion {
         self.store_epoch != previous.store_epoch
             || self.revision != previous.revision
             || self.expiry_watermark != previous.expiry_watermark
+            || self.lineage != previous.lineage
     }
 }
 
@@ -159,6 +183,15 @@ fn version(
             .storage()?,
         revision,
         additions,
+        lineage: conn
+            .query_row_cached(
+                "SELECT group_concat(edge, ',') FROM (
+                    SELECT predecessor_group_id_hex || '>' || successor_group_id_hex AS edge
+                    FROM app_group_reinit_continuity ORDER BY predecessor_group_id_hex)",
+                [],
+                |r| r.get(0),
+            )
+            .storage()?,
         expiry_watermark: conn.query_row_cached("SELECT max(retention_expires_at) FROM attachment_history WHERE visible=1 AND retention_expires_at IS NOT NULL AND retention_expires_at<=?1",[now],|r|r.get::<_,Option<i64>>(0)).storage()?.map(|v|u64::try_from(v).map_err(|_|AccountAttachmentHistoryError::InvalidQuery)).transpose()?,
         next_expiry: conn.query_row_cached("SELECT min(retention_expires_at) FROM attachment_history WHERE visible=1 AND retention_expires_at IS NOT NULL AND retention_expires_at>?1",[now],|r|r.get::<_,Option<i64>>(0)).storage()?.map(|v|u64::try_from(v).map_err(|_|AccountAttachmentHistoryError::InvalidQuery)).transpose()?,
     })
@@ -226,6 +259,10 @@ impl SqliteAppStorage {
                     return Err(AccountAttachmentHistoryError::RestartRequired);
                 }
             }
+            // A selected chat continued through `ReInit` selects every hop of
+            // its chain, and entries name the chat's current head.
+            let filter = query.with_lineage_hops(conn)?;
+            let mut heads = std::collections::HashMap::<String, String>::new();
             let mut values = vec![
                 Value::Integer(query.min_timeline_at.unwrap_or(0) as i64),
                 Value::Integer(query.max_timeline_at.unwrap_or(i64::MAX as u64) as i64),
@@ -264,7 +301,7 @@ impl SqliteAppStorage {
                 );
                 let expiry: Option<i64> = row.get("retention_expires_at").storage()?;
                 if expiry.is_some_and(|v| v < 0 || v as u64 <= now)
-                    || !query.accepts(&group, &sender)
+                    || !filter.accepts(&group, &sender)
                 {
                     key = Some(current_key);
                     continue;
@@ -287,8 +324,24 @@ impl SqliteAppStorage {
                 } else {
                     entry_from_row(row).storage()?
                 };
+                // Only a stitched predecessor is renamed; every other row
+                // keeps its stored identity (including historical casing).
+                let head = match heads.get(&group) {
+                    Some(head) => head.clone(),
+                    None => {
+                        let head =
+                            crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, &group)?;
+                        let head = if head == canonical_group_id_hex(&group) {
+                            group.clone()
+                        } else {
+                            head
+                        };
+                        heads.insert(group.clone(), head.clone());
+                        head
+                    }
+                };
                 entries.push(AccountAttachmentEntry {
-                    group_id_hex: group,
+                    group_id_hex: head,
                     attachment,
                     metadata_limited,
                 });

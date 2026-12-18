@@ -72,7 +72,7 @@ use crate::backup_archive::{
     seal_backup_bundle, seal_backup_small_state,
 };
 use crate::history_bundle::{
-    ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, is_chat_hex,
+    ChatPosition, HISTORY_BUNDLE_MAX_PLAINTEXT, HistoryBundle, ReInitLink, is_chat_hex,
 };
 use crate::history_delivery::{MAX_BLOSSOM_BUNDLES, blossom_server_for_endpoint};
 use crate::media::{
@@ -132,6 +132,58 @@ fn canonical_endpoint_key(endpoint: &TransportEndpoint) -> String {
         .unwrap_or_else(|_| trimmed.to_owned())
 }
 
+/// `chats` and every group a `ReInit` chain leads from to one of them: a
+/// predecessor a history import linked is stored but not held until the
+/// client opens again.
+fn with_reinit_predecessors(
+    storage: &storage_sqlite::SqliteAppStorage,
+    mut chats: Vec<GroupId>,
+) -> Result<Vec<GroupId>, AppError> {
+    let mut held = chats
+        .iter()
+        .map(|chat| hex::encode(chat.as_slice()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let edges = storage.list_reinit_continuity_edges()?;
+    // Each pass adds a hop back; the ledger is acyclic, so they end.
+    loop {
+        let found = edges
+            .iter()
+            .filter(|edge| {
+                held.contains(&edge.successor_group_id_hex)
+                    && !held.contains(&edge.predecessor_group_id_hex)
+            })
+            .map(|edge| edge.predecessor_group_id_hex.clone())
+            .collect::<Vec<_>>();
+        if found.is_empty() {
+            return Ok(chats);
+        }
+        for predecessor in found {
+            chats.push(GroupId::new(hex::decode(&predecessor)?));
+            held.insert(predecessor);
+        }
+    }
+}
+
+/// The `ReInit`s whose groups are both among `chats`.
+fn backup_lineage(
+    storage: &storage_sqlite::SqliteAppStorage,
+    chats: &[GroupId],
+) -> Result<Vec<ReInitLink>, AppError> {
+    let chats = chats
+        .iter()
+        .map(|chat| hex::encode(chat.as_slice()))
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(storage
+        .list_reinit_continuity_edges()?
+        .into_iter()
+        .filter(|edge| {
+            chats.contains(&edge.predecessor_group_id_hex)
+                && chats.contains(&edge.successor_group_id_hex)
+        })
+        .map(ReInitLink::from)
+        .collect())
+}
+
 fn backup_error(reason: &'static str) -> AppError {
     AppError::DeviceGroupRefused(reason)
 }
@@ -176,7 +228,7 @@ pub(super) async fn read_backup_pointer_discovery(
     account_id_hex: &str,
     key: &[u8],
 ) -> Result<BackupPointerDiscovery, AppError> {
-    let address = backup_address(key);
+    let address = backup_address(key)?;
     let query = DirectoryEventQuery::address(
         KIND_BACKUP_POINTER,
         account_id_hex,
@@ -268,6 +320,9 @@ pub(crate) struct BackupPass {
 struct BackupWrite {
     writer: DeviceSlotId,
     chats: Vec<GroupId>,
+    /// The `ReInit`s between `chats`, so a reader holding only a newer group
+    /// restores an older one's history into the same conversation.
+    lineage: Vec<ReInitLink>,
 }
 
 /// What a [`BackupPass`] found and built, or why it stopped.
@@ -302,6 +357,12 @@ impl BackupPass {
     }
 
     async fn pass(&self) -> Result<PassReport, AppError> {
+        if marmot_session::recovery_key_version(&self.key).is_none() {
+            return Ok(PassReport {
+                newest: None,
+                pointer: None,
+            });
+        }
         let (listed, replaces) = self.fetch_pointer().await?;
         self.delete_condemned(&listed).await;
         let newest = listed.first().map(|entry| entry.written_at);
@@ -413,7 +474,12 @@ impl BackupPass {
 
     /// Delete each condemned blob whose delete is due, unless `listed` names
     /// its backup: then it is the pointer's again, and forgotten. A failed
-    /// delete waits longer each time and is given up after a week.
+    /// delete waits longer each time and is given up after a week. Once the
+    /// signer refused or did not answer a delete, the rest of the due deletes
+    /// back off like failed ones without asking it again, and are kept for a
+    /// later try even past their week, since they were not tried. Cleanup
+    /// never stops the pass: a signer that declines deletes may still sign
+    /// backups.
     async fn delete_condemned(&self, listed: &[PointerEntry]) {
         let (key, started_at) = (self.key.clone(), self.started_at);
         let Ok(due) = self
@@ -431,21 +497,33 @@ impl BackupPass {
             .map(|entry| entry.id.as_str())
             .collect::<BTreeSet<_>>();
         let mut failed = 0_usize;
+        let mut signer_stopped = false;
         for blob in due {
-            let deleted = if listed.contains(hex::encode(blob.backup_id).as_str()) {
+            let listed_again = listed.contains(hex::encode(blob.backup_id).as_str());
+            let tried = !listed_again && !signer_stopped;
+            let deleted = if listed_again {
                 true
+            } else if signer_stopped {
+                false
             } else {
-                delete_blossom_blob(
+                match delete_blossom_blob(
                     &blob.server,
                     &blob.sha256,
                     self.signer.as_ref(),
                     &self.transport,
                 )
                 .await
-                .is_ok()
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        signer_stopped = error.stops_server_fallback();
+                        false
+                    }
+                }
             };
             let now = unix_now_seconds();
-            let forget = deleted || now >= blob.condemned_at.saturating_add(DELETE_FOR_SECS);
+            let forget =
+                deleted || (tried && now >= blob.condemned_at.saturating_add(DELETE_FOR_SECS));
             if !forget {
                 failed += 1;
             }
@@ -487,12 +565,15 @@ impl BackupPass {
         write: &BackupWrite,
         now: u64,
     ) -> Result<(PointerEntry, BackupIndex), AppError> {
+        let version = marmot_session::recovery_key_version(&self.key)
+            .ok_or_else(|| backup_error("backup_recovery_key"))?;
         let id = new_backup_id();
-        let archive_key = Arc::new(ArchiveKey::generate());
+        let archive_key = Arc::new(ArchiveKey::generate(version));
         let key = self.key.clone();
         self.ledger(move |storage| Ok(storage.app_storage().begin_backup_run(&id, &key, now)?))
             .await?;
         let mut index = BackupIndex::new(now, &write.writer);
+        index.set_lineage(write.lineage.clone());
         for chat in &write.chats {
             let mut after = self.newest_bundles_start(chat).await?;
             for _ in 0..MAX_BLOSSOM_BUNDLES {
@@ -589,9 +670,7 @@ impl BackupPass {
             .await
             {
                 Ok(_) => return Ok(server.clone()),
-                Err(AppError::ExternalSignerRejected) => {
-                    return Err(AppError::ExternalSignerRejected);
-                }
+                Err(error) if error.stops_server_fallback() => return Err(error),
                 Err(error) => last = error,
             }
         }
@@ -606,10 +685,12 @@ impl BackupPass {
                 storage,
                 &chat,
                 &hex::encode(chat.as_slice()),
+                &[],
                 HISTORY_BUNDLE_MAX_PLAINTEXT,
                 MAX_BLOSSOM_BUNDLES,
                 allow_loopback_http,
             )
+            .map(|(start, _)| start)
         })
         .await
     }
@@ -630,6 +711,7 @@ impl BackupPass {
                 storage,
                 &chat,
                 &hex::encode(chat.as_slice()),
+                &[],
                 after.as_ref(),
                 HISTORY_BUNDLE_MAX_PLAINTEXT,
                 allow_loopback_http,
@@ -692,8 +774,13 @@ impl BackupPass {
             Ok(())
         })
         .await?;
-        let content = BackupPointer::new(kept.into_iter().map(|backup| backup.entry).collect())
-            .seal(&self.key)?;
+        let version = marmot_session::recovery_key_version(&self.key)
+            .ok_or_else(|| backup_error("backup_recovery_key"))?;
+        let content = BackupPointer::new(
+            version,
+            kept.into_iter().map(|backup| backup.entry).collect(),
+        )
+        .seal(&self.key)?;
         let mut run = [0_u8; BACKUP_ID_LEN];
         hex::decode_to_slice(&own.id, &mut run).map_err(|_| backup_error("backup_format"))?;
         Ok(PendingPointer {
@@ -887,9 +974,11 @@ impl AppClient {
             );
             None
         } else {
+            let chats = with_reinit_predecessors(&storage, self.backup_chats()?)?;
             Some(BackupWrite {
                 writer: self.own_slot()?,
-                chats: self.backup_chats()?,
+                lineage: backup_lineage(&storage, &chats)?,
+                chats,
             })
         };
         Ok(Some(BackupPass {
@@ -1028,7 +1117,7 @@ impl AppClient {
                 &NostrTransportEvent::new_unsigned_at(
                     summary.account_id_hex.clone(),
                     KIND_BACKUP_POINTER,
-                    vec![vec!["d".to_owned(), backup_address(key)]],
+                    vec![vec!["d".to_owned(), backup_address(key)?]],
                     content,
                     created_at,
                 ),
@@ -1194,6 +1283,21 @@ impl AppClient {
         let Ok(Some(pass)) = self.prepare_backup_pass() else {
             return None;
         };
+        let outcome = pass.run().await;
+        self.finish_backup_pass(outcome).await
+    }
+
+    /// [`Self::drive_backup_pass`] with the pass's Blossom and pointer requests
+    /// signed by what `signer` makes of the account's signer. Test support only.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) async fn drive_backup_pass_signed_by(
+        &mut self,
+        signer: impl FnOnce(Arc<dyn MarmotNostrSigner>) -> Arc<dyn MarmotNostrSigner>,
+    ) -> Option<&'static str> {
+        let Ok(Some(mut pass)) = self.prepare_backup_pass() else {
+            return None;
+        };
+        pass.signer = signer(pass.signer.clone());
         let outcome = pass.run().await;
         self.finish_backup_pass(outcome).await
     }

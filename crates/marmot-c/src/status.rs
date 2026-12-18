@@ -250,6 +250,34 @@ pub enum MarmotStatus {
     /// A relay check of the account is running; nothing more was checked.
     /// Ask again once its rows stop saying `checking`.
     RelayCheckRunning = 135,
+    /// Uploading the external ratchet tree blob to configured Blossom media
+    /// endpoints failed before publishing, and an inline Welcome did not fit
+    /// relay limits. Nothing was sent or claimed; retry once endpoints recover.
+    RatchetTreeBlobUploadFailed = 136,
+    /// The account's registered signer did not answer a Blossom upload or
+    /// delete authorization in time: its NIP-46 request timed out, or the
+    /// signer took longer than MDK's three-minute Blossom signing limit. Other
+    /// signing paths report a signer that does not answer as before. The signer
+    /// is still registered: check it and retry later instead of registering it
+    /// again.
+    ExternalSignerUnanswered = 137,
+    /// A peer in the group, or a KeyPackage chosen to invite one, shows a
+    /// post-quantum key outside those this device pinned for it, or none
+    /// while pinned. Confirm it from `marmot_peer_pq_key_alerts` before
+    /// trying again; an invite stays pending.
+    PeerPqKeyUnconfirmed = 138,
+    /// MDK refused a fetch for an account this account blocked (mdk#4230):
+    /// media from a blocked sender's message, or a blocked account's profile
+    /// picture. Nothing was dialed. Show a placeholder, not a failure; the
+    /// fetch works again once the account is unblocked.
+    HeldForBlockedAccount = 139,
+    /// A decoded reference is valid, but its target contains a U+0000 byte,
+    /// which a NUL-terminated C string cannot carry unaltered; nothing was
+    /// returned. The hints cannot carry one: relay hints are
+    /// WHATWG-serialized relay URLs (C0 controls percent-encode in the
+    /// path, NUL hosts are refused at parse) and the author hint is
+    /// lowercase hex. The uniffi surface is unaffected (mdk#2362).
+    ReferenceUnrepresentable = 140,
 }
 
 thread_local! {
@@ -321,6 +349,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::UnknownAccount { .. } => MarmotStatus::UnknownAccount,
         MarmotKitError::UnknownGroup { .. } => MarmotStatus::UnknownGroup,
         MarmotKitError::GroupInviteNotPending => MarmotStatus::GroupInviteNotPending,
+        MarmotKitError::PeerPqKeyUnconfirmed => MarmotStatus::PeerPqKeyUnconfirmed,
         MarmotKitError::InvalidHex { .. } => MarmotStatus::InvalidHex,
         MarmotKitError::InvalidIdentity { .. } => MarmotStatus::InvalidIdentity,
         MarmotKitError::MissingKeyPackage { .. } => MarmotStatus::MissingKeyPackage,
@@ -359,6 +388,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::AccountUnlinked { .. } => MarmotStatus::AccountUnlinked,
         MarmotKitError::Runtime { .. } => MarmotStatus::Runtime,
         MarmotKitError::ExternalSignerUnavailable { .. } => MarmotStatus::ExternalSignerUnavailable,
+        MarmotKitError::ExternalSignerUnanswered { .. } => MarmotStatus::ExternalSignerUnanswered,
         MarmotKitError::ExternalSignerMismatch => MarmotStatus::ExternalSignerMismatch,
         MarmotKitError::Nip46 { reason } => crate::nip46::status_from_nip46_error(reason),
         MarmotKitError::ExternalSignerRejected => MarmotStatus::ExternalSignerRejected,
@@ -377,11 +407,13 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::MediaAttachmentRejected { .. } => MarmotStatus::MediaAttachmentRejected,
         MarmotKitError::MediaUnfetchable { .. } => MarmotStatus::MediaUnfetchable,
         MarmotKitError::MediaDownloadFailed { .. } => MarmotStatus::MediaDownloadFailed,
+        MarmotKitError::HeldForBlockedAccount => MarmotStatus::HeldForBlockedAccount,
         MarmotKitError::InvalidKeyPackageEvent { .. } => MarmotStatus::InvalidKeyPackageEvent,
         MarmotKitError::FollowListUnavailable => MarmotStatus::FollowListUnavailable,
         MarmotKitError::FollowListTooLarge => MarmotStatus::FollowListTooLarge,
         MarmotKitError::EventTooLarge { .. } => MarmotStatus::EventTooLarge,
         MarmotKitError::NoUsableRelay => MarmotStatus::NoUsableRelay,
+        MarmotKitError::RatchetTreeBlobUploadFailed => MarmotStatus::RatchetTreeBlobUploadFailed,
         MarmotKitError::InvalidChatListQuery { .. } => MarmotStatus::InvalidChatListQuery,
         MarmotKitError::RuntimeBusy => MarmotStatus::RuntimeBusy,
         MarmotKitError::AccountSessionBusy => MarmotStatus::AccountSessionBusy,
@@ -468,6 +500,11 @@ mod tests {
     }
 
     #[test]
+    fn reference_unrepresentable_status_value_is_pinned_for_the_c_abi() {
+        assert_eq!(MarmotStatus::ReferenceUnrepresentable as i32, 140);
+    }
+
+    #[test]
     fn every_runtime_error_variant_maps_to_a_distinct_status() {
         let _guard = crate::memory::audit::test_lock();
         // Every `MarmotKitError` variant, in declaration order. `status_from_error`'s
@@ -533,6 +570,7 @@ mod tests {
                 group_id_hex: "aa".into(),
             },
             MarmotKitError::GroupInviteNotPending,
+            MarmotKitError::PeerPqKeyUnconfirmed,
             MarmotKitError::CreatedGroupProjectionUnavailable {
                 group_id_hex: "aa".into(),
             },
@@ -571,6 +609,7 @@ mod tests {
             MarmotKitError::MediaDownloadFailed {
                 details: "d".into(),
             },
+            MarmotKitError::HeldForBlockedAccount,
             MarmotKitError::InvalidHex {
                 details: "d".into(),
             },
@@ -653,6 +692,7 @@ mod tests {
             MarmotKitError::NoUsableRelay,
             MarmotKitError::IncompatibleKeyPackage,
             MarmotKitError::RelayCheckRunning,
+            MarmotKitError::RatchetTreeBlobUploadFailed,
             MarmotKitError::MemberNotInGroup {
                 group_id_hex: "aa".into(),
                 member_id_hex: "bb".into(),
@@ -688,6 +728,9 @@ mod tests {
                 details: "d".into(),
             },
             MarmotKitError::ExternalSignerUnavailable {
+                account: "a".into(),
+            },
+            MarmotKitError::ExternalSignerUnanswered {
                 account: "a".into(),
             },
             MarmotKitError::ExternalSignerMismatch,
@@ -854,6 +897,32 @@ mod tests {
         assert_eq!(
             take_last_error().as_deref(),
             Some("a relay check of this account is already running")
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::RatchetTreeBlobUploadFailed) as i32,
+            136
+        );
+        assert_eq!(
+            take_last_error().as_deref(),
+            Some("ratchet tree blob upload failed")
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::ExternalSignerUnanswered {
+                account: "aa".repeat(32),
+            }) as i32,
+            137
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::PeerPqKeyUnconfirmed) as i32,
+            138
+        );
+        assert_eq!(
+            take_last_error().as_deref(),
+            Some("a peer's quantum-safe key changed and is not yet confirmed")
+        );
+        assert_eq!(
+            status_from_error(&MarmotKitError::HeldForBlockedAccount) as i32,
+            139
         );
         assert_eq!(
             status_from_error(&MarmotKitError::GroupRecoverySourceMismatch {

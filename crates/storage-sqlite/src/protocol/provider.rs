@@ -119,6 +119,32 @@ impl StorageProvider for SqliteAccountStorage {
         true
     }
 
+    fn supports_readonly_overlay(&self) -> bool {
+        true
+    }
+
+    fn load_group_state_snapshot_readonly(
+        &self,
+        group_id: &cgka_traits::types::GroupId,
+        name: &str,
+    ) -> StorageResult<Option<cgka_traits::storage::GroupStateImage<Self::Mls>>> {
+        crate::protocol::storage::snapshots::load_group_state_readonly(self, group_id, name)
+            .map(Some)
+    }
+
+    fn load_group_state_checkpoint_readonly(
+        &self,
+        group_id: &cgka_traits::types::GroupId,
+        checkpoint_id: &str,
+    ) -> StorageResult<Option<cgka_traits::storage::GroupCheckpointImage<Self::Mls>>> {
+        crate::protocol::storage::snapshots::load_group_state_checkpoint_readonly(
+            self,
+            group_id,
+            checkpoint_id,
+        )
+        .map(Some)
+    }
+
     fn rollback_group_state_keeping_live_records(
         &self,
         group_id: &cgka_traits::types::GroupId,
@@ -184,6 +210,41 @@ impl KeyPackageBundleStorage for SqliteAccountStorage {
 
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
         self.openmls.delete_stored_key_package_bundle(storage_key)
+    }
+
+    fn put_welcome_wrap_key(
+        &self,
+        key: &cgka_traits::peeler::LocalWelcomeWrapKey,
+    ) -> StorageResult<()> {
+        self.openmls.put_welcome_wrap_key(key)
+    }
+
+    fn welcome_wrap_key(
+        &self,
+        key_package_ref: &[u8],
+    ) -> StorageResult<Option<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.openmls.welcome_wrap_key(key_package_ref)
+    }
+
+    fn list_welcome_wrap_keys(
+        &self,
+    ) -> StorageResult<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>> {
+        self.openmls.list_welcome_wrap_keys()
+    }
+
+    fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
+        self.openmls.delete_welcome_wrap_key(key_package_ref)
+    }
+}
+
+impl cgka_traits::peeler::WelcomeWrapKeySource for SqliteAccountStorage {
+    fn local_welcome_wrap_keys(
+        &self,
+    ) -> Result<Vec<cgka_traits::peeler::LocalWelcomeWrapKey>, cgka_traits::error::PeelerError>
+    {
+        self.openmls
+            .list_welcome_wrap_keys()
+            .map_err(cgka_traits::error::PeelerError::Storage)
     }
 }
 

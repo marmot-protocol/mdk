@@ -5,8 +5,13 @@
 //! confirms the empty case lifecycle behaves as expected.
 //!
 //! Full multi-device send/receive coverage lives in marmot-app's own
-//! integration tests against a built-in nostr-relay-builder relay. The job
+//! integration tests against the SDK’s local relay. The job
 //! here is just to prove the FFI boundary itself is alive.
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test fixtures create files, directories and sockets under temporary directories"
+)]
 
 use std::sync::{Arc, Once};
 
@@ -193,6 +198,19 @@ async fn nip46_binding_lifecycle() {
     other.shutdown_and_close().await.unwrap();
 }
 
+async fn wait_until<T>(mut poll: impl FnMut() -> Option<T>, what: &str) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(value) = poll() {
+                return value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(what)
+}
+
 /// A Kotlin caller can cancel `shutdownAndClose()` after its first poll,
 /// before a runtime worker starts the work. Terminal close must still run and
 /// release the root.
@@ -214,13 +232,11 @@ async fn shutdown_and_close_survives_a_call_dropped_before_its_task_runs() {
     assert!(futures::poll!(&mut call).is_pending());
     drop(call);
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !kit.storage_is_closed() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("terminal close runs after the call is dropped");
+    wait_until(
+        || kit.storage_is_closed().then_some(()),
+        "terminal close runs after the call is dropped",
+    )
+    .await;
     let reopened = Marmot::new(root, relays, marmot_uniffi::marmot_deployment_white_noise())
         .expect("closing released the root lease");
     drop(reopened);
@@ -637,9 +653,21 @@ async fn profile_image_download_binding_maps_invalid_url_to_typed_error() {
         marmot_uniffi::marmot_deployment_white_noise(),
     )
     .expect("open marmot kit");
+    let account = AccountHome::open_with_keychain(
+        tmp.path(),
+        marmot_uniffi::marmot_deployment_white_noise().keychain_service,
+    )
+    .expect("open account home")
+    .create_nostr_account()
+    .expect("create local account");
 
     let error = kit
-        .download_profile_image("https://127.0.0.1/avatar.png".into(), 1024)
+        .download_profile_image(
+            account.label,
+            "cd".repeat(32),
+            "https://127.0.0.1/avatar.png".into(),
+            1024,
+        )
         .await
         .expect_err("loopback profile URL must fail before dial");
     assert!(
@@ -674,6 +702,7 @@ async fn media_binding_records_are_public_and_methods_validate_group_hex() {
         source_epoch_identity: None,
         dim: None,
         thumbhash: None,
+        display_name: String::new(),
     };
     let request = MediaUploadRequestFfi {
         message_tags: Vec::new(),
@@ -1425,4 +1454,336 @@ async fn retention_sweep_binding_is_public_and_requires_a_known_account() {
     assert!(
         matches!(missing_account, MarmotKitError::UnknownAccount { account_ref } if account_ref == "missing")
     );
+}
+
+#[tokio::test]
+async fn push_v2_server_kem_config_and_registration_round_trip_and_fail_closed() {
+    install_mock_keyring();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let deployment = marmot_uniffi::marmot_deployment_white_noise();
+    let account = AccountHome::open_with_keychain(tmp.path(), deployment.keychain_service.clone())
+        .expect("open account home")
+        .create_nostr_account()
+        .expect("create local account");
+    let kit = Marmot::new(
+        tmp.path().to_string_lossy().into_owned(),
+        vec!["wss://relay.invalid.test".to_string()],
+        deployment,
+    )
+    .expect("open marmot kit");
+    kit.start().await.expect("start marmot kit");
+
+    let server_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
+    let valid_kem = vec![0x5a_u8; 1_216];
+
+    // Missing account fails closed cleanly.
+    assert!(matches!(
+        kit.push_server_kem_config("missing".into(), server_pubkey.clone()),
+        Err(MarmotKitError::UnknownAccount { account_ref }) if account_ref == "missing"
+    ));
+
+    // Unset server KEM returns Ok(None).
+    assert!(
+        kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
+            .expect("read unset kem config")
+            .is_none()
+    );
+
+    // Invalid KEM lengths fail closed without persisting.
+    for bad_len in [0_usize, 32, 1_215, 1_217] {
+        assert!(
+            kit.set_push_server_kem_public_key(
+                account.label.clone(),
+                server_pubkey.clone(),
+                vec![0x11_u8; bad_len],
+            )
+            .await
+            .is_err(),
+            "KEM length {bad_len} must fail closed"
+        );
+        assert!(
+            kit.upsert_push_registration_v2(
+                account.label.clone(),
+                PushPlatformFfi::Apns,
+                "11".repeat(32),
+                server_pubkey.clone(),
+                Some(vec![0x11_u8; bad_len]),
+                Some("wss://relay.example".into()),
+            )
+            .await
+            .is_err(),
+            "inline KEM length {bad_len} must fail closed"
+        );
+    }
+    assert!(
+        kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
+            .unwrap()
+            .is_none()
+    );
+
+    // Register without inline KEM (server_kem_pk = None), then set + read + clear KEM.
+    let reg_no_kem = kit
+        .upsert_push_registration_v2(
+            account.label.clone(),
+            PushPlatformFfi::Fcm,
+            "fcm-token-1".into(),
+            server_pubkey.clone(),
+            None,
+            Some("wss://relay.example".into()),
+        )
+        .await
+        .expect("registration without inline KEM");
+    assert_eq!(reg_no_kem.registration.server_pubkey_hex, server_pubkey);
+    assert!(
+        kit.push_server_kem_config(account.label.clone(), server_pubkey.clone())
+            .unwrap()
+            .is_none()
+    );
+
+    let stored_kem = kit
+        .set_push_server_kem_public_key(
+            account.label.clone(),
+            server_pubkey.clone(),
+            valid_kem.clone(),
+        )
+        .await
+        .expect("set valid 1216-byte server KEM");
+    assert_eq!(stored_kem.server_pubkey_hex, server_pubkey);
+    assert_eq!(stored_kem.server_kem_pk, valid_kem);
+    assert_eq!(stored_kem.server_key_id_hex.len(), 16);
+
+    let read_back = kit
+        .push_server_kem_config(account.label.clone(), server_pubkey.clone())
+        .expect("read kem config")
+        .expect("kem config present");
+    assert_eq!(read_back.server_key_id_hex, stored_kem.server_key_id_hex);
+    assert_eq!(read_back.server_kem_pk, valid_kem);
+
+    // Inline 1,216-byte KEM persists server config alongside registration.
+    let mut rotated_kem = vec![0x7b_u8; 1_216];
+    rotated_kem[0] = 0x99;
+    let reg_with_kem = kit
+        .upsert_push_registration_v2(
+            account.label.clone(),
+            PushPlatformFfi::Apns,
+            "22".repeat(32),
+            server_pubkey.clone(),
+            Some(rotated_kem.clone()),
+            None,
+        )
+        .await
+        .expect("registration with inline KEM");
+    assert_eq!(reg_with_kem.registration.server_pubkey_hex, server_pubkey);
+    let after_inline = kit
+        .push_server_kem_config(account.label, server_pubkey)
+        .unwrap()
+        .expect("inline KEM persisted");
+    assert_eq!(after_inline.server_kem_pk, rotated_kem);
+
+    kit.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_custom_event_to_members_with_client_token_enforces_audience_and_idempotency() {
+    use marmot_uniffi::{LocalSendStatusFfi, MarmotOptions, RelayPolicyFfi};
+    use nostr_sdk::local_relay::MockRelay;
+
+    install_mock_keyring();
+    let relay = MockRelay::run().await.expect("start loopback relay");
+    let relay_url = relay.url().await.to_string();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kit = Marmot::new_with_configuration(
+        tmp.path().to_string_lossy().into_owned(),
+        vec![relay_url.clone()],
+        MarmotOptions {
+            relay_policy: Some(RelayPolicyFfi::AllowLoopback),
+            ..MarmotOptions::for_deployment(marmot_uniffi::marmot_deployment_white_noise())
+        },
+    )
+    .expect("open marmot kit");
+    kit.start().await.expect("start marmot kit");
+
+    let account = kit
+        .create_identity(vec![relay_url.clone()], vec![relay_url.clone()], Vec::new())
+        .await
+        .expect("create identity");
+    let group_id_hex = kit
+        .create_group(
+            account.account_id_hex.clone(),
+            "secret-answers".into(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("create group")
+        .group_id_hex
+        .expect("created group must carry a group id");
+
+    let expect_err = |res: Result<_, MarmotKitError>, msg: &str| match res {
+        Ok(_) => panic!("{msg}"),
+        Err(err) => err,
+    };
+
+    // Malformed group hex fails before account lookup.
+    let invalid_group = expect_err(
+        kit.send_custom_event_to_members_with_client_token(
+            "missing".into(),
+            "not-hex".into(),
+            1202,
+            Vec::new(),
+            "{}".into(),
+            vec![account.account_id_hex.clone()],
+            "tok-bad-group".into(),
+        )
+        .await,
+        "invalid group hex must fail before account lookup",
+    );
+    assert!(matches!(invalid_group, MarmotKitError::InvalidHex { .. }));
+
+    // Empty and malformed member lists are rejected before admission.
+    let empty_members = expect_err(
+        kit.send_custom_event_to_members_with_client_token(
+            account.account_id_hex.clone(),
+            group_id_hex.clone(),
+            1202,
+            Vec::new(),
+            "{}".into(),
+            Vec::new(),
+            "tok-empty-members".into(),
+        )
+        .await,
+        "empty member list must be rejected",
+    );
+    assert!(
+        matches!(empty_members, MarmotKitError::Runtime { details } if details.contains("at least one account"))
+    );
+
+    let bad_member = expect_err(
+        kit.send_custom_event_to_members_with_client_token(
+            account.account_id_hex.clone(),
+            group_id_hex.clone(),
+            1202,
+            Vec::new(),
+            "{}".into(),
+            vec!["not-32-byte-hex".into()],
+            "tok-bad-member".into(),
+        )
+        .await,
+        "malformed member hex must be rejected",
+    );
+    assert!(
+        matches!(bad_member, MarmotKitError::Runtime { details } if details.contains("32 bytes of hexadecimal"))
+    );
+
+    let other_account = "bb".repeat(32);
+    let extra_account = "cc".repeat(32);
+    let tags = vec![
+        vec!["p".into(), other_account.clone()],
+        vec!["e".into(), "dd".repeat(32)],
+        vec!["details".into(), r#"{"action":"interrupt"}"#.into()],
+    ];
+    let content = "secret answer".to_owned();
+
+    // Allowed audience (every active group member listed) succeeds.
+    let accepted = kit
+        .send_custom_event_to_members_with_client_token(
+            account.account_id_hex.clone(),
+            group_id_hex.clone(),
+            1202,
+            tags.clone(),
+            content.clone(),
+            vec![account.account_id_hex.clone(), other_account.clone()],
+            "tok-allowed".into(),
+        )
+        .await
+        .expect("admit allowed members-limited custom event");
+    assert_eq!(accepted.client_token, "tok-allowed");
+    assert!(!accepted.message_id_hex.is_empty());
+
+    // Repeating the same token with reordered, mixed-case, duplicated members
+    // returns the same identity; a different member set with that token fails.
+    let replayed = kit
+        .send_custom_event_to_members_with_client_token(
+            account.account_id_hex.clone(),
+            group_id_hex.clone(),
+            1202,
+            tags.clone(),
+            content.clone(),
+            vec![
+                other_account.to_uppercase(),
+                account.account_id_hex.to_uppercase(),
+                account.account_id_hex.clone(),
+            ],
+            "tok-allowed".into(),
+        )
+        .await
+        .expect("normalized member replay must be idempotent");
+    assert_eq!(replayed.message_id_hex, accepted.message_id_hex);
+
+    let mismatched = expect_err(
+        kit.send_custom_event_to_members_with_client_token(
+            account.account_id_hex.clone(),
+            group_id_hex.clone(),
+            1202,
+            tags.clone(),
+            content.clone(),
+            vec![account.account_id_hex.clone(), extra_account.clone()],
+            "tok-allowed".into(),
+        )
+        .await,
+        "reusing a token with a different member list must be rejected",
+    );
+    assert!(matches!(mismatched, MarmotKitError::Runtime { .. }));
+
+    let wait_settled = |token: &'static str| {
+        let kit = kit.clone();
+        let account_ref = account.account_id_hex.clone();
+        let group_id_hex = group_id_hex.clone();
+        async move {
+            wait_until(
+                || match kit
+                    .local_send_status(account_ref.clone(), group_id_hex.clone(), token.into())
+                    .expect("read local send status")
+                {
+                    Some(
+                        LocalSendStatusFfi::Queued { .. } | LocalSendStatusFfi::EngineOwned { .. },
+                    )
+                    | None => None,
+                    Some(settled) => Some(settled),
+                },
+                "local send should settle within 10s",
+            )
+            .await
+        }
+    };
+
+    let completed = wait_settled("tok-allowed").await;
+    assert!(matches!(
+        completed,
+        LocalSendStatusFfi::Completed { summary } if summary.published > 0
+    ));
+
+    // Omitting an active group member (the sender) is admitted locally and
+    // asynchronously refused by the engine as RefusedNewMembers.
+    let refused_acceptance = kit
+        .send_custom_event_to_members_with_client_token(
+            account.account_id_hex.clone(),
+            group_id_hex.clone(),
+            1202,
+            tags,
+            r#"{"answer":"refused"}"#.into(),
+            vec![extra_account],
+            "tok-refused".into(),
+        )
+        .await
+        .expect("unlisted-member send is admitted locally and refused asynchronously");
+    assert_eq!(refused_acceptance.client_token, "tok-refused");
+    assert!(matches!(
+        wait_settled("tok-refused").await,
+        LocalSendStatusFfi::RefusedNewMembers
+    ));
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close marmot kit");
 }

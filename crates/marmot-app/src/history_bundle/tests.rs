@@ -24,6 +24,7 @@ fn position(event: &BundledEvent) -> ChatPosition {
 fn bundle_of(events: Vec<BundledEvent>) -> HistoryBundle {
     let mut bundle = HistoryBundle::new(
         &CHAT,
+        &[],
         position(events.first().unwrap()),
         position(events.last().unwrap()),
     );
@@ -262,12 +263,12 @@ fn a_long_history_splits_into_bundles_over_consecutive_stretches() {
         })
         .collect::<Vec<_>>();
     let one = rows[1].1.as_ref().unwrap().encoded_len();
-    let budget = HistoryBundle::header_bound(&CHAT) + 6 * one;
+    let budget = HistoryBundle::header_bound(&CHAT, &[]) + 6 * one;
     let mut bundles = Vec::new();
     let mut next = 0;
     let mut after = None;
     loop {
-        let mut builder = HistoryBundleBuilder::new(&CHAT, after.clone(), budget);
+        let mut builder = HistoryBundleBuilder::new(&CHAT, &[], after.clone(), budget);
         while next < rows.len() && builder.take(rows[next].0.clone(), rows[next].1.clone()) {
             next += 1;
         }
@@ -305,8 +306,8 @@ fn an_event_no_bundle_can_carry_stays_out() {
     // A custom kind past the bundle's integer range.
     let mut unrepresentable = bundled(1, 3, "");
     unrepresentable.event = event(3, MAX_INTEGER + 1, "custom");
-    let budget = HistoryBundle::header_bound(&CHAT) + 2 * small.encoded_len();
-    let mut builder = HistoryBundleBuilder::new(&CHAT, None, budget);
+    let budget = HistoryBundle::header_bound(&CHAT, &[]) + 2 * small.encoded_len();
+    let mut builder = HistoryBundleBuilder::new(&CHAT, &[], None, budget);
     assert!(builder.take(position(&small), Some(small.clone())));
     assert!(builder.take(position(&large), Some(large.clone())));
     assert!(builder.take(position(&unrepresentable), Some(unrepresentable.clone())));
@@ -324,13 +325,13 @@ fn an_event_no_bundle_can_carry_stays_out() {
 #[test]
 fn a_builder_that_takes_no_row_has_no_bundle() {
     assert!(
-        HistoryBundleBuilder::new(&CHAT, None, HISTORY_BUNDLE_MAX_PLAINTEXT)
+        HistoryBundleBuilder::new(&CHAT, &[], None, HISTORY_BUNDLE_MAX_PLAINTEXT)
             .finish()
             .is_none()
     );
     let after = position(&bundled(1, 1, "a"));
     assert!(
-        HistoryBundleBuilder::new(&CHAT, Some(after), HISTORY_BUNDLE_MAX_PLAINTEXT)
+        HistoryBundleBuilder::new(&CHAT, &[], Some(after), HISTORY_BUNDLE_MAX_PLAINTEXT)
             .finish()
             .is_none()
     );
@@ -361,5 +362,108 @@ fn file_key_debug_redacts_secret_key() {
     assert!(
         !item_debug.contains(&secret_key),
         "BundledEvent Debug must not expose FileKey secret: {item_debug}"
+    );
+}
+
+fn link(predecessor: &str, successor: &str) -> ReInitLink {
+    ReInitLink {
+        predecessor: predecessor.into(),
+        successor: successor.into(),
+        old_epoch: 4,
+        ciphersuite: 0x0021,
+    }
+}
+
+/// A `ReInit` predecessor's bundle is `v: 2` and carries the links to the
+/// chat it is delivered for; a bundle whose lineage does not lead on from its
+/// own chat, one group at a time, is refused whole.
+#[test]
+fn a_predecessor_bundle_carries_its_lineage_and_a_broken_one_is_refused() {
+    let chat = hex::encode(CHAT);
+    let (middle, newest) = ("6b".repeat(16), "7c".repeat(16));
+    let lineage = vec![link(&chat, &middle), link(&middle, &newest)];
+    let mut bundle = HistoryBundle::new(
+        &CHAT,
+        &lineage,
+        position(&bundled(1, 1, "a")),
+        position(&bundled(1, 1, "a")),
+    );
+    bundle.events = vec![bundled(1, 1, "a")];
+    let encoded = String::from_utf8(bundle.encode().unwrap()).unwrap();
+    assert!(encoded.starts_with(r#"{"v":2,"#), "{encoded}");
+    assert!(
+        encoded.ends_with(&format!(
+            r#""lineage":[{{"predecessor":"{chat}","successor":"{middle}","old_epoch":4,"ciphersuite":33}},{{"predecessor":"{middle}","successor":"{newest}","old_epoch":4,"ciphersuite":33}}]}}"#
+        )),
+        "{encoded}"
+    );
+    assert_eq!(HistoryBundle::decode(encoded.as_bytes()).unwrap(), bundle);
+    assert!(
+        !String::from_utf8(bundle_of(vec![bundled(1, 1, "a")]).encode().unwrap())
+            .unwrap()
+            .contains("lineage"),
+        "a bundle of the chat itself stays v1"
+    );
+
+    let broken: [(&str, Vec<ReInitLink>); 6] = [
+        ("starts elsewhere", vec![link(&middle, &newest)]),
+        (
+            "skips a group",
+            vec![link(&chat, &middle), link(&"8d".repeat(16), &newest)],
+        ),
+        (
+            "cycles back",
+            vec![link(&chat, &middle), link(&middle, &chat)],
+        ),
+        ("replaces itself", vec![link(&chat, &chat)]),
+        (
+            "not lowercase hex",
+            vec![link(&chat, &middle.to_uppercase())],
+        ),
+        (
+            "too long",
+            (0..=MAX_REINIT_LINKS)
+                .map(|at| {
+                    let from = if at == 0 {
+                        chat.clone()
+                    } else {
+                        format!("{at:032x}")
+                    };
+                    link(&from, &format!("{:032x}", at + 1))
+                })
+                .collect(),
+        ),
+    ];
+    for (case, lineage) in broken {
+        let mut broken = bundle.clone();
+        broken.lineage = Some(lineage);
+        assert_eq!(
+            refusal(HistoryBundle::decode(&broken.encode().unwrap())),
+            "history_bundle_encoding",
+            "{case}"
+        );
+    }
+    for (case, v, lineage) in [
+        ("v1 with lineage", 1, Some(lineage.clone())),
+        ("v2 without lineage", 2, None),
+        ("v2 with no links", 2, Some(Vec::new())),
+    ] {
+        let mut broken = bundle.clone();
+        broken.v = v;
+        broken.lineage = lineage;
+        assert_eq!(
+            refusal(HistoryBundle::decode(&broken.encode().unwrap())),
+            "history_bundle_version",
+            "{case}"
+        );
+    }
+    assert_eq!(
+        refusal(HistoryBundle::decode(
+            encoded
+                .replacen(r#""ciphersuite":33"#, r#""ciphersuite":65536"#, 1)
+                .as_bytes()
+        )),
+        "history_bundle_encoding",
+        "a ciphersuite is two bytes"
     );
 }

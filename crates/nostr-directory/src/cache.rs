@@ -3,7 +3,6 @@ mod migrations;
 use super::unix_now_seconds;
 use crate::error::DirectoryError;
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]
@@ -62,7 +61,7 @@ impl DirectoryCache {
     pub fn open(path: PathBuf, key: &SqlCipherKey) -> Result<Self, DirectoryError> {
         record_directory_cache_open();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs_private::create_missing_dirs_private(parent)?;
         }
         // Pre-create 0600 so SQLite's -wal/-shm sidecars (which copy the main
         // file's mode) never appear at umask-default permissions, and tighten
@@ -1709,6 +1708,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture writes stale sidecars before reopening the cache"
+    )]
     fn stale_permissive_cache_db_and_sidecars_are_tightened_on_open() {
         use std::os::unix::fs::PermissionsExt;
 

@@ -376,7 +376,7 @@ pins the field rule, the bounded re-issue, and the horizon garbage collection.
 
 ### Fixed scheduling gap: wake the runtime for a peer's voluntary leave (#1736)
 
-The engine schedules a peer's SelfRemove auto-commit 10 to 50 ms after the proposal. Previously, its runtime deadline
+The engine schedules a peer's SelfRemove auto-commit 250 to 2,000 ms (widened from 10 to 50 ms in #4438) after the proposal. Previously, its runtime deadline
 query only exposed convergence passes. A processed proposal could therefore read as idle and lose its timer wakeup.
 On 2026-09-06 instrumented runs showed survivors unchanged for 50 to 80 seconds until unrelated post-join rotations
 carried the removal. The 2026-09-07 original-master canary spent 97 seconds at its departure checkpoint, and the
@@ -404,6 +404,23 @@ group's traffic and its own sends are undecryptable to the members. This is the 
 reaching the public app with no repair; the engine family `membership-reentry/v1` covers the shape only after an
 explicit remove and fresh re-invite. The default journey records the invitee's view in `after-race.json` whenever
 the founders' settled roster excludes it.
+
+## Automatic post-quantum upgrade journey
+
+`app_reinit_auto_upgrade::public_app_reinit_auto_upgrade_moves_a_direct_message_and_a_group_to_one_post_quantum_successor`
+(mdk#3976) runs the staged `ReInit` upgrade end to end through the public runtime with the post-quantum gate on.
+Alice and Carol run with `0x0020` configured and Bob turns it on last, so both chats start on `0x0001` and Bob's
+leaves refresh first. With only the direct-message tier on, the direct message moves to a successor and the
+three-member group stays; once both co-admins reopen with MDK's default tiers (both on since mdk#4199), their
+maintenance passes run at the same instant and settle on one successor. Real sockets cannot make both admins commit at one epoch, so a run may have a single
+committer; `co_admins_committing_at_once_settle_on_one_successor` in marmot-session's session suite owns that race. Every member's chat list then holds exactly the successors, with the same previews,
+unread counts and confirmation state as before the upgrades; no timeline holds kind 462 or 463; and fresh messages
+sent through the original ids reach every member. Its first run found the device that runs Phase 2 kept the
+predecessor chat, and then left the successor unsubscribed, until it reopened.
+
+It needs `test-policy-overrides`: `just simulator-pq-auto-upgrade`, also part of
+`just convergence-nightly-lane`. Evidence (`before-upgrades.json`, `direct-upgraded.json`, `group-upgraded.json`,
+`after-upgrades.json`) is kept only when the journey fails.
 
 ## Running and preserving evidence
 

@@ -747,6 +747,7 @@ async fn maintenance_holds_a_stored_fanout_of_a_staged_welcome() {
             group_id: Some(invite.group_id.clone()),
             evolution_id: None,
             exact_message: welcome.clone(),
+            pow_message: None,
             target: TransportPublishTarget::Inbox {
                 recipient: invite.carol_id.clone(),
                 endpoints: vec![invite.carol_inbox.clone()],

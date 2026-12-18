@@ -18,13 +18,48 @@ reference means no readable retained bytes, including missing/in-flight/removed/
 or obsolete sources; it is **not** a download failure, progress event or request to fetch.
 An available empty file has a non-null reference and a zero byte count.
 
+## Verified type
+
+A sender controls an attachment's bytes, declared media type and file name, and every
+group member passes the hash and decryption checks. So each available asset also carries
+`verification` (`AttachmentVerificationFfi`), which MDK reads from the verified bytes'
+own header when you look it up:
+
+- **`kind`** (`AttachmentKindFfi`): what the bytes are by their signature (JPEG, PNG, GIF,
+  WebP, HEIC, AVIF, MP4, M4A, MP3, Ogg, WAVE, PDF, plain text, ZIP, APK, executable, or
+  unknown). Decode and present by `kind`, never by the declared type or the name.
+- **`declaredMatch`**: `matches` (the declared type names the same family, or only
+  `application/octet-stream`), `differs` (the bytes are another recognized kind: show
+  `declaredMediaType` as what the sender said and `kind` as what it is), or `unrecognized`
+  (the bytes match no known kind, or the sender's declaration could not be read back, when
+  `declaredMediaType` is empty).
+- **`openClass`**: `media` (an image, audio or video format the app shows itself),
+  `document` (another app's viewer opens it: PDF, text, ZIP-based documents such as
+  `.docx` or `.epub`), `archive` (an unarchiver opens it, `.zip`, `.7z`, `.tar.gz` and the
+  like, and what it unpacks is not vouched for), or `runsCode` (it can run code, install
+  software or change settings: programs, scripts, installers, Android packages, archives
+  MDK saw holding an app bundle, and names such as `.command`, `.terminal`, `.webloc`,
+  `.mobileconfig`, `.html` or a macro-capable Office name such as `.docm` or legacy
+  `.doc`). MDK only ever raises an archive to `runsCode`, from what it saw in the
+  archive's directory; it never claims an archive holds no app, because unarchivers do
+  not all read an archive the same way. The class names the file, not a policy. Hosts
+  follow [Hostile Content R6](../../docs/marmot-architecture/overview/hostile-content.md#r6-opening-an-attachment-elsewhere-is-explicit):
+  `runsCode`, or a `differs` match, warns and then opens; no class is limited to Save.
+- **`fileName`**: the name to give any file written from these bytes (a save or export),
+  with the extension of `kind`. Handoff copies already use it.
+
+Show a sender's name through the reference's `displayName` (path, control, bidirectional
+and invisible characters removed, at most 128 bytes), never its raw `fileName`.
+`download_media` results carry the same `verification` for the bytes they return.
+
 Newly downloaded bodies are stored as encrypted files in the account directory's `media/`
 folder, with their keys in the account database (mdk#2314); older bodies stay in the
 database until a later migration. Reads behave the same for both. Exclude the account
 directory, including `media/`, from iCloud and Android auto-backup: its keys are
 device-bound, so a restored copy could not be read anyway.
 
-The call loads no payload bytes and starts no download or engine worker. Automatic
+The call reads only a bounded header of each available body (4 KiB, plus a ZIP's tail and
+up to 256 KiB of its directory) and starts no download or engine worker. Automatic
 acquisition defaults on in `NativeAutomatic` mode when the account runtime is running.
 `HostManaged` starts denied until the host grants permission. Use the C8-D2 controls below
 to observe transfers, remove local files, or change the durable per-account policy.
@@ -90,8 +125,11 @@ private copy and lends it under a lease; `null` means the attachment is not held
 and no download is started. Keep in-app display and playback on `readAttachmentAsset`.
 
 - **The file.** `path` is `<account>/handoff/<lease>/<fileName>`, created owner-only.
-  `fileName` is the attachment's own name made safe, with an extension from the media type
-  when it had none, so installers and share targets recognise it.
+  `fileName` is the attachment's own name made safe, with the extension of the kind its
+  bytes are, never the sender's extension alone: a photo named `x.apk` is copied as
+  `x.jpg`, a package named `cat.jpg` as `cat.apk`. Installers and share targets go by the
+  extension. The record's `verification` says what the copy is; check its `openClass`
+  before handing a copy to another app.
 - **Releasing.** Call `releaseAttachmentHandoff(lease)` when the surface is done: when the
   installer or share activity returns on Android, or the controller is dismissed on iOS.
   Release is idempotent for unknown or already released leases. A malformed lease
@@ -277,6 +315,12 @@ explicit admission uses the existing explicit limits. Permission-paused readmiss
 respects `max(now, retry_not_before)`. Cancelled/removed/failed/exhausted work requires
 its deliberate Retry or Download again action. Observation alone conveys no intent.
 
+Blocking an account hides its attachments, and a hidden source is `Unavailable` (mdk#4230). Every network attempt
+rechecks that: queued and automatic work is not claimed, a running transfer stops at its next check (within about a
+second) and dials nothing more, and an explicit request returns `Unavailable` without queuing. A tap does not override
+the block; unblocking makes the source visible again and its work resumes. Legacy `downloadMedia` takes the id of the
+message that carries the reference and fails with `HeldForBlockedAccount` while its sender is blocked.
+
 `attachmentDownloadPolicy` / `setAttachmentDownloadPolicy` read/write a durable per-account
 policy. In `NativeAutomatic` mode automatic acquisition defaults on: 2 GiB retained quota, 256 MiB free-disk reserve plus
 SQLite/WAL headroom, 64 MiB automatic ciphertext ceiling, one runtime-wide acquisition at a time.
@@ -362,7 +406,7 @@ cancellation, retry deadlines, progress, budgets and their opaque reference.
 | State | Automatic request behavior |
 | --- | --- |
 | Not previously requested and allowed | Queues one job; `newly_queued=true`. |
-| PolicyBlocked / Paused | No network permission; re-evaluate host/durable policy. |
+| PolicyBlocked / Paused | Blocked by policy (`policy_block_reason`: `NetworkOrCategory`, `UntrustedSender`, `UntrustedHost`, `SizeLimit`, or `Disabled`). Explicit tap (`requestExplicitAttachment`) overrides automatic category, network, sender-audience, and host-policy blocks for that attachment alone. |
 | Queued / downloading / RetryScheduled | Returns existing work without restarting it. |
 | Ready | Uses retained verified local bytes. |
 | PreviouslyAcquiredUnavailable | Previously published bytes are gone; no automatic reacquisition. |

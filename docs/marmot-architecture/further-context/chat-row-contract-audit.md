@@ -1,7 +1,7 @@
 ---
 title: "Chat-row contract audit and release validation"
 created: 2026-09-19
-updated: 2026-09-19
+updated: 2026-12-09
 status: audit
 ---
 
@@ -42,13 +42,13 @@ C9 released-client/device validation remains separate.
 | Available row actions | No row capability/action record exists. Group-management and conversation-screen contracts expose separate permissions. | The broad original row contract is incomplete here too. Reuse shared authority logic when defining list actions; displayed capability never authorizes a command. |
 
 Sources:
-[base row and delivery derivation](../../../crates/storage-sqlite/src/chat_list.rs),
-[selected row](../../../crates/storage-sqlite/src/chat_presentation.rs),
-[bounded storage views](../../../crates/storage-sqlite/src/chat_list/pages.rs),
+[base row and delivery derivation](../../../crates/storage-sqlite/src/app/chat_list.rs),
+[selected row](../../../crates/storage-sqlite/src/app/chat_presentation.rs),
+[bounded storage views](../../../crates/storage-sqlite/src/app/chat_list/pages.rs),
 [bounded live list](../../../crates/marmot-app/src/runtime/chat_list_window.rs),
 [legacy selected subscription](../../../crates/marmot-app/src/runtime/presented_chat_list.rs),
 [draft invalidation](../../../crates/marmot-app/src/drafts.rs),
-[revisioned draft storage](../../../crates/storage-sqlite/src/message_drafts/revisioned.rs),
+[revisioned draft storage](../../../crates/storage-sqlite/src/app/message_drafts/revisioned.rs),
 [UniFFI base fields](../../../crates/marmot-uniffi/src/conversions/chat_list.rs),
 [UniFFI selected fields](../../../crates/marmot-uniffi/src/conversions/presentation.rs),
 [C base fields](../../../crates/marmot-c/src/types/chat_list.rs), and

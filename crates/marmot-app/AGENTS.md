@@ -100,10 +100,26 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   parent's row (`src/thread_placement.rs`) for both direct sends and durable admission. The client contract is
   `docs/marmot-architecture/overview/thread-messages.md`. Kinds MDK owns
   (`is_reserved_app_event_kind`: chat, reaction, edit, delete,
-  agent, group system, push token, and the device-group kinds `is_device_group_kind` lists) are rejected with `AppError::InvalidAppMessagePayload` so apps cannot forge
+  agent, group system, push token, the device-group kinds `is_device_group_kind` lists, and the `ReInit`
+  KeyPackage request and offer `is_reinit_kind` lists) are rejected with `AppError::InvalidAppMessagePayload` so apps cannot forge
   protocol-owned events. Custom kinds project as standalone timeline rows under
   `TimelineUpdateTrigger::CustomEvent` (never folding onto a target message like reactions/deletes) and are queryable
   by kind through `AppMessageQuery::kinds`.
+- The automatic post-quantum `ReInit` upgrade (mdk#3976) is MDK policy. `MarmotAppConfig::reinit_auto_upgrade_tiers`
+  (default: both tiers) goes to the session runtime at open, with whether the deployment has a Blossom endpoint for a
+  Phase 2 ratchet tree (`set_reinit_phase2_tree_by_reference`; the runtime holds a Phase 1 Commit whose Phase 2 could
+  not reach every member, mdk#4199); the upgrade and the `0x8010` capability both
+  stay behind `supported_ciphersuites` (default: every suite the build operates, `0x0001` and `0x0020`, since
+  #3973), so a device configured with no suite a `ReInit` may upgrade to advertises and upgrades nothing (`reinit_upgrades_configured`). `observe_event` drops kinds 462/463: no row,
+  summary, unread count or notification. The device that runs Phase 2 learns of the successor only from maintenance
+  effects, which project native-only; `project_created_reinit_successors` projects it and has its route subscribed.
+- The app, not the session runtime, completes owed `ReInit` Phase 2s (`src/client/reinit_phase2.rs`, mdk#4191):
+  `set_reinit_phase2_by_host(true)` at open, then `run_due_maintenance` drives them after session maintenance. It
+  picks the ratchet-tree mode the way a founding create does: inline unless the inline Welcomes pass
+  `inline_welcome_threshold_for` (1 MiB, 128 KiB when a recipient's inbox limit is unknown) or a relay's limit, every
+  offer advertises `0xF2E1`, and a Blossom endpoint
+  exists; by reference it prepares, uploads, attaches locators, then commits, and aborts (condemning the blob) on
+  upload failure, falling back to inline only when inline fits the relays. A failure leaves the Phase 2 owed.
 - Never project the account's device group (mdk#2628 item 3.1, `src/client/device_group.rs`). A group is one when
   `device_groups` records it or the engine says it requires the device roster (`is_device_group`). Every seam that
   could re-project a group absent from the projection checks that first and keeps only its route:
@@ -123,8 +139,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   hydrated, and settle trust in one place (`settle_held_device_group`: the live join and the restart reconcile). A held
   device group with an `awaiting_welcome` row joined in time, whatever the row's age. A held device group with no row
   stays `untrusted`, and a group under a row that does not require the roster drops the row; neither arises through the
-  engine. A routing rebuild skips a device group a deferred open has not hydrated; the post-hydration reconcile installs
-  its route. The founding roster lists only this device and its sign-in rejections, never the linked slot's; the
+  engine. A routing rebuild skips a device group it has not hydrated. Managed startup prepares the route before ready.
+  The founding roster lists only this device and its sign-in rejections, never the linked slot's; the
   founding Add takes the account's own device only through the confirmed `KeyPackageRef` and sets its entry, as a later
   link does (D41). Confirmed links come from device pairing; the `test-policy-overrides` hooks
   (`dev_create_device_group`, `dev_record_confirmed_device_link`, `dev_withdraw_confirmed_device_link`) stay for tests.
@@ -143,8 +159,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   it, and its replacement cannot see that change. Startup and reconnect settle trust with no command after them, so a
   new seam that settles trust must reach one of those two.
 - Name the device group to tag from (mdk#2628 3.1d) with `sync_device_tag_group`, which picks the same group the
-  announcement does. Naming hydrates it, so never name it at an `Advance` deferred open's end: the post-hydration
-  reconcile does, as do settling a join, creating a group, maintenance and every KeyPackage publication. Under
+  announcement does. A managed `Advance` worker calls `prepare_managed_start_authority` before it reports ready:
+  settle device-group trust, establish the tag and route for the trusted group, and follow any recorded removal.
+  An unreadable roster tags nothing and cannot authorize KeyPackage publication. Ordinary chats can still send.
+  Settling a join, creating a group, maintenance and KeyPackage publication also refresh the tag. Under
   `CursorPersistence::Frozen` (iOS NSE / notification actions), user chats stay lazily hydrated on open and reconnect
   (0 user chats hydrated until targeted by an inbound push, send, or query), while `prepare_frozen_device_group` runs
   during open to reconcile durable device-group state, settle any held `AwaitingWelcome` join, call
@@ -268,6 +286,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   payload-free `UnrecognizedSignInsChanged`; every client opens with it set.
   Start fresh (D54, `start_fresh`) answers every before-this-device sign-in Not now, including baseline slots listed
   later (storage writes them as `not_now` while `started_fresh_at` is set); it never rejects and never warns.
+  A check records each unrecognized slot's newest `0x8011` key hash; the list sets `other_pq_key` (mdk#4241) when it
+  differs from the account's key, or is absent, only while `account_pq_key_to_hand_over` returns that key: this device
+  holds it in a tagged post-quantum device group, the same test the seed upkeep sends under. Linking is the only answer;
+  never add a confirm or dismiss for it.
 - The own-slot check (mdk#2628 3.4, `src/client/sign_ins.rs`) rides 3.2's read: `read_account_key_package_slots` also
   reads this device's slot by `d` from every relay (`OwnSlotRead`), keeping each relay's current publication there by
   NIP-01's rule, valid or not. One whose event id is none of this device's current, pending or retained events is
@@ -334,6 +356,19 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   keeps none): a send that went nowhere or failed is made again, a record a sibling's expiry pass or branch selection
   dropped is not, even within one pass or after a restart. A `removed` record carried into a move's destination keeps
   no tag signature key either: the destination cannot check a key from another group.
+- Peer post-quantum key pinning (`src/client/peer_pq_keys.rs`, mdk#4157) runs outside MLS validation, after the
+  engine applied a change: `note_peer_pq_keys` in `retain_effect_projection` scans every group a batch joined
+  (`Join`) or changed (`Commit`; a group's first `Commit` scan is a silent baseline), and the four KeyPackage
+  selection sites (create, invite, invite-plan batches, invite recovery) pass their picks through
+  `check_selected_pq_keys`. Keep both seams on every new selection or apply path. `accept_group_invite` refuses with
+  `PeerPqKeyUnconfirmed` while a leaf carries a key outside its account's pinned set. A pin is a set of keys
+  (marmot#562): a peer's devices each show their own key until they share the account's seed, and nothing a peer
+  sees tells a sibling's key from a substituted one, so first contact pins every key that one observation shows,
+  confirming adds a key, and a key a leaf moves off to another pinned key leaves once no scanned leaf carries it. Never
+  accept a new key without the user's confirmation. A group whose copy here ended (`Group::is_terminal`) is forgotten
+  on the batch that ended it and, for copies that ended earlier, at each client's first maintenance pass
+  (`forget_ended_pq_key_groups`). This account's own leaves and KeyPackages are never pinned: its devices share one
+  key only once the seed reaches them (mdk#4174).
 - The compromise warning (`src/client/compromise_warning.rs`, mdk#2628 3.7a and 3.7b, D53) is storage's
   (`account_compromise_warning_items`): every `not_me` slot in the trusted roster, plus this device's own rejected
   sign-ins, gathered with insert-or-ignore so a seen mark survives branch selection dropping and restoring an item,
@@ -355,7 +390,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (add a feature's kinds there), and one sender read, `sending_device`, from the sending leaf's device tag (mdk#2628
   D33), which `ensure_sent_by` checks against a payload's named sender. A message from an earlier epoch is read from that epoch's retained anchor, so one older than the retained
   anchors has no readable sender. List every kind sent only in a device group in `is_device_group_kind` (457, 458, 459, 460,
-  461, 473, 475, 476, 477), the one list: `observe_event` drops one received in any other group before the host summary and the
+  461, 473, 475, 476, 477, 478), the one list: `observe_event` drops one received in any other group before the host summary and the
   stored projection, the notification preview refuses it, and the custom path rejects it as reserved. The engine
   withdraws a message by message id alone (an own send's transport id, a received message's content id), so a kind
   whose withdrawal a feature acts on is listed in `withdrawal_handled`. Kind 477 additionally records an incoming
@@ -365,6 +400,17 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (before the send; its message id is filled in from whichever drain's effects publish it, in
   `retain_effect_projection`) and when read. Records go after a week or past 4,096, so a feature also acts on a
   withdrawn message with no record, which may be of any kind.
+- Share the account's `ML-DSA-44` seed with linked devices as kind 478 only through `src/client/account_pq_seed.rs`
+  (mdk#4174, marmot#556), only in a post-quantum device group (`marmot_session::is_post_quantum_ciphersuite_id`); a classical one never carries it.
+  A device sends it, pinned to the epoch whose tags it read, only to the active devices it linked whose leaf carries
+  another `0x8011` key, only while its own leaf carries the key the seed derives and it holds the account's key itself,
+  and repeats it after an hour, backing off to a day. Accept one only from the slot the own entry names in `linked_by`,
+  only when the seed derives that sender's current leaf key; the founder accepts none, and a refused or failed one is
+  dropped, since the sender repeats it. Adopting writes the seed through `AccountHome::replace_pq_identity_seed` before
+  the engine re-signs its `0x8011` proofs, which stales the old key's KeyPackages and leaves for the existing
+  replacement and leaf-refresh upkeep. While the linker's leaf carries another key, for up to an hour after
+  `linked_at`, issue and hand over no private KeyPackages. The seed never reaches a log, error, audit record or
+  backup.
 - Hand private KeyPackages only inside the trusted device group (mdk#2628 item 3.4b, `src/client/private_key_packages.rs`).
   Read a request (459) or hand-off (460) only from that group, addressed to this device's slot, from another slot its
   roster lists, sent by a leaf whose device tag reads as that slot's, and keep a hand-off only if every KeyPackage is
@@ -473,7 +519,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   roster `linked_by`, skip the target in a chat holding a leaf of that approver (`approver_in_chat`, the tag-or-tag-key
   check), with no claim or stock spend, while that approver is Active or Inactive in the roster, the target's roster
   `linked_at` is less than `LINK_CHAT_ADD_SECS` old, and the approver's last activity, the newer of its counted
-  heartbeat (`sibling_last_active`) and that `linked_at`, is less than `APPROVER_ACTIVE_SECS` (two heartbeat intervals)
+  heartbeat (`sibling_last_active`) and that `linked_at`, is less than `APPROVER_ACTIVE_SECS` (two maximum jittered
+  heartbeat intervals, 150 minutes)
   old. Keep one deadline per held target (`approver_holds`) instead of scheduling its chats; when it passes, recompute
   the hold once: a newer heartbeat pushes it back, otherwise rescan every chat, as a roster change does. Devices from
   before this rule gap-fill at once. Stated limit: an approver that keeps sending heartbeats while its pass makes no
@@ -508,6 +555,13 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   ciphertext; a failed upload, send or fetch waits and tries again, and a row that fails to prepare waits alone
   rather than block the rest. A chat with no Blossom endpoint forgets such a history. Only a refusal drops a
   received delivery: any other error fails the projection so it is read again.
+- Carry `ReInit` continuity through history and backups (mdk#3976): a predecessor's history travels as its own
+  version-2 bundles carrying the `ReInit` links to the delivered chat, and a backup index lists the links between its
+  chats only as version 2; both stay version 1, byte for byte, without links. An import checks the last link against
+  the held chat's MLS `reinit_origin`, imports rows into a held predecessor only through a link this device already
+  holds, and creates the others' hidden predecessors in the transaction that imports their rows
+  (`import_account_app_events`), never the protocol lineage table. Restore follows this device's links before the
+  index's. Never flatten a predecessor's rows into the successor's bundles: epochs restart across a `ReInit`.
 - Show imported history only as facts (mdk#2628 4.2d, D78, `src/client/history_imports.rs`). A row's source device
   comes from storage (`imported_from`), its name resolved at read time from the TEMP `device_labels` table: give
   storage the roster's names (`refresh_device_labels`) wherever `LinkedDevicesChanged` is drained, and before an
@@ -788,7 +842,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   The retired agent text stream component (`0x8006`) has no typed projection: `CARRIED_OPAQUE_COMPONENTS` reads it
   from MLS into `AppGroupRecord::unknown_components`, so a group that requires it keeps it in its record.
 - Keep encrypted-media DTOs, exporter labels, and Blossom upload/download helpers in the `src/media/` module
-  (`blossom.rs`, `crypto.rs`, `group_image.rs`, `host_safety.rs`, `avatar.rs` for downloaded avatar admission).
+  (`blossom.rs`, `crypto.rs`, `group_image.rs`, `host_safety.rs`, `avatar.rs` for downloaded avatar admission,
+  `image_sanitize.rs` for lossless outbound EXIF/XMP/IPTC/comment/trailing container metadata stripping across JPEG,
+  PNG/APNG, WebP, and GIF uploads and composer drafts, preserving only canonical non-default `Orientation` `2..=8` and
+  failing closed on malformed supported image containers).
   Blossom HTTP clients are shared per transport and timeout profile (`SharedMediaClients`) and dial only through
   `VettedMediaResolver`, which serves the transport's vetted, port-free address sets (its own resolver answers a
   miss) and vets every address it returns; IP-literal hosts are vetted before a client is handed out. An account's
@@ -856,6 +913,15 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   retained body (either layout) into `<account>/handoff/<lease>/<name>` for an OS surface that needs a real file.
   Register a lease before its directory exists, delete only on explicit release or by `wipe_stale` (worker start,
   sparing this process's live leases and never following a symlink), and never sync, rename or lock these files.
+  Name a copy only from `AttachmentVerification::file_name`, never from the sender's name or declared type.
+- `media/attachment_type.rs` (with `attachment_type/sniff.rs`) owns what a received attachment really is (mdk#4223):
+  its `AttachmentKind` from a hand-written magic table, its match against the declared type, its `AttachmentOpenClass`,
+  and the display-safe and written names. Sniffing is computed when read, never persisted: it reads a 4 KiB head, for
+  a ZIP its tail and a central directory of at most 256 KiB, and otherwise the last 512 bytes, so it stays a header
+  read on every body. The open class follows the opener the written extension selects; the ZIP scan only ever raises
+  it (an APK manifest, an app bundle). Never make a class depend on the scan finding nothing: unarchivers disagree
+  about which directory a ZIP has. Keep it pure (callers supply the
+  reads), add kinds without renumbering, and keep `RUNS_CODE_EXTENSIONS` the union of what the apps treat as risky.
 - `runtime/draft_files.rs` owns file-backed composer-draft attachments (mdk#3431): staging a host file into the draft
   (limits, `DiskPolicy::send_need` admission and the count/size checks before any copy; cancellation and a changed
   source are checked inside the commit), ranged reads, handoffs (`HandoffBody::Staged`) and uploads, which copy the
@@ -869,6 +935,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `EncryptingReader` (never write ciphertext or a plaintext snapshot to disk); `OutgoingUploads` releases every upload
   of a failed or dropped send (rows, then files). The worker's `promote_uploads` pass promotes owned uploads of
   confirmed messages and drops uploads whose file was lost. Keep chunks at 64 KiB and never build a whole-file `Vec`.
+  An upload a commit overtook (mdk#2158) is encrypted again from its staged files at the current epoch off the worker
+  (`StagedReupload`, at most `MAX_EPOCH_REUPLOADS` times, from the worker's upload completion) and rebound with
+  `rebind_attachment_uploads`, which moves `group_id_hex`, `slot_json` and `source_epoch` together: the promotion and
+  staged-upload joins match on all three, and checks that match on the slot alone follow it, since the slot moves too.
+  The epoch is the lineage head's (`resolve_group_id`), so an upload a ReInit overtook moves to the successor
+  (mdk#4194).
 - Downloaded attachment bodies are retained in the account's encrypted media store (`media-store` crate,
   `MarmotApp::account_media_store`, one per account; mdk#2314). Callers pass the database handle they already hold, so
   creating a store never opens a database; creation is admitted under the storage lifecycle guard like an open. Every media store call (publish, reuse check, reads,
@@ -1065,10 +1137,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   live REQ fence wait for `Advance`), or for an explicit full-history repair (`WakeScope::HeldFramesOnly`, never falling back to `survey.fenced`). The runner reads live counts through its
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
   for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
-  answers `fence_live_frames` with that ticket after every successful `debt_turn` and `begin_turn` (per-lane
-  `begin_batch` and `recheck::begin` use `begin_turn` to skip redundant account-level housekeeping — any route change
-  or rejoin arriving between survey and begin settles on the next survey turn — while still pushing live fences so
-  caps-change rearming and saturation clears never leave an unfenced window).
+  answers `fence_live_frames` with that ticket after every successful `debt_turn`, and after a successful `begin_turn`
+  whenever the unix second, fence ticket, routing version, connection serial, `SqliteAppStorage::recovery_fence_revision`,
+  or route/tail fingerprint moved since the last push, or the turn invalidated fences/staging on `Admission` (per-lane `begin_batch` and
+  `recheck::begin` use `begin_turn` to skip redundant account-level housekeeping and no-op trailing `live_fences()`
+  rescans — any route change or rejoin arriving between survey and begin settles on the next survey turn — while still
+  pushing live fences so caps-change rearming and saturation clears never leave an unfenced window).
   Runner-owned startup completes fallible conversion and `enable_live_fences` before any native input or REQ.
   The adapter fetches no history of its own; ordinary ordered ingress and count facts stay. Worker startup/reconnect and direct seating
   repeat this guard. Failed preparation leaves the runner absent and the existing paced subscription-refresh retry
@@ -1083,8 +1157,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   events without redelivering them on the open live REQ. Its request-local `PassBound::repair_until` changes debt
   reads only for that repair, including admission and the verdict; cancellation/drop leaves normal tail authority
   unchanged. Ordinary passes still subtract healthy live tails. The
-  worker spawns its runner after initial startup catch-up and before replaying deferred commands, and hands its
-  `SpawnedRunner` through the command context. A later successful paced preparation retry seats it at a loop boundary.
+  worker uses its normal scheduler for the initial catch-up, so commands and durable sends get turns between drain
+  slices. It seats its recovery runner before serving queued repairs, which wait for that initial drain.
+  A later successful paced preparation retry seats the runner at a loop boundary.
   Only the caller's cancel trips the bound's stop, which only preempts: the caller decides `Cancelled` first, as
   today (`serve_repair`). Verdicts are today's, never `Ok`, leave a suspended group's routes out, and need something
   judged: no covered window without a non-suspended route, each with a required relay. A verdict waits for a re-check
@@ -1199,7 +1274,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - Callers reach the directory through `app.directory()`, whose methods return `DirectoryError`; `MarmotApp` has no
   directory delegates. `From<DirectoryError> for AppError` in `src/error.rs` restores the variant, message and
   `privacy_safe_kind` the directory reported before it had its own type, so app paths that return `AppError` convert
-  with `?`; `error::directory_error_tests` covers every variant. The CLI, agent connector and bindings convert
+  with `?`; `error::directory_error_tests` covers every variant. The CLI and bindings convert
   `DirectoryError` through `AppError` too, so their error codes don't depend on which layer failed.
 - Directory tests that need a real `MarmotApp` or runtime live in `src/directory_tests/`, one module per directory
   file; tests that need only the directory live in `nostr-directory`. They reach directory internals through its
@@ -1213,6 +1288,15 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   publish, setup publish and rotation runs first, leaves an open generated setup's lists to that setup (mdk#2359);
   otherwise it adopts the published lists through `resolve_account_relay_list_status_for_account_id` and publishes only
   a kind a complete read proved absent (mdk#2550).
+- Never count a relay-list acknowledgement as availability (mdk#4202). Generated setup records the exact signed lists
+  and their relays (`src/relay_list_replication.rs`, kept by `AccountHome::set_relay_list_replication`) before
+  sending them, and finishes only once a read shows a relay the current NIP-65 list advertises serving both current
+  lists. Setup owns the record while its journal exists and waits on it without an attempt limit; afterwards
+  maintenance runs the pass. A confirmed setup without a readable record (pre-#4202, or damaged) finishes unverified,
+  as before: do not rebuild one by signing lists from the cache. Every relay-list
+  signature passes through `sign_replaceable_identity_event*`, which records it as the one owed before anything sends
+  it. Never sign a list again from cached declarations where the recorded signed list will do; resend only the
+  recorded event, only to a relay whose read finished without it, and change the record only under its lock.
 - Keep CLI presentation out of this crate.
 - Keep the Nostr user directory app-facing and pubkey-keyed. It may cache local-account links, profile metadata, follow
   lists, relay lists, and KeyPackages. Web-of-trust search may traverse the live follow graph, but traversal is bounded
@@ -1272,9 +1356,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   before the save, so the router spills a delivery that arrives during the save and falls below it; before the
   account's first settled floor that is every older delivery. A live ingest promotes with its own save only when
   the owner's completed/explicitly retired native goal matches the guarded source generation and the account
-  has a settled floor, and leaves the floor raised. A drain
-  checkpoint, settled loss or retired notice confirms what its seal reached with `settle_transport_cursor` once its save
-  succeeds, which ends the spilling. Every failed save undoes its seal with `abandon_transport_cursor`. Keep every
+  has a settled floor, and leaves the floor raised. `AppClient::finish_transport_cursor` settles the adapter
+  at the sealed cursor after a drain checkpoint, settled loss, or retired notice saves successfully. This ends
+  the spilling. If a save fails, the same method restores the previous cursor and undoes the seal. Keep every
   condition cursor safety relies on inside the seal: anything read before an `.await` or a save is stale by the time
   that save commits. See `docs/marmot-architecture/further-context/account-recovery.md` section 6.
 - With no durable transport cursor, activation requests retained history rather than inventing a recent-tail floor.
@@ -1282,10 +1366,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   remains separate from the owner's limited native admission; a silent peer alone must not prevent a seal once
   available replay is placed and the matching native goal is completed or explicitly retired.
 - Every path that takes a delivery from the account queue calls `release_account_delivery` once its ingest returns
-  `Ok`, or when it skips the delivery as already held, and before the save that follows. Never release on an ingest
-  error: the key must keep capping the checkpoint that failure runs, because newest-first replay has usually remembered
-  a newer cursor. A new consumer of the queue that forgets to release holds the cursor back until the queue generation
-  ends; one that releases early lets a failed ingest's checkpoint pass the delivery.
+  `Ok`, when it skips the delivery as already held, or after a transient live-receive failure durably persists the
+  delivery into `account_delivery_spill` (replacing the queue pin with a durable spill row, mdk#4018), and before the
+  save that follows. Never release on an unspilled ingest error: the key must keep capping the checkpoint that failure
+  runs, because newest-first replay has usually remembered a newer cursor. A new consumer of the queue that forgets to
+  release holds the cursor back until the queue generation ends; one that releases early lets a failed ingest's
+  checkpoint pass the delivery.
 - Keep Nostr group routing sourced from `marmot.transport.nostr.routing.v1` component bytes; relay filtering may affect
   connections, but must not rewrite signed routing state. Relay endpoints pass through the `RelaySafetyPolicy`
   host-safety chokepoint (`transport-nostr`'s `src/safety.rs`) before any connect, following the one dial discipline in
@@ -1602,7 +1688,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `cfg(marmot_app_feature = "...")`, never on `cfg(feature = ...)`. Hosts reach accounts through
   `MarmotAppRuntime`; `wn sync` runs its one pass through `MarmotApp::sync_account`, whose outer error is the open and
   whose inner `SyncFailure` is the pass. `AppClient` methods only tests call carry
-  `#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]`; delete a method no build calls.
+  `#[cfg_attr(not(any(test, feature = "test-support")), expect(dead_code, reason = "..."))]`; delete a method no build calls.
 
 Background condition ownership extends `the_runtime_writes_a_due_backup`: durable pre-prepare ledger state proves
 closed/default admission, held real PUT proves current-pass settlement after false, and same-runtime worker replacement retains

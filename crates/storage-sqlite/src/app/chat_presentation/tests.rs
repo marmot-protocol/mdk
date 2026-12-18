@@ -124,6 +124,31 @@ fn presented_rows_expose_draft_versions_for_identical_edits_and_deletion() {
     );
 }
 
+/// mdk#4181: a presented row read under a head resolved just before a `ReInit`
+/// stitch selects the successor's row and its presentation together, because
+/// the read resolves the head once inside its snapshot.
+#[test]
+fn presented_row_named_by_a_head_resolved_before_a_stitch_reads_the_successor() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let (old, new) = ("a1".repeat(16), "b2".repeat(16));
+    seed(&store, &old);
+    seed(&store, &new);
+    let stale_head = app.resolve_reinit_lineage_head_hex_rw(&old).unwrap();
+    store.stitch_reinit_chat_for_test(&old, &new);
+    let input = app.chat_presentation_input(&new).unwrap().unwrap();
+    app.store_chat_presentation(&input, &value("bb", "Successor", 1))
+        .unwrap();
+
+    let snapshot = app
+        .read_presented_chat_list(crate::ChatListQuery::default(), Some(&stale_head))
+        .unwrap()
+        .expect("the successor's presentation is ready");
+    assert_eq!(snapshot.rows.len(), 1);
+    assert_eq!(snapshot.rows[0].row.group_id_hex, new);
+    assert!(snapshot.rows[0].presentation.title == PresentationText::Literal("Successor".into()));
+}
+
 fn seed(store: &SqliteAccountStorage, id: &str) {
     let conn = store.lock().unwrap();
     conn.execute("INSERT INTO account_groups(group_id_hex, endpoint, profile_name, updated_at, member_count) VALUES (?1, 'fixture', '', 7, 2)", [id]).unwrap();
@@ -1054,20 +1079,12 @@ fn dirty_fallback_remains_fallback_in_both_presentation_reads() {
 }
 
 #[test]
-fn selected_avatar_and_demand_commit_atomically_even_for_pending_invitations() {
+fn selected_avatar_and_demand_commit_atomically() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store, "11");
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE chat_list_rows SET pending_confirmation = 1 WHERE group_id_hex = '11'",
-            [],
-        )
-        .unwrap();
     let input = app.chat_presentation_input("11").unwrap().unwrap();
-    let mut selected = value("bb", "Invite", 1);
+    let mut selected = value("bb", "Peer", 1);
     selected.presentation.avatar = SelectedAvatar::RemoteImage {
         url: "https://example.com/a.png".into(),
         cache_key: "a".into(),

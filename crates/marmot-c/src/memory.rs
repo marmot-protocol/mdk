@@ -42,6 +42,8 @@ impl CFree for *mut c_char {
 }
 
 pub(crate) mod audit {
+    #[cfg(test)]
+    use std::cell::Cell;
     #[cfg(feature = "alloc-audit")]
     use std::sync::atomic::{AtomicI64, Ordering};
     #[cfg(test)]
@@ -56,10 +58,35 @@ pub(crate) mod audit {
     /// convert→assert→free window (with or without the alloc-audit
     /// feature, so test code needs no feature-conditional locking).
     #[cfg(test)]
-    pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(test)]
+    pub(crate) fn test_lock() -> TestLockGuard {
+        let guard = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        HOLDS_TEST_LOCK.with(|held| held.set(true));
+        TestLockGuard { _guard: guard }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static HOLDS_TEST_LOCK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Held for an allocating test's convert→assert→free window; records on
+    /// its thread that the lock is held so `live_allocations` can refuse
+    /// unlocked reads.
+    #[cfg(test)]
+    pub(crate) struct TestLockGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    #[cfg(test)]
+    impl Drop for TestLockGuard {
+        fn drop(&mut self) {
+            HOLDS_TEST_LOCK.with(|held| held.set(false));
+        }
     }
 
     #[cfg(feature = "alloc-audit")]
@@ -75,8 +102,28 @@ pub(crate) mod audit {
 
     /// Number of live FFI allocations. Tests assert this returns to its
     /// starting value after a convert→free roundtrip.
+    ///
+    /// Panics unless the calling thread holds [`test_lock`]: an unlocked
+    /// read also counts allocations made by tests running in parallel, which
+    /// fails only when a race lands.
     #[cfg(all(test, feature = "alloc-audit"))]
     pub(crate) fn live_allocations() -> i64 {
+        assert!(
+            HOLDS_TEST_LOCK.with(Cell::get),
+            "alloc-audit: take audit::test_lock() before reading live_allocations()"
+        );
+        LIVE.load(Ordering::SeqCst)
+    }
+
+    /// `live_allocations` for a callback thread (e.g. a tokio worker running
+    /// an `extern "C"` callback) whose test thread holds [`test_lock`] while
+    /// it waits on the callback. Panics if no thread holds the lock.
+    #[cfg(all(test, feature = "alloc-audit"))]
+    pub(crate) fn live_allocations_from_callback() -> i64 {
+        assert!(
+            matches!(LOCK.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+            "alloc-audit: the waiting test thread must hold audit::test_lock()"
+        );
         LIVE.load(Ordering::SeqCst)
     }
 }
@@ -95,9 +142,15 @@ fn note_free() {
 
 /// Convert an owned Rust string into an owned NUL-terminated C string.
 ///
-/// The DTO surface never produces interior NUL bytes; if one ever appears
-/// it is stripped rather than truncating the payload or panicking across
-/// the boundary.
+/// The typed DTO surfaces never produce interior NUL bytes; if one ever
+/// appears (a bug upstream of this helper) it is stripped rather than
+/// truncating the payload or panicking across the boundary. That strip is
+/// safe where it cannot change what a record identifies: identity-bearing
+/// strings (a coordinate's `d`, key/id hex) must validate before
+/// converting and reject what a NUL-terminated C string cannot carry
+/// unaltered — see `types/reference.rs`. Untrusted display text (message
+/// plaintext across events, markdown and lists) tolerates the strip: a
+/// dropped glyph is lossy output, never a different identity.
 pub(crate) fn owned_c_string(value: String) -> *mut c_char {
     let cstring = CString::new(value).unwrap_or_else(|err| {
         let mut bytes = err.into_vec();

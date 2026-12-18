@@ -74,12 +74,11 @@ impl QueuedIntentRetirement<'_> {
 }
 
 /// What a failed drain-time preparation means for the queued record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueuedPreparationFailure {
     /// The settled state refused the intent: retire it and tell the host.
-    Refused,
+    RetireRefused,
     /// The device or the group could not send anything now: keep it queued.
-    Held,
+    Hold,
 }
 
 /// Whether `error` reports the device or the group's lifecycle rather than
@@ -97,6 +96,8 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::ForkedEpoch { .. }
         | EngineError::QueuedOutboundAtCapacity { .. }
         | EngineError::WelcomeRatchetTreeUnavailable
+        | EngineError::ReInitDeferred
+        | EngineError::ReInitDeferredCapacity { .. }
         | EngineError::UnknownPending => true,
         EngineError::NotAMember { .. }
         | EngineError::NotGroupAdmin { .. }
@@ -132,11 +133,16 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::InvalidWelcome
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
+        | EngineError::WelcomeAuthorBlocked
         | EngineError::WelcomeAlreadyProcessed
         | EngineError::SiblingWelcomeHeld { .. }
         | EngineError::SiblingWelcomePredatesForget
         | EngineError::UnexpectedDeviceGroupWelcome
         | EngineError::EventTooLarge { .. }
+        | EngineError::ReInitPredecessorMismatch
+        | EngineError::ReInitLeafMismatch
+        | EngineError::ReInitOfferLapsed
+        | EngineError::ReInitAuthorizationFailed(_)
         | EngineError::Other(_) => false,
     }
 }
@@ -146,16 +152,18 @@ impl<S: StorageProvider> Engine<S> {
     /// Run before it is queued, so the sender is answered at once rather than
     /// by a later [`GroupEvent::QueuedIntentRefused`].
     pub(crate) fn check_queued_key_packages(&self, intent: &SendIntent) -> Result<(), EngineError> {
-        let key_packages: Vec<_> = match intent {
-            SendIntent::Invite { key_packages, .. } => key_packages.iter().collect(),
-            SendIntent::AddOwnAccountDevices { siblings, .. } => siblings
-                .iter()
-                .map(|sibling| &sibling.key_package)
-                .collect(),
-            _ => return Ok(()),
-        };
-        for key_package in key_packages {
-            self.parse_key_package(key_package)?;
+        match intent {
+            SendIntent::Invite { key_packages, .. } => {
+                for key_package in key_packages {
+                    self.parse_key_package(key_package)?;
+                }
+            }
+            SendIntent::AddOwnAccountDevices { siblings, .. } => {
+                for sibling in siblings {
+                    self.parse_sibling_key_package(&sibling.key_package)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -169,9 +177,9 @@ impl<S: StorageProvider> Engine<S> {
         error: &EngineError,
     ) -> QueuedPreparationFailure {
         if reports_the_device(error) || self.group_send_gate_closed(group_id).unwrap_or(true) {
-            QueuedPreparationFailure::Held
+            QueuedPreparationFailure::Hold
         } else {
-            QueuedPreparationFailure::Refused
+            QueuedPreparationFailure::RetireRefused
         }
     }
 
@@ -183,6 +191,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(group.as_ref().is_none_or(|group| group.is_terminal())
             || self.sync_unrecoverable_halt_from_record(group_id, group.as_ref())
             || self.disbanding_in_progress(group_id)?
+            || self.reinitializing_in_progress(group_id)?
             || self
                 .epoch_manager
                 .state(group_id)

@@ -19,6 +19,10 @@ pub struct DirectoryConfig {
     pub directory_relays: Vec<TransportEndpoint>,
     /// The app's default relays.
     pub default_relays: Vec<TransportEndpoint>,
+    /// The deployment's public discovery indexers. Member resolution also
+    /// reads a member's relay lists there when the directory relays leave it
+    /// without an inbox route.
+    pub discovery_indexers: Vec<TransportEndpoint>,
     /// How far past now an event's `created_at` may be and still count.
     pub max_future_skew: Duration,
     /// The Open Ranking discovery tier for search, when the deployment has one.

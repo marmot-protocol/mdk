@@ -103,7 +103,7 @@ mod tests {
     use crate::conversions::*;
     use cgka_traits::TransportEndpoint;
     use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
     use std::time::Duration;
 
     /// A kit with one account holding `groups` local groups. Keep the relay and

@@ -83,10 +83,10 @@ def nextest_commands(files: list[str], metadata: dict, features: list[str]) -> l
     if not selected:
         return []
 
-    def run(packages: list[str]) -> list[str]:
+    def run(packages: list[str], wanted: list[str] = features) -> list[str]:
         # Cargo accepts `pkg/feature` only for a selected package or a direct dependency of one.
         in_scope = set(packages).union(*(deps[name] for name in packages))
-        kept = [f for f in features if f.split("/", 1)[0] in in_scope]
+        kept = [f for f in wanted if f.split("/", 1)[0] in in_scope]
         command = ["cargo", "nextest", "run", "--locked", "--profile", "ci", "--no-fail-fast"]
         for name in packages:
             command += ["-p", name]
@@ -140,7 +140,8 @@ def main(argv: list[str] | None = None) -> int:
         ).stdout
     )
     features = [f for f in args.features.split(",") if f]
-    commands = nextest_commands(git_changed_files(args.base), metadata, features)
+    files = git_changed_files(args.base)
+    commands = nextest_commands(files, metadata, features)
     if not commands:
         print(f"dependents-nextest: no testable crate changed since {args.base}")
         return 0

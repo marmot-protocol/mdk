@@ -112,34 +112,33 @@ impl SqliteAppStorage {
         check_untrusted_target(record.trust)?;
         check_ref(record.trust, record.key_package_ref_hex.as_deref())?;
         let group_id_hex = canonical_group_id_hex(&record.group_id_hex);
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let taken: bool = tx
-            .query_row_cached(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM device_groups WHERE group_id_hex = ?1)
+        self.with_write_tx(|tx| {
+            let taken: bool = tx
+                .query_row_cached(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM device_groups WHERE group_id_hex = ?1)
                          OR (?2 AND EXISTS(SELECT 1 FROM device_groups WHERE {CLAIMING}))"
-                ),
-                params![group_id_hex.as_ref(), record.trust.claims_account()],
-                |row| row.get(0),
+                    ),
+                    params![group_id_hex.as_ref(), record.trust.claims_account()],
+                    |row| row.get(0),
+                )
+                .storage()?;
+            if taken {
+                return Ok(false);
+            }
+            tx.execute_cached(
+                "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
+             VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    group_id_hex.as_ref(),
+                    record.trust.as_str(),
+                    record.key_package_ref_hex,
+                    u64_to_i64(record.recorded_at)?
+                ],
             )
             .storage()?;
-        if taken {
-            return Ok(false);
-        }
-        tx.execute_cached(
-            "INSERT INTO device_groups (group_id_hex, trust, key_package_ref_hex, recorded_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                group_id_hex.as_ref(),
-                record.trust.as_str(),
-                record.key_package_ref_hex,
-                u64_to_i64(record.recorded_at)?
-            ],
-        )
-        .storage()?;
-        tx.commit().storage()?;
-        Ok(true)
+            Ok(true)
+        })
     }
 
     /// Move the group's row from `from` to `to`, keeping its
@@ -156,18 +155,9 @@ impl SqliteAppStorage {
         recorded_at: u64,
     ) -> StorageResult<bool> {
         check_untrusted_target(to)?;
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        let moved = move_trust(
-            &tx,
-            group_id_hex,
-            from,
-            to,
-            key_package_ref_hex,
-            recorded_at,
-        )?;
-        tx.commit().storage()?;
-        Ok(moved)
+        self.with_write_tx(|tx| {
+            move_trust(tx, group_id_hex, from, to, key_package_ref_hex, recorded_at)
+        })
     }
 
     /// Move the group's row from `from` into the trusted state `to`, as
@@ -192,22 +182,21 @@ impl SqliteAppStorage {
             ));
         }
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        let mut conn = self.lock()?;
-        let tx = conn.transaction().storage()?;
-        if !move_trust(
-            &tx,
-            group_id_hex.as_ref(),
-            from,
-            to,
-            key_package_ref_hex,
-            recorded_at,
-        )? {
-            return Ok(None);
-        }
-        let changed = record_first_trusted_roster(&tx, group_id_hex.as_ref(), first)?;
-        forget_kept_recovery_key(&tx)?;
-        tx.commit().storage()?;
-        Ok(Some(changed))
+        self.with_write_tx(|tx| {
+            if !move_trust(
+                tx,
+                group_id_hex.as_ref(),
+                from,
+                to,
+                key_package_ref_hex,
+                recorded_at,
+            )? {
+                return Ok(None);
+            }
+            let changed = record_first_trusted_roster(tx, group_id_hex.as_ref(), first)?;
+            forget_kept_recovery_key(tx)?;
+            Ok(Some(changed))
+        })
     }
 
     /// Delete the group's row if it is in `trust`. Returns whether it went.
@@ -248,7 +237,7 @@ fn device_group_record(
 /// Move the group's row from `from` to `to` in `tx`. Returns whether it
 /// moved.
 fn move_trust(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     group_id_hex: &str,
     from: DeviceGroupTrust,
     to: DeviceGroupTrust,

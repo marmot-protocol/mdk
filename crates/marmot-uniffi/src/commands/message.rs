@@ -5,8 +5,8 @@ use marmot_app::AppMessageQuery;
 use crate::Marmot;
 use crate::conversions::{
     AppMessageRecordFfi, DiscardFailedSendResultFfi, MediaAttachmentReferenceFfi, PollTypeFfi,
-    RetentionSweepReportFfi, SecureDeleteExpiredResultFfi, SendSummaryFfi, StickerRefFfi,
-    group_id_from_hex,
+    RetentionSweepDueFfi, RetentionSweepReportFfi, SecureDeleteExpiredResultFfi, SendSummaryFfi,
+    StickerRefFfi, group_id_from_hex,
 };
 use crate::errors::MarmotKitError;
 use crate::optional_group_id_hex;
@@ -291,6 +291,27 @@ impl Marmot {
             .into())
     }
 
+    /// When `sweep_expired_retention` next has work to do for one account,
+    /// given the supplied Unix wall-clock time in milliseconds. Schedule the
+    /// sweep at `due_at_ms`, sweep now when it is at or before `now_ms`, and
+    /// stop waking when it is `None`. Ask again after a sweep, a sync, sending
+    /// or recording a message, a retention change, marking messages read, or a
+    /// block-list change: expired rows the sweep defers as unread have no
+    /// deadline and are left out until they are read. Back off when a sweep's
+    /// prune fails, keep a minimum gap between wakes, and fall back to a timer
+    /// if this call fails.
+    pub async fn next_retention_sweep_due(
+        &self,
+        account_ref: String,
+        now_ms: u64,
+    ) -> Result<RetentionSweepDueFfi, MarmotKitError> {
+        Ok(self
+            .runtime
+            .next_retention_sweep_due(&account_ref, now_ms)
+            .await?
+            .into())
+    }
+
     /// Edit `target_message_id` by publishing a kind-1009 event that
     /// references it and carries the replacement plaintext in `content`.
     /// Recipients honour the edit only when its authenticated author matches
@@ -369,7 +390,10 @@ impl Marmot {
     /// Create a poll with reply (`e`), NIP-22 (`E`, `K`, `P`), or effect tags.
     /// Rejects `imeta`, `option`, `polltype`, `endsAt`, and `response` context tags.
     /// Generated poll tags plus context tags must total at most 32.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the exported UniFFI method"
+    )]
     pub async fn create_tagged_poll(
         &self,
         account_ref: String,

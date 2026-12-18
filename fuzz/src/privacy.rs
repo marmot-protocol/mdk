@@ -78,6 +78,14 @@ const ALLOWED_TARGETS: &[&str] = &[
     "mls_ingest",
     "marmot_media_events",
     "uniffi_media",
+    "marmot_markdown",
+    "image_headers",
+    "nip19_references",
+    "attachment_sniff",
+    "pq_welcome",
+    "marmot_pairing",
+    "app_components",
+    "pq_app_wire",
 ];
 const ALLOWED_STATUSES: &[&str] = &["ok", "failed"];
 const ALLOWED_ERROR_CLASSES: &[&str] = &[

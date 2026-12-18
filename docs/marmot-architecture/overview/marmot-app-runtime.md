@@ -115,7 +115,7 @@ binding decides which runtime that is and which thread polls the calling future:
 | --- | --- | --- | --- |
 | `marmot-uniffi` (Swift, Kotlin) | One process-wide multi-thread runtime owned by the crate: (CPUs / 2) clamped to 2–4 workers plus the on-demand blocking pool, threads named `marmotkit-rt` | A runtime worker: `#[marmot_uniffi_macros::on_tokio_runtime]` exports each async method through a wrapper that spawns it and awaits the join handle; the host thread only polls that handle. Subscription receives stay on the host thread with the runtime entered, so a cancelled wait cannot consume an update | Same runtime; constructors enter it |
 | `marmot-c` | One multi-thread runtime per client, Tokio's default worker count | The C caller's thread, inside `block_on` | The client's runtime |
-| `wn` / `wnd`, `wn-agent` | The binary's multi-thread runtime (`#[tokio::main]` or an explicit builder) | Runtime tasks | Same runtime |
+| `wn` / `wnd` | The binary's multi-thread runtime (`#[tokio::main]` or an explicit builder) | Runtime tasks | Same runtime |
 
 UniFFI's own `async_runtime = "tokio"` support is not used: it wraps each future in `async_compat`, which, with no
 runtime entered on the host's thread, falls back to a single current-thread runtime on one `async-compat/tokio-1`
@@ -163,7 +163,7 @@ account.
 
 ## Inbound / Convergence Boundary Contracts
 
-The receive/convergence path is governed by **five boundary contracts** (tracking issue #736), each owned locally
+The receive/convergence path is governed by **four boundary contracts** (tracking issue #736), each owned locally
 rather than by one monolithic pipeline. The engine's live MLS roster/epoch state stays in the engine; these contracts
 add the incremental, bounded, non-blocking, single-source properties around it so new code inherits them.
 
@@ -194,9 +194,6 @@ add the incremental, bounded, non-blocking, single-source properties around it s
    an in-memory index built from authoritative state (engine: at hydration + group create/join; adapter: rebuilt at
    activate/sync_groups/deactivate, with canonicalized relay endpoints cached), so per-event routing is O(1)-ish and no
    unauthenticated peer can force an O(groups) pre-auth scan.
-5. **Daemon/connector critical sections** (`agent-connector`; the CLI daemon lock is tracked separately). Relay I/O,
-   full resync, and idempotency `fsync` run OFF the per-event/per-command critical path (coalesced resync, `spawn_blocking`
-   persistence) so one slow item cannot head-of-line-block unrelated events.
 
 Canonical derived-state owners: timeline display order + raw-event replay cursor = `storage-sqlite` (the two helpers
 above); lag watermark/suppression = the subscription runtime, typed on `AppEventReplayCursor`; pending-convergence
@@ -268,14 +265,8 @@ events back to clients.
 
 Daemon responsibilities stay narrow: process lifecycle, socket protocol, request routing, and stream fanout.
 
-MDK currently has two local Unix-socket protocols. They both use newline-terminated JSON and deliberately bounded
-inbound messages, but they are not wire-compatible. `wnd` exposes MDK's internal CLI command shape, while `wn-agent`
-exposes the versioned, typed `marmot.agent-control.v2` integration protocol.
-
-Their shared framing pattern is not a shared semantic contract. Any future framing reuse must preserve the CLI
-daemon's stronger request-buffer erasure while leaving versioning, authorization, correlation, retry, and connection
-semantics protocol-owned. See [Local Daemon Protocol Boundaries](../further-context/local-daemon-protocol-boundaries.md)
-for the full comparison and consolidation constraints.
+`wnd` exposes MDK's internal CLI command shape over a local Unix socket using newline-terminated JSON with a bounded
+inbound request cap and request-buffer zeroization.
 
 ## CLI Boundary
 

@@ -10,6 +10,7 @@ use cgka_traits::message::{
     DeferredMessageMetadata, DeferredPeelLifecycle, MessageRecord, MessageState,
     OwnApplicationConvergenceStamp, StoredMessagePayload, UnsealedWelcomeOrigin,
 };
+use cgka_traits::ratchet_tree_reference::{OutboundRatchetTreeBlobState, PendingRatchetTreeRef};
 use cgka_traits::storage::{LeaveRequest, StorageError, StorageProvider};
 use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage};
 use cgka_traits::types::{EpochId, GroupId, MessageId};
@@ -98,6 +99,8 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
     source_epoch: EpochId,
     origin_commit_id: Option<&MessageId>,
     state: MessageState,
+    now: Timestamp,
+    retention_secs: u64,
 ) -> Result<(), EngineError> {
     debug_assert!(matches!(state, MessageState::Sent | MessageState::Failed));
     for mut record in storage.list_messages(group_id, source_epoch)? {
@@ -121,14 +124,40 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
             storage.delete_message(&record.id)?;
             continue;
         }
-        // Binding precedes any publish of its Commit, so a staged Welcome
-        // still unsealed at a confirm or rollback was never sent.
+        // External-reference Welcomes stay unsealed until their Add Commit
+        // confirms (so release-time `available_until` can be stamped cleanly),
+        // promoting to `ConfirmedCommit` on confirm and `Failed` on rollback.
+        // Inline `StagedCommit` Welcomes bind before Commit publish, so any
+        // unsealed inline row left here was never sent.
         if let StoredMessagePayload::UnsealedWelcome {
-            origin: UnsealedWelcomeOrigin::StagedCommit(_),
-            ..
+            welcome,
+            origin: UnsealedWelcomeOrigin::StagedCommit(cid),
+            key_package_ref,
+            deliver_until,
+            key_package_event_id,
+            expiry,
+            ratchet_tree_pending,
         } = &payload
         {
-            record.state = MessageState::Failed;
+            if ratchet_tree_pending.is_some()
+                && state == MessageState::Sent
+                && origin_commit_id.is_some_and(|expected| expected == cid)
+            {
+                record.payload = StoredMessagePayload::UnsealedWelcome {
+                    welcome: welcome.clone(),
+                    origin: UnsealedWelcomeOrigin::ConfirmedCommit(cid.clone()),
+                    key_package_ref: key_package_ref.clone(),
+                    deliver_until: *deliver_until,
+                    key_package_event_id: key_package_event_id.clone(),
+                    expiry: *expiry,
+                    ratchet_tree_pending: *ratchet_tree_pending,
+                }
+                .encode()
+                .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+                record.state = MessageState::Sent;
+            } else {
+                record.state = MessageState::Failed;
+            }
             storage.put_message(&record)?;
             continue;
         }
@@ -146,23 +175,43 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
             deliver_until,
         } = &payload
         {
-            record.state =
-                if origin_commit_id.is_some_and(|expected| expected != staged_origin_commit_id) {
-                    MessageState::Failed
+            record.state = if origin_commit_id
+                .is_some_and(|expected| expected != staged_origin_commit_id)
+            {
+                MessageState::Failed
+            } else {
+                let final_welcome = if state == MessageState::Sent
+                    && let Some(blob) = storage.find_outbound_ratchet_tree_blob_by_commit(
+                        group_id,
+                        staged_origin_commit_id,
+                    )?
+                    && !blob.locators.is_empty()
+                    && blob.state != OutboundRatchetTreeBlobState::Condemned
+                {
+                    let until = now.0.saturating_add(retention_secs);
+                    let mut sibling = crate::private_key_packages::SiblingWelcome::decode(welcome)?;
+                    sibling.ratchet_tree = Some(
+                        blob.to_reference(until)
+                            .map_err(|error| EngineError::Backend(error.into()))?,
+                    );
+                    storage.release_ratchet_tree_blob(&blob.blob_sha256, now.0, until)?;
+                    sibling.encode()?
                 } else {
-                    record.payload = StoredMessagePayload::outbound_sibling_welcome(
-                        welcome.clone(),
-                        key_package_ref.clone(),
-                        *deliver_until,
-                        None,
-                        cgka_traits::message::SiblingWelcomeOrigin::ConfirmedCommit(
-                            staged_origin_commit_id.clone(),
-                        ),
-                    )
-                    .encode()
-                    .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
-                    state
+                    welcome.clone()
                 };
+                record.payload = StoredMessagePayload::outbound_sibling_welcome(
+                    final_welcome,
+                    key_package_ref.clone(),
+                    *deliver_until,
+                    None,
+                    cgka_traits::message::SiblingWelcomeOrigin::ConfirmedCommit(
+                        staged_origin_commit_id.clone(),
+                    ),
+                )
+                .encode()
+                .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
+                state
+            };
             storage.put_message(&record)?;
             continue;
         }
@@ -184,10 +233,39 @@ pub(crate) fn transition_staged_invite_welcomes<S: StorageProvider>(
             payload.welcome_deliver_until(),
         )
         .with_key_package_event_id(payload.welcome_key_package_event_id().cloned())
+        .with_ratchet_tree_blob_sha256(
+            storage
+                .find_outbound_ratchet_tree_blob_by_commit(group_id, staged_origin_commit_id)?
+                .map(|blob| blob.blob_sha256),
+        )
+        .with_rewrap_material(payload.welcome_rewrap_material().map(<[u8]>::to_vec))
         .encode()
         .map_err(|error| EngineError::Serialize(format!("{error:?}")))?;
         record.state = state;
         storage.put_message(&record)?;
+    }
+    if state == MessageState::Failed {
+        match origin_commit_id {
+            Some(commit_id) => {
+                crate::ratchet_tree_custody::condemn_blob_for_commit(
+                    storage,
+                    group_id,
+                    commit_id,
+                    "staged_commit_abandoned",
+                    true,
+                    now.0,
+                )?;
+            }
+            None => {
+                crate::ratchet_tree_custody::condemn_unreleased_blobs_for_group(
+                    storage,
+                    group_id,
+                    source_epoch,
+                    "staged_commit_abandoned",
+                    now.0,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -332,6 +410,9 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         id: &MessageId,
     ) -> Result<bool, EngineError> {
+        if self.deferred_reinit_welcome_ids.contains(id) {
+            return Ok(false);
+        }
         let record = match self.storage.get_message(id) {
             Ok(record) => record,
             Err(StorageError::NotFound) => return Ok(true),
@@ -372,6 +453,7 @@ impl<S: StorageProvider> Engine<S> {
         deliver_until: Timestamp,
         group_id: &GroupId,
         epoch: EpochId,
+        ratchet_tree_pending: Option<PendingRatchetTreeRef>,
     ) -> Result<(), EngineError> {
         self.persist_unsealed_welcome(
             StoredMessagePayload::UnsealedWelcome {
@@ -381,6 +463,7 @@ impl<S: StorageProvider> Engine<S> {
                 deliver_until: Some(deliver_until),
                 key_package_event_id: welcome.key_package_event_id,
                 expiry: None,
+                ratchet_tree_pending,
             },
             group_id,
             epoch,
@@ -430,55 +513,6 @@ impl<S: StorageProvider> Engine<S> {
             ),
             None,
         )
-    }
-
-    pub(crate) fn record_sent_openmls_message(
-        &mut self,
-        msg: &TransportMessage,
-        mls_bytes: &[u8],
-        group_id: &GroupId,
-        epoch: EpochId,
-    ) -> Result<(), EngineError> {
-        self.record_sent_openmls_message_with_application_stamp(
-            msg, mls_bytes, group_id, epoch, None,
-        )
-    }
-
-    pub(crate) fn record_sent_openmls_application_message(
-        &mut self,
-        msg: &TransportMessage,
-        mls_bytes: &[u8],
-        group_id: &GroupId,
-        epoch: EpochId,
-        stamp: OwnApplicationConvergenceStamp,
-    ) -> Result<(), EngineError> {
-        self.record_sent_openmls_message_with_application_stamp(
-            msg,
-            mls_bytes,
-            group_id,
-            epoch,
-            Some(stamp),
-        )
-    }
-
-    fn record_sent_openmls_message_with_application_stamp(
-        &mut self,
-        msg: &TransportMessage,
-        mls_bytes: &[u8],
-        group_id: &GroupId,
-        epoch: EpochId,
-        application_stamp: Option<OwnApplicationConvergenceStamp>,
-    ) -> Result<(), EngineError> {
-        let content_id = self.persist_sent_openmls_message_with_application_stamp(
-            msg,
-            mls_bytes,
-            group_id,
-            epoch,
-            application_stamp,
-        )?;
-        self.sent_message_ids.insert(msg.id.clone());
-        self.sent_message_ids.insert(content_id);
-        Ok(())
     }
 
     /// Stage a Commit without Welcomes together with its projected group,
@@ -813,8 +847,10 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
-    // Retention keeps input for a quarantined group too (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "retention keeps input for a quarantined group too"
+    )]
     fn should_persist_transport_message_for_existing_group(
         &self,
         msg: &TransportMessage,
@@ -825,7 +861,7 @@ impl<S: StorageProvider> Engine<S> {
                 // An own transport echo must not erase the lifecycle-aware
                 // payload flavor of a retained or staged outbound Welcome. The
                 // row is already durable when its id enters `sent_message_ids`.
-                if self
+                Ok(!self
                     .storage
                     .get_message(&msg.id)
                     .ok()
@@ -833,11 +869,7 @@ impl<S: StorageProvider> Engine<S> {
                     .is_some_and(|payload| {
                         payload.as_outbound_welcome().is_some()
                             || payload.as_staged_invite_welcome().is_some()
-                    })
-                {
-                    return Ok(false);
-                }
-                Ok(true)
+                    }))
             }
             Err(StorageError::NotFound) => Ok(false),
             Err(e) => Err(EngineError::Storage(e)),
@@ -1205,8 +1237,10 @@ impl<S: StorageProvider> Engine<S> {
     /// to the storage write it accompanies it is free. Best-effort in both
     /// directions: an unreadable record or payload, or a copy that knows no
     /// Welcome time, answers `false` and keeps today's announcement.
-    // Reads only the copy's Welcome time, which no rewind changes, to choose an announcement (see clippy.toml).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads only the copy's Welcome time, which no rewind changes, to choose an announcement"
+    )]
     fn released_row_predates_local_copy(&self, record: &MessageRecord) -> bool {
         let Ok(group) = self.storage.get_group(&record.group_id) else {
             return false;
@@ -1354,8 +1388,10 @@ impl<S: StorageProvider> Engine<S> {
 }
 
 #[cfg(test)]
-// Tests read stored records directly (see clippy.toml).
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests read stored records directly to assert what the engine persisted"
+)]
 mod tests {
     use super::RowEpochs;
     use crate::account_identity_proof::{AccountIdentityProofRequest, AccountIdentityProofSigner};
@@ -1471,7 +1507,12 @@ mod tests {
                 local_copy_install_epoch: EpochId(0),
                 self_removed_sibling_slots: Default::default(),
                 local_copy_welcome_created_at: None,
+                local_copy_welcome_created_at_is_lower_bound: false,
                 device_roster_departures: Vec::new(),
+                leaf_incarnations: Default::default(),
+                reinit_offers: Vec::new(),
+                reinitialized: None,
+                reinit_origin: None,
             })
             .unwrap();
         (storage, engine, group_id)

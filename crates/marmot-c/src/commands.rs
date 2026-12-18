@@ -16,6 +16,7 @@
 //! block.
 
 use crate::attachment_access::MarmotAttachmentLocalBytes;
+use crate::macros::CEnum;
 use crate::types::MarmotNativeStartupSnapshot;
 use crate::types::avatar::{MarmotAvatarAssetList, MarmotAvatarBytesList};
 use crate::types::presentation::{MarmotPresentedChatListSnapshot, MarmotPresentedChatRow};
@@ -47,7 +48,10 @@ use crate::types::chat_list::{
 };
 use crate::types::common::{MarmotMessageTag, MarmotStringArray, MarmotStringList};
 use crate::types::compromise_warning::MarmotCompromiseWarningItemList;
-use crate::types::device_link::{MarmotChatClosedToLinkedDevicesList, MarmotDeviceLinkSnapshot};
+use crate::types::device_link::{
+    MarmotChatClosedToLinkedDevicesList, MarmotDeviceLinkAttemptList, MarmotDeviceLinkSnapshot,
+};
+use crate::types::device_security::MarmotDeviceSecurityStatus;
 use crate::types::directory::MarmotCachedIdentityProjectionList;
 use crate::types::directory::MarmotUserDirectorySearchResultList;
 use crate::types::draft::MarmotMessageDraftAttachmentInput;
@@ -61,18 +65,20 @@ use crate::types::follow_availability::{
     MarmotFollowAvailabilityPage, MarmotFollowAvailabilityRefreshStatus,
 };
 use crate::types::group::{
-    MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppGroupMemberIdsList,
-    MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState, MarmotAppGroupRecord,
-    MarmotAppInvitePlan, MarmotAppInvitePlanList, MarmotAppQuarantinedGroupList,
-    MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult, MarmotDirectConversationOptions,
-    MarmotDisbandRequest, MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList,
-    MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot, MarmotGroupCreationResult,
-    MarmotGroupDetails, MarmotGroupInviteDeclineResult, MarmotGroupInviteResult,
-    MarmotGroupManagementState, MarmotGroupMutationResult, MarmotGroupPendingCommit,
-    MarmotGroupRecoveryStatus, MarmotGroupRoster, MarmotInitialGroupImage,
-    MarmotInviteDeliveryList, MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
-    MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingWelcomeDeliveryList,
-    MarmotPreparedGroupImageUpload, MarmotPreparedGroupImageUploadList,
+    MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppExpiredInvitationList,
+    MarmotAppGroupMemberIdsList, MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState,
+    MarmotAppGroupRecord, MarmotAppInvitePlan, MarmotAppInvitePlanList,
+    MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
+    MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotExternalTreeInviteAcceptOutcome,
+    MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery,
+    MarmotGroupConversationSnapshot, MarmotGroupCreationResult, MarmotGroupDetails,
+    MarmotGroupInviteDeclineResult, MarmotGroupInviteResult, MarmotGroupManagementState,
+    MarmotGroupMutationResult, MarmotGroupPendingCommit, MarmotGroupRecoveryStatus,
+    MarmotGroupRoster, MarmotInitialGroupImage, MarmotInviteDeliveryList,
+    MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
+    MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingExternalTreeInviteList,
+    MarmotPendingWelcomeDeliveryList, MarmotPreparedGroupImageUpload,
+    MarmotPreparedGroupImageUploadList,
 };
 use crate::types::history_import::MarmotChatHistoryImportList;
 use crate::types::history_notice::{MarmotAccountRecoveryStatus, MarmotHistoryNoticeList};
@@ -90,17 +96,22 @@ use crate::types::media::{
     MarmotMediaUploadRequest, MarmotMediaUploadResult,
 };
 use crate::types::message::{
-    MarmotAppMessageRecordList, MarmotDiscardFailedSendResult, MarmotRetentionSweepReport,
-    MarmotSecureDeleteExpiredResult,
+    MarmotAppMessageRecordList, MarmotDiscardFailedSendResult, MarmotRetentionSweepDue,
+    MarmotRetentionSweepReport, MarmotSecureDeleteExpiredResult,
 };
 use crate::types::notification::{
     MarmotBackgroundNotificationCollection, MarmotNotificationSettings,
     MarmotNotificationWakeSource,
 };
+use crate::types::peer_pq_keys::MarmotPeerPqKeyAlertList;
 use crate::types::public_event_preview::{MarmotPublicEventPreview, MarmotPublicEventPreviewList};
 use crate::types::push::{
     MarmotGroupPushDebugInfo, MarmotPushPlatform, MarmotPushRegistration,
     MarmotPushRegistrationShareOutcome, MarmotPushRegistrationSyncResult,
+    MarmotPushServerKemConfig,
+};
+use crate::types::reference::{
+    MarmotDecodedReference, MarmotReferenceContext, MarmotReferenceDecodeError,
 };
 use crate::types::relay::{
     MarmotAccountRelayHealth, MarmotAccountRelayLists, MarmotRelayEndpointClassificationList,
@@ -755,6 +766,13 @@ c_cmd! {
     /// joined again. Any other state fails with `MARMOT_STATUS_LEAVE_NOT_BLOCKED`.
     async fn marmot_cancel_leave(account_ref: str, group_id_hex: str) -> unit = cancel_leave;
 
+    /// Dismiss the "successor group not received" notice of a reinitialized
+    /// group on this device. Offer it while the record's `successor_status`
+    /// is `MARMOT_RE_INIT_SUCCESSOR_STATUS_NOT_RECEIVED`; afterwards it reads
+    /// `DISMISSED`. The successor can no longer be joined here. Pass the
+    /// reinitialized group's own id; nothing is published.
+    async fn marmot_dismiss_reinit_successor_notice(account_ref: str, group_id_hex: str) -> unit = dismiss_reinit_successor_notice;
+
     /// Delete this group's local app data without an MLS leave. Cancel
     /// active UI subscriptions for the group first. MLS state stays
     /// intact; a future fresh delivery can recreate a chat row. Writes
@@ -845,6 +863,24 @@ c_cmd! {
 
     /// Decline the selected replacement offer without changing active group state.
     async fn marmot_decline_group_rejoin(account_ref: str, welcome_id_hex: str) -> unit = decline_group_rejoin;
+
+    /// List incoming invites whose external ratchet tree is hosted only outside
+    /// the deployment's media servers and therefore await explicit user consent
+    /// before any external host is contacted. Re-read on the
+    /// `PendingExternalTreeInvitesChanged` event. Free with
+    /// `marmot_pending_external_tree_invite_list_free`.
+    async fn marmot_pending_external_tree_invites(account_ref: str) -> rec(MarmotPendingExternalTreeInviteList) = pending_external_tree_invites;
+
+    /// Consent to fetch the external ratchet tree for `delivery_id_hex` from
+    /// its external host(s) and complete the MLS join. Call only after showing
+    /// the invite's `external_hosts` and warning that group metadata cannot be
+    /// MLS-authenticated until the fetch succeeds. Free with
+    /// `marmot_external_tree_invite_accept_outcome_free`.
+    async fn marmot_accept_external_tree_invite(account_ref: str, delivery_id_hex: str) -> rec(MarmotExternalTreeInviteAcceptOutcome) = accept_external_tree_invite;
+
+    /// Decline a consent-pending external ratchet-tree invite without
+    /// contacting any external host or consuming any KeyPackage.
+    async fn marmot_decline_external_tree_invite(account_ref: str, delivery_id_hex: str) -> scalar(bool) = decline_external_tree_invite;
 
     /// List the account's durable "history may be incomplete" notices, oldest
     /// first. Re-read on the `HistoryNoticesChanged` event. Free with
@@ -1007,6 +1043,36 @@ c_cmd! {
     /// Other devices' warnings are unchanged.
     async fn marmot_dismiss_compromise_warning(account_ref: str) -> unit = dismiss_compromise_warning;
 
+    /// List the peer key alerts on this device, the earliest first: each
+    /// peer account seen with a post-quantum key outside those pinned for it
+    /// (every key seen on first contact, and each confirmed since), or with
+    /// none while pinned. While an invite's
+    /// group holds such a key, `marmot_accept_group_invite` fails with
+    /// `PeerPqKeyUnconfirmed`. Re-read on the `PeerPqKeyAlertsChanged`
+    /// event. Free with `marmot_peer_pq_key_alert_list_free`.
+    async fn marmot_peer_pq_key_alerts(account_ref: str) -> rec(MarmotPeerPqKeyAlertList) = peer_pq_key_alerts;
+
+    /// Read what a device-group security screen shows: the device group
+    /// this device trusts (its ciphersuite, required app components, and the
+    /// account post-quantum key each roster device's leaf carries), this
+    /// device's own account post-quantum key, and each of its KeyPackage
+    /// slots, primary first. Keys are SHA-256 hashes; nothing secret is
+    /// read. Fails with `DeviceGroupRefused` when the roster cannot be read.
+    /// Re-read on the `LinkedDevicesChanged` event. Free with
+    /// `marmot_device_security_status_free`.
+    async fn marmot_device_security_status(account_ref: str) -> rec(MarmotDeviceSecurityStatus) = device_security_status;
+
+    /// Accept the key an alert observed for `peer_account_id_hex`
+    /// (`observed_pq_key_hash_hex`, or NULL when it carried none), adding it
+    /// to the keys pinned for the account, and drop the account's alerts for
+    /// it. A held invite can be accepted once each of its keys is.
+    async fn marmot_confirm_peer_pq_key(account_ref: str, peer_account_id_hex: str, observed_pq_key_hash_hex: opt_str) -> unit = confirm_peer_pq_key;
+
+    /// Hide the alerts for `observed_pq_key_hash_hex` on
+    /// `peer_account_id_hex` without accepting the key: a held invite stays
+    /// refused.
+    async fn marmot_dismiss_peer_pq_key_alert(account_ref: str, peer_account_id_hex: str, observed_pq_key_hash_hex: opt_str) -> unit = dismiss_peer_pq_key_alert;
+
     /// On a new device: ask a device of this account already signed in to
     /// link this one, or move this already-linked device to that group.
     /// Refused (`pairing_unsupported`) only with device groups off. Re-read
@@ -1049,6 +1115,11 @@ c_cmd! {
     /// `DeviceLinkChanged` event. Free with
     /// `marmot_device_link_snapshot_free`.
     async fn marmot_device_link_snapshot(account_ref: str) -> rec(MarmotDeviceLinkSnapshot) = device_link_snapshot;
+
+    /// Read published incoming link activity. NULL means unavailable, while
+    /// an empty list means no known requests. Free with
+    /// `marmot_device_link_attempt_list_free`.
+    async fn marmot_device_link_activity(account_ref: str) -> opt_rec(MarmotDeviceLinkAttemptList) = device_link_activity;
 
     /// Accept a pending group invite; writes the now-confirmed group
     /// record. Free with `marmot_app_group_record_free`.
@@ -1217,6 +1288,12 @@ c_cmd! {
     /// `marmot_group_push_debug_info_free`.
     async fn marmot_group_push_debug_info(account_ref: str, group_id_hex: str) -> rec(MarmotGroupPushDebugInfo) = group_push_debug_info;
 
+    /// Read the stored `marmot-push-v2` authenticated server KEM
+    /// configuration for `server_pubkey_hex`; writes NULL with
+    /// `MARMOT_STATUS_OK` when unset. Free with
+    /// `marmot_push_server_kem_config_free`.
+    sync fn marmot_push_server_kem_config(account_ref: str, server_pubkey_hex: str) -> opt_rec(MarmotPushServerKemConfig) = push_server_kem_config;
+
     /// The account's full relay-list state. Free with
     /// `marmot_account_relay_lists_free`.
     sync fn marmot_account_relay_lists(account_ref: str) -> rec(MarmotAccountRelayLists) = account_relay_lists;
@@ -1346,6 +1423,11 @@ c_cmd! {
     /// Refresh the cached profile for an account id from `relays`.
     async fn marmot_refresh_profile(account_id_hex: str, relays/relays_len: str_arr) -> unit = refresh_profile;
 
+    /// Batch-refresh up to 100 profiles using MDK-selected relays for `account_ref`
+    /// and return one cached identity projection row per input in order. Free with
+    /// `marmot_cached_identity_projection_list_free`.
+    async fn marmot_refresh_profiles(account_ref: str, account_id_hexes/account_id_hexes_len: str_arr) -> rec(MarmotCachedIdentityProjectionList) = refresh_profiles;
+
     /// Cached NIP-65 and inbox relay lists for any account id; no network.
     /// Free with `marmot_account_relay_lists_free`.
     sync fn marmot_user_relay_lists(account_id_hex: str) -> rec(MarmotAccountRelayLists) = user_relay_lists;
@@ -1392,8 +1474,11 @@ c_cmd! {
     async fn marmot_login_recovering_incomplete_setup(nsec: str, default_relays/default_relays_len: str_arr, bootstrap_relays/bootstrap_relays_len: str_arr, acknowledge_possible_key_package_orphan: flag, inbox_relays/inbox_relays_len: str_arr) -> rec(MarmotAccountSummary) = login_recovering_incomplete_setup;
 
     /// Fetch a profile image by URL, refusing anything over `max_bytes`.
-    /// Free the buffer with `marmot_bytes_free`.
-    async fn marmot_download_profile_image(url: str, max_bytes: val u64) -> bytes = download_profile_image;
+    /// Free the buffer with `marmot_bytes_free`. `profile_account_id_hex`
+    /// is the account whose kind:0 named `url`; while `account_ref` blocks
+    /// it nothing is dialed and the call returns
+    /// `MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT` (mdk#4230).
+    async fn marmot_download_profile_image(account_ref: str, profile_account_id_hex: str, url: str, max_bytes: val u64) -> bytes = download_profile_image;
 
     /// The durable chat-list row for one group; writes NULL with
     /// `MARMOT_STATUS_OK` when the group has no row. Free with
@@ -1465,6 +1550,14 @@ c_cmd! {
     /// Read one durable batched invite plan by `plan_id`. Writes NULL with
     /// `MARMOT_STATUS_OK` when absent. Free with `marmot_app_invite_plan_free`.
     async fn marmot_invite_plan(account_ref: str, plan_id: str) -> opt_rec(MarmotAppInvitePlan) = invite_plan;
+
+    /// List durable unresolved expired-invitation observations for `group_id_hex`,
+    /// or across all groups of the account when `group_id_hex` is NULL.
+    /// Free with `marmot_app_expired_invitation_list_free`.
+    async fn marmot_expired_invitations(account_ref: str, group_id_hex: opt_str) -> rec(MarmotAppExpiredInvitationList) = expired_invitations;
+
+    /// Dismiss one durable expired-invitation observation locally by `custody_id`.
+    async fn marmot_dismiss_expired_invitation(account_ref: str, custody_id: str) -> unit = dismiss_expired_invitation;
 
     /// `marmot_invite_members_with_initial_admins` plus refreshed details
     /// and management state in one round trip. Free with
@@ -1604,6 +1697,16 @@ c_cmd! {
     /// `now_ms` is the caller's wall clock. Free with
     /// `marmot_retention_sweep_report_free`.
     async fn marmot_sweep_expired_retention(account_ref: str, now_ms: val u64) -> rec(MarmotRetentionSweepReport) = sweep_expired_retention;
+
+    /// When `marmot_sweep_expired_retention` next has work to do, given the
+    /// caller's wall clock `now_ms`. Sweep now when `due_at_ms` is at or
+    /// before `now_ms`; stop waking when it is unset. Expired rows the sweep
+    /// defers as unread are left out until they are read. Ask again after a
+    /// sweep, a sync, a sent or recorded message, a retention change, a read or
+    /// a block-list change. Back off when a prune fails, keep a minimum gap
+    /// between wakes, and fall back to a timer if this call fails. Free with
+    /// `marmot_retention_sweep_due_free`.
+    async fn marmot_next_retention_sweep_due(account_ref: str, now_ms: val u64) -> rec(MarmotRetentionSweepDue) = next_retention_sweep_due;
 }
 
 /// Answer the unrecognized sign-in in `slot_id_hex`. `response` is a
@@ -2155,6 +2258,58 @@ pub unsafe extern "C" fn marmot_send_prepared_media_with_client_token(
     })
 }
 
+/// `marmot_send_prepared_media_with_client_token` as a reply to `target_message_id`,
+/// with the reply tags and target rule of `marmot_reply_to_message_with_client_token`.
+/// The supplied draft is consumed only while that revision is current and replies to
+/// the same target. Free the result with marmot_local_send_acceptance_free.
+///
+/// # Safety
+/// Client and required strings must be valid; attachments must be readable for their
+/// length (NULL allowed at zero); an optional revision must remain live; out writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_send_prepared_media_reply_with_client_token(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    target_message_id: *const c_char,
+    attachments: *const MarmotMediaAttachmentReference,
+    attachments_len: usize,
+    caption: *const c_char,
+    client_token: *const c_char,
+    consuming_draft: *const crate::types::conversation_window::MarmotMessageDraftRevision,
+    out: *mut *mut crate::types::local_submissions::MarmotLocalSendAcceptance,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let target_message_id = try_arg!(unsafe { required_str(target_message_id) });
+        let attachments = try_arg!(unsafe {
+            struct_array(attachments, attachments_len, |attachment| {
+                attachment.to_ffi()
+            })
+        });
+        let caption = try_arg!(unsafe { crate::memory::optional_str(caption) });
+        let client_token = try_arg!(unsafe { required_str(client_token) });
+        let consuming_draft = unsafe { consuming_draft.as_ref() }.map(|draft| draft.inner.clone());
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.send_prepared_media_reply_with_client_token(
+                    account_ref,
+                    group_id_hex,
+                    target_message_id,
+                    attachments,
+                    caption,
+                    client_token,
+                    consuming_draft,
+                )),
+                out,
+            )
+        }
+    })
+}
+
 /// Send previously uploaded attachments as one kind-9 message that also
 /// carries application `tags` (for example NIP-30 `emoji` tags), each row
 /// a `(char **, len)` pair. imeta tags are rejected. Free with
@@ -2195,6 +2350,56 @@ pub unsafe extern "C" fn marmot_send_tagged_media(
                     attachments,
                     caption,
                     tags,
+                )),
+                out,
+            )
+        }
+    })
+}
+
+/// Durably admit a kind-9 message with uploaded attachments and app tags
+/// under `marmot_send_tagged_media`'s rules. Free the local acceptance with
+/// `marmot_local_send_acceptance_free`.
+///
+/// # Safety
+/// `client` must be live, strings must be valid NUL-terminated UTF-8
+/// (`caption` may be NULL), and `out` must be writable. Attachment and tag
+/// arrays must contain their stated number of valid entries, with valid
+/// string pointers in each tag row. NULL arrays require length 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_submit_tagged_media(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    attachments: *const MarmotMediaAttachmentReference,
+    attachments_len: usize,
+    tags: *const MarmotStringArray,
+    tags_len: usize,
+    caption: *const c_char,
+    client_token: *const c_char,
+    out: *mut *mut MarmotLocalSendAcceptance,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let client_token = try_arg!(unsafe { required_str(client_token) });
+        let attachments =
+            try_arg!(unsafe { struct_array(attachments, attachments_len, |a| a.to_ffi()) });
+        let tags = try_arg!(unsafe {
+            struct_array(tags, tags_len, |row| str_array(row.values, row.values_len))
+        });
+        let caption = try_arg!(unsafe { crate::memory::optional_str(caption) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.submit_tagged_media(
+                    account_ref,
+                    group_id_hex,
+                    attachments,
+                    caption,
+                    tags,
+                    client_token,
                 )),
                 out,
             )
@@ -2460,8 +2665,43 @@ pub unsafe extern "C" fn marmot_upload_media_with_client_token(
     })
 }
 
+/// Release the staging of uploaded attachments the host will not admit. An
+/// attachment a pending or engine-owned message already owns keeps its staging.
+///
+/// # Safety
+/// Client and strings must be valid; attachments must be readable for their
+/// length (NULL allowed at zero).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_abandon_uploaded_media(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    attachments: *const MarmotMediaAttachmentReference,
+    attachments_len: usize,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let attachments = try_arg!(unsafe {
+            struct_array(attachments, attachments_len, |attachment| {
+                attachment.to_ffi()
+            })
+        });
+        deliver_unit(client.block_on(client.marmot.abandon_uploaded_media(
+            account_ref,
+            group_id_hex,
+            attachments,
+        )))
+    })
+}
+
 /// Download, verify, and decrypt one attachment. Free with
 /// `marmot_media_download_result_free`.
+///
+/// `message_id_hex` is the message that carries `reference`. While the
+/// account blocks its sender nothing is dialed and the call returns
+/// `MARMOT_STATUS_HELD_FOR_BLOCKED_ACCOUNT` (mdk#4230).
 ///
 /// # Safety
 /// `client` must be a live handle; strings valid; `reference` a valid
@@ -2471,6 +2711,7 @@ pub unsafe extern "C" fn marmot_download_media(
     client: *const MarmotClient,
     account_ref: *const c_char,
     group_id_hex: *const c_char,
+    message_id_hex: *const c_char,
     reference: *const MarmotMediaAttachmentReference,
     out: *mut *mut MarmotMediaDownloadResult,
 ) -> MarmotStatus {
@@ -2479,15 +2720,17 @@ pub unsafe extern "C" fn marmot_download_media(
         let client = try_arg!(unsafe { client_ref(client) });
         let account_ref = try_arg!(unsafe { required_str(account_ref) });
         let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let message_id_hex = try_arg!(unsafe { required_str(message_id_hex) });
         let reference = try_arg!(unsafe { borrowed(reference) });
         let reference = try_arg!(unsafe { reference.to_ffi() });
         unsafe {
             deliver(
-                client.block_on(
-                    client
-                        .marmot
-                        .download_media(account_ref, group_id_hex, reference),
-                ),
+                client.block_on(client.marmot.download_media(
+                    account_ref,
+                    group_id_hex,
+                    message_id_hex,
+                    reference,
+                )),
                 out,
             )
         }
@@ -2550,6 +2793,94 @@ pub unsafe extern "C" fn marmot_upsert_push_registration(
                     platform.into(),
                     raw_token,
                     server_pubkey_hex,
+                    relay_hint,
+                )),
+                out,
+            )
+        }
+    })
+}
+
+/// Persist or rotate an authenticated `1,216`-byte `MLKEM768-X25519` (`0x647a`)
+/// server KEM public key for `server_pubkey_hex` and retry pending push
+/// shares. Fails closed on invalid server public keys or malformed KEM lengths.
+/// Free with `marmot_push_server_kem_config_free`.
+///
+/// # Safety
+/// `client` must be a live handle; strings valid; `server_kem_pk` must point
+/// to `server_kem_pk_len` valid bytes (or be NULL with length 0); `out`
+/// valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_set_push_server_kem_public_key(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    server_pubkey_hex: *const c_char,
+    server_kem_pk: *const u8,
+    server_kem_pk_len: usize,
+    out: *mut *mut MarmotPushServerKemConfig,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let server_pubkey_hex = try_arg!(unsafe { required_str(server_pubkey_hex) });
+        let server_kem_pk = try_arg!(unsafe { byte_array(server_kem_pk, server_kem_pk_len) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.set_push_server_kem_public_key(
+                    account_ref,
+                    server_pubkey_hex,
+                    server_kem_pk,
+                )),
+                out,
+            )
+        }
+    })
+}
+
+/// Register (or update) the account's native push token with an optional
+/// authenticated `marmot-push-v2` server KEM public key (`MLKEM768-X25519`,
+/// `1,216` bytes) and share it. Pass `server_kem_pk == NULL` with
+/// `server_kem_pk_len == 0` when omitting an inline KEM key. `platform` is a
+/// `MarmotPushPlatform` discriminant; out-of-range values are rejected with
+/// `MARMOT_STATUS_INVALID_ARGUMENT`. Free with
+/// `marmot_push_registration_sync_result_free`.
+///
+/// # Safety
+/// `client` must be a live handle; `account_ref`, `raw_token`, and
+/// `server_pubkey_hex` valid; `relay_hint` nullable; `server_kem_pk` must
+/// be NULL with `server_kem_pk_len == 0` or point to `server_kem_pk_len`
+/// valid bytes; `out` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_upsert_push_registration_v2(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    platform: u32,
+    raw_token: *const c_char,
+    server_pubkey_hex: *const c_char,
+    server_kem_pk: *const u8,
+    server_kem_pk_len: usize,
+    relay_hint: *const c_char,
+    out: *mut *mut MarmotPushRegistrationSyncResult,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let platform = try_arg!(MarmotPushPlatform::from_c(platform));
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let raw_token = try_arg!(unsafe { required_str(raw_token) });
+        let server_pubkey_hex = try_arg!(unsafe { required_str(server_pubkey_hex) });
+        let server_kem_pk =
+            try_arg!(unsafe { optional_byte_array(server_kem_pk, server_kem_pk_len) });
+        let relay_hint = try_arg!(unsafe { crate::memory::optional_str(relay_hint) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.upsert_push_registration_v2(
+                    account_ref,
+                    platform.into(),
+                    raw_token,
+                    server_pubkey_hex,
+                    server_kem_pk,
                     relay_hint,
                 )),
                 out,
@@ -3312,6 +3643,67 @@ pub unsafe extern "C" fn marmot_send_custom_event_with_client_token(
     })
 }
 
+/// `marmot_send_custom_event_with_client_token` for an event only `members`
+/// may receive: account pubkeys in hex, the sending account's included.
+/// Right before encrypting, the engine checks the member accounts present in
+/// the selected encryption epoch; if an unlisted account is present in that
+/// epoch, the event is not sent and `marmot_local_send_status` reports state
+/// `4` (refused). An account that joined and left before encryption does not
+/// cause refusal. The list limits accounts, not devices; history delivery to a
+/// device linked later is governed separately. The list is part of the request
+/// (case and order ignored). Free with `marmot_local_send_acceptance_free`.
+///
+/// # Safety
+/// `client` must be a live handle; strings valid; `tags` must point to
+/// `tags_len` valid rows (or be NULL with length 0), each row's values
+/// pointer holding its stated length; `members` must point to `members_len`
+/// valid strings (or be NULL with length 0); `out` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_send_custom_event_to_members_with_client_token(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    kind: u64,
+    tags: *const MarmotStringArray,
+    tags_len: usize,
+    content: *const c_char,
+    members: *const *const c_char,
+    members_len: usize,
+    client_token: *const c_char,
+    out: *mut *mut MarmotLocalSendAcceptance,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let content = try_arg!(unsafe { required_str(content) });
+        let members = try_arg!(unsafe { str_array(members, members_len) });
+        let client_token = try_arg!(unsafe { required_str(client_token) });
+        let tags = try_arg!(unsafe {
+            struct_array(tags, tags_len, |row| str_array(row.values, row.values_len))
+        });
+        unsafe {
+            deliver(
+                client.block_on(
+                    client
+                        .marmot
+                        .send_custom_event_to_members_with_client_token(
+                            account_ref,
+                            group_id_hex,
+                            kind,
+                            tags,
+                            content,
+                            members,
+                            client_token,
+                        ),
+                ),
+                out,
+            )
+        }
+    })
+}
+
 /// Create an encrypted NIP-88 poll in a direct or group conversation. Option ids use `"0"`
 /// through `"9"`. Free `out` with `marmot_send_summary_free`.
 ///
@@ -3611,6 +4003,21 @@ unsafe fn byte_array(ptr: *const u8, len: usize) -> Result<Vec<u8>, MarmotStatus
         return Err(MarmotStatus::NullPointer);
     }
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+}
+
+/// Copy an optional borrowed `(ptr, len)` byte buffer. `(NULL, 0)` is `None`;
+/// NULL with a nonzero length is an error; non-NULL returns `Some(...)`.
+unsafe fn optional_byte_array(ptr: *const u8, len: usize) -> Result<Option<Vec<u8>>, MarmotStatus> {
+    if ptr.is_null() {
+        if len == 0 {
+            return Ok(None);
+        }
+        crate::status::set_last_error("byte buffer was NULL with nonzero length");
+        return Err(MarmotStatus::NullPointer);
+    }
+    Ok(Some(
+        unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec(),
+    ))
 }
 
 /// Borrow-check a required input-struct pointer.
@@ -4988,6 +5395,291 @@ mod nostr_verification_tests {
             MarmotStatus::InvalidUtf8
         );
         assert_eq!(out, 0);
+    }
+}
+
+/// Decode one Nostr reference token for one context (mdk#2362). No client,
+/// account or network access: the call is pure and synchronous. On success
+/// writes an owned record to `out` — free it with
+/// `marmot_decoded_reference_free`. A bounded decode failure (empty or
+/// oversized input, a token of no accepted shape, a family the context
+/// does not accept, or a secret-key reference) writes NULL to `out`, the
+/// matching `MarmotReferenceDecodeError` discriminant to `out_reason`, and
+/// still returns `MARMOT_STATUS_OK` without touching
+/// `marmot_last_error_message()`: a bounded rejection is not a failed
+/// call, so it preserves the thread's most recent failure diagnostic and
+/// reports only through `out_reason`. `out_reason` is written only for
+/// that case. `context` is a
+/// `MarmotReferenceContext` discriminant as `uint32_t`; an out-of-range
+/// value is `MARMOT_STATUS_INVALID_ARGUMENT`. A reference that decodes but
+/// whose target carries a U+0000 byte — which a NUL-terminated C string
+/// cannot hold unaltered — returns `MARMOT_STATUS_REFERENCE_UNREPRESENTABLE`
+/// (140), sets `*out` to NULL, and leaves `*out_reason` unchanged, instead
+/// of silently altering the identifier; the uniffi surface is unaffected.
+/// The hints cannot carry a U+0000: relay hints are WHATWG-serialized relay
+/// URLs (C0 controls percent-encode in the path, NUL hosts are refused at
+/// parse) and the author hint is lowercase hex.
+///
+/// # Safety
+/// `reference` must be a valid NUL-terminated UTF-8 string (borrowed,
+/// never retained); `out` and `out_reason` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_decode_reference(
+    reference: *const c_char,
+    context: u32,
+    out: *mut *mut MarmotDecodedReference,
+    out_reason: *mut MarmotReferenceDecodeError,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        try_arg!(unsafe { crate::check_out(out_reason) });
+        let context = try_arg!(MarmotReferenceContext::from_c(context));
+        let reference = try_arg!(unsafe { required_str(reference) });
+        match marmot_uniffi::decode_reference(reference, context.to_ffi()) {
+            Ok(decoded) => {
+                let root = match MarmotDecodedReference::try_from_ffi(decoded) {
+                    Ok(root) => boxed(root),
+                    Err(field) => {
+                        crate::status::set_last_error(format!(
+                            "the reference decodes, but its `{field}` value carries a U+0000 \
+                             byte that a NUL-terminated C string cannot hold unaltered; \
+                             nothing was returned"
+                        ));
+                        return MarmotStatus::ReferenceUnrepresentable;
+                    }
+                };
+                match unsafe { crate::write_out(out, root) } {
+                    Ok(()) => MarmotStatus::Ok,
+                    Err(status) => {
+                        unsafe { crate::memory::free_boxed(root) };
+                        status
+                    }
+                }
+            }
+            Err(reason) => {
+                // A bounded rejection is not a failed call: it reports only
+                // through `out_reason` and must not clobber the thread's
+                // most recent failure diagnostic.
+                unsafe { out_reason.write(MarmotReferenceDecodeError::from(reason)) };
+                MarmotStatus::Ok
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod reference_decode_tests {
+    use std::ffi::CString;
+
+    use super::*;
+    use crate::types::reference::{MarmotReferenceTarget, marmot_decoded_reference_free};
+
+    #[test]
+    fn decode_rejects_bad_inputs_and_reports_bounded_reasons() {
+        // Handles count against the process-wide allocation audit.
+        let _lock = crate::memory::audit::test_lock();
+        let mut out: *mut MarmotDecodedReference = std::ptr::null_mut();
+        let mut reason = MarmotReferenceDecodeError::SecretRejected;
+        unsafe {
+            // A NULL out-pointer is caught before the call does any work,
+            // and a NULL reason pointer too.
+            let reference = CString::new("hello").unwrap();
+            assert_eq!(
+                marmot_decode_reference(
+                    reference.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    std::ptr::null_mut(),
+                    &mut reason
+                ),
+                MarmotStatus::NullPointer
+            );
+            assert_eq!(
+                marmot_decode_reference(
+                    reference.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    std::ptr::null_mut()
+                ),
+                MarmotStatus::NullPointer
+            );
+            // Out-of-range context discriminants never become a Rust enum.
+            assert_eq!(
+                marmot_decode_reference(reference.as_ptr(), 3, &mut out, &mut reason),
+                MarmotStatus::InvalidArgument
+            );
+            // A NULL reference string is a NULL_POINTER.
+            assert_eq!(
+                marmot_decode_reference(
+                    std::ptr::null(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::NullPointer
+            );
+            // Prose refuses every bare hex token; the bounded reason crosses
+            // as the out discriminant and the last-error slot stays
+            // untouched (see the preservation test below).
+            let hex =
+                CString::new("3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e")
+                    .unwrap();
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert!(out.is_null());
+            assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Event as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert!(!out.is_null(), "bare hex decodes under the event context");
+            let MarmotReferenceTarget::Event { event_id_hex } = &(*out).target else {
+                panic!("event target expected");
+            };
+            assert_eq!(
+                std::ffi::CStr::from_ptr(*event_id_hex).to_str().unwrap(),
+                hex.to_str().unwrap(),
+                "the event id echoes the bare hex input as lowercase hex"
+            );
+
+            // A family the context does not accept keeps its own reason: an
+            // npub under the event context is a bounded `UnsupportedFamily`,
+            // not a status error and not a bare `Malformed`.
+            let npub =
+                CString::new("npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy")
+                    .unwrap();
+            let mut family_out: *mut MarmotDecodedReference = std::ptr::null_mut();
+            let mut family_reason = MarmotReferenceDecodeError::Malformed;
+            assert_eq!(
+                marmot_decode_reference(
+                    npub.as_ptr(),
+                    MarmotReferenceContext::Event as u32,
+                    &mut family_out,
+                    &mut family_reason
+                ),
+                MarmotStatus::Ok,
+                "a bounded family gap is not a status error"
+            );
+            assert!(family_out.is_null(), "no result on a bounded failure");
+            assert_eq!(
+                family_reason,
+                MarmotReferenceDecodeError::UnsupportedFamily,
+                "the reason crosses as its own discriminant"
+            );
+            marmot_decoded_reference_free(out);
+        }
+    }
+
+    #[test]
+    fn bounded_rejection_preserves_the_earlier_failure_diagnostic() {
+        // Handles count against the process-wide allocation audit.
+        let _lock = crate::memory::audit::test_lock();
+        let mut out: *mut MarmotDecodedReference = std::ptr::null_mut();
+        let mut reason = MarmotReferenceDecodeError::SecretRejected;
+        unsafe {
+            // A failed call records its diagnostic: an out-of-range context.
+            let reference = CString::new("hello").unwrap();
+            assert_eq!(
+                marmot_decode_reference(reference.as_ptr(), 3, &mut out, &mut reason),
+                MarmotStatus::InvalidArgument
+            );
+            // A later bounded rejection returns OK with its typed reason and
+            // must not clobber the earlier diagnostic: a host that hits
+            // `MARMOT_STATUS_INVALID_ARGUMENT` and then checks a prose token
+            // still reads the first call's detail.
+            let hex =
+                CString::new("3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e")
+                    .unwrap();
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert!(out.is_null());
+            assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+            let raw = crate::marmot_last_error_message();
+            assert!(
+                !raw.is_null(),
+                "the earlier failure's diagnostic survives the bounded rejection"
+            );
+            let detail = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+            crate::marmot_string_free(raw);
+            assert!(
+                detail.contains("out of range"),
+                "the surviving diagnostic names the earlier failure: {detail}"
+            );
+            // The read cleared the slot; a further bounded rejection keeps it
+            // empty — direct evidence that the bounded path never writes it.
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+            assert!(
+                crate::marmot_last_error_message().is_null(),
+                "a bounded rejection writes no last-error diagnostic"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_refuses_nul_carrying_untrusted_strings() {
+        // Handles count against the process-wide allocation audit.
+        let _lock = crate::memory::audit::test_lock();
+        // An `naddr` for (30078, 3bf0c6…, d="pack\0-1") — TLV order per the
+        // nostr SDK's Nip19Coordinate (0 identifier, 2 author, 3 kind),
+        // bech32-encoded and pasted here so the command test needs no nostr
+        // dev-dependency.
+        let naddr = CString::new(
+            "naddr1qqrhqctrdvqz6vgzyqalp33lewf5vdp44a4za8yddd7c70el8j88uln70el8uln70el8uqcyqqq82lsfgwmhf",
+        )
+        .unwrap();
+        let mut out: *mut MarmotDecodedReference = std::ptr::null_mut();
+        let mut reason = MarmotReferenceDecodeError::SecretRejected;
+        unsafe {
+            assert_eq!(
+                marmot_decode_reference(
+                    naddr.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::ReferenceUnrepresentable,
+                "an identifier a C string cannot carry unaltered is a status error, \
+                 not a bounded decode failure and never a silent byte strip"
+            );
+            assert!(out.is_null(), "nothing was written on refusal");
+            assert_eq!(
+                reason,
+                MarmotReferenceDecodeError::SecretRejected,
+                "out_reason is only for bounded decode failures and stays untouched"
+            );
+            assert!(
+                crate::status::take_last_error()
+                    .is_some_and(|detail| detail.contains("`d` value carries a U+0000")),
+                "the detail names the refused field"
+            );
+        }
     }
 }
 

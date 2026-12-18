@@ -75,14 +75,6 @@ Written to be readable in 5 minutes each, shareable as a package.
     format, older forms MDK still reads, typed row fields, chat activity and display rules with and without a thread
     view.
 
-- **Doc:** [`hermes-openclaw-agent-integration-plan.md`](./hermes-openclaw-agent-integration-plan.md)
-  - **What it covers:** Working plan for hosting Hermes Agent and OpenClaw as server-side Marmot members with a
-    `wn-agent` connector, local gateway shims, and invite allowlists.
-
-- **Doc:** [`hermes-agent-production-runbook.md`](./hermes-agent-production-runbook.md)
-  - **What it covers:** Supervised deployment path for Hermes Agent with `wn-agent`, token-gated local control sockets,
-    systemd templates, and a Docker-to-phone manual test.
-
 - **Doc:** [`overview/cgka-engine-quality-and-vectors.md`](./overview/cgka-engine-quality-and-vectors.md)
   - **What it covers:** Near-term engine quality target: whitenoise-rs integration, chaos coverage, scenario vectors,
     and byte-level vectors.
@@ -107,9 +99,10 @@ Written to be readable in 5 minutes each, shareable as a package.
     `fs-private` helpers, the one octal-mode parser, the DB sidecar/PRAGMA-at-open rules, and the close-before-host-
     suspension rules that release WAL and root-lease file locks.
 
-- **Doc:** [`overview/terminal-harness-execution-profiles.md`](./overview/terminal-harness-execution-profiles.md)
-  - **What it covers:** Typed execution intent across Claude Code, Pi, OpenCode, and Codex; backend mappings, installer
-    acknowledgement, and the remote-execution containment boundary.
+- **Doc:** [`overview/hostile-content.md`](./overview/hostile-content.md)
+  - **What it covers:** The contract every client follows for links and attachments from a compromised group member:
+    rules R1–R9 and their owners, MDK's link and attachment verdicts, the shared link and attachment confirmations,
+    media containment per platform, and the fetch policy.
 
 - **Doc:** [`overview/multi-step-state-changes.md`](./overview/multi-step-state-changes.md)
   - **What it covers:** The no-torn-writes convention for multi-step operations: validate-before-mutate, full
@@ -185,10 +178,6 @@ These are longer working documents. Go here when you need depth, not orientation
 - **Doc:** [`further-context/app-sqlite-storage-boundaries.md`](./further-context/app-sqlite-storage-boundaries.md)
   - **What it covers:** Current ownership, durability, reconciliation, legacy-import, and migration contracts for the
     session, account-directory, and shared SQLite stores.
-
-- **Doc:** [`further-context/local-daemon-protocol-boundaries.md`](./further-context/local-daemon-protocol-boundaries.md)
-  - **What it covers:** Detailed comparison of the `wnd` and `marmot.agent-control.v2` local socket protocols and the
-    narrow boundary for any future shared framing helper.
 
 - **Doc:** [`further-context/dial-safety-collector-inventory.md`](./further-context/dial-safety-collector-inventory.md)
   - **What it covers:** Per-attempt collector and forensic-audit HTTP inventory behind the dial-safety overview:

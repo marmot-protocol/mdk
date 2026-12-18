@@ -6,17 +6,19 @@
 //! the join. The test-policy hooks stand in for a confirmed link here;
 //! `device_pairing.rs` runs pairing itself.
 
-use super::canonical_membership::{deliver_new, published_key_package};
+use super::canonical_membership::{
+    deliver_new, published_key_package, published_primary_key_package,
+};
 use super::*;
 use crate::client::boxed;
 use crate::{ConfirmedDeviceLink, LinkedDevice, LinkedDeviceStatus};
-use cgka_traits::TransportFanoutAttemptState;
 use cgka_traits::app_components::{
     DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1, DeviceRosterUpdateV1,
     DeviceRosterV1, DeviceSettingsV1, DeviceStatusV1, DeviceTagClaim, RejectedSlotReasonV1,
     RejectedSlotV1, decode_device_roster_v1, encode_device_roster_update_v1,
 };
 use cgka_traits::engine::SendIntent;
+use cgka_traits::{DEFAULT_CIPHERSUITE_ID, TransportFanoutAttemptState};
 use marmot_session::DeviceRosterEdit;
 use storage_sqlite::DeviceGroupTrust;
 
@@ -37,8 +39,18 @@ pub(super) use removal::{
     commit_removal_decided_elsewhere, converge_device_group, found_chat_without_account_devices,
 };
 
+/// Neutral deployment with a loopback placeholder media endpoint so `create_group`
+/// installs `marmot.encrypted-media.v2` (letting tests call `use_blossom`) without
+/// referencing live White Noise Blossom endpoints.
+pub(super) fn loopback_media_deployment() -> MarmotDeployment {
+    MarmotDeployment {
+        new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+        ..MarmotDeployment::neutral()
+    }
+}
+
 fn device_group_app_at(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient>) -> MarmotApp {
-    device_group_app_on(dir, relay, MarmotDeployment::white_noise())
+    device_group_app_on(dir, relay, loopback_media_deployment())
 }
 
 fn device_group_app_on(
@@ -46,17 +58,25 @@ fn device_group_app_on(
     relay: Arc<ScriptedPushRelayClient>,
     deployment: MarmotDeployment,
 ) -> MarmotApp {
-    MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_deployment(deployment)
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(relay)
+    device_group_app_with(dir, relay, device_group_config(deployment))
+}
+
+fn device_group_config(deployment: MarmotDeployment) -> MarmotAppConfig {
+    MarmotAppConfig::default()
+        .with_deployment(deployment)
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_device_groups(true)
+        .with_allow_loopback_blob_endpoints(true)
+}
+
+fn device_group_app_with(
+    dir: &tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    config: MarmotAppConfig,
+) -> MarmotApp {
+    MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+        .with_test_relay_client(relay)
 }
 
 /// Alice's phone and laptop, each with a published KeyPackage, and the link
@@ -129,12 +149,41 @@ pub(super) struct Devices {
 }
 
 pub(super) fn phone_and_laptop() -> impl std::future::Future<Output = Devices> {
-    boxed(|| phone_and_laptop_on(MarmotDeployment::white_noise()))
+    boxed(|| phone_and_laptop_on(loopback_media_deployment()))
 }
 
-/// [`phone_and_laptop`] under `deployment`.
+/// [`phone_and_laptop`] under `deployment`, on the default suites: the link
+/// confirms the laptop's KeyPackage at the suite the phone founds with,
+/// `0x0020` since #3973.
 pub(super) fn phone_and_laptop_on(
     deployment: MarmotDeployment,
+) -> impl std::future::Future<Output = Devices> {
+    let config = device_group_config(deployment);
+    let link_suite = crate::client::device_group::device_group_founding_ciphersuite(
+        &config.supported_ciphersuites,
+    );
+    phone_and_laptop_with(config, link_suite)
+}
+
+/// [`phone_and_laptop_on`] with post-quantum (`0x0020`) support on both
+/// devices; the link confirms the laptop's `0x0020` KeyPackage, so the device
+/// group the phone founds with it is post-quantum.
+pub(super) fn pq_phone_and_laptop_on(
+    deployment: MarmotDeployment,
+) -> impl std::future::Future<Output = Devices> {
+    const PQ_SUITE: u16 = 0x0020;
+    phone_and_laptop_with(
+        device_group_config(deployment)
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_SUITE]),
+        PQ_SUITE,
+    )
+}
+
+/// Alice's phone and laptop on `config`, with the link confirming the
+/// laptop's KeyPackage at `link_suite`.
+fn phone_and_laptop_with(
+    config: MarmotAppConfig,
+    link_suite: u16,
 ) -> impl std::future::Future<Output = Devices> {
     boxed(move || async move {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
@@ -145,28 +194,51 @@ pub(super) fn phone_and_laptop_on(
             .unwrap()
             .secret_key()
             .to_secret_hex();
-        AccountHome::open(dirs[1].path())
-            .import_account("alice", &secret)
-            .unwrap();
+        let laptop_home = AccountHome::open(dirs[1].path());
+        laptop_home.import_account("alice", &secret).unwrap();
+        crate::tests::share_account_pq_key(&home, &laptop_home, "alice");
         let relay = Arc::new(ScriptedPushRelayClient::default());
-        let phone_app = device_group_app_on(&dirs[0], relay.clone(), deployment.clone());
-        let laptop_app = device_group_app_on(&dirs[1], relay.clone(), deployment);
+        let phone_app = device_group_app_with(&dirs[0], relay.clone(), config.clone());
+        let laptop_app = device_group_app_with(&dirs[1], relay.clone(), config);
         for app in [&phone_app, &laptop_app] {
             remember_test_member_inbox(app, &alice_id, "wss://relay.example");
         }
         let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
         published_key_package(&mut phone, &relay).await;
         let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-        let key_package = published_key_package(&mut laptop, &relay).await;
+        let primary = published_primary_key_package(&mut laptop, &relay).await;
+        let (key_package_event_id_hex, key_package_ref_hex, welcome_sender_key) =
+            if link_suite == DEFAULT_CIPHERSUITE_ID {
+                (
+                    hex::encode(primary.source.as_ref().unwrap().event_id.as_slice()),
+                    marmot_session::key_package_metadata(&primary)
+                        .unwrap()
+                        .key_package_ref_hex,
+                    phone.runtime.own_signature_key(),
+                )
+            } else {
+                // The KeyPackage `publish_key_package` put out in the
+                // secondary slot next to the primary.
+                let lifecycle = laptop_app
+                    .account_storage("alice")
+                    .unwrap()
+                    .key_package_lifecycle(link_suite)
+                    .unwrap()
+                    .expect("the secondary KeyPackage was published");
+                (
+                    hex::encode(lifecycle.authored_event_id.unwrap().as_slice()),
+                    hex::encode(lifecycle.current_key_package_ref.unwrap()),
+                    phone
+                        .runtime
+                        .own_signature_key_for_ciphersuite(link_suite)
+                        .unwrap(),
+                )
+            };
         let link = ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                key_package.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: marmot_session::key_package_metadata(&key_package)
-                .unwrap()
-                .key_package_ref_hex,
+            key_package_event_id_hex,
+            key_package_ref_hex,
             device_group_id: GroupId::new(vec![0x5a; 16]),
-            welcome_sender_key: phone.runtime.own_signature_key(),
+            welcome_sender_key,
         };
         Devices {
             _dirs: dirs,
@@ -1493,7 +1565,7 @@ async fn an_ordinary_opener_of_a_device_group_root_is_refused() {
     // The laptop's root holds no device group yet: it opens as before.
     ordinary(&_dirs[1]).client("alice").await.unwrap();
 
-    let phone = device_group_app_on(&_dirs[0], fresh.clone(), MarmotDeployment::white_noise())
+    let phone = device_group_app_on(&_dirs[0], fresh.clone(), MarmotDeployment::neutral())
         .client("alice")
         .await
         .unwrap();
@@ -1696,8 +1768,16 @@ async fn an_unreadable_roster_never_names_the_group_and_a_terminal_one_lists_not
         cgka_traits::EpochId(0)
     );
     drop(phone);
+    let runtime = MarmotAppRuntime::new(phone_app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    let opened = runtime
+        .create_group("alice", "chat during managed quarantine", &[], None)
+        .await;
+    runtime.shutdown().await;
+    let managed_chat = opened.unwrap().operation.expect("worker can create a chat");
     let mut phone = phone_app.client("alice").await.unwrap();
     unavailable(&mut phone);
+    assert_eq!(phone.runtime.members(&managed_chat).unwrap().len(), 1);
     let chat = phone
         .create_group("chat during eager quarantine", &[])
         .await
@@ -2059,6 +2139,40 @@ fn current_ref(client: &AppClient) -> Option<String> {
         .map(hex::encode)
 }
 
+/// What a linked device's first maintenance pass publishes: the commit
+/// setting its tag signature key, the one announcing its fresh KeyPackage,
+/// then that KeyPackage, and one at the device group's suite when that is a
+/// secondary one, since the link consumed it.
+fn tag_key_then_key_packages(device: &AppClient, group: &GroupId) -> Vec<u64> {
+    let mut kinds = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE; 2];
+    kinds.push(30443);
+    if device.runtime.group_ciphersuite_id(group).unwrap() != cgka_traits::DEFAULT_CIPHERSUITE_ID {
+        kinds.push(30443);
+    }
+    kinds
+}
+
+/// What a rotation publishes after its roster commit: the primary KeyPackage,
+/// then a fresh one for each secondary suite `device` has one out in, since
+/// inviters consume the strongest suite's (#3973).
+fn rotation_key_packages(device: &AppClient) -> Vec<u64> {
+    use cgka_traits::storage::MaintenanceStorage as _;
+    let storage = device.app.account_storage(&device.state.label).unwrap();
+    let secondaries = device
+        .runtime
+        .supported_ciphersuite_ids()
+        .into_iter()
+        .filter(|suite| *suite != cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .filter(|suite| {
+            storage
+                .key_package_lifecycle(*suite)
+                .unwrap()
+                .is_some_and(|lifecycle| lifecycle.authored_event_id.is_some())
+        })
+        .count();
+    vec![30443; 1 + secondaries]
+}
+
 /// The kinds published since `since`, in order.
 fn published_kinds(relay: &ScriptedPushRelayClient, since: usize) -> Vec<u64> {
     relay.published_events.lock().unwrap()[since..]
@@ -2091,6 +2205,8 @@ async fn a_key_package_is_announced_before_it_reaches_the_slot() {
     phone.run_due_maintenance().await.unwrap();
     assert!(published_kinds(&relay, phone_cursor).is_empty());
 
+    let mut expected = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE];
+    expected.extend(rotation_key_packages(&laptop));
     let rotated = laptop.rotate_key_package().await.unwrap();
     let rotated_ref = marmot_session::key_package_metadata(&rotated)
         .unwrap()
@@ -2098,7 +2214,7 @@ async fn a_key_package_is_announced_before_it_reaches_the_slot() {
     assert_eq!(current_ref(&laptop), Some(rotated_ref.clone()));
     assert_eq!(
         published_kinds(&relay, phone_cursor),
-        vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 30443],
+        expected,
         "the roster commit goes out before the KeyPackage"
     );
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
@@ -2149,9 +2265,10 @@ async fn a_key_package_waits_for_its_announcement() {
 
 /// A host publication that must send a fresh KeyPackage announces that one,
 /// not the current one, and sends it in the same call: here because the
-/// device group's Welcome consumed the laptop's KeyPackage. The laptop sets
-/// its tag signature key first, so the fresh one is tagged. The phone has
-/// already replaced its untagged one, so its current one still serves.
+/// laptop's tag signature key is still due, so its untagged current one goes
+/// stale with its first device-group Commit. The laptop sets that key first,
+/// so the fresh one is tagged. The phone has already replaced its untagged
+/// one, so its current one still serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_republish_that_needs_a_fresh_key_package_announces_that_one() {
     let (
@@ -2169,7 +2286,12 @@ async fn a_republish_that_needs_a_fresh_key_package_announces_that_one() {
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
     laptop.sync().await.unwrap();
     assert!(laptop.runtime.key_package_republish_falls_back().unwrap());
-    assert_fresh_publication_is_announced(&mut laptop, &relay, &group, 0, 1).await;
+    // The device group's Welcome consumed the laptop's KeyPackage at the
+    // group's suite; a secondary one is republished in the same call.
+    let republished = 1 + usize::from(
+        laptop.runtime.group_ciphersuite_id(&group).unwrap() != cgka_traits::DEFAULT_CIPHERSUITE_ID,
+    );
+    assert_fresh_publication_is_announced(&mut laptop, &relay, &group, 0, 1, republished).await;
     assert_eq!(
         key_package_claim(&laptop, &roster(&laptop, &group)),
         DeviceTagClaim::Device(slot_of(&laptop))
@@ -2178,14 +2300,16 @@ async fn a_republish_that_needs_a_fresh_key_package_announces_that_one() {
 }
 
 /// One host `publish_key_package` call commits the announcement of a fresh
-/// KeyPackage newer than `newer_than`, then publishes it, after
-/// `tag_key_commits` roster commits setting the device's tag signature key.
+/// KeyPackage newer than `newer_than`, then publishes it and any secondary
+/// ones, `key_packages` in all, after `tag_key_commits` roster commits
+/// setting the device's tag signature key.
 async fn assert_fresh_publication_is_announced(
     device: &mut AppClient,
     relay: &ScriptedPushRelayClient,
     group: &GroupId,
     newer_than: u64,
     tag_key_commits: usize,
+    key_packages: usize,
 ) {
     let previous = current_ref(device);
     let before = relay.published_events.lock().unwrap().len();
@@ -2207,7 +2331,7 @@ async fn assert_fresh_publication_is_announced(
             > newer_than
     );
     let mut kinds = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE; tag_key_commits + 1];
-    kinds.push(30443);
+    kinds.extend(std::iter::repeat_n(30443, key_packages));
     assert_eq!(published_kinds(relay, before), kinds);
 }
 
@@ -2386,7 +2510,22 @@ fn key_package_claim(client: &AppClient, roster: &DeviceRosterV1) -> DeviceTagCl
             ProtocolVersion::Mls10,
         )
         .unwrap();
-    cgka_engine::device_tag::device_tag_claim(key_package.leaf_node(), roster)
+    // Tags are signed under the device group's suite, `0x0020` on the
+    // shipped default.
+    let group = client
+        .runtime
+        .device_tag_group()
+        .expect("the device tags from a device group")
+        .clone();
+    let suite = openmls::prelude::Ciphersuite::try_from(
+        client.runtime.group_ciphersuite_id(&group).unwrap(),
+    )
+    .unwrap();
+    cgka_engine::device_tag::device_tag_claim_for_ciphersuite(
+        key_package.leaf_node(),
+        roster,
+        suite,
+    )
 }
 
 /// Each device tags from the device group it trusts (mdk#2628 3.1d). The
@@ -2413,11 +2552,11 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
     let founding = roster(&laptop, &group);
     assert_eq!(
         founding.devices[&phone_slot].tag_signature_key,
-        Some(phone.runtime.own_signature_key())
+        Some(crate::tests::own_signature_key_in(&phone, &group))
     );
     assert_eq!(
         founding.devices[&laptop_slot].tag_signature_key,
-        Some(laptop.runtime.own_signature_key())
+        Some(crate::tests::own_signature_key_in(&laptop, &group))
     );
     assert!(!link_made(&laptop, &group, &laptop_slot));
     assert_eq!(
@@ -2438,11 +2577,7 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
     laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
         published_kinds(&relay, since),
-        vec![
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            30443
-        ],
+        tag_key_then_key_packages(&laptop, &group),
         "the key goes out before the KeyPackage's announcement"
     );
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
@@ -2451,7 +2586,7 @@ async fn each_device_tags_from_the_device_group_it_trusts() {
         let roster = roster(reader, &group);
         assert_eq!(
             roster.devices[&laptop_slot].tag_signature_key,
-            Some(laptop.runtime.own_signature_key())
+            Some(crate::tests::own_signature_key_in(&laptop, &group))
         );
         assert_eq!(
             leaf_claim(reader, &group, &laptop, &roster),
@@ -2493,8 +2628,16 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
         group,
     ) = linked_devices().await;
     let (phone_slot, laptop_slot) = (slot_of(&phone), slot_of(&laptop));
-    let phone_key = phone.runtime.history_public_key().unwrap();
-    let laptop_key = laptop.runtime.history_public_key().unwrap();
+    // History keys are the device group's suite's HPKE keys.
+    let suite = phone.runtime.group_ciphersuite_id(&group).unwrap();
+    let phone_key = phone
+        .runtime
+        .history_public_key_for_ciphersuite(suite)
+        .unwrap();
+    let laptop_key = laptop
+        .runtime
+        .history_public_key_for_ciphersuite(suite)
+        .unwrap();
     assert_ne!(phone_key, laptop_key);
     let founding = roster(&laptop, &group);
     assert_eq!(
@@ -2508,11 +2651,7 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
     laptop.run_due_maintenance().await.unwrap();
     assert_eq!(
         published_kinds(&relay, since),
-        vec![
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            30443
-        ],
+        tag_key_then_key_packages(&laptop, &group),
         "the history key rides on the tag-key commit"
     );
     deliver_new(&mut phone, &relay, &mut phone_cursor).await;
@@ -2521,7 +2660,7 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
         let entry = &roster(reader, &group).devices[&laptop_slot];
         assert_eq!(
             entry.tag_signature_key,
-            Some(laptop.runtime.own_signature_key())
+            Some(crate::tests::own_signature_key_in(&laptop, &group))
         );
         assert_eq!(entry.history_key, Some(laptop_key.clone()));
     }
@@ -2529,20 +2668,31 @@ async fn each_device_keeps_its_history_key_in_its_own_entry() {
     let context = b"history for the laptop";
     let sealed = phone
         .runtime
-        .seal_history(
+        .seal_history_for_ciphersuite(
             roster(&phone, &group).devices[&laptop_slot]
                 .history_key
                 .as_deref()
                 .unwrap(),
             context,
             b"bundle",
+            suite,
         )
+        .unwrap()
         .unwrap();
     assert_eq!(
-        laptop.runtime.open_history(context, &sealed).unwrap(),
+        laptop
+            .runtime
+            .open_history_for_ciphersuite(context, &sealed, suite)
+            .unwrap(),
         Some(cgka_traits::SecretBytes::new(b"bundle".to_vec()))
     );
-    assert_eq!(phone.runtime.open_history(context, &sealed).unwrap(), None);
+    assert_eq!(
+        phone
+            .runtime
+            .open_history_for_ciphersuite(context, &sealed, suite)
+            .unwrap(),
+        None
+    );
 
     // The phone clears the laptop's key; the laptop's next announcement
     // writes it back.
@@ -2607,6 +2757,8 @@ async fn a_key_package_waits_for_the_tag_signature_key() {
     assert_eq!(current_ref(&laptop), current);
     assert!(!link_made(&laptop, &group, &laptop_slot));
 
+    let mut expected = vec![transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE; 2];
+    expected.extend(rotation_key_packages(&laptop));
     laptop.rotate_key_package().await.unwrap();
     assert!(link_made(&laptop, &group, &laptop_slot));
     assert_ne!(current_ref(&laptop), current);
@@ -2617,11 +2769,7 @@ async fn a_key_package_waits_for_the_tag_signature_key() {
     );
     assert_eq!(
         published_kinds(&relay, before),
-        vec![
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE,
-            30443
-        ],
+        expected,
         "the key goes out before the KeyPackage's announcement"
     );
 }
@@ -2662,9 +2810,9 @@ async fn an_untagged_staged_key_package_is_replaced_once_the_device_tags() {
 
 /// A refresh waiting for this device's first device-group commit (mdk#2628
 /// 3.1d, marmot#521) is held back like one waiting for its announcement: once
-/// the slot's publication is a week old it is overdue, though the current
-/// KeyPackage is announced. It clears once that commit makes the link and a
-/// tagged KeyPackage publishes.
+/// the slot's publication is a week old it is overdue, though the link
+/// announced the KeyPackage it consumed. It clears once that commit makes the
+/// link and a tagged KeyPackage publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
     let (
@@ -2673,6 +2821,7 @@ async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
             relay,
             laptop_app,
             mut laptop,
+            link,
             ..
         },
         group,
@@ -2680,7 +2829,11 @@ async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
     let laptop_slot = slot_of(&laptop);
     let _ = laptop.take_key_package_refresh_overdue_changed();
     age_publication(&laptop_app, 8);
-    assert_eq!(announced(&laptop, &group, &laptop), current_ref(&laptop));
+    // The link announced the KeyPackage it consumed.
+    assert_eq!(
+        announced(&laptop, &group, &laptop),
+        Some(link.key_package_ref_hex.clone())
+    );
     relay.reject_next_publish();
     laptop.run_due_maintenance().await.unwrap();
     assert!(!link_made(&laptop, &group, &laptop_slot));
@@ -2696,9 +2849,8 @@ async fn a_refresh_waiting_for_the_tag_signature_key_is_overdue_after_a_week() {
     assert!(laptop.take_key_package_refresh_overdue_changed());
 }
 
-/// An eager open names the device group to tag from before it returns; a
-/// deferred one only once hydration has run, since naming hydrates it. Each
-/// maintenance pass names it again, as it does the group it announces in.
+/// An eager open names the device group immediately. A managed worker restores
+/// the same authority without hydrating a user chat, and maintenance renews it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
     let (
@@ -2706,12 +2858,18 @@ async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
             _dirs,
             relay,
             phone_app,
-            phone,
+            mut phone,
             ..
         },
         group,
     ) = linked_devices().await;
     assert_eq!(phone.runtime.device_tag_group(), Some(&group));
+    let chat = phone
+        .create_group("unrelated chat", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
     drop(phone);
     let phone = phone_app.client("alice").await.unwrap();
     assert_eq!(phone.runtime.device_tag_group(), Some(&group));
@@ -2723,10 +2881,12 @@ async fn an_open_names_the_device_group_to_tag_from_once_it_is_hydrated() {
         .await
         .unwrap();
     assert_eq!(phone.runtime.device_tag_group(), None);
+    phone.prepare_managed_start_authority().await.unwrap();
+    assert!(phone.runtime.unhydrated_group_ids().contains(&chat));
+    assert_eq!(phone.runtime.device_tag_group(), Some(&group));
     crate::runtime::account_worker::drain_deferred_hydration(&mut phone)
         .await
         .unwrap();
-    assert_eq!(phone.runtime.device_tag_group(), Some(&group));
 
     phone.runtime.set_device_tag_group(None).unwrap();
     phone.run_due_maintenance().await.unwrap();
@@ -2889,7 +3049,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     let frozen_phone_app = MarmotApp::with_relay_and_config(
         &phone_root,
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_device_groups(true)
@@ -2928,7 +3088,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     let frozen_laptop_app = MarmotApp::with_relay_and_config(
         &laptop_root,
         "wss://relay.example",
-        MarmotAppConfig::white_noise()
+        MarmotAppConfig::default()
             .with_dev_settlement_quiescence_ms(0)
             .with_dev_scheduled_convergence_delay_ms(0)
             .with_device_groups(true)
@@ -2974,7 +3134,7 @@ async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
     frozen_runtime.shutdown().await;
 }
 
-fn build_test_key_package(
+pub(super) fn build_test_key_package(
     app: &MarmotApp,
     account_label: &str,
     ciphersuite_id: u16,
@@ -3198,6 +3358,9 @@ pub(super) fn publish_paired_pq_key_package_events(
     (d_primary, d_s, pq_kp, pq_event_id, pq_kp_ref)
 }
 
+/// A classical-only phone (an old build's default, pinned here: the subject
+/// is a suite the phone does not operate) refuses a link to a `0x0020`
+/// KeyPackage without recording a device group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_device_group_refuses_unsupported_ciphersuite_without_creating_row() {
     let Devices {
@@ -3208,7 +3371,12 @@ async fn create_device_group_refuses_unsupported_ciphersuite_without_creating_ro
         mut phone,
         laptop: _,
         mut link,
-    } = phone_and_laptop().await;
+    } = phone_and_laptop_with(
+        device_group_config(MarmotDeployment::neutral())
+            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID]),
+        DEFAULT_CIPHERSUITE_ID,
+    )
+    .await;
     let (_d_primary, _d_s, _pq_kp, event_id, kp_ref) =
         publish_paired_pq_key_package_events(&phone_app, "alice", &relay, 0x99);
     link.key_package_event_id_hex = hex::encode(event_id);
@@ -3248,7 +3416,7 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         .unwrap();
 
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let cfg = MarmotAppConfig::white_noise()
+    let cfg = MarmotAppConfig::default()
         .with_dev_settlement_quiescence_ms(0)
         .with_dev_scheduled_convergence_delay_ms(0)
         .with_device_groups(true)
@@ -3263,41 +3431,23 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         remember_test_member_inbox(app, &alice_id, "wss://relay.example");
     }
 
-    let mut phone = match boxed(|| phone_app.client("alice")).await {
-        Ok(client) => client,
-        Err(error) => {
-            assert!(
-                matches!(
-                    error.as_engine_error(),
-                    Some(cgka_traits::error::EngineError::UnsupportedCiphersuite {
-                        got: PQ_SUITE,
-                        ..
-                    })
-                ),
-                "unexpected error without pq-ciphersuites-experimental: {error:?}"
-            );
-            return;
-        }
-    };
+    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
     let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
     boxed(|| published_key_package(&mut phone, &relay)).await;
     boxed(|| published_key_package(&mut laptop, &relay)).await;
 
     let d_primary = slot_of(&laptop);
     let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
-    let pq_kp = laptop
-        .runtime
-        .session_mut()
-        .fresh_key_package_for_ciphersuite(PQ_SUITE)
-        .unwrap();
-    let (_pq_kp, pq_event_id, pq_kp_ref) = sign_and_publish_key_package_event(
-        &laptop_app,
-        "alice",
-        &relay,
-        pq_kp,
-        d_s,
-        unix_now_seconds(),
-    );
+    // The laptop published its 0x0020 KeyPackage in d_s beside its primary.
+    let pq_lifecycle = laptop_app
+        .account_storage("alice")
+        .unwrap()
+        .key_package_lifecycle(PQ_SUITE)
+        .unwrap()
+        .expect("the laptop published its 0x0020 KeyPackage");
+    assert_eq!(pq_lifecycle.stable_slot_id, hex::encode(d_s));
+    let pq_event_id = pq_lifecycle.authored_event_id.unwrap().as_slice().to_vec();
+    let pq_kp_ref = pq_lifecycle.current_key_package_ref.unwrap();
 
     // An unpaired 0x0020 slot with no matching canonical 0x0001 primary must
     // refuse device-group creation without persisting a row.
@@ -3402,4 +3552,329 @@ async fn pq_device_group_founds_under_canonical_primary_slot_and_admits_welcome(
         ))
     );
     assert!(link_made(&phone, &group_id, &d_primary));
+}
+
+pub(super) struct LimitAndCompletionDirectoryFetcher {
+    relay: Arc<ScriptedPushRelayClient>,
+    hidden_event_ids: std::sync::Mutex<std::collections::HashSet<String>>,
+    force_incomplete: std::sync::atomic::AtomicBool,
+    key_package_fetch_count: std::sync::atomic::AtomicUsize,
+}
+
+impl LimitAndCompletionDirectoryFetcher {
+    pub(super) fn new(relay: Arc<ScriptedPushRelayClient>) -> Self {
+        Self {
+            relay,
+            hidden_event_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            force_incomplete: std::sync::atomic::AtomicBool::new(false),
+            key_package_fetch_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn hide_event(&self, event_id: &str) {
+        self.hidden_event_ids
+            .lock()
+            .unwrap()
+            .insert(event_id.to_owned());
+    }
+
+    pub(super) fn unhide_event(&self, event_id: &str) {
+        self.hidden_event_ids.lock().unwrap().remove(event_id);
+    }
+
+    pub(super) fn set_force_incomplete(&self, incomplete: bool) {
+        self.force_incomplete
+            .store(incomplete, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn key_package_fetch_count(&self) -> usize {
+        self.key_package_fetch_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn fetch_paged(
+        &self,
+        request: &transport_nostr::DirectoryFetchRequest,
+    ) -> transport_nostr::DirectoryFetchOutcome {
+        if request
+            .queries
+            .iter()
+            .any(|query| query.kind == KIND_MARMOT_KEY_PACKAGE)
+        {
+            self.key_package_fetch_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let hidden = self.hidden_event_ids.lock().unwrap().clone();
+        let mut events = self
+            .relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| !hidden.contains(&event.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        events.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let mut retained = Vec::<transport_nostr::DirectoryRelayEventRecord>::new();
+        let mut complete = !self
+            .force_incomplete
+            .load(std::sync::atomic::Ordering::SeqCst);
+        for endpoint in &request.endpoints {
+            for query in &request.queries {
+                let mut seen = std::collections::BTreeSet::new();
+                let matching = events
+                    .iter()
+                    .filter(|event| query.matches(event))
+                    .filter(|event| seen.insert(event.id.clone()))
+                    .take(query.limit)
+                    .collect::<Vec<_>>();
+                complete &= matching.len() < query.limit;
+                for event in matching {
+                    if let Some(existing) = retained.iter_mut().find(|r| r.event.id == event.id) {
+                        if !existing.endpoints.contains(endpoint) {
+                            existing.endpoints.push(endpoint.clone());
+                        }
+                    } else {
+                        retained.push(transport_nostr::DirectoryRelayEventRecord {
+                            endpoints: vec![endpoint.clone()],
+                            event: event.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        transport_nostr::DirectoryFetchOutcome {
+            records: retained,
+            complete,
+            complete_endpoints: if complete {
+                request.endpoints.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl transport_nostr::DirectoryRelayFetcher for LimitAndCompletionDirectoryFetcher {
+    async fn fetch_directory_events(
+        &self,
+        request: transport_nostr::DirectoryFetchRequest,
+    ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+        Ok(self.fetch_paged(&request).records)
+    }
+
+    async fn fetch_directory_events_with_completion(
+        &self,
+        request: transport_nostr::DirectoryFetchRequest,
+    ) -> Result<transport_nostr::DirectoryFetchOutcome, String> {
+        Ok(self.fetch_paged(&request))
+    }
+}
+
+pub(super) fn remember_test_member_relay_lists(app: &MarmotApp, account_id_hex: &str, relay: &str) {
+    let mut relay_lists = AccountRelayListStatus::empty();
+    relay_lists.nip65.created_at = 1;
+    relay_lists.nip65.relays = vec![relay.to_owned()];
+    relay_lists.inbox.created_at = 1;
+    relay_lists.inbox.relays = vec![relay.to_owned()];
+    relay_lists.refresh();
+    app.directory()
+        .remember_directory_relay_lists(account_id_hex, &relay_lists)
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pq_create_device_group_handles_paged_and_incomplete_primary_discovery() {
+    const PQ_SUITE: u16 = 0x0020;
+
+    let dirs: [tempfile::TempDir; 2] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let home = AccountHome::open(dirs[0].path());
+    let alice_id = home.create_account("alice").unwrap().account_id_hex;
+    let secret = home
+        .load_signing_keys("alice")
+        .unwrap()
+        .secret_key()
+        .to_secret_hex();
+    AccountHome::open(dirs[1].path())
+        .import_account("alice", &secret)
+        .unwrap();
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let fetcher = Arc::new(LimitAndCompletionDirectoryFetcher::new(relay.clone()));
+    let cfg = MarmotAppConfig::default()
+        .with_dev_settlement_quiescence_ms(0)
+        .with_dev_scheduled_convergence_delay_ms(0)
+        .with_device_groups(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_supported_ciphersuites([cgka_traits::DEFAULT_CIPHERSUITE_ID, PQ_SUITE]);
+    let mut phone_app =
+        MarmotApp::with_relay_and_config(dirs[0].path(), "wss://relay.example", cfg.clone())
+            .with_test_relay_client(relay.clone());
+    phone_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        None,
+        relay.clone(),
+        fetcher.clone(),
+        false,
+    );
+    let laptop_app = MarmotApp::with_relay_and_config(dirs[1].path(), "wss://relay.example", cfg)
+        .with_test_relay_client(relay.clone());
+    for app in [&phone_app, &laptop_app] {
+        remember_test_member_relay_lists(app, &alice_id, "wss://relay.example");
+    }
+
+    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+    let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
+    boxed(|| phone.run_due_maintenance()).await.unwrap();
+    boxed(|| laptop.run_due_maintenance()).await.unwrap();
+
+    let d_primary = slot_of(&laptop);
+    let d_primary_hex = hex::encode(d_primary);
+    let d_s = cgka_traits::app_components::derive_suite_slot(&d_primary, PQ_SUITE);
+    let d_s_hex = hex::encode(d_s);
+
+    // Move Laptop's primary 0x0001 event to an older timestamp and surround it
+    // with 15 newer dummy slots so a 12-publication fetch omits it.
+    let now = unix_now_seconds();
+    let old_primary_event = {
+        let mut events = relay.published_events.lock().unwrap();
+        let pos = events
+            .iter()
+            .position(|event| {
+                event.kind == KIND_MARMOT_KEY_PACKAGE
+                    && event.pubkey == alice_id
+                    && event.tag_value("d") == Some(d_primary_hex.as_str())
+            })
+            .expect("laptop primary KeyPackage event");
+        events.remove(pos)
+    };
+    let primary_kp =
+        nostr_directory::key_package_from_record(transport_nostr::DirectoryRelayEventRecord {
+            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            event: old_primary_event,
+        })
+        .unwrap()
+        .key_package;
+    let (_kp, aged_primary_event_id, _ref) = sign_and_publish_key_package_event(
+        &laptop_app,
+        "alice",
+        &relay,
+        primary_kp,
+        d_primary,
+        now - 120,
+    );
+    let aged_primary_event_id_hex = hex::encode(aged_primary_event_id);
+
+    for idx in 0..15u8 {
+        let filler_kp = build_test_key_package(
+            &phone_app,
+            "alice",
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &[cgka_traits::DEFAULT_CIPHERSUITE_ID],
+            now - 60 + u64::from(idx),
+        );
+        let _ = sign_and_publish_key_package_event(
+            &phone_app,
+            "alice",
+            &relay,
+            filler_kp,
+            [0x70 + idx; 32],
+            now - 60 + u64::from(idx),
+        );
+    }
+
+    let pq_event = relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == KIND_MARMOT_KEY_PACKAGE
+                && event.pubkey == alice_id
+                && event.tag_value("d") == Some(d_s_hex.as_str())
+        })
+        .expect("laptop PQ KeyPackage event")
+        .clone();
+    let pq_kp_ref_hex = pq_event.tag_value("i").unwrap().to_owned();
+    let link = ConfirmedDeviceLink {
+        key_package_event_id_hex: pq_event.id,
+        key_package_ref_hex: pq_kp_ref_hex,
+        device_group_id: GroupId::new([0x45; 16].to_vec()),
+        welcome_sender_key: phone
+            .runtime
+            .own_signature_key_for_ciphersuite(PQ_SUITE)
+            .unwrap(),
+    };
+
+    // 1. Incomplete read with missing primary returns DirectoryLookupIncomplete without creating a row.
+    fetcher.hide_event(&aged_primary_event_id_hex);
+    fetcher.set_force_incomplete(true);
+    let incomplete_err = boxed(|| phone.dev_create_device_group(link.clone()))
+        .await
+        .expect_err("incomplete read missing primary must fail retryably");
+    assert!(
+        matches!(incomplete_err, AppError::DirectoryLookupIncomplete(_)),
+        "expected DirectoryLookupIncomplete, got {incomplete_err:?}"
+    );
+    assert_eq!(trust(&phone_app, &link.device_group_id), None);
+    assert!(
+        !phone
+            .runtime
+            .live_group_ids()
+            .unwrap()
+            .contains(&link.device_group_id)
+    );
+
+    // 2. Completed read with missing primary still refuses with slot_unavailable.
+    fetcher.set_force_incomplete(false);
+    let refused_err = boxed(|| phone.dev_create_device_group(link.clone()))
+        .await
+        .expect_err("completed read missing primary must refuse slot_unavailable");
+    assert!(
+        matches!(
+            refused_err,
+            AppError::DeviceGroupRefused("slot_unavailable")
+        ),
+        "expected DeviceGroupRefused(\"slot_unavailable\"), got {refused_err:?}"
+    );
+    assert_eq!(trust(&phone_app, &link.device_group_id), None);
+
+    // 3. Once the primary becomes visible outside a 12-event page, founding succeeds under d_primary.
+    fetcher.unhide_event(&aged_primary_event_id_hex);
+    laptop
+        .dev_record_confirmed_device_link(link.clone())
+        .unwrap();
+    let group_id = boxed(|| phone.dev_create_device_group(link.clone()))
+        .await
+        .unwrap();
+    assert_eq!(group_id, link.device_group_id);
+    assert_eq!(
+        phone.runtime.group_ciphersuite_id(&group_id).unwrap(),
+        PQ_SUITE
+    );
+    let roster_bytes = phone
+        .runtime
+        .app_component(&group_id, DEVICE_ROSTER_COMPONENT_ID)
+        .unwrap()
+        .unwrap();
+    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
+    assert!(roster.devices.contains_key(&d_primary));
+    assert!(!roster.devices.contains_key(&d_s));
+
+    let mut laptop_cursor = 0;
+    boxed(|| deliver_new(&mut laptop, &relay, &mut laptop_cursor)).await;
+    boxed(|| laptop.sync()).await.unwrap();
+    assert_eq!(
+        trust(&laptop_app, &group_id),
+        Some(DeviceGroupTrust::Linked)
+    );
+    assert_eq!(
+        laptop.runtime.group_ciphersuite_id(&group_id).unwrap(),
+        PQ_SUITE
+    );
 }

@@ -674,27 +674,25 @@ fn encrypted_media_policy_decode_rejects_non_canonical_media_format() {
 }
 
 #[test]
-fn group_avatar_contact_policy_rejects_documentation_ipv6_ranges() {
-    // 2001:db8::/32 is the spec-required documentation range; 3fff::/20 is the
-    // newer RFC 9637 documentation range. These remain valid group state, but
-    // contact policy must refuse them before a client dials.
+fn group_avatar_contact_policy_rejects_reserved_and_documentation_ipv6_ranges() {
     for raw in [
         "https://[2001:db8::1]/a.png",
         "https://[2001:db8:abcd:12::1]/a.png",
+        "https://[3ffe::1]/a.png",
         "https://[3fff::1]/a.png",
         "https://[3fff:0fff::1]/a.png",
+        "https://[3fff:1000::1]/a.png",
     ] {
         assert!(
             validate_and_normalize_group_avatar_url(raw).is_ok(),
             "{raw} must remain valid group state"
         );
-        assert!(
-            reject_unsafe_group_avatar_contact_url(raw).is_err(),
+        assert_eq!(
+            reject_unsafe_group_avatar_contact_url(raw),
+            Err("group avatar URL must not point at a non-routable address".into()),
             "{raw} should be rejected by contact policy"
         );
     }
-    assert!(reject_unsafe_group_avatar_contact_url("https://[3ffe::1]/a.png").is_ok());
-    assert!(reject_unsafe_group_avatar_contact_url("https://[3fff:1000::1]/a.png").is_ok());
     assert!(reject_unsafe_group_avatar_contact_url("https://[2606:4700::1]/a.png").is_ok());
 }
 
@@ -987,5 +985,152 @@ fn quic_varint_encode_rejects_out_of_range_values_without_mutating_output() {
             "unexpected error for {overflow}: {err}"
         );
         assert_eq!(out, sentinel, "error must leave output buffer unmodified");
+    }
+}
+
+#[test]
+fn nostr_welcome_wrap_key_v1_canonical_spec_vector_and_roundtrip() {
+    use sha2::{Digest, Sha256};
+
+    let key = NostrWelcomeWrapKeyV1::new(
+        NOSTR_WELCOME_WRAP_KEY_KEM_MLKEM768_X25519,
+        vec![0x01; NOSTR_WELCOME_WRAP_KEY_MLKEM768_X25519_PK_LEN],
+    )
+    .expect("spec test vector public_key is valid");
+    let encoded = encode_nostr_welcome_wrap_key_v1(&key).unwrap();
+    assert_eq!(encoded.len(), NOSTR_WELCOME_WRAP_KEY_CANONICAL_LEN);
+    assert_eq!(
+        &encoded[..8],
+        &[0x64, 0x7a, 0x44, 0xc0, 0x01, 0x01, 0x01, 0x01]
+    );
+    let digest = hex::encode(Sha256::digest(&encoded));
+    assert_eq!(
+        digest,
+        "9c4dfd3fcc36f80cfba9a6dc555e8fcc6b342c33957ddbebd0c08f1623751292"
+    );
+    let decoded = decode_nostr_welcome_wrap_key_v1(&encoded).unwrap();
+    assert_eq!(decoded, key);
+}
+
+#[test]
+fn nostr_welcome_wrap_key_v1_rejects_fips203_out_of_range_and_low_order_points() {
+    // 1. Unsupported kem_id and wrong lengths.
+    assert!(NostrWelcomeWrapKeyV1::new(0x0020, vec![0x01; 1216]).is_err());
+    assert!(NostrWelcomeWrapKeyV1::new(0x647a, vec![0x01; 1215]).is_err());
+    assert!(NostrWelcomeWrapKeyV1::new(0x647a, vec![0x01; 1217]).is_err());
+
+    // 2. FIPS 203 §7.2 modulus check: q = 3329 = 0x0d01 must fail in both even (c0) and odd (c1) slots.
+    // Max valid coefficient 3328 = 0x0d00 succeeds in both slots.
+    let mut max_valid = vec![0x01; 1216];
+    max_valid[0] = 0x00;
+    max_valid[1] = 0x0d; // c0 = 3328, c1 = 0x00 | (0x01 << 4) = 16
+    assert!(NostrWelcomeWrapKeyV1::new(0x647a, max_valid).is_ok());
+
+    let mut even_3329 = vec![0x01; 1216];
+    even_3329[0] = 0x01;
+    even_3329[1] = 0x0d; // c0 = 3329
+    assert!(NostrWelcomeWrapKeyV1::new(0x647a, even_3329).is_err());
+
+    let mut odd_3329 = vec![0x01; 1216];
+    // c1 = (b1 >> 4) | (b2 << 4) = 0x0d01 -> b1[7:4] = 1, b2 = 0xd0
+    odd_3329[1152 - 3 + 1] = 0x10;
+    odd_3329[1152 - 3 + 2] = 0xd0;
+    assert!(NostrWelcomeWrapKeyV1::new(0x647a, odd_3329).is_err());
+
+    let mut even_4095_mid = vec![0x01; 1216];
+    even_4095_mid[300] = 0xff;
+    even_4095_mid[301] = 0x0f;
+    assert!(NostrWelcomeWrapKeyV1::new(0x647a, even_4095_mid).is_err());
+
+    // Seed bytes [1152..1184] (rho) are unrestricted even when >= 3329 if packed as 12-bit ints.
+    let mut unrestricted_rho = vec![0x01; 1216];
+    unrestricted_rho[1152..1184].fill(0xff);
+    assert!(NostrWelcomeWrapKeyV1::new(0x647a, unrestricted_rho).is_ok());
+
+    // 3. Curve25519 low-order points (RFC 7748 §6.1 / RFC 9180 §7.1.1).
+    let bad_x25519_points: [[u8; 32]; 7] = [
+        [0x00; 32], // 0
+        {
+            let mut p = [0x00; 32];
+            p[0] = 0x01; // 1
+            p
+        },
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ], // order-8 point
+        [
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ], // order-8 point
+        [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ], // p - 1 (order 2)
+        [
+            0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ], // p = 2^255 - 19 (equiv 0)
+        [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff,
+        ], // p + 1 + high bit set (equiv 1)
+    ];
+    for bad in bad_x25519_points {
+        let mut pk = vec![0x01; 1216];
+        pk[1184..1216].copy_from_slice(&bad);
+        assert!(
+            NostrWelcomeWrapKeyV1::new(0x647a, pk).is_err(),
+            "low-order X25519 point {bad:02x?} must be rejected"
+        );
+    }
+
+    // 4. Decode rejects trailing bytes and non-canonical QUIC varint lengths.
+    let valid = encode_nostr_welcome_wrap_key_v1(
+        &NostrWelcomeWrapKeyV1::new(0x647a, vec![0x01; 1216]).unwrap(),
+    )
+    .unwrap();
+    let mut trailing = valid.clone();
+    trailing.push(0x00);
+    assert!(decode_nostr_welcome_wrap_key_v1(&trailing).is_err());
+
+    let mut non_canonical = vec![0x64, 0x7a, 0x80, 0x00, 0x04, 0xc0];
+    non_canonical.extend(std::iter::repeat_n(0x01, 1216));
+    assert!(decode_nostr_welcome_wrap_key_v1(&non_canonical).is_err());
+}
+
+#[test]
+fn encrypted_media_v1_ipv6_validity_is_independent_of_dial_policy() {
+    for (literal, valid) in [
+        ("3ffe::1", true),
+        ("2001:1000::1", true),
+        ("2001:db8::1", false),
+        ("2001:1ff::1", false),
+        ("2002::1", false),
+        ("3fff:fff::1", false),
+        ("::ffff:7f00:1", false),
+        ("fc00::1", false),
+    ] {
+        let url = format!("https://[{literal}]/");
+        let mut allowed = Vec::new();
+        encode_var_bytes(BLOSSOM_LOCATOR_KIND_V1.as_bytes(), &mut allowed);
+        let mut endpoints = allowed.clone();
+        encode_var_bytes(url.as_bytes(), &mut endpoints);
+        let bytes =
+            encode_component_vectors(&[ENCRYPTED_MEDIA_FORMAT_V1.as_bytes(), &allowed, &endpoints]);
+        assert_eq!(
+            decode_encrypted_media_policy_v1(&bytes).is_ok(),
+            valid,
+            "{literal}"
+        );
+        assert!(
+            reject_non_public_ip(literal.parse().unwrap(), false).is_err(),
+            "{literal}"
+        );
     }
 }

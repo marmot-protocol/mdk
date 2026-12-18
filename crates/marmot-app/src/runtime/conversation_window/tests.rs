@@ -1256,6 +1256,191 @@ async fn conversation_viewer_reaction_updates_after_add_and_remove() {
     f.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversation_mentions_viewer_survives_paging_edits_and_live_updates() {
+    use crate::conversation_presentation::MAX_CONVERSATION_MENTIONS;
+    use cgka_traits::app_event::{
+        MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_EDIT,
+    };
+
+    let f = Fixture::new(1).await;
+    let viewer = f.account.clone();
+    let viewer_npub = crate::npub_for_account_id(&viewer).unwrap();
+    let peer = id(999);
+    let classifier = MarmotApp::chat_list_mention_classifier(&viewer);
+    f.store
+        .app_storage()
+        .initialize_chat_read_state(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    // Mark the initial seed message read so only messages we record below are unread.
+    f.store
+        .app_storage()
+        .mark_timeline_message_read(&viewer, &f.group_hex(), &id(0), &classifier)
+        .unwrap();
+
+    let record = |number: usize, kind: u64, plaintext: String, tags: Vec<Vec<String>>| {
+        f.store
+            .app_storage()
+            .record_app_event(&StoredAppEvent {
+                group_id_hex: f.group_hex(),
+                message_id_hex: id(number),
+                source_message_id_hex: Some(id(number + 10000)),
+                source_epoch: Some(1),
+                direction: "received".into(),
+                sender: peer.clone(),
+                plaintext,
+                kind,
+                tags,
+                recorded_at: number as u64 + 500,
+                received_at: number as u64 + 500,
+                origin_commit_id: None,
+                moderation_grant: false,
+            })
+            .unwrap();
+    };
+
+    // Row 10 (older): protocol-tag-only mention with viewer past MAX_CONVERSATION_MENTIONS.
+    let mut overflow_tags: Vec<Vec<String>> = (0..MAX_CONVERSATION_MENTIONS)
+        .map(|i| vec!["p".into(), id(500 + i)])
+        .collect();
+    overflow_tags.push(vec!["p".into(), viewer.clone()]);
+    record(
+        10,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        "plain tag-only overflow".into(),
+        overflow_tags,
+    );
+    // Row 11: ordinary message.
+    record(11, MARMOT_APP_EVENT_KIND_CHAT, "ordinary".into(), vec![]);
+    // Row 12: inline mention.
+    record(
+        12,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        format!("ping @{viewer_npub}"),
+        vec![],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+
+    // Open only the latest 2 rows (11 and 12), then page older to reach row 10.
+    let mut sub = f.open(ConversationOpenTarget::Latest, 2).await;
+    assert_eq!(sub.snapshot.read_state.unread_mention_count, 2);
+    assert_eq!(ids(&sub.snapshot), vec![id(11), id(12)]);
+    assert!(!sub.snapshot.presentation.messages[0].mentions_viewer);
+    assert!(sub.snapshot.presentation.messages[1].mentions_viewer);
+
+    let older = sub
+        .window_handle()
+        .page(&sub.snapshot.revision, ConversationPageDirection::Older, 2)
+        .await
+        .unwrap();
+    let row_10_idx = older
+        .page
+        .page()
+        .messages
+        .iter()
+        .position(|m| m.message_id_hex == id(10))
+        .expect("row 10 loaded by paging");
+    let row_10_refs = &older.presentation.messages[row_10_idx];
+    assert!(row_10_refs.mentions_viewer);
+    assert!(row_10_refs.mentions_truncated);
+    assert!(!row_10_refs.mentions.contains(&viewer));
+
+    // All unread eligible rows in the combined window agree with unread_mention_count.
+    let unread_mentions = older
+        .page
+        .page()
+        .messages
+        .iter()
+        .zip(&older.presentation.messages)
+        .filter(|(row, refs)| row.message_id_hex != id(0) && refs.mentions_viewer)
+        .count() as u64;
+    assert_eq!(unread_mentions, older.read_state.unread_mention_count);
+
+    // Return to latest and observe live tag-only arrival, edit, and deletion updates.
+    let latest = sub
+        .window_handle()
+        .return_to_latest(&older.revision)
+        .await
+        .unwrap();
+    let mut seen_sequence = sub.snapshot.revision.sequence;
+    while seen_sequence < latest.revision.sequence {
+        seen_sequence = next(&mut sub).await.revision.sequence;
+    }
+
+    // Live edit on row 12 removing inline text preserves original mention classification.
+    record(
+        13,
+        MARMOT_APP_EVENT_KIND_EDIT,
+        "edited without handle".into(),
+        vec![vec!["e".into(), id(12)]],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    f.projection_event(&viewer, &f.group_hex());
+    let edited = next(&mut sub).await;
+    assert!(edited.revision.sequence > latest.revision.sequence);
+    let edited_12 = edited
+        .presentation
+        .messages
+        .iter()
+        .find(|m| m.message_id_hex == id(12))
+        .expect("row 12 present");
+    assert!(edited_12.mentions_viewer);
+    assert_eq!(edited.read_state.unread_mention_count, 2);
+
+    // Live arrival of a tag-only mention updates mentions_viewer and unread_mention_count.
+    record(
+        14,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        "live tag-only".into(),
+        vec![vec!["p".into(), viewer.clone()]],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    f.projection_event(&viewer, &f.group_hex());
+    let arrived = next(&mut sub).await;
+    assert_eq!(arrived.read_state.unread_mention_count, 3);
+    let arrived_14 = arrived
+        .presentation
+        .messages
+        .iter()
+        .find(|m| m.message_id_hex == id(14))
+        .expect("row 14 present");
+    assert!(arrived_14.mentions_viewer);
+
+    // Deleting row 14 clears mentions_viewer and decrements unread_mention_count.
+    record(
+        15,
+        MARMOT_APP_EVENT_KIND_DELETE,
+        String::new(),
+        vec![vec!["e".into(), id(14)]],
+    );
+    f.store
+        .app_storage()
+        .refresh_chat_list_row(&viewer, &f.group_hex(), &classifier)
+        .unwrap();
+    f.projection_event(&viewer, &f.group_hex());
+    let deleted = next(&mut sub).await;
+    assert_eq!(deleted.read_state.unread_mention_count, 2);
+    let deleted_14 = deleted
+        .presentation
+        .messages
+        .iter()
+        .find(|m| m.message_id_hex == id(14))
+        .expect("row 14 tombstone present");
+    assert!(!deleted_14.mentions_viewer);
+
+    drop(sub);
+    f.close().await;
+}
+
 // The window must render retained local rows even when a live capture cannot
 // run. This is the public first-open boundary, not just a SQL paging test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2625,6 +2810,7 @@ fn a_stale_member_row_reads_a_device_removal_apart_from_an_account_removal() {
             removed,
             unrecoverable: false,
             disbanded: false,
+            reinitialized: false,
             disbanding_enabled: false,
             has_disbanding_blockers: false,
         },
@@ -2647,4 +2833,180 @@ fn a_stale_member_row_reads_a_device_removal_apart_from_an_account_removal() {
             expected
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_and_group_state_reads_bypass_held_rw_and_record_ro_wait_telemetry() {
+    use cgka_traits::storage::{LeaveRequest, LeaveRequestStorage};
+
+    let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob = AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let bob_app = MarmotApp::with_relay(bob_dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let mut bob_client = bob_app.client("bob").await.unwrap();
+    bob_client.publish_key_package().await.unwrap();
+    drop(bob_client);
+
+    let dir = tempfile::tempdir().unwrap();
+    let account = AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app =
+        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("", &[bob.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    drop(client);
+
+    let group_hex = hex::encode(group.as_slice());
+    let peer = bob.account_id_hex;
+    let store = app.account_storage("alice").unwrap();
+    let app_storage = store.app_storage();
+    app_storage
+        .set_chat_presentation_members(&group_hex, &[account.account_id_hex.clone(), peer.clone()])
+        .unwrap();
+    // Cache a peer profile with a remote picture URL so conversation_window_presentation
+    // exercises both `is_user_blocked(peer)` and `avatar_target_presentations` with a real URL.
+    let mut record = app.directory().empty_directory_record_for_test(&peer);
+    record.profile = Some(crate::UserProfileMetadata {
+        display_name: Some("Bob".to_owned()),
+        picture: Some("https://cdn.example/bob.png".to_owned()),
+        created_at: 10,
+        ..Default::default()
+    });
+    app.directory()
+        .save_directory_entry_for_test(&record)
+        .unwrap();
+    app_storage
+        .record_app_event(&StoredAppEvent {
+            group_id_hex: group_hex.clone(),
+            message_id_hex: id(1),
+            source_message_id_hex: None,
+            source_epoch: Some(1),
+            direction: "received".to_owned(),
+            sender: peer.clone(),
+            plaintext: "hello from catch-up".to_owned(),
+            kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
+            tags: Vec::new(),
+            recorded_at: 100,
+            received_at: 100,
+            origin_commit_id: None,
+            moderation_grant: false,
+        })
+        .unwrap();
+    app_storage
+        .refresh_chat_list_row(
+            &account.account_id_hex,
+            &group_hex,
+            &MarmotApp::chat_list_mention_classifier(&account.account_id_hex),
+        )
+        .unwrap();
+    store
+        .put_leave_request(&LeaveRequest {
+            group_id: group.clone(),
+            requested_at_ms: 777,
+            last_proposed_epoch: None,
+            blocked: None,
+        })
+        .unwrap();
+
+    // Start the real runtime so `install_storage_telemetry` attaches to the account DB.
+    let runtime = MarmotAppRuntime::new(app.clone());
+    runtime.start().await.unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+    // Warm the in-memory `ensure_account_state` cache as normal post-startup opens do.
+    assert!(app.group("alice", &group_hex).unwrap().is_some());
+
+    let completed = |op: RuntimeOp| -> u64 {
+        runtime
+            .shared
+            .app_performance_telemetry()
+            .snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|sample| sample.operation == op)
+            .expect("operation present in snapshot")
+            .completed
+    };
+
+    // Hold an active RW write transaction on a background thread (simulating catch-up writes).
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer_app = store.app_storage();
+    let writer_group = group_hex.clone();
+    let writer = std::thread::spawn(move || {
+        writer_app
+            .with_transaction(|| -> cgka_traits::storage::StorageResult<()> {
+                writer_app
+                    .set_group_self_membership(&writer_group, crate::SelfMembership::Member)?;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            })
+            .unwrap();
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("RW transaction did not start");
+
+    let before_ro = completed(RuntimeOp::StorageReadOnlyConnectionWait);
+    let before_rw = completed(RuntimeOp::StorageConnectionWait);
+
+    // Both conversation open (local_read + presentation) and subscribe_group_state
+    // must complete immediately via the WAL read-only companion while RW is held.
+    let window = timeout(
+        Duration::from_secs(5),
+        runtime.open_conversation_window("alice", &group, ConversationOpenQuery::default()),
+    )
+    .await
+    .expect("open_conversation_window blocked behind active RW transaction")
+    .unwrap();
+    let group_sub = timeout(
+        Duration::from_secs(5),
+        runtime.subscribe_group_state("alice", &group_hex),
+    )
+    .await
+    .expect("subscribe_group_state blocked behind active RW transaction")
+    .unwrap();
+
+    let after_ro = completed(RuntimeOp::StorageReadOnlyConnectionWait);
+    let after_rw = completed(RuntimeOp::StorageConnectionWait);
+
+    let _ = release_tx.send(());
+    writer.join().unwrap();
+
+    assert_eq!(window.snapshot.page.page().messages.len(), 1);
+    assert!(window.snapshot.presentation.header.avatar_asset.is_some());
+    assert_eq!(group_sub.snapshot.group_id_hex, group_hex);
+    assert_eq!(group_sub.snapshot.leave_requested_at_ms, Some(777));
+    assert!(
+        after_ro >= before_ro + 5,
+        "expected >= 5 WAL RO companion waits during open + subscribe_group_state, got {} -> {}",
+        before_ro,
+        after_ro
+    );
+    assert_eq!(
+        after_rw, before_rw,
+        "open_conversation_window and subscribe_group_state must not wait on RW connection"
+    );
+    assert!(completed(RuntimeOp::ConversationLocalRead) >= 1);
+    assert!(completed(RuntimeOp::ConversationPresentation) >= 1);
+
+    // After releasing RW, an RW write records under StorageConnectionWait separately.
+    store.clear_leave_request(&group).unwrap();
+    assert!(
+        completed(RuntimeOp::StorageConnectionWait) > after_rw,
+        "RW writes must still record under StorageConnectionWait"
+    );
+
+    drop(window);
+    drop(group_sub);
+    runtime.shutdown_and_close().await.unwrap();
 }

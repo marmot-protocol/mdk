@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use nostr::prelude::{EventBuilder, FinalizeUnsignedEvent, Kind, Tag, Timestamp as NostrTimestamp};
+use nostr::prelude::{
+    EventBuilder, FinalizeUnsignedEvent, Keys, Kind, SecretKey, Tag, Timestamp as NostrTimestamp,
+};
 use serde::Deserialize;
 use transport_nostr_peeler::MarmotNostrSigner;
 use url::{Host, Url};
@@ -29,6 +31,12 @@ use cgka_traits::RATCHET_TREE_MAX_LOCATOR_VALUE_LEN;
 use cgka_traits::app_components::ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN;
 
 const BLOSSOM_UPLOAD_AUTH_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long Blossom authorization waits for the account's signer before it
+/// gives up: a backstop for a signer that never answers, which would otherwise
+/// hold the transfer, its media permit and its staging open forever
+/// (mdk#4141). It outlasts the approval windows signers give the user
+/// (Amber's 120 s, a NIP-46 request's 90 s), so a slow approval still counts.
+pub(crate) const BLOSSOM_AUTH_SIGN_WAIT: Duration = Duration::from_secs(180);
 /// How long one Blossom delete may take.
 const BLOSSOM_DELETE_TIMEOUT: Duration = Duration::from_secs(60);
 const BLOSSOM_UPLOAD_CONTENT_TYPE: &str = "application/octet-stream";
@@ -43,6 +51,20 @@ const FILE_UPLOAD_MIN_BYTES_PER_SECOND: u64 = 256 * 1024;
 pub(super) fn file_upload_timeout(body_len: u64) -> Duration {
     MEDIA_BLOB_TRANSFER_TIMEOUT.max(Duration::from_secs(
         body_len.div_ceil(FILE_UPLOAD_MIN_BYTES_PER_SECOND),
+    ))
+}
+
+const RATCHET_TREE_UPLOAD_TIMEOUT_FLOOR: Duration = Duration::from_secs(60);
+const RATCHET_TREE_UPLOAD_MIN_BYTES_PER_SECOND: u64 = 64 * 1024;
+
+/// How long one ratchet-tree upload may take: a minute, plus a second per
+/// 64 KiB. Every caller (a founding create, an invite, a sibling add, a
+/// `ReInit`'s Phase 2 from maintenance) holds its account's worker for the
+/// upload and tries up to two endpoints, so a stalled endpoint must not hold
+/// the worker for the 15-minute floor a media file gets (mdk#4199).
+pub(super) fn ratchet_tree_upload_timeout(body_len: u64) -> Duration {
+    RATCHET_TREE_UPLOAD_TIMEOUT_FLOOR.saturating_add(Duration::from_secs(
+        body_len.div_ceil(RATCHET_TREE_UPLOAD_MIN_BYTES_PER_SECOND),
     ))
 }
 
@@ -65,7 +87,7 @@ pub(super) async fn file_upload_idle_timeout(
 /// A candidate that cannot resolve, connect, return headers, and yield its first
 /// body bytes within this bound gives the next ordered locator a chance. The
 /// candidate transfer deadline and read-idle timeout govern an active body.
-const BLOSSOM_CANDIDATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const BLOSSOM_CANDIDATE_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Preserve a bounded tail for another locator without returning to equal
 /// division, which can terminate a healthy progressing large transfer.
 const BLOSSOM_FALLBACK_RESERVE_MAX: Duration = Duration::from_secs(30);
@@ -75,6 +97,13 @@ const BLOSSOM_ADDRESS_LEASE: Duration = Duration::from_secs(60);
 const BLOSSOM_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const BLOSSOM_ORIGIN_CACHE_LIMIT: usize = 32;
 const BLOSSOM_REDIRECT_LIMIT: usize = 5;
+/// Bounded dedicated OS-thread pools for system DNS lookups, kept separate from
+/// Tokio's blocking pool so stalled `getaddrinfo` calls cannot starve staging
+/// cleanup or SQLite writes, and split between Blossom transfers and
+/// profile-image fetches so untrusted avatar hosts cannot starve Blossom
+/// uploads or downloads (`mdk#4148`).
+const BLOSSOM_DNS_POOL_LIMIT: usize = 8;
+const PROFILE_DNS_POOL_LIMIT: usize = 8;
 /// Largest encrypted media blob this implementation will upload or download.
 ///
 /// The encrypted-media wire format has no 64 MiB protocol limit. Keep this
@@ -314,10 +343,14 @@ struct MediaOriginSlot {
 struct BlossomHttpTransportInner {
     origins: StdMutex<HashMap<MediaOrigin, MediaOriginSlot>>,
     resolver: DnsResolver,
-    /// This transport's connection pools: never shared with another
+    /// This transport's Blossom connection pools: never shared with another
     /// transport, so one account's transfers never share another's
     /// connections.
     clients: SharedMediaClients,
+    /// Separate connection pools, pin cache, and fallback DNS resolver for
+    /// profile-image fetches so evicted avatar pins never fall back onto the
+    /// Blossom DNS pool (`mdk#4148`).
+    profile_clients: SharedMediaClients,
 }
 
 /// Per-account HTTP setup shared by compatible Blossom transfers.
@@ -370,6 +403,7 @@ impl BlossomHttpTransport {
             BLOSSOM_CANDIDATE_STARTUP_TIMEOUT,
             MEDIA_BLOB_TRANSFER_TIMEOUT,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
@@ -381,11 +415,13 @@ impl BlossomHttpTransport {
         candidate_startup_timeout: Duration,
         transfer_timeout: Duration,
         resolver: DnsResolver,
+        profile_resolver: DnsResolver,
     ) -> Self {
         Self {
             inner: Arc::new(BlossomHttpTransportInner {
                 origins: StdMutex::new(HashMap::new()),
                 clients: SharedMediaClients::new(resolver.clone(), MediaPooling::Transport),
+                profile_clients: SharedMediaClients::new(profile_resolver, MediaPooling::Transport),
                 resolver,
             }),
             allow_loopback_http,
@@ -413,6 +449,7 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             MEDIA_BLOB_TRANSFER_TIMEOUT,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
@@ -430,6 +467,7 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             transfer_timeout,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
@@ -452,17 +490,36 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             transfer_timeout,
             system_dns_resolver(),
+            profile_dns_resolver(),
         )
     }
 
     #[cfg(test)]
     /// Inject a resolver so tests can prove that expired origin leases are
     /// resolved and vetted again.
-    pub(super) fn for_test_with_resolver(
+    pub(crate) fn for_test_with_resolver(
         allow_loopback_http: bool,
         address_lease: Duration,
         candidate_startup_timeout: Duration,
         resolver: DnsResolver,
+    ) -> Self {
+        Self::for_test_with_resolvers(
+            allow_loopback_http,
+            address_lease,
+            candidate_startup_timeout,
+            resolver.clone(),
+            resolver,
+        )
+    }
+
+    #[cfg(test)]
+    /// Inject separate Blossom and profile-image resolvers for pool-isolation tests.
+    pub(crate) fn for_test_with_resolvers(
+        allow_loopback_http: bool,
+        address_lease: Duration,
+        candidate_startup_timeout: Duration,
+        resolver: DnsResolver,
+        profile_resolver: DnsResolver,
     ) -> Self {
         Self::with_policy(
             allow_loopback_http,
@@ -470,6 +527,7 @@ impl BlossomHttpTransport {
             candidate_startup_timeout,
             MEDIA_BLOB_TRANSFER_TIMEOUT,
             resolver,
+            profile_resolver,
         )
     }
 
@@ -512,7 +570,10 @@ impl BlossomHttpTransport {
             slot.generation.clone()
         };
 
-        let mut generation = generation.lock().await;
+        let lookup_deadline = tokio::time::Instant::now() + self.candidate_startup_timeout;
+        let mut generation = tokio::time::timeout_at(lookup_deadline, generation.lock())
+            .await
+            .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))?;
         let now = Instant::now();
         if let Some(cached) = generation.as_ref()
             && cached.expires_at > now
@@ -522,11 +583,19 @@ impl BlossomHttpTransport {
             self.inner.clients.pin(cached.pin.as_ref());
             return Ok(cached.client.clone());
         }
+        if tokio::time::Instant::now() >= lookup_deadline {
+            return Err(AppError::BlobStore("media host DNS lookup failed".into()));
+        }
 
         let allow_loopback = url.scheme() == "http"
             && self.allow_loopback_http
             && url.host().map(is_loopback_host).unwrap_or(false);
-        let mut pin = resolve_media_host_with(url, allow_loopback, &self.inner.resolver).await?;
+        let mut pin = tokio::time::timeout_at(
+            lookup_deadline,
+            resolve_media_host_with(url, allow_loopback, &self.inner.resolver),
+        )
+        .await
+        .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))??;
         if let Some((_, addresses)) = &mut pin {
             *addresses = dedup_addrs_preserving_order(std::mem::take(addresses));
         }
@@ -565,6 +634,11 @@ impl BlossomHttpTransport {
             .clients
             .built
             .load(std::sync::atomic::Ordering::SeqCst)
+            + self
+                .inner
+                .profile_clients
+                .built
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Reuse the same safe origin cache through a view that rejects loopback
@@ -593,17 +667,133 @@ impl BlossomHttpTransport {
     }
 }
 
-/// Resolve the full address set so every answer can be vetted before a client
-/// is pinned to that generation.
-fn system_dns_resolver() -> DnsResolver {
-    Arc::new(|domain, port| {
-        Box::pin(async move {
-            tokio::net::lookup_host((domain.as_str(), port))
-                .await
-                .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))
-                .map(|addrs| addrs.collect())
+pub(crate) type BlockingDnsLookup =
+    Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+/// Bounded OS-thread pool for blocking system DNS lookups, separate from
+/// Tokio's blocking pool (`mdk#4148`). Each running lookup holds its permit
+/// until the OS call exits, and queued waiters whose deadline passes never
+/// start a thread.
+#[derive(Clone)]
+pub(crate) struct BoundedDnsLookupPool {
+    permits: Arc<tokio::sync::Semaphore>,
+    thread_name: &'static str,
+    lookup: BlockingDnsLookup,
+}
+
+impl BoundedDnsLookupPool {
+    fn blossom() -> &'static Self {
+        static POOL: OnceLock<BoundedDnsLookupPool> = OnceLock::new();
+        POOL.get_or_init(|| Self::system_with_limit(BLOSSOM_DNS_POOL_LIMIT, "marmot-blossom-dns"))
+    }
+
+    fn profile() -> &'static Self {
+        static POOL: OnceLock<BoundedDnsLookupPool> = OnceLock::new();
+        POOL.get_or_init(|| Self::system_with_limit(PROFILE_DNS_POOL_LIMIT, "marmot-profile-dns"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn blossom_and_profile_pools_are_distinct() -> bool {
+        !Arc::ptr_eq(&Self::blossom().permits, &Self::profile().permits)
+    }
+
+    fn system_with_limit(limit: usize, thread_name: &'static str) -> Self {
+        Self::new_with_named_lookup(
+            limit,
+            thread_name,
+            Arc::new(|domain, port| {
+                (domain, port)
+                    .to_socket_addrs()
+                    .map(|addrs| addrs.collect())
+            }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_lookup(limit: usize, lookup: BlockingDnsLookup) -> Self {
+        Self::new_with_named_lookup(limit, "marmot-blossom-dns", lookup)
+    }
+
+    fn new_with_named_lookup(
+        limit: usize,
+        thread_name: &'static str,
+        lookup: BlockingDnsLookup,
+    ) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(limit.max(1))),
+            thread_name,
+            lookup,
+        }
+    }
+
+    /// Build a [`DnsResolver`] bounded by `timeout`. Blossom callers also wrap
+    /// lock wait and resolution in an outer startup deadline; this inner bound
+    /// protects direct callers without one (such as profile-image fetches).
+    pub(crate) fn resolver(&self, timeout: Duration) -> DnsResolver {
+        let pool = self.clone();
+        Arc::new(move |domain, port| {
+            let pool = pool.clone();
+            Box::pin(async move {
+                let deadline = tokio::time::Instant::now() + timeout;
+                pool.lookup(domain, port, deadline).await
+            })
         })
-    })
+    }
+
+    pub(crate) async fn lookup(
+        &self,
+        domain: String,
+        port: u16,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<SocketAddr>, AppError> {
+        let dns_err = || AppError::BlobStore("media host DNS lookup failed".into());
+        let permit = tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned())
+            .await
+            .map_err(|_| dns_err())?
+            .map_err(|_| dns_err())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(dns_err());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let lookup = Arc::clone(&self.lookup);
+        let std_deadline = std::time::Instant::now()
+            + deadline.saturating_duration_since(tokio::time::Instant::now());
+        let spawn_result = std::thread::Builder::new()
+            .name(self.thread_name.into())
+            .spawn(move || {
+                // Keep the permit until the OS lookup exits so a timed-out
+                // lookup still counts against the pool bound.
+                let _permit = permit;
+                if tx.is_closed() || std::time::Instant::now() >= std_deadline {
+                    return;
+                }
+                let result = lookup(domain.as_str(), port);
+                let _ = tx.send(result);
+            });
+        if spawn_result.is_err() {
+            return Err(dns_err());
+        }
+        tokio::time::timeout_at(deadline, rx)
+            .await
+            .map_err(|_| dns_err())?
+            .map_err(|_| dns_err())?
+            .map_err(|_| dns_err())
+    }
+}
+
+/// Resolve the full address set so every answer can be vetted before a client
+/// is pinned to that generation. Bounded at [`BLOSSOM_CANDIDATE_STARTUP_TIMEOUT`]
+/// on a dedicated bounded OS-thread pool so a stalled system resolver cannot
+/// hold an upload, media permit, or Tokio blocking thread indefinitely
+/// (`mdk#4148`).
+fn system_dns_resolver() -> DnsResolver {
+    BoundedDnsLookupPool::blossom().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
+}
+
+/// Separate bounded OS-thread DNS pool for profile-image fetches so slow or
+/// hostile avatar hosts cannot exhaust Blossom transfer DNS capacity (`mdk#4148`).
+fn profile_dns_resolver() -> DnsResolver {
+    BoundedDnsLookupPool::profile().resolver(BLOSSOM_CANDIDATE_STARTUP_TIMEOUT)
 }
 
 #[derive(Debug, Deserialize)]
@@ -652,6 +842,7 @@ pub(crate) async fn upload_blossom_blob_with_content_type(
         content_type,
         fallback_extension,
         false,
+        MEDIA_BLOB_TRANSFER_TIMEOUT,
     )
     .await
 }
@@ -669,12 +860,28 @@ pub(crate) struct FileUploadBody {
 
 /// Streams one file-backed body to `server`. Reports progress as twice the
 /// body length plus the bytes sent, after the stage and hash passes.
+/// What a streamed upload asks of the server and its timing, by the kind of
+/// payload the host handed over. A re-upload after an epoch change keeps its
+/// first upload's rules, so a server that took the first one takes it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadRules {
+    /// File-backed: the descriptor must carry `sha256` and `size`, the
+    /// deadline grows with the body, and a body that stops moving fails.
+    File,
+    /// Host bytes, as [`upload_blossom_blob`] sends them: a descriptor may omit
+    /// `sha256` and `size`, under the fixed transfer deadline alone.
+    Bytes,
+}
+
+/// Streams one staged body to `server` under `rules`. Reports progress as
+/// twice the body length plus the bytes sent, after the stage and hash passes.
 pub(crate) async fn upload_blossom_file(
     server: &str,
     file: &FileUploadBody,
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+    rules: UploadRules,
 ) -> Result<String, AppError> {
     use futures::TryStreamExt;
     control.check()?;
@@ -701,10 +908,17 @@ pub(crate) async fn upload_blossom_file(
     });
     let body = reqwest::Body::wrap_stream(stream);
     let hash = hex::encode(file.digest);
+    let file_rules = rules == UploadRules::File;
+    // A byte upload's re-upload keeps a byte upload's deadline, as its rules.
+    let deadline = if file_rules {
+        file_upload_timeout(file.len)
+    } else {
+        MEDIA_BLOB_TRANSFER_TIMEOUT
+    };
     let result = tokio::select! {
-        error = file_upload_idle_timeout(upload_observer) => Err(error),
+        error = file_upload_idle_timeout(upload_observer), if file_rules => Err(error),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
-            BLOSSOM_UPLOAD_CONTENT_TYPE, None, true) => result,
+            BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules, deadline) => result,
         () = control.cancelled() => {
             return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()));
         }
@@ -714,7 +928,10 @@ pub(crate) async fn upload_blossom_file(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each upload input is a distinct request parameter"
+)]
 async fn upload_blossom_body(
     server: &str,
     body: reqwest::Body,
@@ -727,6 +944,8 @@ async fn upload_blossom_body(
     // File-backed uploads require the BUD-02 `sha256` and `size` fields so a
     // server that cannot prove it stored this exact body fails over.
     require_descriptor_digest_and_size: bool,
+    // The whole request's deadline, response headers included.
+    deadline: Duration,
 ) -> Result<String, AppError> {
     let (upload_url, server_host) = blossom_endpoint(server, "upload")?;
     let upload_transport = BlossomHttpTransport {
@@ -739,11 +958,7 @@ async fn upload_blossom_body(
             .await?;
     let response = client
         .put(upload_url.clone())
-        .timeout(if require_descriptor_digest_and_size {
-            file_upload_timeout(body_len)
-        } else {
-            MEDIA_BLOB_TRANSFER_TIMEOUT
-        })
+        .timeout(deadline)
         .header(reqwest::header::AUTHORIZATION, authorization)
         .header(reqwest::header::CONTENT_TYPE, content_type)
         .header(reqwest::header::CONTENT_LENGTH, body_len)
@@ -834,6 +1049,153 @@ pub(crate) async fn delete_blossom_blob(
         .map_err(reqwest_blob_error)?;
     let status = response.status();
     if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
+    }
+    Err(AppError::BlobStore(format!(
+        "delete returned HTTP {}",
+        status.as_u16()
+    )))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RatchetTreeHeadStatus {
+    Present,
+    Missing,
+    TransientError,
+}
+
+pub(crate) fn ephemeral_blossom_keys(secret: &[u8; 32]) -> Result<Keys, AppError> {
+    let secret_bytes = zeroize::Zeroizing::new(*secret);
+    let secret_key = SecretKey::from_slice(secret_bytes.as_slice())
+        .map_err(|err| AppError::BlobStore(format!("invalid ephemeral Blossom key: {err}")))?;
+    Ok(Keys::new(secret_key))
+}
+
+pub(crate) async fn head_ratchet_tree_blob(
+    locator: &cgka_traits::RatchetTreeLocator,
+    expected_size: u64,
+    transport: &BlossomHttpTransport,
+) -> RatchetTreeHeadStatus {
+    let Ok(url) = Url::parse(&locator.value) else {
+        return RatchetTreeHeadStatus::TransientError;
+    };
+    if validate_ratchet_tree_fetch_url(&url, transport.allow_loopback_http).is_err() {
+        return RatchetTreeHeadStatus::TransientError;
+    }
+    let head_transport = BlossomHttpTransport {
+        kind: MediaHttpKind::Download,
+        ..transport.clone()
+    };
+    let Ok(client) = head_transport.client_for_url(&url).await else {
+        return RatchetTreeHeadStatus::TransientError;
+    };
+    let Ok(response) = client
+        .head(url)
+        .timeout(MEDIA_HTTP_TOTAL_TIMEOUT)
+        .send()
+        .await
+    else {
+        return RatchetTreeHeadStatus::TransientError;
+    };
+    let status = response.status();
+    if status.is_success() {
+        let len_matches = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .is_none_or(|len| len == expected_size);
+        if len_matches {
+            RatchetTreeHeadStatus::Present
+        } else {
+            RatchetTreeHeadStatus::Missing
+        }
+    } else if matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+    ) {
+        RatchetTreeHeadStatus::Missing
+    } else {
+        RatchetTreeHeadStatus::TransientError
+    }
+}
+
+pub(crate) async fn upload_ratchet_tree_blob(
+    server: &str,
+    ciphertext: Bytes,
+    blob_sha256: &[u8; 32],
+    upload_secret_key: &[u8; 32],
+    transport: &BlossomHttpTransport,
+) -> Result<cgka_traits::RatchetTreeLocator, AppError> {
+    let keys = ephemeral_blossom_keys(upload_secret_key)?;
+    let len = u64::try_from(ciphertext.len()).unwrap_or(u64::MAX);
+    let blob_hash_hex = hex::encode(blob_sha256);
+    let descriptor_url = upload_blossom_body(
+        server,
+        reqwest::Body::from(ciphertext),
+        len,
+        &blob_hash_hex,
+        &keys,
+        transport,
+        BLOSSOM_UPLOAD_CONTENT_TYPE,
+        None,
+        true,
+        ratchet_tree_upload_timeout(len),
+    )
+    .await?;
+    let locator = cgka_traits::RatchetTreeLocator::canonical_blossom_v1(server, blob_sha256)
+        .map_err(|err| AppError::BlobStore(err.to_owned()))?;
+    if descriptor_url != locator.value
+        && !matches!(
+            head_ratchet_tree_blob(&locator, len, transport).await,
+            RatchetTreeHeadStatus::Present
+        )
+    {
+        return Err(AppError::BlobStore(
+            "Blossom server does not serve canonical extensionless ratchet_tree URL".into(),
+        ));
+    }
+    Ok(locator)
+}
+
+pub(crate) async fn delete_ratchet_tree_blob(
+    locator: &cgka_traits::RatchetTreeLocator,
+    blob_sha256: &[u8; 32],
+    upload_secret_key: &[u8; 32],
+    transport: &BlossomHttpTransport,
+) -> Result<(), AppError> {
+    let url = Url::parse(&locator.value)
+        .map_err(|_| AppError::BlobStore("invalid ratchet_tree locator URL".into()))?;
+    validate_ratchet_tree_fetch_url(&url, transport.allow_loopback_http)
+        .map_err(AppError::BlobStore)?;
+    let server_host = url
+        .host_str()
+        .ok_or_else(|| AppError::BlobStore("ratchet_tree locator URL is missing a host".into()))?
+        .to_ascii_lowercase();
+    let delete_transport = BlossomHttpTransport {
+        kind: MediaHttpKind::Upload,
+        ..transport.clone()
+    };
+    let client = delete_transport.client_for_url(&url).await?;
+    let keys = ephemeral_blossom_keys(upload_secret_key)?;
+    let blob_hash_hex = hex::encode(blob_sha256);
+    let authorization =
+        blossom_authorization_header(&keys, &server_host, &blob_hash_hex, "delete", "Delete Blob")
+            .await?;
+    let response = client
+        .delete(url)
+        .timeout(BLOSSOM_DELETE_TIMEOUT)
+        .header(reqwest::header::AUTHORIZATION, authorization)
+        .send()
+        .await
+        .map_err(reqwest_blob_error)?;
+    let status = response.status();
+    if status.is_success()
+        || matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        )
+    {
         return Ok(());
     }
     Err(AppError::BlobStore(format!(
@@ -1018,6 +1380,7 @@ pub(crate) async fn fetch_blossom_blob_with_transport(
 /// which is all the disk it takes; one without a validator stages into one
 /// private file. Either way the ciphertext is returned once its digest
 /// matches, for verification and publication to read in place (mdk#2314).
+#[cfg(test)]
 pub(crate) async fn fetch_blossom_file_with_transport(
     url: &str,
     transport: &BlossomHttpTransport,
@@ -1026,6 +1389,33 @@ pub(crate) async fn fetch_blossom_file_with_transport(
     max_bytes: u64,
     control: Arc<super::file_transfer::MediaFileTransferControl>,
     observation: Arc<super::attachment_resume::AttachmentResume>,
+) -> Result<super::file_transfer::DownloadedCiphertext, AttachmentDownloadFailure> {
+    fetch_blossom_file_with_transport_and_origins(
+        url,
+        transport,
+        directory,
+        expected_hash,
+        max_bytes,
+        control,
+        observation,
+        None,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "file-backed resumable Blossom download carries transport, sink, hash, limits, control, resume, and optional trusted-origin redirect constraint"
+)]
+pub(crate) async fn fetch_blossom_file_with_transport_and_origins(
+    url: &str,
+    transport: &BlossomHttpTransport,
+    directory: &std::path::Path,
+    expected_hash: [u8; 32],
+    max_bytes: u64,
+    control: Arc<super::file_transfer::MediaFileTransferControl>,
+    observation: Arc<super::attachment_resume::AttachmentResume>,
+    trusted_origins: Option<&[String]>,
 ) -> Result<super::file_transfer::DownloadedCiphertext, AttachmentDownloadFailure> {
     use super::file_transfer::{CiphertextSource, DownloadedCiphertext, PrivateMediaFile};
     use sha2::{Digest, Sha256};
@@ -1103,6 +1493,13 @@ pub(crate) async fn fetch_blossom_file_with_transport(
                 .join(location)
                 .map_err(|_| AppError::BlobStore("invalid file redirect".into()))?;
             validate_blossom_redirect_target(&current, &next, transport.allow_loopback_http)?;
+            if let Some(origins) = trusted_origins
+                && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+            {
+                return Err(AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
+                    "attachment redirect target is outside trusted deployment origins".into(),
+                )));
+            }
             redirects += 1;
             current = next;
             continue;
@@ -1443,18 +1840,20 @@ pub(super) struct FetchedBlob {
     pub content_type: Option<String>,
 }
 
-pub(super) async fn fetch_blossom_blob_classified_until(
+pub(super) async fn fetch_blossom_blob_classified_until_with_origins(
     url: &str,
     transport: &BlossomHttpTransport,
     telemetry: Option<&PerformanceRecorder>,
     deadline: tokio::time::Instant,
+    trusted_origins: Option<Vec<String>>,
 ) -> Result<FetchedBlob, AttachmentDownloadFailure> {
-    fetch_blossom_blob_bounded_classified(
+    fetch_blossom_blob_bounded_classified_with_origins(
         url,
         transport,
         telemetry,
         deadline,
         transport.download_limit,
+        trusted_origins,
     )
     .await
 }
@@ -1466,10 +1865,31 @@ pub(super) async fn fetch_blossom_blob_bounded_classified(
     deadline: tokio::time::Instant,
     max_bytes: u64,
 ) -> Result<FetchedBlob, AttachmentDownloadFailure> {
+    fetch_blossom_blob_bounded_classified_with_origins(
+        url, transport, telemetry, deadline, max_bytes, None,
+    )
+    .await
+}
+
+pub(super) async fn fetch_blossom_blob_bounded_classified_with_origins(
+    url: &str,
+    transport: &BlossomHttpTransport,
+    telemetry: Option<&PerformanceRecorder>,
+    deadline: tokio::time::Instant,
+    max_bytes: u64,
+    trusted_origins: Option<Vec<String>>,
+) -> Result<FetchedBlob, AttachmentDownloadFailure> {
     let current = Url::parse(url)
         .map_err(|_| AppError::InvalidEncryptedMedia("media URL is invalid".into()))?;
     validate_blossom_fetch_url(&current, transport.allow_loopback_http)
         .map_err(|err| AppError::UnsafeMediaFetch(format!("unsafe Blossom URL: {err}")))?;
+    if let Some(origins) = trusted_origins.as_deref()
+        && !storage_sqlite::url_matches_trusted_origins(current.as_str(), origins)
+    {
+        return Err(AttachmentDownloadFailure::Stop(AppError::UnsafeMediaFetch(
+            "attachment URL is outside trusted deployment origins".into(),
+        )));
+    }
     fetch_http_resumable(
         current,
         max_bytes,
@@ -1486,6 +1906,13 @@ pub(super) async fn fetch_blossom_blob_bounded_classified(
                 AppError::BlobStore("redirect Location header is not a valid URL".into())
             })?;
             validate_blossom_redirect_target(current, &next, transport.allow_loopback_http)?;
+            if let Some(origins) = trusted_origins.as_deref()
+                && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+            {
+                return Err(AppError::UnsafeMediaFetch(
+                    "attachment redirect target is outside trusted deployment origins".into(),
+                ));
+            }
             Ok(next)
         },
     )
@@ -1499,21 +1926,26 @@ pub(crate) async fn fetch_profile_image(url: &str, max_bytes: u64) -> Result<Vec
         url,
         max_bytes,
         &UNPOOLED_PROFILE_MEDIA_HTTP,
+        None,
     ))
     .await
 }
 
 /// Fetch an account's profile picture through that account's transport, so
-/// its connections and TLS sessions are never another account's (mdk#3805).
-pub(crate) async fn fetch_profile_image_with_transport(
+/// its connections and TLS sessions are never another account's (mdk#3805),
+/// enforcing that every initial URL and redirect hop stays within
+/// `trusted_origins` when `Some(...)` (mdk#4225, Decision 3A).
+pub(crate) async fn fetch_profile_image_with_transport_and_origins(
     url: &str,
     max_bytes: u64,
     transport: &BlossomHttpTransport,
+    trusted_origins: Option<Vec<String>>,
 ) -> Result<Vec<u8>, AppError> {
     profile_operation_timeout(fetch_profile_image_impl(
         url,
         max_bytes,
-        &transport.inner.clients,
+        &transport.inner.profile_clients,
+        trusted_origins,
     ))
     .await
 }
@@ -1571,8 +2003,16 @@ async fn fetch_profile_image_impl(
     url: &str,
     max_bytes: u64,
     clients: &SharedMediaClients,
+    trusted_origins: Option<Vec<String>>,
 ) -> Result<Vec<u8>, AppError> {
     let current = parse_profile_image_fetch_url(url).map_err(AppError::UnsafeMediaFetch)?;
+    if let Some(origins) = trusted_origins.as_deref()
+        && !storage_sqlite::url_matches_trusted_origins(current.as_str(), origins)
+    {
+        return Err(AppError::UnsafeMediaFetch(
+            "avatar URL is outside trusted deployment origins".into(),
+        ));
+    }
     fetch_http_with_bounded_redirects(
         current,
         max_bytes,
@@ -1581,7 +2021,16 @@ async fn fetch_profile_image_impl(
         None,
         move |url| async move { media_http_client_for_profile(&url, clients).await },
         move |current, location| {
-            parse_profile_image_redirect_url(current, location).map_err(AppError::UnsafeMediaFetch)
+            let next = parse_profile_image_redirect_url(current, location)
+                .map_err(AppError::UnsafeMediaFetch)?;
+            if let Some(origins) = trusted_origins.as_deref()
+                && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+            {
+                return Err(AppError::UnsafeMediaFetch(
+                    "avatar redirect target is outside trusted deployment origins".into(),
+                ));
+            }
+            Ok(next)
         },
     )
     .await
@@ -1662,7 +2111,10 @@ where
     .map(|blob| blob.bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "redirect state, limits, deadline and client factory are separate loop inputs"
+)]
 async fn fetch_http_resumable<C, CFut, R>(
     mut current: Url,
     max_body_bytes: u64,
@@ -2011,7 +2463,7 @@ fn validated_media_domain_pin(
 /// session, so nothing links one caller's fetch to another's (mdk#3805).
 static UNPOOLED_PROFILE_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
     std::sync::LazyLock::new(|| {
-        SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+        SharedMediaClients::new(profile_dns_resolver(), MediaPooling::Unpooled)
     });
 
 /// A client for one profile-image hop out of `clients`, `url`'s host vetted
@@ -2315,8 +2767,10 @@ async fn resolve_pinned_media_host_for_url(
     resolve_media_host_with(url, allow_loopback, &system_dns_resolver()).await
 }
 
-// `media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS.
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS"
+)]
 fn build_shared_media_http_client(
     resolver: VettedMediaResolver,
     read_timeout: Option<Duration>,
@@ -2357,7 +2811,10 @@ fn media_http_builder(
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test client that sets an explicit proxy instead of the process policy"
+)]
 pub(super) fn build_pinned_media_http_client_with_proxy_for_test(
     pin: Option<(String, Vec<SocketAddr>)>,
     proxy_url: &str,
@@ -2664,10 +3121,22 @@ async fn blossom_authorization_header(
         .custom_created_at(NostrTimestamp::from(now))
         .finalize_unsigned(public_key);
     unsigned.ensure_id();
-    let event = signer
-        .sign_event(unsigned)
+    // A host-registered signer answers the public key from its pinned key, so
+    // only the signature can wait on the host or the user. A signer that gave
+    // up on its own (a NIP-46 timeout) or a host adapter that refused the call
+    // counts as unanswered too, so the upload does not ask it again for the
+    // next server.
+    let unanswered = || AppError::ExternalSignerUnanswered(public_key.to_hex());
+    let event = tokio::time::timeout(BLOSSOM_AUTH_SIGN_WAIT, signer.sign_event(unsigned))
         .await
-        .map_err(|err| crate::external_signer_error(err, "Blossom auth"))?;
+        .map_err(|_| unanswered())?
+        .map_err(|err| {
+            if err.to_string().contains(crate::EXTERNAL_SIGNER_UNANSWERED) {
+                unanswered()
+            } else {
+                crate::external_signer_error(err, "Blossom auth")
+            }
+        })?;
     Ok(format!(
         "Nostr {}",
         BASE64_URL_SAFE_NO_PAD.encode(event.as_json())
@@ -2873,13 +3342,13 @@ mod resolver_tests {
         let bob = transport(counting_resolver("1.1.1.1", bob_lookups.clone()));
         let picture = url("https://pictures.example/avatar.png");
         for _ in 0..2 {
-            media_http_client_for_profile(&picture, &alice.inner.clients)
+            media_http_client_for_profile(&picture, &alice.inner.profile_clients)
                 .await
                 .unwrap();
         }
         assert_eq!(alice.pools_built(), 1);
         assert_eq!(bob.pools_built(), 0);
-        media_http_client_for_profile(&picture, &bob.inner.clients)
+        media_http_client_for_profile(&picture, &bob.inner.profile_clients)
             .await
             .unwrap();
         assert_eq!(bob.pools_built(), 1);
@@ -2901,6 +3370,66 @@ mod resolver_tests {
         assert!(matches!(error, AppError::UnsafeMediaFetch(_)), "{error:?}");
         assert_eq!(private_lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(alice_lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Evicting an avatar host's pin between client handout and reqwest
+    /// connection resolution must fall back through the profile DNS resolver,
+    /// never the Blossom DNS resolver (`mdk#4148`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile_client_evicted_pin_fallback_uses_profile_resolver_not_blossom() {
+        let blossom_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let profile_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let profile_calls = profile_lookups.clone();
+        // First lookup passes public-IP vetting so the client is handed out;
+        // fallback lookup returns a private IP so reqwest fails immediately
+        // inside `VettedMediaResolver` without dialing any socket.
+        let profile_resolver: DnsResolver = Arc::new(move |_domain, port| {
+            let call = profile_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ip: IpAddr = if call == 0 {
+                "1.1.1.1".parse().unwrap()
+            } else {
+                "10.0.0.5".parse().unwrap()
+            };
+            Box::pin(async move { Ok(vec![SocketAddr::new(ip, port)]) })
+        });
+        let transport = BlossomHttpTransport::for_test_with_resolvers(
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            counting_resolver("1.1.1.1", blossom_lookups.clone()),
+            profile_resolver,
+        );
+        let picture = url("https://pictures.example/avatar.png");
+        let client = media_http_client_for_profile(&picture, &transport.inner.profile_clients)
+            .await
+            .unwrap();
+        assert_eq!(profile_lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(blossom_lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Evict the avatar pin before the handed-out client resolves the host.
+        transport
+            .inner
+            .profile_clients
+            .pins
+            .lock()
+            .unwrap()
+            .remove("pictures.example");
+        let err = client
+            .get(picture)
+            .send()
+            .await
+            .expect_err("private fallback address must be rejected before dialing");
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(
+            profile_lookups.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "evicted avatar pin must fall back to the profile resolver"
+        );
+        assert_eq!(
+            blossom_lookups.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "evicted avatar pin must never borrow the Blossom DNS resolver"
+        );
     }
 
     /// The shared clients' resolver dials only vetted addresses (mdk#3805):
@@ -2948,7 +3477,10 @@ mod resolver_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test builds a raw client against a local SOCKS5 proxy"
+    )]
     async fn vetted_media_resolver_sends_vetted_ip_through_socks5_proxy() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;

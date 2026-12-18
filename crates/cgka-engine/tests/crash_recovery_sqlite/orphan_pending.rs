@@ -35,7 +35,7 @@ fn stored_rows(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    let record: Group = serde_json::from_slice(&record).unwrap();
+    let record: Group = storage_sqlite::decode_group_record(&record).unwrap();
     assert_eq!(record.epoch.0, u64::try_from(epoch).unwrap());
     let messages = connection
         .prepare(

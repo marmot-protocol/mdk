@@ -15,11 +15,20 @@
 //! the drop and read the recreated table.
 
 use crate::SqliteResultExt;
-use crate::app::chat_list::{MentionClassifier, rebuild_all_chat_list_rows_tx};
+use crate::app::chat_list::{
+    MentionClassifier, rebuild_all_chat_list_rows_tx, rebuild_existing_chat_list_row_for_group_tx,
+};
 use crate::app::handle::SqliteAppStorage;
-use crate::app::timeline::rebuild_message_timeline_for_group_tx;
+use crate::app::reinit_lineage::{has_any_continuity_tx, resolve_reinit_head_hex_tx};
+use crate::app::timeline::{
+    rebuild_message_timeline_for_group_tx, rebuild_message_timeline_preserving_recovered_tags_tx,
+};
 use cgka_traits::storage::StorageResult;
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeSet;
+
+const REINIT_TIMELINE_CONTINUITY_CACHE: &str = "reinit_timeline_continuity";
+const REINIT_TIMELINE_CONTINUITY_VERSION: i64 = 1;
 
 /// One cache: its tables, the DDL that creates them and the function that
 /// fills them.
@@ -92,7 +101,8 @@ impl SqliteAppStorage {
     /// Bring every cache to its registered version. Call once per account
     /// open, before any reader holds the storage.
     pub fn install_caches(&self, context: &CacheRebuildContext<'_>) -> StorageResult<()> {
-        install(self, CACHES, context)
+        let timeline_rebuilt = install(self, CACHES, context)?;
+        ensure_stitched_reinit_timelines_reprojected(self, timeline_rebuilt, context)
     }
 }
 
@@ -100,7 +110,8 @@ pub(crate) fn install(
     storage: &SqliteAppStorage,
     caches: &[CacheSchema],
     context: &CacheRebuildContext<'_>,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
+    let mut timeline_rebuilt = false;
     for cache in caches {
         storage.with_transaction(|| {
             let conn = storage.lock()?;
@@ -114,6 +125,9 @@ pub(crate) fn install(
                 .storage()?;
             if installed == Some(cache.version) {
                 return Ok(());
+            }
+            if cache.name == TIMELINE.name {
+                timeline_rebuilt = true;
             }
             for table in cache.tables {
                 // Emptied first so the delete triggers clear what the rows
@@ -132,7 +146,70 @@ pub(crate) fn install(
             Ok(())
         })?;
     }
-    Ok(())
+    Ok(timeline_rebuilt)
+}
+
+/// Databases stitched by PR #4170 (including Canary/RC builds from `master`)
+/// can still hold per-hop `message_timeline` projections without cross-hop
+/// edits, reactions, deletes, polls, or previews. This one-shot repair marker
+/// (`reinit_timeline_continuity`) re-projects only stitched lineage heads once on
+/// open without bumping `TIMELINE.version` across unrelated conversations.
+///
+/// The in-place `rebuild_message_timeline_preserving_recovered_tags_tx` pass
+/// recovers intact `message_timeline.tags_json`, `media_json`,
+/// `reply_to_message_id_hex`, and `message_modifier_edges` for damaged
+/// `app_events.tags_json` rows before replacing `message_timeline` rows.
+fn ensure_stitched_reinit_timelines_reprojected(
+    storage: &SqliteAppStorage,
+    timeline_rebuilt: bool,
+    context: &CacheRebuildContext<'_>,
+) -> StorageResult<()> {
+    storage.with_transaction(|| {
+        let conn = storage.lock()?;
+        let installed: Option<i64> = conn
+            .query_row(
+                "SELECT version FROM cache_schema_versions WHERE cache = ?1",
+                [REINIT_TIMELINE_CONTINUITY_CACHE],
+                |row| row.get(0),
+            )
+            .optional()
+            .storage()?;
+        if installed == Some(REINIT_TIMELINE_CONTINUITY_VERSION) {
+            return Ok(());
+        }
+        if !timeline_rebuilt && has_any_continuity_tx(&conn)? {
+            let successors = conn
+                .prepare("SELECT DISTINCT successor_group_id_hex FROM app_group_reinit_continuity")
+                .storage()?
+                .query_map([], |row| row.get::<_, String>(0))
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?;
+            let mut heads = BTreeSet::new();
+            for group_id_hex in successors {
+                heads.insert(resolve_reinit_head_hex_tx(&conn, &group_id_hex)?);
+            }
+            for head_hex in heads {
+                rebuild_message_timeline_preserving_recovered_tags_tx(&conn, &head_hex)?;
+                rebuild_existing_chat_list_row_for_group_tx(
+                    &conn,
+                    context.local_account_id_hex,
+                    &head_hex,
+                    context.mention_classifier,
+                )?;
+            }
+        }
+        conn.execute(
+            "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
+             ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
+            rusqlite::params![
+                REINIT_TIMELINE_CONTINUITY_CACHE,
+                REINIT_TIMELINE_CONTINUITY_VERSION
+            ],
+        )
+        .storage()?;
+        Ok(())
+    })
 }
 
 fn rebuild_timeline(conn: &Connection, _: &CacheRebuildContext<'_>) -> StorageResult<()> {
@@ -143,8 +220,12 @@ fn rebuild_timeline(conn: &Connection, _: &CacheRebuildContext<'_>) -> StorageRe
         .storage()?
         .collect::<Result<Vec<_>, _>>()
         .storage()?;
+    let mut rebuilt_heads = BTreeSet::new();
     for group_id_hex in groups {
-        rebuild_message_timeline_for_group_tx(conn, &group_id_hex)?;
+        let head_hex = resolve_reinit_head_hex_tx(conn, &group_id_hex)?;
+        if rebuilt_heads.insert(head_hex.clone()) {
+            rebuild_message_timeline_for_group_tx(conn, &head_hex)?;
+        }
     }
     Ok(())
 }

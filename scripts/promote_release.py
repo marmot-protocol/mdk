@@ -5,8 +5,8 @@ Used by `.github/workflows/promote-release.yml` and `just promote-rc`.
 Verifies that the named RC (`X.Y.Z-rc.N`) was published atomically from an
 exact `source_sha` reachable from `origin/master`, stamps ONLY release metadata
 onto `source_sha` (enforcing a fail-closed metadata-only diff guard with zero
-code edits and zero test re-runs), publishes all four tracks (`vX.Y.Z`,
-`marmotkit-vX.Y.Z`, `marmotc-vX.Y.Z`, `wn-agent-vX.Y.Z`), records
+code edits and zero test re-runs), publishes all three tracks (`vX.Y.Z`,
+`marmotkit-vX.Y.Z`, `marmotc-vX.Y.Z`), records
 `stable/latest.json` on `rc-meta`, and opens a signed docs/next-dev sync PR
 back to `master`.
 """
@@ -32,33 +32,19 @@ if str(SCRIPTS_DIR) not in sys.path:
 import changelog  # noqa: E402
 import classify_release_impact as impact_classifier  # noqa: E402
 import rc_release  # noqa: E402
+import rust_line_counts  # noqa: E402
 
 STABLE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 VECTOR_PATH_RE = re.compile(r"^crates/cgka-conformance-simulator/vectors/.*\.json$")
 CHANGELOG_PATH_RE = re.compile(r"^(?:.*/)?CHANGELOG\.md$")
 FRAGMENT_PATH_RE = re.compile(r"^(?:.*/)?changelog\.d/[^/]+\.md$")
 RELEASE_DOC_RE = re.compile(r"^docs/(?:release|integration)/\d+\.\d+\.\d+\.md$")
-INSTALL_PIN_READMES = frozenset({
+RELEASE_DOC_INDEX_FILES = frozenset({
     "README.md",
     "release.md",
     "docs/integration/README.md",
-    "integrations/README.md",
-    "integrations/claude/marmot/README.md",
-    "integrations/codex/marmot/README.md",
-    "integrations/goose/marmot/README.md",
-    "integrations/hermes/marmot/README.md",
-    "integrations/openclaw/marmot/README.md",
-    "integrations/opencode/marmot/README.md",
-    "integrations/pi/marmot/README.md",
 })
-INSTALLER_HELP_PIN_FILES = frozenset({
-    "scripts/install-hermes-marmot.sh",
-    "scripts/install-openclaw-marmot.sh",
-})
-INSTALLER_PIN_LINE_RE = re.compile(
-    r"^[+-]  base_url=https://github\.com/marmot-protocol/mdk/releases/download/wn-agent-v\d+\.\d+\.\d+$"
-)
-EXACT_METADATA_PATHS = frozenset({"Cargo.toml", "Cargo.lock"}) | INSTALL_PIN_READMES | INSTALLER_HELP_PIN_FILES
+EXACT_METADATA_PATHS = frozenset({"Cargo.toml", "Cargo.lock"}) | RELEASE_DOC_INDEX_FILES
 
 
 class PromoteError(RuntimeError):
@@ -102,7 +88,7 @@ def is_allowed_metadata_path(rel_path: str) -> bool:
 
 
 def verify_metadata_only_diff(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
-    """Fail closed if any changed path or installer script line falls outside release metadata."""
+    """Fail closed if any changed path falls outside release metadata."""
     diff_range = [base_ref] if head_ref is None else [base_ref, head_ref]
     raw_names = _git(root, "diff", "--no-renames", "--name-only", "-z", *diff_range)
     changed = [p for p in raw_names.split("\0") if p]
@@ -114,20 +100,6 @@ def verify_metadata_only_diff(root: Path, base_ref: str, head_ref: str | None = 
     for rel_path in changed:
         if not is_allowed_metadata_path(rel_path):
             errors.append(f"disallowed non-metadata file modified: {rel_path}")
-            continue
-        if rel_path in INSTALLER_HELP_PIN_FILES:
-            patch = _git(root, "diff", "--unified=0", *diff_range, "--", rel_path)
-            content_changes = [
-                line
-                for line in patch.splitlines()
-                if (line.startswith("+") or line.startswith("-"))
-                and not line.startswith("+++")
-                and not line.startswith("---")
-            ]
-            if not content_changes or any(not INSTALLER_PIN_LINE_RE.fullmatch(line) for line in content_changes):
-                errors.append(
-                    f"{rel_path}: only the pinned release base_url help comment may change during promotion"
-                )
     return errors
 
 
@@ -188,15 +160,16 @@ def stamp_workspace_version(root: Path, new_version: str) -> None:
                 vec_path.write_text(updated, encoding="utf-8")
 
 
-def stamp_install_pins_and_docs(
+def stamp_release_docs(
     root: Path,
     *,
     stable_version: str,
     baseline_version: str,
     report: dict[str, Any],
     delta: dict[str, Any],
+    rust_lines_report: str,
 ) -> None:
-    """Write `docs/release/<v>.md`, `docs/integration/<v>.md`, index links, and installer pins."""
+    """Write `docs/release/<v>.md`, `docs/integration/<v>.md`, and index links."""
     release_doc = root / "docs/release" / f"{stable_version}.md"
     integration_doc = root / "docs/integration" / f"{stable_version}.md"
     release_doc.parent.mkdir(parents=True, exist_ok=True)
@@ -208,7 +181,7 @@ def stamp_install_pins_and_docs(
             delta,
             version=stable_version,
             integration_guide_link=f"../integration/{stable_version}.md",
-        ),
+        ) + "\n" + rust_lines_report + "\n",
         encoding="utf-8",
     )
     prev_guide_link = f"{baseline_version}.md" if (root / "docs/integration" / f"{baseline_version}.md").is_file() else None
@@ -249,25 +222,9 @@ def stamp_install_pins_and_docs(
         )
         readme_path.write_text(updated_readme, encoding="utf-8")
 
-    # Update immutable wn-agent-v<version> base_url pins in release.md, integrations/**/README.md,
-    # and the two verified-download comments in install-{hermes,openclaw}-marmot.sh.
-    pin_re = re.compile(
-        r"(https://github\.com/marmot-protocol/mdk/releases/download/wn-agent-v)\d+\.\d+\.\d+"
-    )
-    for rel in sorted(INSTALL_PIN_READMES | INSTALLER_HELP_PIN_FILES):
-        if rel in {"README.md", "docs/integration/README.md"}:
-            continue
-        path = root / rel
-        if not path.is_file():
-            continue
-        text = path.read_text(encoding="utf-8")
-        updated = pin_re.sub(lambda m: f"{m.group(1)}{stable_version}", text)
-        if updated != text:
-            path.write_text(updated, encoding="utf-8")
-
 
 def verify_rc_evidence(gh: rc_release.GitHub, rc_version: str) -> dict[str, Any]:
-    """Load RC metadata from `rc-meta` and verify all three published immutable RC tracks."""
+    """Load RC metadata from `rc-meta` and verify both published immutable RC tracks."""
     if rc_release.RC_VERSION.fullmatch(rc_version) is None:
         raise PromoteError(f"invalid rc_version {rc_version!r}; expected X.Y.Z-rc.N")
 
@@ -363,6 +320,9 @@ def command_stamp(args: argparse.Namespace) -> int:
         baseline_ref=args.baseline_ref or None,
         target_ref="HEAD",
     )
+    rust_lines_report = rust_line_counts.render_report(
+        root, report["target_sha"], report["baseline_sha"]
+    )
 
     # Fold changelog.d/ fragments before mutating Cargo.toml (changelog.release reads HEAD).
     cl_errors = changelog.release(root, version, day)
@@ -370,12 +330,13 @@ def command_stamp(args: argparse.Namespace) -> int:
         raise PromoteError("changelog fold failed: " + "; ".join(cl_errors))
 
     stamp_workspace_version(root, version)
-    stamp_install_pins_and_docs(
+    stamp_release_docs(
         root,
         stable_version=version,
         baseline_version=report["baseline_version"],
         report=report,
         delta=delta,
+        rust_lines_report=rust_lines_report,
     )
 
     diff_errors = verify_metadata_only_diff(root, "HEAD")
@@ -505,7 +466,7 @@ def command_publish_stable(args: argparse.Namespace) -> int:
             tag,
             f"v{version} - {titles[prefix]}",
             release_sha,
-            expect_prerelease=(prefix == "wn-agent"),
+            expect_prerelease=False,
         )
 
     mdk_tag = f"v{version}"
@@ -524,7 +485,7 @@ def command_publish_stable(args: argparse.Namespace) -> int:
         if existing_mdk_tag_sha is not None and existing_mdk_tag_sha != release_sha:
             raise PromoteError(f"{mdk_tag} tag already exists on {existing_mdk_tag_sha}, expected {release_sha}")
 
-    # Publish all three artifact tracks first, then publish the whole-workspace `v<version>` as Latest.
+    # Publish both artifact tracks first, then publish the whole-workspace `v<version>` as Latest.
     releases: dict[str, dict[str, Any]] = {}
     for prefix, tag in tags.items():
         releases[prefix] = rc_release.publish_release(
@@ -532,7 +493,7 @@ def command_publish_stable(args: argparse.Namespace) -> int:
             staged[prefix],
             tag,
             release_sha,
-            prerelease=(prefix == "wn-agent"),
+            prerelease=False,
             make_latest="false",
         )
 
@@ -698,7 +659,7 @@ def command_open_sync_pr(args: argparse.Namespace) -> int:
     msg = (
         f"Sync release metadata for v{version} and advance to {next_dev}\n\n"
         f"Promoted from verified RC `{args.rc_version}` (`{args.rc_source_sha[:9]}`).\n\n"
-        f"Local-Checks: check_binding_docs --release-version {version}, changelog check, check_agent_install_docs, check_install_example_sha256\n"
+        f"Local-Checks: check_binding_docs --release-version {version}, changelog check, check_install_example_sha256\n"
         f"Local-Review: exempt (automated promotion from verified RC {args.rc_version})\n"
         f"Release-Impact: none\n"
     )
@@ -720,7 +681,7 @@ def command_open_sync_pr(args: argparse.Namespace) -> int:
         "body": (
             f"## Problem\n\n"
             f"`v{version}` was promoted from verified RC `{args.rc_version}` (`{args.rc_source_sha}`). "
-            f"`master` needs the finalized release/integration docs, folded changelogs, updated install pins, "
+            f"`master` needs the finalized release/integration docs, folded changelogs, "
             f"and `{next_dev}` development version.\n\n"
             f"## Fix\n\n"
             f"Automated metadata-only sync from release commit `{release_sha}`.\n"

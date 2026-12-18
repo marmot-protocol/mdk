@@ -1,0 +1,3 @@
+### Fixed
+
+- **`ReInit` stitch races and lineage mismatches (`marmot-app`, `storage-sqlite`)**: Drafts, mutes, pins and the presented chat list now resolve a chat's `ReInit` head inside the storage transaction that reads or writes it, so a stitch that commits between the lookup and the write no longer leaves a draft or mute on the hidden predecessor or names the predecessor in `PinOrderChanged`. Abandoning uploaded media and listing a chat's invite plans now cover every hop of its `ReInit` chain, a draft send retried after a stitch returns its stored acceptance, and discarding a failed send waits on the hop the send was made in (#4181).

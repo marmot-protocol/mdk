@@ -7,10 +7,18 @@
 //!
 //! ```text
 //! {"v":1,"chat":"<MLS group id hex>","from":P,"to":P,"events":[E,...]}
+//! {"v":2,"chat":"<MLS group id hex>","from":P,"to":P,"events":[E,...],"lineage":[R,...]}
 //! P = {"epoch":e,"at":t,"id":"<64 hex>"}
 //! E = {"event":<inner app event>,"epoch":e,"retention":s?,"grant":b?,"keys":[K,...]?}
 //! K = {"ciphertext_sha256":"<64 hex>","key":"<64 hex>"}
+//! R = {"predecessor":"<MLS group id hex>","successor":"<MLS group id hex>","old_epoch":e,"ciphersuite":n}
 //! ```
+//!
+//! A `v: 2` bundle holds the history of a group an MLS `ReInit` replaced
+//! (mdk#3976). Its `lineage` is the `ReInit`s, oldest first, that lead from
+//! `chat` to the chat the bundle is delivered for, so a device that joined
+//! only the newest group imports it into the same conversation. Every other
+//! bundle is `v: 1` and has no `lineage`.
 //!
 //! `from` and `to` are the ends of the stretch the sender vouches for, both
 //! included, in chat order (epoch, `created_at`, id). `retention` appears when
@@ -48,6 +56,10 @@ pub(crate) const HISTORY_BUNDLE_MAX_PLAINTEXT: usize = 8 * 1024 * 1024;
 /// The AEAD's associated data.
 pub(crate) const HISTORY_BUNDLE_AAD: &[u8] = b"marmot history bundle v1";
 const HISTORY_BUNDLE_VERSION: u64 = 1;
+/// A bundle of a `ReInit` predecessor's history, which carries `lineage`.
+const HISTORY_BUNDLE_LINEAGE_VERSION: u64 = 2;
+/// The most `ReInit`s one bundle's lineage crosses.
+pub(crate) const MAX_REINIT_LINKS: usize = 64;
 /// The largest integer a bundle carries, as in spec A's messages.
 pub(crate) const MAX_INTEGER: u64 = 9_007_199_254_740_991;
 /// The longest MLS group id a bundle names, as for small state.
@@ -73,6 +85,90 @@ pub(crate) struct HistoryBundle {
     pub(crate) from: ChatPosition,
     pub(crate) to: ChatPosition,
     pub(crate) events: Vec<BundledEvent>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub(crate) lineage: Option<Vec<ReInitLink>>,
+}
+
+/// One MLS `ReInit` of a chat: the group it replaced, the group that
+/// replaced it, the replaced group's last epoch and the new ciphersuite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReInitLink {
+    pub(crate) predecessor: String,
+    pub(crate) successor: String,
+    pub(crate) old_epoch: u64,
+    pub(crate) ciphersuite: u16,
+}
+
+impl From<storage_sqlite::AppReInitContinuityEdge> for ReInitLink {
+    fn from(edge: storage_sqlite::AppReInitContinuityEdge) -> Self {
+        Self {
+            predecessor: edge.predecessor_group_id_hex,
+            successor: edge.successor_group_id_hex,
+            old_epoch: edge.old_group_epoch,
+            ciphersuite: edge.new_ciphersuite,
+        }
+    }
+}
+
+impl ReInitLink {
+    fn is_well_formed(&self) -> bool {
+        is_chat_hex(&self.predecessor)
+            && is_chat_hex(&self.successor)
+            && self.predecessor != self.successor
+            && self.old_epoch <= MAX_INTEGER
+    }
+}
+
+/// Whether `links` lead from the group `from` to the group `to` one `ReInit`
+/// at a time, oldest first, at most [`MAX_REINIT_LINKS`] of them and no group
+/// twice. No links lead from a group to itself.
+pub(crate) fn links_lead(from: &str, links: &[ReInitLink], to: &str) -> bool {
+    if links.len() > MAX_REINIT_LINKS {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::from([from]);
+    let mut at = from;
+    for link in links {
+        if !link.is_well_formed() || link.predecessor != at || !seen.insert(&link.successor) {
+            return false;
+        }
+        at = &link.successor;
+    }
+    at == to
+}
+
+/// Whether `links` are well-formed chains of `ReInit`s: none empty, no group
+/// replaced twice or replacing two, and no cycle.
+pub(crate) fn links_form_chains(links: &[ReInitLink]) -> bool {
+    let mut successors = std::collections::BTreeMap::new();
+    let mut replaced = std::collections::BTreeSet::new();
+    for link in links {
+        if !link.is_well_formed()
+            || successors
+                .insert(link.predecessor.as_str(), link.successor.as_str())
+                .is_some()
+            || !replaced.insert(link.successor.as_str())
+        {
+            return false;
+        }
+    }
+    // Every group replaces and is replaced at most once, so each link lies
+    // on one path or one cycle; walking from the paths' first groups reaches
+    // every link only when there is no cycle.
+    let mut reached = 0;
+    for first in successors.keys().filter(|group| !replaced.contains(*group)) {
+        let mut at = *first;
+        while let Some(next) = successors.get(at) {
+            reached += 1;
+            at = next;
+        }
+    }
+    reached == links.len()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,25 +236,42 @@ where
 }
 
 impl HistoryBundle {
-    pub(crate) fn new(chat: &[u8], from: ChatPosition, to: ChatPosition) -> Self {
+    /// A bundle of `chat`'s history, delivered for the chat `lineage` leads
+    /// to; empty when that is `chat` itself.
+    pub(crate) fn new(
+        chat: &[u8],
+        lineage: &[ReInitLink],
+        from: ChatPosition,
+        to: ChatPosition,
+    ) -> Self {
         Self {
-            v: HISTORY_BUNDLE_VERSION,
+            v: if lineage.is_empty() {
+                HISTORY_BUNDLE_VERSION
+            } else {
+                HISTORY_BUNDLE_LINEAGE_VERSION
+            },
             chat: hex::encode(chat),
             from,
             to,
             events: Vec::new(),
+            lineage: (!lineage.is_empty()).then(|| lineage.to_vec()),
         }
     }
 
     /// The most bytes this bundle's encoding can take before any event is
     /// added, whatever its ends turn out to be.
-    pub(crate) fn header_bound(chat: &[u8]) -> usize {
+    pub(crate) fn header_bound(chat: &[u8], lineage: &[ReInitLink]) -> usize {
         let widest = ChatPosition {
             epoch: MAX_INTEGER,
             at: MAX_INTEGER,
             id: "0".repeat(64),
         };
-        encoded_len(&Self::new(chat, widest.clone(), widest))
+        encoded_len(&Self::new(chat, lineage, widest.clone(), widest))
+    }
+
+    /// The `ReInit`s from this bundle's chat to the chat it is delivered for.
+    pub(crate) fn lineage(&self) -> &[ReInitLink] {
+        self.lineage.as_deref().unwrap_or_default()
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>, AppError> {
@@ -166,7 +279,8 @@ impl HistoryBundle {
     }
 
     /// Decode a bundle, refusing it whole when anything in it breaks the
-    /// format, its version is not 1, or its `from` is after its `to`. An event
+    /// format, its version is not 1 without `lineage` or 2 with a `lineage`
+    /// leading on from its chat, or its `from` is after its `to`. An event
     /// that keeps the format can still be dropped on its own by
     /// [`BundledEvent::in_stretch`].
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, AppError> {
@@ -175,10 +289,19 @@ impl HistoryBundle {
         }
         let bundle: Self =
             serde_json::from_slice(bytes).map_err(|_| bundle_error("history_bundle_encoding"))?;
-        if bundle.v != HISTORY_BUNDLE_VERSION {
+        let version_holds = match bundle.lineage.as_deref() {
+            None => bundle.v == HISTORY_BUNDLE_VERSION,
+            Some(links) => bundle.v == HISTORY_BUNDLE_LINEAGE_VERSION && !links.is_empty(),
+        };
+        if !version_holds {
             return Err(bundle_error("history_bundle_version"));
         }
+        let delivered_for = bundle
+            .lineage()
+            .last()
+            .map_or(bundle.chat.as_str(), |link| link.successor.as_str());
         if !is_chat_hex(&bundle.chat)
+            || !links_lead(&bundle.chat, bundle.lineage(), delivered_for)
             || !bundle.from.is_well_formed()
             || !bundle.to.is_well_formed()
             || !bundle.events.iter().all(BundledEvent::is_well_formed)
@@ -189,11 +312,6 @@ impl HistoryBundle {
             return Err(bundle_error("history_bundle_stretch"));
         }
         Ok(bundle)
-    }
-
-    /// Whether this bundle names the chat with MLS group id `group_id`.
-    pub(crate) fn names_chat(&self, group_id: &[u8]) -> bool {
-        self.chat == hex::encode(group_id)
     }
 }
 
@@ -231,19 +349,25 @@ pub(crate) struct HistoryBundleBuilder {
 }
 
 impl HistoryBundleBuilder {
-    /// A bundle for `chat` whose stretch starts at `after`, the previous
-    /// bundle's `to`, or else at the first row it takes.
-    pub(crate) fn new(chat: &[u8], after: Option<ChatPosition>, budget: usize) -> Self {
+    /// A bundle for `chat`, delivered for the chat `lineage` leads to, whose
+    /// stretch starts at `after`, the previous bundle's `to`, or else at the
+    /// first row it takes.
+    pub(crate) fn new(
+        chat: &[u8],
+        lineage: &[ReInitLink],
+        after: Option<ChatPosition>,
+        budget: usize,
+    ) -> Self {
         let start = after.clone().unwrap_or(ChatPosition {
             epoch: 0,
             at: 0,
             id: String::new(),
         });
         Self {
-            bundle: HistoryBundle::new(chat, start.clone(), start),
+            bundle: HistoryBundle::new(chat, lineage, start.clone(), start),
             started: after.is_some(),
             taken: false,
-            capacity: budget.saturating_sub(HistoryBundle::header_bound(chat)),
+            capacity: budget.saturating_sub(HistoryBundle::header_bound(chat, lineage)),
             used: 0,
             oversized: false,
         }

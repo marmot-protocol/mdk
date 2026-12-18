@@ -7,6 +7,7 @@ use super::rows::{REPLAY_SNAPSHOT_VERSION, ReplaySnapshot};
 use crate::base::connection::CachedSql;
 use crate::protocol::openmls_storage::mls_group_key;
 use crate::protocol::storage::messages::ordered_messages_on_connection;
+use crate::protocol::storage::record_codec::decode_group;
 #[cfg(feature = "test-conformance-replay")]
 use crate::serialize;
 use crate::{
@@ -123,6 +124,19 @@ fn create_on_connection(
 ) -> StorageResult<()> {
     let snapshot = capture_snapshot(conn, group_id, scope)?;
     let snapshot_blob = snapshot_format::encode(&snapshot)?;
+    let unchanged = conn
+        .query_row_cached(
+            "SELECT snapshot FROM cgka_group_snapshots
+             WHERE group_id = ?1 AND name = ?2",
+            params![group_id.as_slice(), name],
+            |row| Ok(row.get_ref(0)?.as_blob()? == snapshot_blob.as_slice()),
+        )
+        .optional()
+        .storage()?
+        .unwrap_or(false);
+    if unchanged {
+        return Ok(());
+    }
     conn.execute_cached(
         "INSERT OR REPLACE INTO cgka_group_snapshots (group_id, name, snapshot)
              VALUES (?1, ?2, ?3)",
@@ -142,7 +156,7 @@ fn capture_snapshot(
         .query_row_cached(
             "SELECT record FROM cgka_groups WHERE id = ?1",
             params![group_id.as_slice()],
-            |row| Ok(deserialize(row.get_ref(0)?.as_blob()?)),
+            |row| Ok(decode_group(row.get_ref(0)?.as_blob()?)),
         )
         .optional()
         .storage()?
@@ -184,7 +198,7 @@ pub(super) fn capture_group_state(
         .ok_or(StorageError::NotFound)?;
 
     Ok(GroupStateCheckpoint {
-        group: deserialize(&group_blob)?,
+        group: decode_group(&group_blob)?,
         validated_tree_marker: validated_tree_marker(conn, group_id)?,
         openmls_values: openmls_values(conn, &mls_group_key)?,
     })
