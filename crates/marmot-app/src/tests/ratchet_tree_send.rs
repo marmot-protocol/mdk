@@ -24,7 +24,6 @@ use cgka_traits::ratchet_tree_reference::{
 use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::{
     EngineError, InboxSealer as _, MemberId, RatchetTreeCustodyStorage as _, StorageProvider as _,
-    Timestamp,
 };
 use nostr_sdk::prelude::{Event as NostrSdkEvent, FinalizeEvent as _, Keys};
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
@@ -41,8 +40,10 @@ use storage_sqlite::SqliteAccountStorage;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, KIND_MARMOT_WELCOME_RUMOR};
 
+use super::invite_plans::{deliver_new, register_directory_member};
 use super::*;
 use crate::AppBlobEndpoint;
+use crate::client::boxed;
 use crate::messages::AppMessageIntent;
 
 #[expect(
@@ -179,6 +180,10 @@ impl SendBlossomServer {
 
     fn delete_records(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().deletes.clone()
+    }
+
+    fn blob_keys(&self) -> BTreeSet<String> {
+        self.state.lock().unwrap().blobs.keys().cloned().collect()
     }
 
     fn blob_count(&self) -> usize {
@@ -455,15 +460,15 @@ async fn serve_send_blossom(
     }
 }
 
-fn app_with_send_config(
-    dir: &tempfile::TempDir,
-    relay: Arc<ScriptedPushRelayClient>,
-    fetcher: Option<Arc<MemberResolutionDirectoryFetcher>>,
-    media_endpoints: Vec<String>,
-    relay_limits: &[(&str, u64)],
-) -> MarmotApp {
+const RELAY: &str = "wss://relay.example";
+const CAP_TIGHT: &str = "wss://cap-tight.example";
+
+fn send_config(servers: &[&SendBlossomServer], relay_limits: &[(&str, u64)]) -> MarmotAppConfig {
     let deployment = MarmotDeployment {
-        new_group_media_endpoints: media_endpoints,
+        new_group_media_endpoints: servers
+            .iter()
+            .map(|server| server.base_url.clone())
+            .collect(),
         relay_event_limits: relay_limits
             .iter()
             .map(|(url, limit)| RelayEventLimit {
@@ -473,51 +478,59 @@ fn app_with_send_config(
             .collect(),
         ..MarmotDeployment::white_noise()
     };
-    let mut app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        MarmotAppConfig::white_noise()
-            .with_deployment(deployment)
-            .with_dev_settlement_quiescence_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_allow_loopback_relay_endpoints(true),
-    )
-    .with_test_relay_client(relay.clone())
-    .with_ratchet_tree_inline_threshold_for_test(65_536);
-    if let Some(fetcher) = fetcher {
-        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            relay,
-            fetcher,
-            false,
-        );
-    }
-    app
+    MarmotAppConfig::white_noise()
+        .with_deployment(deployment)
+        .with_dev_settlement_quiescence_ms(0)
+        .with_device_groups(true)
+        .with_allow_loopback_blob_endpoints(true)
+        .with_allow_loopback_relay_endpoints(true)
 }
 
-fn register_directory_member(
-    fetcher: &MemberResolutionDirectoryFetcher,
-    account: &AccountSummary,
-    kp: KeyPackage,
-    inbox_relay: &str,
-) {
-    let mut events = fetcher.events.lock().unwrap();
-    events.push(member_resolution_key_package_event(account, kp));
-    events.push(NostrTransportEvent::new_unsigned(
-        account.account_id_hex.clone(),
-        KIND_NIP65_RELAY_LIST,
-        vec![vec!["r".into(), inbox_relay.into()]],
-        String::new(),
-        &cgka_traits::SystemWallClock,
-    ));
-    events.push(NostrTransportEvent::new_unsigned(
-        account.account_id_hex.clone(),
-        KIND_MARMOT_INBOX_RELAY_LIST,
-        vec![vec!["relay".into(), inbox_relay.into()]],
-        String::new(),
-        &cgka_traits::SystemWallClock,
-    ));
+struct SendSetup {
+    dir: tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    fetcher: Arc<MemberResolutionDirectoryFetcher>,
+}
+
+impl SendSetup {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            relay: Arc::new(ScriptedPushRelayClient::default()),
+            fetcher: Arc::new(MemberResolutionDirectoryFetcher::default()),
+        }
+    }
+
+    fn open(&self, servers: &[&SendBlossomServer], limits: &[(&str, u64)]) -> MarmotApp {
+        self.open_with_config(send_config(servers, limits))
+    }
+
+    fn open_with_config(&self, config: MarmotAppConfig) -> MarmotApp {
+        let mut app = MarmotApp::with_relay_and_config(self.dir.path(), RELAY, config)
+            .with_test_relay_client(self.relay.clone())
+            .with_ratchet_tree_inline_threshold_for_test(65_536);
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            Some(Duration::from_secs(120)),
+            self.relay.clone(),
+            self.fetcher.clone(),
+            false,
+        );
+        app
+    }
+}
+
+fn create_accounts(app: &MarmotApp, labels: &[&str]) {
+    let home = app.account_home();
+    for label in labels {
+        home.create_account(label).unwrap();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Leaf {
+    Reference,
+    Inline,
+    InlineWithoutDevices,
 }
 
 struct TestAccountIdentitySigner(Keys);
@@ -542,8 +555,7 @@ fn build_variant_key_package(
     provider: &impl OpenMlsProvider,
     sig_keys: &SignatureKeyPair,
     supported_components: &[u16],
-    with_0xf2e1: bool,
-    with_0x800d: bool,
+    leaf: Leaf,
 ) -> KeyPackage {
     let account_bytes = hex::decode(account_id_hex).unwrap();
     let proof = account_identity_proof_component(
@@ -561,7 +573,7 @@ fn build_variant_key_package(
     advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
     advertised.insert(APP_COMPONENTS_COMPONENT_ID);
     advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-    if with_0x800d {
+    if !matches!(leaf, Leaf::InlineWithoutDevices) {
         advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
     } else {
         advertised.remove(&ACCOUNT_DEVICES_COMPONENT_ID);
@@ -585,7 +597,7 @@ fn build_variant_key_package(
         ExtensionType::AppDataDictionary,
         ExtensionType::Unknown(0xF2D1),
     ];
-    if with_0xf2e1 {
+    if matches!(leaf, Leaf::Reference) {
         supported_ext.push(ExtensionType::Unknown(
             RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
         ));
@@ -624,8 +636,6 @@ fn build_variant_key_package(
 fn generate_synthetic_member(
     label: &str,
     supported_components: &[u16],
-    with_0xf2e1: bool,
-    with_0x800d: bool,
 ) -> (AccountSummary, KeyPackage) {
     let keys = Keys::generate();
     let acct_hex = keys.public_key().to_hex();
@@ -637,8 +647,7 @@ fn generate_synthetic_member(
         &provider,
         &sig_keys,
         supported_components,
-        with_0xf2e1,
-        with_0x800d,
+        Leaf::Reference,
     );
     let summary = AccountSummary {
         label: label.to_owned(),
@@ -651,175 +660,236 @@ fn generate_synthetic_member(
     (summary, kp)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test fixture helper parameterizes client, relay, fetcher, capability flags, and inbox relay"
-)]
-async fn create_account_kp_variant(
-    app: &MarmotApp,
-    label: &str,
-    client: &mut AppClient,
-    relay: &ScriptedPushRelayClient,
-    fetcher: &MemberResolutionDirectoryFetcher,
-    with_0xf2e1: bool,
-    with_0x800d: bool,
-    inbox_relay: &str,
-) -> (AccountSummary, KeyPackage) {
-    let account = app.account_home().account(label).unwrap();
-    remember_test_member_inbox(app, &account.account_id_hex, inbox_relay);
-    let supported_components = app.supported_app_component_ids();
-    if with_0xf2e1 && with_0x800d {
-        let default_kp = client.publish_key_package().await.unwrap();
-        // Classical pin: these tests size Welcomes against the inline and
-        // reference thresholds with `0x0001` leaves, so the directory offers
-        // only the primary (`0x0001`) KeyPackage and groups found on it. The
-        // shipped default also publishes a `0x0020` one (#3973).
-        let primary_slot = client
-            .key_package_maintenance_status()
-            .unwrap()
-            .expect("a KeyPackage lifecycle")
-            .stable_slot_id;
-        let published = relay.published_events.lock().unwrap().clone();
-        let kp_event = published
-            .iter()
-            .rev()
-            .find(|ev| {
-                ev.pubkey == account.account_id_hex
-                    && ev.kind == KIND_MARMOT_KEY_PACKAGE
-                    && ev.tags.iter().any(|tag| {
-                        tag.first().is_some_and(|name| name == "d")
-                            && tag.get(1) == Some(&primary_slot)
+impl SendSetup {
+    fn invitee<'a>(
+        &'a self,
+        app: &'a MarmotApp,
+        label: &'a str,
+        leaf: Leaf,
+        inbox: &'a str,
+    ) -> impl Future<Output = (AppClient, AccountSummary)> + 'a {
+        boxed(move || async move {
+            let mut client = boxed(|| app.client(label)).await.unwrap();
+            let account = self.register(&mut client, leaf, inbox).await;
+            (client, account)
+        })
+    }
+
+    fn register<'a>(
+        &'a self,
+        client: &'a mut AppClient,
+        leaf: Leaf,
+        inbox_relay: &'a str,
+    ) -> impl Future<Output = AccountSummary> + 'a {
+        boxed(move || async move {
+            let account = client
+                .app
+                .account_home()
+                .account(&client.state.label)
+                .unwrap();
+            remember_test_member_inbox(&client.app, &account.account_id_hex, inbox_relay);
+            if matches!(leaf, Leaf::Reference) {
+                boxed(|| client.publish_key_package()).await.unwrap();
+                // Classical pin: these tests size Welcomes against the inline and
+                // reference thresholds with `0x0001` leaves, so the directory offers
+                // only the primary (`0x0001`) KeyPackage and groups found on it. The
+                // shipped default also publishes a `0x0020` one (#3973).
+                let primary_slot = client
+                    .key_package_maintenance_status()
+                    .unwrap()
+                    .expect("a KeyPackage lifecycle")
+                    .stable_slot_id;
+                let published = self.relay.published_events.lock().unwrap();
+                let kp_event = published
+                    .iter()
+                    .rev()
+                    .find(|ev| {
+                        ev.pubkey == account.account_id_hex
+                            && ev.kind == KIND_MARMOT_KEY_PACKAGE
+                            && ev.tags.iter().any(|tag| {
+                                tag.first().is_some_and(|name| name == "d")
+                                    && tag.get(1) == Some(&primary_slot)
+                            })
                     })
-            })
-            .cloned()
-            .expect("published primary KeyPackage event on relay");
-        let nip65_event = published
-            .iter()
-            .rev()
-            .find(|ev| ev.pubkey == account.account_id_hex && ev.kind == KIND_NIP65_RELAY_LIST)
-            .cloned();
-        let inbox_event = published
-            .iter()
-            .rev()
-            .find(|ev| {
-                ev.pubkey == account.account_id_hex && ev.kind == KIND_MARMOT_INBOX_RELAY_LIST
-            })
-            .cloned();
-        let mut events = fetcher.events.lock().unwrap();
-        events.push(kp_event);
-        events.push(nip65_event.unwrap_or_else(|| {
-            NostrTransportEvent::new_unsigned(
-                account.account_id_hex.clone(),
-                KIND_NIP65_RELAY_LIST,
-                vec![vec!["r".into(), inbox_relay.into()]],
-                String::new(),
-                &cgka_traits::SystemWallClock,
-            )
-        }));
-        events.push(inbox_event.unwrap_or_else(|| {
-            NostrTransportEvent::new_unsigned(
-                account.account_id_hex.clone(),
-                KIND_MARMOT_INBOX_RELAY_LIST,
-                vec![vec!["relay".into(), inbox_relay.into()]],
-                String::new(),
-                &cgka_traits::SystemWallClock,
-            )
-        }));
-        (account, default_kp)
-    } else {
-        let crypto = new_crypto();
-        let storage = app.account_storage(label).unwrap();
-        let self_id = client.runtime.self_id().clone();
-        let signer_row = storage.account_device_signer(&self_id).unwrap().unwrap();
-        let signer = SignatureKeyPair::read(
-            storage.mls_storage(),
-            &signer_row.mls_signature_public_key,
-            DEFAULT_CIPHERSUITE.signature_algorithm(),
-        )
-        .unwrap();
-        let provider =
-            EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-        let keys = app.account_home().load_signing_keys(label).unwrap();
-        let kp = build_variant_key_package(
-            &keys,
-            &account.account_id_hex,
-            &provider,
-            &signer,
-            &supported_components,
-            with_0xf2e1,
-            with_0x800d,
-        );
-        register_directory_member(fetcher, &account, kp.clone(), inbox_relay);
-        (account, kp)
-    }
-}
-
-async fn deliver_to_client(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
-    let events = relay.published_events.lock().unwrap().clone();
-    let account = client
-        .app
-        .account_home()
-        .account(&client.state.label)
-        .unwrap();
-    for event in &events {
-        let plane = match event.kind {
-            1059 if event.tags.iter().any(|tag| {
-                tag.first().is_some_and(|v| v == "p") && tag.get(1) == Some(&account.account_id_hex)
-            }) =>
-            {
-                cgka_traits::TransportDeliveryPlane::AccountInbox
+                    .cloned()
+                    .expect("published primary KeyPackage event on relay");
+                let nip65_event = published
+                    .iter()
+                    .rev()
+                    .find(|ev| {
+                        ev.pubkey == account.account_id_hex && ev.kind == KIND_NIP65_RELAY_LIST
+                    })
+                    .cloned();
+                let inbox_event = published
+                    .iter()
+                    .rev()
+                    .find(|ev| {
+                        ev.pubkey == account.account_id_hex
+                            && ev.kind == KIND_MARMOT_INBOX_RELAY_LIST
+                    })
+                    .cloned();
+                drop(published);
+                let mut events = self.fetcher.events.lock().unwrap();
+                events.push(kp_event);
+                events.push(nip65_event.unwrap_or_else(|| {
+                    NostrTransportEvent::new_unsigned(
+                        account.account_id_hex.clone(),
+                        KIND_NIP65_RELAY_LIST,
+                        vec![vec!["r".into(), inbox_relay.into()]],
+                        String::new(),
+                        &cgka_traits::SystemWallClock,
+                    )
+                }));
+                events.push(inbox_event.unwrap_or_else(|| {
+                    NostrTransportEvent::new_unsigned(
+                        account.account_id_hex.clone(),
+                        KIND_MARMOT_INBOX_RELAY_LIST,
+                        vec![vec!["relay".into(), inbox_relay.into()]],
+                        String::new(),
+                        &cgka_traits::SystemWallClock,
+                    )
+                }));
+            } else {
+                let app = &client.app;
+                let label = &client.state.label;
+                let crypto = new_crypto();
+                let storage = app.account_storage(label).unwrap();
+                let signer_row = storage
+                    .account_device_signer(&client.runtime.self_id())
+                    .unwrap()
+                    .unwrap();
+                let signer = SignatureKeyPair::read(
+                    storage.mls_storage(),
+                    &signer_row.mls_signature_public_key,
+                    DEFAULT_CIPHERSUITE.signature_algorithm(),
+                )
+                .unwrap();
+                let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+                    &crypto,
+                    storage.mls_storage(),
+                );
+                let keys = app.account_home().load_signing_keys(label).unwrap();
+                let kp = build_variant_key_package(
+                    &keys,
+                    &account.account_id_hex,
+                    &provider,
+                    &signer,
+                    &app.supported_app_component_ids(),
+                    leaf,
+                );
+                register_directory_member(&self.fetcher, &account, kp, inbox_relay);
             }
-            KIND_MARMOT_GROUP_MESSAGE => cgka_traits::TransportDeliveryPlane::Group,
-            _ => continue,
-        };
-        client
-            .ingest_received_delivery(cgka_traits::TransportDelivery {
-                account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                group_id_hint: None,
-                message: event.to_transport_message().unwrap(),
-                received_at: Timestamp(unix_now_seconds()),
-                source: cgka_traits::TransportDeliverySource {
-                    transport: cgka_traits::transport::TransportSource("nostr".into()),
-                    plane,
-                    endpoint: None,
-                    subscription_id: None,
-                    wire: None,
-                },
-            })
-            .await
-            .unwrap();
+            account
+        })
     }
-    let _ = client.sync().await;
 }
 
-async fn setup_large_capable_group(
-    alice: &mut AppClient,
-    fetcher: &MemberResolutionDirectoryFetcher,
-    extra_leaves: usize,
-) -> GroupId {
-    let supported_components = alice.app.supported_app_component_ids();
-    let mut filler_accounts = Vec::with_capacity(extra_leaves);
-    for i in 0..extra_leaves {
-        let (acct, kp) =
-            generate_synthetic_member(&format!("filler-{i}"), &supported_components, true, true);
-        register_directory_member(fetcher, &acct, kp, "wss://relay.example");
-        remember_test_member_inbox(&alice.app, &acct.account_id_hex, "wss://relay.example");
-        filler_accounts.push(acct.account_id_hex);
-    }
-    let refs: Vec<&str> = filler_accounts.iter().map(String::as_str).collect();
-    alice
-        .create_group("large capable group", &refs)
-        .await
+fn deliver_to_client<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl Future<Output = ()> + 'a {
+    boxed(move || async move {
+        let mut cursor = 0;
+        boxed(|| deliver_new(client, relay, &mut cursor)).await;
+        let _ = boxed(|| client.sync()).await;
+    })
+}
+
+fn published_commits(relay: &ScriptedPushRelayClient) -> usize {
+    relay
+        .published_events
+        .lock()
         .unwrap()
-        .operation
-        .expect("large group created")
+        .iter()
+        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
+        .count()
+}
+
+fn largest_welcome(relay: &ScriptedPushRelayClient, recipient: &AccountSummary) -> Option<usize> {
+    relay
+        .published_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e.kind == 1059
+                && e.tags.iter().any(|t| {
+                    t.first().is_some_and(|k| k == "p")
+                        && t.get(1) == Some(&recipient.account_id_hex)
+                })
+        })
+        .map(|e| serde_json::to_vec(e).unwrap().len())
+        .max()
+}
+
+fn add_fillers(
+    members: &mut Vec<String>,
+    app: &MarmotApp,
+    fetcher: &MemberResolutionDirectoryFetcher,
+    prefix: &str,
+    count: usize,
+    inbox: &str,
+) {
+    let supported_components = app.supported_app_component_ids();
+    members.reserve(count);
+    for i in 0..count {
+        let (acct, kp) = generate_synthetic_member(&format!("{prefix}-{i}"), &supported_components);
+        register_directory_member(fetcher, &acct, kp, inbox);
+        remember_test_member_inbox(app, &acct.account_id_hex, inbox);
+        members.push(acct.account_id_hex);
+    }
+}
+
+fn setup_large_capable_group<'a>(
+    alice: &'a mut AppClient,
+    fetcher: &'a MemberResolutionDirectoryFetcher,
+    extra_leaves: usize,
+) -> impl Future<Output = GroupId> + 'a {
+    boxed(move || async move {
+        let mut filler_accounts = Vec::new();
+        add_fillers(
+            &mut filler_accounts,
+            &alice.app,
+            fetcher,
+            "filler",
+            extra_leaves,
+            RELAY,
+        );
+        let refs: Vec<&str> = filler_accounts.iter().map(String::as_str).collect();
+        boxed(|| alice.create_group("large capable group", &refs))
+            .await
+            .unwrap()
+            .operation
+            .expect("large group created")
+    })
+}
+
+fn founding_blob(
+    alice: &AppClient,
+    group: &GroupId,
+) -> cgka_traits::ratchet_tree_reference::OutboundRatchetTreeBlob {
+    alice
+        .runtime
+        .list_outbound_ratchet_tree_blobs(Some(group), None)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("released blob exists")
+}
+
+fn probe_custody_immediately(alice: &mut AppClient, retention_secs: u64) {
+    alice
+        .runtime
+        .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
+            retention_secs,
+            repair_check_interval_secs: 0,
+        });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
+    let relay = &setup.relay;
     let blossom_group_a = SendBlossomServer::start();
     let blossom_group_b = SendBlossomServer::start();
     let blossom_group_c = SendBlossomServer::start();
@@ -829,59 +899,16 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
 
     // The group's servers are deployment servers too, so Carol's device may
     // fetch her invite's tree from them.
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![
-            blossom_inviter.base_url.clone(),
-            blossom_group_a.base_url.clone(),
-            blossom_group_b.base_url.clone(),
-        ],
-        &[],
-    );
+    let app = setup.open(&[&blossom_inviter, &blossom_group_a, &blossom_group_b], &[]);
     let home = app.account_home();
     home.create_account("alice").unwrap();
     home.create_account("bob").unwrap();
     home.create_account("carol").unwrap();
     home.create_account("dave").unwrap();
 
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut carol = app.client("carol").await.unwrap();
-    let (carol_acc, _) = create_account_kp_variant(
-        &app,
-        "carol",
-        &mut carol,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut dave = app.client("dave").await.unwrap();
-    let (dave_acc, _) = create_account_kp_variant(
-        &app,
-        "dave",
-        &mut dave,
-        &relay,
-        &fetcher,
-        false,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    let (mut bob, bob_acc) = setup.invitee(&app, "bob", Leaf::Reference, RELAY).await;
+    let (mut carol, carol_acc) = setup.invitee(&app, "carol", Leaf::Reference, RELAY).await;
+    let (mut dave, dave_acc) = setup.invitee(&app, "dave", Leaf::Inline, RELAY).await;
 
     let mut alice = app.client("alice").await.unwrap();
 
@@ -901,7 +928,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     );
     let small_group = small_res.operation.unwrap();
     assert_eq!(blossom_inviter.put_count(), 0);
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to_client(&mut bob, &setup.relay).await;
     assert!(
         bob.state_group_record(&small_group).is_some(),
         "bob must join small_group (published={}, pending={:?})",
@@ -912,7 +939,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     // 2. Large group (> 64 KiB sealed inline Welcome): uses external reference (R7),
     // prefers group `default_blob_endpoints` over `new_group_media_endpoints`, caps at 2 endpoints,
     // rejects `.bin` in canonical locator, uses NIP-44 un-capped padding, fresh distinct ephemeral pubkeys.
-    let large_group = setup_large_capable_group(&mut alice, &fetcher, 57).await;
+    let large_group = setup_large_capable_group(&mut alice, &setup.fetcher, 57).await;
     alice
         .replace_encrypted_media_blob_endpoints(
             &large_group,
@@ -1072,7 +1099,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         found_carol_ref,
         "expected kind 442 external Welcome with ratchet_tree reference for Carol"
     );
-    deliver_to_client(&mut carol, &relay).await;
+    deliver_to_client(&mut carol, &setup.relay).await;
     assert_eq!(
         carol.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -1096,7 +1123,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         puts_before_dave,
         "legacy invitee must use inline Welcome without Blossom PUT"
     );
-    deliver_to_client(&mut dave, &relay).await;
+    deliver_to_client(&mut dave, &setup.relay).await;
     assert!(dave.state_group_record(&large_group).is_some());
 }
 
@@ -1108,77 +1135,27 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inline_threshold() {
     const TIGHT_INBOX: &str = "wss://tight-inbox.example";
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[(TIGHT_INBOX, 28_000)],
-    )
-    .with_ratchet_tree_inline_threshold_for_test(
-        cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES,
-    );
-    let home = app.account_home();
-    for name in ["alice", "bob", "carol", "dave", "erin"] {
-        home.create_account(name).unwrap();
-    }
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        TIGHT_INBOX,
-    )
-    .await;
-    let mut carol = app.client("carol").await.unwrap();
-    let (carol_acc, _) = create_account_kp_variant(
-        &app,
-        "carol",
-        &mut carol,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut dave = app.client("dave").await.unwrap();
-    let (dave_acc, _) = create_account_kp_variant(
-        &app,
-        "dave",
-        &mut dave,
-        &relay,
-        &fetcher,
-        false,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut erin = app.client("erin").await.unwrap();
-    let (erin_acc, _) = create_account_kp_variant(
-        &app,
-        "erin",
-        &mut erin,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        TIGHT_INBOX,
-    )
-    .await;
+    let app = setup
+        .open(&[&blossom], &[(TIGHT_INBOX, 28_000)])
+        .with_ratchet_tree_inline_threshold_for_test(
+            cgka_traits::ratchet_tree_reference::RATCHET_TREE_INLINE_THRESHOLD_BYTES,
+        );
+    create_accounts(&app, &["alice", "bob", "carol", "dave", "erin"]);
+    let (mut bob, bob_acc) = setup
+        .invitee(&app, "bob", Leaf::Reference, TIGHT_INBOX)
+        .await;
+    let (mut carol, carol_acc) = setup.invitee(&app, "carol", Leaf::Reference, RELAY).await;
+    let (mut dave, dave_acc) = setup.invitee(&app, "dave", Leaf::Inline, RELAY).await;
+    let (mut erin, erin_acc) = setup
+        .invitee(&app, "erin", Leaf::Reference, TIGHT_INBOX)
+        .await;
     let mut alice = app.client("alice").await.unwrap();
 
     // Known limit: Bob's inline Welcome into a 3-member group (about 33 KB)
     // passes his 28,000-byte inbox; the referenced one fits.
-    let small = setup_large_capable_group(&mut alice, &fetcher, 2).await;
+    let small = setup_large_capable_group(&mut alice, &setup.fetcher, 2).await;
     let puts_before_bob = blossom.put_count();
     alice
         .invite_members_with_plan(
@@ -1190,13 +1167,13 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
         .await
         .expect("an invite over a known inbox limit goes by reference");
     assert_eq!(blossom.put_count(), puts_before_bob + 1);
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to_client(&mut bob, &setup.relay).await;
     assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     assert!(bob.state_group_record(&small).is_some());
 
     // Unknown limit: Carol's inline Welcome into a 101-member group (about
     // 150 KB) passes the 128 KiB floor, far under the 1 MiB threshold.
-    let large = setup_large_capable_group(&mut alice, &fetcher, 100).await;
+    let large = setup_large_capable_group(&mut alice, &setup.fetcher, 100).await;
     let puts_before_carol = blossom.put_count();
     alice
         .invite_members_with_plan(
@@ -1208,7 +1185,7 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
         .await
         .expect("an invite over the unknown-relay floor goes by reference");
     assert_eq!(blossom.put_count(), puts_before_carol + 1);
-    deliver_to_client(&mut carol, &relay).await;
+    deliver_to_client(&mut carol, &setup.relay).await;
     assert_eq!(
         carol.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -1217,7 +1194,7 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
 
     // Known limit on a durable plan: invited beside legacy Dave, Erin's
     // batch keeps its reference when it runs, and Dave's stays inline.
-    let mixed = setup_large_capable_group(&mut alice, &fetcher, 2).await;
+    let mixed = setup_large_capable_group(&mut alice, &setup.fetcher, 2).await;
     let puts_before_mixed = blossom.put_count();
     alice
         .invite_members_with_plan(
@@ -1232,9 +1209,9 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
         .await
         .expect("a mixed invite over a known inbox limit runs its reference batch");
     assert_eq!(blossom.put_count(), puts_before_mixed + 1);
-    deliver_to_client(&mut dave, &relay).await;
+    deliver_to_client(&mut dave, &setup.relay).await;
     assert!(dave.state_group_record(&mixed).is_some());
-    deliver_to_client(&mut erin, &relay).await;
+    deliver_to_client(&mut erin, &setup.relay).await;
     assert_eq!(erin.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     assert!(erin.state_group_record(&mixed).is_some());
 }
@@ -1242,42 +1219,15 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
     // 1. Default 2 MiB relay limits: Blossom upload failure rolls back external Commit and falls back to inline.
-    let dir1 = tempfile::tempdir().unwrap();
-    let relay1 = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher1 = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup1 = SendSetup::new();
     let blossom1 = SendBlossomServer::start();
-    let app1 = app_with_send_config(
-        &dir1,
-        relay1.clone(),
-        Some(fetcher1.clone()),
-        vec![blossom1.base_url.clone()],
-        &[],
-    );
-    let home1 = app1.account_home();
-    home1.create_account("alice").unwrap();
-    home1.create_account("bob").unwrap();
-    let mut bob1 = app1.client("bob").await.unwrap();
-    let (bob1_acc, _) = create_account_kp_variant(
-        &app1,
-        "bob",
-        &mut bob1,
-        &relay1,
-        &fetcher1,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    let app1 = setup1.open(&[&blossom1], &[]);
+    create_accounts(&app1, &["alice", "bob"]);
+    let (mut bob1, bob1_acc) = setup1.invitee(&app1, "bob", Leaf::Reference, RELAY).await;
     let mut alice1 = app1.client("alice").await.unwrap();
-    let large1 = setup_large_capable_group(&mut alice1, &fetcher1, 57).await;
+    let large1 = setup_large_capable_group(&mut alice1, &setup1.fetcher, 57).await;
 
-    let commits_before = relay1
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_before = published_commits(&setup1.relay);
     let blobs_before = blossom1.blob_count();
     blossom1.set_fail_uploads(true);
     let outcome = alice1
@@ -1292,55 +1242,24 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
     assert!(outcome.result.operation.is_some());
     assert_eq!(blossom1.blob_count(), blobs_before);
     // Inline fallback published 1 Commit and Bob joined!
-    let commits_after = relay1
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_after = published_commits(&setup1.relay);
     assert_eq!(commits_after, commits_before + 1);
-    deliver_to_client(&mut bob1, &relay1).await;
+    deliver_to_client(&mut bob1, &setup1.relay).await;
     assert!(bob1.state_group_record(&large1).is_some());
 
     // 2. Tight 32 KiB inbox relay limit: Blossom upload failure publishes NOTHING, claims NOTHING,
     // and fails with AppError::RatchetTreeBlobUploadFailed.
-    let dir2 = tempfile::tempdir().unwrap();
-    let relay2 = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher2 = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup2 = SendSetup::new();
     let blossom2 = SendBlossomServer::start();
-    let app2 = app_with_send_config(
-        &dir2,
-        relay2.clone(),
-        Some(fetcher2.clone()),
-        vec![blossom2.base_url.clone()],
-        &[("wss://tight-inbox.example", 32_768)],
-    );
-    let home2 = app2.account_home();
-    home2.create_account("alice").unwrap();
-    home2.create_account("bob").unwrap();
-    let mut bob2 = app2.client("bob").await.unwrap();
-    let (bob2_acc, _) = create_account_kp_variant(
-        &app2,
-        "bob",
-        &mut bob2,
-        &relay2,
-        &fetcher2,
-        true,
-        true,
-        "wss://tight-inbox.example",
-    )
-    .await;
+    let app2 = setup2.open(&[&blossom2], &[("wss://tight-inbox.example", 32_768)]);
+    create_accounts(&app2, &["alice", "bob"]);
+    let (_bob2, bob2_acc) = setup2
+        .invitee(&app2, "bob", Leaf::Reference, "wss://tight-inbox.example")
+        .await;
     let mut alice2 = app2.client("alice").await.unwrap();
-    let large2 = setup_large_capable_group(&mut alice2, &fetcher2, 57).await;
+    let large2 = setup_large_capable_group(&mut alice2, &setup2.fetcher, 57).await;
 
-    let commits_before2 = relay2
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_before2 = published_commits(&setup2.relay);
     blossom2.set_fail_uploads(true);
     let err = alice2
         .invite_members_with_plan(
@@ -1355,13 +1274,7 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
         matches!(err, AppError::RatchetTreeBlobUploadFailed),
         "got {err:?}"
     );
-    let commits_after2 = relay2
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_after2 = published_commits(&setup2.relay);
     assert_eq!(
         commits_after2, commits_before2,
         "upload failure must publish nothing"
@@ -1373,19 +1286,8 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
 
     // 3. Multi-batch durable plan with inline legacy + external tight-inbox invitee:
     // inline legacy batch confirms while external batch records Failed(BlobUploadFailed).
-    home2.create_account("leg2").unwrap();
-    let mut leg2 = app2.client("leg2").await.unwrap();
-    let (leg2_acc, _) = create_account_kp_variant(
-        &app2,
-        "leg2",
-        &mut leg2,
-        &relay2,
-        &fetcher2,
-        false,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    app2.account_home().create_account("leg2").unwrap();
+    let (_leg2, leg2_acc) = setup2.invitee(&app2, "leg2", Leaf::Inline, RELAY).await;
     let mixed_outcome = alice2
         .invite_members_with_plan(
             &large2,
@@ -1425,79 +1327,22 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_and_restarts() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
 
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("cap1").unwrap();
-    home.create_account("leg1").unwrap();
-    home.create_account("cap2").unwrap();
-    home.create_account("leg2").unwrap();
+    let app = setup.open(&[&blossom], &[]);
+    create_accounts(&app, &["alice", "cap1", "leg1", "cap2", "leg2"]);
 
-    let mut cap1 = app.client("cap1").await.unwrap();
-    let (cap1_acc, _) = create_account_kp_variant(
-        &app,
-        "cap1",
-        &mut cap1,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut leg1 = app.client("leg1").await.unwrap();
-    let (leg1_acc, _) = create_account_kp_variant(
-        &app,
-        "leg1",
-        &mut leg1,
-        &relay,
-        &fetcher,
-        false,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut cap2 = app.client("cap2").await.unwrap();
-    let (cap2_acc, _) = create_account_kp_variant(
-        &app,
-        "cap2",
-        &mut cap2,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut leg2 = app.client("leg2").await.unwrap();
-    let (leg2_acc, _) = create_account_kp_variant(
-        &app,
-        "leg2",
-        &mut leg2,
-        &relay,
-        &fetcher,
-        false,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    let (cap1, cap1_acc) = setup.invitee(&app, "cap1", Leaf::Reference, RELAY).await;
+    let (leg1, leg1_acc) = setup.invitee(&app, "leg1", Leaf::Inline, RELAY).await;
+    let (cap2, cap2_acc) = setup.invitee(&app, "cap2", Leaf::Reference, RELAY).await;
+    let (leg2, leg2_acc) = setup.invitee(&app, "leg2", Leaf::Inline, RELAY).await;
 
     let mut alice = app.client("alice").await.unwrap();
     // Sized so all four invitees' inline Welcome passes 64 KiB while the two
     // legacy invitees' fits: the fillers are classical leaves, and alice's own
     // leaf carries her ~3.9 KB `0x8011` proof (about 14 classical leaves).
-    let group_id = setup_large_capable_group(&mut alice, &fetcher, 43).await;
+    let group_id = setup_large_capable_group(&mut alice, &setup.fetcher, 43).await;
 
     // Gate before batch 2 (`Reference` batch) so we test restart persistence mid-plan too.
     alice.test_fail_invite_plan_pre_batch_at_confirmed = Some(1);
@@ -1549,13 +1394,7 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
     drop(cap2);
     drop(leg2);
     drop(app);
-    let app_restarted = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
+    let app_restarted = setup.open(&[&blossom], &[]);
     app_restarted
         .account_storage("alice")
         .unwrap()
@@ -1563,13 +1402,7 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
         .wake_active_invite_plans(0)
         .unwrap();
     let mut alice_restarted = app_restarted.client("alice").await.unwrap();
-    let commits_before_resume = relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_before_resume = published_commits(&setup.relay);
     let confirmed = alice_restarted
         .advance_durable_invite_plans()
         .await
@@ -1578,13 +1411,7 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
         confirmed, 1,
         "only Reference batch remains to confirm after restart"
     );
-    let commits_after_resume = relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_after_resume = published_commits(&setup.relay);
     assert_eq!(commits_after_resume, commits_before_resume + 1);
 
     let finished_plan = alice_restarted.invite_plan(&plan.plan_id).unwrap().unwrap();
@@ -1599,10 +1426,10 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
 
     // All four invited members receive Welcomes and join (inline for leg1/leg2, Blossom for cap1/cap2).
     let mut leg1_r = app_restarted.client("leg1").await.unwrap();
-    deliver_to_client(&mut leg1_r, &relay).await;
+    deliver_to_client(&mut leg1_r, &setup.relay).await;
     assert!(leg1_r.state_group_record(&group_id).is_some());
     let mut cap1_r = app_restarted.client("cap1").await.unwrap();
-    deliver_to_client(&mut cap1_r, &relay).await;
+    deliver_to_client(&mut cap1_r, &setup.relay).await;
     assert_eq!(
         cap1_r.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -1612,69 +1439,19 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_r12() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
 
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("carol").unwrap();
-    home.create_account("dave").unwrap();
-    home.create_account("erin").unwrap();
+    let app = setup.open(&[&blossom], &[]);
+    create_accounts(&app, &["alice", "carol", "dave", "erin"]);
 
-    let mut carol = app.client("carol").await.unwrap();
-    let (carol_acc, _) = create_account_kp_variant(
-        &app,
-        "carol",
-        &mut carol,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut dave = app.client("dave").await.unwrap();
-    let (dave_acc, _) = create_account_kp_variant(
-        &app,
-        "dave",
-        &mut dave,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let mut erin = app.client("erin").await.unwrap();
-    let (erin_acc, _) = create_account_kp_variant(
-        &app,
-        "erin",
-        &mut erin,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    let (mut carol, carol_acc) = setup.invitee(&app, "carol", Leaf::Reference, RELAY).await;
+    let (dave, dave_acc) = setup.invitee(&app, "dave", Leaf::Reference, RELAY).await;
+    let (mut erin, erin_acc) = setup.invitee(&app, "erin", Leaf::Reference, RELAY).await;
 
     let mut alice = app.client("alice").await.unwrap();
-    alice
-        .runtime
-        .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
-            retention_secs: 30 * 24 * 60 * 60,
-            repair_check_interval_secs: 0,
-        });
-    let group_id = setup_large_capable_group(&mut alice, &fetcher, 57).await;
+    probe_custody_immediately(&mut alice, 30 * 24 * 60 * 60);
+    let group_id = setup_large_capable_group(&mut alice, &setup.fetcher, 57).await;
 
     alice
         .invite_members_with_plan(
@@ -1702,12 +1479,12 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     assert!(blossom.has_blob(&sha_hex));
 
     // Carol joins AND Erin sends an MLS app message -> blob is NEVER deleted early on completion evidence!
-    deliver_to_client(&mut carol, &relay).await;
+    deliver_to_client(&mut carol, &setup.relay).await;
     assert_eq!(
         carol.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
     );
-    deliver_to_client(&mut erin, &relay).await;
+    deliver_to_client(&mut erin, &setup.relay).await;
     assert_eq!(erin.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     erin.accept_group_invite(&group_id).unwrap();
     let _ = crate::client::boxed(|| {
@@ -1720,7 +1497,7 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to_client(&mut alice, &setup.relay).await;
 
     assert!(
         blossom.delete_records().is_empty(),
@@ -1737,20 +1514,9 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     drop(erin);
     drop(app);
 
-    let app2 = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
+    let app2 = setup.open(&[&blossom], &[]);
     let mut alice2 = app2.client("alice").await.unwrap();
-    alice2
-        .runtime
-        .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
-            retention_secs: 30 * 24 * 60 * 60,
-            repair_check_interval_secs: 0,
-        });
+    probe_custody_immediately(&mut alice2, 30 * 24 * 60 * 60);
     assert!(alice2.run_ratchet_tree_custody_pass_now().await.unwrap() >= 1);
     assert!(blossom.head_count() >= 1);
     assert!(
@@ -1865,41 +1631,23 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
     // 1. Legacy invitee lacking 0x800d during Decision 9 mixed founding is refused IMMEDIATELY
     // with EngineError::MissingRequiredCapabilities (`missing_required_capabilities`),
     // creating no group, planning no Add, publishing nothing.
-    let dir1 = tempfile::tempdir().unwrap();
-    let relay1 = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher1 = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup1 = SendSetup::new();
+    let relay1 = &setup1.relay;
     let blossom1 = SendBlossomServer::start();
-    let app1 = app_with_send_config(
-        &dir1,
-        relay1.clone(),
-        Some(fetcher1.clone()),
-        vec![blossom1.base_url.clone()],
-        &[("wss://cap-tight.example", 49_152)],
-    );
-    let home1 = app1.account_home();
-    home1.create_account("alice").unwrap();
-    home1.create_account("legacy_no_800d").unwrap();
-    let mut legacy_no_800d = app1.client("legacy_no_800d").await.unwrap();
-    let (legacy_no_800d_acc, _) = create_account_kp_variant(
-        &app1,
-        "legacy_no_800d",
-        &mut legacy_no_800d,
-        &relay1,
-        &fetcher1,
-        false,
-        false,
-        "wss://relay.example",
-    )
-    .await;
-    let supported_components1 = app1.supported_app_component_ids();
+    let app1 = setup1.open(&[&blossom1], &[(CAP_TIGHT, 49_152)]);
+    create_accounts(&app1, &["alice", "legacy_no_800d"]);
+    let (_legacy_no_800d, legacy_no_800d_acc) = setup1
+        .invitee(&app1, "legacy_no_800d", Leaf::InlineWithoutDevices, RELAY)
+        .await;
     let mut capable_refs1 = Vec::new();
-    for i in 0..58 {
-        let (acct, kp) =
-            generate_synthetic_member(&format!("cap-{i}"), &supported_components1, true, true);
-        register_directory_member(&fetcher1, &acct, kp, "wss://cap-tight.example");
-        remember_test_member_inbox(&app1, &acct.account_id_hex, "wss://cap-tight.example");
-        capable_refs1.push(acct.account_id_hex);
-    }
+    add_fillers(
+        &mut capable_refs1,
+        &app1,
+        &setup1.fetcher,
+        "cap",
+        58,
+        CAP_TIGHT,
+    );
     capable_refs1.push(legacy_no_800d_acc.account_id_hex.clone());
     let refs1: Vec<&str> = capable_refs1.iter().map(String::as_str).collect();
     let mut alice1 = app1.client("alice").await.unwrap();
@@ -1932,57 +1680,28 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
     // 2. Mixed founding where legacy invitees satisfy founded requirements:
     // founds with capable invitees (external reference if > 64 KiB!), persists FoundingCreate plan
     // adding legacy invitees sequentially via inline Adds, carrying deferred initial_admins!
-    let dir2 = tempfile::tempdir().unwrap();
-    let relay2 = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher2 = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup2 = SendSetup::new();
     let blossom2 = SendBlossomServer::start();
-    let app2 = app_with_send_config(
-        &dir2,
-        relay2.clone(),
-        Some(fetcher2.clone()),
-        vec![blossom2.base_url.clone()],
-        &[("wss://cap-tight.example", 49_152)],
-    );
-    let home2 = app2.account_home();
-    home2.create_account("alice").unwrap();
-    home2.create_account("cap_admin").unwrap();
-    home2.create_account("leg_admin").unwrap();
-    let mut cap_admin = app2.client("cap_admin").await.unwrap();
-    let (cap_admin_acc, _) = create_account_kp_variant(
-        &app2,
-        "cap_admin",
-        &mut cap_admin,
-        &relay2,
-        &fetcher2,
-        true,
-        true,
-        "wss://cap-tight.example",
-    )
-    .await;
-    let mut leg_admin = app2.client("leg_admin").await.unwrap();
-    let (leg_admin_acc, _) = create_account_kp_variant(
-        &app2,
-        "leg_admin",
-        &mut leg_admin,
-        &relay2,
-        &fetcher2,
-        false,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let supported_components2 = app2.supported_app_component_ids();
+    let app2 = setup2.open(&[&blossom2], &[(CAP_TIGHT, 49_152)]);
+    create_accounts(&app2, &["alice", "cap_admin", "leg_admin"]);
+    let (mut cap_admin, cap_admin_acc) = setup2
+        .invitee(&app2, "cap_admin", Leaf::Reference, CAP_TIGHT)
+        .await;
+    let (mut leg_admin, leg_admin_acc) = setup2
+        .invitee(&app2, "leg_admin", Leaf::Inline, RELAY)
+        .await;
     let mut all_members = vec![
         cap_admin_acc.account_id_hex.clone(),
         leg_admin_acc.account_id_hex.clone(),
     ];
-    for i in 0..57 {
-        let (acct, kp) =
-            generate_synthetic_member(&format!("cap2-{i}"), &supported_components2, true, true);
-        register_directory_member(&fetcher2, &acct, kp, "wss://cap-tight.example");
-        remember_test_member_inbox(&app2, &acct.account_id_hex, "wss://cap-tight.example");
-        all_members.push(acct.account_id_hex);
-    }
+    add_fillers(
+        &mut all_members,
+        &app2,
+        &setup2.fetcher,
+        "cap2",
+        57,
+        CAP_TIGHT,
+    );
     let refs2: Vec<&str> = all_members.iter().map(String::as_str).collect();
     let mut alice2 = app2.client("alice").await.unwrap();
     let created = alice2
@@ -2019,7 +1738,7 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
     assert!(admins.contains(&to_32(&cap_admin_acc.account_id_hex)));
     assert!(admins.contains(&to_32(&leg_admin_acc.account_id_hex)));
 
-    deliver_to_client(&mut cap_admin, &relay2).await;
+    deliver_to_client(&mut cap_admin, &setup2.relay).await;
     assert_eq!(
         cap_admin
             .drive_ratchet_tree_fetches_for_test()
@@ -2028,52 +1747,29 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
         1
     );
     assert!(cap_admin.state_group_record(&gid).is_some());
-    deliver_to_client(&mut leg_admin, &relay2).await;
+    deliver_to_client(&mut leg_admin, &setup2.relay).await;
     assert!(leg_admin.state_group_record(&gid).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_founding_mixed_over_64k_that_fits_relays_uses_single_inline_commit() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("legacy_no_800d").unwrap();
-    let mut legacy = app.client("legacy_no_800d").await.unwrap();
-    let (legacy_acc, _) = create_account_kp_variant(
-        &app,
-        "legacy_no_800d",
-        &mut legacy,
-        &relay,
-        &fetcher,
-        false,
-        false,
-        "wss://relay.example",
-    )
-    .await;
+    let app = setup.open(&[&blossom], &[]);
+    create_accounts(&app, &["alice", "legacy_no_800d"]);
+    let (mut legacy, legacy_acc) = setup
+        .invitee(&app, "legacy_no_800d", Leaf::InlineWithoutDevices, RELAY)
+        .await;
 
-    let supported_components = app.supported_app_component_ids();
     let mut all_members = vec![legacy_acc.account_id_hex.clone()];
-    for i in 0..57 {
-        let (acct, kp) = generate_synthetic_member(
-            &format!("cap-inline-{i}"),
-            &supported_components,
-            true,
-            true,
-        );
-        register_directory_member(&fetcher, &acct, kp, "wss://relay.example");
-        remember_test_member_inbox(&app, &acct.account_id_hex, "wss://relay.example");
-        all_members.push(acct.account_id_hex);
-    }
+    add_fillers(
+        &mut all_members,
+        &app,
+        &setup.fetcher,
+        "cap-inline",
+        57,
+        RELAY,
+    );
     let refs: Vec<&str> = all_members.iter().map(String::as_str).collect();
     let mut alice = app.client("alice").await.unwrap();
     let created = alice
@@ -2091,26 +1787,13 @@ async fn pr5_app_founding_mixed_over_64k_that_fits_relays_uses_single_inline_com
         alice.invite_plans(Some(&gid)).unwrap().is_empty(),
         "must not split into Decision 9 invite plan when full inline fits relays"
     );
-    let legacy_welcome_len = relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e.kind == 1059
-                && e.tags.iter().any(|t| {
-                    t.first().is_some_and(|k| k == "p")
-                        && t.get(1) == Some(&legacy_acc.account_id_hex)
-                })
-        })
-        .map(|e| serde_json::to_vec(e).unwrap().len())
-        .max()
-        .expect("legacy Welcome published");
+    let legacy_welcome_len =
+        largest_welcome(&setup.relay, &legacy_acc).expect("legacy Welcome published");
     assert!(
         legacy_welcome_len > 65_536,
         "fixture must genuinely exceed 64 KiB inline threshold (got {legacy_welcome_len})"
     );
-    deliver_to_client(&mut legacy, &relay).await;
+    deliver_to_client(&mut legacy, &setup.relay).await;
     assert!(
         legacy.state_group_record(&gid).is_some(),
         "legacy member lacking 0x800d/0xF2E1 must join directly"
@@ -2119,34 +1802,13 @@ async fn pr5_app_founding_mixed_over_64k_that_fits_relays_uses_single_inline_com
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    let app = setup.open(&[&blossom], &[]);
+    create_accounts(&app, &["alice", "bob"]);
+    let (_bob, bob_acc) = setup.invitee(&app, "bob", Leaf::Reference, RELAY).await;
     let mut alice = app.client("alice").await.unwrap();
-    let gid = setup_large_capable_group(&mut alice, &fetcher, 57).await;
+    let gid = setup_large_capable_group(&mut alice, &setup.fetcher, 57).await;
     alice
         .invite_members_with_plan(
             &gid,
@@ -2170,12 +1832,7 @@ async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
         .expect("released Add blob exists")
         .blob_sha256;
 
-    alice
-        .runtime
-        .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
-            retention_secs: 30 * 24 * 60 * 60,
-            repair_check_interval_secs: 0,
-        });
+    probe_custody_immediately(&mut alice, 30 * 24 * 60 * 60);
     blossom.set_fail_heads(true);
 
     let before_pass1 = unix_now_seconds();
@@ -2237,43 +1894,17 @@ async fn pr5_app_r8_repair_failures_persist_backoff_and_reset_on_success() {
 async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded_blob() {
     // Subcase (a): malformed descriptor after PUT stores ciphertext -> condemned blob retains
     // pre-recorded canonical attempted locator and subsequent custody pass DELETEs it.
-    let dir1 = tempfile::tempdir().unwrap();
-    let relay1 = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher1 = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup1 = SendSetup::new();
     let blossom1 = SendBlossomServer::start();
-    let app1 = app_with_send_config(
-        &dir1,
-        relay1.clone(),
-        Some(fetcher1.clone()),
-        vec![blossom1.base_url.clone()],
-        &[("wss://tight-inbox.example", 32_768)],
-    );
-    let home1 = app1.account_home();
-    home1.create_account("alice").unwrap();
-    home1.create_account("bob").unwrap();
-    let mut bob1 = app1.client("bob").await.unwrap();
-    let (bob1_acc, _) = create_account_kp_variant(
-        &app1,
-        "bob",
-        &mut bob1,
-        &relay1,
-        &fetcher1,
-        true,
-        true,
-        "wss://tight-inbox.example",
-    )
-    .await;
+    let app1 = setup1.open(&[&blossom1], &[("wss://tight-inbox.example", 32_768)]);
+    create_accounts(&app1, &["alice", "bob"]);
+    let (_bob1, bob1_acc) = setup1
+        .invitee(&app1, "bob", Leaf::Reference, "wss://tight-inbox.example")
+        .await;
     let mut alice1 = app1.client("alice").await.unwrap();
-    let gid1 = setup_large_capable_group(&mut alice1, &fetcher1, 57).await;
+    let gid1 = setup_large_capable_group(&mut alice1, &setup1.fetcher, 57).await;
 
-    let keys_before: BTreeSet<String> = blossom1
-        .state
-        .lock()
-        .unwrap()
-        .blobs
-        .keys()
-        .cloned()
-        .collect();
+    let keys_before = blossom1.blob_keys();
     blossom1.set_store_then_return_malformed_descriptor(true);
     let err = alice1
         .invite_members_with_plan(
@@ -2289,14 +1920,7 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
         "got {err:?}"
     );
 
-    let keys_after: BTreeSet<String> = blossom1
-        .state
-        .lock()
-        .unwrap()
-        .blobs
-        .keys()
-        .cloned()
-        .collect();
+    let keys_after = blossom1.blob_keys();
     let orphan_hex = keys_after
         .difference(&keys_before)
         .next()
@@ -2341,17 +1965,9 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
     );
 
     // Subcase (b): process restart after recording attempted locator + PUT, before locator attach.
-    let dir2 = tempfile::tempdir().unwrap();
-    let relay2 = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher2 = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup2 = SendSetup::new();
     let blossom2 = SendBlossomServer::start();
-    let app2 = app_with_send_config(
-        &dir2,
-        relay2.clone(),
-        Some(fetcher2.clone()),
-        vec![blossom2.base_url.clone()],
-        &[],
-    );
+    let app2 = setup2.open(&[&blossom2], &[]);
     app2.account_home().create_account("alice").unwrap();
     let alice2 = app2.client("alice").await.unwrap();
     drop(alice2);
@@ -2404,13 +2020,7 @@ async fn pr5_app_r8_malformed_descriptor_and_crash_before_attach_delete_uploaded
         .insert(crash_hex.clone(), crash_ct);
     drop(app2);
 
-    let app2_reopened = app_with_send_config(
-        &dir2,
-        relay2,
-        Some(fetcher2),
-        vec![blossom2.base_url.clone()],
-        &[],
-    );
+    let app2_reopened = setup2.open(&[&blossom2], &[]);
     let mut alice2_reopened = app2_reopened.client("alice").await.unwrap();
     let recovered = alice2_reopened
         .runtime
@@ -2454,53 +2064,34 @@ struct ProbeCaseHarness {
     group_id: GroupId,
 }
 
-async fn setup_probe_case_without_group_endpoints(
-    inbox_relay: &str,
-    media_endpoints: Vec<String>,
-    relay_limits: &[(&str, u64)],
-) -> ProbeCaseHarness {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let group_id;
-    let bob_acc;
-    {
-        let app_init =
-            app_with_send_config(&dir, relay.clone(), Some(fetcher.clone()), Vec::new(), &[]);
-        let home = app_init.account_home();
-        home.create_account("alice").unwrap();
-        home.create_account("bob").unwrap();
-        let mut bob_init = app_init.client("bob").await.unwrap();
-        (bob_acc, _) = create_account_kp_variant(
-            &app_init,
-            "bob",
-            &mut bob_init,
-            &relay,
-            &fetcher,
-            true,
-            true,
-            inbox_relay,
-        )
-        .await;
-        drop(bob_init);
-        let mut alice_init = app_init.client("alice").await.unwrap();
-        group_id = setup_large_capable_group(&mut alice_init, &fetcher, 57).await;
-    }
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher),
-        media_endpoints,
-        relay_limits,
-    );
-    remember_test_member_inbox(&app, &bob_acc.account_id_hex, inbox_relay);
-    ProbeCaseHarness {
-        _dir: dir,
-        relay,
-        app,
-        bob_acc,
-        group_id,
-    }
+fn setup_probe_case_without_group_endpoints<'a>(
+    inbox_relay: &'a str,
+    server: &'a SendBlossomServer,
+    relay_limits: &'a [(&'a str, u64)],
+) -> impl Future<Output = ProbeCaseHarness> + 'a {
+    boxed(move || async move {
+        let setup = SendSetup::new();
+        let (bob_acc, group_id) = {
+            let app_init = setup.open(&[], &[]);
+            create_accounts(&app_init, &["alice", "bob"]);
+            let (bob_init, bob_acc) = setup
+                .invitee(&app_init, "bob", Leaf::Reference, inbox_relay)
+                .await;
+            drop(bob_init);
+            let mut alice_init = boxed(|| app_init.client("alice")).await.unwrap();
+            let group = setup_large_capable_group(&mut alice_init, &setup.fetcher, 57).await;
+            (bob_acc, group)
+        };
+        let app = setup.open(&[server], relay_limits);
+        remember_test_member_inbox(&app, &bob_acc.account_id_hex, inbox_relay);
+        ProbeCaseHarness {
+            _dir: setup.dir,
+            relay: setup.relay,
+            app,
+            bob_acc,
+            group_id,
+        }
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2508,12 +2099,9 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
     // Measure real 1-short-endpoint sealed external-reference Welcome length on a large group
     // with empty group `default_blob_endpoints` (eliminating GroupInfo endpoint size variance).
     let short_blossom0 = SendBlossomServer::start();
-    let case0 = setup_probe_case_without_group_endpoints(
-        "wss://measure.example",
-        vec![short_blossom0.base_url.clone()],
-        &[],
-    )
-    .await;
+    let case0 =
+        setup_probe_case_without_group_endpoints("wss://measure.example", &short_blossom0, &[])
+            .await;
     let mut alice0 = case0.app.client("alice").await.unwrap();
     alice0
         .invite_members_with_plan(
@@ -2525,21 +2113,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         .await
         .unwrap();
     assert_eq!(short_blossom0.put_count(), 1);
-    let short_welcome_len = case0
-        .relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e.kind == 1059
-                && e.tags.iter().any(|t| {
-                    t.first().is_some_and(|k| k == "p")
-                        && t.get(1) == Some(&case0.bob_acc.account_id_hex)
-                })
-        })
-        .map(|e| serde_json::to_vec(e).unwrap().len())
-        .max()
+    let short_welcome_len = largest_welcome(&case0.relay, &case0.bob_acc)
         .expect("measured short external Welcome length");
     let limit_between = (short_welcome_len + 1_200) as u64;
 
@@ -2548,21 +2122,14 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
     let long_blossom = SendBlossomServer::start_with_path(&format!("/{}", "p".repeat(1800)));
     let case_a = setup_probe_case_without_group_endpoints(
         "wss://tight-long.example",
-        vec![long_blossom.base_url.clone()],
+        &long_blossom,
         &[("wss://tight-long.example", limit_between)],
     )
     .await;
     let mut alice_a = case_a.app.client("alice").await.unwrap();
     let puts_before_a = long_blossom.put_count();
     let blobs_before_a = long_blossom.blob_count();
-    let commits_before_a = case_a
-        .relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_before_a = published_commits(&case_a.relay);
 
     let err = alice_a
         .invite_members_with_plan(
@@ -2589,14 +2156,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         "oversized long-URL external invite must be refused BEFORE Blossom PUT"
     );
     assert_eq!(long_blossom.blob_count(), blobs_before_a);
-    let commits_after_a = case_a
-        .relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
-        .count();
+    let commits_after_a = published_commits(&case_a.relay);
     assert_eq!(commits_after_a, commits_before_a);
 
     // Subcase (c): direct check of `validate_prepared_reference_invite_before_publish` when
@@ -2693,7 +2253,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
     let short_blossom_b = SendBlossomServer::start();
     let case_b = setup_probe_case_without_group_endpoints(
         "wss://tight-single.example",
-        vec![short_blossom_b.base_url.clone()],
+        &short_blossom_b,
         &[("wss://tight-single.example", limit_between)],
     )
     .await;
@@ -2719,34 +2279,13 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_groups() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("dave").unwrap();
-    let mut dave = app.client("dave").await.unwrap();
-    let (dave_acc, _) = create_account_kp_variant(
-        &app,
-        "dave",
-        &mut dave,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    let app = setup.open(&[&blossom], &[]);
+    create_accounts(&app, &["alice", "dave"]);
+    let (_dave, dave_acc) = setup.invitee(&app, "dave", Leaf::Reference, RELAY).await;
     let mut alice = app.client("alice").await.unwrap();
-    let gid = setup_large_capable_group(&mut alice, &fetcher, 57).await;
+    let gid = setup_large_capable_group(&mut alice, &setup.fetcher, 57).await;
     alice
         .invite_members_with_plan(
             &gid,
@@ -2812,9 +2351,7 @@ async fn pr5_app_r12_dismiss_expired_invitation_rejects_active_and_invisible_gro
 }
 
 struct Decision9Fixture {
-    dir: tempfile::TempDir,
-    relay: Arc<ScriptedPushRelayClient>,
-    fetcher: Arc<MemberResolutionDirectoryFetcher>,
+    setup: SendSetup,
     blossom: SendBlossomServer,
     app: MarmotApp,
     cap_admin_acc: AccountSummary,
@@ -2822,68 +2359,38 @@ struct Decision9Fixture {
     member_refs: Vec<String>,
 }
 
-async fn setup_decision9_mixed_fixture() -> Decision9Fixture {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-    let blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[("wss://cap-tight.example", 49_152)],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("cap_admin").unwrap();
-    home.create_account("leg_admin").unwrap();
-    let mut cap_admin = app.client("cap_admin").await.unwrap();
-    let (cap_admin_acc, _) = create_account_kp_variant(
-        &app,
-        "cap_admin",
-        &mut cap_admin,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://cap-tight.example",
-    )
-    .await;
-    let mut leg_admin = app.client("leg_admin").await.unwrap();
-    let (leg_admin_acc, _) = create_account_kp_variant(
-        &app,
-        "leg_admin",
-        &mut leg_admin,
-        &relay,
-        &fetcher,
-        false,
-        true,
-        "wss://relay.example",
-    )
-    .await;
-    let supported_components = app.supported_app_component_ids();
-    let mut member_refs = vec![
-        cap_admin_acc.account_id_hex.clone(),
-        leg_admin_acc.account_id_hex.clone(),
-    ];
-    for i in 0..57 {
-        let (acct, kp) =
-            generate_synthetic_member(&format!("dec9-{i}"), &supported_components, true, true);
-        register_directory_member(&fetcher, &acct, kp, "wss://cap-tight.example");
-        remember_test_member_inbox(&app, &acct.account_id_hex, "wss://cap-tight.example");
-        member_refs.push(acct.account_id_hex);
-    }
-    Decision9Fixture {
-        dir,
-        relay,
-        fetcher,
-        blossom,
-        app,
-        cap_admin_acc,
-        leg_admin_acc,
-        member_refs,
-    }
+fn setup_decision9_mixed_fixture() -> impl Future<Output = Decision9Fixture> {
+    boxed(|| async {
+        let setup = SendSetup::new();
+        let blossom = SendBlossomServer::start();
+        let app = setup.open(&[&blossom], &[(CAP_TIGHT, 49_152)]);
+        create_accounts(&app, &["alice", "cap_admin", "leg_admin"]);
+        let (_cap_admin, cap_admin_acc) = setup
+            .invitee(&app, "cap_admin", Leaf::Reference, CAP_TIGHT)
+            .await;
+        let (_leg_admin, leg_admin_acc) =
+            setup.invitee(&app, "leg_admin", Leaf::Inline, RELAY).await;
+        let mut member_refs = vec![
+            cap_admin_acc.account_id_hex.clone(),
+            leg_admin_acc.account_id_hex.clone(),
+        ];
+        add_fillers(
+            &mut member_refs,
+            &app,
+            &setup.fetcher,
+            "dec9",
+            57,
+            CAP_TIGHT,
+        );
+        Decision9Fixture {
+            setup,
+            blossom,
+            app,
+            cap_admin_acc,
+            leg_admin_acc,
+            member_refs,
+        }
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2977,20 +2484,9 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
     };
     let cap_admin_id = fix2.cap_admin_acc.account_id_hex.clone();
     let leg_admin_id = fix2.leg_admin_acc.account_id_hex.clone();
-    let blossom2_url = fix2.blossom.base_url.clone();
-    let app2_dir = fix2.dir;
-    let relay2 = fix2.relay;
-    let fetcher2 = fix2.fetcher;
     drop(fix2.app);
-
-    let app2_reopened = app_with_send_config(
-        &app2_dir,
-        relay2.clone(),
-        Some(fetcher2),
-        vec![blossom2_url],
-        &[("wss://cap-tight.example", 49_152)],
-    );
-    remember_test_member_inbox(&app2_reopened, &cap_admin_id, "wss://cap-tight.example");
+    let app2_reopened = fix2.setup.open(&[&fix2.blossom], &[(CAP_TIGHT, 49_152)]);
+    remember_test_member_inbox(&app2_reopened, &cap_admin_id, CAP_TIGHT);
     remember_test_member_inbox(&app2_reopened, &leg_admin_id, "wss://relay.example");
     let mut alice2_reopened = app2_reopened.client("alice").await.unwrap();
     let plans_after_reopen = alice2_reopened.invite_plans(Some(&created_gid)).unwrap();
@@ -3024,7 +2520,7 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
     assert!(admins.contains(&to_32(&leg_admin_id)));
 
     let mut cap_admin_reopened = app2_reopened.client("cap_admin").await.unwrap();
-    deliver_to_client(&mut cap_admin_reopened, &relay2).await;
+    deliver_to_client(&mut cap_admin_reopened, &fix2.setup.relay).await;
     assert_eq!(
         cap_admin_reopened
             .drive_ratchet_tree_fetches_for_test()
@@ -3038,7 +2534,7 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
             .is_some()
     );
     let mut leg_admin_reopened = app2_reopened.client("leg_admin").await.unwrap();
-    deliver_to_client(&mut leg_admin_reopened, &relay2).await;
+    deliver_to_client(&mut leg_admin_reopened, &fix2.setup.relay).await;
     assert!(
         leg_admin_reopened
             .state_group_record(&created_gid)
@@ -3100,43 +2596,16 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pr5_app_external_founding_ref_lookup_failure_defers_to_maintenance_and_joins() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
+    let relay = &setup.relay;
     let blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    let app = setup.open(&[&blossom], &[]);
+    create_accounts(&app, &["alice", "bob"]);
 
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://relay.example",
-    )
-    .await;
+    let (mut bob, bob_acc) = setup.invitee(&app, "bob", Leaf::Reference, RELAY).await;
 
-    let supported_components = app.supported_app_component_ids();
     let mut member_refs = vec![bob_acc.account_id_hex.clone()];
-    for i in 0..57 {
-        let (acct, kp) =
-            generate_synthetic_member(&format!("extref-{i}"), &supported_components, true, true);
-        register_directory_member(&fetcher, &acct, kp, "wss://relay.example");
-        remember_test_member_inbox(&app, &acct.account_id_hex, "wss://relay.example");
-        member_refs.push(acct.account_id_hex);
-    }
+    add_fillers(&mut member_refs, &app, &setup.fetcher, "extref", 57, RELAY);
     let refs: Vec<&str> = member_refs.iter().map(String::as_str).collect();
 
     relay.published_events.lock().unwrap().clear();
@@ -3220,7 +2689,7 @@ async fn pr5_app_external_founding_ref_lookup_failure_defers_to_maintenance_and_
         "maintenance must publish the deferred external founding Welcome"
     );
 
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to_client(&mut bob, &setup.relay).await;
     assert!(
         bob.drive_ratchet_tree_fetches_for_test().await.unwrap() >= 1,
         "recipient must fetch external ratchet_tree from Blossom using the tag"
@@ -3238,104 +2707,135 @@ mod sibling_v4_send {
     use crate::tests::device_group::deliver_all;
     use marmot_session::SiblingWelcome;
 
+    use cgka_traits::Timestamp;
+
+    struct SiblingApps {
+        _phone_app: MarmotApp,
+        laptop_app: MarmotApp,
+        _phone_dir: tempfile::TempDir,
+        setup: SendSetup,
+        blossom: SendBlossomServer,
+        alice_id: String,
+    }
+
+    fn open_laptop(setup: &SendSetup, blossom: &SendBlossomServer) -> MarmotApp {
+        setup.open_with_config(
+            send_config(&[blossom], &[]).with_dev_scheduled_convergence_delay_ms(0),
+        )
+    }
+
+    fn linked_siblings(
+        group_byte: u8,
+    ) -> impl Future<Output = (SiblingApps, AppClient, AppClient)> {
+        boxed(move || async move {
+            let blossom = SendBlossomServer::start();
+            let phone_dir = tempfile::tempdir().unwrap();
+            let setup = SendSetup::new();
+            let laptop_dir = &setup.dir;
+            let home_p = AccountHome::open(phone_dir.path());
+            let alice_id = home_p.create_account("alice").unwrap().account_id_hex;
+            let secret = home_p
+                .load_signing_keys("alice")
+                .unwrap()
+                .secret_key()
+                .to_secret_hex();
+            AccountHome::open(laptop_dir.path())
+                .import_account("alice", &secret)
+                .unwrap();
+            let phone_app = MarmotApp::with_relay_and_config(
+                phone_dir.path(),
+                RELAY,
+                send_config(&[&blossom], &[]).with_dev_scheduled_convergence_delay_ms(0),
+            )
+            .with_test_relay_client(setup.relay.clone())
+            .with_ratchet_tree_inline_threshold_for_test(65_536);
+            let laptop_app = open_laptop(&setup, &blossom);
+            for app in [&phone_app, &laptop_app] {
+                remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+            }
+            let mut phone = crate::client::boxed(|| phone_app.client("alice"))
+                .await
+                .unwrap();
+            published_key_package(&mut phone, &setup.relay).await;
+            let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
+                .await
+                .unwrap();
+            let laptop_kp = published_key_package(&mut laptop, &setup.relay).await;
+            let link = ConfirmedDeviceLink {
+                key_package_event_id_hex: hex::encode(
+                    laptop_kp.source.as_ref().unwrap().event_id.as_slice(),
+                ),
+                key_package_ref_hex: marmot_session::key_package_metadata(&laptop_kp)
+                    .unwrap()
+                    .key_package_ref_hex,
+                device_group_id: GroupId::new(vec![group_byte; 16]),
+                welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
+            };
+
+            laptop
+                .dev_record_confirmed_device_link(link.clone())
+                .unwrap();
+            let _dg = crate::client::boxed(|| phone.dev_create_device_group(link))
+                .await
+                .unwrap();
+            deliver_all(&mut laptop, &setup.relay).await;
+            let _ = crate::client::boxed(|| laptop.sync()).await;
+            (
+                SiblingApps {
+                    _phone_app: phone_app,
+                    laptop_app,
+                    _phone_dir: phone_dir,
+                    setup,
+                    blossom,
+                    alice_id,
+                },
+                phone,
+                laptop,
+            )
+        })
+    }
+
+    fn exchange_stock<'a>(
+        phone: &'a mut AppClient,
+        laptop: &'a mut AppClient,
+        relay: &'a ScriptedPushRelayClient,
+    ) -> impl Future<Output = ()> + 'a {
+        boxed(move || async move {
+            for _ in 0..3 {
+                let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
+                deliver_all(phone, relay).await;
+                let _ = crate::client::boxed(|| phone.sync()).await;
+                let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
+                deliver_all(laptop, relay).await;
+                let _ = crate::client::boxed(|| laptop.sync()).await;
+            }
+        })
+    }
+
+    fn private_refs(laptop_app: &MarmotApp) -> BTreeSet<String> {
+        laptop_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .received_private_key_packages()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.key_package_ref_hex)
+            .collect()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr5_app_external_sibling_add_and_founding_sibling_selection() {
-        let blossom = SendBlossomServer::start();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-        let phone_dir = tempfile::tempdir().unwrap();
-        let laptop_dir = tempfile::tempdir().unwrap();
-
-        let home_p = AccountHome::open(phone_dir.path());
-        let alice_id = home_p.create_account("alice").unwrap().account_id_hex;
-        let secret = home_p
-            .load_signing_keys("alice")
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        AccountHome::open(laptop_dir.path())
-            .import_account("alice", &secret)
-            .unwrap();
-
-        let deployment = MarmotDeployment {
-            new_group_media_endpoints: vec![blossom.base_url.clone()],
-            ..MarmotDeployment::white_noise()
-        };
-        let phone_app = MarmotApp::with_relay_and_config(
-            phone_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment.clone())
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        let mut laptop_app = MarmotApp::with_relay_and_config(
-            laptop_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment)
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        laptop_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
-            Arc::clone(&fetcher) as Arc<dyn transport_nostr::DirectoryRelayFetcher>,
-            false,
-        );
-        for app in [&phone_app, &laptop_app] {
-            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-        }
-        let mut phone = crate::client::boxed(|| phone_app.client("alice"))
-            .await
-            .unwrap();
-        published_key_package(&mut phone, &relay).await;
-        let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
-            .await
-            .unwrap();
-        let laptop_kp = published_key_package(&mut laptop, &relay).await;
-        let link = ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                laptop_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: marmot_session::key_package_metadata(&laptop_kp)
-                .unwrap()
-                .key_package_ref_hex,
-            device_group_id: GroupId::new(vec![0x5a; 16]),
-            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
-        };
-
-        laptop
-            .dev_record_confirmed_device_link(link.clone())
-            .unwrap();
-        let _dg = crate::client::boxed(|| phone.dev_create_device_group(link))
-            .await
-            .unwrap();
-        deliver_all(&mut laptop, &relay).await;
-        let _ = crate::client::boxed(|| laptop.sync()).await;
+        let (apps, mut phone, mut laptop) = linked_siblings(0x5a).await;
+        let blossom = &apps.blossom;
+        let relay = &apps.setup.relay;
 
         // Create existing large chat on laptop BEFORE tagging/stock so `add_sibling_to_chat` runs later.
-        let existing_large_chat = setup_large_capable_group(&mut laptop, &fetcher, 57).await;
+        let existing_large_chat =
+            setup_large_capable_group(&mut laptop, &apps.setup.fetcher, 57).await;
 
         // Tag both devices & exchange private KP stock -> triggers gap-fill `add_sibling_to_chat` on `existing_large_chat`.
-        for _ in 0..3 {
-            let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
-            deliver_all(&mut phone, &relay).await;
-            let _ = crate::client::boxed(|| phone.sync()).await;
-            let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
-            deliver_all(&mut laptop, &relay).await;
-            let _ = crate::client::boxed(|| laptop.sync()).await;
-        }
+        exchange_stock(&mut phone, &mut laptop, relay).await;
         if let Ok(list) = laptop
             .runtime
             .owed_sibling_welcomes(Timestamp(unix_now_seconds()))
@@ -3349,7 +2849,7 @@ mod sibling_v4_send {
                 }
             }
         }
-        deliver_all(&mut phone, &relay).await;
+        deliver_all(&mut phone, relay).await;
         let _ = crate::client::boxed(|| phone.sync()).await;
         let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
         let _ = phone.drive_ratchet_tree_fetches_for_test().await;
@@ -3360,9 +2860,10 @@ mod sibling_v4_send {
 
         // Now create a SECOND large group WITH founding sibling stock already exchanged!
         let puts_before_second = blossom.put_count();
-        let founding_with_sibling = setup_large_capable_group(&mut laptop, &fetcher, 57).await;
+        let founding_with_sibling =
+            setup_large_capable_group(&mut laptop, &apps.setup.fetcher, 57).await;
         assert!(blossom.put_count() > puts_before_second);
-        deliver_all(&mut phone, &relay).await;
+        deliver_all(&mut phone, relay).await;
         let _ = crate::client::boxed(|| phone.sync()).await;
         let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
         let _ = phone.drive_ratchet_tree_fetches_for_test().await;
@@ -3374,126 +2875,29 @@ mod sibling_v4_send {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr5_app_external_founding_claims_sibling_stock_before_commit_and_survives_crash() {
-        let blossom = SendBlossomServer::start();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-        let phone_dir = tempfile::tempdir().unwrap();
-        let laptop_dir = tempfile::tempdir().unwrap();
-
-        let home_p = AccountHome::open(phone_dir.path());
-        let alice_id = home_p.create_account("alice").unwrap().account_id_hex;
-        let secret = home_p
-            .load_signing_keys("alice")
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        AccountHome::open(laptop_dir.path())
-            .import_account("alice", &secret)
-            .unwrap();
-
-        let deployment = MarmotDeployment {
-            new_group_media_endpoints: vec![blossom.base_url.clone()],
-            ..MarmotDeployment::white_noise()
-        };
-        let phone_app = MarmotApp::with_relay_and_config(
-            phone_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment.clone())
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        let mut laptop_app = MarmotApp::with_relay_and_config(
-            laptop_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment.clone())
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        laptop_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
-            Arc::clone(&fetcher) as Arc<dyn transport_nostr::DirectoryRelayFetcher>,
-            false,
-        );
-        for app in [&phone_app, &laptop_app] {
-            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-        }
-        let mut phone = crate::client::boxed(|| phone_app.client("alice"))
-            .await
-            .unwrap();
-        published_key_package(&mut phone, &relay).await;
-        let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
-            .await
-            .unwrap();
-        let laptop_kp = published_key_package(&mut laptop, &relay).await;
-        let link = ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                laptop_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: marmot_session::key_package_metadata(&laptop_kp)
-                .unwrap()
-                .key_package_ref_hex,
-            device_group_id: GroupId::new(vec![0x5b; 16]),
-            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
-        };
-        laptop
-            .dev_record_confirmed_device_link(link.clone())
-            .unwrap();
-        let _dg = crate::client::boxed(|| phone.dev_create_device_group(link))
-            .await
-            .unwrap();
-        deliver_all(&mut laptop, &relay).await;
-        let _ = crate::client::boxed(|| laptop.sync()).await;
+        let (apps, mut phone, mut laptop) = linked_siblings(0x5b).await;
+        let blossom = &apps.blossom;
+        let relay = &apps.setup.relay;
+        let laptop_app = apps.laptop_app;
 
         // Exchange private sibling KP stock from phone -> laptop.
-        for _ in 0..3 {
-            let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
-            deliver_all(&mut phone, &relay).await;
-            let _ = crate::client::boxed(|| phone.sync()).await;
-            let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
-            deliver_all(&mut laptop, &relay).await;
-            let _ = crate::client::boxed(|| laptop.sync()).await;
-        }
+        exchange_stock(&mut phone, &mut laptop, relay).await;
 
-        let before_refs: BTreeSet<String> = laptop_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .received_private_key_packages()
-            .unwrap()
-            .into_iter()
-            .map(|p| p.key_package_ref_hex)
-            .collect();
+        let before_refs = private_refs(&laptop_app);
         assert!(
             !before_refs.is_empty(),
             "phone must have stocked private sibling KeyPackages on laptop"
         );
 
-        let supported_components = laptop_app.supported_app_component_ids();
-        let mut filler_accounts = Vec::with_capacity(57);
-        for i in 0..57 {
-            let (acct, kp) = generate_synthetic_member(
-                &format!("sib-crash-{i}"),
-                &supported_components,
-                true,
-                true,
-            );
-            register_directory_member(&fetcher, &acct, kp, "wss://relay.example");
-            remember_test_member_inbox(&laptop_app, &acct.account_id_hex, "wss://relay.example");
-            filler_accounts.push(acct.account_id_hex);
-        }
+        let mut filler_accounts = Vec::new();
+        add_fillers(
+            &mut filler_accounts,
+            &laptop_app,
+            &apps.setup.fetcher,
+            "sib-crash",
+            57,
+            RELAY,
+        );
         let filler_refs: Vec<&str> = filler_accounts.iter().map(String::as_str).collect();
 
         // Subcase (a): Pre-commit sibling stock claim failure aborts before canonical group
@@ -3524,15 +2928,7 @@ mod sibling_v4_send {
         );
         assert!(laptop.run_ratchet_tree_custody_pass_now().await.unwrap() >= 1);
         assert_eq!(blossom.blob_count(), blobs_before_fail);
-        let refs_after_fail: BTreeSet<String> = laptop_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .received_private_key_packages()
-            .unwrap()
-            .into_iter()
-            .map(|p| p.key_package_ref_hex)
-            .collect();
+        let refs_after_fail = private_refs(&laptop_app);
         assert_eq!(refs_after_fail, before_refs);
 
         // Subcase (b): External founding commits canonical group right after claiming exact sibling
@@ -3554,39 +2950,13 @@ mod sibling_v4_send {
         drop(laptop);
         drop(laptop_app);
 
-        let mut laptop_app2 = MarmotApp::with_relay_and_config(
-            laptop_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment)
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        laptop_app2.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
-            Arc::clone(&fetcher) as Arc<dyn transport_nostr::DirectoryRelayFetcher>,
-            false,
-        );
-        remember_test_member_inbox(&laptop_app2, &alice_id, "wss://relay.example");
+        let laptop_app2 = open_laptop(&apps.setup, blossom);
+        remember_test_member_inbox(&laptop_app2, &apps.alice_id, RELAY);
         let mut laptop2 = crate::client::boxed(|| laptop_app2.client("alice"))
             .await
             .unwrap();
 
-        let after_refs: BTreeSet<String> = laptop_app2
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
-            .received_private_key_packages()
-            .unwrap()
-            .into_iter()
-            .map(|p| p.key_package_ref_hex)
-            .collect();
+        let after_refs = private_refs(&laptop_app2);
         let consumed_refs: BTreeSet<String> =
             before_refs.difference(&after_refs).cloned().collect();
         assert!(
@@ -3620,7 +2990,7 @@ mod sibling_v4_send {
 
         // Complete delivery from laptop2 -> phone joins `gid` via the committed SiblingWelcomeV4.
         let _ = crate::client::boxed(|| laptop2.send_owed_sibling_welcomes(&[])).await;
-        deliver_all(&mut phone, &relay).await;
+        deliver_all(&mut phone, relay).await;
         let _ = crate::client::boxed(|| phone.sync()).await;
         let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
         let _ = phone.drive_ratchet_tree_fetches_for_test().await;
@@ -3646,35 +3016,16 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
         policy.repair_check_interval_secs
     );
 
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
     // Tight inbox relay limit forces a 2-member founding create to deliver Bob's
     // Welcome by external ratchet-tree reference so this blob has Bob as its sole invitee.
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
-        &[("wss://tight-custody.example", 8_192)],
-    );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    let app = setup.open(&[&blossom], &[("wss://tight-custody.example", 8_192)]);
+    create_accounts(&app, &["alice", "bob"]);
 
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://tight-custody.example",
-    )
-    .await;
+    let (mut bob, bob_acc) = setup
+        .invitee(&app, "bob", Leaf::Reference, "wss://tight-custody.example")
+        .await;
 
     let mut alice = app.client("alice").await.unwrap();
     let group_id = alice
@@ -3689,13 +3040,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
         "founding Welcome must use external blob"
     );
 
-    let blob = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob exists");
+    let blob = founding_blob(&alice, &group_id);
     let uploaded_at = blob.uploaded_at.unwrap_or(blob.created_at);
     let available_until = blob.available_until.expect("released blob has deadline");
 
@@ -3779,7 +3124,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     // 4. Once Bob joins and provides MLS completion evidence (zero Active invitees
     //    remain), HEAD probing stops completely even if the interval elapses or is 0,
     //    while the blob is still never deleted before `available_until`.
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to_client(&mut bob, &setup.relay).await;
     assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     bob.accept_group_invite(&group_id).unwrap();
     let _ = crate::client::boxed(|| {
@@ -3792,7 +3137,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to_client(&mut alice, &setup.relay).await;
 
     let active_left = alice
         .runtime
@@ -3807,12 +3152,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     );
 
     // Even with interval overridden to 0, zero HEAD probes may fire when no invitee is Active.
-    alice
-        .runtime
-        .set_ratchet_tree_custody_policy(RatchetTreeCustodyPolicy {
-            retention_secs: policy.retention_secs,
-            repair_check_interval_secs: 0,
-        });
+    probe_custody_immediately(&mut alice, policy.retention_secs);
     assert_eq!(
         alice.ratchet_tree_custody_next_at(),
         Some(available_until),
@@ -3843,37 +3183,23 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_healthy_server() {
     let policy = RatchetTreeCustodyPolicy::default();
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let healthy_blossom = SendBlossomServer::start();
     let failing_blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![
-            healthy_blossom.base_url.clone(),
-            failing_blossom.base_url.clone(),
-        ],
+    let app = setup.open(
+        &[&healthy_blossom, &failing_blossom],
         &[("wss://tight-custody-fail.example", 8_192)],
     );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://tight-custody-fail.example",
-    )
-    .await;
+    let (_bob, bob_acc) = setup
+        .invitee(
+            &app,
+            "bob",
+            Leaf::Reference,
+            "wss://tight-custody-fail.example",
+        )
+        .await;
 
     let mut alice = app.client("alice").await.unwrap();
     let group_id = alice
@@ -3888,13 +3214,7 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
     assert_eq!(healthy_blossom.put_count(), 1);
     assert_eq!(failing_blossom.put_count(), 1);
 
-    let blob = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob exists");
+    let blob = founding_blob(&alice, &group_id);
     let available_until = blob.available_until.expect("released blob has deadline");
     assert_eq!(blob.locators.len(), 2);
 
@@ -4001,13 +3321,7 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
         .unwrap()
         .operation
         .expect("second group created");
-    let blob2 = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id2), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("second released blob exists");
+    let blob2 = founding_blob(&alice, &group_id2);
     let due1 = alice
         .ratchet_tree_custody_next_at()
         .expect("first slot for blob2");
@@ -4057,33 +3371,22 @@ async fn custody_persistent_head_failure_caps_probes_and_avoids_reprobing_health
 /// automatically without another Welcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_loss() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![blossom.base_url.clone()],
+    let app = setup.open(
+        &[&blossom],
         &[("wss://tight-custody-overlap.example", 8_192)],
     );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://tight-custody-overlap.example",
-    )
-    .await;
+    let (mut bob, bob_acc) = setup
+        .invitee(
+            &app,
+            "bob",
+            Leaf::Reference,
+            "wss://tight-custody-overlap.example",
+        )
+        .await;
     let mut alice = app.client("alice").await.unwrap();
     let bob_storage = app.account_storage("bob").unwrap().app_storage();
 
@@ -4094,19 +3397,13 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
         .unwrap()
         .operation
         .expect("group 1 created");
-    let blob1 = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&g1), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob 1");
+    let blob1 = founding_blob(&alice, &g1);
     let sha1_hex = hex::encode(blob1.blob_sha256);
     let t1_upload = blob1.uploaded_at.unwrap_or(blob1.created_at);
     let t1_until = blob1.available_until.expect("blob 1 deadline");
 
     assert!(blossom.evict_blob(&sha1_hex).is_some());
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to_client(&mut bob, &setup.relay).await;
     assert_eq!(
         bob_storage.list_held_ratchet_tree_welcomes().unwrap().len(),
         1
@@ -4167,7 +3464,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to_client(&mut alice, &setup.relay).await;
     assert!(
         alice
             .runtime
@@ -4182,17 +3479,13 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
 
     // Part B: Alice's early check succeeds, then Blossom loses the blob on day 3
     // right as offline Bob comes online and starts retrying.
-    let _ = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://tight-custody-overlap.example",
-    )
-    .await;
+    setup
+        .register(
+            &mut bob,
+            Leaf::Reference,
+            "wss://tight-custody-overlap.example",
+        )
+        .await;
     let g2 = alice
         .create_group(
             "mid-window-loss-overlap",
@@ -4202,13 +3495,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
         .unwrap()
         .operation
         .expect("group 2 created");
-    let blob2 = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&g2), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob 2");
+    let blob2 = founding_blob(&alice, &g2);
     let sha2_hex = hex::encode(blob2.blob_sha256);
     let t2_upload = blob2.uploaded_at.unwrap_or(blob2.created_at);
     let t2_until = blob2.available_until.expect("blob 2 deadline");
@@ -4240,7 +3527,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
 
     // Day 3: Blossom loses blob 2 and Bob comes online to fetch it.
     assert!(blossom.evict_blob(&sha2_hex).is_some());
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to_client(&mut bob, &setup.relay).await;
     assert_eq!(
         bob_storage.list_held_ratchet_tree_welcomes().unwrap().len(),
         1
@@ -4289,37 +3576,23 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
 /// before marking the whole blob verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custody_delayed_partial_retry_rechecks_all_locators_after_ttl() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+    let setup = SendSetup::new();
     let healthy_blossom = SendBlossomServer::start();
     let failing_blossom = SendBlossomServer::start();
-    let app = app_with_send_config(
-        &dir,
-        relay.clone(),
-        Some(fetcher.clone()),
-        vec![
-            healthy_blossom.base_url.clone(),
-            failing_blossom.base_url.clone(),
-        ],
+    let app = setup.open(
+        &[&healthy_blossom, &failing_blossom],
         &[("wss://tight-custody-ttl.example", 8_192)],
     );
-    let home = app.account_home();
-    home.create_account("alice").unwrap();
-    home.create_account("bob").unwrap();
+    create_accounts(&app, &["alice", "bob"]);
 
-    let mut bob = app.client("bob").await.unwrap();
-    let (bob_acc, _) = create_account_kp_variant(
-        &app,
-        "bob",
-        &mut bob,
-        &relay,
-        &fetcher,
-        true,
-        true,
-        "wss://tight-custody-ttl.example",
-    )
-    .await;
+    let (_bob, bob_acc) = setup
+        .invitee(
+            &app,
+            "bob",
+            Leaf::Reference,
+            "wss://tight-custody-ttl.example",
+        )
+        .await;
     let mut alice = app.client("alice").await.unwrap();
     let group_id = alice
         .create_group("custody-partial-ttl", &[bob_acc.account_id_hex.as_str()])
@@ -4327,13 +3600,7 @@ async fn custody_delayed_partial_retry_rechecks_all_locators_after_ttl() {
         .unwrap()
         .operation
         .expect("group created");
-    let blob = alice
-        .runtime
-        .list_outbound_ratchet_tree_blobs(Some(&group_id), None)
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("released blob");
+    let blob = founding_blob(&alice, &group_id);
     assert_eq!(blob.locators.len(), 2);
 
     // Attempt 0 at T0: healthy passes, failing fails.
