@@ -14,10 +14,9 @@
 - g4-session-hosts-no-engine: a crate that depends on marmot-session names
   engine items through it, never through a direct cgka-engine dependency
   (mdk#2602).
-- g4-migration-registry: every account-database migration file is
-  `NNNN_snake_name.rs`, has a `#[path]` module `migration_NNNN_snake_name`,
-  and a `MIGRATIONS` entry whose version is its number and whose name is its
-  stem.
+- g4-migration-registry: `register_migrations!` declares each numbered
+  account migration once, in version order, with a matching module name
+  and the foreign key scope declared by the body.
 - g4-db-open-site: storage-sqlite production code prepares every database
   file with `ensure_private_db_files` (owner-only files, no descriptor on a
   live database) right before a read-write SQLite open.
@@ -209,8 +208,11 @@ MIGRATIONS_DIR = "crates/storage-sqlite/src/base/migrations"
 MIGRATIONS_RS = "crates/storage-sqlite/src/base/migrations.rs"
 NUMBERED = re.compile(r"^(\d{4})_[a-z0-9_]+\.rs$")
 LOOKS_NUMBERED = re.compile(r"^\d")
-PATH_MOD = re.compile(r'#\[path = "migrations/(\d{4}_[a-z0-9_]+)\.rs"\]\s*\n\s*mod (\w+);')
-ENTRY = re.compile(r"Migration \{(.*?)\n    \}", re.S)
+REGISTRY = re.compile(r"\bregister_migrations!\s*\{([^}]*)\}")
+ENTRY = re.compile(
+    r'#\[path = "migrations/(\d{4}_[a-z0-9_]+)\.rs"\]\s*'
+    r'(#\[suspend_foreign_keys\]\s*)?mod\s+(\w+);'
+)
 
 
 def check_migration_registry(root: Path) -> list[str]:
@@ -229,42 +231,43 @@ def check_migration_registry(root: Path) -> list[str]:
                 "e.g. `0001_initial_schema.rs` [g4-migration-registry]"
             )
     source = registry_path.read_text(encoding="utf-8")
-    line_at = lambda offset: source.count("\n", 0, offset) + 1  # noqa: E731
-    modules = {}
-    for match in PATH_MOD.finditer(source):
-        stem, module = match.groups()
-        modules[stem] = module
+    code = strip_comments_and_strings(source)
+    registry = REGISTRY.search(code)
+    if not registry:
+        violations.append(f"{MIGRATIONS_RS}:1: missing `register_migrations!` [g4-migration-registry]")
+        return violations
+    previous = 0
+    registered = set()
+    for match in ENTRY.finditer(source, *registry.span(1)):
+        if code[match.start()] != "#":  # Commented-out declaration.
+            continue
+        stem, scope, module = match.groups()
+        registered.add(stem)
+        location = f"{MIGRATIONS_RS}:{source.count(chr(10), 0, match.start()) + 1}"
         if module != f"migration_{stem}":
             violations.append(
-                f"{MIGRATIONS_RS}:{line_at(match.start())}: module for `{stem}.rs` must be `migration_{stem}` "
+                f"{location}: module for `{stem}.rs` must be `migration_{stem}` [g4-migration-registry]"
+            )
+        version = int(stem[:4])
+        if version <= previous:
+            violations.append(
+                f"{location}: migration versions must increase: {previous} then {version} [g4-migration-registry]"
+            )
+        previous = version
+        if stem not in stems:
+            violations.append(f"{location}: missing `{stem}.rs` [g4-migration-registry]")
+            continue
+        body = (root / MIGRATIONS_DIR / f"{stem}.rs").read_text(encoding="utf-8")
+        declares_scope = re.search(r"\bconst\s+SUSPEND_FOREIGN_KEYS\b", strip_comments_and_strings(body))
+        if bool(scope) != bool(declares_scope):
+            violations.append(
+                f"{location}: `#[suspend_foreign_keys]` must match `SUSPEND_FOREIGN_KEYS` in `{stem}.rs` "
                 "[g4-migration-registry]"
             )
-    start = source.find("const MIGRATIONS: &[Migration] = &[")
-    registered = set()
-    if start >= 0:
-        end = source.find("\n];", start)
-        for match in ENTRY.finditer(source, start, end):
-            body = match.group(1)
-            version = re.search(r"version: (\d+)", body)
-            name = re.search(r'name: "([^"]+)"', body)
-            apply = re.search(r"apply: ([\w:]+)", body)
-            if not (version and name and apply):
-                continue
-            stem = name.group(1)
-            registered.add(stem)
-            if stem[:4] != f"{int(version.group(1)):04d}" or apply.group(1) != f"migration_{stem}::apply":
-                violations.append(
-                    f"{MIGRATIONS_RS}:{line_at(match.start())}: entry `{stem}` must have version "
-                    f"{int(stem[:4]) if stem[:4].isdigit() else '?'} and apply `migration_{stem}::apply` "
-                    "[g4-migration-registry]"
-                )
-    for stem in sorted(stems - set(modules)):
+    for stem in sorted(stems - registered):
         violations.append(
-            f"{MIGRATIONS_DIR}/{stem}.rs:1: migration file has no `#[path]` module in migrations.rs "
-            "[g4-migration-registry]"
+            f"{MIGRATIONS_DIR}/{stem}.rs:1: migration file is not in `register_migrations!` [g4-migration-registry]"
         )
-    for stem in sorted(set(modules) - registered):
-        violations.append(f"{MIGRATIONS_RS}:1: `{stem}` is not in MIGRATIONS [g4-migration-registry]")
     return violations
 
 
