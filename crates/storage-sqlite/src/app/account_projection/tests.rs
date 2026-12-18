@@ -72,16 +72,7 @@ fn keyed_group_read_is_bounded() {
     target.member_count = Some(2);
     target.direct_member_ids_hex = Some(vec!["11".repeat(32), "22".repeat(32)]);
     target.presentation_member_ids_hex = target.direct_member_ids_hex.clone();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".into(),
-            groups: vec![target],
-            ..Default::default()
-        },
-        16_384,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![target], 16_384);
     app.set_group_self_membership("aa", SelfMembership::Removed)
         .unwrap();
     let (expected, full_before_steps) = measure(&store, || {
@@ -221,13 +212,7 @@ fn source_epoch_retention_decisions_are_frozen_and_drive_expiry() {
     let store = SqliteAccountStorage::open_encrypted(&path, &key)
         .unwrap()
         .app_storage();
-    let records = store
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            kinds: None,
-            limit: None,
-        })
-        .unwrap();
+    let records = store.app_messages(group_message_query("aa")).unwrap();
     let due_record = records
         .iter()
         .find(|record| record.message_id_hex == "due")
@@ -251,11 +236,7 @@ fn source_epoch_retention_decisions_are_frozen_and_drive_expiry() {
         .unwrap();
     assert_eq!(outcome.pruned_messages, 1);
     let surviving_ids = store
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: None,
-            kinds: None,
-            limit: None,
-        })
+        .app_messages(StoredAppMessageQuery::default())
         .unwrap()
         .into_iter()
         .map(|record| record.message_id_hex)
@@ -337,13 +318,7 @@ fn optimistic_local_retention_is_finalized_once_from_matching_source_epoch() {
             .is_some()
     );
 
-    let records = store
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            kinds: None,
-            limit: None,
-        })
-        .unwrap();
+    let records = store.app_messages(group_message_query("aa")).unwrap();
     let local = records
         .iter()
         .find(|record| record.message_id_hex == "local")
@@ -362,6 +337,30 @@ fn optimistic_local_retention_is_finalized_once_from_matching_source_epoch() {
         pinned.retention,
         Some(AppMessageRetentionDecision::new(20, 30))
     );
+}
+
+fn account_state(groups: Vec<StoredAccountGroup>) -> StoredAccountState {
+    StoredAccountState {
+        label: "alice".to_owned(),
+        groups,
+        ..Default::default()
+    }
+}
+
+#[track_caller]
+fn save_groups(app: &SqliteAppStorage, groups: Vec<StoredAccountGroup>, max_seen_events: usize) {
+    app.save_account_projection_state(
+        &account_state(groups),
+        max_seen_events,
+        MAX_FUTURE_SKEW_SECS,
+    )
+    .unwrap();
+}
+
+fn welcomed(id: &str, welcome: &str) -> StoredAccountGroup {
+    let mut group = group(id, "welcomed");
+    group.via_welcome_message_id_hex = Some(welcome.to_owned());
+    group
 }
 
 fn group(id: &str, name: &str) -> StoredAccountGroup {
@@ -403,14 +402,24 @@ fn group(id: &str, name: &str) -> StoredAccountGroup {
 }
 
 fn app_event(id: &str, group_id_hex: &str, at: u64) -> StoredAppEvent {
+    received_event(id, group_id_hex, "sender", id, at)
+}
+
+fn received_event(
+    id: &str,
+    group_id_hex: &str,
+    sender: &str,
+    plaintext: &str,
+    at: u64,
+) -> StoredAppEvent {
     StoredAppEvent {
         group_id_hex: group_id_hex.to_owned(),
         message_id_hex: id.to_owned(),
         source_message_id_hex: Some(format!("source-{id}")),
         source_epoch: None,
         direction: "received".to_owned(),
-        sender: "sender".to_owned(),
-        plaintext: id.to_owned(),
+        sender: sender.to_owned(),
+        plaintext: plaintext.to_owned(),
         kind: MARMOT_APP_EVENT_KIND_CHAT,
         tags: Vec::new(),
         recorded_at: at,
@@ -420,42 +429,35 @@ fn app_event(id: &str, group_id_hex: &str, at: u64) -> StoredAppEvent {
     }
 }
 
+fn group_message_query(group_id_hex: impl Into<String>) -> StoredAppMessageQuery {
+    StoredAppMessageQuery {
+        group_id_hex: Some(group_id_hex.into()),
+        ..Default::default()
+    }
+}
+
+fn timeline_query(group_id_hex: &str) -> crate::TimelineMessageQuery {
+    crate::TimelineMessageQuery {
+        group_id_hex: Some(group_id_hex.to_owned()),
+        ..Default::default()
+    }
+}
+
 fn reply_event(id: &str, group_id_hex: &str, target: &str, at: u64) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: group_id_hex.to_owned(),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: "sender".to_owned(),
-        plaintext: id.to_owned(),
-        kind: MARMOT_APP_EVENT_KIND_CHAT,
         tags: vec![
             vec![EVENT_REF_TAG.to_owned(), target.to_owned()],
             vec![QUOTE_REF_TAG.to_owned(), target.to_owned()],
         ],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..app_event(id, group_id_hex, at)
     }
 }
 
 fn reaction_event(id: &str, group_id_hex: &str, target: &str, at: u64) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: group_id_hex.to_owned(),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: "reactor".to_owned(),
-        plaintext: "+".to_owned(),
         kind: MARMOT_APP_EVENT_KIND_REACTION,
         tags: vec![vec![EVENT_REF_TAG.to_owned(), target.to_owned()]],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..received_event(id, group_id_hex, "reactor", "+", at)
     }
 }
 
@@ -467,19 +469,9 @@ fn delete_event(
     at: u64,
 ) -> StoredAppEvent {
     StoredAppEvent {
-        group_id_hex: group_id_hex.to_owned(),
-        message_id_hex: id.to_owned(),
-        source_message_id_hex: Some(format!("source-{id}")),
-        source_epoch: None,
-        direction: "received".to_owned(),
-        sender: sender.to_owned(),
-        plaintext: String::new(),
         kind: MARMOT_APP_EVENT_KIND_DELETE,
         tags: vec![vec![EVENT_REF_TAG.to_owned(), target.to_owned()]],
-        recorded_at: at,
-        received_at: at,
-        origin_commit_id: None,
-        moderation_grant: false,
+        ..received_event(id, group_id_hex, sender, "", at)
     }
 }
 
@@ -622,7 +614,7 @@ fn pending_confirmation_group_invites_reads_only_pending_outlines() {
     archived.pending_confirmation = true;
     archived.archived = true;
 
-    let state = StoredAccountState {
+    let mut state = StoredAccountState {
         label: "alice".to_owned(),
         seen_events: vec!["seen-a".to_owned(), "seen-b".to_owned()],
         last_transport_timestamp: None,
@@ -650,19 +642,12 @@ fn pending_confirmation_group_invites_reads_only_pending_outlines() {
     // A once-pending group that got applied drops out of the outline set on
     // the next reconciliation. (Full projection saves replace the snapshot,
     // so resave the whole set.)
-    let member = group("member-group", "member group");
-    let mut invited = group("invited-group", "invited group");
-    invited.pending_confirmation = true;
-    invited.welcomer_account_id_hex = Some("cc".repeat(32));
-    let mut applied = group("unframed-invite", "unframed invite");
+    let applied = state
+        .groups
+        .iter_mut()
+        .find(|group| group.group_id_hex == "unframed-invite")
+        .unwrap();
     applied.pending_confirmation = false;
-    let mut archived = group("archived-invite", "archived invite");
-    archived.pending_confirmation = true;
-    archived.archived = true;
-    let state = StoredAccountState {
-        groups: vec![member, invited, applied, archived],
-        ..state
-    };
     store
         .save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .unwrap();
@@ -992,35 +977,33 @@ fn clamp_to_max_future_skew_bounds_only_future_values() {
 fn account_projection_state_deletes_groups_removed_from_snapshot() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let state = StoredAccountState {
-        label: "alice".to_owned(),
-        seen_events: Vec::new(),
-        last_transport_timestamp: None,
-        groups: vec![group("aa", "alpha"), group("bb", "beta")],
-    };
+    let mut state = account_state(vec![group("aa", "alpha"), group("bb", "beta")]);
     app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .unwrap();
-
-    let updated = StoredAccountState {
-        groups: vec![group("bb", "beta")],
-        ..state
-    };
-    app.save_account_projection_state(&updated, 16, MAX_FUTURE_SKEW_SECS)
+    state.groups.remove(0);
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .unwrap();
 
     let restored = app.load_account_projection_state("alice", 16).unwrap();
     assert_eq!(restored.groups.len(), 1);
     assert_eq!(restored.groups[0].group_id_hex, "bb");
-    let stale_components: i64 = store
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM account_group_app_components WHERE group_id_hex = 'aa'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(stale_components, 0);
+    assert_eq!(
+        group_row_count(&store, "account_group_app_components", "aa"),
+        0
+    );
+}
+
+fn limit_bind_parameters(conn: &Connection) {
+    // SAFETY: The raw handle is only used to lower this test connection's
+    // bind-parameter limit before any concurrent use; rusqlite keeps owning
+    // the connection and no pointer is retained.
+    unsafe {
+        rusqlite::ffi::sqlite3_limit(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
+            1_000,
+        );
+    }
 }
 
 #[test]
@@ -1029,19 +1012,7 @@ fn account_projection_group_prune_chunks_stale_keys_under_sqlite_variable_limit(
 
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    {
-        let conn = store.lock().unwrap();
-        // SAFETY: The raw handle is only used to lower this test connection's
-        // bind-parameter limit before any concurrent use; rusqlite keeps owning
-        // the connection and no pointer is retained.
-        unsafe {
-            rusqlite::ffi::sqlite3_limit(
-                conn.handle(),
-                rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
-                1_000,
-            );
-        }
-    }
+    limit_bind_parameters(&store.lock().unwrap());
     let groups = (0..GROUP_COUNT)
         .map(|index| {
             let mut stored_group = group(&format!("group-{index:04}"), "group");
@@ -1049,25 +1020,12 @@ fn account_projection_group_prune_chunks_stale_keys_under_sqlite_variable_limit(
             stored_group
         })
         .collect::<Vec<_>>();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: groups.clone(),
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    let mut state = account_state(groups);
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+        .unwrap();
 
-    let retained = StoredAccountState {
-        label: "alice".to_owned(),
-        seen_events: Vec::new(),
-        last_transport_timestamp: None,
-        groups: groups[1..].to_vec(),
-    };
-    app.save_account_projection_state(&retained, 16, MAX_FUTURE_SKEW_SECS)
+    state.groups.remove(0);
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .expect("an unbounded retained set must not become SQL bind parameters");
     assert_eq!(
         app.load_account_projection_state("alice", GROUP_COUNT)
@@ -1077,15 +1035,9 @@ fn account_projection_group_prune_chunks_stale_keys_under_sqlite_variable_limit(
         GROUP_COUNT - 1
     );
 
-    app.save_account_projection_state(
-        &StoredAccountState {
-            groups: Vec::new(),
-            ..retained
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .expect("more than one chunk of stale group keys should be deleted");
+    state.groups.clear();
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+        .expect("more than one chunk of stale group keys should be deleted");
     assert!(
         app.load_account_projection_state("alice", GROUP_COUNT)
             .unwrap()
@@ -1102,18 +1054,7 @@ fn account_projection_group_components_prune_chunks_stale_ids_under_sqlite_varia
 
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    {
-        let conn = store.lock().unwrap();
-        // SAFETY: Lower this test connection's bind-parameter limit before any
-        // concurrent use; rusqlite retains ownership of the handle.
-        unsafe {
-            rusqlite::ffi::sqlite3_limit(
-                conn.handle(),
-                rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
-                1_000,
-            );
-        }
-    }
+    limit_bind_parameters(&store.lock().unwrap());
     let components = (0..COMPONENT_COUNT as u16)
         .map(|id| StoredAccountGroupComponent {
             component_id: id,
@@ -1122,32 +1063,14 @@ fn account_projection_group_components_prune_chunks_stale_ids_under_sqlite_varia
         })
         .collect::<Vec<_>>();
     let mut stored = group("aa", "many-components");
-    stored.components = components.clone();
+    stored.components = components;
+    let mut state = account_state(vec![stored]);
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+        .expect("initial save with >1000 components must not exceed SQLite variable limit");
 
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![stored.clone()],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .expect("initial save with >1000 components must not exceed SQLite variable limit");
-
-    stored.components = components[1..].to_vec();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![stored.clone()],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .expect("pruning one stale component from >1000 retained must succeed");
+    state.groups[0].components.remove(0);
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+        .expect("pruning one stale component from >1000 retained must succeed");
     let loaded = app.load_account_projection_state("alice", 16).unwrap();
     assert_eq!(loaded.groups[0].components.len(), COMPONENT_COUNT - 1);
     assert!(
@@ -1157,18 +1080,11 @@ fn account_projection_group_components_prune_chunks_stale_ids_under_sqlite_varia
             .all(|component| component.component_id != 0)
     );
 
-    stored.components = vec![components[COMPONENT_COUNT - 1].clone()];
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![stored],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .expect("pruning >1000 stale components in chunks must succeed");
+    state.groups[0]
+        .components
+        .retain(|component| component.component_id == (COMPONENT_COUNT - 1) as u16);
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+        .expect("pruning >1000 stale components in chunks must succeed");
     let loaded = app.load_account_projection_state("alice", 16).unwrap();
     assert_eq!(loaded.groups[0].components.len(), 1);
     assert_eq!(
@@ -1183,17 +1099,7 @@ fn account_projection_group_components_prune_chunks_stale_ids_under_sqlite_varia
 fn push_gossip_arithmetic_saturates_without_sqlite_real_promotion() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![group("aa", "alpha")],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group("aa", "alpha")], 16);
     app.set_group_self_membership("aa", SelfMembership::Member)
         .unwrap();
 
@@ -1236,12 +1142,7 @@ fn push_gossip_arithmetic_saturates_without_sqlite_real_promotion() {
 #[test]
 fn account_projection_state_does_not_rewrite_unchanged_group_rows() {
     let store = SqliteAccountStorage::in_memory().unwrap();
-    let state = StoredAccountState {
-        label: "alice".to_owned(),
-        seen_events: Vec::new(),
-        last_transport_timestamp: None,
-        groups: vec![group("aa", "alpha")],
-    };
+    let state = account_state(vec![group("aa", "alpha")]);
     store
         .app_storage()
         .save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
@@ -1431,12 +1332,7 @@ fn account_projection_delta_writes_only_observations_and_changed_groups() {
     let mut archived_group = group("aa", "alpha");
     archived_group.archived = true;
     app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![archived_group],
-            },
+            &account_state(vec![archived_group]),
             64,
             MAX_FUTURE_SKEW_SECS,
             &[],
@@ -1575,14 +1471,7 @@ fn latest_insert_order_bounds_what_pages_after_it() {
         .record_app_event(&app_event("later", "aa", 5))
         .unwrap();
     let after = store
-        .visible_app_messages_after_insert_order(
-            StoredAppMessageQuery {
-                group_id_hex: Some("aa".into()),
-                kinds: None,
-                limit: None,
-            },
-            latest_aa,
-        )
+        .visible_app_messages_after_insert_order(group_message_query("aa"), latest_aa)
         .unwrap();
     assert_eq!(
         after
@@ -1613,30 +1502,13 @@ fn app_messages_list_raw_events_and_prune_updates_timeline() {
         1
     );
 
-    let aa = store
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            kinds: None,
-            limit: None,
-        })
-        .unwrap();
+    let aa = store.app_messages(group_message_query("aa")).unwrap();
     assert_eq!(aa.len(), 1);
     assert_eq!(aa[0].message_id_hex, "new-aa");
-    let bb = store
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: Some("bb".to_owned()),
-            kinds: None,
-            limit: None,
-        })
-        .unwrap();
+    let bb = store.app_messages(group_message_query("bb")).unwrap();
     assert_eq!(bb.len(), 1);
 
-    let timeline = store
-        .message_timeline(crate::TimelineMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            ..crate::TimelineMessageQuery::default()
-        })
-        .unwrap();
+    let timeline = store.message_timeline(timeline_query("aa")).unwrap();
     assert_eq!(timeline.messages.len(), 1);
     assert_eq!(timeline.messages[0].message_id_hex, "new-aa");
 }
@@ -1758,17 +1630,7 @@ fn secure_prune_checkpoint_removes_plaintext_from_database_and_wal_files() {
     let secret = "secure-prune-disk-secret-586-plaintext";
     let secret_filename = "secure-prune-disk-secret-586.png";
     let media_hash = "ca".repeat(32);
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![group("aa", "alpha")],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group("aa", "alpha")], 16);
     let mut old = app_event("old-disk", "aa", 10);
     old.plaintext = secret.to_owned();
     old.tags = vec![vec![
@@ -1858,9 +1720,8 @@ fn secure_prune_removes_pruned_plaintext_from_search_index() {
     app.record_app_event(&survivor).unwrap();
     let indexed = app
         .message_timeline(crate::TimelineMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
             search: Some("secure-prune-index-secret".to_owned()),
-            ..crate::TimelineMessageQuery::default()
+            ..timeline_query("aa")
         })
         .unwrap();
     assert_eq!(indexed.messages.len(), 2);
@@ -2240,12 +2101,7 @@ fn prune_app_events_before_does_not_delete_surviving_timeline_rows() {
         1
     );
 
-    let timeline = app
-        .message_timeline(crate::TimelineMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            ..crate::TimelineMessageQuery::default()
-        })
-        .unwrap();
+    let timeline = app.message_timeline(timeline_query("aa")).unwrap();
     assert_eq!(timeline.messages.len(), 1);
     assert_eq!(timeline.messages[0].message_id_hex, "new-aa");
 }
@@ -2255,19 +2111,7 @@ fn prune_app_events_before_chunks_projection_deletes_under_sqlite_variable_limit
     const EVENT_COUNT: usize = 1_005;
 
     let store = SqliteAccountStorage::in_memory().unwrap();
-    {
-        let conn = store.lock().unwrap();
-        // SAFETY: The raw handle is only used to lower this test connection's
-        // bind-parameter limit before any concurrent use; rusqlite keeps owning
-        // the connection and no pointer is retained.
-        unsafe {
-            rusqlite::ffi::sqlite3_limit(
-                conn.handle(),
-                rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
-                1_000,
-            );
-        }
-    }
+    limit_bind_parameters(&store.lock().unwrap());
     for index in 0..EVENT_COUNT {
         store
             .app_storage()
@@ -2283,15 +2127,7 @@ fn prune_app_events_before_chunks_projection_deletes_under_sqlite_variable_limit
         EVENT_COUNT
     );
 
-    let conn = store.lock().unwrap();
-    let timeline_rows: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM message_timeline WHERE group_id_hex = 'aa'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(timeline_rows, 0);
+    assert_eq!(group_row_count(&store, "message_timeline", "aa"), 0);
 }
 
 #[test]
@@ -2327,12 +2163,7 @@ fn prune_app_events_before_does_not_reproject_replies_when_parent_is_pruned() {
         1
     );
 
-    let timeline = app
-        .message_timeline(crate::TimelineMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            ..crate::TimelineMessageQuery::default()
-        })
-        .unwrap();
+    let timeline = app.message_timeline(timeline_query("aa")).unwrap();
     assert_eq!(timeline.messages.len(), 1);
     let reply = &timeline.messages[0];
     assert_eq!(reply.message_id_hex, "reply");
@@ -2367,12 +2198,7 @@ fn prune_app_events_before_reprojects_survivor_when_reaction_is_pruned() {
         1
     );
 
-    let timeline = app
-        .message_timeline(crate::TimelineMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            ..crate::TimelineMessageQuery::default()
-        })
-        .unwrap();
+    let timeline = app.message_timeline(timeline_query("aa")).unwrap();
     assert_eq!(timeline.messages.len(), 1);
     let target = &timeline.messages[0];
     assert_eq!(target.message_id_hex, "target");
@@ -2407,12 +2233,7 @@ fn prune_app_events_preserves_minimal_delete_evidence() {
         1
     );
 
-    let timeline = app
-        .message_timeline(crate::TimelineMessageQuery {
-            group_id_hex: Some("aa".to_owned()),
-            ..crate::TimelineMessageQuery::default()
-        })
-        .unwrap();
+    let timeline = app.message_timeline(timeline_query("aa")).unwrap();
     assert_eq!(timeline.messages.len(), 1);
     let target = &timeline.messages[0];
     assert_eq!(target.message_id_hex, "target");
@@ -2672,16 +2493,7 @@ fn notice_revision_quiet_writes() {
 fn notice_revision_sql_mutations() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".into(),
-            groups: vec![group("aa", "Raw mutations")],
-            ..Default::default()
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group("aa", "Raw mutations")], 16);
     app.notification_settings("alice", "aa").unwrap();
     app.set_chat_muted("aa", None).unwrap();
     for table in [
@@ -2738,18 +2550,7 @@ fn notification_settings_default_local_notifications_on() {
 #[test]
 fn chat_notification_settings_track_timed_forever_and_cleared_mutes() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![group("aa", "Muted")],
-            },
-            1,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![group("aa", "Muted")], 1);
 
     let default = store.chat_notification_settings_at("aa", 1000).unwrap();
     assert!(!default.muted);
@@ -2822,6 +2623,26 @@ fn push_registration_preserves_created_at_when_token_rotates() {
     assert_eq!(stored.token_bytes, vec![4, 5, 6]);
 }
 
+fn push_registration(
+    label: &str,
+    account_id_hex: String,
+    fingerprint: &str,
+    server_pubkey_hex: String,
+    at: i64,
+) -> AccountPushRegistration {
+    AccountPushRegistration {
+        account_label: label.to_owned(),
+        account_id_hex,
+        platform: 1,
+        token_fingerprint: fingerprint.to_owned(),
+        server_pubkey_hex,
+        relay_hint: None,
+        created_at_ms: at,
+        updated_at_ms: at,
+        last_shared_at_ms: None,
+    }
+}
+
 /// Disabling native push, clearing the registration and moving it to another
 /// push server each queue the old registration's server removal in the same
 /// transaction. If the removal cannot be queued, nothing changes: deleting the
@@ -2831,29 +2652,10 @@ fn push_registration_changes_queue_their_server_removal_or_change_nothing() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let account_id = "11".repeat(32);
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group("aa", "alpha")],
-            ..Default::default()
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group("aa", "alpha")], 16);
     app.set_native_push_enabled("alice", &account_id, true)
         .unwrap();
-    let registration = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: account_id.clone(),
-        platform: 1,
-        token_fingerprint: "first".to_owned(),
-        server_pubkey_hex: "bb".repeat(32),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
+    let registration = push_registration("alice", account_id.clone(), "first", "bb".repeat(32), 10);
     app.upsert_push_registration(registration.clone(), vec![1, 2, 3])
         .unwrap();
     let state = || {
@@ -2913,29 +2715,8 @@ fn push_registration_changes_queue_their_server_removal_or_change_nothing() {
 #[test]
 fn push_registration_preserves_progress_on_resume_and_requeues_changed_routing() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![group("aa", "alpha"), group("bb", "beta")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-    let registration = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: "11".repeat(32),
-        platform: 1,
-        token_fingerprint: "first".to_owned(),
-        server_pubkey_hex: "22".repeat(32),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
+    save_groups(&store, vec![group("aa", "alpha"), group("bb", "beta")], 16);
+    let registration = push_registration("alice", "11".repeat(32), "first", "22".repeat(32), 10);
 
     store
         .upsert_push_registration(registration.clone(), vec![1, 2, 3])
@@ -3046,29 +2827,9 @@ fn push_registration_preserves_progress_on_resume_and_requeues_changed_routing()
 #[test]
 fn push_registration_completion_is_version_guarded_and_membership_scoped() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![group("aa", "alpha"), group("bb", "beta")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-    let mut registration = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: "11".repeat(32),
-        platform: 1,
-        token_fingerprint: "first".to_owned(),
-        server_pubkey_hex: "22".repeat(32),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
+    save_groups(&store, vec![group("aa", "alpha"), group("bb", "beta")], 16);
+    let mut registration =
+        push_registration("alice", "11".repeat(32), "first", "22".repeat(32), 10);
     store
         .upsert_push_registration(registration.clone(), vec![1])
         .unwrap();
@@ -3122,31 +2883,12 @@ fn push_registration_completion_is_version_guarded_and_membership_scoped() {
 #[test]
 fn current_push_registration_share_requeues_a_completed_revision() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![group("aa", "alpha"), group("bb", "beta")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![group("aa", "alpha"), group("bb", "beta")], 16);
     store
         .set_group_self_membership("bb", SelfMembership::Left)
         .unwrap();
-    let registration = |label: &str, fingerprint: &str, at: i64| AccountPushRegistration {
-        account_label: label.to_owned(),
-        account_id_hex: "11".repeat(32),
-        platform: 1,
-        token_fingerprint: fingerprint.to_owned(),
-        server_pubkey_hex: "22".repeat(32),
-        relay_hint: None,
-        created_at_ms: at,
-        updated_at_ms: at,
-        last_shared_at_ms: None,
+    let registration = |label: &str, fingerprint: &str, at: i64| {
+        push_registration(label, "11".repeat(32), fingerprint, "22".repeat(32), at)
     };
     store
         .upsert_push_registration(registration("legacy", "legacy", 30), vec![3])
@@ -3221,17 +2963,7 @@ fn a_reinit_stitch_queues_the_heads_push_share_with_the_edge() {
     let store = storage.app_storage();
     store
         .upsert_push_registration(
-            AccountPushRegistration {
-                account_label: "alice".to_owned(),
-                account_id_hex: "11".repeat(32),
-                platform: 1,
-                token_fingerprint: "fp".to_owned(),
-                server_pubkey_hex: "22".repeat(32),
-                relay_hint: None,
-                created_at_ms: 10,
-                updated_at_ms: 10,
-                last_shared_at_ms: None,
-            },
+            push_registration("alice", "11".repeat(32), "fp", "22".repeat(32), 10),
             vec![1],
         )
         .unwrap();
@@ -3296,29 +3028,9 @@ fn a_reinit_stitch_queues_the_heads_push_share_with_the_edge() {
 #[test]
 fn push_registration_rotation_and_clear_queue_durable_removals() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![group("aa", "alpha"), group("bb", "beta")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-    let mut registration = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: "11".repeat(32),
-        platform: 1,
-        token_fingerprint: "first".to_owned(),
-        server_pubkey_hex: "22".repeat(32),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
+    save_groups(&store, vec![group("aa", "alpha"), group("bb", "beta")], 16);
+    let mut registration =
+        push_registration("alice", "11".repeat(32), "first", "22".repeat(32), 10);
     store
         .upsert_push_registration(registration.clone(), vec![1])
         .unwrap();
@@ -3383,29 +3095,9 @@ fn push_registration_rotation_and_clear_queue_durable_removals() {
 #[test]
 fn push_registration_removal_outbox_preserves_same_server_revisions() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![group("aa", "alpha")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-    let mut registration = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: "11".repeat(32),
-        platform: 1,
-        token_fingerprint: "token-a".to_owned(),
-        server_pubkey_hex: "22".repeat(32),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
+    save_groups(&store, vec![group("aa", "alpha")], 16);
+    let mut registration =
+        push_registration("alice", "11".repeat(32), "token-a", "22".repeat(32), 10);
     store
         .upsert_push_registration(registration.clone(), vec![1])
         .unwrap();
@@ -3443,19 +3135,7 @@ fn local_group_delete_preserves_exact_prior_nostr_routes_across_reopen() {
         last_epoch: 7,
         replaced_at: Some(1_800_000_000),
     }];
-    store
-        .app_storage()
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![deleted_group],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store.app_storage(), vec![deleted_group], 16);
     insert_protocol_group_marker(&store, &[0xaa]);
 
     assert!(store.delete_local_group_data("aa").unwrap().did_delete());
@@ -3489,17 +3169,7 @@ fn retaining_a_local_delete_route_keeps_its_earliest_known_switch() {
     };
     let mut deleted_group = group("aa", "alpha");
     deleted_group.prior_nostr_routes = vec![route(Some(1_800_000_000))];
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![deleted_group],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![deleted_group], 16);
     insert_protocol_group_marker(&store, &[0xaa]);
     store.delete_local_group_data("aa").unwrap();
     let frontier = || app.local_group_deletion_prior_nostr_routes("aa").unwrap();
@@ -3537,19 +3207,11 @@ fn a_retained_route_stored_without_a_switch_is_stamped_once_at_first_load() {
     legacy.prior_nostr_routes = vec![route("11", None), route("22", Some(1_700_000_000))];
     let mut hidden = group("bb", "beta");
     hidden.prior_nostr_routes = vec![route("33", None)];
-    store
-        .app_storage()
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![legacy, hidden, group("cc", "gamma")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(
+        &store.app_storage(),
+        vec![legacy, hidden, group("cc", "gamma")],
+        16,
+    );
     // A locally deleted group keeps its routes in the frontier, which no
     // projection loads; they stay as they were.
     insert_protocol_group_marker(&store, &[0xbb]);
@@ -3620,17 +3282,7 @@ fn retained_local_delete_routes_prune_ids_outside_the_engine_overlap_window() {
             replaced_at: None,
         },
     ];
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![deleted_group],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![deleted_group], 16);
     insert_protocol_group_marker(&store, &[0xaa]);
     {
         let conn = store.lock().unwrap();
@@ -3681,30 +3333,12 @@ fn retained_local_delete_routes_prune_ids_outside_the_engine_overlap_window() {
 fn failed_resurrection_projection_save_retains_local_deletion_frontier() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![group("aa", "alpha")],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group("aa", "alpha")], 16);
     insert_protocol_group_marker(&store, &[0xaa]);
     store.delete_local_group_data("aa").unwrap();
     let frontier = app.local_group_deletion_frontier("aa").unwrap().unwrap();
     let fresh_message_id = MessageId::new(vec![9]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-             VALUES (?1, ?2, 0, 4, ?3)",
-            rusqlite::params![fresh_message_id.as_slice(), &[0xaa_u8], &[0_u8]],
-        )
-        .unwrap();
+    insert_protocol_message(&store, &[0xaa], &fresh_message_id, 4);
     let pending_event = GroupEvent::MessageReceived {
         authority: None,
         group_id: cgka_traits::GroupId::new(vec![0xaa]),
@@ -3730,12 +3364,7 @@ fn failed_resurrection_projection_save_retains_local_deletion_frontier() {
         .unwrap();
 
     let result = app.save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![group("aa", "resurrected")],
-        },
+        &account_state(vec![group("aa", "resurrected")]),
         16,
         MAX_FUTURE_SKEW_SECS,
         &[("aa".to_owned(), frontier)],
@@ -3768,42 +3397,18 @@ fn repeated_local_group_delete_advances_frontier_past_buffered_messages() {
     let app = store.app_storage();
     insert_protocol_group_marker(&store, &[0xaa]);
     let first_message_id = MessageId::new(vec![1]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-             VALUES (?1, ?2, 0, 0, ?3)",
-            rusqlite::params![first_message_id.as_slice(), &[0xaa_u8], &[0_u8]],
-        )
-        .unwrap();
+    insert_protocol_message(&store, &[0xaa], &first_message_id, 0);
     store.delete_local_group_data("aa").unwrap();
     let first_frontier = app.local_group_deletion_frontier("aa").unwrap().unwrap();
 
     let buffered_message_id = MessageId::new(vec![2]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-             VALUES (?1, ?2, 0, 0, ?3)",
-            rusqlite::params![buffered_message_id.as_slice(), &[0xaa_u8], &[0_u8]],
-        )
-        .unwrap();
+    insert_protocol_message(&store, &[0xaa], &buffered_message_id, 0);
     store.delete_local_group_data("aa").unwrap();
     let repeated_frontier = app.local_group_deletion_frontier("aa").unwrap().unwrap();
 
     assert!(repeated_frontier > first_frontier);
     let fresh_message_id = MessageId::new(vec![3]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-             VALUES (?1, ?2, 0, 0, ?3)",
-            rusqlite::params![fresh_message_id.as_slice(), &[0xaa_u8], &[0_u8]],
-        )
-        .unwrap();
+    insert_protocol_message(&store, &[0xaa], &fresh_message_id, 0);
     // The crossing check the app's sync path runs: only a message of this
     // group stored after the frontier crosses it. The buffered message is the
     // repeated delete's frontier itself, so it does not.
@@ -3835,34 +3440,24 @@ fn repeated_local_group_delete_advances_frontier_past_buffered_messages() {
 #[test]
 fn delete_local_group_data_removes_app_local_rows_without_touching_protocol_state() {
     let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
     let state = StoredAccountState {
         label: "alice".to_owned(),
         seen_events: vec!["seen-aa".to_owned()],
         last_transport_timestamp: Some(1_700_000_001),
         groups: vec![group("aa", "alpha"), group("bb", "beta")],
     };
-    store
-        .app_storage()
-        .save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .unwrap();
     let mut group_a_message = app_event("msg-aa", "aa", 10);
     group_a_message.source_epoch = Some(7);
     group_a_message.tags = vec![vec!["imeta".to_owned(), "v encrypted-media-v1".to_owned()]];
-    store
-        .app_storage()
-        .record_app_event(&group_a_message)
+    app.record_app_event(&group_a_message).unwrap();
+    app.record_app_event(&app_event("msg-bb", "bb", 12))
         .unwrap();
-    store
-        .app_storage()
-        .record_app_event(&app_event("msg-bb", "bb", 12))
+    app.remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
         .unwrap();
-    store
-        .app_storage()
-        .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
-        .unwrap();
-    store
-        .app_storage()
-        .remember_encrypted_media_epoch_secret("bb", 0x8008, 7, &[4, 5, 6])
+    app.remember_encrypted_media_epoch_secret("bb", 0x8008, 7, &[4, 5, 6])
         .unwrap();
     store
         .lock()
@@ -3879,81 +3474,42 @@ fn delete_local_group_data_removes_app_local_rows_without_touching_protocol_stat
     // Tombstones on a distinct leaf so they don't collide with the live rows
     // above; a local wipe must clear these too, or stale tombstones keep
     // rejecting relayed records after the group is re-bootstrapped.
-    store
-        .app_storage()
-        .apply_group_push_token_tombstone(&push_tombstone("aa", "member-aa", 9, 500, "rd"))
+    app.apply_group_push_token_tombstone(&push_tombstone("aa", "member-aa", 9, 500, "rd"))
         .unwrap();
-    store
-        .app_storage()
-        .apply_group_push_token_tombstone(&push_tombstone("bb", "member-bb", 9, 500, "rd"))
+    app.apply_group_push_token_tombstone(&push_tombstone("bb", "member-bb", 9, 500, "rd"))
         .unwrap();
     for group_id_hex in ["aa", "bb"] {
         assert!(
-            store
-                .app_storage()
-                .record_group_push_gossip_join(group_id_hex, 500)
+            app.record_group_push_gossip_join(group_id_hex, 500)
                 .unwrap()
         );
     }
     insert_read_and_chat_rows(&store, "aa");
     insert_protocol_group_marker(&store, &[0xaa]);
     let historical_message_id = MessageId::new(vec![1]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-             VALUES (?1, ?2, 0, 0, ?3)",
-            rusqlite::params![historical_message_id.as_slice(), &[0xaa_u8], &[0_u8]],
-        )
+    insert_protocol_message(&store, &[0xaa], &historical_message_id, 0);
+    let registration = push_registration("alice", "11".repeat(32), "push", "22".repeat(32), 10);
+    app.upsert_push_registration(registration.clone(), vec![1])
         .unwrap();
-    let registration = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: "11".repeat(32),
-        platform: 1,
-        token_fingerprint: "push".to_owned(),
-        server_pubkey_hex: "22".repeat(32),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
-    store
-        .app_storage()
-        .upsert_push_registration(registration.clone(), vec![1])
-        .unwrap();
-    store
-        .app_storage()
-        .queue_push_registration_removals(&registration, 11)
+    app.queue_push_registration_removals(&registration, 11)
         .unwrap();
 
-    let app = store.clone().app_storage();
-    let revision = app.notification_revision();
+    let observer = store.clone().app_storage();
+    let revision = observer.notification_revision();
     assert!(store.delete_local_group_data("aa").unwrap().did_delete());
-    assert!(app.notification_revision() > revision);
-    let deletion_frontier = store
-        .app_storage()
-        .local_group_deletion_frontier("aa")
-        .unwrap()
-        .unwrap();
+    assert!(observer.notification_revision() > revision);
+    let deletion_frontier = app.local_group_deletion_frontier("aa").unwrap().unwrap();
     let crosses_frontier = |message_id: &MessageId| {
-        store
-            .app_storage()
-            .local_group_deletion_message_is_newer_than("aa", message_id, deletion_frontier)
+        app.local_group_deletion_message_is_newer_than("aa", message_id, deletion_frontier)
             .unwrap()
     };
     assert!(
         !crosses_frontier(&historical_message_id),
         "historical replay already inside the deletion frontier must stay suppressed"
     );
-    store
-        .app_storage()
-        .save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .unwrap();
-    let after_stale_save = store
-        .app_storage()
-        .load_account_projection_state("alice", 16)
-        .unwrap();
+    let after_stale_save = app.load_account_projection_state("alice", 16).unwrap();
     assert!(
         after_stale_save
             .groups
@@ -3969,35 +3525,19 @@ fn delete_local_group_data_removes_app_local_rows_without_touching_protocol_stat
         "unrelated groups must survive stale snapshot suppression"
     );
     assert_eq!(
-        store
-            .app_storage()
-            .local_group_deletion_frontier("aa")
-            .unwrap(),
+        app.local_group_deletion_frontier("aa").unwrap(),
         Some(deletion_frontier)
     );
     let newer_message_id = MessageId::new(vec![2]);
-    store
-        .lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
-             VALUES (?1, ?2, 0, 0, ?3)",
-            rusqlite::params![newer_message_id.as_slice(), &[0xaa_u8], &[0_u8]],
-        )
-        .unwrap();
+    insert_protocol_message(&store, &[0xaa], &newer_message_id, 0);
     assert!(
         crosses_frontier(&newer_message_id),
         "causally newer group activity crosses the deletion frontier"
     );
-    store
-        .app_storage()
-        .remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[9, 9, 9])
+    app.remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[9, 9, 9])
         .unwrap();
     assert_eq!(
-        store
-            .app_storage()
-            .encrypted_media_epoch_secret("aa", 0x8008, 7)
-            .unwrap(),
+        app.encrypted_media_epoch_secret("aa", 0x8008, 7).unwrap(),
         None,
         "local group deletion must prevent retained MLS state from rehydrating wiped secrets"
     );
@@ -4054,35 +3594,19 @@ fn delete_local_group_data_removes_app_local_rows_without_touching_protocol_stat
     // that crosses with the frontier it observed before then is stale and
     // clears nothing; one that observed the current frontier clears it in the
     // same transaction that restores the chat.
-    let repeated_frontier = store
-        .app_storage()
-        .local_group_deletion_frontier("aa")
-        .unwrap()
-        .unwrap();
+    let repeated_frontier = app.local_group_deletion_frontier("aa").unwrap().unwrap();
     assert!(repeated_frontier > deletion_frontier);
-    let has_aa = || {
-        store
-            .app_storage()
-            .account_groups(Some("aa"))
-            .unwrap()
-            .len()
-            == 1
-    };
+    let has_aa = || app.account_groups(Some("aa")).unwrap().len() == 1;
     for (observed, cleared) in [(deletion_frontier, false), (repeated_frontier, true)] {
-        store
-            .app_storage()
-            .save_account_projection_state_clearing_local_group_deletion_frontiers(
-                &state,
-                16,
-                MAX_FUTURE_SKEW_SECS,
-                &[("aa".to_owned(), observed)],
-            )
-            .unwrap();
+        app.save_account_projection_state_clearing_local_group_deletion_frontiers(
+            &state,
+            16,
+            MAX_FUTURE_SKEW_SECS,
+            &[("aa".to_owned(), observed)],
+        )
+        .unwrap();
         assert_eq!(
-            store
-                .app_storage()
-                .local_group_deletion_frontier("aa")
-                .unwrap(),
+            app.local_group_deletion_frontier("aa").unwrap(),
             (!cleared).then_some(repeated_frontier),
             "observed frontier {observed}"
         );
@@ -4101,19 +3625,7 @@ fn delete_local_group_data_reopens_and_retries_a_committed_pending_checkpoint() 
     };
     let store = open_plaintext_file(&db_path, options.clone());
     let group_id_hex = "aa";
-    store
-        .app_storage()
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![group(group_id_hex, "alpha")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store.app_storage(), vec![group(group_id_hex, "alpha")], 16);
     let secret = "local-wipe-plaintext-secret";
     let mut message = app_event("wipe-me", group_id_hex, 10);
     message.plaintext = secret.to_owned();
@@ -4205,16 +3717,11 @@ fn delete_local_group_data_keeps_the_invitation_standing_on_its_frontier() {
     let mut accepted = group("bb", "accepted invitation");
     accepted.welcomer_account_id_hex = Some("33".repeat(32));
     accepted.via_welcome_message_id_hex = Some("44".repeat(32));
-    let state = StoredAccountState {
-        label: "alice".to_owned(),
-        seen_events: Vec::new(),
-        last_transport_timestamp: None,
-        groups: vec![pending, accepted, group("cc", "founded here")],
-    };
-    store
-        .app_storage()
-        .save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
-        .unwrap();
+    save_groups(
+        &store.app_storage(),
+        vec![pending, accepted, group("cc", "founded here")],
+        16,
+    );
     for (marker, id) in [([0xaa_u8], "aa"), ([0xbb], "bb"), ([0xcc], "cc")] {
         insert_protocol_group_marker(&store, &marker);
         assert!(store.delete_local_group_data(id).unwrap().did_delete());
@@ -4275,16 +3782,7 @@ fn delete_local_group_data_keeps_the_invitation_standing_on_its_frontier() {
     replayed.pending_confirmation = false;
     replayed.welcomer_account_id_hex = Some("55".repeat(32));
     replayed.via_welcome_message_id_hex = Some("66".repeat(32));
-    let stale_state = StoredAccountState {
-        label: "alice".to_owned(),
-        seen_events: Vec::new(),
-        last_transport_timestamp: None,
-        groups: vec![stale, replayed],
-    };
-    store
-        .app_storage()
-        .save_account_projection_state(&stale_state, 16, MAX_FUTURE_SKEW_SECS)
-        .unwrap();
+    save_groups(&store.app_storage(), vec![stale, replayed], 16);
     insert_protocol_group_marker(&store, &[0xff]);
     insert_protocol_group_marker(&store, &[0xfe]);
     let replacement_welcome = cgka_traits::MessageId::new(vec![0x88; 32]);
@@ -4355,14 +3853,7 @@ fn delete_local_group_data_rejects_blank_group_id() {
 fn delete_local_group_data_rolls_back_all_tables_on_failure() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let state = StoredAccountState {
-        label: "alice".to_owned(),
-        seen_events: Vec::new(),
-        last_transport_timestamp: None,
-        groups: vec![group("aa", "alpha")],
-    };
-    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
-        .unwrap();
+    save_groups(&app, vec![group("aa", "alpha")], 16);
     app.record_app_event(&app_event("msg-aa", "aa", 10))
         .unwrap();
     app.remember_encrypted_media_epoch_secret("aa", 0x8008, 7, &[1, 2, 3])
@@ -4451,6 +3942,28 @@ fn push_token(
         record_digest: record_digest.to_owned(),
         updated_at_ms: owner_ts,
     }
+}
+
+fn insert_contending_group(holder: &SqliteAccountStorage) {
+    holder
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES('cc', '', 1)",
+            [],
+        )
+        .unwrap();
+}
+
+fn update_contending_group(holder: &SqliteAccountStorage) {
+    holder
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE account_groups SET updated_at = 2 WHERE group_id_hex = 'cc'",
+            [],
+        )
+        .unwrap();
 }
 
 /// Runs `op` while a second connection holds the write lock, and releases the
@@ -4553,16 +4066,7 @@ fn push_token_apply_takes_immediate_write_lock_under_wal_contention() {
     // reader attempting a write upgrade hits `SQLITE_BUSY_SNAPSHOT` without
     // invoking the busy handler, whereas `BEGIN IMMEDIATE` waits via the busy
     // handler until the holder commits.
-    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, |holder| {
-        holder
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES('cc', '', 1)",
-                [],
-            )
-            .unwrap();
-    });
+    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, insert_contending_group);
     assert!(
         writer
             .apply_group_push_token(&push_token(&group_id, &member_id, 100, "d1"))
@@ -4570,16 +4074,7 @@ fn push_token_apply_takes_immediate_write_lock_under_wal_contention() {
     );
     hold.join();
 
-    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, |holder| {
-        holder
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE account_groups SET updated_at = 2 WHERE group_id_hex = 'cc'",
-                [],
-            )
-            .unwrap();
-    });
+    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, update_contending_group);
     assert!(
         writer
             .apply_group_push_token_tombstone(&push_tombstone(&group_id, &member_id, 0, 200, "r1"))
@@ -4798,19 +4293,7 @@ fn push_tombstones_keep_their_removal_proof_and_list_per_group() {
 fn push_gossip_state_tracks_the_current_membership() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let save = |groups: Vec<StoredAccountGroup>| {
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups,
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-    };
+    let save = |groups| save_groups(&app, groups, 16);
     let state = |group: &str| app.group_push_gossip_state(group).unwrap();
     assert!(!app.record_group_push_gossip_join("aa", 1).unwrap());
     assert_eq!(state("aa"), None);
@@ -4880,24 +4363,7 @@ fn push_gossip_state_tracks_the_current_membership() {
 fn a_welcome_opens_the_push_join_window_until_the_announce() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let save = |groups: Vec<StoredAccountGroup>| {
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups,
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-    };
-    let welcomed = |id: &str, welcome: &str| {
-        let mut group = group(id, "welcomed");
-        group.via_welcome_message_id_hex = Some(welcome.to_owned());
-        group
-    };
+    let save = |groups| save_groups(&app, groups, 16);
     let state = |group: &str| app.group_push_gossip_state(group).unwrap();
     let joining = || {
         app.joining_group_push_gossip_states()
@@ -4968,21 +4434,7 @@ fn a_welcome_opens_the_push_join_window_until_the_announce() {
 fn an_owed_push_announce_lasts_until_an_announce_built_under_it_or_a_new_welcome() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
-    let save = |welcome: &str| {
-        let mut welcomed = group("aa", "welcomed");
-        welcomed.via_welcome_message_id_hex = Some(welcome.to_owned());
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                seen_events: Vec::new(),
-                last_transport_timestamp: None,
-                groups: vec![welcomed],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
-    };
+    let save = |welcome: &str| save_groups(&app, vec![welcomed("aa", welcome)], 16);
     let owed = || {
         app.group_push_gossip_state("aa")
             .unwrap()
@@ -5068,17 +4520,7 @@ fn push_snapshot_owed_keeps_the_latest_add_for_the_current_membership() {
             .collect::<Vec<_>>()
     };
     assert!(!app.record_group_push_snapshot_owed("aa", 1).unwrap());
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            seen_events: Vec::new(),
-            last_transport_timestamp: None,
-            groups: vec![group("aa", "alpha"), group("bb", "beta")],
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group("aa", "alpha"), group("bb", "beta")], 16);
     assert_eq!(owed_groups(), Vec::new());
 
     // An announce row owes nothing; recording keeps the other columns.
@@ -5141,16 +4583,7 @@ fn stale_push_token_cleanup_chunks_stale_keys_and_does_not_bind_retained_members
     let group_id = "aa".repeat(32);
     {
         let conn = store.lock().unwrap();
-        // SAFETY: The raw handle is only used to lower this test connection's
-        // bind-parameter limit before any concurrent use; rusqlite keeps owning
-        // the connection and no pointer is retained.
-        unsafe {
-            rusqlite::ffi::sqlite3_limit(
-                conn.handle(),
-                rusqlite::ffi::SQLITE_LIMIT_VARIABLE_NUMBER,
-                1_000,
-            );
-        }
+        limit_bind_parameters(&conn);
         let mut token = conn
             .prepare(
                 "INSERT INTO group_push_tokens (
@@ -5229,6 +4662,49 @@ fn insert_read_and_chat_rows(store: &SqliteAccountStorage, group_id_hex: &str) {
     .unwrap();
 }
 
+fn insert_trusted_device_group(app: &SqliteAppStorage, id: &str, key_package: &str) {
+    assert!(
+        app.insert_device_group(&crate::DeviceGroupRecord {
+            group_id_hex: id.into(),
+            trust: crate::DeviceGroupTrust::Creating,
+            key_package_ref_hex: Some(key_package.into()),
+            recorded_at: 1,
+        })
+        .unwrap()
+    );
+    app.trust_device_group(
+        id,
+        crate::DeviceGroupTrust::Creating,
+        crate::DeviceGroupTrust::Created,
+        None,
+        1,
+        &crate::FirstTrustedRoster {
+            own: &[],
+            roster: &[],
+            now: 1,
+        },
+    )
+    .unwrap()
+    .unwrap();
+}
+
+fn insert_protocol_message(
+    store: &SqliteAccountStorage,
+    group_id: &[u8],
+    id: &MessageId,
+    state: i64,
+) {
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO cgka_messages (id, group_id, epoch, state, record)
+         VALUES (?1, ?2, 0, ?3, ?4)",
+            params![id.as_slice(), group_id, state, &[0_u8]],
+        )
+        .unwrap();
+}
+
 fn insert_protocol_group_marker(store: &SqliteAccountStorage, group_id: &[u8]) {
     store
         .lock()
@@ -5288,11 +4764,7 @@ fn app_messages_replay_order_matches_cursor_comparator() {
     store.record_app_event(&app_event("zzz", "aa", 60)).unwrap(); // insert_order 5 (later second)
 
     let rows = store
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: None,
-            kinds: None,
-            limit: None,
-        })
+        .app_messages(StoredAppMessageQuery::default())
         .unwrap();
 
     // The SQL ORDER BY must equal sorting the same rows by the cursor comparator.
@@ -5358,10 +4830,7 @@ fn seen_event_pruning_edges() {
         store
             .app_storage()
             .save_account_projection_state(
-                &StoredAccountState {
-                    label: "alice".to_owned(),
-                    ..StoredAccountState::default()
-                },
+                &account_state(Vec::new()),
                 capacity,
                 MAX_FUTURE_SKEW_SECS,
             )
@@ -5403,14 +4872,7 @@ fn seen_event_prune_query_work() {
         .unwrap();
     store
         .app_storage()
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                ..StoredAccountState::default()
-            },
-            0,
-            MAX_FUTURE_SKEW_SECS,
-        )
+        .save_account_projection_state(&account_state(Vec::new()), 0, MAX_FUTURE_SKEW_SECS)
         .unwrap();
     let mut conn = store.lock().unwrap();
     conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
@@ -5464,32 +4926,22 @@ fn seen_event_prune_query_work() {
 fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
     use cgka_traits::storage::GroupStorage;
     let store = SqliteAccountStorage::in_memory().unwrap();
-    let state = StoredAccountState {
-        label: "alice".into(),
-        seen_events: vec![],
-        last_transport_timestamp: None,
-        groups: vec![group("aa", "forgotten"), group("bb", "kept")],
-    };
-    store
-        .app_storage()
-        .save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+    let app = store.app_storage();
+    let state = account_state(vec![group("aa", "forgotten"), group("bb", "kept")]);
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .unwrap();
     insert_protocol_group_marker(&store, &[0xaa]);
     insert_protocol_group_marker(&store, &[0xbb]);
-    store
-        .app_storage()
-        .record_app_event(&app_event("msg-aa", "aa", 10))
+    app.record_app_event(&app_event("msg-aa", "aa", 10))
         .unwrap();
     assert!(
-        store
-            .app_storage()
-            .insert_device_group(&crate::DeviceGroupRecord {
-                group_id_hex: "aa".into(),
-                trust: crate::DeviceGroupTrust::Untrusted,
-                key_package_ref_hex: None,
-                recorded_at: 1,
-            })
-            .unwrap()
+        app.insert_device_group(&crate::DeviceGroupRecord {
+            group_id_hex: "aa".into(),
+            trust: crate::DeviceGroupTrust::Untrusted,
+            key_package_ref_hex: None,
+            recorded_at: 1,
+        })
+        .unwrap()
     );
     store
         .lock()
@@ -5516,71 +4968,38 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
     );
     assert!(!store.is_group_forgotten(&id).unwrap());
     assert!(store.list_groups().unwrap().contains(&id));
-    assert!(store.app_storage().device_group("aa").unwrap().is_some());
-    assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM app_events WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        1
-    );
+    assert!(app.device_group("aa").unwrap().is_some());
+    assert_eq!(group_row_count(&store, "app_events", "aa"), 1);
     store
         .lock()
         .unwrap()
         .execute_batch("DROP TRIGGER fail_forget")
         .unwrap();
-    let app = store.clone().app_storage();
-    let revision = app.notification_revision();
+    let observer = store.clone().app_storage();
+    let revision = observer.notification_revision();
     assert!(
         store
             .forget_group_local(&id, cgka_traits::Timestamp(100))
             .unwrap()
     );
-    assert!(app.notification_revision() > revision);
+    assert!(observer.notification_revision() > revision);
     assert!(
         !store
             .forget_group_local(&id, cgka_traits::Timestamp(100))
             .unwrap()
     );
     assert!(store.is_group_forgotten(&id).unwrap());
-    assert!(store.app_storage().device_group("aa").unwrap().is_none());
-    assert!(
-        store
-            .app_storage()
-            .pending_push_registration_removals()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(app.device_group("aa").unwrap().is_none());
+    assert!(app.pending_push_registration_removals().unwrap().is_empty());
     assert_eq!(
         store.list_groups().unwrap(),
         vec![cgka_traits::GroupId::new(vec![0xbb])]
     );
-    assert!(
-        store
-            .app_storage()
-            .local_group_deletion_frontier("aa")
-            .unwrap()
-            .is_none()
-    );
-    store
-        .app_storage()
-        .save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
+    assert!(app.local_group_deletion_frontier("aa").unwrap().is_none());
+    app.save_account_projection_state(&state, 16, MAX_FUTURE_SKEW_SECS)
         .unwrap();
     assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM account_groups WHERE group_id_hex = 'aa'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
+        group_row_count(&store, "account_groups", "aa"),
         0,
         "a stale app snapshot cannot restore the chat"
     );
@@ -5591,18 +5010,7 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
         ),
         "group awaiting fresh welcome",
     );
-    assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM account_groups WHERE group_id_hex = 'bb'",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        1
-    );
+    assert_eq!(group_row_count(&store, "account_groups", "bb"), 1);
 
     // D112: forgetting an ACTIVE trusted device group abandons its local
     // device-sync preparations in this same transaction. Ordinary chat
@@ -5615,30 +5023,7 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
             1,
         ))
         .unwrap();
-    let app = store.app_storage();
-    assert!(
-        app.insert_device_group(&crate::DeviceGroupRecord {
-            group_id_hex: "cc".into(),
-            trust: crate::DeviceGroupTrust::Creating,
-            key_package_ref_hex: Some("fresh".into()),
-            recorded_at: 1,
-        })
-        .unwrap()
-    );
-    app.trust_device_group(
-        "cc",
-        crate::DeviceGroupTrust::Creating,
-        crate::DeviceGroupTrust::Created,
-        None,
-        1,
-        &crate::FirstTrustedRoster {
-            own: &[],
-            roster: &[],
-            now: 1,
-        },
-    )
-    .unwrap()
-    .unwrap();
+    insert_trusted_device_group(&app, "cc", "fresh");
     app.put_device_rename(&crate::DeviceRenameRecord {
         slot_id_hex: "old-slot".into(),
         label: "Old edit".into(),
@@ -5707,18 +5092,7 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
     );
     assert!(store.get_group(&repair).is_ok());
     assert_eq!(app.device_renames().unwrap().len(), 1);
-    assert_eq!(
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM private_key_packages_received",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        2
-    );
+    assert_eq!(all_row_count(&store, "private_key_packages_received"), 2);
     assert_eq!(app.small_state_items().unwrap(), kept_items);
     assert_eq!(app.small_state_schedule().unwrap(), kept_schedule);
     assert!(app.unsent_small_state_items().unwrap().is_empty());
@@ -5791,29 +5165,7 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
     let mut removed = crate::base::test_support::sample_group(removed_id.clone(), 2, 1);
     removed.removed = true;
     store.put_group(&removed).unwrap();
-    assert!(
-        app.insert_device_group(&crate::DeviceGroupRecord {
-            group_id_hex: "dd".into(),
-            trust: crate::DeviceGroupTrust::Creating,
-            key_package_ref_hex: Some("old".into()),
-            recorded_at: 1,
-        })
-        .unwrap()
-    );
-    app.trust_device_group(
-        "dd",
-        crate::DeviceGroupTrust::Creating,
-        crate::DeviceGroupTrust::Created,
-        None,
-        1,
-        &crate::FirstTrustedRoster {
-            own: &[],
-            roster: &[],
-            now: 1,
-        },
-    )
-    .unwrap()
-    .unwrap();
+    insert_trusted_device_group(&app, "dd", "old");
     app.put_device_rename(&crate::DeviceRenameRecord {
         slot_id_hex: "kept-slot".into(),
         label: "Kept".into(),
@@ -5848,29 +5200,7 @@ fn forget_group_local_is_atomic_and_prevents_protocol_resurrection() {
             1,
         ))
         .unwrap();
-    assert!(
-        app.insert_device_group(&crate::DeviceGroupRecord {
-            group_id_hex: "ee".into(),
-            trust: crate::DeviceGroupTrust::Creating,
-            key_package_ref_hex: Some("unreadable".into()),
-            recorded_at: 1,
-        })
-        .unwrap()
-    );
-    app.trust_device_group(
-        "ee",
-        crate::DeviceGroupTrust::Creating,
-        crate::DeviceGroupTrust::Created,
-        None,
-        1,
-        &crate::FirstTrustedRoster {
-            own: &[],
-            roster: &[],
-            now: 1,
-        },
-    )
-    .unwrap()
-    .unwrap();
+    insert_trusted_device_group(&app, "ee", "unreadable");
     let kept_preparations = app.device_renames().unwrap();
     assert_eq!(
         store
@@ -5905,16 +5235,7 @@ fn group_reset_completion_rolls_back_and_keeps_replay_cutoff_after_rejoin() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let id = cgka_traits::GroupId::new(vec![0xaa]);
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".into(),
-            groups: vec![group("aa", "old membership")],
-            ..Default::default()
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group("aa", "old membership")], 16);
     assert!(
         store
             .forget_group_local(&id, cgka_traits::Timestamp(100))
@@ -5985,17 +5306,7 @@ fn secure_prune_scrubs_retained_edit_copies_before_reprojection() {
         };
         let store = open_plaintext_file(&path, options.clone());
         let app = store.app_storage();
-        app.save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".into(),
-                seen_events: vec![],
-                last_transport_timestamp: None,
-                groups: vec![group("aa", "edits")],
-            },
-            16,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+        save_groups(&app, vec![group("aa", "edits")], 16);
         let mut target = app_event("target", "aa", 100);
         target.plaintext = "retained original".into();
         app.record_app_event(&target).unwrap();
@@ -6238,17 +5549,11 @@ fn fill_unindexed_direct_conversation_members_does_not_clobber_newer_rows() {
     let new_peer = hex_id(0xcc, 32);
     let group_id = hex_id(0x11, 16);
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![direct_group(&group_id, &local, &old_peer)],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(
+        &store,
+        vec![direct_group(&group_id, &local, &old_peer)],
+        256,
+    );
     store
         .replace_direct_conversation_members(&group_id, &[local.clone(), new_peer.clone()])
         .unwrap();
@@ -6287,17 +5592,7 @@ fn fill_unindexed_direct_conversation_members_writes_when_empty() {
     let mut unindexed = direct_group(&group_id, &local, &peer);
     unindexed.direct_member_ids_hex = None;
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![unindexed],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![unindexed], 256);
     store.refresh_chat_list_rows(&local, &no_mentions).unwrap();
     assert_eq!(
         store.unindexed_direct_conversation_group_ids().unwrap(),
@@ -6325,17 +5620,7 @@ fn reset_direct_conversation_members_backfill_clears_index_and_marker() {
     let peer = hex_id(0xbb, 32);
     let group_id = hex_id(0x11, 16);
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![direct_group(&group_id, &local, &peer)],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![direct_group(&group_id, &local, &peer)], 256);
     store.refresh_chat_list_rows(&local, &no_mentions).unwrap();
     store
         .mark_account_import_complete("direct-conversation-members-backfill-v1")
@@ -6383,17 +5668,7 @@ fn persist_direct_index_follows_two_member_ids_not_stale_count() {
 
     let mut stale_count = direct_group(&group_id, &local, &peer);
     stale_count.member_count = Some(3);
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![stale_count],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![stale_count], 256);
     store.refresh_chat_list_rows(&local, &no_mentions).unwrap();
     let loaded = store
         .load_account_projection_state("alice", 16)
@@ -6413,17 +5688,7 @@ fn persist_direct_index_follows_two_member_ids_not_stale_count() {
 
     let mut stale_ids = direct_group(&group_id, &local, &peer);
     stale_ids.direct_member_ids_hex = Some(vec![local.clone(), peer.clone(), extra]);
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![stale_ids],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![stale_ids], 256);
     store.refresh_chat_list_rows(&local, &no_mentions).unwrap();
     assert!(
         store
@@ -6441,17 +5706,7 @@ fn replace_direct_conversation_members_rejects_non_two_member_slices() {
     let extra = hex_id(0xcc, 32);
     let group_id = hex_id(0x11, 16);
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![direct_group(&group_id, &local, &peer)],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![direct_group(&group_id, &local, &peer)], 256);
     store.refresh_chat_list_rows(&local, &no_mentions).unwrap();
 
     store
@@ -6495,17 +5750,7 @@ fn account_group_ids_defaulting_to_member_lists_only_default_rows() {
     // re-running the one-time backfill stays idempotent.
     let other_group = group("22", "Marmot Lab");
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-    store
-        .save_account_projection_state(
-            &StoredAccountState {
-                label: "alice".to_owned(),
-                groups: vec![group("11", "Marmot Lab"), other_group],
-                ..StoredAccountState::default()
-            },
-            256,
-            MAX_FUTURE_SKEW_SECS,
-        )
-        .unwrap();
+    save_groups(&store, vec![group("11", "Marmot Lab"), other_group], 256);
 
     // Both rows start at the default 'member', so both are candidates.
     assert_eq!(
@@ -6647,29 +5892,14 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
     let g_old = hex_id(0x22, 16);
     let g_new_reinit = hex_id(0x33, 16);
 
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group(&g_active, "Active"), group(&g_old, "Old")],
-            ..Default::default()
-        },
+    save_groups(
+        &app,
+        vec![group(&g_active, "Active"), group(&g_old, "Old")],
         16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    );
     app.set_native_push_enabled("alice", &account_id, true)
         .unwrap();
-    let registration = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: account_id.clone(),
-        platform: 1,
-        token_fingerprint: "fp-1".to_owned(),
-        server_pubkey_hex: "bb".repeat(32),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
+    let registration = push_registration("alice", account_id.clone(), "fp-1", "bb".repeat(32), 10);
     app.upsert_push_registration(registration.clone(), vec![1, 2, 3])
         .unwrap();
 
@@ -6777,20 +6007,15 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
     let mut g_reinit_already = group(&g_new_reinit, "AlreadyReinit");
     g_reinit_already.reinitialized = true;
     g_reinit_already.via_welcome_message_id_hex = Some("ee".repeat(32));
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![
-                group(&g_active, "Active"),
-                group(&g_old, "Old"),
-                g_reinit_already,
-            ],
-            ..Default::default()
-        },
+    save_groups(
+        &app,
+        vec![
+            group(&g_active, "Active"),
+            group(&g_old, "Old"),
+            g_reinit_already,
+        ],
         16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    );
     let stored_old = app.account_groups(Some(&g_old)).unwrap().pop().unwrap();
     assert!(stored_old.reinitialized);
 
@@ -6841,11 +6066,28 @@ fn reinitialized_projection_monotonicity_atomic_retirement_and_push_exclusion() 
     );
 }
 
-#[test]
-fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_per_group() {
+fn stitch_projected_groups(
+    store: &SqliteAccountStorage,
+    g1: cgka_traits::GroupId,
+    g2: cgka_traits::GroupId,
+) {
     use cgka_traits::GroupStorage;
     use cgka_traits::group::GroupReInitLineageEdge;
 
+    store
+        .record_group_reinit_lineage(&GroupReInitLineageEdge {
+            predecessor_group_id: g1,
+            successor_group_id: g2,
+            old_group_epoch: EpochId(1),
+            new_ciphersuite: 0x0021,
+            authenticated_at: cgka_traits::Timestamp(150),
+        })
+        .unwrap();
+    store.stitch_all_pending_reinit_continuity(200).unwrap();
+}
+
+#[test]
+fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_per_group() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = crate::base::test_support::gid(0x41);
@@ -6853,16 +6095,7 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
     let g1_hex = hex::encode(g1.as_slice());
     let g2_hex = hex::encode(g2.as_slice());
 
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".into(),
-            groups: vec![group(&g1_hex, ""), group(&g2_hex, "")],
-            ..Default::default()
-        },
-        16_384,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group(&g1_hex, ""), group(&g2_hex, "")], 16_384);
 
     let mut ev1 = app_event(&"11".repeat(32), &g1_hex, 100);
     ev1.plaintext = "from g1".into();
@@ -6871,28 +6104,13 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
     app.record_app_event_with_retention(&ev1, None).unwrap();
     app.record_app_event_with_retention(&ev2, None).unwrap();
 
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: g1.clone(),
-            successor_group_id: g2.clone(),
-            old_group_epoch: EpochId(1),
-            new_ciphersuite: 0x0021,
-            authenticated_at: cgka_traits::Timestamp(150),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    stitch_projected_groups(&store, g1, g2);
 
     let visible_head = app
-        .visible_app_messages(StoredAppMessageQuery {
-            group_id_hex: Some(g2_hex.clone()),
-            ..Default::default()
-        })
+        .visible_app_messages(group_message_query(&g2_hex))
         .unwrap();
     let visible_legacy = app
-        .visible_app_messages(StoredAppMessageQuery {
-            group_id_hex: Some(g1_hex.clone()),
-            ..Default::default()
-        })
+        .visible_app_messages(group_message_query(&g1_hex))
         .unwrap();
     assert_eq!(visible_head.len(), 2);
     assert!(visible_head.iter().all(|r| r.group_id_hex == g2_hex));
@@ -6906,10 +6124,7 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
 
     let after_g1 = app
         .visible_app_messages_after_insert_order(
-            StoredAppMessageQuery {
-                group_id_hex: Some(g2_hex.clone()),
-                ..Default::default()
-            },
+            group_message_query(&g2_hex),
             app.latest_app_message_insert_order(Some(&g1_hex)).unwrap() - 1,
         )
         .unwrap();
@@ -6917,18 +6132,8 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
     assert_eq!(after_g1[0].group_id_hex, g2_hex);
 
     // RawReplay stays strictly per-group without lineage expansion or relabeling.
-    let raw_g1 = app
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: Some(g1_hex.clone()),
-            ..Default::default()
-        })
-        .unwrap();
-    let raw_g2 = app
-        .app_messages(StoredAppMessageQuery {
-            group_id_hex: Some(g2_hex),
-            ..Default::default()
-        })
-        .unwrap();
+    let raw_g1 = app.app_messages(group_message_query(&g1_hex)).unwrap();
+    let raw_g2 = app.app_messages(group_message_query(g2_hex)).unwrap();
     assert_eq!(raw_g1.len(), 1);
     assert_eq!(raw_g1[0].group_id_hex, g1_hex);
     assert_eq!(raw_g1[0].plaintext, "from g1");
@@ -6938,9 +6143,6 @@ fn visible_app_messages_and_insert_order_follow_reinit_lineage_while_raw_stays_p
 
 #[test]
 fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved_on_save() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let g1 = crate::base::test_support::gid(0x51);
@@ -6952,26 +6154,8 @@ fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved
     stub.reinitialized = true;
     stub.components = Vec::new();
     let live = group(&g2_hex, "");
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".into(),
-            groups: vec![stub, live.clone()],
-            ..Default::default()
-        },
-        16_384,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: g1,
-            successor_group_id: g2,
-            old_group_epoch: EpochId(1),
-            new_ciphersuite: 0x0021,
-            authenticated_at: cgka_traits::Timestamp(150),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    save_groups(&app, vec![stub, live.clone()], 16_384);
+    stitch_projected_groups(&store, g1, g2);
 
     // Keyed lookup sees G1 while full-account projection hides superseded stub.
     assert!(app.account_groups(Some(&g1_hex)).unwrap().len() == 1);
@@ -6980,16 +6164,7 @@ fn reinit_hidden_continuity_import_stub_excluded_from_account_list_and_preserved
     assert_eq!(listed[0].group_id_hex, g2_hex);
 
     // Saving only the filtered visible groups must not delete the hidden G1 continuity stub.
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".into(),
-            groups: vec![live],
-            ..Default::default()
-        },
-        16_384,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![live], 16_384);
     assert_eq!(app.account_groups(Some(&g1_hex)).unwrap().len(), 1);
 }
 
@@ -7181,29 +6356,10 @@ fn push_v2_records_tombstones_and_rollback_horizon_reconcile_round_trip() {
     );
 
     // Server KEM config auto-queues shares ONLY when key changes and registration targets server.
-    app.save_account_projection_state(
-        &StoredAccountState {
-            label: "alice".to_owned(),
-            groups: vec![group(&g, "PushV2Group")],
-            ..Default::default()
-        },
-        16,
-        MAX_FUTURE_SKEW_SECS,
-    )
-    .unwrap();
+    save_groups(&app, vec![group(&g, "PushV2Group")], 16);
     app.set_native_push_enabled("alice", &"aa".repeat(32), true)
         .unwrap();
-    let reg = AccountPushRegistration {
-        account_label: "alice".to_owned(),
-        account_id_hex: "aa".repeat(32),
-        platform: 1,
-        token_fingerprint: "fp-v2".to_owned(),
-        server_pubkey_hex: server.clone(),
-        relay_hint: None,
-        created_at_ms: 10,
-        updated_at_ms: 10,
-        last_shared_at_ms: None,
-    };
+    let reg = push_registration("alice", "aa".repeat(32), "fp-v2", server.clone(), 10);
     app.upsert_push_registration(reg, vec![1, 2, 3]).unwrap();
     app.complete_push_registration_share(&g, "fp-v2", 10)
         .unwrap();
@@ -7291,16 +6447,7 @@ fn push_v2_token_apply_takes_immediate_write_lock_under_wal_contention() {
         inactive_since_epoch: None,
     };
 
-    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, |holder| {
-        holder
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES('cc', '', 1)",
-                [],
-            )
-            .unwrap();
-    });
+    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, insert_contending_group);
     assert!(
         writer
             .apply_group_push_token_v2(&tok)
@@ -7308,16 +6455,7 @@ fn push_v2_token_apply_takes_immediate_write_lock_under_wal_contention() {
     );
     hold.join();
 
-    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, |holder| {
-        holder
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE account_groups SET updated_at = 2 WHERE group_id_hex = 'cc'",
-                [],
-            )
-            .unwrap();
-    });
+    let hold = db.hold_write_lock(Release::WhenTheStoreWaits, update_contending_group);
     assert!(
         writer
             .apply_group_push_token_v2_tombstone(&tomb)
