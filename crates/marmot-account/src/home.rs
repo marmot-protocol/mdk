@@ -1134,7 +1134,26 @@ impl AccountHome {
         let preserve = self
             .secret_store
             .has_secret_for_account_id(&account.account_id_hex)?;
-        self.remove_account_inner(account_ref, Some(&account), preserve)
+        // The reset moves the whole account directory away, `key-security.json`
+        // with it, and the same key is imported again right after. Keep a
+        // revealed key (0x00) revealed: 0x00 never goes back to the unknown
+        // default. An explicit removal still forgets it.
+        let was_weak = self.key_security_byte(&account.label)? == 0x00;
+        self.remove_account_inner(account_ref, Some(&account), preserve)?;
+        if was_weak {
+            let _guard = self
+                .mutation_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            write_private_json(
+                self.account_dir(&account.label)
+                    .join(ACCOUNT_KEY_SECURITY_FILE),
+                &StoredKeySecurity {
+                    key_security_byte: 0x00,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub fn add_public_account(&self, public_key: &str) -> AccountHomeResult<AccountSummary> {

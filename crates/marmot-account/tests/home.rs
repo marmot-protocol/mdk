@@ -3532,3 +3532,46 @@ fn reconcile_pending_credential_cleanup_removes_orphaned_secrets_after_public_re
         );
     }
 }
+
+/// A setup reset moves the whole account directory away and the same key is
+/// imported again right after it. A key the user already revealed must still
+/// read 0x00 then, instead of the unknown default.
+#[test]
+fn account_home_reset_incomplete_setup_keeps_a_revealed_key_weak_for_the_reimport() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    assert_eq!(
+        home.key_security_byte(&created.account_id_hex).unwrap(),
+        0x00
+    );
+
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+    assert!(home.account(&created.label).is_err());
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x00
+    );
+}
+
+/// Only the reset keeps the marker. An explicit removal wipes the account, and
+/// a later import of the same key starts from the unknown default again.
+#[test]
+fn account_home_remove_account_still_forgets_a_revealed_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+
+    home.remove_account(&created.label).unwrap();
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x02
+    );
+}
