@@ -157,7 +157,8 @@ pub(crate) fn deployment_has_usable_media_endpoint(config: &MarmotAppConfig) -> 
 }
 
 /// Trusted origin strings for `RemoteImage` avatar host-policy checks:
-/// deployment media endpoints plus the deployment group-image endpoint.
+/// deployment media endpoints, the deployment group-image endpoint, and the
+/// deployment profile-image endpoint.
 pub(crate) fn deployment_trusted_avatar_origins(config: &MarmotAppConfig) -> Vec<String> {
     let mut origins = Vec::new();
     for raw in config
@@ -165,12 +166,16 @@ pub(crate) fn deployment_trusted_avatar_origins(config: &MarmotAppConfig) -> Vec
         .new_group_media_endpoints
         .iter()
         .chain(config.deployment.group_image_endpoint.iter())
+        .chain(config.deployment.profile_image_endpoint.iter())
     {
         if let Ok(url) = url::Url::parse(raw)
             && crate::media::validate_blossom_fetch_url(&url, config.allow_loopback_blob_endpoints)
                 .is_ok()
         {
-            origins.push(raw.clone());
+            let origin = url.origin().ascii_serialization();
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
         }
     }
     origins
@@ -969,5 +974,440 @@ mod tests {
                 expected
             );
         }
+    }
+
+    fn seed_dm_group(
+        group_id_hex: &str,
+        account_id_hex: &str,
+        peer_hex: &str,
+        pending_confirmation: bool,
+    ) -> storage_sqlite::StoredAccountGroup {
+        let mut group = crate::AppGroupRecord::new(
+            group_id_hex.to_owned(),
+            crate::AppGroupNostrRoutingComponent::new(
+                cgka_traits::app_components::NostrRoutingV1 {
+                    nostr_group_id: [1; 32],
+                    relays: vec!["wss://relay.example".into()],
+                },
+            )
+            .unwrap(),
+            String::new(),
+            String::new(),
+            crate::AppGroupImageInput::default(),
+            crate::AppGroupAdminPolicyComponent::new(vec![]),
+            crate::AppGroupMessageRetentionComponent::disabled(),
+        );
+        group.member_count = Some(2);
+        group.presentation_member_ids_hex =
+            Some(vec![account_id_hex.to_owned(), peer_hex.to_owned()]);
+        group.pending_confirmation = pending_confirmation;
+        crate::conversions::stored_group_from_app_group(&group)
+    }
+
+    fn seed_peer_picture(app: &crate::MarmotApp, peer_hex: &str, picture: &str) {
+        let mut record = app.directory().empty_directory_record_for_test(peer_hex);
+        record.profile = Some(crate::UserProfileMetadata {
+            picture: Some(picture.to_owned()),
+            created_at: 42,
+            ..Default::default()
+        });
+        app.directory()
+            .save_directory_entry_for_test(&record)
+            .unwrap();
+    }
+
+    /// Regression for mdk#4530: White Noise's configured profile image server
+    /// (`https://blossom.primal.net`) must be trusted for automatic `RemoteImage`
+    /// avatar acquisition under default `TrustedServersOnly` with empty
+    /// `trusted_fetch_senders`, while unrelated hosts, sender-audience,
+    /// network-class, pending-invitation, and block-list gates remain enforced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn white_noise_deployment_trusts_profile_image_server_for_automatic_avatars() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let config = MarmotAppConfig {
+            attachment_acquisition_mode: AttachmentAcquisitionMode::HostManaged,
+            ..MarmotAppConfig::white_noise()
+        };
+        assert_eq!(
+            deployment_trusted_avatar_origins(&config),
+            vec![
+                "https://blossom.divine.video".to_owned(),
+                "https://blossom.ditto.pub".to_owned(),
+                "https://blossom.primal.net".to_owned(),
+            ]
+        );
+
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            config.clone(),
+        );
+        let runtime = app.runtime();
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+
+        assert!(
+            runtime
+                .trusted_fetch_senders("alice")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            runtime.automatic_fetch_policy("alice").await.unwrap(),
+            AutomaticFetchPolicy::default()
+        );
+
+        let gen_unmetered = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_unmetered, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+
+        let accepted_primal_group = "aa".repeat(16);
+        let accepted_third_party_group = "cc".repeat(16);
+        let pending_primal_group = "ee".repeat(16);
+        let bob = "bb".repeat(32);
+        let carol = "dd".repeat(32);
+        let dave = "ff".repeat(32);
+
+        seed_peer_picture(&app, &bob, "https://blossom.primal.net/bob.png");
+        seed_peer_picture(&app, &carol, "https://third-party.example/carol.png");
+        seed_peer_picture(&app, &dave, "https://blossom.primal.net/dave.png");
+
+        app_storage
+            .save_account_projection_state(
+                &storage_sqlite::StoredAccountState {
+                    label: "alice".into(),
+                    groups: vec![
+                        seed_dm_group(&accepted_primal_group, &alice.account_id_hex, &bob, false),
+                        seed_dm_group(
+                            &accepted_third_party_group,
+                            &alice.account_id_hex,
+                            &carol,
+                            false,
+                        ),
+                        seed_dm_group(&pending_primal_group, &alice.account_id_hex, &dave, true),
+                    ],
+                    ..Default::default()
+                },
+                100,
+                120,
+            )
+            .unwrap();
+        app_storage
+            .refresh_chat_list_rows(&alice.account_id_hex, &|_, _| false)
+            .unwrap();
+
+        let now = crate::unix_now_seconds();
+        let identity_target = |group: &str, peer: &str| {
+            let input = app_storage.chat_presentation_input(group).unwrap().unwrap();
+            let (selected, _) =
+                super::super::avatar::selected_identity(&app, &input, &alice.account_id_hex, peer)
+                    .unwrap();
+            let presentation = app_storage
+                .avatar_target_presentation(group, Some(peer), &selected, now)
+                .unwrap()
+                .unwrap();
+            presentation.target
+        };
+
+        // Run real presentation maintenance so the pending invitation chat binds
+        // its avatar source without creating automatic demand.
+        let shared_storage = app.shared_storage().unwrap();
+        while crate::chat_presentation::maintenance::prepare_batch(
+            &storage,
+            &shared_storage,
+            &alice.account_id_hex,
+        )
+        .unwrap()
+        {}
+        // Confirm the pending invitation chat created no automatic avatar demand
+        // even though its peer uses blossom.primal.net.
+        assert!(
+            app_storage
+                .chat_avatar_reference(&pending_primal_group)
+                .unwrap()
+                .is_some(),
+            "pending chat should bind its avatar source"
+        );
+        // Clear any non-pending chat-level demands first by checking claims directly below.
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let default_filter = runtime.shared.attachment_permissions.avatar_work_filter(
+            &store_id,
+            &alice.account_id_hex,
+            &config,
+            AutomaticFetchPolicy::default(),
+        );
+        let claimed_chat = app_storage
+            .claim_avatar_acquisition_filtered(now, &default_filter)
+            .unwrap()
+            .expect("accepted chat avatar on blossom.primal.net must be claimable");
+        assert!(matches!(
+            claimed_chat.descriptor,
+            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
+                if url == "https://blossom.primal.net/bob.png"
+        ));
+        // Neither carol's third-party avatar nor dave's pending-invitation avatar is claimable.
+        assert!(
+            app_storage
+                .claim_avatar_acquisition_filtered(now, &default_filter)
+                .unwrap()
+                .is_none(),
+            "third-party avatar and pending-invitation avatar must not be claimable"
+        );
+
+        let bob_target = identity_target(&accepted_primal_group, &bob);
+        let carol_target = identity_target(&accepted_third_party_group, &carol);
+
+        // 1. Default White Noise deployment allows automatic acquisition from blossom.primal.net.
+        let bob_res = runtime
+            .request_avatar_assets("alice", vec![bob_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_res[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::Queued),
+            "configured profile image server must not be HeldForPolicy under default TrustedServersOnly"
+        );
+        assert!(
+            app_storage
+                .avatar_remote_image_allowed(
+                    &accepted_primal_group,
+                    Some(&bob),
+                    "https://blossom.primal.net/bob.png",
+                    &default_filter,
+                )
+                .unwrap()
+        );
+        let claimed = app_storage
+            .claim_avatar_acquisition_filtered(now, &default_filter)
+            .unwrap()
+            .expect("identity avatar on blossom.primal.net must be claimable");
+        assert!(matches!(
+            claimed.descriptor,
+            storage_sqlite::SelectedAvatar::RemoteImage { ref url, .. }
+                if url == "https://blossom.primal.net/bob.png"
+        ));
+
+        // 2. Unrelated third-party host is still rejected under TrustedServersOnly.
+        let carol_res = runtime
+            .request_avatar_assets("alice", vec![carol_target])
+            .await
+            .unwrap();
+        assert_eq!(
+            carol_res[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        assert!(
+            !app_storage
+                .avatar_remote_image_allowed(
+                    &accepted_third_party_group,
+                    Some(&carol),
+                    "https://third-party.example/carol.png",
+                    &default_filter,
+                )
+                .unwrap()
+        );
+        assert!(
+            app_storage
+                .claim_avatar_acquisition_filtered(now, &default_filter)
+                .unwrap()
+                .is_none()
+        );
+
+        // Release bob's in-flight leases back to queued so policy restrictions can be re-evaluated.
+        app_storage.resume_avatar_acquisition().unwrap();
+
+        // 3. Sender-audience restriction (TrustedOnly) remains intact even on blossom.primal.net.
+        let trusted_only = AutomaticFetchPolicy {
+            sender_audience: AutoFetchSenderAudience::TrustedOnly,
+            ..AutomaticFetchPolicy::default()
+        };
+        runtime
+            .set_automatic_fetch_policy("alice", trusted_only)
+            .await
+            .unwrap();
+        let bob_trusted_only = runtime
+            .request_avatar_assets("alice", vec![bob_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_trusted_only[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        runtime
+            .set_automatic_fetch_policy("alice", AutomaticFetchPolicy::default())
+            .await
+            .unwrap();
+
+        // 4. Network-class restriction (Restricted / Lockdown Mode) remains intact.
+        let gen_restricted = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_restricted, RuntimeNetworkClass::Restricted)
+                .await
+                .unwrap()
+        );
+        let bob_restricted = runtime
+            .request_avatar_assets("alice", vec![bob_target.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_restricted[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForPolicy)
+        );
+        let gen_unmetered2 = runtime.begin_network_class_update("alice").await.unwrap();
+        assert!(
+            runtime
+                .set_runtime_network_class("alice", gen_unmetered2, RuntimeNetworkClass::Unmetered)
+                .await
+                .unwrap()
+        );
+
+        // 5. Block-list restriction remains intact even on blossom.primal.net.
+        app_storage
+            .adopt_block_list(
+                &storage_sqlite::StoredBlockList {
+                    event_id: "11".repeat(32),
+                    event_created_at: now,
+                    ..Default::default()
+                },
+                &[(bob.clone(), true)],
+                (now as i64).saturating_mul(1000),
+                &alice.account_id_hex,
+                &|_, _| false,
+            )
+            .unwrap();
+        let bob_blocked = runtime
+            .request_avatar_assets("alice", vec![bob_target])
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_blocked[0].acquisition,
+            Some(storage_sqlite::AvatarAcquisitionState::HeldForBlockedAccount)
+        );
+        assert!(
+            app_storage
+                .claim_avatar_acquisition_filtered(now, &default_filter)
+                .unwrap()
+                .is_none()
+        );
+
+        runtime.shutdown_and_close().await.unwrap();
+    }
+
+    #[test]
+    fn profile_image_endpoint_validation_and_attachment_host_policy_separation() {
+        // Custom valid profile image endpoint is normalized and trusted for avatars only.
+        let custom_config = MarmotAppConfig {
+            deployment: crate::MarmotDeployment {
+                profile_image_endpoint: Some(" https://AVATARS.CUSTOM.EXAMPLE:443/upload ".into()),
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        };
+        let custom_origins = deployment_trusted_avatar_origins(&custom_config);
+        assert_eq!(
+            custom_origins,
+            vec!["https://avatars.custom.example".to_owned()]
+        );
+        assert!(storage_sqlite::url_matches_trusted_origins(
+            "https://avatars.custom.example/pic.png",
+            &custom_origins,
+        ));
+        assert!(!storage_sqlite::url_matches_trusted_origins(
+            "https://blossom.primal.net/pic.png",
+            &custom_origins,
+        ));
+
+        // Attachment host policy stays completely separate from profile_image_endpoint.
+        assert!(
+            !deployment_has_usable_media_endpoint(&custom_config),
+            "profile_image_endpoint must not satisfy attachment TrustedServersOnly host policy"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let alice = marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            MarmotAppConfig {
+                attachment_acquisition_mode: AttachmentAcquisitionMode::NativeAutomatic,
+                deployment: crate::MarmotDeployment {
+                    profile_image_endpoint: Some("https://blossom.primal.net".into()),
+                    ..crate::MarmotDeployment::neutral()
+                },
+                ..MarmotAppConfig::default()
+            },
+        );
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        let store_id = app_storage.attachment_store_identity().unwrap();
+        let permissions = Permissions::default();
+        let block = permissions
+            .evaluate_automatic_attachment(
+                &app_storage,
+                &store_id,
+                &alice.account_id_hex,
+                &app.inner.config,
+                true,
+                AutomaticFetchPolicy::default(),
+                "image/png",
+                &"33".repeat(32),
+            )
+            .unwrap();
+        assert_eq!(
+            block,
+            Some(PolicyBlockReason::UntrustedHost),
+            "group attachment auto-fetch must remain blocked when only profile_image_endpoint is set"
+        );
+
+        // Absent or invalid profile image endpoints are ignored cleanly.
+        assert!(deployment_trusted_avatar_origins(&MarmotAppConfig::default()).is_empty());
+        for invalid in [
+            "",
+            "   ",
+            "not a url",
+            "http://avatars.custom.example",
+            "https://127.0.0.1",
+            "https://10.0.0.5",
+            "https://user:pass@avatars.custom.example",
+            "https://avatars.custom.example#frag",
+            "http://127.0.0.1:8080",
+        ] {
+            let cfg = MarmotAppConfig {
+                allow_loopback_blob_endpoints: false,
+                deployment: crate::MarmotDeployment {
+                    profile_image_endpoint: Some(invalid.into()),
+                    ..crate::MarmotDeployment::neutral()
+                },
+                ..MarmotAppConfig::default()
+            };
+            assert!(
+                deployment_trusted_avatar_origins(&cfg).is_empty(),
+                "invalid profile_image_endpoint must be ignored: {invalid:?}"
+            );
+        }
+
+        // Loopback HTTP profile_image_endpoint respects allow_loopback_blob_endpoints.
+        let loopback_cfg = MarmotAppConfig {
+            allow_loopback_blob_endpoints: true,
+            deployment: crate::MarmotDeployment {
+                profile_image_endpoint: Some("http://127.0.0.1:8080".into()),
+                ..crate::MarmotDeployment::neutral()
+            },
+            ..MarmotAppConfig::default()
+        };
+        assert_eq!(
+            deployment_trusted_avatar_origins(&loopback_cfg),
+            vec!["http://127.0.0.1:8080".to_owned()]
+        );
     }
 }

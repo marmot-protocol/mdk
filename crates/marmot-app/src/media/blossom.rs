@@ -1999,6 +1999,23 @@ async fn profile_operation_timeout<T>(
         .map_err(|_| AppError::BlobStore("request timed out".into()))?
 }
 
+pub(crate) fn validate_profile_image_redirect_with_origins(
+    current: &Url,
+    location: &str,
+    trusted_origins: Option<&[String]>,
+) -> Result<Url, AppError> {
+    let next =
+        parse_profile_image_redirect_url(current, location).map_err(AppError::UnsafeMediaFetch)?;
+    if let Some(origins) = trusted_origins
+        && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
+    {
+        return Err(AppError::UnsafeMediaFetch(
+            "avatar redirect target is outside trusted deployment origins".into(),
+        ));
+    }
+    Ok(next)
+}
+
 async fn fetch_profile_image_impl(
     url: &str,
     max_bytes: u64,
@@ -2021,16 +2038,11 @@ async fn fetch_profile_image_impl(
         None,
         move |url| async move { media_http_client_for_profile(&url, clients).await },
         move |current, location| {
-            let next = parse_profile_image_redirect_url(current, location)
-                .map_err(AppError::UnsafeMediaFetch)?;
-            if let Some(origins) = trusted_origins.as_deref()
-                && !storage_sqlite::url_matches_trusted_origins(next.as_str(), origins)
-            {
-                return Err(AppError::UnsafeMediaFetch(
-                    "avatar redirect target is outside trusted deployment origins".into(),
-                ));
-            }
-            Ok(next)
+            validate_profile_image_redirect_with_origins(
+                current,
+                location,
+                trusted_origins.as_deref(),
+            )
         },
     )
     .await
