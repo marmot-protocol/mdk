@@ -392,6 +392,7 @@ async fn setup_continuous_delivery_catch_up_fixture(
             .operation
             .expect("eligible fixture members");
         bob_client.sync().await.unwrap();
+        bob_client.accept_group_invite(&group).unwrap();
         drop(alice_client);
 
         let published_before = setup_relay.published_events.lock().unwrap().len();

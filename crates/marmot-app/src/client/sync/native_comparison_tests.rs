@@ -60,6 +60,8 @@ async fn crypto_fixture() -> CryptoFixture {
         receiver.runtime.group_record(&group).unwrap().members.len(),
         2
     );
+    receiver.accept_group_invite(&group).unwrap();
+    receiver.sync_runtime_groups().await.unwrap();
     receiver.take_pending_applied_sync_summary();
     receiver.take_pending_projection_updates();
     CryptoFixture {

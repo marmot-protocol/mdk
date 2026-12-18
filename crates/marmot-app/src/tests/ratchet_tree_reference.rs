@@ -2990,6 +2990,14 @@ async fn rejoin_retry_succeeds_without_blob_cache() {
             .rejoin_invitations
             .is_empty()
     );
+    if bob
+        .state
+        .groups
+        .get(&group_id)
+        .is_some_and(|group| group.pending_confirmation)
+    {
+        bob.accept_group_invite(&group_id).unwrap();
+    }
     assert!(
         bob.send(&group_id, b"after-uncached-rejoin").await.is_ok(),
         "direct tree_bytes pass-through must complete rejoin without blob cache"

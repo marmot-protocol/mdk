@@ -231,6 +231,7 @@ async fn frozen_wake_collection_body() {
         )
     })
     .await;
+    crate::accept_joined_invite(&runtime_bob_boot1, "bob", &group_id, CATCH_UP_DEADLINE).await;
     // GroupJoined deliberately publishes as soon as the durable projection is
     // visible; it no longer implies that the background ordinary-subscription
     // rebuild has finished. This test cares about cursor persistence, so await

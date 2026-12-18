@@ -5626,7 +5626,12 @@ impl AppClient {
         // removed while it signs out sends only its SelfRemove (mdk#2628 D67).
         let sign_out_step = self.sign_out_step_permit()?;
         let removed_while_signing_out = sign_out_step.held();
-        let removed_registration = if removed_while_signing_out {
+        let pending_invitation = self
+            .state
+            .groups
+            .get(group_id)
+            .is_some_and(|group| group.pending_confirmation);
+        let removed_registration = if removed_while_signing_out || pending_invitation {
             None
         } else {
             self.drain_push_registration_removal_before_departure(group_id)
@@ -5717,13 +5722,21 @@ impl AppClient {
         // come before the wait ends, and the chat is then reported, not left
         // (mdk#2818).
         if !matches!(reason, AccountLeaveReason::SignOutAsAdmin) {
-            self.app.set_group_self_membership(
-                &self.state.label,
-                &hex::encode(group_id.as_slice()),
-                SelfMembership::Left,
-            )?;
+            self.record_local_group_departure(group_id)?;
         }
         Ok(summary)
+    }
+
+    fn record_local_group_departure(&mut self, group_id: &GroupId) -> Result<(), AppError> {
+        self.app.set_group_self_membership(
+            &self.state.label,
+            &hex::encode(group_id.as_slice()),
+            SelfMembership::Left,
+        )?;
+        if let Some(group) = self.state.groups.get_mut(group_id) {
+            group.self_membership = SelfMembership::Left;
+        }
+        Ok(())
     }
 
     /// One-time open/upgrade backfill of `account_groups.self_membership`.
@@ -5913,6 +5926,7 @@ impl AppClient {
         }
         if authoritative.self_membership != SelfMembership::Member
             || !authoritative.pending_confirmation
+            || authoritative.leave_requested_at_ms.is_some()
         {
             return Err(AppError::GroupInviteNotPending);
         }
@@ -5936,7 +5950,7 @@ impl AppClient {
             .audit_v5_probe
             .as_mut()
             .and_then(|probe| probe.begin_confirmation(group));
-        let result = self.set_group_invite_confirmation(group_id, false, archived);
+        let result = self.settle_group_invite(group_id, archived);
         if result.is_err()
             && let (Some(probe), Some(origin)) = (&mut self.audit_v5_probe, audit_origin)
         {
@@ -5983,7 +5997,7 @@ impl AppClient {
                             AccountLeaveReason::User,
                         )
                         .await?;
-                    let group = self.set_group_invite_confirmation(group_id, false, true)?;
+                    let group = self.settle_group_invite(group_id, true)?;
                     Ok(GroupInviteDeclineResult { group, summary })
                 }),
                 marmot_observability::success_or_failure,
@@ -9204,10 +9218,9 @@ impl AppClient {
         observed.run(work, marmot_observability::success_or_failure)
     }
 
-    fn set_group_invite_confirmation(
+    fn settle_group_invite(
         &mut self,
         group_id: &GroupId,
-        pending_confirmation: bool,
         archived: bool,
     ) -> Result<AppGroupRecord, AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -9217,8 +9230,17 @@ impl AppClient {
             .get_hex_mut(&group_id_hex)
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.clone()))?;
         let previous_pending_confirmation = group.pending_confirmation;
+        if previous_pending_confirmation && group.self_membership == SelfMembership::Left {
+            self.app
+                .account_storage(&self.state.label)?
+                .app_storage()
+                .restrict_declined_invitation(
+                    &group_id_hex,
+                    group.via_welcome_message_id_hex.as_deref(),
+                )?;
+        }
         let previous_archived = group.archived;
-        group.pending_confirmation = pending_confirmation;
+        group.pending_confirmation = false;
         group.archived = archived;
         let updated = group.clone();
         self.mark_group_projection_dirty_hex(group_id_hex.clone());
@@ -9228,6 +9250,20 @@ impl AppClient {
                 group.archived = previous_archived;
             }
             return Err(err);
+        }
+        if !group_is_terminal(&self.runtime, group_id) {
+            let departure_only = updated.departure_routes_only(&self.app, &self.state.label)?;
+            self.pending_runtime_group_subscription_refresh |=
+                self.routing.replace_group_route_plan(
+                    group_id,
+                    updated
+                        .transport_subscriptions(group_id)
+                        .unwrap_or_default(),
+                    departure_only,
+                );
+            if previous_pending_confirmation && !departure_only {
+                self.pending_convergence_groups.insert(group_id.clone());
+            }
         }
         Ok(updated)
     }
@@ -9676,7 +9712,13 @@ impl AppClient {
                 }
                 continue;
             }
+            let departure_only = group.departure_routes_only(&self.app, &self.state.label)?;
             let Ok(subscriptions) = group.transport_subscriptions(&group_id) else {
+                if departure_only {
+                    refresh.routing_changed |=
+                        self.routing
+                            .replace_group_route_plan(&group_id, Vec::new(), true);
+                }
                 tracing::warn!(
                     target: "marmot_app::client",
                     method = "refresh_group_routes",
@@ -9685,7 +9727,10 @@ impl AppClient {
                 );
                 continue;
             };
-            if self.routing.replace_group_routes(&group_id, subscriptions) {
+            if self
+                .routing
+                .replace_group_route_plan(&group_id, subscriptions, departure_only)
+            {
                 refresh.routing_changed = true;
             }
         }

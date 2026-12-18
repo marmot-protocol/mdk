@@ -707,6 +707,11 @@ async fn native_error_keeps_fairness() {
         .operation
         .expect("eligible fixture members");
     fixture.receiver.sync().await.unwrap();
+    fixture
+        .receiver
+        .accept_group_invite(&healthy_group)
+        .unwrap();
+    fixture.receiver.sync_runtime_groups().await.unwrap();
     let (mut healthy_events, healthy_expected) =
         encrypted_texts(&mut fixture.sender, &healthy_group).await;
     // More than two turns must remain eligible independently of the failing
@@ -999,6 +1004,15 @@ async fn runner_owned_history_releases_post_join_maintenance() {
     timeout(Duration::from_secs(15), async {
         loop {
             receiver.sync().await.unwrap();
+            if receiver
+                .state
+                .groups
+                .get(&group)
+                .is_some_and(|group| group.pending_confirmation)
+            {
+                receiver.accept_group_invite(&group).unwrap();
+                receiver.sync_runtime_groups().await.unwrap();
+            }
             receiver
                 .advance_post_join_maintenance_subscriptions()
                 .await
@@ -1213,6 +1227,15 @@ async fn post_join_does_not_force_account_wide_fresh_activation() {
     timeout(Duration::from_secs(15), async {
         loop {
             receiver.sync().await.unwrap();
+            if receiver
+                .state
+                .groups
+                .get(&existing_group)
+                .is_some_and(|group| group.pending_confirmation)
+            {
+                receiver.accept_group_invite(&existing_group).unwrap();
+                receiver.sync_runtime_groups().await.unwrap();
+            }
             receiver
                 .advance_post_join_maintenance_subscriptions()
                 .await
@@ -1286,6 +1309,14 @@ async fn post_join_does_not_force_account_wide_fresh_activation() {
     timeout(Duration::from_secs(15), async {
         loop {
             receiver.sync().await.unwrap();
+            if receiver
+                .state
+                .groups
+                .get(&new_group)
+                .is_some_and(|group| group.pending_confirmation)
+            {
+                receiver.accept_group_invite(&new_group).unwrap();
+            }
             receiver
                 .advance_post_join_maintenance_subscriptions()
                 .await
@@ -1423,6 +1454,17 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
     timeout(Duration::from_secs(15), async {
         loop {
             receiver.sync().await.unwrap();
+            for group in [&unrelated_group, &rejoin_group] {
+                if receiver
+                    .state
+                    .groups
+                    .get(group)
+                    .is_some_and(|record| record.pending_confirmation)
+                {
+                    receiver.accept_group_invite(group).unwrap();
+                    receiver.sync_runtime_groups().await.unwrap();
+                }
+            }
             receiver
                 .advance_post_join_maintenance_subscriptions()
                 .await
@@ -1540,6 +1582,14 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
         "test must publish the message after the replacement Welcome and before receiver installs it"
     );
 
+    if receiver
+        .state
+        .groups
+        .get(&rejoin_group)
+        .is_some_and(|group| group.pending_confirmation)
+    {
+        receiver.accept_group_invite(&rejoin_group).unwrap();
+    }
     timeout(Duration::from_secs(15), async {
         loop {
             receiver.sync().await.unwrap();

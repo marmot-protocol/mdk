@@ -42,6 +42,35 @@ pub struct InvitationDecisionWork {
 }
 
 impl SqliteAppStorage {
+    /// Remember a decline before clearing its pending flag. Local deletion
+    /// keeps the route restriction, but a replacement Welcome decides afresh.
+    pub fn restrict_declined_invitation(
+        &self,
+        chat: &str,
+        welcome: Option<&str>,
+    ) -> StorageResult<()> {
+        self.lock()?
+            .execute(
+                "INSERT INTO declined_invitation_routes (group_id_hex, welcome) VALUES (?1, ?2)
+             ON CONFLICT(group_id_hex) DO UPDATE SET welcome = excluded.welcome",
+                params![canonical_group_id_hex(chat).as_ref(), welcome],
+            )
+            .storage()?;
+        Ok(())
+    }
+
+    pub fn invitation_route_declined(
+        &self,
+        chat: &str,
+        welcome: Option<&str>,
+    ) -> StorageResult<bool> {
+        self.lock()?.query_row_cached(
+            "SELECT EXISTS(SELECT 1 FROM declined_invitation_routes WHERE group_id_hex = ?1 AND welcome IS ?2)",
+            params![canonical_group_id_hex(chat).as_ref(), welcome],
+            |row| row.get(0),
+        ).storage()
+    }
+
     pub fn invitation_decision(
         &self,
         chat: &str,

@@ -2655,6 +2655,8 @@ fn cancelled_sync_keeps_profile() {
             .operation
             .expect("eligible fixture members");
         bob.sync().await.unwrap();
+        bob.accept_group_invite(&group_id).unwrap();
+        bob.sync_runtime_groups().await.unwrap();
         let storage = app.account_storage("bob").unwrap();
         let epoch = storage.get_group(&group_id).unwrap().epoch;
         alice
@@ -4708,26 +4710,6 @@ fn joined_group_is_visible_before_subscription_rebuild_and_accept_is_prompt_duri
             "the durable invite projection must be queryable at GroupJoined"
         );
 
-        tokio::time::timeout(Duration::from_secs(5), relay.wait_for_blocked_subscribe())
-            .await
-            .expect("ordinary group subscription refresh should run in the background");
-        relay.release_subscribe();
-
-        // The parked attempt fails after release. Its durable retry intent must
-        // rebuild the ordinary subscription without unrelated worker traffic.
-        let retry_result = tokio::time::timeout(Duration::from_secs(5), async {
-            while relay.group_subscription_count(&bob_member, &group_id) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        assert!(
-            retry_result.is_ok(),
-            "failed ordinary group subscription must retry with bounded backoff (all_group_attempts={}, matching_attempts={})",
-            relay.group_subscribe_attempts(),
-            relay.matching_group_subscribe_attempts(&bob_member, &group_id),
-        );
-
         // Hold Bob's next explicit catch-up while it owns the account client.
         // Accept must be rejected as definitely-not-started, not retained
         // behind the catch-up or reported with ambiguous completion.
@@ -4783,6 +4765,25 @@ fn joined_group_is_visible_before_subscription_rebuild_and_accept_is_prompt_duri
 
         let accepted = runtime.accept_group_invite("bob", &group_id).await.unwrap();
         assert!(!accepted.pending_confirmation);
+        tokio::time::timeout(Duration::from_secs(5), relay.wait_for_blocked_subscribe())
+            .await
+            .expect("acceptance should schedule the ordinary group subscription");
+        relay.release_subscribe();
+
+        // The parked attempt fails after release. Its durable retry intent must
+        // rebuild the ordinary subscription without unrelated worker traffic.
+        let retry_result = tokio::time::timeout(Duration::from_secs(5), async {
+            while relay.group_subscription_count(&bob_member, &group_id) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            retry_result.is_ok(),
+            "failed ordinary group subscription must retry with bounded backoff (all_group_attempts={}, matching_attempts={})",
+            relay.group_subscribe_attempts(),
+            relay.matching_group_subscribe_attempts(&bob_member, &group_id),
+        );
         runtime.shutdown().await;
     });
 }
@@ -6255,15 +6256,38 @@ async fn an_admin_invitee_without_device_groups_demotes_before_declining() {
     assert_eq!(relay.published_events.lock().unwrap().len(), published);
 
     bob_client.self_demote_admin(&group_id).await.unwrap();
-    bob_client.decline_group_invite(&group_id).await.unwrap();
+    app.set_native_push_enabled("bob", true).unwrap();
+    app.upsert_push_registration(
+        "bob",
+        PushPlatform::Fcm,
+        "unshared-token",
+        &nostr::prelude::Keys::generate().public_key().to_hex(),
+        Some("wss://relay.example".to_owned()),
+    )
+    .unwrap();
+    assert!(bob_client.routing.group_subscriptions().is_empty());
+    let declined = bob_client.decline_group_invite(&group_id).await.unwrap();
+    assert_eq!(declined.group.self_membership, SelfMembership::Left);
+    assert!(!declined.group.pending_confirmation);
     assert!(store.leave_request(&group_id).unwrap().is_some());
-    assert_eq!(
-        app.group("bob", &group_hex)
+    assert!(bob_client.routing.group_subscriptions().is_empty());
+    bob_client.refresh_group_routes().unwrap();
+    assert!(bob_client.routing.group_subscriptions().is_empty());
+    drop(bob_client);
+
+    let saved = app.load_state("bob").unwrap();
+    assert!(
+        app.routing_for(&saved)
             .unwrap()
-            .unwrap()
-            .self_membership,
-        SelfMembership::Left
+            .group_subscriptions()
+            .is_empty()
     );
+    let reopened = app
+        .client_with_relay_plane("bob", &plane, None)
+        .await
+        .unwrap();
+    assert!(reopened.routing.group_subscriptions().is_empty());
+    assert!(reopened.routing.group_awaits_confirmation(&group_id));
 }
 
 #[test]
@@ -16411,6 +16435,7 @@ fn app_transport_routing_recovers_from_poisoned_lock() {
         key_package_endpoints: Vec::new(),
         inbox_routes: HashMap::new(),
         group_routes: Vec::new(),
+        pending_group_routes: Arc::default(),
         required_acks: 1,
     });
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -16423,6 +16448,7 @@ fn app_transport_routing_recovers_from_poisoned_lock() {
         key_package_endpoints: Vec::new(),
         inbox_routes: HashMap::new(),
         group_routes: Vec::new(),
+        pending_group_routes: Arc::default(),
         required_acks: 2,
     });
 
@@ -16439,6 +16465,7 @@ fn recovery_selected_inbox_only() {
         key_package_endpoints: Vec::new(),
         inbox_routes: HashMap::new(),
         group_routes: Vec::new(),
+        pending_group_routes: Arc::default(),
         required_acks: 1,
     });
     let message = TransportMessage {
@@ -19856,6 +19883,7 @@ fn transport_group_route_replacement_installs_current_and_prior_routes() {
         key_package_endpoints: Vec::new(),
         inbox_routes: HashMap::new(),
         group_routes: Vec::new(),
+        pending_group_routes: Arc::default(),
         required_acks: 0,
     });
     let group_id = GroupId::new(vec![0xAB; 16]);
@@ -20093,6 +20121,10 @@ async fn a_deferred_open_never_subscribes_a_departed_groups_route() {
         .operation
         .expect("eligible fixture members");
     let joined = bob_client.sync().await.unwrap().joined_groups;
+    for group in &joined {
+        bob_client.accept_group_invite(group).unwrap();
+    }
+    bob_client.sync_runtime_groups().await.unwrap();
     assert!(
         joined.contains(&removed_group) && joined.contains(&kept_group),
         "bob must join both groups before the removal commit"
@@ -20205,6 +20237,7 @@ async fn a_committed_leave_stops_routing_the_group_across_a_reopen() {
             .contains(&group_id),
         "bob must join before he leaves"
     );
+    bob_client.accept_group_invite(&group_id).unwrap();
 
     // Bob publishes the SelfRemove proposal; the admin auto-commits it; bob
     // folds that commit through convergence and realizes his own departure.
@@ -20292,6 +20325,7 @@ async fn a_pending_leave_request_keeps_its_group_route_across_a_reopen() {
         "bob must join before he asks to leave"
     );
 
+    bob_client.accept_group_invite(&group_id).unwrap();
     bob_client.leave_group(&group_id).await.unwrap();
     assert_eq!(
         app.stored_group_self_membership("bob", &hex::encode(group_id.as_slice()))
@@ -20362,6 +20396,10 @@ async fn an_admin_removal_clears_the_removed_devices_group_routes() {
         .operation
         .expect("eligible fixture members");
     let joined = bob_client.sync().await.unwrap().joined_groups;
+    for group in &joined {
+        bob_client.accept_group_invite(group).unwrap();
+    }
+    bob_client.sync_runtime_groups().await.unwrap();
     assert!(
         joined.contains(&removed_group) && joined.contains(&kept_group),
         "bob must join both groups before the removal commit"
@@ -20479,6 +20517,10 @@ async fn a_routing_rebuild_after_a_removal_does_not_resubscribe_the_removed_grou
         .operation
         .expect("eligible fixture members");
     let joined = bob_client.sync().await.unwrap().joined_groups;
+    for group in &joined {
+        bob_client.accept_group_invite(group).unwrap();
+    }
+    bob_client.sync_runtime_groups().await.unwrap();
     assert!(
         joined.contains(&removed_group) && joined.contains(&kept_group),
         "bob must join both groups before the removal commit"
@@ -20581,6 +20623,8 @@ async fn a_removed_device_fails_a_composer_send_before_projecting_a_row() {
             .contains(&group_id),
         "bob must join the group before the removal commit"
     );
+    bob_client.accept_group_invite(&group_id).unwrap();
+    bob_client.sync_runtime_groups().await.unwrap();
 
     alice
         .remove_members(&group_id, &[bob.account_id_hex.as_str()])
@@ -21155,6 +21199,7 @@ async fn recreate_after_local_delete(
     .unwrap();
     let fresh = client
         .runtime
+        .session_mut()
         .send(cgka_traits::engine::SendIntent::AppMessage {
             group_id: group_id.clone(),
             payload: fresh_payload.clone(),
@@ -21163,11 +21208,14 @@ async fn recreate_after_local_delete(
         })
         .await
         .unwrap();
-    assert!(fresh.failures.is_empty());
+    let [marmot_session::PublishWork::ApplicationMessage { msg, .. }] = fresh.publish.as_slice()
+    else {
+        panic!("expected one staged application message");
+    };
     let event = cgka_traits::engine::GroupEvent::MessageReceived {
         authority: None,
         group_id: group_id.clone(),
-        message_id: fresh.reports[0].message_id.clone(),
+        message_id: msg.id.clone(),
         sender,
         sender_leaf_index: None,
         epoch: client.runtime.group_record(&group_id).unwrap().epoch,
@@ -21377,6 +21425,122 @@ async fn account_open_keeps_first_fresh_chat_pending_when_group_projection_is_un
             .is_some(),
         "a replay that cannot restore the group must retain its deletion frontier",
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_invite_activates_group_routes_only_after_acceptance() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let invitee = home.create_account("bob").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://account.example")
+        .with_test_relay_client(relay.clone());
+    remember_test_member_inbox(&app, &invitee.account_id_hex, "wss://account.example");
+    let plane = MarmotRelayPlane::new(None, relay.clone());
+    let mut alice = app
+        .client_with_relay_plane("alice", &plane, None)
+        .await
+        .unwrap();
+    let mut bob = app
+        .client_with_relay_plane("bob", &plane, None)
+        .await
+        .unwrap();
+    bob.sync().await.unwrap();
+    let group = alice
+        .create_group_with_options(
+            "Invitation",
+            &["bob"],
+            AppCreateGroupOptions {
+                relays: Some(vec!["wss://group.example".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    assert!(bob.sync().await.unwrap().joined_groups.contains(&group));
+
+    let inbox = vec![TransportEndpoint("wss://account.example".into())];
+    let rebuilt = app.routing_for(&bob.state).unwrap();
+    for routing in [&bob.routing, &rebuilt] {
+        assert_eq!(routing.local_inbox_endpoints(), inbox);
+        assert_eq!(routing.group_subscriptions(), vec![]);
+    }
+
+    // A fanout saved before the route was suspended must wait for consent too.
+    let payload = crate::messages::encode_inner_event(
+        &build_inner_event(
+            &AppMessageIntent::Chat {
+                content: "retained chat".to_owned(),
+            },
+            &invitee.account_id_hex,
+            unix_now_seconds(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let prepared = bob
+        .runtime
+        .session_mut()
+        .send(cgka_traits::engine::SendIntent::AppMessage {
+            group_id: group.clone(),
+            payload,
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap();
+    let [marmot_session::PublishWork::ApplicationMessage { msg, .. }] = prepared.publish.as_slice()
+    else {
+        panic!("expected one staged application message");
+    };
+    let fanout = cgka_traits::OutboundFanout::stage(
+        cgka_traits::TransportPublishRequest {
+            account_id: bob.runtime.self_id(),
+            message: msg.clone(),
+            target: bob.routing.departure_publish_target(msg).unwrap(),
+            required_acks: 1,
+        },
+        None,
+        Some(group.clone()),
+        0,
+    )
+    .unwrap();
+    bob.runtime.session().put_outbound_fanout(&fanout).unwrap();
+    assert!(bob.routing.publish_target(msg).is_err());
+    assert!(!bob.runtime.has_pending_outbound_fanouts(&group).unwrap());
+    assert_eq!(
+        bob.runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        None
+    );
+    let published = relay.published_events.lock().unwrap().len();
+    bob.runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(relay.published_events.lock().unwrap().len(), published);
+
+    bob.routing.replace_group_routes(&group, Vec::new());
+    assert!(bob.routing.departure_publish_target(msg).is_none());
+    assert!(!bob.runtime.has_pending_outbound_fanouts(&group).unwrap());
+    bob.runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(relay.published_events.lock().unwrap().len(), published);
+
+    bob.accept_group_invite(&group).unwrap();
+    let routes = bob.routing.group_subscriptions();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].group_id, group);
+    assert_eq!(
+        routes[0].endpoints,
+        [TransportEndpoint("wss://group.example".into())]
+    );
+    assert_eq!(bob.routing.local_inbox_endpoints(), inbox);
+    assert!(bob.runtime.has_pending_outbound_fanouts(&group).unwrap());
+    assert_eq!(
+        bob.runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(0)
+    );
+    bob.runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(relay.published_events.lock().unwrap().len(), published + 1);
 }
 
 #[test]
@@ -23376,6 +23540,8 @@ async fn assert_failed_cursor_pin(recovery: FailedDeliveryRecovery) {
             .contains(&group_id),
         "bob must join before the failing application message",
     );
+    bob_client.accept_group_invite(&group_id).unwrap();
+    bob_client.sync_runtime_groups().await.unwrap();
     relay.replies_handled().await;
     while bob_client.admit_native_turn(None).await.unwrap() {}
     bob_client.take_pending_projection_updates();
@@ -27144,6 +27310,8 @@ async fn assert_peer_leave_behind_fanout(remove_observer: bool) {
             .joined_groups
             .contains(&group_id)
     );
+    alice.accept_group_invite(&group_id).unwrap();
+    bob_client.accept_group_invite(&group_id).unwrap();
 
     relay.fail_publishes_as_unavailable();
     let summary = alice
@@ -27527,6 +27695,8 @@ async fn due_peer_leave_does_not_shorten_a_collecting_convergence_pass() {
             .joined_groups
             .contains(&group_id)
     );
+    bob_client.accept_group_invite(&group_id).unwrap();
+    carol_client.accept_group_invite(&group_id).unwrap();
     // Bob's leave reaches Alice behind her live REQs' replay; settle it so
     // her next sync ingests the proposal.
     settle_live_replay(&mut alice).await;
@@ -29082,6 +29252,7 @@ async fn a_pending_commit_refuses_a_members_leave_and_decline() {
             .joined_groups
             .contains(&group_id)
     );
+    bob_client.accept_group_invite(&group_id).unwrap();
     let group_hex = hex::encode(group_id.as_slice());
 
     // Bob's self-update is due now and reaches no relay for sure.
@@ -29287,6 +29458,8 @@ async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitati
                     .joined_groups
                     .contains(&group)
             );
+            bob_client.accept_group_invite(&group).unwrap();
+            bob_client.sync_runtime_groups().await.unwrap();
         }
         alice.send(&group, b"history before reset").await.unwrap();
         if initially_joined {
@@ -29398,6 +29571,7 @@ async fn forget_group_local_rejects_old_welcome_then_rejoins_from_fresh_invitati
             .await
             .unwrap();
         assert!(joined.joined_groups.contains(&group));
+        reopened.accept_group_invite(&group).unwrap();
         assert!(!storage.is_group_forgotten(&group).unwrap());
         assert_eq!(
             storage.group_local_reset_cutoff(&group).unwrap(),

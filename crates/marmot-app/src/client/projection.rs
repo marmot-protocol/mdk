@@ -448,13 +448,16 @@ impl AppClient {
             self.mark_group_projection_dirty(group_id);
         }
         let group_id_hex = hex::encode(group_id.as_slice());
-        let subscriptions = self
+        let group = self
             .state
             .groups
             .get_hex(&group_id_hex)
-            .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?
-            .transport_subscriptions(group_id)?;
-        self.routing.replace_group_routes(group_id, subscriptions);
+            .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?;
+        self.routing.replace_group_route_plan(
+            group_id,
+            group.transport_subscriptions(group_id)?,
+            group.departure_routes_only(&self.app, &self.state.label)?,
+        );
         Ok(())
     }
 
@@ -611,8 +614,41 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
+        self.install_local_deleted_group_route(&self.routing, group_id)
+    }
+
+    fn install_local_deleted_group_route(
+        &self,
+        routing: &AppTransportRouting,
+        group_id: &GroupId,
+    ) -> Result<bool, AppError> {
+        let storage = self.app.account_storage(&self.state.label)?;
+        let departure_only = match storage
+            .app_storage()
+            .local_group_deletion_invitation(&hex::encode(group_id.as_slice()))?
+        {
+            Some(standing) => match storage.invitation_admission(group_id)? {
+                Some(admission)
+                    if !super::invitation_decisions::standing_matches_admission(
+                        standing.via_welcome_message_id_hex.as_deref(),
+                        &admission,
+                    ) =>
+                {
+                    !admission.created_locally
+                }
+                _ => {
+                    standing.pending_confirmation
+                        || storage.app_storage().invitation_route_declined(
+                            &hex::encode(group_id.as_slice()),
+                            standing.via_welcome_message_id_hex.as_deref(),
+                        )?
+                }
+            },
+            // Older frontiers did not record standing. Preserve their routes.
+            None => false,
+        };
         let subscriptions = self.local_deleted_group_subscriptions(group_id)?;
-        Ok(self.routing.replace_group_routes(group_id, subscriptions))
+        Ok(routing.replace_group_route_plan(group_id, subscriptions, departure_only))
     }
 
     /// Move exact route history and the invitation standing out of the
@@ -688,10 +724,7 @@ impl AppClient {
                 continue;
             }
             if self.has_local_group_deletion_frontier(&group_id)? {
-                routing.replace_group_routes(
-                    &group_id,
-                    self.local_deleted_group_subscriptions(&group_id)?,
-                );
+                self.install_local_deleted_group_route(routing, &group_id)?;
             } else if !super::group_is_quarantined(&self.runtime, &group_id)
                 && self.is_device_group(&group_id)?
             {
@@ -1006,7 +1039,7 @@ impl AppClient {
             return Ok(false);
         }
         if self.has_local_group_deletion_frontier(&edge.predecessor_group_id)?
-            || !self.invitation_allows_sibling_add(&edge.predecessor_group_id)?
+            || !self.invitation_not_declined(&edge.predecessor_group_id)?
         {
             return Ok(false);
         }
@@ -1025,7 +1058,7 @@ impl AppClient {
             return Ok(false);
         }
         if self.has_local_group_deletion_frontier(group_id)?
-            || !self.invitation_allows_sibling_add(group_id)?
+            || !self.invitation_not_declined(group_id)?
         {
             return Ok(false);
         }
@@ -1083,6 +1116,39 @@ impl AppClient {
         AppError,
     > {
         let Some(origin) = self.verified_reinit_origin(group_id)? else {
+            // An eager open may repair a missing projection before it drains
+            // GroupJoined. Keep that exact Welcome's consent standing.
+            let storage = self.app.account_storage(&self.state.label)?;
+            if pre_join_group.is_none()
+                && let Some(admission) = storage.invitation_admission(group_id)?
+                && let Some(welcome) = admission.via_welcome
+            {
+                for event in storage.list_pending_application_events()? {
+                    if let cgka_traits::engine::GroupEvent::GroupJoined {
+                        group_id: joined,
+                        via_welcome,
+                        welcomer,
+                        explicitly_confirmed,
+                        forwarded,
+                        ..
+                    } = event
+                        && joined == *group_id
+                        && via_welcome == welcome
+                    {
+                        return Ok((
+                            None,
+                            GroupConfirmationProjection::Welcome {
+                                explicitly_confirmed,
+                                via_welcome_message_id_hex: hex::encode(via_welcome.as_slice()),
+                                welcomer_account_id_hex: forwarded
+                                    .inviter
+                                    .map(hex::encode)
+                                    .or_else(|| welcomer.map(|id| hex::encode(id.as_slice()))),
+                            },
+                        ));
+                    }
+                }
+            }
             return Ok((None, GroupConfirmationProjection::Accepted));
         };
         let admission = self

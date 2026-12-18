@@ -213,6 +213,14 @@ async fn a_rejoined_copy_owes_only_its_own_span_and_says_so_once() {
     })
     .await
     .expect("the real automatic rejoin replaces Bob's copy");
+    if app
+        .group("bob", &group_hex)
+        .unwrap()
+        .unwrap()
+        .pending_confirmation
+    {
+        bob_client.accept_group_invite(&group).unwrap();
+    }
     bob_client.sync().await.unwrap();
     let copy = storage.get_group(&group).unwrap();
     let floor = crate::history_floor(

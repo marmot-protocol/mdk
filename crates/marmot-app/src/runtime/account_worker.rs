@@ -13758,6 +13758,9 @@ mod tests {
             .expect("the creates' Welcome waves settle")
             .unwrap();
         runtime.catch_up_accounts().await.unwrap();
+        for group in [&first, &second] {
+            runtime.accept_group_invite("bob", group).await.unwrap();
+        }
         let commands = runtime.accounts().worker_commands("bob").await.unwrap();
         runtime
             .update_group_profile("alice", &first, Some("first changed".into()), None)
