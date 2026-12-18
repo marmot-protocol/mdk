@@ -106,6 +106,26 @@ impl SqliteAppStorage {
     }
 }
 
+fn installed_version_tx(conn: &Connection, cache: &str) -> StorageResult<Option<i64>> {
+    conn.query_row(
+        "SELECT version FROM cache_schema_versions WHERE cache = ?1",
+        [cache],
+        |row| row.get(0),
+    )
+    .optional()
+    .storage()
+}
+
+fn record_version_tx(conn: &Connection, cache: &str, version: i64) -> StorageResult<()> {
+    conn.execute(
+        "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
+         ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
+        rusqlite::params![cache, version],
+    )
+    .storage()?;
+    Ok(())
+}
+
 pub(crate) fn install(
     storage: &SqliteAppStorage,
     caches: &[CacheSchema],
@@ -115,15 +135,7 @@ pub(crate) fn install(
     for cache in caches {
         storage.with_transaction(|| {
             let conn = storage.lock()?;
-            let installed: Option<i64> = conn
-                .query_row(
-                    "SELECT version FROM cache_schema_versions WHERE cache = ?1",
-                    [cache.name],
-                    |row| row.get(0),
-                )
-                .optional()
-                .storage()?;
-            if installed == Some(cache.version) {
+            if installed_version_tx(&conn, cache.name)? == Some(cache.version) {
                 return Ok(());
             }
             if cache.name == TIMELINE.name {
@@ -137,13 +149,7 @@ pub(crate) fn install(
             }
             conn.execute_batch(cache.ddl).storage()?;
             (cache.rebuild)(&conn, context)?;
-            conn.execute(
-                "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
-                 ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
-                rusqlite::params![cache.name, cache.version],
-            )
-            .storage()?;
-            Ok(())
+            record_version_tx(&conn, cache.name, cache.version)
         })?;
     }
     Ok(timeline_rebuilt)
@@ -166,15 +172,9 @@ fn ensure_stitched_reinit_timelines_reprojected(
 ) -> StorageResult<()> {
     storage.with_transaction(|| {
         let conn = storage.lock()?;
-        let installed: Option<i64> = conn
-            .query_row(
-                "SELECT version FROM cache_schema_versions WHERE cache = ?1",
-                [REINIT_TIMELINE_CONTINUITY_CACHE],
-                |row| row.get(0),
-            )
-            .optional()
-            .storage()?;
-        if installed == Some(REINIT_TIMELINE_CONTINUITY_VERSION) {
+        if installed_version_tx(&conn, REINIT_TIMELINE_CONTINUITY_CACHE)?
+            == Some(REINIT_TIMELINE_CONTINUITY_VERSION)
+        {
             return Ok(());
         }
         if !timeline_rebuilt && has_any_continuity_tx(&conn)? {
@@ -199,16 +199,11 @@ fn ensure_stitched_reinit_timelines_reprojected(
                 )?;
             }
         }
-        conn.execute(
-            "INSERT INTO cache_schema_versions (cache, version) VALUES (?1, ?2)
-             ON CONFLICT(cache) DO UPDATE SET version = excluded.version",
-            rusqlite::params![
-                REINIT_TIMELINE_CONTINUITY_CACHE,
-                REINIT_TIMELINE_CONTINUITY_VERSION
-            ],
+        record_version_tx(
+            &conn,
+            REINIT_TIMELINE_CONTINUITY_CACHE,
+            REINIT_TIMELINE_CONTINUITY_VERSION,
         )
-        .storage()?;
-        Ok(())
     })
 }
 
