@@ -6078,23 +6078,14 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn strict_directory_sdk_tag_drop_cannot_certify_deletion_absence() {
+    async fn strict_fetch_from_relay(
+        query: DirectoryEventQuery,
+        events: Vec<serde_json::Value>,
+    ) -> DirectoryFetchOutcome {
         use futures::{SinkExt, StreamExt};
-        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
         use tokio::net::TcpListener;
         use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-        let keys = Keys::generate();
-        let target = "ab".repeat(32);
-        let mut tags = vec![Tag::custom("e", [target.clone()])];
-        tags.extend((0..2000).map(|_| Tag::custom("x", ["padding"])));
-        let deletion = EventBuilder::new(Kind::from(5), "")
-            .tags(tags)
-            .finalize(&keys)
-            .unwrap();
-        assert!(deletion.verify().is_ok());
-        assert_eq!(deletion.tags.len(), 2001);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
         let reqs_seen = Arc::new(AtomicUsize::new(0));
@@ -6116,10 +6107,11 @@ mod tests {
                     continue;
                 }
                 reqs_seen_server.fetch_add(1, Ordering::Relaxed);
-                for response in [
-                    serde_json::json!(["EVENT", request[1], deletion]),
-                    serde_json::json!(["EOSE", request[1]]),
-                ] {
+                let replies = events
+                    .iter()
+                    .map(|event| serde_json::json!(["EVENT", request[1], event]))
+                    .chain(std::iter::once(serde_json::json!(["EOSE", request[1]])));
+                for response in replies {
                     if socket
                         .send(Message::Text(response.to_string().into()))
                         .await
@@ -6130,16 +6122,7 @@ mod tests {
                 }
             }
         });
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::deletion_reference(
-                &keys.public_key().to_hex(),
-                'e',
-                target,
-                None,
-            )],
-        )
-        .unwrap();
+        let request = DirectoryFetchRequest::new(vec![endpoint], vec![query]).unwrap();
         let outcome = timeout(
             Duration::from_secs(8),
             NostrSdkDirectoryRelayFetcher::standalone()
@@ -6149,6 +6132,30 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(reqs_seen.load(Ordering::Relaxed), 1);
+        server.abort();
+        let _ = server.await;
+        outcome
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn strict_directory_sdk_tag_drop_cannot_certify_deletion_absence() {
+        use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys, Tag};
+
+        let keys = Keys::generate();
+        let target = "ab".repeat(32);
+        let mut tags = vec![Tag::custom("e", [target.clone()])];
+        tags.extend((0..2000).map(|_| Tag::custom("x", ["padding"])));
+        let deletion = EventBuilder::new(Kind::from(5), "")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap();
+        assert!(deletion.verify().is_ok());
+        assert_eq!(deletion.tags.len(), 2001);
+        let outcome = strict_fetch_from_relay(
+            DirectoryEventQuery::deletion_reference(&keys.public_key().to_hex(), 'e', target, None),
+            vec![serde_json::to_value(deletion).unwrap()],
+        )
+        .await;
         assert!(
             outcome.records.is_empty(),
             "SDK tag admission limit stays enabled"
@@ -6157,16 +6164,11 @@ mod tests {
             !outcome.complete,
             "a discarded signed deletion cannot become complete empty evidence"
         );
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn strict_directory_invalid_signature_frame_keeps_valid_records_but_not_absence_proof() {
-        use futures::{SinkExt, StreamExt};
         use nostr_sdk::prelude::{EventBuilder, FinalizeEvent, Keys};
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::{accept_async, tungstenite::Message};
 
         let keys = Keys::generate();
         let valid = EventBuilder::new(Kind::Metadata, r#"{"name":"ok"}"#)
@@ -6180,68 +6182,17 @@ mod tests {
         .unwrap();
         forged["content"] = serde_json::Value::String(r#"{"name":"tampered"}"#.to_owned());
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = TransportEndpoint(format!("ws://{}", listener.local_addr().unwrap()));
-        let reqs_seen = Arc::new(AtomicUsize::new(0));
-        let reqs_seen_server = reqs_seen.clone();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = accept_async(stream).await.unwrap();
-            while let Some(Ok(message)) = socket.next().await {
-                let text = match message {
-                    Message::Text(text) => text,
-                    Message::Ping(payload) => {
-                        let _ = socket.send(Message::Pong(payload)).await;
-                        continue;
-                    }
-                    _ => continue,
-                };
-                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if request[0] != "REQ" {
-                    continue;
-                }
-                reqs_seen_server.fetch_add(1, Ordering::Relaxed);
-                for response in [
-                    serde_json::json!(["EVENT", request[1], valid]),
-                    serde_json::json!(["EVENT", request[1], forged]),
-                    serde_json::json!(["EOSE", request[1]]),
-                ] {
-                    if socket
-                        .send(Message::Text(response.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-        });
-        let request = DirectoryFetchRequest::new(
-            vec![endpoint],
-            vec![DirectoryEventQuery::new(
-                0,
-                vec![keys.public_key().to_hex()],
-                4,
-            )],
+        let outcome = strict_fetch_from_relay(
+            DirectoryEventQuery::new(0, vec![keys.public_key().to_hex()], 4),
+            vec![serde_json::to_value(valid).unwrap(), forged],
         )
-        .unwrap();
-        let outcome = timeout(
-            Duration::from_secs(8),
-            NostrSdkDirectoryRelayFetcher::standalone()
-                .fetch_directory_events_with_completion(request),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(reqs_seen.load(Ordering::Relaxed), 1);
+        .await;
         assert_eq!(outcome.records.len(), 1);
         assert!(
             !outcome.complete,
             "an invalid-signature EVENT frame must prevent establishing absence"
         );
         assert!(outcome.complete_endpoints.is_empty());
-        server.abort();
-        let _ = server.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

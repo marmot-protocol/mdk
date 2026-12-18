@@ -7545,21 +7545,7 @@ mod tests {
         drop(tracked);
 
         sdk.unsubscribe_account(&account_id, &[]).await.unwrap();
-        assert!(
-            sdk.account_subscriptions
-                .read()
-                .await
-                .get(&account_id)
-                .is_none()
-        );
-        assert!(
-            sdk.publish_relay_cache
-                .lifecycle
-                .lock()
-                .await
-                .subscriptions
-                .is_empty()
-        );
+        assert_subscriptions_released(&sdk, &account_id).await;
         assert!(sdk.client().relays().await.is_empty());
         sdk.shutdown().await;
         relay.shutdown();
@@ -7681,21 +7667,7 @@ mod tests {
             // subscribing the planned REQ. Final teardown still owns it.
             sdk.unsubscribe_account(&account_id, &[]).await.unwrap();
             assert!(sdk.client().relays().await.is_empty(), "{owner}");
-            assert!(
-                sdk.account_subscriptions
-                    .read()
-                    .await
-                    .get(&account_id)
-                    .is_none()
-            );
-            assert!(
-                sdk.publish_relay_cache
-                    .lifecycle
-                    .lock()
-                    .await
-                    .subscriptions
-                    .is_empty()
-            );
+            assert_subscriptions_released(&sdk, &account_id).await;
             sdk.shutdown().await;
             relay.shutdown();
         }
@@ -7722,25 +7694,7 @@ mod tests {
         .unwrap();
         tokio::time::pause();
         advance(SDK_PUBLISH_RELAY_IDLE_WAIT + Duration::from_secs(1)).await;
-        for _ in 0..100 {
-            if sdk
-                .client()
-                .relay(endpoint.as_str())
-                .await
-                .unwrap()
-                .is_none()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            sdk.client()
-                .relay(endpoint.as_str())
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_relay_removed(&sdk, &endpoint).await;
         sdk.shutdown().await;
     }
 
@@ -9994,25 +9948,7 @@ mod tests {
         assert!(release.await.unwrap_err().is_cancelled());
         connect.abort();
         let _ = connect.await;
-        for _ in 0..100 {
-            if sdk
-                .client()
-                .relay(endpoint.as_str())
-                .await
-                .unwrap()
-                .is_none()
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            sdk.client()
-                .relay(endpoint.as_str())
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_relay_removed(&sdk, &endpoint).await;
     }
 
     #[tokio::test]
@@ -11885,6 +11821,66 @@ mod tests {
         format!("ws://{addr}")
     }
 
+    async fn assert_subscriptions_released(sdk: &NostrSdkRelayClient, account_id: &MemberId) {
+        assert!(
+            sdk.account_subscriptions
+                .read()
+                .await
+                .get(account_id)
+                .is_none()
+        );
+        assert!(
+            sdk.publish_relay_cache
+                .lifecycle
+                .lock()
+                .await
+                .subscriptions
+                .is_empty()
+        );
+    }
+
+    async fn assert_relay_removed(sdk: &NostrSdkRelayClient, endpoint: &TransportEndpoint) {
+        for _ in 0..100 {
+            if sdk
+                .client()
+                .relay(endpoint.as_str())
+                .await
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sdk.client()
+                .relay(endpoint.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    async fn next_publish_id(
+        websocket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) -> Option<String> {
+        while let Some(Ok(message)) = websocket.next().await {
+            let Ok(text) = message.into_text() else {
+                continue;
+            };
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if value[0] == "EVENT"
+                && let Some(id) = value.get_mut(1).and_then(|event| event.get_mut("id"))
+                && let serde_json::Value::String(id) = id.take()
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     async fn storing_no_ack_relay_url(stored_ids: Arc<Mutex<Vec<String>>>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -11895,26 +11891,8 @@ mod tests {
                     let Ok(mut websocket) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
-                    while let Some(Ok(message)) = websocket.next().await {
-                        let Ok(text) = message.into_text() else {
-                            continue;
-                        };
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                            continue;
-                        };
-                        let Some(items) = value.as_array() else {
-                            continue;
-                        };
-                        if items.first().and_then(serde_json::Value::as_str) != Some("EVENT") {
-                            continue;
-                        }
-                        if let Some(id) = items
-                            .get(1)
-                            .and_then(|event| event.get("id"))
-                            .and_then(serde_json::Value::as_str)
-                        {
-                            stored_ids.lock().await.push(id.to_owned());
-                        }
+                    while let Some(id) = next_publish_id(&mut websocket).await {
+                        stored_ids.lock().await.push(id);
                     }
                 });
             }
@@ -11942,26 +11920,7 @@ mod tests {
                     let Ok(mut websocket) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
-                    while let Some(Ok(message)) = websocket.next().await {
-                        let Ok(text) = message.into_text() else {
-                            continue;
-                        };
-                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                            continue;
-                        };
-                        let Some(items) = value.as_array() else {
-                            continue;
-                        };
-                        if items.first().and_then(serde_json::Value::as_str) != Some("EVENT") {
-                            continue;
-                        }
-                        let Some(id) = items
-                            .get(1)
-                            .and_then(|event| event.get("id"))
-                            .and_then(serde_json::Value::as_str)
-                        else {
-                            continue;
-                        };
+                    while let Some(id) = next_publish_id(&mut websocket).await {
                         // The first WebSocket models iOS's silently dead socket:
                         // writes appear to work but no OK or disconnect arrives.
                         // A fresh connection after MDK invalidates that socket is
@@ -12440,30 +12399,8 @@ mod tests {
         #[derive(Default)]
         struct NoopRelayClient;
 
-        #[async_trait]
-        impl NostrRelayClient for NoopRelayClient {
-            async fn subscribe(
-                &self,
-                _subscription: NostrSubscription,
-            ) -> Result<(), TransportAdapterError> {
-                Ok(())
-            }
-
-            async fn unsubscribe(
-                &self,
-                _subscription: NostrSubscription,
-            ) -> Result<(), TransportAdapterError> {
-                Ok(())
-            }
-
-            async fn unsubscribe_account(
-                &self,
-                _account_id: &MemberId,
-                _replacements: &[NostrSubscription],
-            ) -> Result<(), TransportAdapterError> {
-                Ok(())
-            }
-
+        passive_subscriptions! {
+            NoopRelayClient,
             async fn publish_event(
                 &self,
                 _endpoints: &[TransportEndpoint],
