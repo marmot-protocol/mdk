@@ -247,11 +247,10 @@ is not a kind-9 chat message in this chat, leaves the marker untouched and retur
 (the same silent contract as `messages react`/`delete` with unknown ids). The response has `account_id`, `npub`,
 `group_id`, and the five projection keys above.
 
-`chats mute` and `chats unmute` control local per-chat notification suppression; durations accept `s`, `m`, `h`, `d`,
-or `w` suffixes, plus `forever`. A muted chat stays quiet for ordinary messages, but a direct mention of the
-receiving account remains eligible for notification; blocked senders stay suppressed. Their JSON includes `mode`
-(`all` or `direct_mentions_only`), the chat's notification mode, which the mute does not change. In `direct_mentions_only`
-only a direct mention notifies, as in a muted chat.
+`chats mute` and `chats unmute` control local per-chat notifications. Durations accept `s`, `m`, `h`, `d`,
+or `w` suffixes, plus `forever`. A muted chat suppresses every notification from the chat, including direct
+mentions. The commands report the chat's configured `mode` (`all` or `direct_mentions_only`) in JSON.
+Clearing a mute or letting it expire restores that mode.
 
 ### Groups
 

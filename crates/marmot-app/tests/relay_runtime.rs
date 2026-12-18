@@ -27,11 +27,11 @@ use marmot_app::AccountKeyPackageLocalState;
 use marmot_app::audit_otlp_sender::AuditOtlpSender;
 use marmot_app::{
     AccountRelayListBootstrap, AccountSetupRequest, AccountSetupResult, AppError, AppMessageQuery,
-    AuditLogSettings, ChatListRow, MarmotApp, MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime,
-    MediaUploadAttachmentRequest, MediaUploadRequest, MissingRelayListKind, NotificationTrigger,
-    NotificationWakeSource, PushPlatform, RetentionSweepStatus, RuntimeMessageUpdate,
-    RuntimeNotificationsSubscription, SelfMembership, SignOutOptions, TimelineMessageQuery,
-    TimelinePagination, UserProfileMetadata, tag_value,
+    AuditLogSettings, ChatListRow, ChatNotificationMode, MarmotApp, MarmotAppConfig,
+    MarmotAppEvent, MarmotAppRuntime, MediaUploadAttachmentRequest, MediaUploadRequest,
+    MissingRelayListKind, NotificationTrigger, NotificationWakeSource, PushPlatform,
+    RetentionSweepStatus, RuntimeMessageUpdate, RuntimeNotificationsSubscription, SelfMembership,
+    SignOutOptions, TimelineMessageQuery, TimelinePagination, UserProfileMetadata, tag_value,
 };
 use marmot_forensics::v5::{EndpointRef, Record as V5Record};
 use nostr_sdk::local_relay::{
@@ -6363,9 +6363,9 @@ async fn unauthorized_remove_and_self_demotion_send_no_wake() {
     runtime.shutdown().await;
 }
 
-/// Live relay delivery retains direct mentions through durable and timed mute while blocks still apply.
+/// Timed and indefinite mutes silence ordinary messages and direct mentions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_muted_chat_notifies_direct_mentions_but_not_ordinary_messages() {
+async fn live_muted_chat_suppresses_ordinary_messages_and_direct_mentions() {
     let dir = tempfile::tempdir().unwrap();
     let (_relay, app, url) = mock_app(&dir).await;
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -6413,36 +6413,66 @@ async fn live_muted_chat_notifies_direct_mentions_but_not_ordinary_messages() {
     })
     .await
     .expect("the recipient must install the Welcome before muting the chat");
+    let mut events = runtime.subscribe();
     let mut subscription = runtime.subscribe_notifications().unwrap();
-    runtime.set_chat_muted(&bob_id, &group_hex, None).unwrap();
-
-    runtime
-        .send_message(&alice_id, &group_id, b"ordinary muted message".to_vec())
-        .await
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(600), subscription.recv())
-            .await
-            .is_err(),
-        "ordinary messages in the muted chat must not reach the live collector"
-    );
-
     let bob_npub = marmot_app::npub_for_account_id(&bob_id).unwrap();
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 86_400_000;
+    for (mute, until) in [("indefinite", None), ("timed", Some(expires_at))] {
+        runtime.set_chat_muted(&bob_id, &group_hex, until).unwrap();
+        for text in [format!("{mute} ordinary"), format!("{mute} @{bob_npub}")] {
+            runtime
+                .send_message(&alice_id, &group_id, text.as_bytes().to_vec())
+                .await
+                .unwrap();
+            runtime.catch_up_accounts().await.unwrap();
+            wait_for_event(&mut events, |event| {
+                matches!(event, MarmotAppEvent::MessageReceived(message)
+                    if message.account_id_hex == bob_id && message.message.plaintext == text)
+            })
+            .await;
+        }
+        assert!(
+            timeout(Duration::from_millis(600), subscription.recv())
+                .await
+                .is_err(),
+            "the {mute} mute must silence both received messages"
+        );
+    }
+
+    runtime.clear_chat_muted(&bob_id, &group_hex).unwrap();
     runtime
         .send_message(
             &alice_id,
             &group_id,
-            format!("hello @{bob_npub}").into_bytes(),
+            format!("unmuted @{bob_npub}").into_bytes(),
         )
         .await
         .unwrap();
     runtime.catch_up_accounts().await.unwrap();
-    let mention = wait_for_notification(&mut subscription, |update| {
+    let unmuted_mention = wait_for_notification(&mut subscription, |update| {
         update.account_id_hex == bob_id && update.is_mention
     })
     .await;
-    assert!(matches!(mention.trigger, NotificationTrigger::NewMessage));
+    assert!(matches!(
+        unmuted_mention.trigger,
+        NotificationTrigger::NewMessage
+    ));
+
+    runtime
+        .send_message(&alice_id, &group_id, b"ordinary after unmute".to_vec())
+        .await
+        .unwrap();
+    runtime.catch_up_accounts().await.unwrap();
+    let unmuted = wait_for_notification(&mut subscription, |update| {
+        update.account_id_hex == bob_id
+            && update.preview_text.as_deref() == Some("ordinary after unmute")
+    })
+    .await;
+    assert!(!unmuted.is_mention);
 
     runtime.block_user(&bob_id, &alice_id).await.unwrap();
     runtime
@@ -6458,64 +6488,13 @@ async fn live_muted_chat_notifies_direct_mentions_but_not_ordinary_messages() {
         timeout(Duration::from_millis(600), subscription.recv())
             .await
             .is_err(),
-        "blocked senders must not regain alerts through the mention exception"
+        "a mention from a blocked sender must stay silent"
     );
-
-    runtime.unblock_user(&bob_id, &alice_id).await.unwrap();
-    runtime.clear_chat_muted(&bob_id, &group_hex).unwrap();
-    runtime
-        .send_message(&alice_id, &group_id, b"ordinary after unmute".to_vec())
-        .await
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    let unmuted = wait_for_notification(&mut subscription, |update| {
-        update.account_id_hex == bob_id
-            && update.preview_text.as_deref() == Some("ordinary after unmute")
-    })
-    .await;
-    assert!(!unmuted.is_mention);
-
-    let expires_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-        + 86_400_000;
-    runtime
-        .set_chat_muted(&bob_id, &group_hex, Some(expires_at))
-        .unwrap();
-    runtime
-        .send_message(&alice_id, &group_id, b"ordinary during timed mute".to_vec())
-        .await
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    assert!(
-        timeout(Duration::from_millis(600), subscription.recv())
-            .await
-            .is_err(),
-        "timed mute must still silence ordinary messages"
-    );
-    runtime
-        .send_message(
-            &alice_id,
-            &group_id,
-            format!("timed mute @{bob_npub}").into_bytes(),
-        )
-        .await
-        .unwrap();
-    runtime.catch_up_accounts().await.unwrap();
-    let timed_mention = wait_for_notification(&mut subscription, |update| {
-        update.account_id_hex == bob_id && update.is_mention
-    })
-    .await;
-    assert!(matches!(
-        timed_mention.trigger,
-        NotificationTrigger::NewMessage
-    ));
 
     runtime.shutdown().await;
 }
 
-/// Foreground and cold wake consumers share one typed mention identity even while the chat is muted.
+/// Foreground and cold wake consumers share one typed mention identity in mentions-only mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_wake_collection_and_foreground_subscription_share_notification_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -6541,7 +6520,7 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
         .operation
         .expect("eligible fixture members");
     // The create's Welcome wave runs beside the worker (mdk#3466): wait for
-    // it to publish before Bob catches up and mutes the chat.
+    // it to publish before Bob catches up and sets the notification mode.
     timeout(Duration::from_secs(10), runtime.drain_in_flight_work())
         .await
         .expect("the create's Welcome wave settles")
@@ -6555,7 +6534,11 @@ async fn concurrent_wake_collection_and_foreground_subscription_share_notificati
     let bob_ref = bob.account.account_id_hex.clone();
     let bob_npub = marmot_app::npub_for_account_id(&bob_ref).unwrap();
     runtime
-        .set_chat_muted(&bob_ref, &hex::encode(group_id.as_slice()), None)
+        .set_chat_notification_mode(
+            &bob_ref,
+            &hex::encode(group_id.as_slice()),
+            ChatNotificationMode::DirectMentionsOnly,
+        )
         .unwrap();
 
     let runtime_for_wake = runtime.clone();
