@@ -1318,7 +1318,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   (mdk#2602).
 - The recovery runner owns every history fetch (mdk#2660 phase 4); the old owner's grant, comparison job and
   epoch-gap paging are deleted (5c2a846b4 is the last commit with them), and so are its startup comparison slot,
-  retry pacing and loss acknowledgment (rows 9–10). Runtime catch-ups (`SyncMode::Drain`) only drain the live
+  retry pacing and loss acknowledgment (rows 9–10). Runtime catch-ups only drain the live
   queue. Every recovery seam and every startup or explicit `sync()` flushes recovery observations, debt or not,
   which imports new loss into the ledger and wakes the runner; a directly owned client then runs one runner pass
   in place. A discarded spill row records loss evidence and the client imports it, as overflow observation does. Nothing re-subscribes to recover history, and only startup, a frozen

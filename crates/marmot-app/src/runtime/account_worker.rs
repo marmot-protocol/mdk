@@ -8289,10 +8289,7 @@ fn account_worker_command_future<'a>(
         }
         AccountWorkerCommand::CatchUp { respond } => crate::client::boxed(move || async move {
             let sync_started_at = Instant::now();
-            let result = match client
-                .sync_with_stage_telemetry(None, crate::client::SyncMode::Drain)
-                .await
-            {
+            let result = match client.sync_automatically_with_partial_progress().await {
                 Ok(summary) => {
                     publish_app_runtime_summary_with_v5(
                         client,
