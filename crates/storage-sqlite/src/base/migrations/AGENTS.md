@@ -7,8 +7,8 @@ Shared-store migrations are separate (`../../shared/migrations.rs`).
 
 - File names use padded numeric prefixes: `0001_initial_schema.rs`, `0002_some_change.rs`, and so on.
 - Each file exposes `pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()>`.
-- Register migrations in `../migrations.rs` (`#[path = "migrations/NNNN_name.rs"] mod migration_NNNN_name;` plus the
-  registry entry) in strict version order.
+- Inside `register_migrations!` in `../migrations.rs`, add `#[path = "migrations/NNNN_name.rs"]` followed by
+  `mod migration_NNNN_name;` in strict version order. The module name supplies the ledger name and version.
 - Prefer Rust migrations when data needs transformation; SQL-only DDL can still live inside `execute_batch`.
 - Keep migrations idempotent where SQLite supports it, but rely on `cgka_schema_migrations` for once-only execution.
 - Never change a `Cache` table (`../table_owners.rs`) here: its shape, indexes, triggers and rows change by a version
@@ -20,7 +20,8 @@ Shared-store migrations are separate (`../../shared/migrations.rs`).
   fresh opens, refresh the baseline in a separate change: raise `BASELINE_VERSION` (up to `HEAD`) and regenerate the
   file with `MDK_WRITE_MIGRATION_BASELINE=1 cargo test -p storage-sqlite baseline_file_matches_a_full_replay`.
 - A body must roll back completely when the runner's transaction fails: no `COMMIT`, no PRAGMA that outlives the
-  transaction (declare `suspend_foreign_keys` instead when a table rebuild needs `foreign_keys = OFF`;
+  transaction (for a rebuild that needs `foreign_keys = OFF`, put `#[suspend_foreign_keys]` between `#[path]`
+  and `mod` and declare `SUSPEND_FOREIGN_KEYS` in the migration module;
   `PRAGMA defer_foreign_keys = ON` is allowed when a body updates parent/child keys in place without dropping tables,
   because SQLite resets it automatically on commit or rollback). `tests::every_migration_body_rolls_back_completely` in
   `../migrations.rs` walks every registered body this way, so a migration's own tests need no apply/rollback probe.
