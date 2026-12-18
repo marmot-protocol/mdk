@@ -229,9 +229,9 @@ pub struct NotificationSettings {
 }
 
 /// Which messages in a chat may notify (mdk#4318). MDK enforces it when it
-/// builds notifications. Independent of mute: changing the mode never touches
-/// the mute, and clearing or expiring a mute keeps the mode. A muted chat
-/// notifies only on direct mentions whatever its mode.
+/// builds notifications for an unmuted chat. A mute silences every update
+/// from the chat, including direct mentions. Changing the mode preserves
+/// the mute, and clearing or expiring the mute preserves the mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ChatNotificationMode {
     /// Every message may notify. A chat with no stored mode has this one.
@@ -377,8 +377,6 @@ pub struct NotificationUpdate {
     /// pubkey-reference (`p`) tag or an inline nostr pubkey entity (a bare
     /// `@npub1…` handle or an explicit `nostr:` URI) on the inbound app event.
     /// This is computed from event semantics, not the rendered preview text.
-    /// A durable chat mute still emits direct mentions with this flag set;
-    /// blocked senders remain suppressed before an update is emitted.
     pub is_mention: bool,
     pub message_id_hex: Option<String>,
     pub sender: NotificationUser,
@@ -1848,17 +1846,17 @@ impl NotificationResolver {
         Ok(group)
     }
 
-    /// Whether only direct mentions may notify in this chat: it is muted, or
-    /// its mode is `DirectMentionsOnly` (mdk#4318).
-    fn chat_mentions_only(
+    /// The chat's effective mute and whether its mode is `DirectMentionsOnly`.
+    fn chat_filter(
         &mut self,
         storage: &SqliteAppStorage,
         account_label: &str,
         group_id_hex: &str,
-    ) -> Result<bool, AppError> {
+    ) -> Result<(bool, bool), AppError> {
         let key = (account_label.to_owned(), group_id_hex.to_owned());
         if let Some((until, mentions_only)) = self.chat_filters.get(&key) {
-            return Ok(*mentions_only || until.is_none_or(|until| until > unix_now_ms()));
+            let muted = until.is_none_or(|until| until > unix_now_ms());
+            return Ok((muted, *mentions_only));
         }
         // The caller already resolved the group. Avoid a second group lookup.
         if self.groups.get(&key).is_some_and(Option::is_none) {
@@ -1869,7 +1867,7 @@ impl NotificationResolver {
             settings.mode == storage_sqlite::AccountChatNotificationMode::DirectMentionsOnly;
         self.chat_filters
             .insert(key, (settings.muted_until_ms, mentions_only));
-        Ok(mentions_only || settings.muted)
+        Ok((settings.muted, mentions_only))
     }
 
     fn user(
@@ -2247,13 +2245,13 @@ fn notification_update_from_classified_group_state(
     };
     // A group-state notice is never a direct mention, so a muted chat or a
     // `DirectMentionsOnly` one drops it.
-    let mentions_only =
-        match resolver.chat_mentions_only(&storage, account_label, notice.group_id_hex) {
-            Ok(mentions_only) => mentions_only,
-            Err(AppError::UnknownGroup(_)) => false,
+    let (muted, mentions_only) =
+        match resolver.chat_filter(&storage, account_label, notice.group_id_hex) {
+            Ok(filter) => filter,
+            Err(AppError::UnknownGroup(_)) => (false, false),
             Err(err) => return Err(err),
         };
-    if mentions_only {
+    if muted || mentions_only {
         return Ok(None);
     }
     let receiver = resolver.user(app, account_id_hex)?;
@@ -2393,15 +2391,15 @@ fn notification_update_from_message(
         Err(AppError::UnknownGroup(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let mentions_only =
-        match resolver.chat_mentions_only(&storage, &event.account_label, &group_id_hex) {
-            Ok(mentions_only) => mentions_only,
+    let (muted, mentions_only) =
+        match resolver.chat_filter(&storage, &event.account_label, &group_id_hex) {
+            Ok(filter) => filter,
             Err(AppError::UnknownGroup(_)) => return Ok(None),
             Err(err) => return Err(err),
         };
-    // A durable mute or a `DirectMentionsOnly` mode silences everything
-    // except a direct mention of this account: plain messages, reactions and
-    // agent alerts alike.
+    if muted {
+        return Ok(None);
+    }
     let is_from_self = event.message.sender == event.account_id_hex;
     let is_mention = notification_is_mention(&event.message, &event.account_id_hex, is_from_self);
     if mentions_only && !is_mention {

@@ -4,4 +4,8 @@
 
 ### Added
 
-- Durable per-chat notification mode (`ChatNotificationMode`: `All`, `DirectMentionsOnly`) stored on this device, independent of the mute, with UniFFI and C ABI parity (`set_chat_notification_mode`, `marmot_set_chat_notification_mode`). An explicit `All` is stored as well, so a later ReInit cannot bring back an earlier chat's mode; the mode is removed with the chat and follows it across a ReInit. MDK applies the mode when it builds notification updates, live and in background wake collection: a `DirectMentionsOnly` chat, like a muted one, yields only direct mentions of the account, with no plain messages, reactions, agent alerts or group-state notices. Pending invites are unaffected. `wn chats mute`/`unmute` JSON reports `mode`.
+- Durable per-chat notification mode (`ChatNotificationMode`) stored on this device and set through UniFFI or the C ABI. An unmuted chat can notify on all messages or only direct mentions, both live and during background wake collection. The mode follows the chat across a ReInit and is removed with the chat. `wn chats mute` and `unmute` include the mode in their JSON output.
+
+### Changed
+
+- Muted chats now suppress direct mention notifications as well. Clearing a mute or letting it expire restores the configured mode. Pending group invites still notify.

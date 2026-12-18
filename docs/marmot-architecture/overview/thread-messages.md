@@ -1,7 +1,7 @@
 ---
 title: "Replies and Thread Messages"
 created: 2026-11-20
-updated: 2026-11-23
+updated: 2026-12-18
 tags: [marmot, overview, messages, threads, nip-22, clients, agents]
 status: overview
 ---
@@ -37,9 +37,9 @@ on a thread message nests under the same root. When this device no longer stores
 from the `K`/`P` of the nearest ancestor that names it; with none, the send is refused. The first lowercase `e` is
 always the parent, which is what White Noise Linux already reads.
 
-MDK leaves out NIP-22's optional parent-author `p`. On Marmot messages a `p` tag is a mention (NIP-27): it raises the
-@-badge and breaks through a muted chat, which an ordinary thread answer must not. Mentions in the text get their `p`
-tags as on kind 9.
+MDK leaves out NIP-22's optional parent-author `p`. On Marmot messages a `p` tag is a mention (NIP-27). It raises the
+@-badge and can notify in an unmuted chat set to direct mentions only. Mentions in the text get their `p` tags as on
+kind 9.
 
 A poll or sticker joins a thread with `E`/`K`/`P` message tags (`create_tagged_poll`, `send_tagged_sticker`). An `e`
 on a poll or sticker always means "inline reply to", never "in this thread".

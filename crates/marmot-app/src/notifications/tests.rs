@@ -2167,48 +2167,29 @@ fn mention_notification_suppresses_self_mentions() {
     assert!(!notification_is_mention(&message, &receiver, true));
 }
 
-/// A muted live event emits only the receiver's typed chat mention; unmute restores ordinary traffic.
+/// A mute also suppresses direct mentions. Unmuting restores ordinary traffic.
 #[test]
-fn muted_chat_live_event_resolver_emits_only_direct_mentions() {
+fn muted_chat_live_event_resolver_suppresses_direct_mentions() {
     let dir = tempfile::tempdir().unwrap();
     let home = marmot_account::AccountHome::open(dir.path());
     let account = home.create_account("alice").unwrap();
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
     let receiver = account.account_id_hex;
-    let other = nostr::prelude::Keys::generate().public_key().to_hex();
     let sender = "bb".repeat(32);
     let group = "ee".repeat(32);
     let mut resolver = NotificationResolver::default();
     seed_group_state_resolver(&app, &mut resolver, "alice", &group, Some(&sender), true);
 
-    let mut cases = vec![
-        ("ordinary", received_chat("hi", vec![]), false),
-        (
-            "own mention",
-            received_chat("hi", vec![vec!["p".to_owned(), receiver.clone()]]),
-            true,
-        ),
-        (
-            "other account mention",
-            received_chat("hi", vec![vec!["p".to_owned(), other]]),
-            false,
-        ),
-    ];
-    let mut self_mention = received_chat("hi", vec![vec!["p".to_owned(), receiver.clone()]]);
-    self_mention.sender = receiver.clone();
-    cases.push(("self mention", self_mention, false));
-
-    for (name, message, expected) in cases {
+    for tags in [vec![], vec![vec!["p".to_owned(), receiver.clone()]]] {
         let event = MarmotAppEvent::MessageReceived(RuntimeMessageReceived {
             account_id_hex: receiver.clone(),
             account_label: "alice".to_owned(),
-            message,
+            message: received_chat("hi", tags),
         });
-        let update = notification_update_from_event_cached(&app, &mut resolver, &event).unwrap();
-        assert_eq!(update.is_some(), expected, "{name}");
-        if let Some(update) = update {
-            assert!(update.is_mention, "{name}");
-        }
+        assert_eq!(
+            notification_update_from_event_cached(&app, &mut resolver, &event).unwrap(),
+            None
+        );
     }
 
     app.clear_chat_muted("alice", &group).unwrap();
@@ -3072,9 +3053,8 @@ fn an_answer_a_control_or_a_remark_never_notifies_and_an_item_respects_mute() {
     );
 }
 
-/// `DirectMentionsOnly` lets only a direct mention of this account notify,
-/// a mute does the same under either mode, and one long-lived resolver follows
-/// every toggle without a stale cached mode (mdk#4318).
+/// An unmuted `DirectMentionsOnly` chat only notifies for direct mentions.
+/// One long-lived resolver follows changes to both the mode and mute (mdk#4318).
 #[test]
 fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
     use crate::ChatNotificationMode::{All, DirectMentionsOnly};
@@ -3183,7 +3163,7 @@ fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
     set_mode(&chat, All);
     assert!(receive(&mut chat, MARMOT_APP_EVENT_KIND_CHAT, vec![], "plain").is_some());
 
-    // A mute narrows `All` to direct mentions too.
+    // Both modes stay quiet while muted.
     chat.app
         .set_chat_muted(chat.account_label, &chat.group_id_hex, None)
         .unwrap();
@@ -3195,11 +3175,24 @@ fn direct_mentions_only_mode_filters_every_notification_but_a_direct_mention() {
             mention(&account),
             "hey"
         )
-        .is_some()
+        .is_none()
+    );
+    assert_eq!(
+        notification_update_from_event_cached(&chat.app, &mut chat.resolver, &group_state).unwrap(),
+        None
+    );
+    set_mode(&chat, DirectMentionsOnly);
+    assert!(
+        receive(
+            &mut chat,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            mention(&account),
+            "hey"
+        )
+        .is_none()
     );
 
     // Clearing the mute keeps the mode.
-    set_mode(&chat, DirectMentionsOnly);
     chat.app
         .clear_chat_muted(chat.account_label, &chat.group_id_hex)
         .unwrap();
@@ -3297,7 +3290,7 @@ fn a_predecessor_event_follows_its_reinit_heads_mode_and_mute() {
     assert!(receive(&mut resolver, &old, vec![]).is_some());
     app.set_chat_muted("alice", &new, None).unwrap();
     assert!(receive(&mut resolver, &old, vec![]).is_none());
-    assert!(receive(&mut resolver, &old, mention.clone()).is_some());
+    assert!(receive(&mut resolver, &old, mention).is_none());
     app.clear_chat_muted("alice", &old).unwrap();
     assert!(receive(&mut resolver, &old, vec![]).is_some());
 }

@@ -215,7 +215,7 @@ impl Marmot {
     }
 
     /// Mute one chat until an absolute Unix epoch millisecond timestamp, or
-    /// indefinitely when `muted_until_ms` is `None`.
+    /// indefinitely when `muted_until_ms` is `None`. A mute silences direct mentions too.
     pub fn set_chat_muted(
         &self,
         account_ref: String,
@@ -245,7 +245,7 @@ impl Marmot {
     /// Set which messages in one chat should notify. An explicit `All` is kept,
     /// so a later ReInit cannot bring back an earlier chat's mode. The mute is
     /// left unchanged. MDK applies the mode when it builds notification
-    /// updates, so a `DirectMentionsOnly` chat yields only direct mentions.
+    /// updates, so an unmuted `DirectMentionsOnly` chat yields only direct mentions.
     pub fn set_chat_notification_mode(
         &self,
         account_ref: String,

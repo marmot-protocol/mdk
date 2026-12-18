@@ -260,27 +260,31 @@ mod live_notifications {
         assert_eq!(update.preview_text.as_deref(), Some("Message 4"));
 
         app.set_chat_muted("alice", &group_hex, None).unwrap();
+        let mut wake = WakeNotificationListener::new(&runtime.events);
         runtime.events.send(message(&account, &group, 5)).unwrap();
         let mut mention = message(&account, &group, 6);
         if let MarmotAppEvent::MessageReceived(event) = &mut mention {
             event.message.tags = vec![vec!["p".into(), account.account_id_hex.clone()]];
         }
         runtime.events.send(mention).unwrap();
+        runtime.events.send(message(&barrier, &group, 7)).unwrap();
         let update = next(&mut subscription).await;
-        assert_eq!(update.preview_text.as_deref(), Some("Message 6"));
-        assert!(update.is_mention);
+        assert_eq!(update.account_id_hex, barrier.account_id_hex);
+        assert_eq!(update.preview_text.as_deref(), Some("Message 7"));
+        let wake_updates = wake.collect(&app, Duration::ZERO).await;
+        assert_eq!(wake_updates.len(), 1);
+        assert_eq!(wake_updates[0].notification_key, update.notification_key);
 
         app.clear_chat_muted("alice", &group_hex).unwrap();
-        runtime.events.send(message(&account, &group, 7)).unwrap();
+        runtime.events.send(message(&account, &group, 8)).unwrap();
         let update = next(&mut subscription).await;
-        assert_eq!(update.preview_text.as_deref(), Some("Message 7"));
+        assert_eq!(update.preview_text.as_deref(), Some("Message 8"));
         assert!(!update.is_mention);
         runtime.shutdown().await;
     }
 
     /// mdk#4318: the live notification stream follows the chat's mode with no
-    /// stale cached value. `DirectMentionsOnly` and a mute each pass only a
-    /// direct mention, and the mode is stored apart from the mute.
+    /// stale cached value. Clearing a mute preserves the configured mode.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_notification_mode_filters_and_follows_toggles() {
         use crate::ChatNotificationMode::{All, DirectMentionsOnly};
@@ -336,12 +340,6 @@ mod live_notifications {
 
         let muted = runtime.set_chat_muted("alice", &group_hex, None).unwrap();
         assert_eq!((muted.mode, muted.muted), (All, true));
-        runtime.events.send(message(&account, &group, 5)).unwrap();
-        runtime.events.send(mention(6)).unwrap();
-        assert_eq!(
-            next(&mut subscription).await.preview_text.as_deref(),
-            Some("Message 6")
-        );
 
         let set = runtime
             .set_chat_notification_mode("alice", &group_hex, DirectMentionsOnly)
@@ -349,11 +347,11 @@ mod live_notifications {
         assert_eq!((set.mode, set.muted), (DirectMentionsOnly, true));
         let unmuted = runtime.clear_chat_muted("alice", &group_hex).unwrap();
         assert_eq!((unmuted.mode, unmuted.muted), (DirectMentionsOnly, false));
-        runtime.events.send(message(&account, &group, 7)).unwrap();
-        runtime.events.send(mention(8)).unwrap();
+        runtime.events.send(message(&account, &group, 5)).unwrap();
+        runtime.events.send(mention(6)).unwrap();
         assert_eq!(
             next(&mut subscription).await.preview_text.as_deref(),
-            Some("Message 8")
+            Some("Message 6")
         );
 
         assert!(matches!(
