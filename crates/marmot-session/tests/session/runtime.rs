@@ -1,6 +1,11 @@
 #[path = "../support/openmls_state.rs"]
 mod openmls_state;
 use crate::storage_fixture;
+use crate::support::nostr_stack::seal_and_bind;
+use crate::support::{
+    chat_message, create_confirmed_group, group_request, invite_member, legacy_group_welcome,
+    rename_group, selfremove_registry,
+};
 
 use storage_fixture::relaxed_storage_dir;
 
@@ -300,17 +305,6 @@ impl InboxSealer for SwitchableSealer {
     }
 }
 
-/// Seal and bind Welcomes the way the runtime does, for tests that drive the
-/// session directly and deliver its Welcomes.
-async fn seal_and_bind(
-    session: &mut AccountDeviceSession,
-    welcomes: &[OutboundWelcome],
-) -> Vec<TransportMessage> {
-    let sealed = session.seal_welcomes(welcomes).await.unwrap();
-    session.bind_sealed_welcomes(&sealed, None).unwrap();
-    sealed.into_iter().map(|sealed| sealed.message).collect()
-}
-
 fn session(
     path: impl Into<std::path::PathBuf>,
     key: &SqlCipherKey,
@@ -458,12 +452,9 @@ async fn welcome_for_key_package_with_admins(
 ) -> TransportMessage {
     let created = inviter
         .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members: vec![key_package],
             required_features,
-            app_components: Vec::new(),
             initial_admins,
+            ..group_request(name, vec![key_package])
         })
         .await
         .unwrap();
@@ -486,23 +477,6 @@ async fn welcome_for_key_package_with_admins(
         })
         .expect("welcome addressed to key package owner")
         .clone()
-}
-
-/// MIP-03 self-remove feature registration, mirroring the session
-/// lifecycle test. Sending `SendIntent::Leave` as a non-last-admin produces a
-/// remove **proposal**; when the admin ingests it, the engine auto-commits the
-/// removal and emits a `PublishWork::AutoPublish` carrying a real pending ref.
-fn selfremove_registry() -> FeatureRegistry {
-    let mut registry = FeatureRegistry::new();
-    registry.register(
-        Feature("self-remove"),
-        CapabilityRequirement {
-            requires: Capability::Proposal(10),
-            level: RequirementLevel::Required,
-            description: "MIP-03",
-        },
-    );
-    registry
 }
 
 #[derive(Clone, Default)]
@@ -1273,21 +1247,9 @@ async fn invite_seal_failure_rolls_back_staged_commit() {
     let key_package = bob.fresh_key_package().await.unwrap();
     let adapter = RecordingAdapter::default();
     let routing = SharedRouting(Arc::new(Mutex::new(StaticTransportRouting::new(vec![]))));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing.clone(),
-        RecordingKeyPackages::default(),
-    );
+    let mut runtime = recording_runtime(alice, adapter.clone(), routing.clone());
     let (group, _) = runtime
-        .create_group(CreateGroupRequest {
-            name: "invite seal failure".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("invite seal failure", Vec::new()))
         .await
         .unwrap();
     let relay = TransportEndpoint("wss://group.example".into());
@@ -1296,11 +1258,7 @@ async fn invite_seal_failure_rolls_back_staged_commit() {
         staged_invite_routing(&group, &relay).with_inbox_route(bob_id.clone(), vec![inbox])
     });
     let members = runtime.members(&group).unwrap();
-    let invite = SendIntent::Invite {
-        group_id: group.clone(),
-        key_packages: vec![key_package],
-        initial_admins: Vec::new(),
-    };
+    let invite = invite_member(group.clone(), key_package);
     sealer.fail.store(true, Ordering::SeqCst);
     let error = runtime.send(invite.clone()).await.unwrap_err();
     assert!(matches!(
@@ -1351,23 +1309,11 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
     let key_package = bob.fresh_key_package().await.unwrap();
     let adapter = RecordingAdapter::default();
     let routing = SharedRouting(Arc::new(Mutex::new(StaticTransportRouting::new(vec![]))));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing.clone(),
-        RecordingKeyPackages::default(),
-    );
+    let mut runtime = recording_runtime(alice, adapter.clone(), routing.clone());
     let mut groups = Vec::new();
     for name in ["invite dropped mid seal", "invite sealed meanwhile"] {
         let (group, _) = runtime
-            .create_group(CreateGroupRequest {
-                name: name.into(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            })
+            .create_group(group_request(name, Vec::new()))
             .await
             .unwrap();
         groups.push(group);
@@ -1388,11 +1334,7 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
             )
     });
     let members = runtime.members(&group).unwrap();
-    let invite = SendIntent::Invite {
-        group_id: group.clone(),
-        key_packages: vec![key_package],
-        initial_admins: Vec::new(),
-    };
+    let invite = invite_member(group.clone(), key_package);
     runtime.pause_maintenance();
     runtime.run_due_maintenance().await.unwrap();
     assert!(!runtime.maintenance_due(&[]).unwrap().retry_while_owed);
@@ -1408,11 +1350,10 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
     sealer.park.store(false, Ordering::SeqCst);
     // Another group's seal starts and finishes before maintenance runs.
     runtime
-        .send(SendIntent::Invite {
-            group_id: other.clone(),
-            key_packages: vec![carol.fresh_key_package().await.unwrap()],
-            initial_admins: Vec::new(),
-        })
+        .send(invite_member(
+            other.clone(),
+            carol.fresh_key_package().await.unwrap(),
+        ))
         .await
         .unwrap();
     assert!(runtime.maintenance_due(&[]).unwrap().retry_while_owed);
@@ -1473,23 +1414,14 @@ async fn a_create_is_judged_by_the_limits_its_warm_up_found() {
             .inner
             .fail_warm_ups
             .store(warm_up_fails, Ordering::SeqCst);
-        let mut runtime = AccountDeviceRuntime::new(
-            alice,
-            adapter.clone(),
-            routing,
-            RecordingKeyPackages::default(),
-        );
+        let mut runtime = recording_runtime(alice, adapter.clone(), routing);
 
         let created = runtime
             .prepare_create_group_with_optional_app_components_and_audit_context(
-                CreateGroupRequest {
-                    name: "create warm-up".into(),
-                    description: String::new(),
-                    members: vec![bob.fresh_key_package().await.unwrap()],
-                    required_features: Vec::new(),
-                    app_components: Vec::new(),
-                    initial_admins: Vec::new(),
-                },
+                group_request(
+                    "create warm-up",
+                    vec![bob.fresh_key_package().await.unwrap()],
+                ),
                 Vec::new(),
                 Default::default(),
             )
@@ -1526,14 +1458,7 @@ async fn an_invite_warms_its_group_route_and_each_invitee_inbox() {
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"warm-up-alice");
     let mut carol = current_session(dir.path().join("carol.sqlite"), &key, b"warm-up-carol");
     let group = alice
-        .create_group(CreateGroupRequest {
-            name: "invite warm-up".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("invite warm-up", Vec::new()))
         .await
         .unwrap()
         .group_id;
@@ -1553,20 +1478,11 @@ async fn an_invite_warms_its_group_route_and_each_invitee_inbox() {
         .with_inbox_route(carol.self_id(), vec![carol_inbox.clone()]);
     let adapter = RecordingAdapter::default();
     adapter.refuse_welcomes_as_too_large(vec![carol_inbox.clone()]);
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    );
+    let mut runtime = recording_runtime(alice, adapter.clone(), routing);
 
     let prepared = runtime
         .confirm_commit_without_publish_with_audit_context(
-            SendIntent::Invite {
-                group_id: group.clone(),
-                key_packages: vec![carol.fresh_key_package().await.unwrap()],
-                initial_admins: Vec::new(),
-            },
+            invite_member(group.clone(), carol.fresh_key_package().await.unwrap()),
             Default::default(),
         )
         .await
@@ -1593,6 +1509,7 @@ async fn an_invite_warms_its_group_route_and_each_invitee_inbox() {
     assert!(!runtime.session().is_queued_outbound_intent(queued).unwrap());
 }
 
+include!("../support/session_fixture.rs");
 include!("runtime/frozen_fanout.rs");
 include!("runtime/interrupted_attempt.rs");
 include!("runtime/commit_floor.rs");
@@ -1895,12 +1812,7 @@ async fn activate_transport_uses_session_identity_and_policy() {
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let adapter = RecordingAdapter::default();
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]);
-    let runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    );
+    let runtime = recording_runtime(session, adapter.clone(), policy);
 
     runtime
         .activate_transport(Some(Timestamp(10)))
@@ -1981,12 +1893,7 @@ async fn publish_fresh_key_package_uses_directory_boundary() {
     let publisher = RecordingKeyPackages::default();
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        RecordingAdapter::default(),
-        policy,
-        publisher.clone(),
-    );
+    let mut runtime = key_package_runtime(session, policy, publisher.clone());
 
     let key_package = runtime.publish_fresh_key_package().await.unwrap();
 
@@ -2011,11 +1918,9 @@ async fn automatic_maintenance_publication_preserves_private_material_ownership(
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot automatic kp ownership key").unwrap();
     let publisher = RecordingKeyPackages::default();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = key_package_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+        key_package_routing(&[KEY_ENDPOINT]),
         publisher.clone(),
     );
 
@@ -2047,12 +1952,7 @@ async fn publication_without_durable_slot_authority_fails_before_bundle_generati
     let key = SqlCipherKey::new("marmot missing slot key").unwrap();
     let session = session(database.clone(), &key, b"alice");
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        RecordingAdapter::default(),
-        policy,
-        NoopKeyPackagePublisher,
-    );
+    let mut runtime = key_package_runtime(session, policy, NoopKeyPackagePublisher);
 
     let error = runtime.publish_fresh_key_package().await.unwrap_err();
     assert!(
@@ -2084,12 +1984,7 @@ async fn publish_fresh_key_package_retries_the_same_durable_replacement() {
     let publisher = FlakyKeyPackages::new(1);
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        RecordingAdapter::default(),
-        policy,
-        publisher.clone(),
-    );
+    let mut runtime = key_package_runtime(session, policy, publisher.clone());
 
     // First attempt: publisher fails, error propagates.
     let err = runtime
@@ -2127,11 +2022,9 @@ async fn unsigned_key_package_replacement_recovers_after_restart_without_changin
     let wall = Arc::new(TestWallClock::new(10_000));
     let monotonic = Arc::new(TestMonotonicClock::default());
     let random = Arc::new(TestRandom::new(7));
-    let policy = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let policy = key_package_routing(&[KEY_ENDPOINT]);
+    let mut runtime = key_package_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
         policy.clone(),
         failing.clone(),
     )
@@ -2143,12 +2036,7 @@ async fn unsigned_key_package_replacement_recovers_after_restart_without_changin
         .expect_err("injected signing failure must propagate");
     let prepared_before_crash = failing.preparations();
     assert_eq!(prepared_before_crash.len(), 1);
-    let pending_before_crash = runtime
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
-        .pending_replacement
-        .unwrap();
+    let pending_before_crash = slot_lifecycle(&runtime).pending_replacement.unwrap();
     assert_eq!(
         runtime.durably_owned_key_packages().unwrap(),
         vec![pending_before_crash.key_package.clone()],
@@ -2162,9 +2050,8 @@ async fn unsigned_key_package_replacement_recovers_after_restart_without_changin
     drop(runtime);
 
     let succeeding = RecordingKeyPackages::default();
-    let mut restarted = AccountDeviceRuntime::new(
+    let mut restarted = key_package_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
         policy,
         succeeding.clone(),
     )
@@ -2177,14 +2064,7 @@ async fn unsigned_key_package_replacement_recovers_after_restart_without_changin
     let published = succeeding.publications();
     assert_eq!(published.len(), 1);
     assert_eq!(published[0], prepared_before_crash[0]);
-    assert!(
-        restarted
-            .key_package_maintenance_status()
-            .unwrap()
-            .unwrap()
-            .pending_replacement
-            .is_none()
-    );
+    assert!(slot_lifecycle(&restarted).pending_replacement.is_none());
     assert_eq!(
         restarted.durably_owned_key_packages().unwrap(),
         vec![published[0].key_package.clone()],
@@ -2197,11 +2077,9 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot missing private bundle key").unwrap();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = key_package_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+        key_package_routing(&[KEY_ENDPOINT]),
         RecordingKeyPackages::default(),
     );
     runtime.publish_fresh_key_package().await.unwrap();
@@ -2216,11 +2094,9 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
         .unwrap();
     drop(storage);
 
-    let reopened = AccountDeviceRuntime::new(
+    let reopened = key_package_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+        key_package_routing(&[KEY_ENDPOINT]),
         RecordingKeyPackages::default(),
     );
     assert!(
@@ -2231,11 +2107,9 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
     let corrupt_database = dir.path().join("corrupt.sqlite");
     let corrupt_key_text = "marmot corrupt private bundle key";
     let corrupt_key = SqlCipherKey::new(corrupt_key_text).unwrap();
-    let mut corrupt_runtime = AccountDeviceRuntime::new(
+    let mut corrupt_runtime = key_package_runtime(
         session(corrupt_database.clone(), &corrupt_key, b"corrupt-alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+        key_package_routing(&[KEY_ENDPOINT]),
         RecordingKeyPackages::default(),
     );
     corrupt_runtime.publish_fresh_key_package().await.unwrap();
@@ -2262,11 +2136,9 @@ async fn missing_or_corrupt_private_bundle_is_not_reported_as_owned() {
     );
     drop(connection);
 
-    let reopened_corrupt = AccountDeviceRuntime::new(
+    let reopened_corrupt = key_package_runtime(
         session(corrupt_database, &corrupt_key, b"corrupt-alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+        key_package_routing(&[KEY_ENDPOINT]),
         RecordingKeyPackages::default(),
     );
     assert!(
@@ -2284,17 +2156,12 @@ async fn key_package_rotation_reuses_stable_slot_and_monotonically_advances_crea
     let key = SqlCipherKey::new("marmot kp stable slot key").unwrap();
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(20_000));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = routed_slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(11)),
+        11,
+        key_package_routing(&[KEY_ENDPOINT]),
     );
 
     let first = runtime.publish_fresh_key_package().await.unwrap();
@@ -2308,7 +2175,7 @@ async fn key_package_rotation_reuses_stable_slot_and_monotonically_advances_crea
     );
     assert_ne!(first, second);
 
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert_eq!(lifecycle.retained_private_material.len(), 1);
     assert_eq!(
         lifecycle.retained_private_material[0].key_package,
@@ -2321,11 +2188,9 @@ async fn an_unannounced_key_package_never_reaches_the_slot() {
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot kp announcement gate key").unwrap();
     let publisher = RecordingKeyPackages::default();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = key_package_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+        key_package_routing(&[KEY_ENDPOINT]),
         publisher.clone(),
     );
     // A device group this device cannot read: nothing can announce there.
@@ -2333,12 +2198,7 @@ async fn an_unannounced_key_package_never_reaches_the_slot() {
     let error = runtime.publish_fresh_key_package().await.unwrap_err();
     assert!(matches!(error, AccountError::KeyPackageAnnouncementPending));
     assert!(publisher.publications().is_empty());
-    let staged = runtime
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
-        .pending_replacement
-        .unwrap();
+    let staged = slot_lifecycle(&runtime).pending_replacement.unwrap();
     // Maintenance makes no announcement it cannot, and publishes nothing.
     runtime.run_due_maintenance().await.unwrap();
     assert!(publisher.publications().is_empty());
@@ -2357,27 +2217,20 @@ async fn key_package_first_ack_promotes_then_paused_maintenance_finishes_exact_f
     let database = dir.path().join("alice.sqlite");
     let publisher = PartialFanoutKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
-    let routing = StaticTransportRouting::new(vec![]).key_package_endpoints(vec![
-        TransportEndpoint("wss://keys-a.example".into()),
-        TransportEndpoint("wss://keys-b.example".into()),
-    ]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let routing = key_package_routing(&["wss://keys-a.example", "wss://keys-b.example"]);
+    let mut runtime = routed_slot_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        routing.clone(),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        routing.clone(),
     );
 
     runtime
         .publish_fresh_key_package()
         .await
         .expect("first relay acknowledgement promotes the replacement");
-    let promoted = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let promoted = slot_lifecycle(&runtime);
     assert!(promoted.pending_replacement.is_none());
     assert_eq!(
         promoted
@@ -2399,16 +2252,12 @@ async fn key_package_first_ack_promotes_then_paused_maintenance_finishes_exact_f
     );
 
     drop(runtime);
-    let mut restarted = AccountDeviceRuntime::new(
+    let mut restarted = routed_slot_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        routing,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        routing,
     );
     restarted.pause_maintenance();
     wall.set(70_030);
@@ -2422,7 +2271,7 @@ async fn key_package_first_ack_promotes_then_paused_maintenance_finishes_exact_f
         calls[1].0.endpoints,
         vec![TransportEndpoint("wss://keys-b.example".into())]
     );
-    let completed = restarted.key_package_maintenance_status().unwrap().unwrap();
+    let completed = slot_lifecycle(&restarted);
     assert_eq!(completed.phase, cgka_traits::MaintenancePhase::Complete);
     assert!(
         completed
@@ -2439,27 +2288,20 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
     let database = dir.path().join("alice.sqlite");
     let publisher = PartialFanoutKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
-    let routing = StaticTransportRouting::new(vec![]).key_package_endpoints(vec![
-        TransportEndpoint("wss://keys-a.example".into()),
-        TransportEndpoint("wss://keys-b.example".into()),
-    ]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let routing = key_package_routing(&["wss://keys-a.example", "wss://keys-b.example"]);
+    let mut runtime = routed_slot_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        routing.clone(),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        routing.clone(),
     );
 
     runtime
         .publish_fresh_key_package()
         .await
         .expect("initial rotation promotes a current package");
-    let promoted = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let promoted = slot_lifecycle(&runtime);
     let authored_event = promoted.authored_signed_event.clone().unwrap();
     let current_ref = promoted.current_key_package_ref.clone().unwrap();
     let durable_bundle_count = runtime.durably_owned_key_packages().unwrap().len();
@@ -2469,7 +2311,7 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
         .republish_key_package()
         .await
         .expect("explicit republish must reuse the current authored event");
-    let after_republish = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let after_republish = slot_lifecycle(&runtime);
     assert_eq!(after_republish.stable_slot_id, promoted.stable_slot_id);
     assert_eq!(
         after_republish.authored_signed_event,
@@ -2510,7 +2352,7 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
             TransportEndpoint("wss://keys-b.example".into()),
         ]
     );
-    let completed = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let completed = slot_lifecycle(&runtime);
     assert_eq!(completed.phase, cgka_traits::MaintenancePhase::Complete);
     assert!(
         completed
@@ -2520,16 +2362,12 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
     );
 
     drop(runtime);
-    let mut restarted = AccountDeviceRuntime::new(
+    let mut restarted = routed_slot_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        routing,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        routing,
     );
     restarted
         .republish_key_package()
@@ -2545,7 +2383,7 @@ async fn republish_key_package_resends_exact_authored_event_and_finishes_partial
             TransportEndpoint("wss://keys-b.example".into()),
         ]
     );
-    let after_restart = restarted.key_package_maintenance_status().unwrap().unwrap();
+    let after_restart = slot_lifecycle(&restarted);
     assert_eq!(after_restart.stable_slot_id, promoted.stable_slot_id);
     assert_eq!(after_restart.authored_signed_event, Some(authored_event));
     assert_eq!(after_restart.authored_event_id, promoted.authored_event_id);
@@ -2570,12 +2408,10 @@ async fn republish_key_package_rejects_pending_replacement_without_publishing() 
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot kp pending republish key").unwrap();
-    let policy = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
+    let policy = key_package_routing(&[KEY_ENDPOINT]);
     let initial_publisher = RecordingKeyPackages::default();
-    let mut initial = AccountDeviceRuntime::new(
+    let mut initial = key_package_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
         policy.clone(),
         initial_publisher,
     );
@@ -2583,17 +2419,12 @@ async fn republish_key_package_rejects_pending_replacement_without_publishing() 
     drop(initial);
 
     let flaky = FlakyKeyPackages::new(1);
-    let mut runtime = AccountDeviceRuntime::new(
-        session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        policy,
-        flaky.clone(),
-    );
+    let mut runtime = key_package_runtime(session(database, &key, b"alice"), policy, flaky.clone());
     runtime
         .publish_fresh_key_package()
         .await
         .expect_err("replacement attempt must fail before acknowledgement");
-    let before = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let before = slot_lifecycle(&runtime);
     assert!(before.pending_replacement.is_some());
     let durable_before = runtime.durably_owned_key_packages().unwrap();
 
@@ -2607,7 +2438,7 @@ async fn republish_key_package_rejects_pending_replacement_without_publishing() 
         1,
         "only the failed rotation attempt may publish"
     );
-    let after = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let after = slot_lifecycle(&runtime);
     assert_eq!(after, before);
     assert_eq!(
         runtime.durably_owned_key_packages().unwrap(),
@@ -2621,8 +2452,7 @@ async fn republish_key_package_falls_back_when_no_current_artifact_exists() {
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot kp no artifact republish key").unwrap();
     let publisher = RecordingKeyPackages::default();
-    let policy = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
+    let policy = key_package_routing(&[KEY_ENDPOINT]);
     let session = session(database, &key, b"alice");
     let slot = publisher
         .legacy_slot_id(&session.self_id())
@@ -2631,12 +2461,7 @@ async fn republish_key_package_falls_back_when_no_current_artifact_exists() {
     session
         .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(slot))
         .unwrap();
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        RecordingAdapter::default(),
-        policy,
-        publisher.clone(),
-    );
+    let mut runtime = key_package_runtime(session, policy, publisher.clone());
 
     let key_package = runtime
         .republish_key_package()
@@ -2645,7 +2470,7 @@ async fn republish_key_package_falls_back_when_no_current_artifact_exists() {
     assert!(!key_package.bytes().is_empty());
     let publications = publisher.publications();
     assert_eq!(publications.len(), 1);
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert_eq!(
         lifecycle.current_key_package_ref,
         Some(
@@ -2668,21 +2493,16 @@ async fn republish_key_package_reuses_current_artifact_when_refresh_is_due() {
     let publisher = RecordingKeyPackages::default();
     // The KeyPackage's lifetime comes from the system clock.
     let wall = Arc::new(TestWallClock::new(unix_now()));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(17)),
+        &wall,
+        17,
+        &[KEY_ENDPOINT],
     );
 
     let first = runtime.publish_fresh_key_package().await.unwrap();
-    let before = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let before = slot_lifecycle(&runtime);
     let durable_before = runtime.durably_owned_key_packages().unwrap();
     let refresh_at = before.refresh_at.unwrap();
     wall.set(refresh_at.0);
@@ -2692,7 +2512,7 @@ async fn republish_key_package_reuses_current_artifact_when_refresh_is_due() {
     assert_eq!(publications.len(), 2);
     assert_eq!(first, second);
     assert_eq!(publications[0], publications[1]);
-    let after = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let after = slot_lifecycle(&runtime);
     assert_eq!(
         after.current_key_package_ref,
         before.current_key_package_ref
@@ -2720,21 +2540,16 @@ async fn republish_key_package_falls_back_when_current_ref_is_consumed() {
     let key = SqlCipherKey::new("marmot kp consumed republish key").unwrap();
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(90_000));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(17)),
+        &wall,
+        17,
+        &[KEY_ENDPOINT],
     );
 
     let first = runtime.publish_fresh_key_package().await.unwrap();
-    let mut lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let mut lifecycle = slot_lifecycle(&runtime);
     let consumed_ref = lifecycle.current_key_package_ref.clone().unwrap();
     lifecycle.last_consumed_key_package_ref = Some(consumed_ref.clone());
     lifecycle.last_consumed_at = Some(Timestamp(42));
@@ -2748,7 +2563,7 @@ async fn republish_key_package_falls_back_when_current_ref_is_consumed() {
     let publications = publisher.publications();
     assert_eq!(publications.len(), 2);
     assert_ne!(first, second);
-    let after = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let after = slot_lifecycle(&runtime);
     assert_ne!(after.current_key_package_ref, Some(consumed_ref.clone()));
     assert!(after.last_consumed_key_package_ref.is_none());
     let [retained] = after.retained_private_material.as_slice() else {
@@ -2769,42 +2584,28 @@ async fn republish_key_package_reconciles_authoritative_targets_across_restart()
     let database = dir.path().join("alice.sqlite");
     let publisher = PartialFanoutKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
-    let initial_routing = StaticTransportRouting::new(vec![]).key_package_endpoints(vec![
-        TransportEndpoint("wss://keys-a.example".into()),
-        TransportEndpoint("wss://keys-b.example".into()),
-    ]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let initial_routing = key_package_routing(&["wss://keys-a.example", "wss://keys-b.example"]);
+    let mut runtime = routed_slot_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        initial_routing,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        initial_routing,
     );
 
     runtime.publish_fresh_key_package().await.unwrap();
-    let promoted = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let promoted = slot_lifecycle(&runtime);
     wall.set(promoted.current_not_before.unwrap().0);
     let authored_event = promoted.authored_signed_event.clone().unwrap();
     drop(runtime);
 
-    let updated_routing = StaticTransportRouting::new(vec![]).key_package_endpoints(vec![
-        TransportEndpoint("wss://keys-a.example".into()),
-        TransportEndpoint("wss://keys-c.example".into()),
-    ]);
-    let mut restarted = AccountDeviceRuntime::new(
+    let updated_routing = key_package_routing(&["wss://keys-a.example", "wss://keys-c.example"]);
+    let mut restarted = routed_slot_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        updated_routing,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        updated_routing,
     );
     restarted.republish_key_package().await.unwrap();
 
@@ -2818,7 +2619,7 @@ async fn republish_key_package_reconciles_authoritative_targets_across_restart()
             TransportEndpoint("wss://keys-c.example".into()),
         ]
     );
-    let completed = restarted.key_package_maintenance_status().unwrap().unwrap();
+    let completed = slot_lifecycle(&restarted);
     assert_eq!(completed.phase, cgka_traits::MaintenancePhase::Complete);
     let removed = completed
         .publication_targets
@@ -2847,44 +2648,29 @@ async fn republish_key_package_reauthorizes_previously_removed_endpoint() {
     let database = dir.path().join("alice.sqlite");
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
-    let two_targets = StaticTransportRouting::new(vec![]).key_package_endpoints(vec![
-        TransportEndpoint("wss://keys-a.example".into()),
-        TransportEndpoint("wss://keys-b.example".into()),
-    ]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let two_targets = key_package_routing(&["wss://keys-a.example", "wss://keys-b.example"]);
+    let mut runtime = routed_slot_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        two_targets,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        two_targets,
     );
     runtime.publish_fresh_key_package().await.unwrap();
-    let promoted = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let promoted = slot_lifecycle(&runtime);
     wall.set(promoted.current_not_before.unwrap().0);
     drop(runtime);
 
-    let one_target = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys-a.example".into())]);
-    let mut removed = AccountDeviceRuntime::new(
+    let one_target = key_package_routing(&["wss://keys-a.example"]);
+    let mut removed = routed_slot_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        one_target,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        one_target,
     );
     removed.republish_key_package().await.unwrap();
-    let prohibited = removed
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
+    let prohibited = slot_lifecycle(&removed)
         .publication_targets
         .iter()
         .find(|target| target.endpoint == TransportEndpoint("wss://keys-b.example".into()))
@@ -2896,22 +2682,15 @@ async fn republish_key_package_reauthorizes_previously_removed_endpoint() {
     );
     drop(removed);
 
-    let mut restored = AccountDeviceRuntime::new(
+    let mut restored = routed_slot_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]).key_package_endpoints(vec![
-            TransportEndpoint("wss://keys-a.example".into()),
-            TransportEndpoint("wss://keys-b.example".into()),
-        ]),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        key_package_routing(&["wss://keys-a.example", "wss://keys-b.example"]),
     );
     restored.republish_key_package().await.unwrap();
-    let restored_lifecycle = restored.key_package_maintenance_status().unwrap().unwrap();
+    let restored_lifecycle = slot_lifecycle(&restored);
     let reauthorized = restored_lifecycle
         .publication_targets
         .iter()
@@ -2932,34 +2711,25 @@ async fn republish_key_package_persists_policy_removal_when_no_targets_remain() 
     let database = dir.path().join("alice.sqlite");
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(70_000));
-    let initial_routing = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let initial_routing = key_package_routing(&[KEY_ENDPOINT]);
+    let mut runtime = routed_slot_runtime(
         session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        initial_routing,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        initial_routing,
     );
     runtime.publish_fresh_key_package().await.unwrap();
-    let promoted = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let promoted = slot_lifecycle(&runtime);
     wall.set(promoted.current_not_before.unwrap().0);
     drop(runtime);
 
-    let mut no_targets = AccountDeviceRuntime::new(
+    let mut no_targets = routed_slot_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]).key_package_endpoints(vec![]),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(23)),
+        23,
+        key_package_routing(&[]),
     );
 
     no_targets
@@ -2971,10 +2741,7 @@ async fn republish_key_package_persists_policy_removal_when_no_targets_remain() 
         1,
         "empty policy must not trigger a publication"
     );
-    let lifecycle = no_targets
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap();
+    let lifecycle = slot_lifecycle(&no_targets);
     assert!(lifecycle.publication_targets.iter().all(|target| {
         target.state == cgka_traits::TransportFanoutAttemptState::PolicyProhibited
             && target.failure_code.as_deref() == Some("endpoint_removed_from_policy")
@@ -2986,26 +2753,16 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot kp paused expiry key").unwrap();
     let wall = Arc::new(TestWallClock::new(80_000));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(29)),
+        &wall,
+        29,
+        &[KEY_ENDPOINT],
     );
 
     runtime.publish_fresh_key_package().await.unwrap();
-    let not_after = runtime
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
-        .current_not_after
-        .unwrap();
+    let not_after = slot_lifecycle(&runtime).current_not_after.unwrap();
 
     runtime.pause_maintenance();
     wall.set(not_after.0);
@@ -3016,7 +2773,7 @@ async fn key_package_expiry_sweep_deletes_private_material_while_network_mainten
         1
     );
 
-    let expired = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let expired = slot_lifecycle(&runtime);
     assert!(expired.current_key_package.is_none());
     assert!(expired.current_key_package_ref.is_none());
     assert!(expired.authored_signed_event.is_none());
@@ -3030,17 +2787,12 @@ async fn key_package_rotation_blocks_when_clock_rollback_exceeds_future_skew_all
     let key = SqlCipherKey::new("marmot kp rollback key").unwrap();
     let publisher = RecordingKeyPackages::default();
     let wall = Arc::new(TestWallClock::new(50_000));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         publisher.clone(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(19)),
+        &wall,
+        19,
+        &[KEY_ENDPOINT],
     );
 
     runtime.publish_fresh_key_package().await.unwrap();
@@ -3051,7 +2803,7 @@ async fn key_package_rotation_blocks_when_clock_rollback_exceeds_future_skew_all
         .expect_err("large rollback must not escape through a new routine slot");
     assert!(matches!(error, AccountError::ClockSkewBlocked));
     assert_eq!(publisher.publications().len(), 1);
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert_eq!(
         lifecycle.phase,
         cgka_traits::MaintenancePhase::ClockSkewBlocked
@@ -3065,11 +2817,9 @@ async fn consumed_last_resort_private_material_outlives_replacement_for_retentio
     let alice_database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot consumed kp lifecycle key").unwrap();
     let initial_publisher = RecordingKeyPackages::default();
-    let initial_policy = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut initial = AccountDeviceRuntime::new(
+    let initial_policy = key_package_routing(&[KEY_ENDPOINT]);
+    let mut initial = key_package_runtime(
         session(alice_database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
         initial_policy.clone(),
         initial_publisher.clone(),
     );
@@ -3100,16 +2850,12 @@ async fn consumed_last_resort_private_material_outlives_replacement_for_retentio
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
     let replacement_publisher = FlakyKeyPackages::new(1);
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = routed_slot_runtime(
         session(alice_database, &key, b"alice"),
-        RecordingAdapter::default(),
-        initial_policy,
         replacement_publisher,
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(31)),
+        31,
+        initial_policy,
     );
     runtime.session_mut().ingest(bob_welcome).await.unwrap();
     runtime
@@ -3129,7 +2875,7 @@ async fn consumed_last_resort_private_material_outlives_replacement_for_retentio
         .publish_fresh_key_package()
         .await
         .expect("replacement acknowledgement must promote atomically");
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert!(lifecycle.last_consumed_key_package_ref.is_none());
     let retained = lifecycle
         .retained_private_material
@@ -3170,7 +2916,7 @@ async fn consumed_last_resort_private_material_outlives_replacement_for_retentio
             .unwrap(),
         1
     );
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert!(
         lifecycle
             .retained_private_material
@@ -3231,17 +2977,12 @@ async fn delayed_welcome_for_replaced_key_package_keeps_current_consumption() {
     let key = SqlCipherKey::new("marmot kp delayed retained welcome key").unwrap();
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(37)),
+        &wall,
+        37,
+        &[KEY_ENDPOINT],
     );
     let alice_id = runtime.session().self_id();
     let first = runtime.publish_fresh_key_package().await.unwrap();
@@ -3262,7 +3003,7 @@ async fn delayed_welcome_for_replaced_key_package_keeps_current_consumption() {
             cgka_traits::IngestOutcome::Processed
         ));
     }
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert_eq!(
         lifecycle.last_consumed_key_package_ref,
         Some(key_package_ref(&second)),
@@ -3279,7 +3020,7 @@ async fn delayed_welcome_for_replaced_key_package_keeps_current_consumption() {
 
     let replace_at = due_at.0;
     runtime.publish_fresh_key_package().await.unwrap();
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     let replaced = retained_entry(&lifecycle, &second);
     assert!(replaced.consumed);
     assert_eq!(
@@ -3304,24 +3045,19 @@ async fn publish_migrates_a_legacy_retained_consumption_marker_before_clearing_i
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot kp legacy marker key").unwrap();
     let now = unix_now();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = routed_slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         Arc::new(TestWallClock::new(now)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(41)),
+        41,
+        key_package_routing(&[KEY_ENDPOINT]),
     );
     let first = runtime.publish_fresh_key_package().await.unwrap();
     let second = runtime.publish_fresh_key_package().await.unwrap();
 
     // Before retained packages recorded their own consumption, a delayed
     // Welcome for one left the shared marker naming it.
-    let mut lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let mut lifecycle = slot_lifecycle(&runtime);
     lifecycle.last_consumed_key_package_ref = Some(key_package_ref(&first));
     lifecycle.last_consumed_at = Some(Timestamp(now));
     runtime
@@ -3330,7 +3066,7 @@ async fn publish_migrates_a_legacy_retained_consumption_marker_before_clearing_i
         .unwrap();
 
     runtime.publish_fresh_key_package().await.unwrap();
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     let migrated = retained_entry(&lifecycle, &first);
     assert!(migrated.consumed);
     assert_eq!(
@@ -3347,22 +3083,17 @@ async fn welcome_for_current_package_migrates_a_legacy_retained_marker_first() {
     let key = SqlCipherKey::new("marmot kp legacy marker ingest key").unwrap();
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
         RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(43)),
+        &wall,
+        43,
+        &[KEY_ENDPOINT],
     );
     let alice_id = runtime.session().self_id();
     let first = runtime.publish_fresh_key_package().await.unwrap();
     let second = runtime.publish_fresh_key_package().await.unwrap();
-    let mut lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let mut lifecycle = slot_lifecycle(&runtime);
     lifecycle.last_consumed_key_package_ref = Some(key_package_ref(&first));
     lifecycle.last_consumed_at = Some(Timestamp(now));
     runtime
@@ -3375,7 +3106,7 @@ async fn welcome_for_current_package_migrates_a_legacy_retained_marker_first() {
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let welcome = welcome_for_key_package(&mut bob, &alice_id, second.clone(), "current").await;
     runtime.session_mut().ingest(welcome).await.unwrap();
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert!(retained_entry(&lifecycle, &first).consumed);
     assert_eq!(
         lifecycle.last_consumed_key_package_ref,
@@ -3403,11 +3134,9 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
     let dir = relaxed_storage_dir().unwrap();
     let alice_database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot kp consumed pending key").unwrap();
-    let policy = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut initial = AccountDeviceRuntime::new(
+    let policy = key_package_routing(&[KEY_ENDPOINT]);
+    let mut initial = key_package_runtime(
         session(alice_database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
         policy.clone(),
         RecordingKeyPackages::default(),
     );
@@ -3416,25 +3145,18 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
     drop(initial);
 
     let wall = Arc::new(TestWallClock::new(unix_now()));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = routed_slot_runtime(
         session(alice_database, &key, b"alice"),
-        RecordingAdapter::default(),
-        policy,
         FlakyKeyPackages::new(1),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
+        policy,
     );
     runtime
         .publish_fresh_key_package()
         .await
         .expect_err("first replacement attempt is intentionally unacknowledged");
-    let pending = runtime
-        .key_package_maintenance_status()
-        .unwrap()
-        .unwrap()
+    let pending = slot_lifecycle(&runtime)
         .pending_replacement
         .unwrap()
         .key_package;
@@ -3443,7 +3165,7 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let welcome = welcome_for_key_package(&mut bob, &alice_id, pending.clone(), "pending").await;
     runtime.session_mut().ingest(welcome).await.unwrap();
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert!(lifecycle.last_consumed_key_package_ref.is_none());
     assert!(
         lifecycle
@@ -3455,7 +3177,7 @@ async fn pending_replacement_consumed_before_acknowledgement_is_due_after_promot
     );
 
     runtime.publish_fresh_key_package().await.unwrap();
-    let lifecycle = runtime.key_package_maintenance_status().unwrap().unwrap();
+    let lifecycle = slot_lifecycle(&runtime);
     assert_eq!(
         lifecycle.last_consumed_key_package_ref,
         Some(key_package_ref(&pending))
@@ -3489,9 +3211,8 @@ async fn publish_fresh_key_package_retains_bundle_when_publish_fails_after_expos
     let publisher = ExposedThenFailsKeyPackages::default();
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
-    let mut alice_runtime = AccountDeviceRuntime::new(
+    let mut alice_runtime = key_package_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
         policy,
         publisher.clone(),
     );
@@ -3513,14 +3234,7 @@ async fn publish_fresh_key_package_retains_bundle_when_publish_fails_after_expos
     // A peer builds a real group + Welcome against Alice's published KeyPackage.
     let mut bob_session = session(dir.path().join("bob.sqlite"), &key, b"bob");
     let created = bob_session
-        .create_group(CreateGroupRequest {
-            name: "retained-bundle group".into(),
-            description: "".into(),
-            members: vec![alice_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("retained-bundle group", vec![alice_kp]))
         .await
         .unwrap();
     let welcome = match &created.effects.publish[0] {
@@ -3578,40 +3292,17 @@ async fn post_join_rotation_does_not_block_application_send_and_returns_disposit
     let alice_id = alice.self_id();
     let alice_hex = hex::encode(alice_id.as_slice());
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob");
-    let created = bob
-        .create_group(CreateGroupRequest {
-            name: "post-join pending send".into(),
-            description: String::new(),
-            members: vec![alice_kp],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let welcome = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut bob, welcomes).await;
-            bob.confirm_published(*pending).await.unwrap();
-            welcomes
-                .iter()
-                .find(|message| {
-                    matches!(
-                        &message.envelope,
-                        TransportEnvelope::Welcome { recipient } if recipient == &alice_id
-                    )
-                })
-                .unwrap()
-                .clone()
-        }
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
+    let (group_id, welcome) = post_join_welcome(
+        &mut bob,
+        &alice_id,
+        group_request("post-join pending send", vec![alice_kp]),
+    )
+    .await;
     alice.ingest(welcome.clone()).await.unwrap();
     alice
         .ingest(welcome)
         .await
         .expect("Welcome replay is classified without duplicating maintenance");
-    let group_id = created.group_id;
     let obligations = alice.maintenance_obligations().unwrap();
     assert_eq!(obligations.len(), 1);
     assert_eq!(
@@ -3624,15 +3315,13 @@ async fn post_join_rotation_does_not_block_application_send_and_returns_disposit
 
     let wall = Arc::new(TestWallClock::new(joined_at.saturating_add(1)));
     let monotonic = Arc::new(TestMonotonicClock::default());
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         session(alice_database, &key, b"alice"),
         RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
+        group_routing(
+            &group_id,
             vec![TransportEndpoint("wss://group.example".into())],
         ),
-        RecordingKeyPackages::default(),
     )
     .with_maintenance_sources(
         wall.clone(),
@@ -3663,12 +3352,10 @@ async fn post_join_rotation_does_not_block_application_send_and_returns_disposit
     );
 
     let effects = runtime
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload: app_payload_for(&alice_hex, b"send while rotation is pending"),
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(chat_message(
+            group_id.clone(),
+            app_payload_for(&alice_hex, b"send while rotation is pending"),
+        ))
         .await
         .expect("post-join maintenance must not block application sends");
     assert_eq!(
@@ -3713,35 +3400,12 @@ async fn a_post_join_history_fetch_outlives_commits_until_its_deadline() {
     let alice_kp = alice.fresh_key_package().await.unwrap();
     let alice_id = alice.self_id();
     let mut bob = session(dir.path().join("bob.sqlite"), &key, b"bob");
-    let created = bob
-        .create_group(CreateGroupRequest {
-            name: "post-join history".into(),
-            description: String::new(),
-            members: vec![alice_kp],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let welcome = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { welcomes, pending } => {
-            let welcomes = seal_and_bind(&mut bob, welcomes).await;
-            bob.confirm_published(*pending).await.unwrap();
-            welcomes
-                .iter()
-                .find(|message| {
-                    matches!(
-                        &message.envelope,
-                        TransportEnvelope::Welcome { recipient } if recipient == &alice_id
-                    )
-                })
-                .unwrap()
-                .clone()
-        }
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
+    let (group_id, welcome) = post_join_welcome(
+        &mut bob,
+        &alice_id,
+        group_request("post-join history", vec![alice_kp]),
+    )
+    .await;
     assert_eq!(
         bob.group_maintenance(&group_id)
             .unwrap()
@@ -3756,20 +3420,17 @@ async fn a_post_join_history_fetch_outlives_commits_until_its_deadline() {
     let wall = Arc::new(TestWallClock::new(
         obligation.created_at.0.saturating_add(1),
     ));
-    let mut runtime = AccountDeviceRuntime::new(
-        session(alice_database, &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![TransportEndpoint("wss://group.example".into())],
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            session(alice_database, &key, b"alice"),
+            RecordingAdapter::default(),
+            group_routing(
+                &group_id,
+                vec![TransportEndpoint("wss://group.example".into())],
+            ),
         ),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(31)),
+        31,
     );
     assert_eq!(
         runtime.post_join_history_fetch(&group_id).unwrap(),
@@ -3860,28 +3521,11 @@ async fn create_group_publishes_welcome_and_confirms_pending_on_ack() {
     let bob_id = bob_session.self_id();
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let adapter = RecordingAdapter::default();
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_inbox_route(
-                bob_id,
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    );
+    let policy = bob_inbox(bob_id);
+    let mut runtime = recording_runtime(session, adapter.clone(), policy);
 
     let (group_id, effects) = runtime
-        .create_group(CreateGroupRequest {
-            name: "runtime group".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("runtime group", vec![bob_kp]))
         .await
         .unwrap();
 
@@ -3917,46 +3561,13 @@ async fn unhydrated_group_does_not_abort_periodic_maintenance_for_other_groups()
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot unhydrated sweep key").unwrap();
-    let mut initial = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice-unhydrated-sweep"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    );
-    for name in ["first enrolled group", "second enrolled group"] {
-        initial
-            .create_group(CreateGroupRequest {
-                name: name.into(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            })
-            .await
-            .unwrap();
-    }
-    drop(initial);
+    let (reopened, _, live) =
+        partially_hydrated_session(&database, &key, b"alice-unhydrated-sweep").await;
 
-    // Promote only the second listed group, so the sweep meets a
-    // seeded-but-unhydrated group ahead of one whose rotation it owes.
-    let mut reopened = deferred_current_session(&database, &key, b"alice-unhydrated-sweep");
-    let listed = reopened.live_group_ids().unwrap();
-    assert_eq!(listed.len(), 2);
-    let (unhydrated, live) = (listed[0].clone(), listed[1].clone());
-    assert!(reopened.ensure_group_hydrated(&live).unwrap());
-    assert_eq!(reopened.unhydrated_group_ids(), vec![unhydrated]);
-
-    let mut runtime = AccountDeviceRuntime::new(
-        reopened,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        local_runtime(reopened),
         Arc::new(TestWallClock::new(100_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(31)),
+        31,
     );
 
     runtime.run_due_maintenance().await.unwrap();
@@ -3985,33 +3596,8 @@ async fn unhydrated_group_obligation_does_not_abort_the_sweep_for_other_groups()
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot unhydrated obligation key").unwrap();
-    let mut initial = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice-unhydrated-obligation"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    );
-    for name in ["first enrolled group", "second enrolled group"] {
-        initial
-            .create_group(CreateGroupRequest {
-                name: name.into(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            })
-            .await
-            .unwrap();
-    }
-    drop(initial);
-
-    let mut reopened = deferred_current_session(&database, &key, b"alice-unhydrated-obligation");
-    let listed = reopened.live_group_ids().unwrap();
-    assert_eq!(listed.len(), 2);
-    let (unhydrated, live) = (listed[0].clone(), listed[1].clone());
-    assert!(reopened.ensure_group_hydrated(&live).unwrap());
-    assert_eq!(reopened.unhydrated_group_ids(), vec![unhydrated.clone()]);
+    let (reopened, unhydrated, live) =
+        partially_hydrated_session(&database, &key, b"alice-unhydrated-obligation").await;
 
     // The stuck obligation is created first, so the created_at sort puts it
     // ahead of the one the sweep owes real work.
@@ -4058,27 +3644,21 @@ async fn unhydrated_group_obligation_does_not_abort_the_sweep_for_other_groups()
         })
         .unwrap();
 
-    let mut runtime = AccountDeviceRuntime::new(
-        reopened,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        local_runtime(reopened),
         Arc::new(TestWallClock::new(100_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(31)),
+        31,
     );
 
     runtime.run_due_maintenance().await.unwrap();
 
     assert_eq!(
-        obligation_phase(&runtime, &advancing),
+        stored_obligation(&runtime, &advancing).phase,
         cgka_traits::MaintenancePhase::Jitter,
         "the live group's obligation must advance past the stuck one"
     );
     assert_eq!(
-        obligation_phase(&runtime, &stuck),
+        stored_obligation(&runtime, &stuck).phase,
         cgka_traits::MaintenancePhase::Retry,
         "the skipped obligation keeps its phase and retries on a later tick"
     );
@@ -4087,21 +3667,20 @@ async fn unhydrated_group_obligation_does_not_abort_the_sweep_for_other_groups()
     runtime.pause_maintenance();
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        obligation_phase(&runtime, &stuck),
+        stored_obligation(&runtime, &stuck).phase,
         cgka_traits::MaintenancePhase::Retry
     );
 }
 
-fn obligation_phase(
+fn stored_obligation(
     runtime: &SelfUpdateRuntime,
     id: &cgka_traits::MessageId,
-) -> cgka_traits::MaintenancePhase {
+) -> cgka_traits::MaintenanceObligation {
     runtime
         .session()
         .maintenance_obligation(id)
         .unwrap()
         .expect("the obligation must stay durable")
-        .phase
 }
 
 /// Lifecycle announcements describe intermediate states; maintenance follows the
@@ -4113,11 +3692,7 @@ async fn maintenance_reconciles_restored_copy_from_final_canonical_membership() 
             let (_dir, mut runtime, group_id, _) =
                 manual_only_group_runtime(MaintenanceTiming::default()).await;
             let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
-            let mut obligation = runtime
-                .session()
-                .maintenance_obligation(&obligation_id)
-                .unwrap()
-                .unwrap();
+            let mut obligation = stored_obligation(&runtime, &obligation_id);
             if leaf_rotated {
                 // Model an obligation captured before the selected branch's leaf.
                 obligation.own_leaf_baseline_hash = Some(vec![0; 32]);
@@ -4174,11 +3749,7 @@ async fn maintenance_reconciles_restored_copy_from_final_canonical_membership() 
                 .await
                 .unwrap();
 
-            let after = runtime
-                .session()
-                .maintenance_obligation(&obligation_id)
-                .unwrap()
-                .unwrap();
+            let after = stored_obligation(&runtime, &obligation_id);
             if leaf_rotated {
                 assert_eq!(after.phase, cgka_traits::MaintenancePhase::Complete);
                 assert_eq!(after.last_failure_code, None);
@@ -4202,11 +3773,7 @@ async fn maintenance_reconciles_restored_copy_from_final_canonical_membership() 
                 assert_eq!(state, enrolled);
             }
             assert_eq!(
-                runtime
-                    .session()
-                    .maintenance_obligation(&failed.id)
-                    .unwrap()
-                    .unwrap(),
+                stored_obligation(&runtime, &failed.id),
                 failed,
                 "a previously terminal failure must never be revived by restoration"
             );
@@ -4228,36 +3795,10 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
     let key = SqlCipherKey::new("marmot removed obligation key").unwrap();
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"alice-removed-obl");
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-removed-obl");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "removed obligation".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let welcome = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes[0].clone(),
-        other => panic!("expected FoundingGroupCreated publish work, got {other:?}"),
-    };
-    bob.ingest(welcome).await.unwrap();
+    let group_id = join_founding_group(&mut alice, &mut bob, "removed obligation").await;
 
-    let mut bob_runtime = AccountDeviceRuntime::new(
-        bob,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        Arc::new(TestWallClock::new(100_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(5)),
-    );
+    let mut bob_runtime =
+        timed_runtime(local_runtime(bob), Arc::new(TestWallClock::new(100_000)), 5);
     // Bob's join already owes a post-join rotation, so a manual schedule while
     // the copy is live returns that obligation's id rather than minting a
     // second — and being accepted at all is the point.
@@ -4310,7 +3851,7 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
             .removed,
         "the removal commit must have marked bob's local copy removed"
     );
-    let phase_before = obligation_phase(&bob_runtime, &obligation_id);
+    let phase_before = stored_obligation(&bob_runtime, &obligation_id).phase;
     assert!(
         !matches!(
             phase_before,
@@ -4321,11 +3862,7 @@ async fn maintenance_fails_an_obligation_left_on_a_removed_copy() {
 
     bob_runtime.run_due_maintenance().await.unwrap();
 
-    let obligation = bob_runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let obligation = stored_obligation(&bob_runtime, &obligation_id);
     assert_eq!(
         obligation.phase,
         cgka_traits::MaintenancePhase::Failed,
@@ -4364,37 +3901,11 @@ async fn maintenance_waits_on_an_obligation_while_a_leave_is_pending() {
     let key = SqlCipherKey::new("marmot leaving obligation key").unwrap();
     let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"alice-leaving-obl");
     let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob-leaving-obl");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "leaving obligation".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let welcome = match &created.effects.publish[0] {
-        PublishWork::FoundingGroupCreated { welcomes } => welcomes[0].clone(),
-        other => panic!("expected FoundingGroupCreated publish work, got {other:?}"),
-    };
-    bob.ingest(welcome).await.unwrap();
+    let group_id = join_founding_group(&mut alice, &mut bob, "leaving obligation").await;
 
-    let mut bob_runtime = AccountDeviceRuntime::new(
-        bob,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        Arc::new(TestWallClock::new(100_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(5)),
-    )
-    .with_maintenance_timing(MaintenanceTiming::immediate());
+    let mut bob_runtime =
+        timed_runtime(local_runtime(bob), Arc::new(TestWallClock::new(100_000)), 5)
+            .with_maintenance_timing(MaintenanceTiming::immediate());
     let obligation_id = bob_runtime.schedule_manual_self_update(&group_id).unwrap();
     bob_runtime
         .mark_post_join_subscription_installed(&group_id)
@@ -4408,11 +3919,7 @@ async fn maintenance_waits_on_an_obligation_while_a_leave_is_pending() {
         })
         .await
         .unwrap();
-    let before = bob_runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let before = stored_obligation(&bob_runtime, &obligation_id);
 
     // Zero windows walk a live obligation one phase per sweep, so this is
     // enough sweeps to reach the send several times over.
@@ -4420,11 +3927,7 @@ async fn maintenance_waits_on_an_obligation_while_a_leave_is_pending() {
         bob_runtime.run_due_maintenance().await.unwrap();
     }
 
-    let after = bob_runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let after = stored_obligation(&bob_runtime, &obligation_id);
     assert_eq!(
         after.last_failure_code, None,
         "a send the leave gate refuses must never be attempted"
@@ -4445,27 +3948,18 @@ async fn maintenance_waits_on_an_obligation_while_a_leave_is_pending() {
 async fn maintenance_waits_on_an_obligation_while_a_disband_is_in_progress() {
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot disbanding obligation key").unwrap();
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice-disband-obl"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        local_runtime(current_session(
+            dir.path().join("alice.sqlite"),
+            &key,
+            b"alice-disband-obl",
+        )),
         Arc::new(TestWallClock::new(100_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(5)),
+        5,
     )
     .with_maintenance_timing(MaintenanceTiming::immediate());
     let (group_id, _) = runtime
-        .create_group(CreateGroupRequest {
-            name: "disbanding obligation".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("disbanding obligation", Vec::new()))
         .await
         .unwrap();
 
@@ -4481,21 +3975,13 @@ async fn maintenance_waits_on_an_obligation_while_a_disband_is_in_progress() {
         .unwrap();
     assert!(runtime.session().disbanding_in_progress(&group_id).unwrap());
     let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
-    let before = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let before = stored_obligation(&runtime, &obligation_id);
 
     for _ in 0..6 {
         runtime.run_due_maintenance().await.unwrap();
     }
 
-    let after = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let after = stored_obligation(&runtime, &obligation_id);
     assert_eq!(
         after.last_failure_code, None,
         "a send the disband gate refuses must never be attempted"
@@ -4570,38 +4056,7 @@ async fn manual_self_update_confirms_on_first_ack_and_retries_unacked_relays_aud
     let database = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("alice-audit.jsonl");
     let key = SqlCipherKey::new("marmot manual maintenance key").unwrap();
-    let initial_runtime = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    );
-    let mut initial_runtime = initial_runtime;
-    let (group_id, created) = initial_runtime
-        .create_group(CreateGroupRequest {
-            name: "manual-only group".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    assert!(created.failures.is_empty());
-    let mut maintenance_state = initial_runtime
-        .session()
-        .group_maintenance(&group_id)
-        .unwrap()
-        .unwrap();
-    maintenance_state.periodic_enrolled = false;
-    maintenance_state.next_periodic_rotation_at = None;
-    initial_runtime
-        .session()
-        .put_group_maintenance(&maintenance_state)
-        .unwrap();
-    let source_epoch = initial_runtime.session().epoch(&group_id).unwrap();
-    drop(initial_runtime);
+    let (group_id, source_epoch) = manual_only_group(&database, &key, "manual-only group").await;
 
     let relay_a = TransportEndpoint("wss://group-a.example".into());
     let relay_b = TransportEndpoint("wss://group-b.example".into());
@@ -4615,15 +4070,10 @@ async fn manual_self_update_confirms_on_first_ack_and_retries_unacked_relays_aud
     session
         .audit_recorder()
         .swap(v5_audit_recorder(&audit_path));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         session,
         adapter.clone(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![relay_a.clone(), relay_b.clone()],
-        ),
-        RecordingKeyPackages::default(),
+        group_routing(&group_id, vec![relay_a.clone(), relay_b.clone()]),
     )
     .with_maintenance_sources(
         wall.clone(),
@@ -4662,11 +4112,7 @@ async fn manual_self_update_confirms_on_first_ack_and_retries_unacked_relays_aud
     monotonic.set_millis(60_000);
     wall.set(100_060);
     runtime.run_due_maintenance().await.unwrap();
-    let jittered = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let jittered = stored_obligation(&runtime, &obligation_id);
     assert_eq!(jittered.phase, cgka_traits::MaintenancePhase::Jitter);
     wall.set(jittered.not_before.unwrap().0);
 
@@ -4683,12 +4129,7 @@ async fn manual_self_update_confirms_on_first_ack_and_retries_unacked_relays_aud
         source_epoch.0 + 1
     );
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Complete
     );
     assert!(
@@ -4793,40 +4234,21 @@ async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_ho
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot undelivered commit key").unwrap();
-    let mut initial = current_session(database.clone(), &key, b"alice");
-    let group_id = initial
-        .create_group(CreateGroupRequest {
-            name: "undelivered commit".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .group_id;
-    drop(initial);
+    let group_id = stored_current_group(&database, &key, "undelivered commit").await;
 
     let relay_a = TransportEndpoint("wss://group-a.example".into());
     let relay_b = TransportEndpoint("wss://group-b.example".into());
     let adapter = RecordingAdapter::default();
     adapter.error_for_endpoints(vec![relay_b.clone()]);
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        adapter.clone(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![relay_a.clone(), relay_b.clone()],
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            current_session(database, &key, b"alice"),
+            adapter.clone(),
+            group_routing(&group_id, vec![relay_a.clone(), relay_b.clone()]),
         ),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     )
     .with_maintenance_timing(MaintenanceTiming::immediate());
     assert_eq!(runtime.undelivered_commit(&group_id).unwrap(), None);
@@ -4834,15 +4256,8 @@ async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_ho
     let first = runtime.schedule_manual_self_update(&group_id).unwrap();
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    let phase = |runtime: &SelfUpdateRuntime, id| {
-        runtime
-            .session()
-            .maintenance_obligation(id)
-            .unwrap()
-            .unwrap()
-    };
     assert_eq!(
-        phase(&runtime, &first).phase,
+        stored_obligation(&runtime, &first).phase,
         cgka_traits::MaintenancePhase::Complete
     );
     let commit = adapter.publishes()[0].message.clone();
@@ -4859,7 +4274,7 @@ async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_ho
     let second = runtime.schedule_manual_self_update(&group_id).unwrap();
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    let held = phase(&runtime, &second);
+    let held = stored_obligation(&runtime, &second);
     assert_eq!(held.phase, cgka_traits::MaintenancePhase::Retry);
     assert_eq!(
         held.last_failure_code.as_deref(),
@@ -4890,7 +4305,7 @@ async fn undelivered_commit_is_reported_and_holds_the_next_self_update_for_an_ho
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        phase(&runtime, &second).phase,
+        stored_obligation(&runtime, &second).phase,
         cgka_traits::MaintenancePhase::Complete
     );
     assert!(
@@ -4916,40 +4331,21 @@ async fn undelivered_commit_is_measured_from_its_first_acknowledgement() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot late first ack key").unwrap();
-    let mut initial = current_session(database.clone(), &key, b"alice");
-    let group_id = initial
-        .create_group(CreateGroupRequest {
-            name: "late first ack".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .group_id;
-    drop(initial);
+    let group_id = stored_current_group(&database, &key, "late first ack").await;
 
     let relay_a = TransportEndpoint("wss://group-a.example".into());
     let relay_b = TransportEndpoint("wss://group-b.example".into());
     let adapter = RecordingAdapter::default();
     adapter.error_for_endpoints(vec![relay_a.clone(), relay_b.clone()]);
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        adapter.clone(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![relay_a.clone(), relay_b.clone()],
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            current_session(database, &key, b"alice"),
+            adapter.clone(),
+            group_routing(&group_id, vec![relay_a.clone(), relay_b.clone()]),
         ),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     )
     .with_maintenance_timing(MaintenanceTiming::immediate());
     let first = runtime.schedule_manual_self_update(&group_id).unwrap();
@@ -4969,12 +4365,7 @@ async fn undelivered_commit_is_measured_from_its_first_acknowledgement() {
     assert_eq!(undelivered.since, cgka_traits::Timestamp(accepted_at));
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&first)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &first).phase,
         cgka_traits::MaintenancePhase::Complete
     );
 
@@ -4983,11 +4374,7 @@ async fn undelivered_commit_is_measured_from_its_first_acknowledgement() {
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&second)
-            .unwrap()
-            .unwrap()
+        stored_obligation(&runtime, &second)
             .last_failure_code
             .as_deref(),
         Some("commit_delivery_hold")
@@ -5003,14 +4390,7 @@ async fn undelivered_commit_answers_for_an_unhydrated_group() {
     let key = SqlCipherKey::new("marmot unhydrated delivery key").unwrap();
     let mut initial = current_session(database.clone(), &key, b"alice-unhydrated-delivery");
     initial
-        .create_group(CreateGroupRequest {
-            name: "unhydrated delivery".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("unhydrated delivery", Vec::new()))
         .await
         .unwrap();
     drop(initial);
@@ -5018,12 +4398,7 @@ async fn undelivered_commit_answers_for_an_unhydrated_group() {
     let reopened = deferred_current_session(&database, &key, b"alice-unhydrated-delivery");
     let group_id = reopened.live_group_ids().unwrap().remove(0);
     assert_eq!(reopened.unhydrated_group_ids(), vec![group_id.clone()]);
-    let runtime = AccountDeviceRuntime::new(
-        reopened,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    );
+    let runtime = local_runtime(reopened);
     assert_eq!(runtime.undelivered_commit(&group_id).unwrap(), None);
 }
 
@@ -5036,41 +4411,22 @@ async fn withdrawn_commit_is_not_reported_as_undelivered() {
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot withdrawn owed commit key").unwrap();
-    let mut initial = current_session(database.clone(), &key, b"alice");
-    let group_id = initial
-        .create_group(CreateGroupRequest {
-            name: "withdrawn owed commit".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .group_id;
-    drop(initial);
+    let group_id = stored_current_group(&database, &key, "withdrawn owed commit").await;
 
     let relay_a = TransportEndpoint("wss://group-a.example".into());
     let relay_b = TransportEndpoint("wss://group-b.example".into());
     let adapter = RecordingAdapter::default();
     adapter.error_for_endpoints(vec![relay_b.clone()]);
-    let routing = StaticTransportRouting::new(vec![]).with_group_route(
-        group_id.clone(),
-        group_id.as_slice().to_vec(),
-        vec![relay_a, relay_b],
-    );
+    let routing = group_routing(&group_id, vec![relay_a, relay_b]);
     let open = |database: std::path::PathBuf| {
-        AccountDeviceRuntime::new(
-            current_session(database, &key, b"alice"),
-            adapter.clone(),
-            routing.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
+        timed_runtime(
+            recording_runtime(
+                current_session(database, &key, b"alice"),
+                adapter.clone(),
+                routing.clone(),
+            ),
             Arc::new(TestWallClock::new(100_000)),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
+            0,
         )
         .with_maintenance_timing(MaintenanceTiming::immediate())
     };
@@ -5104,20 +4460,7 @@ async fn legacy_self_update_fanout_retries_after_lost_confirmation_marker() {
     let database = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("alice-audit.jsonl");
     let key = SqlCipherKey::new("marmot legacy marker key").unwrap();
-    let mut initial = current_session(database.clone(), &key, b"alice");
-    let group_id = initial
-        .create_group(CreateGroupRequest {
-            name: "legacy marker".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap()
-        .group_id;
-    drop(initial);
+    let group_id = stored_current_group(&database, &key, "legacy marker").await;
 
     let relay_a = TransportEndpoint("wss://group-a.example".into());
     let relay_b = TransportEndpoint("wss://group-b.example".into());
@@ -5126,20 +4469,14 @@ async fn legacy_self_update_fanout_retries_after_lost_confirmation_marker() {
     session
         .audit_recorder()
         .swap(v5_audit_recorder(&audit_path));
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        StaticTransportRouting::new(vec![]).with_group_route(
-            group_id.clone(),
-            group_id.as_slice().to_vec(),
-            vec![relay_a.clone(), relay_b.clone()],
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            session,
+            adapter.clone(),
+            group_routing(&group_id, vec![relay_a.clone(), relay_b.clone()]),
         ),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         Arc::new(TestWallClock::new(100_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     )
     .with_maintenance_timing(MaintenanceTiming::immediate());
     runtime.schedule_manual_self_update(&group_id).unwrap();
@@ -5392,20 +4729,9 @@ async fn adapter_publish_failure_records_per_relay_causes() {
     let bob_id = bob_session.self_id();
 
     let session = current_session(dir.path().join("alice.sqlite"), &key, b"alice");
-    session.audit_recorder().swap(Box::new(
-        marmot_forensics::JsonlRecorder::open_v5_with_account_ref(
-            &audit_path,
-            "11".repeat(16),
-            Some("22".repeat(16)),
-            marmot_forensics::v5::Producer {
-                mdk_revision: None,
-                build_profile: marmot_forensics::v5::BuildProfile::Debug,
-                platform: marmot_forensics::v5::Platform::Other,
-                host_build: None,
-            },
-        )
-        .unwrap(),
-    ));
+    session
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
     let timed_out = TransportEndpoint("wss://bob-timed-out.example".into());
     let refused = TransportEndpoint("wss://bob-refused.example".into());
     let adapter = RecordingAdapter::default();
@@ -5416,25 +4742,11 @@ async fn adapter_publish_failure_records_per_relay_causes() {
             (refused.clone(), "connect relay failed"),
         ],
     );
-    let routing =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_inbox_route(bob_id, vec![timed_out.clone(), refused.clone()]);
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    );
+    let routing = alice_inbox().with_inbox_route(bob_id, vec![timed_out.clone(), refused.clone()]);
+    let mut runtime = recording_runtime(session, adapter.clone(), routing);
 
     runtime
-        .create_group(CreateGroupRequest {
-            name: "adapter failure causes".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("adapter failure causes", vec![bob_kp]))
         .await
         .unwrap();
     // The Welcome asks each relay on its own.
@@ -5506,14 +4818,7 @@ async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_back
     let database = dir.path().join("alice.sqlite");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let created = initial
-        .create_group(CreateGroupRequest {
-            name: "ambiguous self update".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("ambiguous self update", Vec::new()))
         .await
         .unwrap();
     let group_id = created.group_id;
@@ -5522,20 +4827,13 @@ async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_back
 
     let adapter = RecordingAdapter::default();
     adapter.error_next();
-    let routing =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            );
+    let routing = self_update_routing(&group_id);
     let wall = Arc::new(TestWallClock::new(120_000));
     let monotonic = Arc::new(TestMonotonicClock::default());
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         current_session(database.clone(), &key, b"alice"),
         adapter.clone(),
         routing.clone(),
-        RecordingKeyPackages::default(),
     )
     .with_maintenance_sources(
         wall.clone(),
@@ -5543,17 +4841,7 @@ async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_back
         Arc::new(TestRandom::new(0)),
     );
 
-    let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
-    runtime.run_due_maintenance().await.unwrap();
-    monotonic.set_millis(60_000);
-    wall.set(120_060);
-    runtime.run_due_maintenance().await.unwrap();
-    let jittered = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
-    wall.set(jittered.not_before.unwrap().0);
+    let obligation_id = schedule_through_jitter(&mut runtime, &group_id, &wall, &monotonic).await;
     let effects = runtime.run_due_maintenance().await.unwrap();
 
     assert_eq!(adapter.publishes().len(), 1);
@@ -5573,12 +4861,7 @@ async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_back
         Some(cgka_traits::FanoutTargetStatus::PossiblyExposed)
     );
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::PendingPublication
     );
     let summary = runtime.maintenance_run_summary(&effects).unwrap();
@@ -5586,27 +4869,20 @@ async fn ambiguous_self_update_exposure_survives_restart_and_respects_retry_back
     assert_eq!(summary.ambiguous_exposure, 1);
     runtime.note_valid_state_bearing_input(&group_id).unwrap();
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::PendingPublication,
         "valid inbound state must not demote exact-event recovery to a fresh quiet window"
     );
     drop(runtime);
 
-    let mut restarted = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut restarted = timed_runtime(
+        recording_runtime(
+            current_session(database, &key, b"alice"),
+            adapter.clone(),
+            routing,
+        ),
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     );
 
     restarted.run_due_maintenance().await.unwrap();
@@ -5658,36 +4934,12 @@ async fn frozen_self_update_publish_failure_records_per_relay_causes() {
     let key = SqlCipherKey::new("marmot frozen failure cause key").unwrap();
     let database = dir.path().join("alice.sqlite");
     let audit_path = dir.path().join("audit.jsonl");
-    let mut initial = current_session(database.clone(), &key, b"alice");
-    let created = initial
-        .create_group(CreateGroupRequest {
-            name: "frozen failure causes".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id;
-    drop(initial);
+    let group_id = stored_current_group(&database, &key, "frozen failure causes").await;
 
     let session = current_session(database, &key, b"alice");
-    session.audit_recorder().swap(Box::new(
-        marmot_forensics::JsonlRecorder::open_v5_with_account_ref(
-            &audit_path,
-            "11".repeat(16),
-            Some("22".repeat(16)),
-            marmot_forensics::v5::Producer {
-                mdk_revision: None,
-                build_profile: marmot_forensics::v5::BuildProfile::Debug,
-                platform: marmot_forensics::v5::Platform::Other,
-                host_build: None,
-            },
-        )
-        .unwrap(),
-    ));
+    session
+        .audit_recorder()
+        .swap(v5_audit_recorder(&audit_path));
     let timed_out = TransportEndpoint("wss://group-timed-out.example".into());
     let refused = TransportEndpoint("wss://group-refused.example".into());
     let adapter = RecordingAdapter::default();
@@ -5707,29 +4959,14 @@ async fn frozen_self_update_publish_failure_records_per_relay_causes() {
             );
     let wall = Arc::new(TestWallClock::new(120_000));
     let monotonic = Arc::new(TestMonotonicClock::default());
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        monotonic.clone(),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = recording_runtime(session, adapter.clone(), routing)
+        .with_maintenance_sources(
+            wall.clone(),
+            monotonic.clone(),
+            Arc::new(TestRandom::new(0)),
+        );
 
-    let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
-    runtime.run_due_maintenance().await.unwrap();
-    monotonic.set_millis(60_000);
-    wall.set(120_060);
-    runtime.run_due_maintenance().await.unwrap();
-    let jittered = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
-    wall.set(jittered.not_before.unwrap().0);
+    let obligation_id = schedule_through_jitter(&mut runtime, &group_id, &wall, &monotonic).await;
     runtime.run_due_maintenance().await.unwrap();
 
     // One pass: the exact commit goes to each relay as its own request.
@@ -5787,12 +5024,7 @@ async fn frozen_self_update_publish_failure_records_per_relay_causes() {
         cgka_traits::FanoutMlsState::Pending(_)
     ));
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::PendingPublication
     );
 
@@ -5887,24 +5119,11 @@ async fn create_group_rolls_back_pending_when_publish_acks_are_insufficient() {
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let adapter = RecordingAdapter::default();
     adapter.accept_only_endpoints(Vec::new());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_inbox_route(
-                bob_id,
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            );
-    let mut runtime =
-        AccountDeviceRuntime::new(session, adapter, policy, RecordingKeyPackages::default());
+    let policy = bob_inbox(bob_id);
+    let mut runtime = recording_runtime(session, adapter, policy);
 
     let (group_id, effects) = runtime
-        .create_group(CreateGroupRequest {
-            name: "runtime rollback".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("runtime rollback", vec![bob_kp]))
         .await
         .unwrap();
 
@@ -5931,29 +5150,14 @@ async fn create_group_with_best_effort_acks_rolls_back_when_nothing_accepted() {
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let adapter = RecordingAdapter::default();
     adapter.accept_only_endpoints(Vec::new());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .required_acks(0)
-            .with_inbox_route(
-                bob_id,
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
+    let policy = alice_inbox().required_acks(0).with_inbox_route(
+        bob_id,
+        vec![TransportEndpoint("wss://bob-inbox.example".into())],
     );
+    let mut runtime = recording_runtime(session, adapter.clone(), policy);
 
     let (group_id, effects) = runtime
-        .create_group(CreateGroupRequest {
-            name: "runtime best effort".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("runtime best effort", vec![bob_kp]))
         .await
         .unwrap();
 
@@ -5983,32 +5187,14 @@ async fn create_group_stops_welcome_publish_after_unexposed_failure() {
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let adapter = RecordingAdapter::default();
     adapter.accept_only_endpoints(Vec::new());
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_inbox_route(
-                bob_id,
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            )
-            .with_inbox_route(
-                carol_id,
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    );
+    let policy = bob_and_carol_inboxes(bob_id, carol_id);
+    let mut runtime = recording_runtime(session, adapter.clone(), policy);
 
     let (group_id, effects) = runtime
-        .create_group(CreateGroupRequest {
-            name: "runtime unexposed failure".into(),
-            description: "".into(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "runtime unexposed failure",
+            vec![bob_kp, carol_kp],
+        ))
         .await
         .unwrap();
 
@@ -6056,22 +5242,10 @@ async fn current_founding_welcomes_publish_with_bounded_concurrency() {
             &key,
             format!("alice-{recipient_count}").as_bytes(),
         );
-        let mut runtime = AccountDeviceRuntime::new(
-            session,
-            adapter.clone(),
-            policy,
-            RecordingKeyPackages::default(),
-        );
+        let mut runtime = recording_runtime(session, adapter.clone(), policy);
         let create = tokio::spawn(async move {
             runtime
-                .create_group(CreateGroupRequest {
-                    name: format!("bounded {recipient_count}"),
-                    description: String::new(),
-                    members,
-                    required_features: Vec::new(),
-                    app_components: Vec::new(),
-                    initial_admins: Vec::new(),
-                })
+                .create_group(group_request(format!("bounded {recipient_count}"), members))
                 .await
         });
 
@@ -6109,25 +5283,15 @@ async fn current_founding_welcomes_survive_restart_before_publication() {
     let alice_path = dir.path().join("alice-prepare.sqlite");
     let session = current_session(&alice_path, &key, b"alice-prepare");
     let adapter = RecordingAdapter::default();
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter,
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    );
+    let policy = alice_inbox();
+    let mut runtime = recording_runtime(session, adapter, policy.clone());
 
     let prepared = runtime
         .session_mut()
-        .create_group(CreateGroupRequest {
-            name: "prepared current founding".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "prepared current founding",
+            vec![bob_kp, carol_kp],
+        ))
         .await
         .unwrap();
     let expected_ids = match &prepared.effects.publish[..] {
@@ -6140,11 +5304,10 @@ async fn current_founding_welcomes_survive_restart_before_publication() {
     assert_eq!(expected_ids.len(), 2);
     drop(runtime);
 
-    let restarted = AccountDeviceRuntime::new(
+    let restarted = recording_runtime(
         current_session(&alice_path, &key, b"alice-prepare"),
         RecordingAdapter::default(),
         policy,
-        RecordingKeyPackages::default(),
     );
     let mut recovered_ids = restarted
         .outstanding_welcome_deliveries()
@@ -6179,32 +5342,14 @@ async fn current_founding_create_keeps_group_when_every_welcome_delivery_fails()
     let adapter = RecordingAdapter::default();
     adapter.accept_next(0);
     adapter.accept_next(0);
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_inbox_route(
-                bob_id.clone(),
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            )
-            .with_inbox_route(
-                carol_id.clone(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    );
+    let policy = bob_and_carol_inboxes(bob_id.clone(), carol_id.clone());
+    let mut runtime = recording_runtime(session, adapter.clone(), policy);
 
     let (group_id, effects) = runtime
-        .create_group(CreateGroupRequest {
-            name: "canonical current founding".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "canonical current founding",
+            vec![bob_kp, carol_kp],
+        ))
         .await
         .unwrap();
 
@@ -6263,27 +5408,16 @@ async fn current_founding_create_keeps_group_when_every_welcome_delivery_fails()
     // delivery independently addressable by its own message id.
     drop(runtime);
     let restarted_adapter = RecordingAdapter::default();
-    let restarted_policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_inbox_route(
-                bob_id,
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            )
-            .with_inbox_route(
-                carol_id,
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
+    let restarted_policy = bob_and_carol_inboxes(bob_id, carol_id);
     // An hour on, past the backoff of the failed attempts.
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(&alice_path, &key, b"alice-current"),
-        restarted_adapter.clone(),
-        restarted_policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            current_session(&alice_path, &key, b"alice-current"),
+            restarted_adapter.clone(),
+            restarted_policy,
+        ),
         Arc::new(TestWallClock::new(unix_now() + 60 * 60)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     );
     let retried = runtime
         .redeliver_welcome(&effects.welcome_failures[0].message_id)
@@ -6358,35 +5492,17 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
         release: release.clone(),
         completed,
     };
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_inbox_route(
-                bob_id.clone(),
-                vec![TransportEndpoint("wss://bob-inbox.example".into())],
-            )
-            .with_inbox_route(
-                carol_id.clone(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        controlled_adapter,
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    );
+    let policy = bob_and_carol_inboxes(bob_id.clone(), carol_id.clone());
+    let mut runtime = recording_runtime(session, controlled_adapter, policy.clone());
 
     // Prepare the founding create without transport side effects so the
     // finish-stage failure can be armed for exactly one exposed Welcome.
     let prepared = runtime
         .session_mut()
-        .create_group(CreateGroupRequest {
-            name: "founding finish failure".into(),
-            description: String::new(),
-            members: vec![bob_kp, carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "founding finish failure",
+            vec![bob_kp, carol_kp],
+        ))
         .await
         .unwrap();
     let welcomes = match &prepared.effects.publish[..] {
@@ -6479,11 +5595,10 @@ async fn current_founding_welcome_finish_failure_still_reconciles_later_recipien
     // returns idempotently without re-sending or erroring on compacted payload.
     drop(runtime);
     let restarted_adapter = RecordingAdapter::default();
-    let mut restarted = AccountDeviceRuntime::new(
+    let mut restarted = recording_runtime(
         current_session(&alice_path, &key, b"alice-finish"),
         restarted_adapter.clone(),
         policy,
-        RecordingKeyPackages::default(),
     );
     let outstanding = restarted.outstanding_welcome_deliveries().unwrap();
     assert_eq!(outstanding.len(), 1);
@@ -6518,32 +5633,17 @@ async fn create_group_confirms_pending_when_welcome_was_partially_exposed() {
     let session = session(dir.path().join("alice.sqlite"), &key, b"alice");
     let adapter = RecordingAdapter::default();
     adapter.accept_only_endpoints(vec![TransportEndpoint("wss://bob-inbox-a.example".into())]);
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .required_acks(2)
-            .with_inbox_route(
-                bob_id.clone(),
-                vec![
-                    TransportEndpoint("wss://bob-inbox-a.example".into()),
-                    TransportEndpoint("wss://bob-inbox-b.example".into()),
-                ],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
+    let policy = alice_inbox().required_acks(2).with_inbox_route(
+        bob_id.clone(),
+        vec![
+            TransportEndpoint("wss://bob-inbox-a.example".into()),
+            TransportEndpoint("wss://bob-inbox-b.example".into()),
+        ],
     );
+    let mut runtime = recording_runtime(session, adapter.clone(), policy);
 
     let (group_id, effects) = runtime
-        .create_group(CreateGroupRequest {
-            name: "runtime partial create".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("runtime partial create", vec![bob_kp]))
         .await
         .unwrap();
 
@@ -6590,53 +5690,29 @@ async fn group_evolution_confirms_commit_when_welcome_publish_fails() {
     let carol_kp = carol_session.fresh_key_package().await.unwrap();
     let carol_id = carol_session.self_id();
 
-    let created = alice_session
-        .create_group(CreateGroupRequest {
-            name: "runtime evolution".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice_session
-        .confirm_published(create_pending)
-        .await
-        .unwrap();
+    let group_id = create_confirmed_group(
+        &mut alice_session,
+        group_request("runtime evolution", vec![bob_kp]),
+    )
+    .await;
 
     let adapter = RecordingAdapter::default();
     adapter.accept_next(1);
     adapter.accept_next(0);
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .with_group_route(
-                created.group_id.clone(),
-                created.group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            )
-            .with_inbox_route(
-                carol_id.clone(),
-                vec![TransportEndpoint("wss://carol-inbox.example".into())],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        alice_session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    );
+    let policy = alice_inbox()
+        .with_group_route(
+            group_id.clone(),
+            group_id.as_slice().to_vec(),
+            vec![TransportEndpoint("wss://group.example".into())],
+        )
+        .with_inbox_route(
+            carol_id.clone(),
+            vec![TransportEndpoint("wss://carol-inbox.example".into())],
+        );
+    let mut runtime = recording_runtime(alice_session, adapter.clone(), policy);
 
     let effects = runtime
-        .send(SendIntent::Invite {
-            group_id: created.group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
+        .send(invite_member(group_id.clone(), carol_kp))
         .await
         .unwrap();
 
@@ -6655,15 +5731,9 @@ async fn group_evolution_confirms_commit_when_welcome_publish_fails() {
         effects.welcome_failures[0].message_id,
         effects.failures[0].message_id
     );
-    assert_eq!(
-        effects.welcome_failures[0].group_id,
-        Some(created.group_id.clone())
-    );
-    assert_eq!(runtime.session().epoch(&created.group_id).unwrap().0, 2);
-    assert_eq!(
-        runtime.session().members(&created.group_id).unwrap().len(),
-        3
-    );
+    assert_eq!(effects.welcome_failures[0].group_id, Some(group_id.clone()));
+    assert_eq!(runtime.session().epoch(&group_id).unwrap().0, 2);
+    assert_eq!(runtime.session().members(&group_id).unwrap().len(), 3);
 
     let publishes = adapter.publishes();
     assert_eq!(publishes.len(), 2);
@@ -6697,7 +5767,7 @@ async fn group_evolution_confirms_commit_when_welcome_publish_fails() {
         publishes[2].message.id,
         effects.welcome_failures[0].message_id
     );
-    assert_eq!(runtime.session().epoch(&created.group_id).unwrap().0, 2);
+    assert_eq!(runtime.session().epoch(&group_id).unwrap().0, 2);
 
     // A non-welcome message id is rejected without publishing anything.
     let commit_id = publishes[0].message.id.clone();
@@ -6726,25 +5796,11 @@ async fn group_evolution_confirms_pending_when_commit_was_partially_exposed() {
     let carol_kp = carol_session.fresh_key_package().await.unwrap();
     let carol_id = carol_session.self_id();
 
-    let created = alice_session
-        .create_group(CreateGroupRequest {
-            name: "runtime partial evolution commit".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let create_pending = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, .. } => *pending,
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice_session
-        .confirm_published(create_pending)
-        .await
-        .unwrap();
+    let group_id = create_confirmed_group(
+        &mut alice_session,
+        group_request("runtime partial evolution commit", vec![bob_kp]),
+    )
+    .await;
 
     let adapter = RecordingAdapter::default();
     // Endpoint policy: group-a accepts the commit, group-b does not, and both
@@ -6754,37 +5810,27 @@ async fn group_evolution_confirms_pending_when_commit_was_partially_exposed() {
         TransportEndpoint("wss://carol-inbox-a.example".into()),
         TransportEndpoint("wss://carol-inbox-b.example".into()),
     ]);
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .required_acks(2)
-            .with_group_route(
-                created.group_id.clone(),
-                created.group_id.as_slice().to_vec(),
-                vec![
-                    TransportEndpoint("wss://group-a.example".into()),
-                    TransportEndpoint("wss://group-b.example".into()),
-                ],
-            )
-            .with_inbox_route(
-                carol_id,
-                vec![
-                    TransportEndpoint("wss://carol-inbox-a.example".into()),
-                    TransportEndpoint("wss://carol-inbox-b.example".into()),
-                ],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        alice_session,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    );
+    let policy = alice_inbox()
+        .required_acks(2)
+        .with_group_route(
+            group_id.clone(),
+            group_id.as_slice().to_vec(),
+            vec![
+                TransportEndpoint("wss://group-a.example".into()),
+                TransportEndpoint("wss://group-b.example".into()),
+            ],
+        )
+        .with_inbox_route(
+            carol_id,
+            vec![
+                TransportEndpoint("wss://carol-inbox-a.example".into()),
+                TransportEndpoint("wss://carol-inbox-b.example".into()),
+            ],
+        );
+    let mut runtime = recording_runtime(alice_session, adapter.clone(), policy);
 
     let effects = runtime
-        .send(SendIntent::Invite {
-            group_id: created.group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
+        .send(invite_member(group_id.clone(), carol_kp))
         .await
         .unwrap();
 
@@ -6804,11 +5850,8 @@ async fn group_evolution_confirms_pending_when_commit_was_partially_exposed() {
     // commit's ack-miss must not be misclassified as a welcome-delivery
     // failure.
     assert!(effects.welcome_failures.is_empty());
-    assert_eq!(runtime.session().epoch(&created.group_id).unwrap().0, 2);
-    assert_eq!(
-        runtime.session().members(&created.group_id).unwrap().len(),
-        3
-    );
+    assert_eq!(runtime.session().epoch(&group_id).unwrap().0, 2);
+    assert_eq!(runtime.session().members(&group_id).unwrap().len(), 3);
 
     let publishes = adapter.publishes();
     assert_eq!(publishes.len(), 3);
@@ -6883,14 +5926,8 @@ async fn drain_surfaces_hydration_quarantine_without_inbound_delivery() {
     // Reopen the session (hydration quarantines the bad group) and wrap it in a
     // runtime. No transport delivery is ingested.
     let reopened = session(&db_path, &key, b"alice");
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
-        reopened,
-        RecordingAdapter::default(),
-        policy,
-        RecordingKeyPackages::default(),
-    );
+    let policy = alice_inbox();
+    let mut runtime = recording_runtime(reopened, RecordingAdapter::default(), policy);
 
     // The group is queryable via the recovery surface...
     let quarantined = runtime.quarantined_groups();
@@ -6959,26 +5996,11 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
 
     // Create the group through the raw session and confirm the welcome so alice
     // is at a clean, settled epoch before the proposal arrives.
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "auto publish partial".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let (create_pending, welcome) = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, welcomes } => (
-            *pending,
-            seal_and_bind(&mut alice, welcomes).await.remove(0),
-        ),
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
+    let (group_id, welcome) = legacy_group_welcome(
+        &mut alice,
+        group_request("auto publish partial", vec![bob_kp]),
+    )
+    .await;
     bob.ingest(welcome).await.unwrap();
 
     // Bob leaves -> remove proposal that alice will auto-commit on ingest.
@@ -7001,23 +6023,15 @@ async fn auto_publish_confirms_pending_when_commit_was_partially_exposed() {
     adapter.accept_only_next(1);
     adapter.accept_next(0);
     let alice_id = alice.self_id();
-    let policy =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
-            .required_acks(2)
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![
-                    TransportEndpoint("wss://group-a.example".into()),
-                    TransportEndpoint("wss://group-b.example".into()),
-                ],
-            );
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
+    let policy = alice_inbox().required_acks(2).with_group_route(
+        group_id.clone(),
+        group_id.as_slice().to_vec(),
+        vec![
+            TransportEndpoint("wss://group-a.example".into()),
+            TransportEndpoint("wss://group-b.example".into()),
+        ],
     );
+    let mut runtime = recording_runtime(alice, adapter.clone(), policy);
 
     let delivery = TransportDelivery {
         account_id: alice_id,
@@ -7108,29 +6122,17 @@ async fn published_app_messages_carry_exact_source_state_and_adapter_identity() 
     );
     let bob_kp = bob.fresh_key_package().await.unwrap();
     let alice_hex = hex::encode(alice.self_id().as_slice());
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "published app metadata".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
+    let (group_id, welcome) = legacy_group_welcome(
+        &mut alice,
+        CreateGroupRequest {
             app_components: vec![AppComponentData {
                 component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
                 data: 90u64.to_be_bytes().to_vec(),
             }],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let (create_pending, welcome) = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, welcomes } => (
-            *pending,
-            seal_and_bind(&mut alice, welcomes).await.remove(0),
-        ),
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
+            ..group_request("published app metadata", vec![bob_kp])
+        },
+    )
+    .await;
     bob.ingest(welcome).await.unwrap();
 
     let adapter = RecordingAdapter::default();
@@ -7147,27 +6149,16 @@ async fn published_app_messages_carry_exact_source_state_and_adapter_identity() 
             "wss://published-app-group.example".into(),
         )],
     );
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        recording_runtime(alice, adapter.clone(), policy.clone()),
         Arc::new(TestWallClock::new(42_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(1)),
+        1,
     );
 
     let payload = app_payload_for(&alice_hex, b"typed metadata");
     let app_event_id = MarmotAppEvent::decode(&payload).unwrap().id;
     let effects = runtime
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
+        .send(chat_message(group_id.clone(), payload))
         .await
         .unwrap();
     assert_ne!(
@@ -7214,8 +6205,7 @@ async fn published_app_messages_carry_exact_source_state_and_adapter_identity() 
         selfremove_registry(),
         supported.clone(),
     );
-    let mut runtime =
-        AccountDeviceRuntime::new(reopened, adapter, policy, RecordingKeyPackages::default());
+    let mut runtime = recording_runtime(reopened, adapter, policy);
     let recovered = runtime.resume_outbound_fanouts().await.unwrap();
     assert_eq!(
         recovered.published_app_messages,
@@ -7277,14 +6267,7 @@ async fn fanout_staging_failure_rolls_back_pending_mls_state() {
         b"alice-stage-rollback",
     );
     let created = alice
-        .create_group(CreateGroupRequest {
-            name: "before failed staging".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("before failed staging", vec![]))
         .await
         .unwrap();
     let group_id = created.group_id.clone();
@@ -7300,19 +6283,10 @@ async fn fanout_staging_failure_rolls_back_pending_mls_state() {
         wrong_group_id: GroupId::new(b"wrong-pending-group".to_vec()),
         endpoint: TransportEndpoint("wss://stage-rollback.example".into()),
     };
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        routing,
-        RecordingKeyPackages::default(),
-    );
+    let mut runtime = recording_runtime(alice, adapter.clone(), routing);
 
     let error = runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("must roll back".into()),
-            description: None,
-        })
+        .send(rename_group(group_id.clone(), "must roll back"))
         .await
         .expect_err("mismatched pending group must fail fanout staging");
     assert!(matches!(
@@ -7333,13 +6307,7 @@ async fn fanout_staging_failure_rolls_back_pending_mls_state() {
     // A second commit can stage and reaches the same routing validation,
     // proving the first pending state did not wedge the group.
     assert!(matches!(
-        runtime
-            .send(SendIntent::UpdateGroupData {
-                group_id,
-                name: Some("second attempt".into()),
-                description: None,
-            })
-            .await,
+        runtime.send(rename_group(group_id, "second attempt")).await,
         Err(AccountError::Transport(
             TransportAdapterError::PublishTargetMismatch { .. }
         ))
@@ -7365,14 +6333,7 @@ async fn rejected_self_update_publication_rolls_back_instead_of_holding_pending_
     let database = dir.path().join("alice.sqlite");
     let mut initial = current_session(database.clone(), &key, b"alice");
     let created = initial
-        .create_group(CreateGroupRequest {
-            name: "rejected self update".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("rejected self update", Vec::new()))
         .await
         .unwrap();
     let group_id = created.group_id;
@@ -7384,20 +6345,13 @@ async fn rejected_self_update_publication_rolls_back_instead_of_holding_pending_
     // an explicit terminal `OK false`. An endpoint missing from both lists is
     // an unknown acknowledgement, not a rejection.
     adapter.accept_only_endpoints(Vec::new());
-    let routing =
-        StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group.example".into())],
-            );
+    let routing = self_update_routing(&group_id);
     let wall = Arc::new(TestWallClock::new(120_000));
     let monotonic = Arc::new(TestMonotonicClock::default());
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         current_session(database, &key, b"alice"),
         adapter.clone(),
         routing,
-        RecordingKeyPackages::default(),
     )
     .with_maintenance_sources(
         wall.clone(),
@@ -7405,17 +6359,7 @@ async fn rejected_self_update_publication_rolls_back_instead_of_holding_pending_
         Arc::new(TestRandom::new(0)),
     );
 
-    let obligation_id = runtime.schedule_manual_self_update(&group_id).unwrap();
-    runtime.run_due_maintenance().await.unwrap();
-    monotonic.set_millis(60_000);
-    wall.set(120_060);
-    runtime.run_due_maintenance().await.unwrap();
-    let jittered = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
-    wall.set(jittered.not_before.unwrap().0);
+    let obligation_id = schedule_through_jitter(&mut runtime, &group_id, &wall, &monotonic).await;
     let effects = runtime.run_due_maintenance().await.unwrap();
 
     assert_eq!(adapter.publishes().len(), 1);
@@ -7464,12 +6408,7 @@ async fn rejected_self_update_publication_rolls_back_instead_of_holding_pending_
         "the obligation must re-stage and land a fresh self-update after the rejected one rolled back"
     );
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Complete,
         "the rotation the rejected publication owed must end up satisfied"
     );
@@ -7483,36 +6422,22 @@ type SelfUpdateRuntime =
 /// and the commit has not merged, so the local leaf still matches the
 /// evolution's `own_leaf_before_hash`.
 async fn staged_self_update_awaiting_publication(
-    database: std::path::PathBuf,
+    database: &std::path::Path,
     key: &SqlCipherKey,
-    adapter: RecordingAdapter,
-    wall: Arc<TestWallClock>,
-    monotonic: Arc<TestMonotonicClock>,
+    adapter: &RecordingAdapter,
+    wall: &Arc<TestWallClock>,
 ) -> (SelfUpdateRuntime, GroupId, MessageId) {
-    let mut initial = current_session(database.clone(), key, b"alice");
-    let created = initial
-        .create_group(CreateGroupRequest {
-            name: "crash-lost withdrawal".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id;
-    drop(initial);
+    let monotonic = Arc::new(TestMonotonicClock::default());
+    let group_id = stored_current_group(database, key, "crash-lost withdrawal").await;
 
     // The publish attempt errors after the bytes crossed the adapter boundary,
     // so exposure cannot be disproved and the exact event is retained instead of
     // rolled back. That is what leaves a live, non-terminal evolution behind.
     adapter.error_next();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         current_session(database, key, b"alice"),
-        adapter,
+        adapter.clone(),
         self_update_routing(&group_id),
-        RecordingKeyPackages::default(),
     )
     .with_maintenance_sources(
         wall.clone(),
@@ -7525,20 +6450,11 @@ async fn staged_self_update_awaiting_publication(
     monotonic.set_millis(60_000);
     wall.set(wall.now().0.saturating_add(60));
     runtime.run_due_maintenance().await.unwrap();
-    let jittered = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let jittered = stored_obligation(&runtime, &obligation_id);
     wall.set(jittered.not_before.unwrap().0);
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::PendingPublication
     );
     (runtime, group_id, obligation_id)
@@ -7589,24 +6505,15 @@ fn sole_evolution(
 // rescheduling `next_periodic_rotation_at` from a leaf that never changed.
 #[tokio::test]
 async fn maintenance_supersedes_an_evolution_whose_withdrawal_announcement_was_lost() {
-    use cgka_traits::MessageStorage;
     use cgka_traits::maintenance::GroupEvolutionPhase;
-    use storage_sqlite::SqliteAccountStorage;
 
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot crash-lost withdrawal key").unwrap();
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
-    let monotonic = Arc::new(TestMonotonicClock::default());
-    let (runtime, group_id, obligation_id) = staged_self_update_awaiting_publication(
-        database.clone(),
-        &key,
-        adapter.clone(),
-        wall.clone(),
-        monotonic.clone(),
-    )
-    .await;
+    let (runtime, group_id, obligation_id) =
+        staged_self_update_awaiting_publication(&database, &key, &adapter, &wall).await;
 
     let mut evolution = sole_evolution(&runtime, &group_id);
     assert_ne!(
@@ -7629,23 +6536,16 @@ async fn maintenance_supersedes_an_evolution_whose_withdrawal_announcement_was_l
 
     // The pass's apply transaction parked the commit off the selected branch and
     // committed. The `GroupStateInvalidated` it emitted was never consumed.
-    {
-        let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-        storage
-            .update_message_state(&commit_id, cgka_traits::MessageState::ConvergenceDeferred)
-            .unwrap();
-    }
+    park_commit(&database, &key, &commit_id);
 
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        adapter.clone(),
-        self_update_routing(&group_id),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            current_session(database, &key, b"alice"),
+            adapter.clone(),
+            self_update_routing(&group_id),
+        ),
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     );
 
     runtime.run_due_maintenance().await.unwrap();
@@ -7655,11 +6555,7 @@ async fn maintenance_supersedes_an_evolution_whose_withdrawal_announcement_was_l
         GroupEvolutionPhase::SupersededByConvergence,
         "a maintenance run must re-derive the supersession from the stored disposition"
     );
-    let rearmed = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let rearmed = stored_obligation(&runtime, &obligation_id);
     assert_ne!(
         rearmed.phase,
         cgka_traits::MaintenancePhase::Complete,
@@ -7684,11 +6580,7 @@ async fn maintenance_supersedes_an_evolution_whose_withdrawal_announcement_was_l
         sole_evolution(&runtime, &group_id).phase,
         GroupEvolutionPhase::SupersededByConvergence
     );
-    let settled = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let settled = stored_obligation(&runtime, &obligation_id);
     assert_eq!(
         settled.semantic_rearm_count, 1,
         "re-running the repair must not re-arm an obligation it already settled"
@@ -7714,15 +6606,8 @@ async fn maintenance_leaves_an_evolution_alone_while_its_commit_is_still_live() 
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
-    let monotonic = Arc::new(TestMonotonicClock::default());
-    let (mut runtime, group_id, obligation_id) = staged_self_update_awaiting_publication(
-        database,
-        &key,
-        adapter.clone(),
-        wall.clone(),
-        monotonic.clone(),
-    )
-    .await;
+    let (mut runtime, group_id, obligation_id) =
+        staged_self_update_awaiting_publication(&database, &key, &adapter, &wall).await;
 
     let before = sole_evolution(&runtime, &group_id);
     assert_ne!(before.phase, GroupEvolutionPhase::SupersededByConvergence);
@@ -7738,12 +6623,7 @@ async fn maintenance_leaves_an_evolution_alone_while_its_commit_is_still_live() 
         "a live commit's evolution must reach Confirmed, not be retired by the state-derived sweep"
     );
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .semantic_rearm_count,
+        stored_obligation(&runtime, &obligation_id).semantic_rearm_count,
         0,
         "nothing superseded this obligation, so it must not be re-armed"
     );
@@ -7764,24 +6644,15 @@ async fn maintenance_leaves_an_evolution_alone_while_its_commit_is_still_live() 
 // is, and the commit is not republished.
 #[tokio::test]
 async fn maintenance_supersedes_an_in_flight_evolution_whose_commit_reads_parked() {
-    use cgka_traits::MessageStorage;
     use cgka_traits::maintenance::GroupEvolutionPhase;
-    use storage_sqlite::SqliteAccountStorage;
 
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot in-flight withdrawal key").unwrap();
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
-    let monotonic = Arc::new(TestMonotonicClock::default());
-    let (runtime, group_id, obligation_id) = staged_self_update_awaiting_publication(
-        database.clone(),
-        &key,
-        adapter.clone(),
-        wall.clone(),
-        monotonic.clone(),
-    )
-    .await;
+    let (runtime, group_id, obligation_id) =
+        staged_self_update_awaiting_publication(&database, &key, &adapter, &wall).await;
 
     let evolution = sole_evolution(&runtime, &group_id);
     assert_ne!(
@@ -7791,23 +6662,16 @@ async fn maintenance_supersedes_an_in_flight_evolution_whose_commit_reads_parked
     let commit_id = evolution.signed_message_id.clone().unwrap();
     drop(runtime);
 
-    {
-        let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-        storage
-            .update_message_state(&commit_id, cgka_traits::MessageState::ConvergenceDeferred)
-            .unwrap();
-    }
+    park_commit(&database, &key, &commit_id);
 
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        adapter.clone(),
-        self_update_routing(&group_id),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            current_session(database, &key, b"alice"),
+            adapter.clone(),
+            self_update_routing(&group_id),
+        ),
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     );
 
     let publishes_before = adapter.publishes().len();
@@ -7818,11 +6682,7 @@ async fn maintenance_supersedes_an_in_flight_evolution_whose_commit_reads_parked
         GroupEvolutionPhase::SupersededByConvergence,
         "an in-flight evolution behind a parked commit must be retired too"
     );
-    let rearmed = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let rearmed = stored_obligation(&runtime, &obligation_id);
     assert_eq!(rearmed.phase, cgka_traits::MaintenancePhase::Quiet);
     assert_eq!(rearmed.semantic_rearm_count, 1);
     assert_eq!(
@@ -7847,24 +6707,15 @@ async fn maintenance_supersedes_an_in_flight_evolution_whose_commit_reads_parked
 // obligations sitting in `Failed`.
 #[tokio::test]
 async fn maintenance_supersession_leaves_a_failed_obligation_terminal() {
-    use cgka_traits::MessageStorage;
     use cgka_traits::maintenance::GroupEvolutionPhase;
-    use storage_sqlite::SqliteAccountStorage;
 
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot failed obligation key").unwrap();
     let database = dir.path().join("alice.sqlite");
     let adapter = RecordingAdapter::default();
     let wall = Arc::new(TestWallClock::new(120_000));
-    let monotonic = Arc::new(TestMonotonicClock::default());
-    let (runtime, group_id, obligation_id) = staged_self_update_awaiting_publication(
-        database.clone(),
-        &key,
-        adapter.clone(),
-        wall.clone(),
-        monotonic.clone(),
-    )
-    .await;
+    let (runtime, group_id, obligation_id) =
+        staged_self_update_awaiting_publication(&database, &key, &adapter, &wall).await;
 
     let evolution = sole_evolution(&runtime, &group_id);
     assert_ne!(
@@ -7875,11 +6726,7 @@ async fn maintenance_supersession_leaves_a_failed_obligation_terminal() {
 
     // The fork removed this device, so the leaf-rotation reconciler failed the
     // obligation terminally.
-    let mut failed = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let mut failed = stored_obligation(&runtime, &obligation_id);
     failed.phase = cgka_traits::MaintenancePhase::Failed;
     failed.last_failure_code = Some("local_member_removed".into());
     runtime
@@ -7890,23 +6737,16 @@ async fn maintenance_supersession_leaves_a_failed_obligation_terminal() {
 
     // ... and the same pass parked the commit behind it, with the
     // `GroupStateInvalidated` never consumed.
-    {
-        let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-        storage
-            .update_message_state(&commit_id, cgka_traits::MessageState::ConvergenceDeferred)
-            .unwrap();
-    }
+    park_commit(&database, &key, &commit_id);
 
-    let mut runtime = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        adapter.clone(),
-        self_update_routing(&group_id),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            current_session(database, &key, b"alice"),
+            adapter.clone(),
+            self_update_routing(&group_id),
+        ),
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     );
 
     let publishes_before = adapter.publishes().len();
@@ -7928,11 +6768,7 @@ async fn maintenance_supersession_leaves_a_failed_obligation_terminal() {
         GroupEvolutionPhase::SupersededByConvergence,
         "the evolution is still retired: the commit behind it really was withdrawn"
     );
-    let settled = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let settled = stored_obligation(&runtime, &obligation_id);
     assert_eq!(
         settled.phase,
         cgka_traits::MaintenancePhase::Failed,
@@ -7950,12 +6786,7 @@ async fn maintenance_supersession_leaves_a_failed_obligation_terminal() {
 
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Failed
     );
     assert_eq!(
@@ -7979,54 +6810,16 @@ async fn manual_only_group_runtime(
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot maintenance timing group key").unwrap();
-    let mut initial_runtime = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    );
-    let (group_id, created) = initial_runtime
-        .create_group(CreateGroupRequest {
-            name: "timing group".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    assert!(created.failures.is_empty());
-    let mut maintenance_state = initial_runtime
-        .session()
-        .group_maintenance(&group_id)
-        .unwrap()
-        .unwrap();
-    maintenance_state.periodic_enrolled = false;
-    maintenance_state.next_periodic_rotation_at = None;
-    initial_runtime
-        .session()
-        .put_group_maintenance(&maintenance_state)
-        .unwrap();
-    let source_epoch = initial_runtime.session().epoch(&group_id).unwrap();
-    drop(initial_runtime);
+    let (group_id, source_epoch) = manual_only_group(&database, &key, "timing group").await;
 
-    let runtime = AccountDeviceRuntime::new(
-        current_session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .required_acks(1)
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group-a.example".into())],
-            ),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let runtime = timed_runtime(
+        recording_runtime(
+            current_session(database, &key, b"alice"),
+            RecordingAdapter::default(),
+            single_relay_routing(&group_id),
+        ),
         Arc::new(TestWallClock::new(100_000)),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     )
     .with_maintenance_timing(timing);
     (dir, runtime, group_id, source_epoch)
@@ -8042,12 +6835,7 @@ async fn immediate_maintenance_timing_publishes_a_manual_self_update_without_wai
     // obligation moves straight to its zero-length jitter.
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Jitter
     );
     assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
@@ -8080,11 +6868,7 @@ async fn held_group_defers_a_due_self_update_until_the_hold_lifts() {
     for _ in 0..3 {
         runtime.run_due_maintenance_holding(&held).await.unwrap();
     }
-    let obligation = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let obligation = stored_obligation(&runtime, &obligation_id);
     assert_eq!(obligation.phase, cgka_traits::MaintenancePhase::Retry);
     assert_eq!(
         obligation.last_failure_code.as_deref(),
@@ -8125,12 +6909,7 @@ async fn default_maintenance_timing_holds_a_manual_self_update_in_its_quiet_wind
         runtime.run_due_maintenance().await.unwrap();
     }
     assert_eq!(
-        runtime
-            .session()
-            .maintenance_obligation(&obligation_id)
-            .unwrap()
-            .unwrap()
-            .phase,
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Quiet,
         "sixty seconds of quiet have not elapsed, so nothing may rotate"
     );
@@ -8146,24 +6925,14 @@ async fn immediate_maintenance_timing_walks_a_post_join_obligation_without_waiti
     let obligation_id = cgka_traits::MessageId::new(vec![7; 32]);
     runtime
         .session()
-        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
-            id: obligation_id.clone(),
-            group_id: group_id.clone(),
-            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
-            phase: cgka_traits::MaintenancePhase::CatchUp,
-            created_at: cgka_traits::Timestamp(100_000),
-            operational_target_at: None,
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
-            quiet_since: None,
-            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
-            sampled_jitter_ms: 30_000,
-            not_before: None,
-            attempt_count: 0,
-            semantic_rearm_count: 0,
-            last_failure_code: None,
-        })
+        .put_maintenance_obligation(&post_join_obligation(
+            runtime.session(),
+            &group_id,
+            &obligation_id,
+            cgka_traits::MaintenancePhase::CatchUp,
+            Timestamp(100_000),
+            30_000,
+        ))
         .unwrap();
     runtime
         .mark_post_join_subscription_installed(&group_id)
@@ -8172,14 +6941,7 @@ async fn immediate_maintenance_timing_walks_a_post_join_obligation_without_waiti
     let mut phases = Vec::new();
     for _ in 0..3 {
         runtime.run_due_maintenance().await.unwrap();
-        phases.push(
-            runtime
-                .session()
-                .maintenance_obligation(&obligation_id)
-                .unwrap()
-                .unwrap()
-                .phase,
-        );
+        phases.push(stored_obligation(&runtime, &obligation_id).phase);
     }
     assert_eq!(
         phases,
@@ -8215,11 +6977,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
             let (dir, runtime, group, _) =
                 manual_only_group_runtime(MaintenanceTiming::default()).await;
             let wall = Arc::new(TestWallClock::new(100_000));
-            let mut runtime = runtime.with_maintenance_sources(
-                wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
-            );
+            let mut runtime = timed_runtime(runtime, wall.clone(), 0);
             let storage = SqliteAccountStorage::open_encrypted(
                 dir.path().join("alice.sqlite"),
                 &SqlCipherKey::new("marmot maintenance timing group key").unwrap(),
@@ -8252,11 +7010,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
                 }))
                 .await
                 .unwrap();
-            let failed = runtime
-                .session()
-                .maintenance_obligation(&failed_id)
-                .unwrap()
-                .unwrap();
+            let failed = stored_obligation(&runtime, &failed_id);
             assert_eq!(failed.phase, cgka_traits::MaintenancePhase::Failed);
             let terminal_state = runtime
                 .session()
@@ -8277,11 +7031,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
             // Retained-history repair has restored canonical membership before
             // its notification reaches this account runtime, in a later batch.
             storage.put_group(&live).unwrap();
-            runtime = runtime.with_maintenance_sources(
-                wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
-            );
+            runtime = timed_runtime(runtime, wall.clone(), 0);
             runtime
                 .publish_session_effects(effects(GroupEvent::LocalGroupCopyRestored {
                     group_id: group.clone(),
@@ -8317,11 +7067,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
                     .unwrap();
                 storage.put_group(&live).unwrap();
                 // Repeat the same sampled deadline: its failed ID cannot be reused.
-                runtime = runtime.with_maintenance_sources(
-                    wall.clone(),
-                    Arc::new(TestMonotonicClock::default()),
-                    Arc::new(TestRandom::new(0)),
-                );
+                runtime = timed_runtime(runtime, wall.clone(), 0);
                 runtime
                     .publish_session_effects(effects(GroupEvent::LocalGroupCopyRestored {
                         group_id: group.clone(),
@@ -8364,14 +7110,7 @@ async fn later_restoration_reschedules_periodic_maintenance_without_reviving_fai
                     Some(periodic)
                 );
             }
-            assert_eq!(
-                runtime
-                    .session()
-                    .maintenance_obligation(&failed_id)
-                    .unwrap()
-                    .unwrap(),
-                failed
-            );
+            assert_eq!(stored_obligation(&runtime, &failed_id), failed);
         }
     }
 }
@@ -8401,11 +7140,7 @@ async fn restore_fault_keeps_effects() {
             let key = SqlCipherKey::new(key_text).unwrap();
             let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
             let wall = Arc::new(TestWallClock::new(100_000));
-            runtime = runtime.with_maintenance_sources(
-                wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(period_offset)),
-            );
+            runtime = timed_runtime(runtime, wall.clone(), period_offset);
 
             let candidate = 100_000u64 + MIN_PERIOD_SECS + period_offset;
             let mut state = runtime
@@ -8418,11 +7153,7 @@ async fn restore_fault_keeps_effects() {
             state.next_periodic_rotation_at = Some(Timestamp(candidate));
             runtime.session().put_group_maintenance(&state).unwrap();
             let manual_id = runtime.schedule_manual_self_update(&group).unwrap();
-            let mut periodic = runtime
-                .session()
-                .maintenance_obligation(&manual_id)
-                .unwrap()
-                .unwrap();
+            let mut periodic = stored_obligation(&runtime, &manual_id);
             let mut hasher = Sha256::new();
             hasher.update(b"marmot-periodic-self-update-v1");
             hasher.update((group.as_slice().len() as u64).to_be_bytes());
@@ -8474,11 +7205,7 @@ async fn restore_fault_keeps_effects() {
             // Existing retained-history fixture: the durable marker has already
             // restored membership before the runtime observes the announcement.
             storage.put_group(&live).unwrap();
-            runtime = runtime.with_maintenance_sources(
-                wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(period_offset)),
-            );
+            runtime = timed_runtime(runtime, wall.clone(), period_offset);
             if announce {
                 let connection = rusqlite::Connection::open(&database).unwrap();
                 connection.pragma_update(None, "key", key_text).unwrap();
@@ -8494,11 +7221,7 @@ async fn restore_fault_keeps_effects() {
                 // proves consumer-visible committed effects, not just an echo.
                 let mut effects = runtime
                     .session_mut()
-                    .send(SendIntent::UpdateGroupData {
-                        group_id: group.clone(),
-                        name: Some("restored committed name".into()),
-                        description: None,
-                    })
+                    .send(rename_group(group.clone(), "restored committed name"))
                     .await
                     .unwrap();
                 effects.events.push(GroupEvent::LocalGroupCopyRestored {
@@ -8553,27 +7276,20 @@ async fn restore_fault_keeps_effects() {
 
             // Repeat the old periodic deadline exactly; collision avoidance,
             // rather than a different random sample, must give it a fresh ID.
-            runtime = runtime.with_maintenance_sources(
-                wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(period_offset)),
-            );
+            runtime = timed_runtime(runtime, wall.clone(), period_offset);
             if reopen {
                 drop(runtime);
-                runtime = AccountDeviceRuntime::new(
-                    current_session(&database, &key, b"alice"),
-                    RecordingAdapter::default(),
-                    StaticTransportRouting::new(vec![]).with_group_route(
-                        group.clone(),
-                        group.as_slice().to_vec(),
-                        vec![TransportEndpoint("wss://group-a.example".into())],
+                runtime = timed_runtime(
+                    recording_runtime(
+                        current_session(&database, &key, b"alice"),
+                        RecordingAdapter::default(),
+                        group_routing(
+                            &group,
+                            vec![TransportEndpoint("wss://group-a.example".into())],
+                        ),
                     ),
-                    RecordingKeyPackages::default(),
-                )
-                .with_maintenance_sources(
                     wall.clone(),
-                    Arc::new(TestMonotonicClock::default()),
-                    Arc::new(TestRandom::new(period_offset)),
+                    period_offset,
                 );
             }
             runtime.run_due_maintenance().await.unwrap();
@@ -8626,11 +7342,7 @@ async fn epoch_keeps_periodic_baseline() {
         manual_only_group_runtime(MaintenanceTiming::default()).await;
     let deadline = 10u64 + 24 * 24 * 60 * 60;
     let wall = Arc::new(TestWallClock::new(deadline + 100));
-    runtime = runtime.with_maintenance_sources(
-        wall,
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    runtime = timed_runtime(runtime, wall, 0);
     let mut state = runtime
         .session()
         .group_maintenance(&group)
@@ -8642,11 +7354,7 @@ async fn epoch_keeps_periodic_baseline() {
     runtime.session().put_group_maintenance(&state).unwrap();
 
     let effects = runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: group.clone(),
-            name: Some("ordinary committed rename".into()),
-            description: None,
-        })
+        .send(rename_group(group.clone(), "ordinary committed rename"))
         .await
         .unwrap();
     assert!(
@@ -8693,11 +7401,7 @@ async fn periodic_fault_keeps_effects() {
         let key_text = "marmot maintenance timing group key";
         let key = SqlCipherKey::new(key_text).unwrap();
         let wall = Arc::new(TestWallClock::new(100_000));
-        runtime = runtime.with_maintenance_sources(
-            wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
-        );
+        runtime = timed_runtime(runtime, wall.clone(), 0);
         let mut state = runtime
             .session()
             .group_maintenance(&group)
@@ -8736,12 +7440,7 @@ async fn periodic_fault_keeps_effects() {
         );
         assert_eq!(runtime.session().epoch(&group).unwrap().0, epoch.0 + 1);
         assert_ne!(
-            runtime
-                .session()
-                .maintenance_obligation(&id)
-                .unwrap()
-                .unwrap()
-                .phase,
+            stored_obligation(&runtime, &id).phase,
             cgka_traits::MaintenancePhase::Complete
         );
         connection
@@ -8750,29 +7449,22 @@ async fn periodic_fault_keeps_effects() {
 
         if reopen {
             drop(runtime);
-            runtime = AccountDeviceRuntime::new(
-                current_session(&database, &key, b"alice"),
-                RecordingAdapter::default(),
-                StaticTransportRouting::new(vec![]).with_group_route(
-                    group.clone(),
-                    group.as_slice().to_vec(),
-                    vec![TransportEndpoint("wss://group-a.example".into())],
+            runtime = timed_runtime(
+                recording_runtime(
+                    current_session(&database, &key, b"alice"),
+                    RecordingAdapter::default(),
+                    group_routing(
+                        &group,
+                        vec![TransportEndpoint("wss://group-a.example".into())],
+                    ),
                 ),
-                RecordingKeyPackages::default(),
-            )
-            .with_maintenance_sources(
                 wall.clone(),
-                Arc::new(TestMonotonicClock::default()),
-                Arc::new(TestRandom::new(0)),
+                0,
             )
             .with_maintenance_timing(MaintenanceTiming::immediate());
         }
         runtime.run_due_maintenance().await.unwrap();
-        let complete = runtime
-            .session()
-            .maintenance_obligation(&id)
-            .unwrap()
-            .unwrap();
+        let complete = stored_obligation(&runtime, &id);
         assert_eq!(complete.phase, cgka_traits::MaintenancePhase::Complete);
         let repaired = runtime
             .session()
@@ -8805,16 +7497,12 @@ async fn an_offline_key_package_publication_is_due_at_its_backoff() {
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())])
         .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]);
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = routed_slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        policy,
         ExposedThenFailsKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
+        policy,
     );
     runtime
         .publish_fresh_key_package()
@@ -8839,11 +7527,9 @@ async fn an_offline_key_package_publication_is_due_at_its_backoff() {
 async fn owed_work_has_no_due_time_and_a_pause_owes_no_new_key_package() {
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot owed without time key").unwrap();
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = key_package_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint("wss://keys.example".into())]),
+        key_package_routing(&[KEY_ENDPOINT]),
         RecordingKeyPackages::default(),
     );
     let due = runtime.maintenance_due(&[]).unwrap();
@@ -8868,26 +7554,14 @@ async fn an_overdue_component_recheck_is_owed_not_due_now() {
     let start = 100_000u64;
     let wall = Arc::new(TestWallClock::new(start));
     let monotonic = Arc::new(TestMonotonicClock::default());
-    let mut runtime = AccountDeviceRuntime::new(
-        session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        monotonic.clone(),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = local_runtime(session(dir.path().join("alice.sqlite"), &key, b"alice"))
+        .with_maintenance_sources(
+            wall.clone(),
+            monotonic.clone(),
+            Arc::new(TestRandom::new(0)),
+        );
     let (group_id, _) = runtime
-        .create_group(CreateGroupRequest {
-            name: "rechecked".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("rechecked", Vec::new()))
         .await
         .unwrap();
     // No periodic rotation stands in for the recheck.
@@ -8932,16 +7606,12 @@ async fn a_published_key_package_with_a_refused_relay_is_due_at_its_backoff() {
             TransportEndpoint("wss://keys-b.example".into()),
         ]);
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = routed_slot_runtime(
         session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
-        policy,
         PartialFanoutKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
+        policy,
     );
     runtime
         .publish_fresh_key_package()
@@ -8962,9 +7632,8 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("marmot runtime ciphersuites").unwrap();
     let policy = StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = key_package_runtime(
         current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        RecordingAdapter::default(),
         policy,
         NoopKeyPackagePublisher,
     );
@@ -8984,14 +7653,7 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
     let gid = GroupId::new(vec![0xd1; 16]);
     let created = runtime
         .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: Vec::new(),
-                required_features: Vec::new(),
-                app_components: Vec::new(),
-                initial_admins: Vec::new(),
-            },
+            group_request(String::new(), Vec::new()),
             gid.clone(),
             DEFAULT_CIPHERSUITE_ID,
             None,
@@ -9008,14 +7670,7 @@ async fn runtime_ciphersuite_accessors_and_chosen_id_group_creation() {
     assert!(
         runtime
             .prepare_create_group_with_chosen_id_and_ciphersuite_and_audit_context(
-                CreateGroupRequest {
-                    name: String::new(),
-                    description: String::new(),
-                    members: Vec::new(),
-                    required_features: Vec::new(),
-                    app_components: Vec::new(),
-                    initial_admins: Vec::new(),
-                },
+                group_request(String::new(), Vec::new()),
                 GroupId::new(vec![0xd2; 16]),
                 0x0020,
                 None,
@@ -9035,51 +7690,14 @@ async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_i
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("marmot retry quiet reset key").unwrap();
-    let mut initial = AccountDeviceRuntime::new(
-        current_session(database.clone(), &key, b"alice"),
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]),
-        RecordingKeyPackages::default(),
-    );
-    let (group_id, created) = initial
-        .create_group(CreateGroupRequest {
-            name: "retry quiet reset".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    assert!(created.failures.is_empty());
-    let mut maintenance_state = initial
-        .session()
-        .group_maintenance(&group_id)
-        .unwrap()
-        .unwrap();
-    maintenance_state.periodic_enrolled = false;
-    maintenance_state.next_periodic_rotation_at = None;
-    initial
-        .session()
-        .put_group_maintenance(&maintenance_state)
-        .unwrap();
-    let source_epoch = initial.session().epoch(&group_id).unwrap();
-    drop(initial);
+    let (group_id, source_epoch) = manual_only_group(&database, &key, "retry quiet reset").await;
 
     let wall = Arc::new(TestWallClock::new(100_000));
     let monotonic = Arc::new(TestMonotonicClock::default());
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         current_session(database, &key, b"alice"),
         RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .required_acks(1)
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group-a.example".into())],
-            ),
-        RecordingKeyPackages::default(),
+        single_relay_routing(&group_id),
     )
     .with_maintenance_sources(
         wall.clone(),
@@ -9091,33 +7709,23 @@ async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_i
     let obligation_id = cgka_traits::MessageId::new(vec![0x41; 32]);
     runtime
         .session()
-        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
-            id: obligation_id.clone(),
-            group_id: group_id.clone(),
-            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
-            phase: cgka_traits::MaintenancePhase::Retry,
-            created_at: cgka_traits::Timestamp(99_000),
-            operational_target_at: None,
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
-            quiet_since: None,
-            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
-            sampled_jitter_ms: 15_000,
-            not_before: None,
+        .put_maintenance_obligation(&cgka_traits::MaintenanceObligation {
             attempt_count: 1,
-            semantic_rearm_count: 0,
             last_failure_code: Some("epoch_gap_hold".into()),
+            ..post_join_obligation(
+                runtime.session(),
+                &group_id,
+                &obligation_id,
+                cgka_traits::MaintenancePhase::Retry,
+                Timestamp(99_000),
+                15_000,
+            )
         })
         .unwrap();
 
     // A valid peer commit/proposal resets the retrying obligation back to Quiet.
     runtime.note_valid_state_bearing_input(&group_id).unwrap();
-    let after_reset = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let after_reset = stored_obligation(&runtime, &obligation_id);
     assert_eq!(after_reset.phase, cgka_traits::MaintenancePhase::Quiet);
     assert_eq!(after_reset.quiet_since, Some(wall.now()));
     assert_eq!(after_reset.not_before, None);
@@ -9128,7 +7736,7 @@ async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_i
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
     assert_eq!(
-        obligation_phase(&runtime, &obligation_id),
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Quiet
     );
 
@@ -9137,23 +7745,16 @@ async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_i
     let in_flight_id = cgka_traits::MessageId::new(vec![0x43; 32]);
     runtime
         .session()
-        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
-            id: in_flight_id.clone(),
-            group_id: group_id.clone(),
-            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
-            phase: cgka_traits::MaintenancePhase::Retry,
-            created_at: cgka_traits::Timestamp(99_000),
-            operational_target_at: None,
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
-            quiet_since: None,
-            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
-            sampled_jitter_ms: 15_000,
-            not_before: None,
+        .put_maintenance_obligation(&cgka_traits::MaintenanceObligation {
             attempt_count: 1,
-            semantic_rearm_count: 0,
-            last_failure_code: None,
+            ..post_join_obligation(
+                runtime.session(),
+                &group_id,
+                &in_flight_id,
+                cgka_traits::MaintenancePhase::Retry,
+                Timestamp(99_000),
+                15_000,
+            )
         })
         .unwrap();
     runtime
@@ -9176,7 +7777,7 @@ async fn retrying_maintenance_obligation_resets_to_quiet_on_peer_state_bearing_i
         .unwrap();
     runtime.note_valid_state_bearing_input(&group_id).unwrap();
     assert_eq!(
-        obligation_phase(&runtime, &in_flight_id),
+        stored_obligation(&runtime, &in_flight_id).phase,
         cgka_traits::MaintenancePhase::Retry,
         "in-flight Attempting SelfUpdate must not be reset to Quiet"
     );
@@ -9190,11 +7791,10 @@ async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_s
     let dir = relaxed_storage_dir().unwrap();
     let database = dir.path().join("founder.sqlite");
     let key = SqlCipherKey::new("marmot large post join jitter key").unwrap();
-    let mut founder = AccountDeviceRuntime::new(
+    let mut founder = recording_runtime(
         current_session(database.clone(), &key, b"founder"),
         RecordingAdapter::default(),
         StaticTransportRouting::new(vec![TransportEndpoint("wss://inbox.example".into())]),
-        RecordingKeyPackages::default(),
     );
     let mut peers = Vec::new();
     let mut peer_kps = Vec::new();
@@ -9205,44 +7805,20 @@ async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_s
         peers.push(peer);
     }
     let (group_id, _created) = founder
-        .create_group(CreateGroupRequest {
-            name: "fifteen members".into(),
-            description: String::new(),
-            members: peer_kps,
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .create_group(group_request("fifteen members", peer_kps))
         .await
         .unwrap();
-    let mut maintenance_state = founder
-        .session()
-        .group_maintenance(&group_id)
-        .unwrap()
-        .unwrap();
-    maintenance_state.periodic_enrolled = false;
-    maintenance_state.next_periodic_rotation_at = None;
-    founder
-        .session()
-        .put_group_maintenance(&maintenance_state)
-        .unwrap();
+    disable_periodic_rotation(&founder, &group_id);
     let source_epoch = founder.session().epoch(&group_id).unwrap();
     assert_eq!(founder.group_record(&group_id).unwrap().members.len(), 15);
     drop(founder);
 
     let wall = Arc::new(TestWallClock::new(100_000));
     let monotonic = Arc::new(TestMonotonicClock::default());
-    let mut runtime = AccountDeviceRuntime::new(
+    let mut runtime = recording_runtime(
         current_session(database, &key, b"founder"),
         RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .required_acks(1)
-            .with_group_route(
-                group_id.clone(),
-                group_id.as_slice().to_vec(),
-                vec![TransportEndpoint("wss://group-a.example".into())],
-            ),
-        RecordingKeyPackages::default(),
+        single_relay_routing(&group_id),
     )
     .with_maintenance_sources(
         wall.clone(),
@@ -9254,33 +7830,22 @@ async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_s
     let obligation_id = cgka_traits::MessageId::new(vec![0x42; 32]);
     runtime
         .session()
-        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
-            id: obligation_id.clone(),
-            group_id: group_id.clone(),
-            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
-            phase: cgka_traits::MaintenancePhase::Quiet,
-            created_at: cgka_traits::Timestamp(99_000),
-            operational_target_at: None,
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
+        .put_maintenance_obligation(&cgka_traits::MaintenanceObligation {
             quiet_since: Some(cgka_traits::Timestamp(99_900)),
-            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
-            sampled_jitter_ms: cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
-            not_before: None,
-            attempt_count: 0,
-            semantic_rearm_count: 0,
-            last_failure_code: None,
+            ..post_join_obligation(
+                runtime.session(),
+                &group_id,
+                &obligation_id,
+                cgka_traits::MaintenancePhase::Quiet,
+                Timestamp(99_000),
+                cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
+            )
         })
         .unwrap();
 
     // Quiet -> Jitter for 15 members scales max jitter to 15 * 3 s = 45 s (> 30 s).
     runtime.run_due_maintenance().await.unwrap();
-    let jitter = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let jitter = stored_obligation(&runtime, &obligation_id);
     assert_eq!(jitter.phase, cgka_traits::MaintenancePhase::Jitter);
     let expected_not_before = cgka_traits::Timestamp(100_000 + 45);
     assert_eq!(jitter.not_before, Some(expected_not_before));
@@ -9290,11 +7855,7 @@ async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_s
     wall.set(expected_not_before.0 + 120);
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(runtime.session().epoch(&group_id).unwrap(), source_epoch);
-    let rearmed = runtime
-        .session()
-        .maintenance_obligation(&obligation_id)
-        .unwrap()
-        .unwrap();
+    let rearmed = stored_obligation(&runtime, &obligation_id);
     assert_eq!(rearmed.phase, cgka_traits::MaintenancePhase::Jitter);
     assert_eq!(
         rearmed.not_before,
@@ -9307,7 +7868,7 @@ async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_s
     wall.set(rearmed.not_before.unwrap().0 + 60);
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        obligation_phase(&runtime, &obligation_id),
+        stored_obligation(&runtime, &obligation_id).phase,
         cgka_traits::MaintenancePhase::Complete
     );
     assert_eq!(
@@ -9322,28 +7883,22 @@ async fn large_group_post_join_jitter_scales_with_member_count_and_rearms_when_s
     wall.set(overdue_now);
     runtime
         .session()
-        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
-            id: overdue_id.clone(),
-            group_id: group_id.clone(),
-            trigger: cgka_traits::MaintenanceTrigger::PostJoin,
-            phase: cgka_traits::MaintenancePhase::Jitter,
-            created_at: cgka_traits::Timestamp(99_000),
+        .put_maintenance_obligation(&cgka_traits::MaintenanceObligation {
             operational_target_at: Some(cgka_traits::Timestamp(overdue_now - 1)),
-            overdue: false,
-            eose_deadline_at: None,
-            grace_until: None,
-            quiet_since: None,
-            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group_id).unwrap()),
-            sampled_jitter_ms: cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
             not_before: Some(cgka_traits::Timestamp(overdue_now - 120)),
-            attempt_count: 0,
-            semantic_rearm_count: 0,
-            last_failure_code: None,
+            ..post_join_obligation(
+                runtime.session(),
+                &group_id,
+                &overdue_id,
+                cgka_traits::MaintenancePhase::Jitter,
+                Timestamp(99_000),
+                cgka_traits::maintenance::POST_JOIN_CONTENTION_JITTER_MAX_MS,
+            )
         })
         .unwrap();
     runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
-        obligation_phase(&runtime, &overdue_id),
+        stored_obligation(&runtime, &overdue_id).phase,
         cgka_traits::MaintenancePhase::Complete
     );
     assert_eq!(
@@ -9410,18 +7965,13 @@ async fn paused_prepared_only_publish_and_maintenance_defer_when_clock_hits_not_
     let publisher = FlakyKeyPackages::new(1);
     let start = unix_now();
     let wall = Arc::new(ScriptedWallClock::new(start));
-    let routing = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint("wss://keys-a.example".into())]);
-    let mut runtime = AccountDeviceRuntime::new(
+    let routing = key_package_routing(&["wss://keys-a.example"]);
+    let mut runtime = routed_slot_runtime(
         session(database, &key, b"alice"),
-        RecordingAdapter::default(),
-        routing,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(29)),
+        29,
+        routing,
     );
 
     // Stage one pending replacement whose initial publish fails so its private

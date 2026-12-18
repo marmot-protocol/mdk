@@ -110,13 +110,7 @@ fn stored_fanout(runtime: &FloorRuntime, endpoint: &TransportEndpoint) -> (Outbo
     let mut stored = runtime.session().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1, "{stored:?}");
     let fanout = stored.remove(0);
-    let index = fanout
-        .request()
-        .target
-        .endpoints()
-        .iter()
-        .position(|target| target == endpoint)
-        .unwrap();
+    let index = fanout_target_index(&fanout, endpoint);
     (fanout, index)
 }
 
@@ -514,11 +508,7 @@ async fn a_late_refusal_warns_and_an_acknowledged_one_never_returns() {
     runtime.send(fixture.rename()).await.unwrap();
     let refused_commit = undelivered(&runtime, &fixture).unwrap().message_id;
     runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: fixture.group_id.clone(),
-            name: Some("renamed again".into()),
-            description: None,
-        })
+        .send(rename_group(fixture.group_id.clone(), "renamed again"))
         .await
         .unwrap();
     assert_eq!(runtime.session().outbound_fanouts().unwrap().len(), 1, "the newer commit is delivered");
@@ -610,22 +600,25 @@ async fn a_refusal_outlives_later_commits_and_the_hold_waits_on_the_newest() {
         .with_maintenance_timing(MaintenanceTiming::immediate());
     runtime.send(fixture.rename()).await.unwrap();
     let refused_commit = undelivered(&runtime, &fixture).unwrap().message_id;
-    let phase = |runtime: &FloorRuntime, id| runtime.session().maintenance_obligation(id).unwrap().unwrap();
 
     let held = runtime.schedule_manual_self_update(&fixture.group_id).unwrap();
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(phase(&runtime, &held).last_failure_code.as_deref(), Some("commit_delivery_hold"));
+    assert_eq!(
+        stored_obligation(&runtime, &held)
+            .last_failure_code
+            .as_deref(),
+        Some("commit_delivery_hold")
+    );
     fixture.wall.set(100_000 + HOUR);
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(phase(&runtime, &held).phase, cgka_traits::MaintenancePhase::Complete);
+    assert_eq!(
+        stored_obligation(&runtime, &held).phase,
+        cgka_traits::MaintenancePhase::Complete
+    );
     runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: fixture.group_id.clone(),
-            name: Some("renamed again".into()),
-            description: None,
-        })
+        .send(rename_group(fixture.group_id.clone(), "renamed again"))
         .await
         .unwrap();
     let report = undelivered(&runtime, &fixture).unwrap();
@@ -636,17 +629,13 @@ async fn a_refusal_outlives_later_commits_and_the_hold_waits_on_the_newest() {
     // report names is an hour old.
     adapter.script_failures(refusing.clone(), vec![timed_out(&refusing)]);
     runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: fixture.group_id.clone(),
-            name: Some("renamed once more".into()),
-            description: None,
-        })
+        .send(rename_group(fixture.group_id.clone(), "renamed once more"))
         .await
         .unwrap();
     let next = runtime.schedule_manual_self_update(&fixture.group_id).unwrap();
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    let next = phase(&runtime, &next);
+    let next = stored_obligation(&runtime, &next);
     assert_eq!(next.phase, cgka_traits::MaintenancePhase::Retry);
     assert_eq!(next.last_failure_code.as_deref(), Some("commit_delivery_hold"));
 }

@@ -17,21 +17,12 @@ fn slot_runtime<K: KeyPackagePublisher>(
     random: u64,
     endpoints: &[&str],
 ) -> AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, K> {
-    AccountDeviceRuntime::new(
+    routed_slot_runtime(
         session,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![]).key_package_endpoints(
-            endpoints
-                .iter()
-                .map(|endpoint| TransportEndpoint((*endpoint).into()))
-                .collect(),
-        ),
         publisher,
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(random)),
+        random,
+        key_package_routing(endpoints),
     )
 }
 
@@ -126,12 +117,11 @@ async fn a_refresh_scheduled_under_the_old_lifetime_is_due_a_week_after_publicat
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("kp slot legacy refresh schedule").unwrap();
     let wall = Arc::new(TestWallClock::new(unix_now()));
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         RecordingKeyPackages::default(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     runtime.publish_fresh_key_package().await.unwrap();
     // Before 30-day lifetimes, a refresh fell due 63 to 70 days after
@@ -458,13 +448,7 @@ async fn a_restart_during_a_refresh_keeps_one_slot_and_every_key() {
     let database = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("kp slot restart refresh").unwrap();
     let wall = Arc::new(TestWallClock::new(unix_now()));
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        RecordingKeyPackages::default(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, RecordingKeyPackages::default(), &wall);
     let old = runtime.publish_fresh_key_package().await.unwrap();
     let before = slot_lifecycle(&runtime);
     drop(runtime);
@@ -473,13 +457,7 @@ async fn a_restart_during_a_refresh_keeps_one_slot_and_every_key() {
     // acknowledgement is recorded.
     wall.set(before.refresh_at.unwrap().0);
     let interrupted_publisher = ExposedThenFailsKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        interrupted_publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, interrupted_publisher.clone(), &wall);
     runtime.run_due_maintenance().await.unwrap();
     let interrupted = slot_lifecycle(&runtime);
     let pending = interrupted
@@ -494,13 +472,7 @@ async fn a_restart_during_a_refresh_keeps_one_slot_and_every_key() {
     // KeyPackage, no second slot.
     wall.set(before.refresh_at.unwrap().0 + 60 * 60);
     let publisher = PartialFanoutKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(&database, &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(&database, &key, publisher.clone(), &wall);
     runtime.run_due_maintenance().await.unwrap();
     let after = slot_lifecycle(&runtime);
     assert!(after.pending_replacement.is_none());
@@ -611,24 +583,14 @@ async fn a_replacement_the_publisher_can_no_longer_send_is_resigned() {
     let key = SqlCipherKey::new("kp slot unusable pending").unwrap();
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     // A replacement signed by an earlier build, which this one refuses to send.
-    let stale = runtime
-        .prepare_fresh_key_package(vec![TransportEndpoint(KEY_ENDPOINT.into())])
-        .await
-        .unwrap();
-    let stale_event = slot_lifecycle(&runtime)
-        .pending_replacement
-        .unwrap()
-        .signed_event
-        .unwrap();
-    publisher.refuse(&stale_event.id);
+    let (stale, stale_event) = prepare_refused_replacement(&mut runtime, &publisher).await;
 
     let published = runtime.publish_fresh_key_package().await.unwrap();
     assert_ne!(published, stale);
@@ -667,12 +629,11 @@ async fn a_publisher_that_refuses_its_own_artifacts_gets_one_resigned_replacemen
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     publisher.refuse_all.store(true, Ordering::Relaxed);
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
 
     let error = runtime.publish_fresh_key_package().await.unwrap_err();
@@ -713,23 +674,13 @@ async fn paused_maintenance_leaves_an_unusable_replacement_for_resume() {
     let key = SqlCipherKey::new("kp slot unusable while paused").unwrap();
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
-    let stale = runtime
-        .prepare_fresh_key_package(vec![TransportEndpoint(KEY_ENDPOINT.into())])
-        .await
-        .unwrap();
-    let stale_event = slot_lifecycle(&runtime)
-        .pending_replacement
-        .unwrap()
-        .signed_event
-        .unwrap();
-    publisher.refuse(&stale_event.id);
+    let (stale, stale_event) = prepare_refused_replacement(&mut runtime, &publisher).await;
 
     // Paused maintenance may retry the prepared replacement but generates no
     // new key, and the build keeps its one replacement.
@@ -757,26 +708,9 @@ async fn a_restart_while_sending_the_resigned_replacement_does_not_resign_again(
     let key = SqlCipherKey::new("kp slot resign restart").unwrap();
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
-    let open = || {
-        slot_runtime(
-            current_session(&database, &key, b"alice"),
-            publisher.clone(),
-            &wall,
-            0,
-            &[KEY_ENDPOINT],
-        )
-    };
+    let open = || open_slot(&database, &key, publisher.clone(), &wall);
     let mut runtime = open();
-    runtime
-        .prepare_fresh_key_package(vec![TransportEndpoint(KEY_ENDPOINT.into())])
-        .await
-        .unwrap();
-    let stale_event = slot_lifecycle(&runtime)
-        .pending_replacement
-        .unwrap()
-        .signed_event
-        .unwrap();
-    publisher.refuse(&stale_event.id);
+    prepare_refused_replacement(&mut runtime, &publisher).await;
 
     // The process stops while sending the re-signed replacement, before any
     // refusal of it is recorded.
@@ -810,12 +744,11 @@ async fn a_later_build_replaces_an_artifact_an_earlier_build_could_not_send() {
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     publisher.refuse_all.store(true, Ordering::Relaxed);
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     runtime.publish_fresh_key_package().await.unwrap_err();
     let refused = slot_lifecycle(&runtime).pending_replacement.unwrap();
@@ -853,12 +786,11 @@ async fn a_superseded_replacement_recorded_by_an_earlier_build_waits_for_a_confi
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RefusingKeyPackages::default();
     publisher.refuse_all.store(true, Ordering::Relaxed);
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     // A replacement superseded by another that no relay has acknowledged.
     runtime.publish_fresh_key_package().await.unwrap_err();
@@ -1010,13 +942,7 @@ async fn an_expired_pending_replacement_is_not_published_and_is_replaced_on_next
         wall: wall.clone(),
         advance_on_prepare: advance_on_prepare.clone(),
     };
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        publisher,
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut runtime = open_slot(dir.path().join("alice.sqlite"), &key, publisher, &wall);
 
     // The signer returned after the staged pending replacement already expired:
     // publish_fresh_key_package must refuse without publishing it.
@@ -1177,13 +1103,7 @@ async fn empty_routing_does_not_strand_key_package_publication_once_a_writable_r
     // Even if an existing persisted pending replacement has zero targets, adding
     // a writable relay immediately makes maintenance due and publishes the exact
     // signed artifact without waiting for expiry.
-    let mut seeded = slot_runtime(
-        current_session(database.clone(), &key, b"alice"),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut seeded = open_slot(database.clone(), &key, publisher.clone(), &wall);
     assert!(seeded.key_package_network_maintenance_due().unwrap());
     assert!(seeded.maintenance_due(&[]).unwrap().retry_while_owed);
     seeded
@@ -1453,8 +1373,7 @@ impl KeyPackagePublisher for FailSigningKeyPackages {
 async fn empty_routes_do_not_announce_unsigned_or_stale_pending_replacement() {
     use cgka_traits::app_components::{
         DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterV1, DeviceSlotId,
-        NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, decode_device_roster_v1,
-        encode_device_roster_v1, encode_nostr_routing_v1,
+        NOSTR_ROUTING_COMPONENT_ID, decode_device_roster_v1,
     };
 
     let dir = relaxed_storage_dir().unwrap();
@@ -1469,20 +1388,11 @@ async fn empty_routes_do_not_announce_unsigned_or_stale_pending_replacement() {
     let mut supported = default_group_components();
     supported.extend([DEVICE_ROSTER_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID]);
     let open_session = || {
-        AccountDeviceSession::open(
-            SessionConfig::new(
-                database.clone(),
-                SqlCipherKey::new(key_phrase).unwrap(),
-                pad32(b"alice"),
-                Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
-                Arc::new(nostr_sealer(b"alice")),
-            )
-            .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-                keys: deterministic_nostr_keys(b"alice"),
-            }))
-            .protocol_profile(ProtocolProfile::Current)
-            .supported_app_components(supported.clone()),
-        )
+        AccountDeviceSession::open(device_slot_config(
+            database.clone(),
+            SqlCipherKey::new(key_phrase).unwrap(),
+            supported.clone(),
+        ))
         .unwrap()
     };
 
@@ -1505,38 +1415,14 @@ async fn empty_routes_do_not_announce_unsigned_or_stale_pending_replacement() {
             ..DeviceEntryV1::default()
         },
     );
-    let created = session
-        .create_group(CreateGroupRequest {
-            name: "device group".into(),
-            description: String::new(),
-            members: Vec::new(),
-            required_features: Vec::new(),
-            app_components: vec![
-                AppComponentData {
-                    component_id: DEVICE_ROSTER_COMPONENT_ID,
-                    data: encode_device_roster_v1(&roster).unwrap(),
-                },
-                AppComponentData {
-                    component_id: NOSTR_ROUTING_COMPONENT_ID,
-                    data: encode_nostr_routing_v1(
-                        &NostrRoutingV1::new(device_group_route, vec![device_group_relay.into()])
-                            .unwrap(),
-                    )
-                    .unwrap(),
-                },
-            ],
-            initial_admins: Vec::new(),
-        })
-        .await
-        .unwrap();
-    match &created.effects.publish[..] {
-        [PublishWork::FoundingGroupCreated { .. }] => {}
-        [PublishWork::GroupCreated { pending, .. }] => {
-            session.confirm_published(*pending).await.unwrap();
-        }
-        _ => panic!("expected group creation publication"),
-    }
-    let device_group = created.group_id;
+    let device_group = create_device_group(
+        &mut session,
+        "device group",
+        &roster,
+        device_group_route,
+        device_group_relay,
+    )
+    .await;
     drop(session);
 
     let announced_ref = |runtime: &mut AccountDeviceRuntime<
@@ -1560,25 +1446,16 @@ async fn empty_routes_do_not_announce_unsigned_or_stale_pending_replacement() {
 
     let build_runtime = |publisher: FailSigningKeyPackages, kp_endpoints: &[&str]| {
         let adapter = RecordingAdapter::default();
-        let routing = StaticTransportRouting::new(vec![])
-            .key_package_endpoints(
-                kp_endpoints
-                    .iter()
-                    .map(|endpoint| TransportEndpoint((*endpoint).into()))
-                    .collect(),
-            )
-            .with_group_route(
-                device_group.clone(),
-                device_group_route.to_vec(),
-                vec![TransportEndpoint(device_group_relay.into())],
-            );
-        let mut runtime =
-            AccountDeviceRuntime::new(open_session(), adapter.clone(), routing, publisher)
-                .with_maintenance_sources(
-                    wall.clone(),
-                    Arc::new(TestMonotonicClock::default()),
-                    Arc::new(TestRandom::new(0)),
-                );
+        let routing = key_package_routing(kp_endpoints).with_group_route(
+            device_group.clone(),
+            device_group_route.to_vec(),
+            vec![TransportEndpoint(device_group_relay.into())],
+        );
+        let mut runtime = timed_runtime(
+            AccountDeviceRuntime::new(open_session(), adapter.clone(), routing, publisher),
+            wall.clone(),
+            0,
+        );
         runtime.set_key_package_announcement_group(Some(device_group.clone()));
         runtime
             .set_device_tag_group(Some(device_group.clone()))
@@ -1682,68 +1559,32 @@ async fn unsettled_laptop_device_group(
     RecordingAdapter,
     cgka_traits::app_components::DeviceSlotId,
 ) {
-    use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1,
-        DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId, NOSTR_ROUTING_COMPONENT_ID,
-        NostrRoutingV1, encode_device_roster_update_v1, encode_device_roster_v1,
-        encode_nostr_routing_v1,
-    };
-
     let key = SqlCipherKey::new("device group runtime key").unwrap();
-    let phone_slot: DeviceSlotId = [0x11; 32];
-    let laptop_slot: DeviceSlotId = [0x22; 32];
     let device_group = GroupId::new(vec![0xD8; 16]);
     let device_group_route = [0x7c; 32];
     let device_group_relay = "wss://device-group-due.example";
-    let mut supported = default_group_components();
-    supported.extend([
-        ACCOUNT_DEVICES_COMPONENT_ID,
-        DEVICE_ROSTER_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID,
-    ]);
+    let supported = device_components();
     let open_db = |name: &str| {
         let path = dir.path().join(format!("{name}.sqlite"));
-        let session = AccountDeviceSession::open(
-            SessionConfig::new(
-                path.clone(),
-                SqlCipherKey::new(key.as_secret_str()).unwrap(),
-                pad32(b"alice"),
-                Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
-                Arc::new(nostr_sealer(b"alice")),
-            )
-            .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-                keys: deterministic_nostr_keys(b"alice"),
-            }))
-            .protocol_profile(ProtocolProfile::Current)
-            .supported_app_components(supported.clone()),
-        )
+        let session = AccountDeviceSession::open(device_slot_config(
+            path.clone(),
+            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            supported.clone(),
+        ))
         .unwrap();
         (path, session)
     };
     let build_runtime = |session: AccountDeviceSession, endpoints: &[&str]| {
         let adapter = RecordingAdapter::default();
-        let routing = StaticTransportRouting::new(vec![])
-            .key_package_endpoints(
-                endpoints
-                    .iter()
-                    .map(|e| TransportEndpoint((*e).into()))
-                    .collect(),
-            )
-            .with_group_route(
-                device_group.clone(),
-                device_group_route.to_vec(),
-                vec![TransportEndpoint(device_group_relay.into())],
-            );
-        let runtime = AccountDeviceRuntime::new(
-            session,
-            adapter.clone(),
-            routing,
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
+        let routing = key_package_routing(endpoints).with_group_route(
+            device_group.clone(),
+            device_group_route.to_vec(),
+            vec![TransportEndpoint(device_group_relay.into())],
+        );
+        let runtime = timed_runtime(
+            recording_runtime(session, adapter.clone(), routing),
             wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
+            0,
         );
         (runtime, adapter)
     };
@@ -1751,7 +1592,7 @@ async fn unsettled_laptop_device_group(
     let (_phone_path, phone_session) = open_db("phone");
     phone_session
         .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
-            hex::encode(phone_slot),
+            hex::encode(PHONE_SLOT),
         ))
         .unwrap();
     let (mut phone, _) = build_runtime(phone_session, &[]);
@@ -1759,96 +1600,20 @@ async fn unsettled_laptop_device_group(
     let (laptop_path, laptop_session) = open_db("laptop");
     laptop_session
         .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
-            hex::encode(laptop_slot),
+            hex::encode(LAPTOP_SLOT),
         ))
         .unwrap();
     let (mut laptop, _) = build_runtime(laptop_session, &[KEY_ENDPOINT]);
-    let laptop_kp = laptop.publish_fresh_key_package().await.unwrap();
-    let event_id = slot_lifecycle(&laptop).authored_event_id.unwrap();
-    let laptop_kp = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource { event_id }),
-        ..laptop_kp
-    };
-    let laptop_meta = cgka_engine::key_package::key_package_metadata(&laptop_kp).unwrap();
-    let laptop_kp_ref = hex::decode(&laptop_meta.key_package_ref_hex).unwrap();
-
-    let founding = DeviceRosterV1 {
-        leaf_tag_key: [0x33; 32].into(),
-        devices: [(
-            phone_slot,
-            DeviceEntryV1 {
-                linked_at: wall.now().0,
-                tag_signature_key: Some(phone.session().own_signature_key()),
-                ..DeviceEntryV1::default()
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..DeviceRosterV1::default()
-    };
-    let add_laptop_entry = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-        laptop_slot,
-        DeviceEntryV1 {
-            linked_at: wall.now().0,
-            tag_signature_key: Some(laptop_meta.leaf_signature_key),
-            announced_key_package: Some(laptop_kp_ref.clone()),
-            ..DeviceEntryV1::default()
-        },
-    )])
-    .unwrap();
-    laptop
-        .session_mut()
-        .expect_device_group_welcome(&cgka_traits::storage::DeviceGroupWelcomeExpectation {
-            group_id: device_group.clone(),
-            sender_signature_key: phone.session().own_signature_key(),
-            key_package_ref: laptop_kp_ref,
-            expires_at: u64::MAX,
-        })
-        .unwrap();
-
-    let routing_component = encode_nostr_routing_v1(
-        &NostrRoutingV1::new(device_group_route, vec![device_group_relay.into()]).unwrap(),
+    link_laptop(
+        &mut phone,
+        &mut laptop,
+        &device_group,
+        device_group_route,
+        device_group_relay,
+        [0x33; 32],
+        || wall.now().0,
     )
-    .unwrap();
-    let created = phone
-        .session_mut()
-        .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: "device group".into(),
-                description: String::new(),
-                members: vec![laptop_kp],
-                required_features: Vec::new(),
-                app_components: vec![
-                    AppComponentData {
-                        component_id: DEVICE_ROSTER_COMPONENT_ID,
-                        data: encode_device_roster_v1(&founding).unwrap(),
-                    },
-                    AppComponentData {
-                        component_id: NOSTR_ROUTING_COMPONENT_ID,
-                        data: routing_component,
-                    },
-                ],
-                initial_admins: Vec::new(),
-            },
-            device_group.clone(),
-            Some(encode_device_roster_update_v1(&add_laptop_entry).unwrap()),
-            Timestamp(u64::MAX),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    let [PublishWork::FoundingGroupCreated { welcomes }] = &created.effects.publish[..] else {
-        panic!("expected founding group creation");
-    };
-    assert_eq!(
-        laptop
-            .session_mut()
-            .ingest(welcomes[0].clone())
-            .await
-            .unwrap()
-            .outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
+    .await;
     drop(laptop);
 
     let (_laptop_path2, laptop_session) = open_db("laptop");
@@ -1857,7 +1622,7 @@ async fn unsettled_laptop_device_group(
     runtime
         .set_device_tag_group(Some(device_group.clone()))
         .unwrap();
-    (laptop_path, device_group, runtime, adapter, laptop_slot)
+    (laptop_path, device_group, runtime, adapter, LAPTOP_SLOT)
 }
 
 #[tokio::test]
@@ -1911,7 +1676,7 @@ async fn maintenance_due_reports_tag_key_announcement_and_removed_slot_deadlines
     let dir = relaxed_storage_dir().unwrap();
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
-    let (laptop_path, device_group, mut runtime, _adapter, laptop_slot) =
+    let (laptop_path, device_group, mut runtime, _adapter, _) =
         unsettled_laptop_device_group(&dir, &wall, &[]).await;
 
     // Push KeyPackage refresh/expiry far out so key_package_due is neither owed nor early.
@@ -1956,43 +1721,20 @@ async fn maintenance_due_reports_tag_key_announcement_and_removed_slot_deadlines
     let key = SqlCipherKey::new("device group runtime key").unwrap();
     let device_group_route = [0x7c; 32];
     let device_group_relay = "wss://device-group-due.example";
-    let mut supported = default_group_components();
-    supported.extend([
-        cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID,
-        DEVICE_ROSTER_COMPONENT_ID,
-        cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
-    ]);
-    let laptop_session = AccountDeviceSession::open(
-        SessionConfig::new(
-            laptop_path.clone(),
-            key,
-            pad32(b"alice"),
-            Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
-            Arc::new(nostr_sealer(b"alice")),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(b"alice"),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .supported_app_components(supported),
-    )
-    .unwrap();
-    let mut runtime = AccountDeviceRuntime::new(
+    let supported = device_components();
+    let laptop_session =
+        AccountDeviceSession::open(device_slot_config(laptop_path.clone(), key, supported))
+            .unwrap();
+    let mut runtime = routed_slot_runtime(
         laptop_session,
-        RecordingAdapter::default(),
-        StaticTransportRouting::new(vec![])
-            .key_package_endpoints(vec![TransportEndpoint(KEY_ENDPOINT.into())])
-            .with_group_route(
-                device_group.clone(),
-                device_group_route.to_vec(),
-                vec![TransportEndpoint(device_group_relay.into())],
-            ),
         RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
+        key_package_routing(&[KEY_ENDPOINT]).with_group_route(
+            device_group.clone(),
+            device_group_route.to_vec(),
+            vec![TransportEndpoint(device_group_relay.into())],
+        ),
     );
     runtime
         .set_device_tag_group(Some(device_group.clone()))
@@ -2099,7 +1841,6 @@ async fn maintenance_due_reports_tag_key_announcement_and_removed_slot_deadlines
         .unwrap();
     // Re-sync KP announcement & component check after UnlinkDevice commit rotated own leaf.
     runtime.announce_key_package_holding(&[]).await.unwrap();
-    let _ = laptop_slot;
 
     // `removed_expiry` (`now + 100`) is earlier than the 600s component check and `far_future`.
     let expiry_due = runtime.maintenance_due(&[]).unwrap();
@@ -2238,12 +1979,11 @@ async fn default_runtime_publishes_only_primary_0x0001_slot() {
     let key = SqlCipherKey::new("kp default single slot").unwrap();
     let wall = Arc::new(TestWallClock::new(unix_now()));
     let publisher = RecordingKeyPackages::default();
-    let mut runtime = slot_runtime(
-        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+    let mut runtime = open_slot(
+        dir.path().join("alice.sqlite"),
+        &key,
         publisher.clone(),
         &wall,
-        0,
-        &[KEY_ENDPOINT],
     );
     assert_eq!(
         runtime.supported_ciphersuite_ids(),
@@ -2269,69 +2009,40 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
  {
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::app_components::{
-        ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID,
-        DeviceEntryV1, DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1,
-        DeviceSlotId, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
-        decode_device_roster_v1, derive_suite_slot, encode_device_roster_update_v1,
-        encode_device_roster_v1, encode_nostr_routing_v1,
+        DEVICE_ROSTER_COMPONENT_ID, decode_device_roster_v1, derive_suite_slot,
     };
-
-    const PQ_ID: u16 = 0x0020;
 
     let dir = relaxed_storage_dir().unwrap();
     let key = SqlCipherKey::new("pq device group secondary slot").unwrap();
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
 
-    let phone_slot: DeviceSlotId = [0x11; 32];
-    let laptop_slot: DeviceSlotId = [0x22; 32];
     let device_group = GroupId::new(vec![0xD9; 16]);
     let device_group_route = [0x7d; 32];
     let device_group_relay = "wss://device-group-pq.example";
-    let mut supported = default_group_components();
-    supported.extend([
-        ACCOUNT_DEVICES_COMPONENT_ID,
-        DEVICE_ROSTER_COMPONENT_ID,
-        NOSTR_ROUTING_COMPONENT_ID,
-    ]);
+    let supported = device_components();
     let laptop_path = dir.path().join("laptop.sqlite");
     let open_laptop = |suites: &[u16]| {
-        let mut cfg = SessionConfig::new(
+        let mut cfg = device_slot_config(
             laptop_path.clone(),
             SqlCipherKey::new(key.as_secret_str()).unwrap(),
-            pad32(b"alice"),
-            Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
-            Arc::new(nostr_sealer(b"alice")),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(b"alice"),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .supported_app_components(supported.clone());
+            supported.clone(),
+        );
         if !suites.is_empty() {
             cfg = cfg.supported_ciphersuites(suites.iter().copied());
         }
         AccountDeviceSession::open(cfg).unwrap()
     };
 
-    let phone_session = AccountDeviceSession::open(
-        SessionConfig::new(
-            dir.path().join("phone.sqlite"),
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
-            pad32(b"alice"),
-            Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
-            Arc::new(nostr_sealer(b"alice")),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(b"alice"),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .supported_app_components(supported.clone()),
-    )
+    let phone_session = AccountDeviceSession::open(device_slot_config(
+        dir.path().join("phone.sqlite"),
+        SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        supported.clone(),
+    ))
     .unwrap();
     phone_session
         .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
-            hex::encode(phone_slot),
+            hex::encode(PHONE_SLOT),
         ))
         .unwrap();
     let mut phone = slot_runtime(phone_session, RecordingKeyPackages::default(), &wall, 0, &[]);
@@ -2339,7 +2050,7 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     let laptop_session = open_laptop(&[]);
     laptop_session
         .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
-            hex::encode(laptop_slot),
+            hex::encode(LAPTOP_SLOT),
         ))
         .unwrap();
     let mut laptop = slot_runtime(
@@ -2349,113 +2060,33 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
         0,
         &[KEY_ENDPOINT],
     );
-    let laptop_kp = laptop.publish_fresh_key_package().await.unwrap();
-    let event_id = slot_lifecycle(&laptop).authored_event_id.unwrap();
-    let laptop_kp = cgka_traits::engine::KeyPackage {
-        source: Some(cgka_traits::engine::KeyPackageSource { event_id }),
-        ..laptop_kp
-    };
-    let laptop_meta = cgka_engine::key_package::key_package_metadata(&laptop_kp).unwrap();
-    let laptop_kp_ref = hex::decode(&laptop_meta.key_package_ref_hex).unwrap();
-    let founding = DeviceRosterV1 {
-        leaf_tag_key: [0x35; 32].into(),
-        devices: [(
-            phone_slot,
-            DeviceEntryV1 {
-                linked_at: now,
-                tag_signature_key: Some(phone.session().own_signature_key()),
-                ..DeviceEntryV1::default()
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..DeviceRosterV1::default()
-    };
-    let add_laptop_entry = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
-        laptop_slot,
-        DeviceEntryV1 {
-            linked_at: now,
-            tag_signature_key: Some(laptop_meta.leaf_signature_key),
-            announced_key_package: Some(laptop_kp_ref.clone()),
-            ..DeviceEntryV1::default()
-        },
-    )])
-    .unwrap();
-    laptop
-        .session_mut()
-        .expect_device_group_welcome(&cgka_traits::storage::DeviceGroupWelcomeExpectation {
-            group_id: device_group.clone(),
-            sender_signature_key: phone.session().own_signature_key(),
-            key_package_ref: laptop_kp_ref.clone(),
-            expires_at: u64::MAX,
-        })
-        .unwrap();
-    let routing_component = encode_nostr_routing_v1(
-        &NostrRoutingV1::new(device_group_route, vec![device_group_relay.into()]).unwrap(),
+    link_laptop(
+        &mut phone,
+        &mut laptop,
+        &device_group,
+        device_group_route,
+        device_group_relay,
+        [0x35; 32],
+        || now,
     )
-    .unwrap();
-    let created = phone
-        .session_mut()
-        .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: "device group".into(),
-                description: String::new(),
-                members: vec![laptop_kp],
-                required_features: Vec::new(),
-                app_components: vec![
-                    AppComponentData {
-                        component_id: DEVICE_ROSTER_COMPONENT_ID,
-                        data: encode_device_roster_v1(&founding).unwrap(),
-                    },
-                    AppComponentData {
-                        component_id: NOSTR_ROUTING_COMPONENT_ID,
-                        data: routing_component,
-                    },
-                ],
-                initial_admins: Vec::new(),
-            },
-            device_group.clone(),
-            Some(encode_device_roster_update_v1(&add_laptop_entry).unwrap()),
-            Timestamp(u64::MAX),
-            Default::default(),
-        )
-        .await
-        .unwrap();
-    let [PublishWork::FoundingGroupCreated { welcomes }] = &created.effects.publish[..] else {
-        panic!("expected founding group");
-    };
-    assert_eq!(
-        laptop
-            .session_mut()
-            .ingest(welcomes[0].clone())
-            .await
-            .unwrap()
-            .outcome,
-        cgka_traits::IngestOutcome::Processed
-    );
+    .await;
     drop(laptop);
 
     // Reopen laptop with [0x0001, 0x0020] and device group active; secondary
     // publication must refuse until primary advertises 0x0020 AND own leaf
     // SelfUpdate advertises 0x0020.
     let publisher = RecordingKeyPackages::default();
-    let routing = StaticTransportRouting::new(vec![])
-        .key_package_endpoints(vec![TransportEndpoint(KEY_ENDPOINT.into())])
-        .with_group_route(
-            device_group.clone(),
-            device_group_route.to_vec(),
-            vec![TransportEndpoint(device_group_relay.into())],
-        );
-    let mut runtime = AccountDeviceRuntime::new(
+    let routing = key_package_routing(&[KEY_ENDPOINT]).with_group_route(
+        device_group.clone(),
+        device_group_route.to_vec(),
+        vec![TransportEndpoint(device_group_relay.into())],
+    );
+    let mut runtime = routed_slot_runtime(
         open_laptop(&[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-        RecordingAdapter::default(),
-        routing,
         publisher.clone(),
-    )
-    .with_maintenance_sources(
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
+        routing,
     );
     runtime.set_key_package_announcement_group(Some(device_group.clone()));
     runtime
@@ -2473,7 +2104,7 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     // announces it in the roster and SelfUpdates own leaf in device_group.
     // The first 0x0020 KeyPackage then waits 15 minutes, so siblings learn
     // the suite from the leaf before its slot appears, and only then goes
-    // into derive_suite_slot(laptop_slot, 0x0020).
+    // into derive_suite_slot(LAPTOP_SLOT, 0x0020).
     runtime.run_due_maintenance().await.unwrap();
     assert!(
         runtime
@@ -2485,18 +2116,12 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
     runtime.run_due_maintenance().await.unwrap();
     let publications = publisher.publications();
     assert_eq!(publications.len(), 2);
-    assert_eq!(publications[0].slot_id, hex::encode(laptop_slot));
-    let expected_secondary_slot = hex::encode(derive_suite_slot(&laptop_slot, PQ_ID));
+    assert_eq!(publications[0].slot_id, hex::encode(LAPTOP_SLOT));
+    let expected_secondary_slot = hex::encode(derive_suite_slot(&LAPTOP_SLOT, PQ_ID));
     assert_eq!(publications[1].slot_id, expected_secondary_slot);
 
-    let primary_state = runtime
-        .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
-        .unwrap()
-        .unwrap();
-    let secondary_state = runtime
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let primary_state = slot_lifecycle_for(&runtime, DEFAULT_CIPHERSUITE_ID);
+    let secondary_state = slot_lifecycle_for(&runtime, PQ_ID);
     assert_eq!(secondary_state.stable_slot_id, expected_secondary_slot);
     // Roster announcement stays on primary ref (never overwritten by secondary ref).
     let roster_bytes = runtime
@@ -2506,11 +2131,15 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
         .unwrap();
     let roster = decode_device_roster_v1(&roster_bytes).unwrap();
     assert_eq!(
-        roster.devices[&laptop_slot].announced_key_package.as_deref(),
+        roster.devices[&LAPTOP_SLOT]
+            .announced_key_package
+            .as_deref(),
         primary_state.current_key_package_ref.as_deref()
     );
     assert_ne!(
-        roster.devices[&laptop_slot].announced_key_package.as_deref(),
+        roster.devices[&LAPTOP_SLOT]
+            .announced_key_package
+            .as_deref(),
         secondary_state.current_key_package_ref.as_deref()
     );
     assert!(
@@ -2519,9 +2148,6 @@ async fn secondary_slot_publication_waits_for_primary_and_device_group_self_upda
             .unwrap(),
         "both primary and secondary suites must be settled"
     );
-
-    // Unused publisher import check: exercise `publisher.withdraw_key_package_slot` trait cleanly.
-    let _ = &publisher;
 }
 
 #[tokio::test]
@@ -2529,99 +2155,23 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
     use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use cgka_traits::app_components::derive_suite_slot;
 
-    const PQ_ID: u16 = 0x0020;
-
-    #[derive(Clone, Default)]
-    struct ControlledWithdrawalPublisher {
-        inner: RecordingKeyPackages,
-        withdrawals: Arc<Mutex<Vec<KeyPackageSlotWithdrawal>>>,
-        refuse: Arc<AtomicBool>,
-    }
-
-    #[async_trait]
-    impl KeyPackagePublisher for ControlledWithdrawalPublisher {
-        fn legacy_slot_id(
-            &self,
-            account_id: &MemberId,
-        ) -> Result<Option<String>, KeyPackagePublishError> {
-            self.inner.legacy_slot_id(account_id)
-        }
-
-        async fn prepare_key_package(
-            &self,
-            publication: KeyPackagePublication,
-        ) -> Result<cgka_traits::SignedPublicationArtifact, KeyPackagePublishError> {
-            self.inner.prepare_key_package(publication).await
-        }
-
-        async fn publish_prepared_key_package(
-            &self,
-            publication: &KeyPackagePublication,
-            artifact: &cgka_traits::SignedPublicationArtifact,
-        ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
-            self.inner
-                .publish_prepared_key_package(publication, artifact)
-                .await
-        }
-
-        async fn withdraw_key_package_slot(
-            &self,
-            withdrawal: &KeyPackageSlotWithdrawal,
-        ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
-            self.withdrawals.lock().unwrap().push(withdrawal.clone());
-            Ok(if self.refuse.load(Ordering::Relaxed) {
-                KeyPackagePublishReceipt {
-                    accepted: Vec::new(),
-                    failed: withdrawal.endpoints.clone(),
-                }
-            } else {
-                KeyPackagePublishReceipt {
-                    accepted: withdrawal.endpoints.clone(),
-                    failed: Vec::new(),
-                }
-            })
-        }
-    }
-
     let dir = relaxed_storage_dir().unwrap();
     let db = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("pq disabled withdraw backoff sweep").unwrap();
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
-    let publisher = ControlledWithdrawalPublisher::default();
+    let publisher = WithdrawingKeyPackages::default();
 
-    let open_session = |suites: &[u16]| {
-        let mut cfg = mock_session_config(&db, &key, b"alice", Arc::new(MockSealer));
-        if !suites.is_empty() {
-            cfg = cfg.supported_ciphersuites(suites.iter().copied());
-        }
-        AccountDeviceSession::open(cfg).unwrap()
-    };
-
-    let mut enabled = slot_runtime(
-        open_session(&[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut enabled = open_secondary_slot(&db, &key, publisher.clone(), &wall);
     enabled.run_due_maintenance().await.unwrap();
-    assert_eq!(publisher.inner.publications().len(), 2);
-    let primary_slot: cgka_traits::app_components::DeviceSlotId = hex::decode(
-        enabled
-            .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
+    assert_eq!(publisher.publications.publications().len(), 2);
+    let primary_slot: cgka_traits::app_components::DeviceSlotId =
+        hex::decode(slot_lifecycle_for(&enabled, DEFAULT_CIPHERSUITE_ID).stable_slot_id)
             .unwrap()
-            .unwrap()
-            .stable_slot_id,
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+            .try_into()
+            .unwrap();
     let derived_pq_slot = hex::encode(derive_suite_slot(&primary_slot, PQ_ID));
-    let pq_not_after = enabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap()
+    let pq_not_after = slot_lifecycle_for(&enabled, PQ_ID)
         .current_not_after
         .unwrap()
         .0;
@@ -2631,13 +2181,7 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
     // Reopen classical-only (`[0x0001]`) while relays initially refuse withdrawal.
     wall.set(now + 100);
     publisher.refuse.store(true, Ordering::Relaxed);
-    let mut disabled = slot_runtime(
-        open_session(&[]),
-        publisher.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut disabled = open_slot(&db, &key, publisher.clone(), &wall);
     assert!(disabled.maintenance_due(&[]).unwrap().retry_while_owed);
     disabled.run_due_maintenance().await.unwrap();
     assert_eq!(publisher.withdrawals.lock().unwrap().len(), 1);
@@ -2645,10 +2189,7 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
         publisher.withdrawals.lock().unwrap()[0].slot_id,
         derived_pq_slot
     );
-    let status_after_refusal = disabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let status_after_refusal = slot_lifecycle_for(&disabled, PQ_ID);
     assert!(
         status_after_refusal.slot_withdrawn_at.is_none(),
         "refused withdrawal must not confirm slot_withdrawn_at"
@@ -2674,10 +2215,7 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
     publisher.refuse.store(false, Ordering::Relaxed);
     disabled.run_due_maintenance().await.unwrap();
     assert_eq!(publisher.withdrawals.lock().unwrap().len(), 2);
-    let status_after_accept = disabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let status_after_accept = slot_lifecycle_for(&disabled, PQ_ID);
     assert!(status_after_accept.slot_withdrawn_at.is_some());
     assert!(status_after_accept.slot_withdrawal_pending_at.is_none());
 
@@ -2686,20 +2224,14 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
     // sweeps all three (disabled `0x0020`, rotated-out `0x0001` retained, and rotated `0x0001`
     // current), then resetting `wall` avoids `ClockSkewBlocked` while confirming only
     // `0x0001` republishes.
-    let primary_not_after = disabled
-        .key_package_maintenance_status_for(DEFAULT_CIPHERSUITE_ID)
-        .unwrap()
-        .unwrap()
+    let primary_not_after = slot_lifecycle_for(&disabled, DEFAULT_CIPHERSUITE_ID)
         .current_not_after
         .unwrap()
         .0;
     wall.set(pq_not_after.max(primary_not_after) + 10);
     let swept = disabled.sweep_expired_key_package_private_material().unwrap();
     assert_eq!(swept, 3);
-    let pq_after = disabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let pq_after = slot_lifecycle_for(&disabled, PQ_ID);
     assert!(pq_after.current_key_package.is_none());
     assert!(pq_after.retained_private_material.is_empty());
     assert!(pq_after.slot_withdrawn_at.is_some());
@@ -2729,10 +2261,7 @@ async fn disabling_secondary_ciphersuite_withdraws_with_backoff_and_sweeps_expir
 
 #[tokio::test]
 async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces_republish_if_reenabled() {
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
     use tokio::sync::Notify;
-
-    const PQ_ID: u16 = 0x0020;
 
     #[derive(Clone, Default)]
     struct InterruptibleWithdrawalPublisher {
@@ -2790,38 +2319,18 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
 
-    let open_session = |db: &std::path::Path, suites: &[u16]| {
-        let mut cfg = mock_session_config(db, &key, b"alice", Arc::new(MockSealer));
-        if !suites.is_empty() {
-            cfg = cfg.supported_ciphersuites(suites.iter().copied());
-        }
-        AccountDeviceSession::open(cfg).unwrap()
-    };
-
     // Part 1: Interrupted disabled withdrawal persists pending intent without setting
     // confirmed `slot_withdrawn_at`, so restarting still disabled retries withdrawal.
     let db_retry = dir.path().join("retry.sqlite");
     let pub_retry = InterruptibleWithdrawalPublisher::default();
-    let mut enabled = slot_runtime(
-        open_session(&db_retry, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-        pub_retry.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut enabled = open_secondary_slot(&db_retry, &key, pub_retry.clone(), &wall);
     enabled.run_due_maintenance().await.unwrap();
     assert_eq!(pub_retry.inner.publications().len(), 2);
     drop(enabled);
 
     wall.set(now + 100);
     pub_retry.hang.store(true, Ordering::Release);
-    let mut disabled = slot_runtime(
-        open_session(&db_retry, &[]),
-        pub_retry.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut disabled = open_slot(&db_retry, &key, pub_retry.clone(), &wall);
     tokio::select! {
         biased;
         res = disabled.run_due_maintenance() => panic!("expected hang during withdrawal, got {res:?}"),
@@ -2832,27 +2341,15 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
 
     pub_retry.hang.store(false, Ordering::Release);
     wall.set(now + 120);
-    let mut restarted_disabled = slot_runtime(
-        open_session(&db_retry, &[]),
-        pub_retry.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
-    let pq_before_retry = restarted_disabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let mut restarted_disabled = open_slot(&db_retry, &key, pub_retry.clone(), &wall);
+    let pq_before_retry = slot_lifecycle_for(&restarted_disabled, PQ_ID);
     assert!(pq_before_retry.slot_withdrawn_at.is_none());
     assert!(pq_before_retry.slot_withdrawal_pending_at.is_some());
     assert!(restarted_disabled.maintenance_due(&[]).unwrap().retry_while_owed);
 
     restarted_disabled.run_due_maintenance().await.unwrap();
     assert_eq!(pub_retry.withdrawals.lock().unwrap().len(), 2);
-    let pq_after_retry = restarted_disabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let pq_after_retry = slot_lifecycle_for(&restarted_disabled, PQ_ID);
     assert!(pq_after_retry.slot_withdrawn_at.is_some());
     assert!(pq_after_retry.slot_withdrawal_pending_at.is_none());
     drop(restarted_disabled);
@@ -2862,25 +2359,13 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
     let db_reenable = dir.path().join("reenable.sqlite");
     let pub_reenable = InterruptibleWithdrawalPublisher::default();
     wall.set(now);
-    let mut enabled2 = slot_runtime(
-        open_session(&db_reenable, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-        pub_reenable.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut enabled2 = open_secondary_slot(&db_reenable, &key, pub_reenable.clone(), &wall);
     enabled2.run_due_maintenance().await.unwrap();
     drop(enabled2);
 
     wall.set(now + 100);
     pub_reenable.hang.store(true, Ordering::Release);
-    let mut disabled2 = slot_runtime(
-        open_session(&db_reenable, &[]),
-        pub_reenable.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
+    let mut disabled2 = open_slot(&db_reenable, &key, pub_reenable.clone(), &wall);
     tokio::select! {
         biased;
         res = disabled2.run_due_maintenance() => panic!("expected hang during withdrawal, got {res:?}"),
@@ -2890,17 +2375,8 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
 
     pub_reenable.hang.store(false, Ordering::Release);
     wall.set(now + 105);
-    let mut reenabled = slot_runtime(
-        open_session(&db_reenable, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-        pub_reenable.clone(),
-        &wall,
-        0,
-        &[KEY_ENDPOINT],
-    );
-    let pending_at = reenabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap()
+    let mut reenabled = open_secondary_slot(&db_reenable, &key, pub_reenable.clone(), &wall);
+    let pending_at = slot_lifecycle_for(&reenabled, PQ_ID)
         .slot_withdrawal_pending_at
         .expect("interrupted withdrawal must leave pending floor when re-enabling");
     assert!(
@@ -2909,10 +2385,7 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
             .unwrap()
     );
     reenabled.run_due_maintenance().await.unwrap();
-    let pq_reenabled = reenabled
-        .key_package_maintenance_status_for(PQ_ID)
-        .unwrap()
-        .unwrap();
+    let pq_reenabled = slot_lifecycle_for(&reenabled, PQ_ID);
     assert!(pq_reenabled.authored_event_created_at.unwrap() > pending_at);
     assert!(pq_reenabled.slot_withdrawn_at.is_none());
     assert!(pq_reenabled.slot_withdrawal_pending_at.is_none());
@@ -2920,10 +2393,6 @@ async fn interrupted_disabled_secondary_withdrawal_retries_on_restart_and_forces
 
 #[tokio::test]
 async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_reenable() {
-    use cgka_traits::DEFAULT_CIPHERSUITE_ID;
-
-    const PQ_ID: u16 = 0x0020;
-
     #[derive(Clone, Copy)]
     enum FailureMode {
         Accept,
@@ -2998,14 +2467,6 @@ async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_r
     let now = unix_now();
     let wall = Arc::new(TestWallClock::new(now));
 
-    let open_session = |db: &std::path::Path, suites: &[u16]| {
-        let mut cfg = mock_session_config(db, &key, b"alice", Arc::new(MockSealer));
-        if !suites.is_empty() {
-            cfg = cfg.supported_ciphersuites(suites.iter().copied());
-        }
-        AccountDeviceSession::open(cfg).unwrap()
-    };
-
     for (label, mode) in [
         ("empty_receipt", FailureMode::EmptyReceipt),
         ("exposed_error", FailureMode::ExposedError),
@@ -3013,36 +2474,21 @@ async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_r
         wall.set(now);
         let db = dir.path().join(format!("{label}.sqlite"));
         let publisher = AmbiguousWithdrawalPublisher::new(FailureMode::Accept);
-        let mut enabled = slot_runtime(
-            open_session(&db, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-            publisher.clone(),
-            &wall,
-            0,
-            &[KEY_ENDPOINT],
-        );
+        let mut enabled = open_secondary_slot(&db, &key, publisher.clone(), &wall);
         enabled.run_due_maintenance().await.unwrap();
         assert_eq!(publisher.inner.publications().len(), 2, "{label}");
         drop(enabled);
 
         wall.set(now + 100);
         *publisher.mode.lock().unwrap() = mode;
-        let mut disabled = slot_runtime(
-            open_session(&db, &[]),
-            publisher.clone(),
-            &wall,
-            0,
-            &[KEY_ENDPOINT],
-        );
+        let mut disabled = open_slot(&db, &key, publisher.clone(), &wall);
         disabled.run_due_maintenance().await.unwrap();
         let withdrawals = publisher.withdrawals.lock().unwrap().clone();
         assert_eq!(withdrawals.len(), 1, "{label}");
         let withdrawal_created_at = withdrawals[0].created_at;
         assert_eq!(withdrawal_created_at, Timestamp(now + 100), "{label}");
 
-        let status_after_failure = disabled
-            .key_package_maintenance_status_for(PQ_ID)
-            .unwrap()
-            .unwrap();
+        let status_after_failure = slot_lifecycle_for(&disabled, PQ_ID);
         assert!(status_after_failure.slot_withdrawn_at.is_none(), "{label}");
         assert_eq!(
             status_after_failure.slot_withdrawal_pending_at,
@@ -3056,22 +2502,13 @@ async fn ambiguous_failed_disabled_secondary_withdrawal_keeps_pending_floor_on_r
 
         wall.set(now + 105);
         *publisher.mode.lock().unwrap() = FailureMode::Accept;
-        let mut reenabled = slot_runtime(
-            open_session(&db, &[DEFAULT_CIPHERSUITE_ID, PQ_ID]),
-            publisher.clone(),
-            &wall,
-            0,
-            &[KEY_ENDPOINT],
-        );
+        let mut reenabled = open_secondary_slot(&db, &key, publisher.clone(), &wall);
         assert!(
             reenabled.key_package_network_maintenance_due().unwrap(),
             "{label}"
         );
         reenabled.run_due_maintenance().await.unwrap();
-        let pq_reenabled = reenabled
-            .key_package_maintenance_status_for(PQ_ID)
-            .unwrap()
-            .unwrap();
+        let pq_reenabled = slot_lifecycle_for(&reenabled, PQ_ID);
         assert!(
             pq_reenabled.authored_event_created_at.unwrap() > withdrawal_created_at,
             "{label}: re-enable replacement must outrank ambiguous withdrawal floor"

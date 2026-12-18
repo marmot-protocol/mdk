@@ -336,26 +336,17 @@ async fn only_a_pending_commit_is_read_back() {
     );
     adapter.answer_read_backs(inbox.clone(), TransportReadBack::Found);
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        session(dir.path().join("alice.sqlite"), &key, b"alice"),
-        adapter.clone(),
-        policy,
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
+    let mut runtime = timed_runtime(
+        recording_runtime(
+            session(dir.path().join("alice.sqlite"), &key, b"alice"),
+            adapter.clone(),
+            policy,
+        ),
         wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
+        0,
     );
     let (_, effects) = runtime
-        .create_group(CreateGroupRequest {
-            name: "read-back create".into(),
-            description: String::new(),
-            members: vec![bob_key_package],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("read-back create", vec![bob_key_package]))
         .await
         .unwrap();
     assert!(effects.pending.is_empty(), "{:?}", effects.pending);
