@@ -29,10 +29,19 @@ impl Marmot {
         EventsSubscription::new(self.runtime.subscribe_events())
     }
 
+    /// Subscribe to notification candidates.
     pub async fn subscribe_notifications(
         &self,
     ) -> Result<Arc<NotificationsSubscription>, MarmotKitError> {
         let inner = self.runtime.subscribe_notifications()?;
+        Ok(NotificationsSubscription::new(inner))
+    }
+
+    /// Subscribe to notification candidates and catch-up drain markers in order.
+    pub async fn subscribe_notification_events(
+        &self,
+    ) -> Result<Arc<NotificationsSubscription>, MarmotKitError> {
+        let inner = self.runtime.subscribe_notification_events()?;
         Ok(NotificationsSubscription::new(inner))
     }
 
