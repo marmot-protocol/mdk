@@ -1205,12 +1205,17 @@ fn fetch_remote_follow_list(home: &std::path::Path, account_id: &str, relay: &st
     let app = MarmotApp::with_relay(home, relay.to_owned());
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     runtime
-        .block_on(app.directory().fetch_current_follow_list_for_account_id(
-            account_id,
-            vec![TransportEndpoint(relay.to_owned())],
-        ))
+        .block_on(
+            app.directory()
+                .fetch_current_follow_list_event_for_account_id(
+                    account_id,
+                    vec![TransportEndpoint(relay.to_owned())],
+                ),
+        )
         .expect("fetch follow list")
         .expect("current follow list")
+        .follow_list
+        .follows
 }
 
 fn fetch_remote_relay_status(

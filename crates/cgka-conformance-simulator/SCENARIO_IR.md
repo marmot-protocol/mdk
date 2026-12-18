@@ -5,15 +5,10 @@ selectors cannot distinguish the encrypted contents; the packet bus applies
 its Welcome delivery policy to both. After authentication, recovery control
 is not MLS projection input.
 
-The simulator has two deliberately separate inputs:
-
-- `ScenarioSpec` v2 and v3 are canonical adapter-neutral JSON IRs. Both contain only a linear sequence of executable
-  atomic actions. V2 remains replayable through `schemas/scenario-ir.v2.schema.json`; v3 adds the full
-  `update_group_profile` action, expected tick-error observation and account-devices actions through
-  `schemas/scenario-ir.v3.schema.json`.
-- `ScenarioAuthoringSpec` v1 is human-oriented structure. It may be represented as JSON or YAML, but it is never passed
-  to an adapter. The repository compiler deterministically lowers it to canonical JSON first, emitting v2 unless an
-  expanded action requires v3. Its schema is `schemas/scenario-authoring.v1.schema.json`.
+The simulator consumes `ScenarioSpec` v2 and v3, which are canonical adapter-neutral JSON IRs containing a linear
+sequence of executable atomic actions. V2 remains replayable through `schemas/scenario-ir.v2.schema.json`; v3 adds
+the full `update_group_profile` action, expected tick-error observation and account-devices actions through
+`schemas/scenario-ir.v3.schema.json`.
 
 The canonical document declares accounts, devices, processes, initial groups, relays, account roles, process
 binary/policy versions, and relay implementation/policy versions in `topology`. Each action-facing client label maps to
@@ -177,18 +172,14 @@ does not establish that state because app convergence can continue after a relay
 ## Initial adapters
 
 `EngineHarnessSubject` executes the IR against the real in-process OpenMLS/SQLite/Nostr-peeler stack.
-`ReferenceModelSubject` is a separate logical state machine for the common creation, membership, policy, publication,
-delivery, and application-message surface. It never calls the production selector or canonicalization code and does not
-claim an MLS exact-state oracle. Both adapters emit the same `ScenarioReport`, observation, assertion, and failure-capsule
-schemas; capability preflight defines which scenarios each may run. A repository test executes one compiled scenario
-unchanged through both adapters and compares their shared semantic observations.
+`RetainedRelaySubject` adds deterministic per-relay durable histories, queries, cursors, and backfill.
+Adapters emit the same `ScenarioReport`, observation, assertion, and failure-capsule schemas; capability preflight
+defines which scenarios each may run.
 
 ## Compatibility contract
 
-Canonical JSON is the portable artifact stored in vectors, failure capsules, and cross-adapter campaigns. Human YAML is
-only an authoring convenience: parsing YAML must produce `ScenarioAuthoringSpec`, and the resulting canonical JSON is
-the reviewed/replayable input. Changing expansion semantics requires a new authoring version; changing canonical action
-meaning or serialization requires a new Scenario IR version.
+Canonical JSON is the portable artifact stored in vectors, failure capsules, and cross-adapter campaigns. Changing
+canonical action meaning or serialization requires a new Scenario IR version.
 
 
 ## Real app-runtime stimuli (v3)

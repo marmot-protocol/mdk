@@ -7,7 +7,6 @@ files; the rule id names the rule in failure output.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -160,7 +159,7 @@ def _property_registry(root: Path) -> list[str]:
 
 
 # The independent oracles must not share code with what they check.
-REFERENCE_FILES = ("src/reference_convergence.rs", "src/reference_subject.rs")
+REFERENCE_FILES = ("src/reference_convergence.rs",)
 PRODUCTION_PATH = re.compile(r"\b(?:cgka_engine|canonicalization|convergence|openmls_projection)::|\bcgka_engine\b|\bHarnessClient\b|\bEngine<")
 
 
@@ -315,25 +314,6 @@ def _allowed_workspace_deps(root: Path, crate_dir: str, allowed: set[str], rule:
     ]
 
 
-FROZEN_AUDIT_SCHEMAS = {
-    "audit-log-event.v1.schema.json": "055ef92c1d7384be8bb21ac6eb313aa642bdc0a5b94bf8103c89deefcce1917c",
-    "audit-log-event.v2.schema.json": "39b496b1796a351705335d07e3f034859de9873e4dae1cea27713c764fa40dde",
-    "audit-log-event.v3.schema.json": "4a89123b1b5ccf11be2e37f2d75f6b46a74b7b3176469395b318bf2ff26f762e",
-    "audit-log-event.v4.schema.json": "46575828346220ad40197e61b9a07ba389f9e35bfce58ab711561b0a3f32d6e2",
-}
-
-
-def _frozen_audit_schemas(root: Path) -> list[str]:
-    out = []
-    for name, digest in FROZEN_AUDIT_SCHEMAS.items():
-        path = root / FORENSICS / "schema" / name
-        if not path.is_file():
-            out.append(f"{FORENSICS}/schema/{name}:1: frozen audit schema removed [forensics-frozen-schema]")
-        elif hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            out.append(f"{FORENSICS}/schema/{name}:1: frozen audit schema changed; add fields to the current v5 schema instead [forensics-frozen-schema]")
-    return out
-
-
 OBSERVABILITY_PUB_MODULES = {"audit_otlp_sender", "product_analytics", "wiring"}
 
 
@@ -420,7 +400,6 @@ def check(root: Path) -> list[str]:
             "forensics-deps",
             "the audit schema stays independent of engine, app, storage, transport and simulator crates",
         ),
-        *_frozen_audit_schemas(root),
         *_observability(root),
         *_runner(root),
     ]

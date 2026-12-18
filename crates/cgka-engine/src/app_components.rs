@@ -332,11 +332,8 @@ pub(crate) fn validate_signature_public_key_for_ciphersuite(
         SignatureScheme::ECDSA_SECP256R1_SHA256 | SignatureScheme::ECDSA_SECP384R1_SHA384 => {
             vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]
         }
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         SignatureScheme::MLDSA44 => vec![0u8; 2420],
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         SignatureScheme::MLDSA65 => vec![0u8; 3309],
-        #[cfg(feature = "pq-ciphersuites-experimental")]
         SignatureScheme::MLDSA87 => vec![0u8; 4627],
         _ => {
             return Err(EngineError::Serialize(

@@ -11,15 +11,10 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 - `convergence_verification/main.rs` — `adversarial_reliability_campaigns`, `independent_reference_model`, `lifecycle_model`, `mutation_adequacy`, `policy_sweeps` (`test-policy-overrides`), `protocol_decision_gate`, `route_assurance`, `semantic_reduction`
 - `process_orchestrator.rs` — standalone process-group orchestrator (exclusive nextest group)
 - `proptest_invariants.rs` — standalone property suite (`conformance-slow`)
-- `simulator/main.rs` — remaining simulator harnesses (24 modules sharing `support/offline_catchup.rs`)
+- `simulator/main.rs` — remaining simulator harnesses (23 modules sharing `support/offline_catchup.rs`)
 - `tracing_audit.rs` — standalone std-only static tracing audit (`just tracing-audit`)
 
 ## Files
-
-- **File:** `simulator/app_history_repair_diagnostic.rs`
-  - **Owns:** Explicit saved-input prefix diagnosis through large-app action 254, aggregate drain verdicts,
-    exact saved app recovery capture with optional post-failure probes, and retained private fixtures.
-    Prefix success or successful diagnostic capture is not full-family acceptance; inspect the saved report verdict.
 
 - **File:** `simulator/app_large_group.rs`
   - **Owns:** Public 10/20/50-member bulk/staged family contracts, whole-history assertion validation,

@@ -590,17 +590,14 @@ async fn assert_a_full_page_fails_the_lookup(kind: u64) {
             .map(|account| account.account_id_hex.as_str())
             .collect::<Vec<_>>();
         assert_eq!(
-            app.directory()
-                .resolve_member_key_packages(&refs)
+            crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
                 .await
                 .unwrap()
                 .len(),
             count
         );
         fetcher.events.lock().unwrap().push(page_event(PAGE));
-        let error = app
-            .directory()
-            .resolve_member_key_packages(&refs)
+        let error = crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
             .await
             .unwrap_err();
         assert!(
@@ -658,24 +655,25 @@ async fn an_older_device_behind_many_newer_slots_still_ranks_first() {
         .lock()
         .unwrap()
         .extend(newer.into_iter().chain([oldest]));
-    let selected = app
-        .directory()
-        .resolve_member_key_packages(&[
+    let selected = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[
             accounts[0].account_id_hex.as_str(),
             accounts[1].account_id_hex.as_str(),
-        ])
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|package| {
-            let source = package.source.as_ref().unwrap();
-            (cgka_engine::key_package::key_package_metadata(&package)
-                .unwrap()
-                .credential_identity_hex
-                == account.account_id_hex)
-                .then(|| hex::encode(source.event_id.as_slice()))
-        })
-        .collect::<Vec<_>>();
+        ],
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .filter_map(|package| {
+        let source = package.source.as_ref().unwrap();
+        (cgka_engine::key_package::key_package_metadata(&package)
+            .unwrap()
+            .credential_identity_hex
+            == account.account_id_hex)
+            .then(|| hex::encode(source.event_id.as_slice()))
+    })
+    .collect::<Vec<_>>();
     assert_eq!(selected, expected);
 }
 
@@ -896,9 +894,7 @@ async fn every_device_is_resolved_from_a_single_author_read() {
             .iter()
             .map(|a| a.account_id_hex.as_str())
             .collect::<Vec<_>>();
-        let actual = app
-            .directory()
-            .resolve_member_key_packages(&refs)
+        let actual = crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
             .await
             .unwrap();
         let requests = fetcher.requests.lock().unwrap();
@@ -1100,9 +1096,7 @@ async fn per_author_refetch_preserves_slot_replacements_seen_in_batch() {
         .iter()
         .map(|a| a.account_id_hex.as_str())
         .collect::<Vec<_>>();
-    let actual = app
-        .directory()
-        .resolve_member_key_packages(&refs)
+    let actual = crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
         .await
         .unwrap();
     assert_eq!(
@@ -1239,7 +1233,8 @@ async fn incomplete_relay_lists_cannot_confirm_key_package_absence() {
         *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_NIP65_RELAY_LIST);
         *fetcher.incomplete_endpoint.lock().unwrap() = Some(relay.into());
 
-        let result = app.directory().resolve_member_key_packages(&[member]).await;
+        let result =
+            crate::tests::test_resolve_member_key_packages(&app.directory(), &[member]).await;
         assert!(
             matches!(&result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == member),
             "a list on {relay} could advertise another KeyPackage relay: {result:?}"
@@ -1608,8 +1603,9 @@ async fn lookup_reuses_answered_outbox() {
             }
             false
         });
-        let (packages, early) =
-            tokio::join!(directory.resolve_member_key_packages(&member), async {
+        let (packages, early) = tokio::join!(
+            crate::tests::test_resolve_member_key_packages(&directory, &member),
+            async {
                 tokio::time::timeout(Duration::from_secs(5), entered.notified())
                     .await
                     .unwrap();
@@ -1618,7 +1614,8 @@ async fn lookup_reuses_answered_outbox() {
                         .await;
                 release.notify_one();
                 early
-            });
+            }
+        );
         assert_eq!(packages.unwrap().len(), 1);
         assert!(
             early.is_err(),
@@ -1696,11 +1693,10 @@ async fn outbox_reads_keep_author_sets() {
         .unwrap()
         .extend([(healthy.into(), discovery), (outbox.into(), outbox_events)]);
     fetcher.leave_unanswered(stalled);
-    let packages = app
-        .directory()
-        .resolve_member_key_packages(&[first, second])
-        .await
-        .unwrap();
+    let packages =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[first, second])
+            .await
+            .unwrap();
     assert_eq!(packages.len(), 2, "both outbox inbox lists must be found");
     app.close_storage().unwrap();
 }
@@ -2234,11 +2230,12 @@ async fn a_package_the_lookup_read_and_dropped_is_not_an_unread_one() {
     // First the relays serve the package beside its deletion request, then
     // the request alone, which accounts for the row the journal now holds.
     for served in ["the package and its deletion", "the deletion alone"] {
-        let error = app
-            .directory()
-            .resolve_member_key_packages(&[bob.account_id_hex.as_str()])
-            .await
-            .unwrap_err();
+        let error = crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[bob.account_id_hex.as_str()],
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(error, DirectoryError::MissingKeyPackage { .. }),
             "relays serve {served}: {error:?}"
@@ -2419,11 +2416,12 @@ async fn a_package_evicted_to_the_journals_marker_still_blocks_a_verdict() {
         if served != "nothing" {
             fetcher.events.lock().unwrap().push(older.clone());
         }
-        let error = app
-            .directory()
-            .resolve_member_key_packages(&[bob.account_id_hex.as_str()])
-            .await
-            .unwrap_err();
+        let error = crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[bob.account_id_hex.as_str()],
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(
                 &error,
@@ -2506,11 +2504,12 @@ async fn an_evicted_address_deletion_still_settles_its_slot() {
         if served != "nothing" {
             fetcher.events.lock().unwrap().push(deleted.clone());
         }
-        let error = app
-            .directory()
-            .resolve_member_key_packages(&[bob.account_id_hex.as_str()])
-            .await
-            .unwrap_err();
+        let error = crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[bob.account_id_hex.as_str()],
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(error, DirectoryError::MissingKeyPackage { .. }),
             "relays serve {served}: {error:?}"
@@ -3577,8 +3576,7 @@ async fn a_deletion_journaled_during_the_read_bars_the_package() {
         let app = app.clone();
         let bob = bob.account_id_hex.clone();
         tokio::spawn(async move {
-            app.directory()
-                .resolve_member_key_packages(&[bob.as_str()])
+            crate::tests::test_resolve_member_key_packages(&app.directory(), &[bob.as_str()])
                 .await
                 .map(|_| ())
         })
@@ -4026,11 +4024,12 @@ async fn legacy_only_fixture() -> (
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_legacy_only_lookup_reports_obsolete_only() {
     let (_dir, app, account, _fetcher) = legacy_only_fixture().await;
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account.account_id_hex.as_str()])
-        .await
-        .unwrap_err();
+    let error = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[account.account_id_hex.as_str()],
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(&error, DirectoryError::MissingKeyPackage { account: id, reason: crate::MissingKeyPackageReason::ObsoleteOnly } if *id == account.account_id_hex),
         "unexpected invite diagnosis: {error:?}"
@@ -4059,11 +4058,12 @@ async fn incomplete_legacy_only_lookup_claims_neither_absence_nor_obsolescence()
     let (_dir, app, account, fetcher) = legacy_only_fixture().await;
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://shared.example".into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account.account_id_hex.as_str()])
-        .await
-        .unwrap_err();
+    let error = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[account.account_id_hex.as_str()],
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(&error, DirectoryError::DirectoryLookupIncomplete(id) if *id == account.account_id_hex),
         "an incomplete search stays retryable: {error:?}"
@@ -5195,21 +5195,23 @@ async fn primary_address_deletion_barrier_fences_cached_and_fetched_derived_seco
         t_old,
     );
     *fetcher.events.lock().unwrap() = vec![nip65.clone(), inbox.clone(), kp_s_old.clone()];
-    let blocked = app
-        .directory()
-        .resolve_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await;
+    let blocked = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[bob.account_id_hex.as_str()],
+    )
+    .await;
     assert!(
         matches!(blocked, Err(DirectoryError::MissingKeyPackage { .. })),
         "fenced fetch must reject stale derived secondary covered by primary barrier, got {blocked:?}"
     );
 
     *fetcher.events.lock().unwrap() = vec![nip65, inbox, kp_s_new.clone()];
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&[bob.account_id_hex.as_str()])
-        .await
-        .unwrap();
+    let resolved = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[bob.account_id_hex.as_str()],
+    )
+    .await
+    .unwrap();
     assert_eq!(resolved.len(), 1);
     assert_eq!(
         resolved[0]

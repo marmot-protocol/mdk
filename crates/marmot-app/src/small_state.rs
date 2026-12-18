@@ -228,26 +228,6 @@ pub(crate) fn encode_small_state_items(items: &[SmallStateItem]) -> String {
     format!("{UPDATE_START}{body}{UPDATE_END}")
 }
 
-/// The items [`encode_small_state_items`] wrote, read as an update's are,
-/// from content of at most `limit` bytes. Unlike an update, it may hold none.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "restoring backups (mdk#2628 4.4c) opens them; only tests do so far"
-    )
-)]
-pub(crate) fn decode_small_state_items(
-    content: &str,
-    limit: usize,
-) -> Result<Vec<SmallStateItem>, AppError> {
-    let object = small_state_object_within(content, &["v", "items"], limit)?;
-    Ok(decode_items(&object)?
-        .iter()
-        .filter_map(decode_item)
-        .collect())
-}
-
 /// One item, members in the order the wire form gives them.
 fn encode_item(item: &SmallStateItem) -> String {
     let mut encoded = format!(

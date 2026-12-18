@@ -10,7 +10,6 @@ pub const CAMPAIGN_LANE_SCHEMA_VERSION: &str = "1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CampaignLaneV1 {
-    PullRequest,
     Nightly,
     WeeklyManual,
     ReleaseHardening,
@@ -19,7 +18,6 @@ pub enum CampaignLaneV1 {
 impl CampaignLaneV1 {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::PullRequest => "pull_request",
             Self::Nightly => "nightly",
             Self::WeeklyManual => "weekly_manual",
             Self::ReleaseHardening => "release_hardening",
@@ -38,7 +36,6 @@ impl FromStr for CampaignLaneV1 {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "pull_request" | "pr" => Ok(Self::PullRequest),
             "nightly" => Ok(Self::Nightly),
             "weekly_manual" | "weekly" => Ok(Self::WeeklyManual),
             "release_hardening" | "release" => Ok(Self::ReleaseHardening),
@@ -121,7 +118,6 @@ pub struct CampaignBudgetEvaluationV1 {
 impl CampaignLaneConfigV1 {
     pub fn builtin(lane: CampaignLaneV1) -> Self {
         let json = match lane {
-            CampaignLaneV1::PullRequest => include_str!("../lanes/pull-request.v1.json"),
             CampaignLaneV1::Nightly => include_str!("../lanes/nightly.v1.json"),
             CampaignLaneV1::WeeklyManual => include_str!("../lanes/weekly-manual.v1.json"),
             CampaignLaneV1::ReleaseHardening => {

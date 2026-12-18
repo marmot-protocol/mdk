@@ -140,7 +140,6 @@ Each new chaos case should have a path to one of:
 - First app-component byte fixtures: `crates/cgka-conformance-simulator/vectors/byte-fixtures/`
 - First pending rollback scenario vector: `crates/cgka-conformance-simulator/vectors/publish-fail.v1.json`
 - Portable scenario fixtures: `crates/cgka-conformance-simulator/vectors/`
-- whitenoise-rs shim map and friction list: [`whitenoise-integration-map.md`](./whitenoise-integration-map.md)
 
 ## Next Useful Work
 

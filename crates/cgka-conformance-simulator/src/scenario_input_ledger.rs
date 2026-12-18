@@ -480,16 +480,8 @@ fn invalidation_reason(reason: AppMessageInvalidationReason) -> &'static str {
 }
 
 fn stale_reason(reason: &StaleReason) -> &'static str {
-    #[expect(
-        deprecated,
-        reason = "the exhaustive match still names deprecated `StaleReason` variants"
-    )]
     match reason {
-        StaleReason::AlreadySeen => "already_seen",
         StaleReason::AlreadyAtEpoch { .. } => "already_at_epoch",
-        StaleReason::NotForThisClient => "not_for_this_client",
-        StaleReason::UnknownGroup => "unknown_group",
-        StaleReason::OwnEcho => "own_echo",
         StaleReason::PreMembership => "pre_membership",
         StaleReason::PredatesLocalCopy => "predates_local_copy",
         StaleReason::BeyondAnchor => "beyond_anchor",
@@ -497,8 +489,6 @@ fn stale_reason(reason: &StaleReason) -> &'static str {
         StaleReason::BeyondAppRetention => "beyond_app_retention",
         StaleReason::LosingBranch => "losing_branch",
         StaleReason::InvalidAgainstCanonicalState => "invalid_against_canonical_state",
-        StaleReason::SelfEvicted => "self_evicted",
-        StaleReason::Quarantined => "quarantined",
     }
 }
 

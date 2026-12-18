@@ -3408,8 +3408,7 @@ fn strict_cutover_replay_rejects_standalone_legacy_add_proposal_with_direct_pari
 
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
-    let recorder =
-        marmot_forensics::JsonlRecorder::open(&audit_path, "bob-standalone-parity".into()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "bob-standalone-parity");
     let mut bob = EngineBuilder::new(bob_storage.clone())
         .identity(pad32(b"strict-standalone-bob"))
         .account_identity_proof_signer(proof_signer(b"strict-standalone-bob"))
@@ -3483,16 +3482,18 @@ fn strict_cutover_replay_rejects_standalone_legacy_add_proposal_with_direct_pari
     assert_eq!(bob.members(&group_id).unwrap().len(), 2);
 
     drop(bob);
-    let audit_events: Vec<marmot_forensics::AuditEvent> = std::fs::read_to_string(&audit_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let expected_proposal_ref = marmot_forensics::v5::EngineMessageRef::from_message_id(
+        &hex::decode(&proposal_hex).unwrap(),
+    )
+    .unwrap()
+    .as_str()
+    .to_owned();
+    let audit_events = crate::support::read_operational_audit_rows(&audit_path);
     assert!(
         audit_events.iter().any(|event| matches!(
             &event.kind,
             marmot_forensics::AuditEventKind::Rejection { msg_id, reason }
-                if msg_id == &proposal_hex && reason == "unsupported_proposal"
+                if msg_id == &expected_proposal_ref && reason == "unsupported_proposal"
         )),
         "expected audit Rejection(unsupported_proposal) for standalone Add replay: {audit_events:?}"
     );
@@ -3589,8 +3590,7 @@ fn strict_cutover_rejected_legacy_add_proposal_does_not_poison_valid_sibling_com
 
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
-    let recorder =
-        marmot_forensics::JsonlRecorder::open(&audit_path, "bob-sibling-cutover".into()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "bob-sibling-cutover");
     let mut bob = EngineBuilder::new(bob_storage.clone())
         .identity(pad32(b"strict-sibling-bob"))
         .account_identity_proof_signer(proof_signer(b"strict-sibling-bob"))
@@ -3703,16 +3703,18 @@ fn strict_cutover_rejected_legacy_add_proposal_does_not_poison_valid_sibling_com
     );
 
     drop(bob);
-    let audit_events: Vec<marmot_forensics::AuditEvent> = std::fs::read_to_string(&audit_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let expected_add_proposal_ref = marmot_forensics::v5::EngineMessageRef::from_message_id(
+        &hex::decode(&add_proposal_hex).unwrap(),
+    )
+    .unwrap()
+    .as_str()
+    .to_owned();
+    let audit_events = crate::support::read_operational_audit_rows(&audit_path);
     assert!(
         audit_events.iter().any(|event| matches!(
             &event.kind,
             marmot_forensics::AuditEventKind::Rejection { msg_id, reason }
-                if msg_id == &add_proposal_hex && reason == "unsupported_proposal"
+                if msg_id == &expected_add_proposal_ref && reason == "unsupported_proposal"
         )),
         "expected audit Rejection(unsupported_proposal) for sibling convergence: {audit_events:?}"
     );
@@ -4001,8 +4003,7 @@ fn reopened_removed_copy_audits_its_own_reason_and_is_not_a_live_member() {
 
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
-    let recorder =
-        marmot_forensics::JsonlRecorder::open(&audit_path, "bob-removed-copy".into()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "bob-removed-copy");
     let mut reopened = EngineBuilder::new(bob_storage.clone())
         .legacy_compatibility_profile()
         .identity(pad32(b"bob"))
@@ -4037,16 +4038,12 @@ fn reopened_removed_copy_audits_its_own_reason_and_is_not_a_live_member() {
 
     // The recorder flushes on drop.
     drop(reopened);
-    let events: Vec<marmot_forensics::AuditEvent> = std::fs::read_to_string(&audit_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = crate::support::read_operational_audit_rows(&audit_path);
     let hydration_reasons = |group_id: &GroupId| -> Vec<String> {
-        let group_ref = hex::encode(group_id.as_slice());
+        let group_ref = crate::support::v5_group_ref(group_id);
         events
             .iter()
-            .filter(|event| event.group_ref.as_deref() == Some(group_ref.as_str()))
+            .filter(|event| event.group_ref.as_ref() == Some(&group_ref))
             .filter_map(|event| match &event.kind {
                 marmot_forensics::AuditEventKind::EpochStateChanged { reason, .. } => {
                     Some(reason.clone())

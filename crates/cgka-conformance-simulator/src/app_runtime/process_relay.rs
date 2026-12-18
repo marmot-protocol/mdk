@@ -1,4 +1,4 @@
-//! Relay ownership and control use the same retained-relay semantics in either layout.
+//! Process-backed relay ownership and control using retained-relay semantics.
 use super::process_io::{ProcessClient, WireError};
 use crate::relay_control::{RelayActionEvents, RelayActionExpectation, RelayControl};
 use crate::{ScenarioMessageSelectorV2, SubjectError};
@@ -15,82 +15,49 @@ pub(crate) struct RelayProcess {
     _root: TempDir,
 }
 #[derive(Clone)]
-pub(crate) enum RelayBackend {
-    Local(RelayControl),
-    Remote(Arc<RelayProcess>),
-}
-pub(crate) enum ProxyBackend {
-    Local(crate::relay_fault_proxy::RelayFaultProxy),
-    Remote(Arc<RelayProcess>),
-}
+pub(crate) struct RelayBackend(Arc<RelayProcess>);
+
+pub(crate) struct ProxyBackend(Arc<RelayProcess>);
+
 impl RelayBackend {
-    pub async fn start(
-        process: bool,
-    ) -> Result<(Self, ProxyBackend, Option<LocalRelay>, String), SubjectError> {
-        if process {
-            let root = tempfile::Builder::new()
-                .prefix("marmot-app-relay-")
-                .tempdir()
-                .map_err(super::environment_error)?;
-            fs_private::create_dir_all_private(root.path()).map_err(super::environment_error)?;
-            let client = ProcessClient::spawn("relay", root.path()).map_err(|e| e.subject())?;
-            let url: String = client
-                .call_async("initialize", json!({}))
-                .await
-                .map_err(|e| e.subject())?;
-            let process = Arc::new(RelayProcess {
-                client,
-                publications: std::sync::Mutex::new(None),
-                _root: root,
-            });
-            Ok((
-                Self::Remote(process.clone()),
-                ProxyBackend::Remote(process),
-                None,
-                url,
-            ))
-        } else {
-            let control = RelayControl::new();
-            let relay = control.relay_builder().build();
-            relay.run().await.map_err(super::environment_error)?;
-            let url = relay.url().await.to_string();
-            let upstream = url
-                .strip_prefix("ws://")
-                .ok_or_else(|| super::environment_error("local relay must use ws"))?
-                .trim_end_matches('/')
-                .parse()
-                .map_err(super::environment_error)?;
-            let proxy = crate::relay_fault_proxy::RelayFaultProxy::start(upstream)
-                .await
-                .map_err(super::environment_error)?;
-            let url = proxy.url();
-            Ok((
-                Self::Local(control),
-                ProxyBackend::Local(proxy),
-                Some(relay),
-                url,
-            ))
-        }
+    pub async fn start() -> Result<(Self, ProxyBackend, String), SubjectError> {
+        let root = tempfile::Builder::new()
+            .prefix("marmot-app-relay-")
+            .tempdir()
+            .map_err(super::environment_error)?;
+        fs_private::create_dir_all_private(root.path()).map_err(super::environment_error)?;
+        let client = ProcessClient::spawn("relay", root.path()).map_err(|e| e.subject())?;
+        let url: String = client
+            .call_async("initialize", json!({}))
+            .await
+            .map_err(|e| e.subject())?;
+        let process = Arc::new(RelayProcess {
+            client,
+            publications: std::sync::Mutex::new(None),
+            _root: root,
+        });
+        Ok((Self(process.clone()), ProxyBackend(process), url))
     }
     pub async fn shutdown(&self) -> Result<(), SubjectError> {
-        if let Self::Remote(p) = self {
-            if p.publications.lock().expect("relay cache lock").is_some() {
-                return Ok(());
-            }
-            let publications = self.diagnostic_publications().await;
-            let close = p.client.call_async::<()>("close", json!([])).await;
-            let exit = p.client.reap();
-            *p.publications.lock().expect("relay cache lock") = Some(publications?);
-            close.map_err(|e| e.subject())?;
-            exit.map_err(|e| e.subject())?;
+        if self
+            .0
+            .publications
+            .lock()
+            .expect("relay cache lock")
+            .is_some()
+        {
+            return Ok(());
         }
+        let publications = self.diagnostic_publications().await;
+        let close = self.0.client.call_async::<()>("close", json!([])).await;
+        let exit = self.0.client.reap();
+        *self.0.publications.lock().expect("relay cache lock") = Some(publications?);
+        close.map_err(|e| e.subject())?;
+        exit.map_err(|e| e.subject())?;
         Ok(())
     }
     pub fn pid(&self) -> Option<u32> {
-        match self {
-            Self::Remote(p) => Some(p.client.pid()),
-            Self::Local(_) => None,
-        }
+        Some(self.0.client.pid())
     }
     /// Every endpoint of the relay process; both proxy the same retained store.
     pub async fn relay_urls(&self) -> Result<Vec<String>, SubjectError> {
@@ -112,90 +79,49 @@ impl RelayBackend {
         method: &str,
         args: Value,
     ) -> Result<T, SubjectError> {
-        match self {
-            Self::Remote(p) => p
-                .client
-                .call_async(method, args)
-                .await
-                .map_err(|e| e.subject()),
-            Self::Local(_) => Err(SubjectError::classified(
-                crate::SubjectFailureCategory::ExpectedRefusal,
-                "relay_topology_unsupported",
-                "relay endpoints, traffic and publication ids need the relay process",
-            )),
-        }
+        self.0
+            .client
+            .call_async(method, args)
+            .await
+            .map_err(|e| e.subject())
     }
     pub async fn publication_cursor(&self) -> Result<usize, SubjectError> {
-        match self {
-            Self::Local(c) => Ok(c.publication_cursor().await),
-            Self::Remote(p) => p
-                .client
-                .call_async("cursor", json!([]))
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.remote("cursor", json!([])).await
     }
     pub async fn diagnostic_publications(
         &self,
     ) -> Result<Vec<nostr::prelude::Event>, SubjectError> {
-        if let Self::Remote(p) = self
-            && let Some(events) = p.publications.lock().expect("relay cache lock").as_ref()
+        if let Some(events) = self
+            .0
+            .publications
+            .lock()
+            .expect("relay cache lock")
+            .as_ref()
         {
             return Ok(events.clone());
         }
-        match self {
-            Self::Local(c) => Ok(c.diagnostic_publications().await),
-            Self::Remote(p) => p
-                .client
-                .call_async("publications", json!([]))
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.remote("publications", json!([])).await
     }
     async fn wait(
         &self,
         mode: &str,
-        events: &mut RelayActionEvents,
         action: &str,
         before: usize,
         e: RelayActionExpectation<'_>,
     ) -> Result<usize, SubjectError> {
-        match self {
-            Self::Local(c) => match mode {
-                "exact" => {
-                    c.wait_for_exact_action_events(events, action, before, e)
-                        .await
-                        .map_err(super::relay_control_error)?;
-                    Ok(0)
-                }
-                "at_least" => c
-                    .wait_for_at_least_action_events(events, action, before, e)
-                    .await
-                    .map_err(super::relay_control_error),
-                _ => {
-                    c.wait_for_action_events(events, action, before, e)
-                        .await
-                        .map_err(super::relay_control_error)?;
-                    Ok(0)
-                }
-            },
-            Self::Remote(p) => p
-                .client
-                .call_async(
-                    "wait",
-                    json!([
-                        mode,
-                        action,
-                        before,
-                        e.include_welcomes,
-                        e.expected_publications,
-                        e.expected_event_ids,
-                        e.timeout.as_millis() as u64
-                    ]),
-                )
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.remote(
+            "wait",
+            json!([
+                mode,
+                action,
+                before,
+                e.include_welcomes,
+                e.expected_publications,
+                e.expected_event_ids,
+                e.timeout.as_millis() as u64
+            ]),
+        )
+        .await
     }
     /// Admitted action-addressable event ids since `before`; never waits.
     pub async fn action_publication_ids(
@@ -203,106 +129,62 @@ impl RelayBackend {
         before: usize,
         include_welcomes: bool,
     ) -> Result<Vec<String>, SubjectError> {
-        match self {
-            Self::Local(c) => c
-                .action_publication_ids(before, include_welcomes)
-                .await
-                .map_err(super::relay_control_error),
-            Self::Remote(p) => p
-                .client
-                .call_async("action_publication_ids", json!([before, include_welcomes]))
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.remote("action_publication_ids", json!([before, include_welcomes]))
+            .await
     }
     pub async fn record_action_publication_ids(
         &self,
-        events: &mut RelayActionEvents,
         action: &str,
         before: usize,
         include_welcomes: bool,
         event_ids: &BTreeSet<String>,
     ) -> Result<usize, SubjectError> {
-        match self {
-            Self::Local(c) => c
-                .record_action_publication_ids(events, action, before, include_welcomes, event_ids)
-                .await
-                .map_err(super::relay_control_error),
-            Self::Remote(p) => p
-                .client
-                .call_async(
-                    "record_action_publication_ids",
-                    json!([action, before, include_welcomes, event_ids]),
-                )
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.remote(
+            "record_action_publication_ids",
+            json!([action, before, include_welcomes, event_ids]),
+        )
+        .await
     }
     pub async fn wait_for_action_events(
         &self,
-        events: &mut RelayActionEvents,
         action: &str,
         before: usize,
         e: RelayActionExpectation<'_>,
     ) -> Result<(), SubjectError> {
-        self.wait("count", events, action, before, e)
-            .await
-            .map(|_| ())
+        self.wait("count", action, before, e).await.map(|_| ())
     }
     pub async fn wait_for_exact_action_events(
         &self,
-        events: &mut RelayActionEvents,
         action: &str,
         before: usize,
         e: RelayActionExpectation<'_>,
     ) -> Result<(), SubjectError> {
-        self.wait("exact", events, action, before, e)
-            .await
-            .map(|_| ())
+        self.wait("exact", action, before, e).await.map(|_| ())
     }
     pub async fn wait_for_at_least_action_events(
         &self,
-        events: &mut RelayActionEvents,
         action: &str,
         before: usize,
         e: RelayActionExpectation<'_>,
     ) -> Result<usize, SubjectError> {
-        self.wait("at_least", events, action, before, e).await
+        self.wait("at_least", action, before, e).await
     }
     pub async fn set_action_event_visibility(
         &self,
-        events: &RelayActionEvents,
         selector: &ScenarioMessageSelectorV2,
         visible: bool,
     ) -> Result<(), SubjectError> {
-        match self {
-            Self::Local(c) => c
-                .set_action_event_visibility(events, selector, visible)
-                .await
-                .map_err(super::relay_control_error),
-            Self::Remote(p) => p
-                .client
-                .call_async("visibility", json!([selector, visible]))
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.remote("visibility", json!([selector, visible])).await
     }
 }
 impl ProxyBackend {
     /// Withhold history requests from one endpoint's relay, or forward them.
     pub async fn stall_history(&self, endpoint: usize, stalled: bool) -> Result<(), SubjectError> {
-        match self {
-            Self::Local(p) if endpoint == 0 => {
-                p.stall_history(stalled);
-                Ok(())
-            }
-            Self::Local(_) => Err(unknown_endpoint()),
-            Self::Remote(p) => p
-                .client
-                .call_async("stall_history", json!([endpoint, stalled]))
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.0
+            .client
+            .call_async("stall_history", json!([endpoint, stalled]))
+            .await
+            .map_err(|e| e.subject())
     }
     /// Serve `document` as one endpoint's NIP-11 document, or none.
     pub async fn set_information(
@@ -310,39 +192,19 @@ impl ProxyBackend {
         endpoint: usize,
         document: Option<String>,
     ) -> Result<(), SubjectError> {
-        match self {
-            Self::Local(p) if endpoint == 0 => {
-                p.set_information(document);
-                Ok(())
-            }
-            Self::Local(_) => Err(unknown_endpoint()),
-            Self::Remote(p) => p
-                .client
-                .call_async("information", json!([endpoint, document]))
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.0
+            .client
+            .call_async("information", json!([endpoint, document]))
+            .await
+            .map_err(|e| e.subject())
     }
     pub async fn interrupt(&self, duration: Duration) -> Result<(u64, u64), SubjectError> {
-        match self {
-            Self::Local(p) => p
-                .interrupt(duration)
-                .await
-                .map_err(super::environment_error),
-            Self::Remote(p) => p
-                .client
-                .call_async("interrupt", json!([duration.as_millis() as u64]))
-                .await
-                .map_err(|e| e.subject()),
-        }
+        self.0
+            .client
+            .call_async("interrupt", json!([duration.as_millis() as u64]))
+            .await
+            .map_err(|e| e.subject())
     }
-}
-fn unknown_endpoint() -> SubjectError {
-    SubjectError::classified(
-        crate::SubjectFailureCategory::ExpectedRefusal,
-        "relay_endpoint_unknown",
-        "the relay has no endpoint with that index",
-    )
 }
 pub(super) struct RelayServer {
     _relay: LocalRelay,

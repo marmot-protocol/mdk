@@ -14,7 +14,6 @@ members = [
     "crates/transport-nostr-adapter",
     "crates/transport-nostr",
     "crates/marmot-forensics",
-    "crates/marmot-markdown-ast",
     "crates/marmot-markdown",
     "crates/marmot-account",
     "crates/marmot-pairing",
@@ -166,7 +165,6 @@ transport-nostr-peeler = { path = "crates/transport-nostr-peeler" }
 transport-nostr-adapter = { path = "crates/transport-nostr-adapter" }
 transport-nostr = { path = "crates/transport-nostr" }
 marmot-forensics = { path = "crates/marmot-forensics" }
-marmot-markdown-ast = { path = "crates/marmot-markdown-ast" }
 marmot-markdown = { path = "crates/marmot-markdown" }
 marmot-account = { path = "crates/marmot-account" }
 marmot-pairing = { path = "crates/marmot-pairing" }

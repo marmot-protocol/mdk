@@ -1,6 +1,6 @@
 //! "History may be incomplete" notices: parked recovery occurrences that
 //! automatic recovery stopped retrying, and the opaque ids hosts dismiss them
-//! with. See `docs/marmot-architecture/further-context/account-recovery.md`.
+//! with.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use storage_sqlite::{

@@ -36,8 +36,7 @@ live replies may hold bounded fences; empty replies and restart gaps remain unfe
 Unresolved epoch gaps authorize paced, bounded return visits to retained group history, including relays without
 NIP-77. Their visit budget survives restart, and exhaustion remains visibly unresolved.
 Coverage, durable retention and visible/decryptable chat history are separate claims.
-See [account history recovery](../further-context/account-recovery.md) and the
-[bounded acquisition interface](nostr-bounded-acquisition-interface.md).
+See the [bounded acquisition interface](nostr-bounded-acquisition-interface.md).
 
 C6a resolves accepted kind-1009 edits in the durable timeline once, sharing effective text with reply and chat-list
 previews. Compact metadata is part of native conversation rows; accepted edit history is a separate paged query.
@@ -57,7 +56,7 @@ durable demand/attempt fencing, protected retained bytes and removal suppression
 C8-C2 adds durable source demand (migration 84), bounded background acquisition and protected-byte publication
 for accepted conversations. C8-C3 adds protected ciphertext checkpoints and validated HTTP Range resume across interruption.
 C8-D1 exposes local retained-asset metadata (up to 64 source slots) and verified byte ranges (up to 1 MiB)
-through Rust, UniFFI and C, with no network or engine prerequisite. C8-D2 adds durable cancellation/retry/removal and policy, bounded progress streams, and enables automatic acquisition with the approved limits. Frozen runtimes skip transfers; pending invitations defer attachments. See the [C8 audit and sequence](../further-context/attachment-acquisition.md).
+through Rust, UniFFI and C, with no network or engine prerequisite. C8-D2 adds durable cancellation/retry/removal and policy, bounded progress streams, and enables automatic acquisition with the approved limits. Frozen runtimes skip transfers; pending invitations defer attachments.
 
 Attachment explicit demand now atomically joins/promotes native work without resetting
 retry budgets, backoff or active deadlines; migration 100 retains tapped-file priority.
@@ -87,7 +86,6 @@ combines compact live engine authority with persisted fields on the exact sessio
 read the durable account snapshot directly, with permissions disabled until live authority arrives. Busy/startup/
 recovery workers cannot hold local history behind relay catch-up; quiet retries upgrade the same window. M5 exposes additive UniFFI/C handles with finite operation deadlines,
 cancellation, revisioned draft operations and native parity checks; publication and adoption remain C9.
-See the [live conversation implementation plan](../further-context/conversation-live-window-plan.md).
 
 The additive Rust chat-list window API owns bounded live Chats, Unread, Archived and Left windows.
 It coordinates the initial subscription/read, serializes paging and stable-anchor recovery, prepares only
@@ -324,8 +322,8 @@ This repository now has the main engine candidate:
   peeling, and NIP-59 welcome wrap/peel with injected local signer/decrypter.
 - `crates/cgka-conformance-simulator` — multi-client simulator, vectors, generated scenarios, and property tests.
 - `crates/marmot-markdown` — CommonMark and Nostr-aware display parser for app message rendering.
-- `crates/marmot-forensics` — opt-in v5 JSONL forensic audit schema and recorder traits, with the frozen v4 schema
-  kept to validate older files. Account/device display names are excluded; platform, app version and
+- `crates/marmot-forensics` — opt-in v5 JSONL forensic audit schema and recorder traits (recording is v5-only;
+  historical v4 files stay on disk only for listing, deletion, and retention expiry). Account/device display names are excluded; platform, app version and
   optional system hardware model are retained. Size-rotated segments repeat the latest source context with fresh
   sequence numbers in the same recorder session. New recording writes v5 and delivers it over OTLP; v4 files are
   never delivered. Exclusive-root app startup removes recognized legacy forensic files and segments, including failed-wipe
@@ -397,10 +395,6 @@ IP pins; relay DNS runs at the proxy. Invalid configuration and proxy failures n
   `convergence-chaos/v1` is the first convergence-focused generated family with built-in semantic expectations, 20+
   client stress cases, mixed message/commit storms, and conservative generated-failure minimization. The byte-level
   vector plan is still thin beyond the first app-component encoding fixtures.
-- **whitenoise-rs integration map** — the first integration path is likely a shim over `marmot-session` /
-  `marmot-account`, with whitenoise-rs keeping account setup, Nostr directory state, relay-list repair, and shared relay
-  plane ownership. The current friction points are tracked in
-  [`whitenoise-integration-map.md`](./whitenoise-integration-map.md).
 - **Deep same-epoch app-message reordering** — the seeded stack-chaos runner keeps generated app-message reordering
   shallow. A deeper generated reversal exposed OpenMLS `TooDistantInThePast` behavior in the message generation secret
   tree. We need an explicit policy for how much same-epoch app-message reordering the transport/session layer promises
@@ -420,7 +414,6 @@ IP pins; relay DNS runs at the proxy. Invalid configuration and proxy failures n
 - Direction: [`direction.md`](./direction.md)
 - Engine quality and vectors: [`cgka-engine-quality-and-vectors.md`](./cgka-engine-quality-and-vectors.md)
 - Nostr account transport notes: [`nostr-account-transport.md`](./nostr-account-transport.md)
-- whitenoise-rs integration map: [`whitenoise-integration-map.md`](./whitenoise-integration-map.md)
 - Canonicalization contract:
   [`../cgka-engine-canonicalization-contract.md`](../cgka-engine-canonicalization-contract.md)
 - Distributed convergence: [`../distributed-convergence.md`](../distributed-convergence.md)

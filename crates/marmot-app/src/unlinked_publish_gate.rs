@@ -20,8 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use cgka_traits::{MemberId, TransportAdapterError, TransportEndpoint, TransportEndpointFailure};
 use transport_nostr_adapter::{
-    NostrAcquisitionCancellation, NostrAcquisitionError, NostrAcquisitionRequest,
-    NostrAcquisitionResult, NostrEventPublishRequest, NostrNotificationLoss, NostrPublishBatch,
+    NostrEventPublishRequest, NostrNotificationLoss, NostrNotificationLossError, NostrPublishBatch,
     NostrPublishOutcome, NostrRelayClient, NostrSubscribeReport, NostrSubscription,
     RelayConnection,
 };
@@ -447,26 +446,22 @@ impl NostrRelayClient for UnlinkedPublishGate {
             .await
     }
 
-    async fn acquire_history(
-        &self,
-        request: NostrAcquisitionRequest,
-        cancellation: NostrAcquisitionCancellation,
-    ) -> Result<NostrAcquisitionResult, NostrAcquisitionError> {
-        self.inner.acquire_history(request, cancellation).await
-    }
-
     fn notification_loss(
         &self,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
         self.inner.notification_loss()
     }
 
     async fn notification_loss_for_account(
         &self,
         account_id: &MemberId,
-    ) -> Result<tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>, NostrAcquisitionError>
-    {
+    ) -> Result<
+        tokio::sync::watch::Receiver<Option<NostrNotificationLoss>>,
+        NostrNotificationLossError,
+    > {
         self.inner.notification_loss_for_account(account_id).await
     }
 
@@ -489,30 +484,6 @@ impl NostrRelayClient for UnlinkedPublishGate {
         subscription: NostrSubscription,
     ) -> Result<(), TransportAdapterError> {
         self.inner.unsubscribe(subscription).await
-    }
-
-    fn supports_scoped_subscriptions(&self) -> bool {
-        self.inner.supports_scoped_subscriptions()
-    }
-
-    async fn subscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        subscription_id: String,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner
-            .subscribe_scoped(subscription, subscription_id)
-            .await
-    }
-
-    async fn unsubscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        subscription_id: String,
-    ) -> Result<(), TransportAdapterError> {
-        self.inner
-            .unsubscribe_scoped(subscription, subscription_id)
-            .await
     }
 
     async fn unsubscribe_account(

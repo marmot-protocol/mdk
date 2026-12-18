@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::{
     FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests, FiniteSharedBudget,
-    KIND_MARMOT_KEY_PACKAGE, NostrAcquisitionCancellation as CancellationToken,
-    RELAY_REPLAY_PAGE_LIMIT,
+    KIND_MARMOT_KEY_PACKAGE, RELAY_REPLAY_PAGE_LIMIT,
 };
 use transport_nostr_peeler::{NostrPeelerError, NostrTransportEvent, SdkSigner};
 

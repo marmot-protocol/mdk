@@ -36,7 +36,7 @@ Account recovery, transport-cursor, subscription-refusal, recovery-runner and pe
 [`subscription_refused`](#subscription_refused-v5-only),
 [`recovery_runner_paused`](#recovery_runner_paused-v5-only),
 [Recovery runner rows](#recovery-runner-rows-v5-only) and
-[`pending_commit_changed`](#pending_commit_changed-v5-only)); a v4 recorder drops them.
+[`pending_commit_changed`](#pending_commit_changed-v5-only)); the v4 recorder has been removed.
 
 The host can configure a dedicated v5 OTLP `/v1/logs` sender in memory through
 `MarmotAppRuntime::set_audit_otlp_sender(Some(sender))`, or through the additive
@@ -109,9 +109,9 @@ MDK PR.
 
 | Surface | Current state |
 | --- | --- |
-| Local JSONL recording | Historical v4 files remain readable; new app audit sessions and runtime recorder swaps use v5 when `AuditLogSettings.enabled` is true. |
+| Local JSONL recording | App audit sessions and runtime recorder swaps write v5 when `AuditLogSettings.enabled` is true; historical v4 files stay on disk only for listing, deletion, and retention expiry. |
 | Default behavior | Off. Without an installed recorder, the engine uses `NoopRecorder` and emits no JSONL records. |
-| File shape | Append-only JSONL/NDJSON, one `AuditEvent` per line, schema version `marmot-forensics-audit/v4`; the line-level JSON Schema is [`audit-log-event.v4.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v4.schema.json). |
+| File shape | Append-only JSONL/NDJSON, one v5 `Record` per line, schema version `marmot-forensics-audit/v5`; the line-level JSON Schema is [`audit-log-event.v5.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v5.schema.json). |
 | Local file location | Historical `<account_dir>/audit-<engine_id>-v4.jsonl` files and their `-v4-seg<NNNNNN>` siblings, written by app-opened account sessions before v5 recording. New sessions write `audit-<engine_id>-v5.jsonl` instead. Exclusive-root startup deletes recognized v1/v2/v3 files and segments. |
 | Listing | App and bindings list remaining local `audit-*.jsonl` files for inspection/deletion. V4 files, any legacy files left after cleanup, and the separate key-reveal log are never sent. |
 | Audit OTLP delivery | The dedicated v5 sender is configured in memory by the host, with additive UniFFI and C APIs. Manual tracker requests and configured activity triggers use the existing runtime scheduler. |
@@ -121,7 +121,7 @@ MDK PR.
 
 | Area | Files |
 | --- | --- |
-| Schema and recorder trait | [`crates/marmot-forensics/src/audit.rs`](../../crates/marmot-forensics/src/audit.rs), [`crates/marmot-forensics/schema/audit-log-event.v4.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v4.schema.json) |
+| Schema and recorder trait | [`crates/marmot-forensics/src/audit.rs`](../../crates/marmot-forensics/src/audit.rs), [`crates/marmot-forensics/src/v5/`](../../crates/marmot-forensics/src/v5), [`crates/marmot-forensics/schema/audit-log-event.v5.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v5.schema.json) |
 | Shared recorder handle | [`crates/marmot-forensics/src/audit/shared.rs`](../../crates/marmot-forensics/src/audit/shared.rs) |
 | Recorder installation point | [`crates/marmot-session/src/session.rs`](../../crates/marmot-session/src/session.rs) wraps the configured recorder in the account-device's `SharedRecorder` and builds the engine ([`engine.rs`](../../crates/cgka-engine/src/engine.rs)) with a clone |
 | Stable audit string helpers | [`crates/cgka-engine/src/audit_helpers.rs`](../../crates/cgka-engine/src/audit_helpers.rs) |
@@ -187,8 +187,8 @@ When audit logging is enabled for an account session, `MarmotApp::open_account()
 | `engine_id` | First 16 bytes of `SHA-256("marmot-audit-engine-id/v2" + account_id + device_id_hex)`, hex encoded. | Top-level JSONL `engine_id` and the file name. |
 | File path | `<account_dir>/audit-<engine_id>-v5.jsonl` (historical v4 sessions wrote `-v4.jsonl`). | Listed and deleted by app APIs. |
 
-The generic schema helpers `default_v5_jsonl_path(dir, engine_id)` and `default_jsonl_path(dir, engine_id)` return
-`<dir>/audit-<engine_id>-v5.jsonl` and the historical `<dir>/audit-<engine_id>-v4.jsonl`.
+The generic schema helper `default_v5_jsonl_path(dir, engine_id)` returns
+`<dir>/audit-<engine_id>-v5.jsonl`.
 
 Identity properties:
 
@@ -200,11 +200,11 @@ Identity properties:
 
 ## JSONL envelope
 
-Each line serializes an `AuditEvent`:
+Historical v4 files serialized the following per-line envelope (current recording writes v5 `Record` rows validated against [`audit-log-event.v5.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v5.schema.json); see [v5 recording and delivery](#v5-recording-and-delivery)):
 
 | Top-level field | Type | Present when | Meaning |
 | --- | --- | --- | --- |
-| `schema_version` | string | Always | `marmot-forensics-audit/v4` in v4 files. New recording writes v5 rows instead (see [v5 recording and delivery](#v5-recording-and-delivery)). |
+| `schema_version` | string | Always | `marmot-forensics-audit/v4` in historical v4 files. Current recording writes `marmot-forensics-audit/v5`. |
 | `seq` | u64 | Always | Recorder-local sequence number. Starts at `0` for each `JsonlRecorder` opening and uses wrapping increment. |
 | `wall_time_ms` | u64 | Always | `SystemTime::now()` milliseconds since Unix epoch at record time. Falls back to `0` if system time is before epoch. |
 | `recorder_session_id` | string | Optional | Locally generated id for this recorder opening. Present for `JsonlRecorder` rows. |
@@ -257,8 +257,8 @@ Optional fields are omitted when `None`. Empty vectors such as `outbound_welcome
 Do not treat `seq` as globally unique. It is recorder-local and can reset after reopening. For ingest/storage tooling,
 prefer file hash plus line number, or raw line hash plus line number, for dedupe and indexing.
 
-The JSON Schema validates one `AuditEvent` object, not a whole JSONL file. JSONL/NDJSON consumers should parse each line
-independently against [`audit-log-event.v4.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v4.schema.json)
+The JSON Schema validates one v5 `Record` object, not a whole JSONL file. JSONL/NDJSON consumers should parse each line
+independently against [`audit-log-event.v5.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v5.schema.json)
 and retain the raw line for forward-compatible reprocessing.
 
 ### `context`
@@ -288,7 +288,7 @@ and retain the raw line for forward-compatible reprocessing.
 | `group` | `required_app_component_count` | Number of required app components mirrored from group state. |
 | `group` | `admin_count` | Current admin count when readable. |
 | `group` | `convergence_max_rewind_commits` | Group-specific convergence rewind policy when set, otherwise current default context. |
-| `group` | `ciphersuite` | The group's own OpenMLS ciphersuite id, read from its live state, so a reader can tell post-quantum groups apart. v5 only (a v4 recorder drops it). Absent on rows from older producers and when the suite was unreadable. |
+| `group` | `ciphersuite` | The group's own OpenMLS ciphersuite id, read from its live state, so a reader can tell post-quantum groups apart. v5 only. Absent on rows from older producers and when the suite was unreadable. |
 
 ## Event catalogue
 
@@ -308,12 +308,12 @@ owner (#2660 phase 4). The v5-only recovery kinds are written up under
 [`pending_commit_changed`](#pending_commit_changed-v5-only).
 
 The authoritative catalogue is the `AuditEventKind` enum together with
-[`audit-log-event.v4.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v4.schema.json); the
-`audit_log_event_schema_tracks_kind_catalog` test keeps those two in lockstep.
+[`audit-log-event.v5.schema.json`](../../crates/marmot-forensics/schema/audit-log-event.v5.schema.json);
+`v5_recorder_covers_every_existing_operational_kind_with_strict_typed_rows` keeps those two in lockstep.
 
 ### `recorder_started`
 
-Emitted by `JsonlRecorder::open_with_account_ref()` as the first row for each local recorder opening.
+Emitted by `JsonlRecorder::open_v5_with_account_ref()` immediately after `recording_session_started` for each local recorder opening.
 
 | Field | Meaning |
 | --- | --- |
@@ -1053,8 +1053,8 @@ Metadata notes:
 
 ### Account recovery owner rows (v5 only)
 
-The account recovery owner ([`account-recovery.md`](./further-context/account-recovery.md)) records its decisions in
-kinds that exist only in audit v5, alongside the transport-cursor row and historical EOSE repair decoding. A v4 recorder drops them, so v4 files stay valid against the frozen v4 schema.
+The account recovery owner records its decisions in
+kinds that exist only in audit v5, alongside the transport-cursor row and historical EOSE repair decoding.
 They follow the recovery evidence model agreed for v5: need and eligibility changes, attempt start, acquisition and
 processing outcomes, and the owner's reassessment. Rows are transitions at the seam that made them durable, never
 scheduler polls, and recording never blocks or fails a recovery step: an audit-only storage read that fails skips the
@@ -1773,7 +1773,7 @@ receiver did: adding even an optional field to an existing v5 kind is a consumer
 `local_member_ref` addition caused whole-upload rejection until the receiver synchronized its schema. Repin
 whitenoise-data for future v5 field/kind changes (see [Downstream: whitenoise-data](#downstream-whitenoise-data)) and
 validate representative producer JSONL against the receiver's pinned v5 schema before distributing clients.
-The v4 schema is frozen; a field it cannot express is dropped by a v4 recorder. This segmentation fix adds
+The v4 recorder and schema have been removed; this segmentation fix adds
 no fields or schema version; source metadata stays in the validated JSONL body, never upload headers or user-assigned
 account/device names. A consumer can correlate retained metadata by engine/account/recorder-session identity, but cannot
 recover startup evidence that was never uploaded or has expired.

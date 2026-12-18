@@ -2,6 +2,7 @@ use super::*;
 use crate::{DirectoryAccount, DirectoryConfig, DirectoryState};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::Duration;
+use storage_sqlite::PublicDirectoryUserRecord;
 use transport_nostr::MarmotRelayPlane;
 
 type ChangeCallback = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;

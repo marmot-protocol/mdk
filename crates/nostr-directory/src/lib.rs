@@ -55,9 +55,8 @@ pub use records::{
     CachedIdentityProjection, CurrentFollowList, DirectoryKeyPackage, FetchedFollowList,
     KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA, LocalAccountNames, MAX_CACHED_IDENTITY_PAGE_SIZE,
     MUTE_LIST_KIND, MatchQuality, MatchedField, UserDirectoryLocalAccount, UserDirectoryRecord,
-    UserDirectoryRefresh, UserDirectorySearch, UserDirectorySearchResult, UserProfileMetadata,
-    display_name_for_profile, followed_account_id, follows_from_tags, profile_content_json,
-    public_directory_user_record,
+    UserDirectoryRefresh, UserDirectorySearchResult, UserProfileMetadata, display_name_for_profile,
+    followed_account_id, follows_from_tags, profile_content_json, public_directory_user_record,
 };
 pub use reference::{
     DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
@@ -86,7 +85,7 @@ pub use ids::npub_for_account_id_lossy;
 #[cfg(any(test, feature = "test-support"))]
 pub use member_key_packages::{MEMBER_PREWARM_CACHE_TTL, MemberKeyPackagePrewarmCache};
 #[cfg(any(test, feature = "test-support"))]
-pub use methods::{USER_DIRECTORY_SEARCH_MAX_FRONTIER, cached_or_unknown_follow_list};
+pub use methods::cached_or_unknown_follow_list;
 #[cfg(any(test, feature = "test-support"))]
 pub use previews::EVENT_DELETION_QUERY_LIMIT;
 #[cfg(any(test, feature = "test-support"))]

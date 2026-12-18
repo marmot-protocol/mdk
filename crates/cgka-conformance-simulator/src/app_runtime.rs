@@ -17,7 +17,6 @@ use marmot_app::{
     AccountSetupRequest, AppError, AppGroupMlsState, AppMessageQuery, ChatListRow, MarmotApp,
     MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime, Nip46Error, ReInitAutoUpgradeTiers,
 };
-use nostr_sdk::local_relay::LocalRelay;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -44,7 +43,7 @@ use crate::node_protocol::{
     DeviceLinkSnapshotV1, LinkedDeviceV1, UnrecognizedSignInV1, canonical_account_labels,
 };
 use crate::relay_control::{
-    RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionEvents, RelayActionExpectation, RelayControlError,
+    RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionExpectation, RelayControlError,
 };
 use crate::{
     ClientEventCounts, ClientObservation, ConvergenceSubject, ScenarioAdminPolicyObservation,
@@ -873,9 +872,7 @@ impl Participant {
 }
 
 /// Public app harness: a separate process per participant and a separate real relay.
-/// The explicitly named in-process constructor is only for component/stress diagnostics.
 pub struct AppRuntimeHarness {
-    _relay: Option<LocalRelay>,
     relay_fault_proxy: ProxyBackend,
     blossom_server: Option<crate::blossom_server::LoopbackBlossomServer>,
     relay_max_event_bytes: u64,
@@ -894,11 +891,9 @@ pub struct AppRuntimeHarness {
     scenario_groups: BTreeMap<String, GroupId>,
     active_scenario_group: Option<String>,
     accepted_publications: BTreeMap<String, BTreeSet<String>>,
-    relay_action_events: RelayActionEvents,
     attributed_relay_publications: BTreeSet<String>,
     settlement_quiescence_ms: Option<u64>,
     maintenance_timing: Option<MaintenanceTiming>,
-    participant_processes: bool,
     catch_up_parallelism: usize,
 }
 
@@ -934,7 +929,6 @@ impl AppRuntimeHarness {
             clients,
             Some(1_000),
             Some(MaintenanceTiming::immediate()),
-            true,
             Topology::default(),
             true,
             HARNESS_RELAY_MAX_EVENT_BYTES,
@@ -955,7 +949,6 @@ impl AppRuntimeHarness {
             clients,
             Some(1_000),
             None,
-            true,
             Topology::default(),
             false,
             relay_max_event_bytes,
@@ -990,22 +983,6 @@ impl AppRuntimeHarness {
             clients,
             settlement_quiescence_ms,
             maintenance_timing,
-            true,
-            Topology::default(),
-            false,
-            HARNESS_RELAY_MAX_EVENT_BYTES,
-            true,
-        )
-        .await
-    }
-
-    /// Explicit resource-contention/component diagnostic; acceptance defaults to processes.
-    pub async fn new_in_process_stress(clients: &[String]) -> Result<Self, SubjectError> {
-        Self::new_with_execution(
-            clients,
-            None,
-            None,
-            false,
             Topology::default(),
             false,
             HARNESS_RELAY_MAX_EVENT_BYTES,
@@ -1030,7 +1007,6 @@ impl AppRuntimeHarness {
             clients,
             None,
             None,
-            true,
             topology,
             false,
             HARNESS_RELAY_MAX_EVENT_BYTES,
@@ -1047,7 +1023,6 @@ impl AppRuntimeHarness {
             specs,
             Some(1_000),
             None,
-            true,
             Topology::default(),
             HARNESS_RELAY_MAX_EVENT_BYTES,
             true,
@@ -1066,7 +1041,6 @@ impl AppRuntimeHarness {
             specs,
             Some(1_000),
             Some(MaintenanceTiming::immediate()),
-            true,
             Topology::default(),
             HARNESS_RELAY_MAX_EVENT_BYTES,
             true,
@@ -1075,15 +1049,10 @@ impl AppRuntimeHarness {
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor fanning out harness execution options"
-    )]
     async fn new_with_execution(
         clients: &[String],
         settlement_quiescence_ms: Option<u64>,
         maintenance_timing: Option<MaintenanceTiming>,
-        participant_processes: bool,
         topology: Topology,
         classical: bool,
         relay_max_event_bytes: u64,
@@ -1101,7 +1070,6 @@ impl AppRuntimeHarness {
             &specs,
             settlement_quiescence_ms,
             maintenance_timing,
-            participant_processes,
             topology,
             relay_max_event_bytes,
             enable_blossom,
@@ -1110,15 +1078,10 @@ impl AppRuntimeHarness {
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor fanning out multi-device harness execution options"
-    )]
     async fn new_multi_device_with_execution(
         specs: &[AppParticipantSpec],
         settlement_quiescence_ms: Option<u64>,
         maintenance_timing: Option<MaintenanceTiming>,
-        participant_processes: bool,
         topology: Topology,
         relay_max_event_bytes: u64,
         enable_blossom: bool,
@@ -1150,8 +1113,7 @@ impl AppRuntimeHarness {
             .map(|server| server.url().to_owned())
             .into_iter()
             .collect();
-        let (relay_control, relay_fault_proxy, relay, relay_url) =
-            RelayBackend::start(participant_processes).await?;
+        let (relay_control, relay_fault_proxy, relay_url) = RelayBackend::start().await?;
         let mut relay_urls = vec![relay_url.clone()];
         if topology.relay_pair {
             relay_urls = relay_control.relay_urls().await?;
@@ -1188,7 +1150,7 @@ impl AppRuntimeHarness {
                 .tempdir()
                 .map_err(environment_error)?;
             fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
-            let in_process = !participant_processes || topology.in_process.contains(&spec.label);
+            let in_process = topology.in_process.contains(&spec.label);
             let initial_suites = if spec.classical {
                 ClientSuites::Classical
             } else {
@@ -1238,7 +1200,6 @@ impl AppRuntimeHarness {
             );
         }
         Ok(Self {
-            _relay: relay,
             relay_fault_proxy,
             blossom_server,
             relay_max_event_bytes,
@@ -1252,11 +1213,9 @@ impl AppRuntimeHarness {
             scenario_groups: BTreeMap::new(),
             active_scenario_group: None,
             accepted_publications: BTreeMap::new(),
-            relay_action_events: BTreeMap::new(),
             attributed_relay_publications: BTreeSet::new(),
             settlement_quiescence_ms,
             maintenance_timing,
-            participant_processes,
             catch_up_parallelism,
         })
     }
@@ -1299,7 +1258,7 @@ impl AppRuntimeHarness {
             .tempdir()
             .map_err(environment_error)?;
         fs_private::create_dir_all_private(root.path()).map_err(environment_error)?;
-        let in_process = !self.participant_processes || self.in_process.contains(label);
+        let in_process = self.in_process.contains(label);
         let suites = if classical {
             ClientSuites::Classical
         } else {
@@ -1557,21 +1516,11 @@ impl AppRuntimeHarness {
         };
         if expected_event_ids.len() == expected_publications {
             self.relay_control
-                .wait_for_exact_action_events(
-                    &mut self.relay_action_events,
-                    action_id,
-                    before,
-                    expectation,
-                )
+                .wait_for_exact_action_events(action_id, before, expectation)
                 .await
         } else {
             self.relay_control
-                .wait_for_action_events(
-                    &mut self.relay_action_events,
-                    action_id,
-                    before,
-                    expectation,
-                )
+                .wait_for_action_events(action_id, before, expectation)
                 .await
         }
     }
@@ -1625,13 +1574,7 @@ impl AppRuntimeHarness {
                 let mut attributed = expected_ids;
                 attributed.extend(admitted_welcomes);
                 self.relay_control
-                    .record_action_publication_ids(
-                        &mut self.relay_action_events,
-                        action_id,
-                        before,
-                        true,
-                        &attributed,
-                    )
+                    .record_action_publication_ids(action_id, before, true, &attributed)
                     .await?;
                 self.attributed_relay_publications.extend(attributed);
                 return Ok(());
@@ -1684,7 +1627,7 @@ impl AppRuntimeHarness {
             ));
         }
         self.relay_control
-            .set_action_event_visibility(&self.relay_action_events, selector, visible)
+            .set_action_event_visibility(selector, visible)
             .await
     }
 
@@ -1724,7 +1667,7 @@ impl AppRuntimeHarness {
                 (label.clone(), pid)
             })
             .collect::<BTreeMap<_, _>>();
-        serde_json::json!({"schema_version":"1","execution":if self.participant_processes {"participant_processes"} else {"in_process_stress"},"coordinator_pid":std::process::id(),"relay_pid":self.relay_control.pid(),"participants":participants,"worker_threads_per_participant":if self.participant_processes {Some(4)} else {None},"catch_up_parallelism":self.catch_up_parallelism,"relay_endpoints":1 + self.extra_relay_urls.len(),"in_process_participants":self.in_process})
+        serde_json::json!({"schema_version":"1","execution":"participant_processes","coordinator_pid":std::process::id(),"relay_pid":self.relay_control.pid(),"participants":participants,"worker_threads_per_participant":Some(4),"catch_up_parallelism":self.catch_up_parallelism,"relay_endpoints":1 + self.extra_relay_urls.len(),"in_process_participants":self.in_process})
     }
 
     fn relay_urls(&self) -> Vec<String> {
@@ -2143,7 +2086,7 @@ impl AppRuntimeHarness {
             .collect();
         let settlement_quiescence_ms = self.settlement_quiescence_ms;
         let maintenance_timing = self.maintenance_timing;
-        let in_process = !self.participant_processes || self.in_process.contains(client);
+        let in_process = self.in_process.contains(client);
         let seat = Seat::new(in_process);
         let participant = self.participant_mut(client)?;
         if participant.online
@@ -2453,7 +2396,6 @@ impl AppRuntimeHarness {
         let admitted_publications = self
             .relay_control
             .wait_for_at_least_action_events(
-                &mut self.relay_action_events,
                 action_id,
                 before,
                 RelayActionExpectation {
@@ -4579,111 +4521,6 @@ mod tests {
         }
     }
 
-    /// Even a pre-publication validation error must release maintenance.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn profile_error_resumes_work() {
-        let clients = vec!["alice".to_owned()];
-        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
-            .await
-            .unwrap();
-        subject
-            .create_group(SubjectCreateGroup {
-                action_id: "create",
-                creator: "alice",
-                name: "maintenance cleanup",
-                invitees: &[],
-                required_features: &[],
-                initial_admins: &clients,
-                pending: "create",
-            })
-            .await
-            .unwrap();
-        let group = subject.active_group().unwrap();
-        subject.set_all_maintenance_paused(true).await.unwrap();
-        let participant = subject.participant("alice").unwrap();
-        let account = participant.account_id.clone();
-        let runtime = participant.runtime().unwrap();
-        assert!(
-            runtime
-                .maintenance_status(&account, &group)
-                .await
-                .unwrap()
-                .paused
-        );
-
-        // Fail after entering the command's paused region, before publishing.
-        let selected = subject.active_scenario_group.take();
-        let result = subject
-            .update_group_data(SubjectUpdateGroupData {
-                action_id: "invalid-profile",
-                client: "alice",
-                name: Some("renamed"),
-                description: None,
-                pending: "invalid-profile",
-            })
-            .await;
-        subject.active_scenario_group = selected;
-        assert_eq!(result.unwrap_err().code, "scenario_group_missing");
-        let runtime = subject.participant("alice").unwrap().runtime().unwrap();
-        let paused = runtime
-            .maintenance_status(&account, &group)
-            .await
-            .unwrap()
-            .paused;
-        subject.shutdown().await.expect("shutdown");
-        assert!(!paused, "maintenance must resume after the failed command");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn member_refusals_are_atomic() {
-        let clients = vec!["alice".to_owned(), "bob".to_owned()];
-        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
-            .await
-            .unwrap();
-        let ready = subject.participant("bob").unwrap().account_id.clone();
-        let participant = subject.participant("alice").unwrap();
-        let account = participant.account_id.clone();
-        let runtime = participant.runtime().unwrap();
-        let members = vec![
-            ready,
-            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".to_owned(),
-        ];
-        let create_category = runtime
-            .create_group(&account, "must not be created", &members, None)
-            .await
-            .map_err(app_error)
-            .err()
-            .map(|error| error.category);
-        let ParticipantApp::Local(app) = &participant.app else {
-            unreachable!("in-process fixture");
-        };
-        let after_create = app.groups(&account).unwrap();
-        let group = runtime
-            .create_group(&account, "invitation refusal", &[], None)
-            .await
-            .unwrap();
-        let before_invite = runtime.group_mls_state(&account, &group).await.unwrap();
-        let invite_category = runtime
-            .invite_members(&account, &group, &members)
-            .await
-            .map_err(app_error)
-            .err()
-            .map(|error| error.category);
-        let after_invite = runtime.group_mls_state(&account, &group).await.unwrap();
-        subject.shutdown().await.unwrap();
-
-        assert_eq!(
-            create_category,
-            Some(SubjectFailureCategory::ExpectedRefusal)
-        );
-        assert!(after_create.is_empty());
-        assert_eq!(
-            invite_category,
-            Some(SubjectFailureCategory::ExpectedRefusal)
-        );
-        assert_eq!(after_invite, before_invite);
-    }
-
     #[test]
     fn public_group_checkpoint_allows_maintenance_epochs_but_rejects_semantic_drift() {
         let members = vec!["alice".into(), "bob".into()];
@@ -4954,36 +4791,5 @@ mod tests {
                 max_event_bytes: 32_768,
             }]
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn subject_set_client_online_settles_startup_catch_up() {
-        let clients = vec!["alice".to_owned()];
-        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
-            .await
-            .unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
-
-        // Direct `set_online` and `ConvergenceSubject::restart` keep cold-reopen
-        // semantics (local readiness without waiting on startup catch-up).
-        subject.set_online("alice", false).await.unwrap();
-        subject.set_online("alice", true).await.unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
-        ConvergenceSubject::restart(&mut subject, "alice").unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
-
-        // Scenario-level `ReconnectClient` (`set_client_online(..., true)`)
-        // settles startup catch-up before returning; going offline does not.
-        ConvergenceSubject::set_client_online(&mut subject, "alice", false).unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
-        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 1);
-
-        // `ReconnectClient` on an already-online participant reopens a fresh
-        // runtime and settles that runtime's startup catch-up too.
-        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
-        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 2);
-
-        subject.shutdown().await.unwrap();
     }
 }

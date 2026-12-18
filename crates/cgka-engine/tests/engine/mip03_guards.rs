@@ -820,11 +820,11 @@ fn current_by_reference_non_admin_update_is_rejected_at_commit() {
 /// records one `Rejection` for it and stays at the parent (mdk#2647).
 #[test]
 fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
-    use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
+    use marmot_forensics::AuditEventKind;
 
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("committer-check.jsonl");
-    let recorder = JsonlRecorder::open(&audit_path, "committer-check-test".to_string()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "committer-check-test");
     let (mut alice, alice_storage) = build_current_with_storage(b"alice-committer-check");
     let (mut bob, bob_storage) = build_current_with_storage(b"bob-committer-check");
     let mut carol = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
@@ -915,10 +915,13 @@ fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
     assert_eq!(carol.epoch(&group_id).unwrap(), before_epoch);
 
     drop(carol);
-    let rejections = std::fs::read_to_string(&audit_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str::<AuditEvent>(line).unwrap())
+    let expected_commit_ref =
+        marmot_forensics::v5::EngineMessageRef::from_message_id(&hex::decode(&commit_id).unwrap())
+            .unwrap()
+            .as_str()
+            .to_owned();
+    let rejections = crate::support::read_operational_audit_rows(&audit_path)
+        .into_iter()
         .filter_map(|event| match event.kind {
             AuditEventKind::Rejection { msg_id, reason } => Some((msg_id, reason)),
             _ => None,
@@ -926,7 +929,7 @@ fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
         .collect::<Vec<_>>();
     assert_eq!(
         rejections,
-        vec![(commit_id, "authorization_failed".to_string())]
+        vec![(expected_commit_ref, "authorization_failed".to_string())]
     );
 }
 
@@ -989,11 +992,11 @@ fn standalone_update_authorization_is_profile_specific() {
 
 #[test]
 fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_signature() {
-    use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
+    use marmot_forensics::AuditEventKind;
 
     let audit_dir = tempfile::TempDir::new().unwrap();
     let audit_path = audit_dir.path().join("proposal-rejections.jsonl");
-    let recorder = JsonlRecorder::open(&audit_path, "proposal-gate-test".to_string()).unwrap();
+    let recorder = crate::support::open_test_audit_recorder(&audit_path, "proposal-gate-test");
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = EngineBuilder::new(alice_storage.clone())
         .identity(pad32(b"alice-proposal-gate"))
@@ -1076,11 +1079,7 @@ fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_sig
     assert!(alice.drain_auto_publish().is_empty());
 
     drop(alice);
-    let events: Vec<AuditEvent> = std::fs::read_to_string(&audit_path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = crate::support::read_operational_audit_rows(&audit_path);
     let rejection_classes = events
         .iter()
         .filter_map(|event| match &event.kind {

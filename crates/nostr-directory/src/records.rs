@@ -143,15 +143,6 @@ pub struct UserDirectoryRefresh {
     pub profile_count: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UserDirectorySearch {
-    pub searcher_account_id_hex: String,
-    pub query: String,
-    pub radius_start: u8,
-    pub radius_end: u8,
-    pub limit: Option<usize>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct UserDirectorySearchResult {
     /// Direct follow of the selected searcher, never inferred from radius or another account.
@@ -168,18 +159,6 @@ pub struct UserDirectorySearchResult {
     pub provider_rank: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<UserProfileMetadata>,
-}
-
-impl UserDirectorySearch {
-    pub(crate) fn validate(&self) -> Result<(), DirectoryError> {
-        if self.radius_start > self.radius_end {
-            return Err(DirectoryError::InvalidDirectorySearch(
-                "radius_start must be less than or equal to radius_end".into(),
-            ));
-        }
-        parse_account_id_hex(&self.searcher_account_id_hex)?;
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

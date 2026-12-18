@@ -5,9 +5,9 @@ updated: 2026-05-08
 tags: [marmot, architecture, protocol, interop, capability-negotiation, decoupling]
 status: principles
 related:
-  - [[marmot-architecture/target-architecture]]
-  - [[marmot-architecture/capability-negotiation]]
-  - [[marmot-architecture/custom_extensions]]
+  - [[marmot-architecture/overview/target-architecture]]
+  - [[marmot-architecture/overview/capability-negotiation]]
+  - [[marmot-architecture/overview/custom-extensions]]
 ---
 
 # Required Features — What Marmot the Protocol Defines, and What It Doesn't
@@ -63,7 +63,7 @@ implementations:
 - Every byte layout that crosses the wire, in both directions
 - Every extension type Marmot defines, its byte layout, and its versioning rules
 - Every proposal type Marmot defines (currently none; `IdentityRemove` is the first candidate — see
-  `custom_extensions.md` §7)
+  [`marmot-architecture/overview/custom-extensions.md`](./marmot-architecture/overview/custom-extensions.md))
 - Every Nostr event kind Marmot uses or defines, and its tag / content semantics
 - Every `authenticated_data` contribution Marmot makes
 
@@ -179,7 +179,7 @@ the spec.
 
 ### 4.4 Identity backend (with a caveat)
 
-Nostr is Marmot's identity backend, and per `nostr-role-in-marmot.md` this is foundational and **not intended to be
+Nostr is Marmot's identity backend, and per [`marmot-architecture/overview/nostr-role.md`](./marmot-architecture/overview/nostr-role.md) this is foundational and **not intended to be
 swappable** the way the others are. Marmot is built on Nostr identity deliberately. But the structural boundary still
 matters: the protocol package should be clear about which parts are Nostr-identity-specific (credential format,
 `kind: 450` proof pattern, NIP-44 for device-to-device encryption) vs. which parts are transport-layer Nostr use (kind
@@ -219,7 +219,7 @@ Every Marmot client must implement capability negotiation natively. Specifically
   client supports (via `LeafNode.capabilities`).
 - **Negotiate at group creation.** When a client creates a group, it must compute `RequiredCapabilities` as the
   intersection of the proposed members' advertised capabilities (or specifically: the most-capable group all members can
-  participate in, per the progressive-enhancement principle in `capability-negotiation.md`).
+  participate in, per the progressive-enhancement principle in [`marmot-architecture/overview/capability-negotiation.md`](./marmot-architecture/overview/capability-negotiation.md)).
 - **Enforce on add.** When a new member is added to an existing group, their KeyPackage must cover the group's
   `RequiredCapabilities`. If it doesn't, the add must be refused with a clear error.
 - **Respect progressive enhancement.** Never block communication on a feature being optional. If a capability isn't
@@ -256,10 +256,10 @@ depends on it.
 
 ## 6. Relationship to other architecture docs
 
-- **[[marmot-architecture/target-architecture]]** — the component-level architecture (CgkaEngine / TransportAdapter /
+- **[`marmot-architecture/overview/target-architecture.md`](./marmot-architecture/overview/target-architecture.md)** — the component-level architecture (CgkaEngine / TransportAdapter /
   TransportPeeler / application) that implements the decoupling described in §4.
-- **[[marmot-architecture/capability-negotiation]]** — the detailed design for what §5 of this doc requires.
-- **[[marmot-architecture/custom_extensions]]** — the decision framework for how to place a new custom primitive on the
+- **[`marmot-architecture/overview/capability-negotiation.md`](./marmot-architecture/overview/capability-negotiation.md)** — the overview for what §5 of this doc requires.
+- **[`marmot-architecture/overview/custom-extensions.md`](./marmot-architecture/overview/custom-extensions.md)** — the decision framework for how to place a new custom primitive on the
   protocol-or-application line, including the Safe Extensions framework that informs how new protocol-level data should
   be structured.
 

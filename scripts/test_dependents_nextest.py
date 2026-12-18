@@ -61,7 +61,7 @@ WORKSPACE = metadata(
         "wn-cli": ("crates/cli", ["marmot-app"]),
         "cgka-conformance-simulator": ("crates/cgka-conformance-simulator", ["marmot-app"]),
         "marmot-markdown": ("crates/marmot-markdown", []),
-        "marmot-markdown-ast": ("crates/marmot-markdown/ast", []),
+        "marmot-app-tests": ("crates/marmot-app/tests", []),
     }
 )
 
@@ -121,8 +121,8 @@ class DependentsNextestTests(unittest.TestCase):
         self.assertNotIn("--features", markdown)
 
     def test_a_nested_crate_change_belongs_to_the_innermost_crate(self):
-        command = nextest_command(["crates/marmot-markdown/ast/src/lib.rs"], WORKSPACE, FEATURES)
-        self.assertEqual(packages(command), ["marmot-markdown-ast"])
+        command = nextest_command(["crates/marmot-app/tests/app/main.rs"], WORKSPACE, FEATURES)
+        self.assertEqual(packages(command), ["marmot-app-tests"])
 
     def test_shared_build_inputs_select_the_whole_workspace_except_the_simulator(self):
         for shared in ("Cargo.lock", "Cargo.toml", ".cargo/config.toml", "rust-toolchain.toml", ".config/nextest.toml"):

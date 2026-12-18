@@ -878,7 +878,6 @@ pub(crate) struct ScriptedPushRelayClient {
     indexer_publish_started: tokio::sync::Notify,
     pub(crate) indexer_publish_release: tokio::sync::Notify,
     subscriptions: std::sync::Mutex<Vec<NostrSubscription>>,
-    scoped_subscriptions: std::sync::Mutex<Vec<(String, NostrSubscription)>>,
     /// What the scripted relays send the plane: each accepted REQ's reply.
     messages: Arc<transport_nostr::test_support::ScriptedRelayMessages>,
     /// Which (REQ, endpoint) the relay leaves unanswered; none by default.
@@ -2173,35 +2172,6 @@ impl NostrRelayClient for ScriptedPushRelayClient {
         }
         let attempt = self.connection_attempt.load(SeqCst);
         Some(transport_nostr_adapter::RelayConnection::new(0, attempt))
-    }
-
-    fn supports_scoped_subscriptions(&self) -> bool {
-        true
-    }
-    async fn subscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        id: String,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        self.accept_subscription(subscription.clone()).await?;
-        self.scoped_subscriptions
-            .lock()
-            .unwrap()
-            .push((id.clone(), subscription.clone()));
-        self.reply(&subscription, &id);
-        Ok(())
-    }
-    async fn unsubscribe_scoped(
-        &self,
-        subscription: NostrSubscription,
-        id: String,
-    ) -> Result<(), cgka_traits::TransportAdapterError> {
-        self.unsubscribe(subscription).await?;
-        self.scoped_subscriptions
-            .lock()
-            .unwrap()
-            .retain(|(existing, _)| existing != &id);
-        Ok(())
     }
 
     async fn subscribe(
@@ -9406,15 +9376,16 @@ async fn member_key_package_set_canonicalizes_and_deduplicates_in_input_order() 
     let carol = accounts[1].clone();
 
     let bob_npub = npub_for_account_id_lossy(&bob.account_id_hex);
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&[
+    let resolved = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[
             bob.label.as_str(),
             bob_npub.as_str(),
             carol.account_id_hex.as_str(),
-        ])
-        .await
-        .unwrap();
+        ],
+    )
+    .await
+    .unwrap();
 
     assert_eq!(resolved.len(), 2, "duplicate account ids must resolve once");
     let identities = resolved
@@ -9618,10 +9589,9 @@ async fn member_inbox_is_resolved_on_discovered_outbox() {
         ("wss://outbox.example".to_owned(), outbox_events),
     ]);
 
-    let resolution = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await;
+    let resolution =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await;
     assert!(
         resolution.is_ok(),
         "member preflight must follow the advertised outbox: {resolution:?}; requests={:?}",
@@ -9726,11 +9696,10 @@ async fn incomplete_discovery_is_not_cleared_by_an_empty_cached_outbox() {
     ]);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://directory.example".into());
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("an empty outbox cannot prove absence after discovery failed");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("an empty outbox cannot prove absence after discovery failed");
 
     assert!(
         matches!(error, DirectoryError::DirectoryLookupIncomplete(ref id) if *id == account_id),
@@ -9757,11 +9726,10 @@ async fn member_inbox_of_only_retired_relays_is_reported_distinctly() {
     }
     *fetcher.incomplete_endpoint.lock().unwrap() = Some("wss://shared.example".into());
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("a member with no usable inbox cannot be invited");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("a member with no usable inbox cannot be invited");
 
     assert!(
         matches!(error, DirectoryError::DirectoryLookupIncomplete(ref id) if *id == account_id),
@@ -9780,11 +9748,10 @@ async fn cached_retired_inbox_with_failed_refresh_remains_retryable() {
         .fail_all
         .store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("a failed refresh cannot use a retired-only cached inbox");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("a failed refresh cannot use a retired-only cached inbox");
     assert!(
         matches!(error, DirectoryError::RelayDirectory(_)),
         "{error:?}"
@@ -9793,8 +9760,7 @@ async fn cached_retired_inbox_with_failed_refresh_remains_retryable() {
     fetcher
         .fail_all
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    app.directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
         .await
         .expect("a completed refresh finds the newer usable inbox without republication");
 }
@@ -9986,11 +9952,10 @@ async fn future_dated_inbox_is_unknown_for_account_and_member_resolution() {
     assert!(
         matches!(account_error, DirectoryError::DirectoryLookupIncomplete(ref account) if account == id)
     );
-    let member_error = app
-        .directory()
-        .resolve_member_key_packages(&[id.as_str()])
-        .await
-        .unwrap_err();
+    let member_error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[id.as_str()])
+            .await
+            .unwrap_err();
     assert!(
         matches!(member_error, DirectoryError::DirectoryLookupIncomplete(ref account) if account == id)
     );
@@ -10244,11 +10209,10 @@ async fn missing_inbox_is_discovered_when_nip65_is_cached() {
     ));
     fetcher.requests.lock().unwrap().clear();
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("commit-purpose resolution must require a safe inbox route");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("commit-purpose resolution must require a safe inbox route");
 
     assert!(
         matches!(
@@ -10322,8 +10286,7 @@ async fn unsafe_cached_inbox_is_refreshed_before_member_resolution_succeeds() {
     fetcher.events.lock().unwrap().push(safe_event);
     fetcher.requests.lock().unwrap().clear();
 
-    app.directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
         .await
         .expect("a safe replacement inbox route should make the member ready");
     assert!(fetcher.requests.lock().unwrap().iter().any(|request| {
@@ -10791,9 +10754,7 @@ async fn member_key_package_resolution_refreshes_shared_directory_and_prewarm() 
     let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
     let recipient = &accounts[0];
     let members = [recipient.account_id_hex.as_str()];
-    let old = app
-        .directory()
-        .resolve_member_key_packages(&members)
+    let old = crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
         .await
         .unwrap()
         .remove(0);
@@ -10870,8 +10831,7 @@ async fn member_key_package_resolution_refreshes_shared_directory_and_prewarm() 
     }
     fetcher.requests.lock().unwrap().clear();
     assert_eq!(
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap(),
         vec![latest]
@@ -10890,8 +10850,7 @@ async fn member_key_package_resolution_fails_closed_after_cached_prewarm() {
     for relay_failure in [false, true] {
         let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
         let members = [accounts[0].account_id_hex.as_str()];
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap();
         app.directory()
@@ -10908,8 +10867,7 @@ async fn member_key_package_resolution_fails_closed_after_cached_prewarm() {
                 .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
         }
         assert!(
-            app.directory()
-                .resolve_member_key_packages(&members)
+            crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
                 .await
                 .is_err(),
             "neither a relay error nor a relay miss may authorize using the cached package"
@@ -11011,9 +10969,7 @@ async fn member_key_package_resolution_never_falls_back_to_cached_key_packages()
             "single-author fallback must also reject cached material"
         );
         let refs = members.iter().map(String::as_str).collect::<Vec<_>>();
-        let ordinary = app
-            .directory()
-            .resolve_member_key_packages(&refs)
+        let ordinary = crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
             .await
             .unwrap_err();
         assert!(
@@ -11091,9 +11047,7 @@ async fn member_key_package_set_batches_shared_relay_and_rediscovers_after_prewa
         );
     }
 
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&members)
+    let resolved = crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
         .await
         .unwrap();
     assert_eq!(resolved.len(), 8);
@@ -11142,9 +11096,11 @@ async fn commit_keeps_batch_evidence() {
     fetcher.events.lock().unwrap().push(newer);
 
     let directory = app.directory();
-    let result = directory
-        .resolve_member_key_packages(&[id, &accounts[1].account_id_hex])
-        .await;
+    let result = crate::tests::test_resolve_member_key_packages(
+        &directory,
+        &[id, &accounts[1].account_id_hex],
+    )
+    .await;
     assert!(
         matches!(
             result,
@@ -11161,7 +11117,7 @@ async fn commit_keeps_batch_evidence() {
     }));
     // The next lookup never sees the replacement. Only durable evidence can
     // stop it from accepting the replayed package.
-    let result = directory.resolve_member_key_packages(&[id]).await;
+    let result = crate::tests::test_resolve_member_key_packages(&directory, &[id]).await;
     assert!(
         matches!(result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == id)
     );
@@ -11182,24 +11138,27 @@ async fn commit_respects_inflight_delete() {
     let (entered, release) = fetcher.hold_fetches();
     let directory = app.directory();
     let members = [id, accounts[1].account_id_hex.as_str()];
-    let (result, ()) = tokio::join!(directory.resolve_member_key_packages(&members), async {
-        tokio::time::timeout(Duration::from_secs(3), entered.notified())
-            .await
-            .unwrap();
-        app.shared_storage()
-            .unwrap()
-            .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
-                account_id_hex: id.to_owned(),
-                key_package_id: String::new(),
-                event_id_hex: "ab".repeat(32),
-                deleted_event_id: Some(old.id),
-                event_created_at: old.created_at + 1,
-                observed_at: old.created_at + 1,
-                kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
-            })
-            .unwrap();
-        release.notify_one();
-    });
+    let (result, ()) = tokio::join!(
+        crate::tests::test_resolve_member_key_packages(&directory, &members),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            app.shared_storage()
+                .unwrap()
+                .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
+                    account_id_hex: id.to_owned(),
+                    key_package_id: String::new(),
+                    event_id_hex: "ab".repeat(32),
+                    deleted_event_id: Some(old.id),
+                    event_created_at: old.created_at + 1,
+                    observed_at: old.created_at + 1,
+                    kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
+                })
+                .unwrap();
+            release.notify_one();
+        }
+    );
     assert!(
         matches!(&result, Err(DirectoryError::MissingKeyPackage { account, .. }) | Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == id),
         "{result:?}"
@@ -11310,9 +11269,7 @@ async fn commit_respects_late_delete() {
         app.inner.relay_plane.clone(),
         DirectoryState::default(),
     );
-    let result = directory
-        .resolve_member_key_packages(&[first, second])
-        .await;
+    let result = crate::tests::test_resolve_member_key_packages(&directory, &[first, second]).await;
     assert!(
         matches!(&result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == second),
         "package deleted while saving the previous member was returned: {:?}",
@@ -11325,8 +11282,7 @@ async fn member_key_package_prewarm_does_not_renew_routes_after_incomplete_disco
     for incomplete in ["wss://directory.example", "wss://shared.example"] {
         let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;
         let members = [accounts[0].account_id_hex.as_str()];
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap();
         // Keep a usable durable inbox, but make its relay refresh incomplete.
@@ -11343,8 +11299,7 @@ async fn member_key_package_prewarm_does_not_renew_routes_after_incomplete_disco
             .unwrap();
         fetcher.requests.lock().unwrap().clear();
         *fetcher.incomplete_endpoint.lock().unwrap() = None;
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap();
         assert!(
@@ -11388,8 +11343,7 @@ async fn member_key_package_set_reuses_completed_discovery_when_it_is_the_outbox
     assert_eq!(requests[0].queries.len(), 2);
     key_package_read(&requests[1]);
     assert_eq!(
-        app.directory()
-            .resolve_member_key_packages(&members)
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &members)
             .await
             .unwrap()
             .len(),
@@ -11654,7 +11608,8 @@ async fn member_key_package_resolution_scaling_report() {
             .unwrap();
         fetcher.requests.lock().unwrap().clear();
         let started = Instant::now();
-        let outcome = app.directory().resolve_member_key_packages(&members).await;
+        let outcome =
+            crate::tests::test_resolve_member_key_packages(&app.directory(), &members).await;
         report.push(format!(
             "{count},warm_cache,{},{},{}",
             fetcher.requests.lock().unwrap().len(),
@@ -12309,140 +12264,6 @@ fn relay_list_discovery_builds_one_limited_query_per_required_kind() {
     assert_eq!(
         kinds,
         vec![KIND_NIP65_RELAY_LIST, KIND_MARMOT_INBOX_RELAY_LIST]
-    );
-}
-
-#[test]
-fn directory_search_bounds_frontier_from_cached_follow_lists() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let cache = app.directory_cache_for_account(&account).unwrap();
-    let follows = (0..USER_DIRECTORY_SEARCH_MAX_FRONTIER + 8)
-        .map(|idx| format!("{:064x}", idx + 1))
-        .collect::<Vec<_>>();
-
-    cache
-        .put(&UserDirectoryRecord {
-            account_id_hex: account.account_id_hex.clone(),
-            npub: npub_for_account_id_lossy(&account.account_id_hex),
-            local_account: None,
-            profile: None,
-            follows: follows.clone(),
-            follow_source_relays: Vec::new(),
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
-
-    for follow in follows {
-        cache
-            .put(&UserDirectoryRecord {
-                account_id_hex: follow.clone(),
-                npub: npub_for_account_id_lossy(&follow),
-                local_account: None,
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".into()),
-                    display_name: None,
-                    about: None,
-                    picture: None,
-                    banner: None,
-                    nip05: None,
-                    lud16: None,
-                    created_at: 0,
-                    source_relays: Vec::new(),
-                    extra: Default::default(),
-                }),
-                follows: Vec::new(),
-                follow_source_relays: Vec::new(),
-                follows_created_at: 0,
-                relay_lists: AccountRelayListStatus::empty(),
-                key_package: None,
-            })
-            .unwrap();
-    }
-
-    let results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: account.account_id_hex,
-            query: "needle".into(),
-            radius_start: 1,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-
-    assert_eq!(results.len(), USER_DIRECTORY_SEARCH_MAX_FRONTIER);
-}
-
-#[test]
-fn directory_search_uses_graph_cache_without_promoting_known_user() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = AccountHome::open(dir.path());
-    let account = home.create_account("alice").unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let cache = app.directory_cache_for_account(&account).unwrap();
-    let graph_user = format!("{:064x}", 42);
-
-    cache
-        .put(&UserDirectoryRecord {
-            account_id_hex: account.account_id_hex.clone(),
-            npub: npub_for_account_id_lossy(&account.account_id_hex),
-            local_account: None,
-            profile: None,
-            follows: vec![graph_user.clone()],
-            follow_source_relays: Vec::new(),
-            follows_created_at: 0,
-            relay_lists: AccountRelayListStatus::empty(),
-            key_package: None,
-        })
-        .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &nostr_directory::DirectorySearchGraphRecord {
-                account_id_hex: graph_user.clone(),
-                npub: npub_for_account_id_lossy(&graph_user),
-                profile: Some(UserProfileMetadata {
-                    name: Some("graph-needle".into()),
-                    display_name: None,
-                    about: None,
-                    picture: None,
-                    banner: None,
-                    nip05: None,
-                    lud16: None,
-                    created_at: 1_700_000_001,
-                    source_relays: Vec::new(),
-                    extra: Default::default(),
-                }),
-                follows: Some(Vec::new()),
-                metadata_updated_at: Some(1_700_000_001),
-                metadata_expires_at: None,
-            },
-            1_700_000_002,
-        )
-        .unwrap();
-
-    let results = app
-        .directory()
-        .search_user_directory(UserDirectorySearch {
-            searcher_account_id_hex: account.account_id_hex.clone(),
-            query: "graph-needle".into(),
-            radius_start: 1,
-            radius_end: 1,
-            limit: None,
-        })
-        .unwrap();
-
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].account_id_hex, graph_user);
-    assert!(
-        app.directory()
-            .directory_entry_for_account_id(&graph_user)
-            .unwrap()
-            .is_none()
     );
 }
 
@@ -13816,15 +13637,17 @@ fn legacy_plaintext_directory_cache_migrates_to_shared_storage_without_account_c
     let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
     app.migrate_legacy_directory_cache_once(&[]).unwrap();
 
-    let shared_entry = app
-        .shared_storage()
-        .unwrap()
-        .public_directory_user(&contact)
-        .unwrap()
-        .unwrap();
+    assert!(
+        app.shared_storage()
+            .unwrap()
+            .public_directory_user(&contact)
+            .unwrap()
+            .is_some()
+    );
     let hydrated = app
         .directory()
-        .hydrate_public_directory_record(shared_entry)
+        .directory_entry_for_account_id(&contact)
+        .unwrap()
         .unwrap();
     assert_eq!(
         hydrated.profile.and_then(|profile| profile.name),
@@ -30070,4 +29893,24 @@ pub(crate) fn published_primary_key_package<'a>(
         kp.source = Some(cgka_traits::engine::KeyPackageSource { event_id });
         kp
     })
+}
+
+pub(crate) async fn test_resolve_member_key_packages<
+    R: nostr_directory::DirectoryResources + nostr_directory::DirectoryObserver,
+>(
+    directory: &nostr_directory::Directory<R>,
+    member_refs: &[&str],
+) -> Result<Vec<cgka_traits::engine::KeyPackage>, nostr_directory::error::DirectoryError> {
+    let member_refs = member_refs
+        .iter()
+        .map(|member_ref| (*member_ref).to_owned())
+        .collect();
+    Ok(directory
+        .resolve_member_key_packages_for_purpose_for_test(
+            member_refs,
+            nostr_directory::MemberResolutionPurpose::Commit,
+            None,
+        )
+        .await?
+        .key_packages)
 }

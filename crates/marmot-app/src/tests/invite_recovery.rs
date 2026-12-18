@@ -85,9 +85,7 @@ async fn invite_recovery_supports_prewarm_and_multi_member_lookup() {
         .prewarm_group_member_key_packages(&refs)
         .await
         .unwrap();
-    let packages = app
-        .directory()
-        .resolve_member_key_packages(&refs)
+    let packages = crate::tests::test_resolve_member_key_packages(&app.directory(), &refs)
         .await
         .unwrap();
     assert_eq!(packages.len(), 2);
@@ -124,10 +122,12 @@ async fn invite_recovery_keeps_advertised_success_free_of_supplementary_reads() 
         .get_mut(OUTBOX)
         .unwrap()
         .push(published);
-    app.directory()
-        .resolve_member_key_packages(&[&accounts[0].account_id_hex])
-        .await
-        .unwrap();
+    crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[&accounts[0].account_id_hex],
+    )
+    .await
+    .unwrap();
     {
         let requests = fetcher.requests.lock().unwrap();
         assert!(
@@ -188,9 +188,11 @@ async fn invite_recovery_honors_signed_event_and_coordinate_deletions() {
             .unwrap()
             .push(deletion);
         assert!(matches!(
-            app.directory()
-                .resolve_member_key_packages(&[&account.account_id_hex])
-                .await,
+            crate::tests::test_resolve_member_key_packages(
+                &app.directory(),
+                &[&account.account_id_hex]
+            )
+            .await,
             Err(DirectoryError::MissingKeyPackage { .. })
         ));
         assert!(matches!(
@@ -225,8 +227,7 @@ async fn invite_recovery_keeps_a_newer_package_after_coordinate_deletion() {
         .get_mut(OUTBOX)
         .unwrap()
         .push(deletion);
-    app.directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[&account.account_id_hex])
         .await
         .unwrap();
 }
@@ -268,9 +269,11 @@ async fn invite_recovery_does_not_revive_a_newer_malformed_or_deleted_slot() {
                 .push(deletion);
         }
         assert!(matches!(
-            app.directory()
-                .resolve_member_key_packages(&[&account.account_id_hex])
-                .await,
+            crate::tests::test_resolve_member_key_packages(
+                &app.directory(),
+                &[&account.account_id_hex]
+            )
+            .await,
             Err(DirectoryError::InvalidKeyPackageEvent(_))
         ));
     }
@@ -282,16 +285,20 @@ async fn invite_recovery_unknown_coverage_is_retryable_and_can_recover_after_rou
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(OUTBOX.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(5);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&accounts[0].account_id_hex])
-            .await,
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&accounts[0].account_id_hex]
+        )
+        .await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
     *fetcher.incomplete_endpoint.lock().unwrap() = None;
-    app.directory()
-        .resolve_member_key_packages(&[&accounts[0].account_id_hex])
-        .await
-        .unwrap();
+    crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[&accounts[0].account_id_hex],
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -337,8 +344,7 @@ async fn invite_recovery_ignores_many_unrelated_deletions() {
         .get_mut(OUTBOX)
         .unwrap()
         .extend(deletions);
-    app.directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[&account.account_id_hex])
         .await
         .unwrap();
     assert!(
@@ -409,9 +415,11 @@ async fn invite_recovery_keeps_deletions_read_with_the_key_packages() {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let missing = if membership {
             matches!(
-                app.directory()
-                    .resolve_member_key_packages(&[&account.account_id_hex])
-                    .await,
+                crate::tests::test_resolve_member_key_packages(
+                    &app.directory(),
+                    &[&account.account_id_hex]
+                )
+                .await,
                 Err(DirectoryError::MissingKeyPackage { .. })
             )
         } else {
@@ -449,11 +457,12 @@ async fn invite_recovery_proves_every_device_found_only_in_discovery() {
         discovery.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
         discovery.extend(devices.iter().cloned());
     }
-    let packages = app
-        .directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
-        .await
-        .unwrap();
+    let packages = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[&account.account_id_hex],
+    )
+    .await
+    .unwrap();
     assert_eq!(
         packages
             .iter()
@@ -492,8 +501,7 @@ async fn invite_recovery_ignores_wrong_author_and_unsigned_deletions() {
         .get_mut(OUTBOX)
         .unwrap()
         .extend([wrong_author, unsigned]);
-    app.directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[&account.account_id_hex])
         .await
         .unwrap();
 }
@@ -520,9 +528,11 @@ async fn invite_recovery_does_not_resurrect_an_older_slot_after_revoking_its_win
         endpoints.get_mut(DISCOVERY).unwrap().push(winner);
     }
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&account.account_id_hex]
+        )
+        .await,
         Err(DirectoryError::MissingKeyPackage { .. })
     ));
 }
@@ -536,14 +546,15 @@ async fn invite_recovery_mixed_batch_preserves_first_failed_recipient() {
             event.kind != KIND_MARMOT_KEY_PACKAGE || event.pubkey == accounts[0].account_id_hex
         });
     }
-    let result = app
-        .directory()
-        .resolve_member_key_packages(&[
+    let result = crate::tests::test_resolve_member_key_packages(
+        &app.directory(),
+        &[
             &accounts[0].account_id_hex,
             &accounts[2].account_id_hex,
             &accounts[1].account_id_hex,
-        ])
-        .await;
+        ],
+    )
+    .await;
     assert!(
         matches!(result, Err(DirectoryError::MissingKeyPackage { account, reason: crate::MissingKeyPackageReason::NotFound }) if account == accounts[2].account_id_hex)
     );
@@ -569,8 +580,7 @@ async fn invite_recovery_direct_lookup_and_membership_share_bounded_waits() {
                     .await
                     .map(|_| ())
             } else {
-                app.directory()
-                    .resolve_member_key_packages(&[&target])
+                crate::tests::test_resolve_member_key_packages(&app.directory(), &[&target])
                     .await
                     .map(|_| ())
             }
@@ -599,10 +609,12 @@ async fn resolution_deadline_names_the_member_whose_lookup_did_not_finish() {
         accounts[0].account_id_hex.clone(),
     ];
     let task = tokio::spawn(async move {
-        app.directory()
-            .resolve_member_key_packages(&[&members[0], &members[1]])
-            .await
-            .map(|_| ())
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&members[0], &members[1]],
+        )
+        .await
+        .map(|_| ())
     });
     entered.notified().await;
     // Let the paused clock reach the deadline on its own, so the finished
@@ -626,9 +638,7 @@ async fn invite_recovery_cancellation_does_not_admit_an_unverified_package() {
     let copy = app.clone();
     let target = id.clone();
     let task = tokio::spawn(async move {
-        copy.directory()
-            .resolve_member_key_packages(&[&target])
-            .await
+        crate::tests::test_resolve_member_key_packages(&copy.directory(), &[&target]).await
     });
     entered.notified().await;
     task.abort();
@@ -641,8 +651,7 @@ async fn invite_recovery_cancellation_does_not_admit_an_unverified_package() {
             .is_none()
     );
     release.notify_one();
-    app.directory()
-        .resolve_member_key_packages(&[&id])
+    crate::tests::test_resolve_member_key_packages(&app.directory(), &[&id])
         .await
         .unwrap();
     assert!(
@@ -935,9 +944,11 @@ async fn invite_recovery_preserves_known_malformed_error_on_incomplete_primary_e
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(OUTBOX.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&account.account_id_hex]
+        )
+        .await,
         Err(DirectoryError::InvalidKeyPackageEvent(_))
     ));
 }
@@ -948,9 +959,11 @@ async fn invite_recovery_incomplete_supplement_cannot_authorize_a_usable_copy() 
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(DISCOVERY.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&accounts[0].account_id_hex])
-            .await,
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&accounts[0].account_id_hex]
+        )
+        .await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
 }
@@ -971,9 +984,11 @@ async fn invite_recovery_verified_deletion_rejects_despite_other_incomplete_rout
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(DISCOVERY.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(5);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&account.account_id_hex]
+        )
+        .await,
         Err(DirectoryError::MissingKeyPackage { .. })
     ));
 }
@@ -1135,9 +1150,11 @@ async fn invite_recovery_candidate_budget_does_not_accept_an_unchecked_survivor(
     app.inner_mut().config.directory_relay_urls =
         vec![DISCOVERY.into(), "wss://second-discovery.example".into()];
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&account.account_id_hex]
+        )
+        .await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
 }
@@ -1210,9 +1227,11 @@ async fn invite_recovery_requires_complete_coverage_for_an_incompatibility_verdi
             .content = "not base64".into();
     }
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        crate::tests::test_resolve_member_key_packages(
+            &app.directory(),
+            &[&account.account_id_hex]
+        )
+        .await,
         Err(DirectoryError::InvalidKeyPackageEvent(_))
     ));
 }
@@ -1311,11 +1330,12 @@ async fn assert_recovery_keeps_checked_candidate_across_clock_boundary(membershi
         let account_id = account.account_id_hex.clone();
         tokio::spawn(async move {
             if membership {
-                let packages = app
-                    .directory()
-                    .resolve_member_key_packages(&[&account_id])
-                    .await
-                    .unwrap();
+                let packages = crate::tests::test_resolve_member_key_packages(
+                    &app.directory(),
+                    &[&account_id],
+                )
+                .await
+                .unwrap();
                 hex::encode(packages[0].source.as_ref().unwrap().event_id.as_slice())
             } else {
                 app.directory()
@@ -1548,8 +1568,7 @@ async fn assert_recovery_does_not_switch_after_mls_expiry(membership: bool) {
         let account_id = account.account_id_hex.clone();
         tokio::spawn(async move {
             if membership {
-                app.directory()
-                    .resolve_member_key_packages(&[&account_id])
+                crate::tests::test_resolve_member_key_packages(&app.directory(), &[&account_id])
                     .await
                     .map(|_| ())
             } else {

@@ -5,8 +5,8 @@
 //! `FeatureRegistry` is a flat map of features to specs; a group's
 //! `RequiredCapabilities` is the union of its active features' capabilities.
 //!
-//! See `docs/marmot-architecture/further-context/capability-negotiation.md`
-//! for the full design rationale. The one-capability-per-feature rule is
+//! See `docs/marmot-architecture/overview/capability-negotiation.md`
+//! for the capability negotiation overview. The one-capability-per-feature rule is
 //! deliberate: it avoids dependency graphs and keeps `feature_status()` a
 //! flat lookup.
 

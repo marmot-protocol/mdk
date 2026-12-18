@@ -916,33 +916,6 @@ pub struct ResolvedFoundingMemberKeyPackages {
 }
 
 impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
-    /// Resolve a roster as one deterministic set.
-    ///
-    /// Account aliases are canonicalized and duplicate account ids collapse to
-    /// their first input position. Each account yields every KeyPackage the
-    /// selection rules pick, best first, from what its
-    /// relays returned. Every device is sought, not guaranteed (mdk#2628,
-    /// D12): packages a read returned are selected even when the read was
-    /// incomplete, so a device whose package no relay returned is left out,
-    /// and inviting the account again adds it. A read that yields nothing
-    /// usable still fails the lookup rather than deciding on nothing. Every package
-    /// is fetched from relays; cached packages are never a fallback if that
-    /// lookup fails. On error, the error belonging to the first unresolved
-    /// canonical member is returned even if later relay work completed earlier.
-    pub async fn resolve_member_key_packages(
-        &self,
-        member_refs: &[&str],
-    ) -> Result<Vec<KeyPackage>, DirectoryError> {
-        let member_refs = member_refs
-            .iter()
-            .map(|member_ref| (*member_ref).to_owned())
-            .collect::<Vec<_>>();
-        Ok(self
-            .resolve_member_key_packages_with_stats(member_refs)
-            .await?
-            .key_packages)
-    }
-
     /// Resolve fresh packages against the operation's admission requirements.
     /// Partial resolution keeps eligible accounts and reports recipient-local
     /// failures, including when no account is eligible. Invalid requests and
@@ -1062,18 +1035,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         )
         .await
         .map(|resolved| resolved.stats.into())
-    }
-
-    pub(crate) async fn resolve_member_key_packages_with_stats(
-        &self,
-        member_refs: Vec<String>,
-    ) -> Result<ResolvedMemberKeyPackages, DirectoryError> {
-        self.resolve_member_key_packages_for_purpose(
-            member_refs,
-            MemberResolutionPurpose::Commit,
-            None,
-        )
-        .await
     }
 
     pub(crate) async fn resolve_member_key_packages_for_purpose(

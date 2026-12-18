@@ -1,16 +1,13 @@
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 
 use clap::{Parser, Subcommand};
 use convergence_campaign_runner::{
-    CampaignAdapterV1, CampaignLaneConfigV1, CampaignLaneObservationV1, CampaignLaneV1,
-    ConvergenceEvidenceBundleV1, DistributedBackendV1, FailureClassificationV1,
-    INFRASTRUCTURE_COMMAND_TIMEOUT, assemble_release_evidence, build_execution_plan,
-    collect_lane_observation, evidence_bundle_base_dir, load_manifest,
-    materialize_release_campaign, observation_from_capsule, observe_lane_step,
-    promote_capsule_into_corpus, run_manifest, update_failure_corpus, validate_scenario_bytes,
+    CampaignLaneConfigV1, CampaignLaneObservationV1, CampaignLaneV1, ConvergenceEvidenceBundleV1,
+    DistributedBackendV1, INFRASTRUCTURE_COMMAND_TIMEOUT, assemble_release_evidence,
+    build_execution_plan, collect_lane_observation, evidence_bundle_base_dir, load_manifest,
+    materialize_release_campaign, observe_lane_step, run_manifest, validate_scenario_bytes,
     verify_manifest_inputs, write_lane_observation_private,
 };
 use tokio::process::Command;
@@ -18,7 +15,7 @@ use tokio::time::timeout;
 
 #[derive(Debug, Parser)]
 #[command(name = "cgka-distributed-campaign")]
-#[command(about = "Run versioned container or VM convergence campaigns")]
+#[command(about = "Run versioned container convergence campaigns")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -39,7 +36,7 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Check that the selected container runtime or VM driver is executable.
+    /// Check that the selected container runtime is executable.
     Doctor { manifest: PathBuf },
     /// Execute the campaign and write owner-only reports under output_dir.
     Run { manifest: PathBuf },
@@ -110,41 +107,6 @@ enum Commands {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Add an automatically written simulator capsule to the durable failure corpus.
-    IndexCapsule {
-        corpus: PathBuf,
-        capsule: PathBuf,
-        adapter: String,
-        build_id: String,
-    },
-    /// Index a process-node capsule together with its pinned canonical scenario.
-    IndexNodeCapsule {
-        corpus: PathBuf,
-        capsule: PathBuf,
-        scenario: PathBuf,
-        build_id: String,
-    },
-    /// Apply the reviewed four-way classification to a corpus entry.
-    ClassifyFailure {
-        corpus: PathBuf,
-        fingerprint: String,
-        classification: String,
-    },
-    /// Record time-to-diagnosis for a corpus entry.
-    DiagnoseFailure {
-        corpus: PathBuf,
-        fingerprint: String,
-        elapsed_seconds: u64,
-    },
-    /// Turn a stable synthetic failure capsule into a fixed vector candidate.
-    PromoteCapsule {
-        corpus: PathBuf,
-        fingerprint: String,
-        capsule: PathBuf,
-        output: PathBuf,
-        #[arg(long)]
-        generator_version: String,
-    },
 }
 
 #[tokio::main]
@@ -188,12 +150,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let manifest = load_manifest(&manifest)?;
             let scenario = verify_manifest_inputs(&manifest)?;
             validate_scenario_bytes(&manifest, &scenario)?;
-            let program = match &manifest.backend {
-                DistributedBackendV1::Container(container) => {
-                    PathBuf::from(container.runtime.executable())
-                }
-                DistributedBackendV1::VirtualMachine(vm) => vm.driver.clone(),
-            };
+            let DistributedBackendV1::Container(container) = &manifest.backend;
+            let program = PathBuf::from(container.runtime.executable());
             let mut command = Command::new(program);
             command
                 .arg("--version")
@@ -333,117 +291,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 output.display()
             );
         }
-        Commands::IndexCapsule {
-            corpus,
-            capsule,
-            adapter,
-            build_id,
-        } => {
-            let failure = cgka_conformance_simulator::read_failure_capsule(&capsule)?;
-            let observation = observation_from_capsule(
-                &failure,
-                capsule,
-                adapter.parse::<CampaignAdapterV1>()?,
-                BTreeMap::from([("indexed_build".into(), build_id)]),
-            );
-            let fingerprint = observation.fingerprint.clone();
-            update_failure_corpus(&corpus, |index| index.record(observation))?;
-            println!("indexed-failure {fingerprint}");
-        }
-        Commands::IndexNodeCapsule {
-            corpus,
-            capsule,
-            scenario,
-            build_id,
-        } => {
-            let node_capsule: cgka_conformance_simulator::node_protocol::NodeFailureCapsuleV1 =
-                serde_json::from_slice(&std::fs::read(&capsule)?)?;
-            let scenario_bytes = std::fs::read(scenario)?;
-            let scenario =
-                cgka_conformance_simulator::resolve_scenario_input_bytes(&scenario_bytes)?;
-            let scenario_digest = node_capsule_scenario_digest(&scenario).to_owned();
-            let observation = convergence_campaign_runner::observation_from_node_capsule(
-                &node_capsule,
-                capsule,
-                scenario.scenario,
-                &scenario_digest,
-                BTreeMap::from([("indexed_build".into(), build_id)]),
-            );
-            let fingerprint = observation.fingerprint.clone();
-            update_failure_corpus(&corpus, |index| index.record(observation))?;
-            println!("indexed-failure {fingerprint}");
-        }
-        Commands::ClassifyFailure {
-            corpus,
-            fingerprint,
-            classification,
-        } => {
-            let classification = classification.parse::<FailureClassificationV1>()?;
-            update_failure_corpus(&corpus, |index| {
-                index.reclassify(&fingerprint, classification)
-            })?;
-            println!("classified-failure {fingerprint}");
-        }
-        Commands::DiagnoseFailure {
-            corpus,
-            fingerprint,
-            elapsed_seconds,
-        } => {
-            update_failure_corpus(&corpus, |index| {
-                index.mark_diagnosed(&fingerprint, elapsed_seconds)
-            })?;
-            println!("diagnosed-failure {fingerprint}");
-        }
-        Commands::PromoteCapsule {
-            corpus,
-            fingerprint,
-            capsule,
-            output,
-            generator_version,
-        } => {
-            promote_capsule_into_corpus(
-                &corpus,
-                &fingerprint,
-                &capsule,
-                &output,
-                &generator_version,
-            )?;
-            println!("promoted-vector {}", output.display());
-        }
     }
     Ok(())
-}
-
-fn node_capsule_scenario_digest(
-    input: &cgka_conformance_simulator::ResolvedScenarioInputV1,
-) -> &str {
-    &input.provenance.source_sha256
-}
-
-#[cfg(test)]
-mod tests {
-    use cgka_conformance_simulator::{ScenarioSpec, ScenarioStep, resolve_scenario_input_bytes};
-    use sha2::Digest;
-
-    use super::node_capsule_scenario_digest;
-
-    #[test]
-    fn node_capsule_index_preserves_pretty_printed_raw_ir_fingerprint_identity() {
-        let scenario = ScenarioSpec {
-            name: "pretty-raw-index".into(),
-            spec_version: "2".into(),
-            clients: vec!["alice".into()],
-            topology: Default::default(),
-            steps: vec![ScenarioStep::DeliverAll],
-        };
-        let bytes = serde_json::to_vec_pretty(&scenario).unwrap();
-        let input = resolve_scenario_input_bytes(&bytes).unwrap();
-        let source_sha256 = hex::encode(sha2::Sha256::digest(&bytes));
-
-        assert_eq!(node_capsule_scenario_digest(&input), source_sha256);
-        assert_ne!(
-            node_capsule_scenario_digest(&input),
-            input.provenance.canonical_ir_sha256
-        );
-    }
 }

@@ -2,7 +2,7 @@
 //!
 //! Verifies that:
 //!   1. An engine built with a `JsonlRecorder` emits ordered, parseable
-//!      `AuditEvent` records to disk.
+//!      v5 audit records to disk.
 //!   2. The minimum set of event kinds for a single inbound ingest fire
 //!      (`IngestEntry` + `IngestOutcome`).
 //!   3. Default engine construction (no recorder) is a no-op — the audit
@@ -22,8 +22,8 @@ use cgka_traits::transport::{
 };
 use cgka_traits::types::{GroupId, MemberId, MessageId};
 use marmot_forensics::{
-    AuditEvent, AuditEventContext, AuditEventKind, AuditHumanActionContext, AuditRecord,
-    AuditTransportContext, AuditTransportWire, ForensicRecorder, JsonlRecorder, SharedRecorder,
+    AuditEventContext, AuditEventKind, AuditHumanActionContext, AuditRecord, AuditTransportContext,
+    AuditTransportWire, ForensicRecorder, JsonlRecorder, SharedRecorder,
 };
 use storage_sqlite::SqliteAccountStorage;
 
@@ -126,20 +126,14 @@ fn record_context_free_rows(engine: &Engine<SqliteAccountStorage>, audit: &Share
 }
 
 fn jsonl_audit(path: &std::path::Path, engine_id: &str) -> SharedRecorder {
-    SharedRecorder::new(Box::new(
-        JsonlRecorder::open(path, engine_id.to_string()).unwrap(),
-    ))
+    SharedRecorder::new(Box::new(support::open_test_audit_recorder(path, engine_id)))
 }
 
-fn read_events(path: &std::path::Path) -> Vec<AuditEvent> {
-    std::fs::read_to_string(path)
-        .expect("read audit log")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("parse audit event"))
-        .collect()
+fn read_events(path: &std::path::Path) -> Vec<support::OperationalAuditRow> {
+    support::read_operational_audit_rows(path)
 }
 
-fn human_action(event: &AuditEvent) -> Option<&str> {
+fn human_action(event: &support::OperationalAuditRow) -> Option<&str> {
     event
         .context
         .as_ref()
@@ -151,7 +145,7 @@ fn human_action(event: &AuditEvent) -> Option<&str> {
 /// after the operation ended carry no operation context: only the `system`
 /// human action the recorder stamps on a row that arrives without one.
 fn assert_operation_context_ends_with_operation(
-    events: &[AuditEvent],
+    events: &[support::OperationalAuditRow],
     is_entry: impl Fn(&AuditEventKind) -> bool,
     action: &str,
 ) {
@@ -208,7 +202,7 @@ fn synthetic_welcome_for(recipient: MemberId, msg_id_byte: u8) -> TransportMessa
 fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("audit.jsonl");
-    let recorder = JsonlRecorder::open(&path, "test-engine-abc".to_string()).unwrap();
+    let recorder = support::open_test_audit_recorder(&path, "test-engine-abc");
 
     let identity = valid_identity(b"self");
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
@@ -226,7 +220,7 @@ fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
     //   - IngestOutcome (Stale / NotForThisClient)
     let foreign = MemberId::new(vec![0x33; 32]);
     let msg = synthetic_welcome_for(foreign, 0xaa);
-    let expected_id = hex::encode(msg.id.as_slice());
+    let expected_id = support::v5_msg_ref(&msg.id);
     let outcome = engine.ingest(msg).expect("ingest");
     assert!(
         matches!(
@@ -241,31 +235,30 @@ fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
     // Drop the engine so the JsonlRecorder flushes on Drop.
     drop(engine);
 
-    let contents = std::fs::read_to_string(&path).expect("read audit log");
-    let events: Vec<AuditEvent> = contents
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("parse audit event"))
-        .collect();
-
+    let records = support::read_v5_audit_records(&path);
     assert!(
-        !events.is_empty(),
+        !records.is_empty(),
         "audit log should contain at least one event"
     );
-
-    // Schema + engine identity stable across every record.
-    for (i, event) in events.iter().enumerate() {
+    let expected_source = support::test_audit_source_ref("test-engine-abc");
+    for (i, record) in records.iter().enumerate() {
         assert_eq!(
-            event.schema_version,
-            marmot_forensics::AUDIT_LOG_SCHEMA_VERSION,
-            "event {i} schema mismatch"
+            record.fields().schema_version,
+            marmot_forensics::v5::SchemaVersion::V5,
+            "record {i} schema mismatch"
         );
-        assert_eq!(event.engine_id, "test-engine-abc", "event {i} engine_id");
+        assert_eq!(
+            record.fields().source_ref.as_str(),
+            expected_source,
+            "record {i} source_ref"
+        );
+        assert_eq!(
+            record.fields().seq.get(),
+            (i + 1) as u64,
+            "record {i} seq mismatch"
+        );
     }
-
-    // Monotonic seq from 0.
-    for (i, event) in events.iter().enumerate() {
-        assert_eq!(event.seq, i as u64, "event {i} seq mismatch");
-    }
+    let events = read_events(&path);
 
     // The first two events should be IngestEntry + IngestOutcome for the
     // welcome we sent in.
@@ -319,7 +312,7 @@ fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
 fn epoch_confirmed_inherits_operation_human_action() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("audit.jsonl");
-    let recorder = JsonlRecorder::open(&path, "test-engine-epoch".to_string()).unwrap();
+    let recorder = support::open_test_audit_recorder(&path, "test-engine-epoch");
 
     let identity = valid_identity(b"self");
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
@@ -360,11 +353,7 @@ fn epoch_confirmed_inherits_operation_human_action() {
     engine.confirm_published(pending).expect("confirm");
     drop(engine);
 
-    let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = read_events(&path);
 
     let epoch_confirmed = events
         .iter()
@@ -424,7 +413,7 @@ fn audit_log_records_transport_received_before_ingest_entry() {
     // for the same message.
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("audit.jsonl");
-    let recorder = JsonlRecorder::open(&path, "test-engine-wire".to_string()).unwrap();
+    let recorder = support::open_test_audit_recorder(&path, "test-engine-wire");
 
     let identity = valid_identity(b"self");
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
@@ -464,11 +453,7 @@ fn audit_log_records_transport_received_before_ingest_entry() {
         .expect("ingest");
     drop(engine);
 
-    let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
-        .expect("read audit log")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("parse audit event"))
-        .collect();
+    let events = read_events(&path);
 
     let received_idx = events
         .iter()
@@ -493,12 +478,10 @@ fn audit_log_records_transport_received_before_ingest_entry() {
             assert!(msg_id.is_some());
             assert_eq!(transport.wire_kind.as_deref(), Some("1059"));
             assert_eq!(transport.nostr_kind, Some(1059));
-            assert_eq!(
+            assert!(transport.nostr_event_id.is_some());
+            assert!(transport.gift_wrap_event_id.is_some());
+            assert_ne!(
                 transport.nostr_event_id.as_deref(),
-                Some("a".repeat(64).as_str())
-            );
-            assert_eq!(
-                transport.gift_wrap_event_id.as_deref(),
                 Some("a".repeat(64).as_str())
             );
             assert_eq!(*payload_len, 4);
@@ -625,10 +608,11 @@ fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
         (wire_b, entry_b, done_b),
         (wire_c, entry_c, done_c),
     ]) {
-        let id = hex::encode(msg.id.as_slice());
+        let id = support::v5_msg_ref(&msg.id);
+        let protected_transport = support::v5_protect_transport(transport);
         assert!(matches!(&wire.kind, AuditEventKind::TransportReceived {
             msg_id: Some(msg_id), transport: actual, ..
-        } if msg_id == &id && Some(actual) == transport.wire.as_ref()));
+        } if msg_id == &id && Some(actual) == protected_transport.wire.as_ref()));
         assert!(matches!(&entry.kind, AuditEventKind::IngestEntry { msg_id, .. } if msg_id == &id));
         let (kind, reason) = if expected == &duplicate {
             ("ignored", Some("duplicate"))
@@ -645,7 +629,7 @@ fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
         for row in [wire, entry, done] {
             let context = row.context.as_ref().unwrap();
             assert_eq!(context.operation_id.as_deref(), Some(operation_id));
-            assert_eq!(context.transport.as_ref(), Some(transport));
+            assert_eq!(context.transport.as_ref(), Some(&protected_transport));
         }
     }
     assert!(
@@ -653,7 +637,10 @@ fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
         if stale_reason.as_deref() == Some("duplicate"))
     );
     let replay_context = replay_row.context.as_ref().unwrap();
-    assert_eq!(replay_context.transport.as_ref(), Some(&replay));
+    assert_eq!(
+        replay_context.transport.as_ref(),
+        Some(&support::v5_protect_transport(&replay))
+    );
     assert!(operation_ids.insert(replay_context.operation_id.as_deref().unwrap()));
 }
 
@@ -1062,7 +1049,6 @@ fn completed_group_creation_keeps_its_context_until_it_returns() {
 /// A group's audit context names the group's own ciphersuite, so records can
 /// tell post-quantum groups apart, while the engine context keeps naming the
 /// engine's primary suite (mdk#4239). Both rows decode as strict v5 records.
-#[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn group_context_names_the_groups_own_ciphersuite() {
     use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE};

@@ -135,43 +135,6 @@ async fn set_transport_signer_arms_the_sdk_client_for_nip42_auth() {
     assert!(directory_client.relays().await.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn history_acquisition_rejects_unsafe_endpoint_before_sdk_registration() {
-    use transport_nostr_adapter::{NostrAcquisitionLimits, NostrAcquisitionScope};
-
-    let plane = MarmotRelayPlane::with_subscription_rebuild_lookback(Duration::from_secs(30));
-    let request = NostrAcquisitionRequest {
-        account_id: MemberId::new(vec![1; 32]),
-        scope: NostrAcquisitionScope::KnownEventIds(vec![[2; 32]]),
-        endpoints: vec![TransportEndpoint("ws://127.0.0.1:19474".into())],
-        limits: NostrAcquisitionLimits {
-            max_endpoints: 1,
-            max_requested_event_ids: 1,
-            max_received_items_per_endpoint: 1,
-            max_serialized_event_bytes_per_endpoint: 1024,
-            max_duration: Duration::from_secs(1),
-        },
-    };
-    assert!(matches!(
-        plane
-            .acquire_history(request, NostrAcquisitionCancellation::new())
-            .await,
-        Err(NostrAcquisitionError::InvalidRequest)
-    ));
-    assert!(
-        plane
-            .inner
-            .transport
-            .sdk_relay_client
-            .as_ref()
-            .unwrap()
-            .client()
-            .relays()
-            .await
-            .is_empty()
-    );
-}
-
 #[test]
 fn account_deliveries_lock_helpers_recover_from_poisoned_guard() {
     let deliveries = RwLock::new(HashMap::new());
@@ -193,50 +156,6 @@ fn account_deliveries_lock_helpers_recover_from_poisoned_guard() {
     );
 
     assert_eq!(account_deliveries_read(&deliveries).len(), 1);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn account_delivery_recovery_metrics_report_retry_outcomes_without_identity() {
-    let overflow = AccountDeliveryOverflowState::default();
-    let generation = overflow
-        .record_drop(ACCOUNT_DELIVERY_BUFFER, Some(1), None)
-        .unwrap();
-    overflow.consume_signal(generation);
-    let first = overflow.start_recovery(1);
-    assert!(overflow.start_marker_persistence());
-    overflow
-        .persist_marker_before_drop(Arc::new(|_, _, _, _| Ok(())))
-        .await;
-    let elapsed_ms = overflow.finish_recovery(first).unwrap();
-    overflow.record_recovery_success(elapsed_ms);
-
-    let generation = overflow
-        .record_drop(ACCOUNT_DELIVERY_BUFFER, Some(1), None)
-        .unwrap();
-    overflow.consume_signal(generation);
-    let second = overflow.start_recovery(2);
-    // A new omission during the replay invalidates this attempt.
-    assert!(
-        overflow
-            .record_drop(ACCOUNT_DELIVERY_BUFFER, Some(1), None)
-            .is_some()
-    );
-    assert!(overflow.finish_recovery(second).is_none());
-    overflow.fail_recovery();
-
-    assert_eq!(
-        overflow.metrics.recovery_attempts.load(Ordering::Relaxed),
-        2
-    );
-    assert_eq!(
-        overflow.metrics.recovery_successes.load(Ordering::Relaxed),
-        1
-    );
-    assert_eq!(
-        overflow.metrics.recovery_failures.load(Ordering::Relaxed),
-        1
-    );
-    assert_eq!(overflow.metrics.dropped.load(Ordering::Relaxed), 3);
 }
 
 /// An adopted durable marker counted its drops in another process or an
@@ -265,7 +184,8 @@ async fn an_adopted_marker_gives_new_drops_a_fresh_token() {
     };
 
     // Reopened after a restart.
-    let attempt = overflow.start_recovery(7);
+    overflow.restore_recovery_guard(7);
+    let attempt = overflow.pending_generation().unwrap();
     assert_eq!((attempt.marker_token, attempt.dropped), (7, 0));
     drop_on_inbox(500);
     drop_on_inbox(400);
@@ -280,7 +200,7 @@ async fn an_adopted_marker_gives_new_drops_a_fresh_token() {
     assert!(overflow.finish_recovery(attempt).is_none());
 
     // Settled, then restored when its acknowledgment failed.
-    let attempt = overflow.start_recovery(fresh);
+    let attempt = overflow.pending_generation().unwrap();
     assert_eq!(attempt.marker_token, fresh);
     assert!(overflow.finish_recovery(attempt).is_some());
     overflow.restore_recovery_guard(fresh);
@@ -337,7 +257,7 @@ async fn assert_stale_marker_worker_preserves_new_generation(
         .unwrap();
     overflow.consume_signal(old_generation);
     assert!(overflow.start_marker_persistence());
-    let old_attempt = overflow.start_recovery(1);
+    let old_attempt = overflow.pending_generation().unwrap();
 
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
@@ -1041,9 +961,8 @@ async fn next_route_carries_a_control_record_that_died_with_its_queue() {
             "retire_first={retire_first}: one control record per generation"
         );
         next.notification_loss_persisted(overflow);
-        let attempt = next.start_delivery_overflow_recovery(overflow.marker_token);
         assert!(
-            next.finish_delivery_overflow_recovery(attempt).is_some(),
+            next.finish_delivery_overflow_recovery(overflow).is_some(),
             "retire_first={retire_first}: the generation can clear"
         );
         relay_plane.shutdown().await;
@@ -1305,10 +1224,6 @@ async fn lag_loss_stays_fenced_across_time() {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
-        assert!(
-            relay.acquisitions.lock().unwrap().is_empty(),
-            "the recovery runner, not the plane, owes the lost window"
-        );
         assert_eq!(adapter.seal_transport_cursor(candidate, |_| true), None);
         assert_same_loss(adapter.pending_delivery_overflow().unwrap(), retained);
         assert!(adapter.try_receive_account_delivery().is_none());
@@ -1318,8 +1233,11 @@ async fn lag_loss_stays_fenced_across_time() {
         .send_eose(&endpoint, subscribed[0].subscription_id())
         .await;
     assert_eq!(
-        adapter
-            .group_maintenance_endpoint_eose(&subscribed[0].subscription_id(), &endpoint)
+        relay_plane
+            .inner
+            .transport
+            .adapter
+            .subscription_endpoint_eose(&subscribed[0].subscription_id(), &endpoint)
             .await,
         Some(false),
         "raw EOSE cannot certify the lost generation"
@@ -1350,7 +1268,6 @@ struct RecordingRelayClient {
     subscriptions: StdMutex<Vec<NostrSubscription>>,
     unsubscribed: StdMutex<Vec<NostrSubscription>>,
     unsubscribed_accounts: StdMutex<Vec<MemberId>>,
-    acquisitions: StdMutex<Vec<transport_nostr_adapter::NostrAcquisitionRequest>>,
 }
 
 impl RecordingRelayClient {
@@ -1762,20 +1679,6 @@ impl NostrRelayClient for RecordingRelayClient {
         Ok(())
     }
 
-    async fn acquire_history(
-        &self,
-        request: transport_nostr_adapter::NostrAcquisitionRequest,
-        _cancellation: transport_nostr_adapter::NostrAcquisitionCancellation,
-    ) -> Result<
-        transport_nostr_adapter::NostrAcquisitionResult,
-        transport_nostr_adapter::NostrAcquisitionError,
-    > {
-        // The plane issues no acquisition of its own: record every request so
-        // tests can prove none was made, then refuse it.
-        self.acquisitions.lock().unwrap().push(request);
-        Err(transport_nostr_adapter::NostrAcquisitionError::Unsupported)
-    }
-
     async fn unsubscribe_account(
         &self,
         account_id: &MemberId,
@@ -2087,8 +1990,7 @@ async fn relay_plane_deduplicates_canonical_relay_endpoints() {
     assert!(subscriptions.iter().all(|subscription| match subscription {
         NostrSubscription::AccountInbox { endpoints, .. }
         | NostrSubscription::Group { endpoints, .. }
-        | NostrSubscription::GroupBatch { endpoints, .. }
-        | NostrSubscription::GroupMaintenance { endpoints, .. } => endpoints.len() == 1,
+        | NostrSubscription::GroupBatch { endpoints, .. } => endpoints.len() == 1,
     }));
 }
 
@@ -3899,7 +3801,6 @@ async fn owner_authorizes_empty_boundary_without_phantom_loss_after_deadline() {
     tokio::time::advance(Duration::from_secs(61)).await;
     assert!(adapter.pending_delivery_overflow().is_none());
     assert!(adapter.try_receive_account_delivery().is_none());
-    assert!(relay.acquisitions.lock().unwrap().is_empty());
     plane.simulate_notification_lag_for_test(
         &account,
         7,
@@ -3911,7 +3812,6 @@ async fn owner_authorizes_empty_boundary_without_phantom_loss_after_deadline() {
     assert_eq!(adapter.seal_transport_cursor(candidate, |_| true), None);
     tokio::time::advance(Duration::from_secs(61)).await;
     assert_same_loss(adapter.pending_delivery_overflow().unwrap(), loss);
-    assert!(relay.acquisitions.lock().unwrap().is_empty());
     plane.shutdown().await;
 }
 
@@ -4024,8 +3924,7 @@ async fn silent_peer_lease_fences() {
         assert!(!adapter.account_subscription_eose().await.complete());
         if let Some(loss) = refused_loss {
             assert_eq!(adapter.seal_transport_cursor(candidate, |_| true), None);
-            let attempt = adapter.start_delivery_overflow_recovery(loss.marker_token);
-            assert!(adapter.finish_delivery_overflow_recovery(attempt).is_some());
+            assert!(adapter.finish_delivery_overflow_recovery(loss).is_some());
         }
         timeout(Duration::from_secs(1), async {
             while adapter.seal_transport_cursor(candidate, |_| true) != candidate {

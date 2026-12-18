@@ -1071,7 +1071,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn pq_device_group_signs_and_finds_own_mldsa44_tag() {
         let crypto = new_crypto();

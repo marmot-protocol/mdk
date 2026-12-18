@@ -236,6 +236,11 @@ fn mls_ingest_fixture_is_cross_process_deterministic() {
     );
     assert_ne!(process_one["pq_group_a"], process_one["pq_group_b"]);
     assert_ne!(process_one["group_a"], process_one["pq_group_a"]);
+    // Classical bob.sql replays generation 31 with triggers suppressed; PQ bob.sql replays 169
+    // and then PQ engine hydration writes one openmls_values row (incrementing to 170 via the
+    // recreated trigger), rather than firing the insert trigger on all 27/30 replayed rows.
+    assert_eq!(process_one["openmls_data_version"], 31);
+    assert_eq!(process_one["pq_openmls_data_version"], 170);
 }
 
 #[test]
@@ -765,6 +770,20 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
 
 #[test]
 fn marmot_markdown_corpus_replays_through_received_message_conversion() {
+    let synthetic = marmot_fuzz::targets::marmot_markdown::synthetic_seeds();
+    assert_eq!(synthetic.len(), 2);
+    assert_eq!(
+        marmot_fuzz::privacy::sha256_hex(&synthetic[0]),
+        "0acf14a125e1a1602a24787f42a91a001485d92c6948926b9cc42409e8ab825e"
+    );
+    assert_eq!(
+        marmot_fuzz::privacy::sha256_hex(&synthetic[1]),
+        "961585e98f308631258d97f3bd5959343d1314f0d69a6b13956c3f64b04d1d13"
+    );
+    for seed in &synthetic {
+        check_corpus_bytes(seed).expect("synthetic markdown seed passes privacy and size checks");
+    }
+
     let report = replay_corpus(TargetId::MarmotMarkdown, &corpus_root())
         .expect("marmot_markdown corpus replay succeeds");
     assert_eq!(

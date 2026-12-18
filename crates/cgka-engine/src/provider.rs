@@ -16,8 +16,7 @@
 //! `R` checks, which would introduce a `0x0001` verification divergence against
 //! existing `RustCrypto` clients. `openmls_libcrux_crypto` remains dev-only for
 //! cross-provider KATs, while the `draft-08` post-quantum ciphersuite
-//! `0x0020` is gated behind the default `pq-ciphersuites-experimental`
-//! feature (marmot-protocol/mdk#3974, #3973).
+//! `0x0020` is built unconditionally alongside `0x0001` (marmot-protocol/mdk#3974, #3973).
 
 use cgka_traits::storage::StorageProvider;
 use openmls_rust_crypto::RustCrypto;
@@ -40,28 +39,18 @@ pub fn new_crypto() -> EngineCrypto {
 /// [`crate::engine::DEFAULT_CIPHERSUITE`] is post-quantum.
 ///
 /// Named by OpenMLS variant so moving to IANA's final codepoints is a pin bump
-/// (#3973 Option A). The default `pq-ciphersuites-experimental` Cargo feature
-/// adds the provisional post-quantum suite; a build without it operates only
-/// `0x0001`, and OpenMLS may not define the variant. The other draft-08 suites
-/// (`MLDSA65`, `MLDSA87`) stay out until they are supported end to end (#4234).
+/// (#3973 Option A). The other draft-08 suites (`MLDSA65`, `MLDSA87`) stay out
+/// until they are supported end to end (#4234).
 const MARMOT_CIPHERSUITES: &[Ciphersuite] = &[
     crate::engine::DEFAULT_CIPHERSUITE,
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
 ];
 
 /// Ciphersuite ids another or an earlier build could publish a derived
 /// secondary KeyPackage slot under and this build does not operate, so the
-/// slot stays withdrawable: the provisional suite where this build leaves it
-/// out (a sibling on a default build publishes it),
-/// and the draft-08 suites that feature accepted before #4234. When a
-/// codepoint moves, its old id joins this list.
-const RETIRED_SECONDARY_CIPHERSUITE_IDS: &[u16] = &[
-    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
-    0x0020,
-    0x0021,
-    0x0022,
-];
+/// slot stays withdrawable: the draft-08 suites that were accepted before
+/// #4234. When a codepoint moves, its old id joins this list.
+const RETIRED_SECONDARY_CIPHERSUITE_IDS: &[u16] = &[0x0021, 0x0022];
 
 /// `suite`'s rank among [`MARMOT_CIPHERSUITES`] (1 for the classical default),
 /// or `None` for a suite this build does not operate. A ReInit may only move
@@ -161,17 +150,8 @@ mod tests {
             known_secondary_ciphersuite_ids().collect::<Vec<_>>(),
             [PQ_128, PQ_192, PQ_256].map(u16::from)
         );
-        #[cfg(feature = "pq-ciphersuites-experimental")]
-        {
-            assert_eq!(ciphersuite_security_rank(PQ_128), Some(2));
-            assert!(is_post_quantum_ciphersuite_id(u16::from(PQ_128)));
-            assert!(engine_supports_ciphersuite(&new_crypto(), PQ_128));
-        }
-        #[cfg(not(feature = "pq-ciphersuites-experimental"))]
-        {
-            assert_eq!(ciphersuite_security_rank(PQ_128), None);
-            assert!(!is_post_quantum_ciphersuite_id(u16::from(PQ_128)));
-            assert!(!engine_supports_ciphersuite(&new_crypto(), PQ_128));
-        }
+        assert_eq!(ciphersuite_security_rank(PQ_128), Some(2));
+        assert!(is_post_quantum_ciphersuite_id(u16::from(PQ_128)));
+        assert!(engine_supports_ciphersuite(&new_crypto(), PQ_128));
     }
 }

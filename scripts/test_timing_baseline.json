@@ -35,9 +35,6 @@
     "crates/cgka-conformance-simulator/tests/app_runtime_journeys/main.rs": {
       "sleep": 2
     },
-    "crates/cgka-conformance-simulator/tests/simulator/app_history_repair_diagnostic.rs": {
-      "sleep": 2
-    },
     "crates/cgka-conformance-simulator/tests/simulator/app_large_group.rs": {
       "sleep": 1
     },
@@ -436,15 +433,15 @@
       "sleep": 1
     },
     "crates/transport-nostr-adapter/src/sdk_client.rs": {
-      "sleep": 10,
-      "short_timeout": 10
+      "sleep": 9,
+      "short_timeout": 8
     },
     "crates/transport-nostr-adapter/src/sweep/tests.rs": {
       "sleep": 3
     },
     "crates/transport-nostr-adapter/tests/adapter/inbound_routing.rs": {
-      "sleep": 8,
-      "short_timeout": 18
+      "sleep": 7,
+      "short_timeout": 15
     },
     "crates/transport-nostr-adapter/tests/adapter/relay_limit_subscriptions.rs": {
       "sleep": 4,
@@ -469,12 +466,6 @@
     "crates/transport-nostr/src/tests.rs": {
       "sleep": 21,
       "short_timeout": 31
-    },
-    "experiments/relay-backend-probe/src/acquisition.rs": {
-      "short_timeout": 2
-    },
-    "experiments/relay-backend-probe/src/boundary.rs": {
-      "sleep": 2
     }
   }
 }

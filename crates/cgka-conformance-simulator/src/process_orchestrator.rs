@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 use crate::node_protocol::{
@@ -20,7 +19,7 @@ use crate::node_protocol::{
     NodeCommandV1, NodeErrorV1, NodeFailureCapsuleV1, NodeObservationV1, NodeRequestV1,
     NodeResponseBodyV1, NodeResponseV1,
 };
-use crate::relay_control::{RELAY_ACTION_PUBLICATION_TIMEOUT, RelayActionEvents};
+use crate::relay_control::RELAY_ACTION_PUBLICATION_TIMEOUT;
 use crate::{
     CompiledScenarioV2, ResolvedScenarioInputV1, ScenarioActionScheduleV2,
     ScenarioInputProvenanceV1, ScenarioRelaySyncModeV2, ScenarioSpec, ScenarioStep,
@@ -129,21 +128,14 @@ pub trait ProcessRelayControl: Send + Sync {
 
 struct LocalProcessRelayControl {
     control: RelayBackend,
-    action_events: Mutex<RelayActionEvents>,
 }
 
 impl LocalProcessRelayControl {
     async fn new() -> Result<(Self, String), ProcessOrchestratorError> {
-        let (control, _proxy, _relay, url) = RelayBackend::start(true)
+        let (control, _proxy, url) = RelayBackend::start()
             .await
             .map_err(|e| ProcessOrchestratorError::new(e.code, e.message))?;
-        Ok((
-            Self {
-                control,
-                action_events: Mutex::new(BTreeMap::new()),
-            },
-            url,
-        ))
+        Ok((Self { control }, url))
     }
 }
 
@@ -178,15 +170,8 @@ impl ProcessRelayControl for LocalProcessRelayControl {
         include_welcomes: bool,
         tokens: &BTreeSet<String>,
     ) -> Result<(), ProcessRelayControlError> {
-        let mut action_events = self.action_events.lock().await;
         self.control
-            .record_action_publication_ids(
-                &mut action_events,
-                action_id,
-                before,
-                include_welcomes,
-                tokens,
-            )
+            .record_action_publication_ids(action_id, before, include_welcomes, tokens)
             .await
             .map(|_| ())
             .map_err(process_relay_control_error_value)
@@ -197,9 +182,8 @@ impl ProcessRelayControl for LocalProcessRelayControl {
         selector: &crate::ScenarioMessageSelectorV2,
         visible: bool,
     ) -> Result<(), ProcessRelayControlError> {
-        let action_events = self.action_events.lock().await;
         self.control
-            .set_action_event_visibility(&action_events, selector, visible)
+            .set_action_event_visibility(selector, visible)
             .await
             .map_err(process_relay_control_error_value)
     }

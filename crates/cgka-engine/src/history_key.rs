@@ -530,7 +530,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn mlkem768_x25519_history_key_round_trips_and_matches_spec_sizes() {
         let crypto = RustCrypto::default();

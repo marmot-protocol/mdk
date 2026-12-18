@@ -28,7 +28,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import rc_release  # noqa: E402
 import ci_runner  # noqa: E402
-import ci_archive_layout as archive_layout  # noqa: E402
 import check_pr_signatures as signatures  # noqa: E402
 
 
@@ -214,7 +213,7 @@ class SignaturePolicyTests(unittest.TestCase):
         for job in ("signatures", "changes"):
             self.assertIn("    if: github.event_name == 'pull_request' || !inputs.canary_partitions\n", jobs[job])
         for name, body in jobs.items():
-            if name in ("signatures", "changes", "archive-layout-experiment", "required-ci"):
+            if name in ("signatures", "changes", "required-ci"):
                 continue
             with self.subTest(job=name):
                 needs = re.search(r"^    needs: (.*)$", body, re.M)[1].strip("[]").split(", ")
@@ -402,7 +401,7 @@ class MergeGatePolicyTests(unittest.TestCase):
         script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
         jobs = _workflow_job_blocks(".github/workflows/ci.yml")
         required = re.findall(r"^      - ([a-z0-9-]+)$", jobs["required-ci"], re.M)
-        self.assertEqual(set(required), set(jobs) - {"archive-layout-experiment", "required-ci"})
+        self.assertEqual(set(required), set(jobs) - {"required-ci"})
         needs = {job: {"result": "success"} for job in required}
         for job in ("signatures", "changes"):
             needs[job] = {"result": "skipped"}
@@ -703,15 +702,13 @@ class MergeGatePolicyTests(unittest.TestCase):
         jobs = set(re.findall(r"(?m)^  ([a-z0-9-]+):\n", workflow.split("\njobs:\n", 1)[1]))
         required = workflow.split("\n  required-ci:\n", 1)[1].split("\n    runs-on:", 1)[0]
         needs = re.findall(r"(?m)^      - ([a-z0-9-]+)$", required)
-        # The layout experiment runs only on request.
-        self.assertEqual(sorted(needs),
-                         sorted(jobs - {"archive-layout-experiment", "required-ci"}))
+        self.assertEqual(sorted(needs), sorted(jobs - {"required-ci"}))
 
     def test_pq_tests_run_unconditionally_and_engine_no_default_features_is_checked(self):
-        # PQ ciphersuites are default in cgka-engine (#3973), so downstream
-        # crates must not gate tests on `pq-ciphersuites-experimental`, the
-        # redundant `pq-ciphersuites` CI job stays retired, and CI/Justfile
-        # verify `cgka-engine --no-default-features --all-targets`.
+        # PQ ciphersuites are built unconditionally in cgka-engine, so no
+        # crate may gate tests on the retired `pq-ciphersuites-experimental`
+        # feature, the redundant `pq-ciphersuites` CI job stays retired, and
+        # CI/Justfile verify `cgka-engine --no-default-features --all-targets`.
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         justfile = (ROOT / "Justfile").read_text()
         self.assertNotIn("\n  pq-ciphersuites:\n", workflow)
@@ -721,7 +718,7 @@ class MergeGatePolicyTests(unittest.TestCase):
         self.assertIn(check_cmd, justfile.split("\ncheck-engine-no-default-features:\n", 1)[1])
 
         pq_cfg = re.compile(r"#!?\[cfg(?:_attr)?\([^]]*pq-ciphersuites-experimental")
-        for crate_dir in ("crates/marmot-session", "crates/marmot-app", "crates/cgka-conformance-simulator"):
+        for crate_dir in ("crates/cgka-engine", "crates/marmot-session", "crates/marmot-app", "crates/cgka-conformance-simulator"):
             for rs_file in (ROOT / crate_dir).rglob("*.rs"):
                 self.assertIsNone(
                     pq_cfg.search(rs_file.read_text()),
@@ -1471,7 +1468,7 @@ class RcPublishTests(unittest.TestCase):
         self.assertIn("\n    needs: release-lane\n", bindings.split("\n  metadata:\n", 1)[1].split("\n    steps:", 1)[0])
 
 
-class ArchiveLayoutTests(unittest.TestCase):
+class WorkspacePartitionGateTests(unittest.TestCase):
     def test_workspace_partition_gate_counts_ignored_tests_exactly_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             cargo = Path(tmp) / "cargo"
@@ -1511,54 +1508,6 @@ class ArchiveLayoutTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, code, result.stderr)
                     self.assertIn(marker, result.stdout)
-
-    def test_partition_boundaries(self):
-        for layout, number, expected in [
-            ("slice", 1, (0, "slice:1/14")), ("slice", 14, (0, "slice:14/14")),
-            ("binary-local", 1, (1, "slice:1/7")), ("binary-local", 7, (1, "slice:7/7")),
-            ("binary-local", 8, (2, "slice:1/7")), ("binary-local", 14, (2, "slice:7/7")),
-        ]:
-            with self.subTest(layout=layout, number=number):
-                self.assertEqual(archive_layout._partition(layout, number), expected)
-        for layout, number in [("slice", 0), ("binary-local", 15), ("other", 1)]:
-            with self.assertRaisesRegex(ValueError, "partition 1..14"):
-                archive_layout._partition(layout, number)
-
-    def test_whole_binary_balance(self):
-        inventory = archive_layout.Counter({("large", "test"): 8, ("b", "test"): 4,
-                                            ("a", "test"): 4, ("small", "test"): 1})
-        groups, weights = archive_layout._groups(inventory)
-        self.assertEqual(groups, [["large", "small"], ["a", "b"]])
-        self.assertEqual([sum(weights[binary] for binary in group) for group in groups], [9, 8])
-        reverse = archive_layout.Counter(dict(reversed(list(inventory.items()))))
-        self.assertEqual(archive_layout._groups(reverse), (groups, weights))
-        with self.assertRaisesRegex(ValueError, "two nonempty groups"):
-            archive_layout._groups(archive_layout.Counter({("only", "test"): 3}))
-
-    def test_selected_ignored_tests(self):
-        document = {"rust-suites": {"pkg::suite": {"testcases": {
-            "ignored": {"ignored": True, "filter-match": {"status": "matches"}},
-            "ordinary": {"ignored": False, "filter-match": {"status": "matches"}},
-            "excluded": {"ignored": False, "filter-match": {"status": "mismatch"}},
-        }}}}
-        self.assertEqual(archive_layout._inventory(document),
-                         {("pkg::suite", "ignored"): 1, ("pkg::suite", "ordinary"): 1})
-
-    def test_exact_once_coverage(self):
-        expected = archive_layout.Counter({("a::b", "c"): 1, ("a", "b::c"): 1})
-        archive_layout._coverage(expected, expected.copy())
-        for actual in [archive_layout.Counter({("a::b", "c"): 2}),
-                       expected + archive_layout.Counter({("a", "b::c"): 1}),
-                       archive_layout.Counter()]:
-            with self.assertRaisesRegex(ValueError, "partition coverage mismatch"):
-                archive_layout._coverage(expected, actual)
-        with self.assertRaisesRegex(ValueError, "partition coverage mismatch"):
-            archive_layout._coverage(archive_layout.Counter(), archive_layout.Counter())
-
-    def test_binary_id_dsl_escaping(self):
-        self.assertEqual(archive_layout._binary_filter("pkg::test"), "binary_id(=pkg::test)")
-        self.assertEqual(archive_layout._binary_filter("x\\,)\n\r\t/ *"),
-                         r"binary_id(=x\u{5c}\u{2c}\u{29}\u{a}\u{d}\u{9}\u{2f}\u{20}\u{2a})")
 
 
 class RunnerEvidenceTests(unittest.TestCase):

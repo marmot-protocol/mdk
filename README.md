@@ -143,7 +143,6 @@ still land on the same epoch and group state. The engine — not relay order or 
 | | [`nostr-directory`](crates/nostr-directory/README.md) | Directory of other people's public Nostr data: lookups, search, KeyPackage resolution |
 | | [`marmot-observability`](crates/marmot-observability/README.md) | Diagnostics exporters: relay telemetry, product analytics and its consent state, audit delivery |
 | | [`marmot-markdown`](crates/marmot-markdown/README.md) | Pure-Rust CommonMark + Nostr display parser (`#![forbid(unsafe_code)]`) |
-| | [`marmot-markdown-ast`](crates/marmot-markdown-ast/README.md) | Owned Markdown types and serde implementations |
 | | [`marmot-forensics`](crates/marmot-forensics/README.md) | Append-only JSONL forensic audit schema |
 | Bindings | [`marmot-uniffi`](crates/marmot-uniffi/README.md) | MarmotKit: Swift and Kotlin bindings; [native-host test recipe](crates/marmot-uniffi/NATIVE-HOST-TESTS.md) |
 | | [`marmot-uniffi-bindgen`](crates/marmot-uniffi/bindgen) | Generates Swift and Kotlin from the MarmotKit host library |
@@ -227,18 +226,6 @@ Workspace prechecks skip cleanup at 64 GiB.
 Archive consumers verify
 the checksum and require the manifest's expanded size plus a 2 GiB disk reserve
 before extraction, regardless of whether cleanup ran.
-
-To compare archive layouts before merge, run
-`gh workflow run ci.yml --ref <branch> -f archive_layout_experiment=true` on a
-branch at the exact revision under investigation. This also runs the normal
-manual CI suite. After merge, you can dispatch [Archive layout experiment](.github/workflows/archive-layout-experiment.yml)
-directly. The experiment builds once and compares fourteen
-full-archive `slice:14` consumers with two binary-local groups of seven slices,
-balanced by selected test counts, not measured duration. Download the one-day
-diagnostics: compare archive bytes and creation time, download/extraction time,
-and test-duration skew within each layout. Compare paired runs; do not add
-medians from unrelated jobs. Main CI defaults stay unchanged until measurements show an
-improvement without worse tail latency or lost coverage.
 
 Add `ci:full` and re-run all jobs to run the full `ci.yml` matrix on a pull
 request; `ci:apple` adds the iOS clippy and MarmotKit native host checks in

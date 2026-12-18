@@ -1,6 +1,5 @@
 //! Closed vocabulary for the pending-commit row (`pending_commit_changed`,
-//! mdk#3460). The kind exists only in audit v5; a v4 recorder drops it (see
-//! `AuditEventKind::is_v5_only`).
+//! mdk#3460).
 //!
 //! The row records what the publish rows of one of this account's pending
 //! group commits cannot show: that the commit went stuck, that a read-back or

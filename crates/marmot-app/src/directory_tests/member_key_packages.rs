@@ -133,7 +133,8 @@ fn resolve_with_stalled_relay(
             .collect::<Vec<_>>();
         let directory = app.directory();
         let started = Instant::now();
-        let packages = directory.resolve_member_key_packages(&member_refs).await;
+        let packages =
+            crate::tests::test_resolve_member_key_packages(&directory, &member_refs).await;
         let elapsed = started.elapsed();
         server.abort();
         let _ = server.await;
@@ -521,8 +522,7 @@ async fn composition_prewarm_route_reuse_preserves_original_freshness_deadline()
             .prewarm_group_member_key_packages(&[id.as_str()])
             .await
             .unwrap();
-        app.directory()
-            .resolve_member_key_packages(&[id.as_str()])
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[id.as_str()])
             .await
             .unwrap();
     }
@@ -1064,11 +1064,10 @@ async fn member_relay_lists_are_resolved_on_discovery_indexers() {
         prewarm.is_ok(),
         "prewarm must read the indexer: {prewarm:?}"
     );
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect("invite resolution must read the indexer");
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("invite resolution must read the indexer");
     assert_eq!(resolved.len(), 1);
     assert!(asked_indexer_for_relay_lists(&fetcher));
     // Indexers do not copy each other: one indexer's NIP-65 list must not
@@ -1104,11 +1103,10 @@ async fn discovery_indexers_are_not_read_when_runtime_relays_serve_the_inbox() {
         vec!["wss://indexer.example".into()];
     let account_id = accounts[0].account_id_hex.clone();
 
-    let resolved = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect("the runtime relays serve the member's lists");
+    let resolved =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect("the runtime relays serve the member's lists");
     assert_eq!(resolved.len(), 1);
     assert!(!fetcher.requests.lock().unwrap().iter().any(|request| {
         request
@@ -1128,11 +1126,10 @@ async fn unanswered_indexers_leave_the_answered_relays_verdict() {
     let (_directory, app, account_id, fetcher) = member_with_relay_lists_only_on_indexer().await;
     fetcher.leave_unanswered("wss://indexer.example");
 
-    let error = app
-        .directory()
-        .resolve_member_key_packages(&[account_id.as_str()])
-        .await
-        .expect_err("no relay that answered serves an inbox list");
+    let error =
+        crate::tests::test_resolve_member_key_packages(&app.directory(), &[account_id.as_str()])
+            .await
+            .expect_err("no relay that answered serves an inbox list");
     assert!(
         matches!(
             &error,

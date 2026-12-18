@@ -686,7 +686,6 @@ mod tests {
         assert!(ctx.own_leaf_instance_id.is_some());
     }
 
-    #[cfg(feature = "pq-ciphersuites-experimental")]
     #[test]
     fn pq_ciphersuite_reports_pq_context_and_signs_with_mldsa44() {
         use crate::EngineBuilder;

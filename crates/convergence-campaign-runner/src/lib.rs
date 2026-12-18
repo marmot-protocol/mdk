@@ -6,7 +6,6 @@ use std::path::Path;
 use sha2::Digest;
 
 pub mod evidence;
-pub mod failure_corpus;
 pub mod lane;
 pub mod lane_observation;
 pub mod manifest;
@@ -16,7 +15,6 @@ pub mod release_evidence;
 pub mod runner;
 
 pub use evidence::*;
-pub use failure_corpus::*;
 pub use lane::*;
 pub use lane_observation::*;
 pub use manifest::*;
@@ -97,13 +95,6 @@ pub fn verify_manifest_inputs(
 // their `convergence_campaign_runner::` paths resolve here.
 #[cfg(test)]
 extern crate self as convergence_campaign_runner;
-#[cfg(test)]
-#[expect(
-    dead_code,
-    reason = "the binary's `main` and helpers are unused when it is compiled as a test module"
-)]
-#[path = "main.rs"]
-mod distributed_campaign_bin;
 #[cfg(test)]
 #[expect(
     dead_code,

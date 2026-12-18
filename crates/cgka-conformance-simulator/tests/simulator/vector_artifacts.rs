@@ -419,8 +419,7 @@ async fn write_nostr_welcome_wire_fixture() {
         },
         notes: vec![
             "A Welcome's gift wrap needs the extended prefix from about 81 members for one \
-             invitee, 69 for ten and 11 for fifty; its seal needs it in larger groups \
-             (mdk docs/marmot-architecture/review/e-transport.md, section 2)."
+             invitee, 69 for ten and 11 for fifty; its seal needs it in larger groups."
                 .into(),
             "A client whose NIP-44 implementation predates the extended prefix cannot unwrap \
              this event, so it cannot join such groups by Welcome."
