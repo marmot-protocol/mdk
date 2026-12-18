@@ -42,12 +42,13 @@ use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage, DisbandCandidate,
     DisbandCandidateStorage, DisbandRequest, DisbandRequestStorage, DisbandTombstoneStorage,
     GroupCheckpointImage, GroupStateCheckpointRef, GroupStateImage, GroupStorage,
-    GroupWriteGeneration, IssuedPrivateKeyPackage, KeyPackageBundleStorage, LeaveRequest,
-    LeaveRequestStorage, MaintenanceStorage, MemberValidationCacheStorage, MessageStorage,
-    MlsStorageError, OpenMlsContentFilter, OutboundFanoutStorage, OutboundIntentStorage,
-    OwnCommitIntent, PrivateKeyPackageStorage, QueuedOutboundIntent, RatchetTreeCustodyStorage,
-    RosterRevision, RosterTagKey, RosterTagKeyStorage, SiblingAdd, SiblingAddStorage, StorageError,
-    StorageProvider, StorageResult, StoredKeyPackageBundle, TransportGroupRoute, WelcomeStorage,
+    GroupWriteGeneration, HydrationMessages, IssuedPrivateKeyPackage, KeyPackageBundleStorage,
+    LeaveRequest, LeaveRequestStorage, MaintenanceStorage, MemberValidationCacheStorage,
+    MessageStorage, MlsStorageError, OpenMlsContentFilter, OutboundFanoutStorage,
+    OutboundIntentStorage, OwnCommitIntent, PrivateKeyPackageStorage, QueuedOutboundIntent,
+    RatchetTreeCustodyStorage, RosterRevision, RosterTagKey, RosterTagKeyStorage, SiblingAdd,
+    SiblingAddStorage, StorageError, StorageProvider, StorageResult, StoredKeyPackageBundle,
+    TransportGroupRoute, WelcomeStorage,
 };
 use cgka_traits::transport::Timestamp;
 use cgka_traits::transport_adapter::OutboundFanout;
@@ -2660,6 +2661,27 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
             .into_iter()
             .filter(|record| matches_openmls_content_filter(record, filter))
             .collect())
+    }
+
+    fn load_group_hydration_messages(
+        &self,
+        group_id: &GroupId,
+        scan_floor: EpochId,
+        ceiling: EpochId,
+    ) -> StorageResult<HydrationMessages> {
+        if self.lock_marmot().messages.is_empty() {
+            return self
+                .base
+                .load_group_hydration_messages(group_id, scan_floor, ceiling);
+        }
+        let records = self.list_messages(group_id, EpochId(0))?;
+        let has_deferred_peels = records
+            .iter()
+            .any(|record| record.state == MessageState::PeelDeferred);
+        Ok(HydrationMessages {
+            records,
+            has_deferred_peels,
+        })
     }
 
     fn visit_messages_in_states(

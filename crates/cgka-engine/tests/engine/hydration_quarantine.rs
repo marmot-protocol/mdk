@@ -36,7 +36,7 @@ use cgka_traits::{
     Backend, OutboundFanout, TransportEndpoint, TransportPublishRequest, TransportPublishTarget,
 };
 use marmot_forensics::AuditEventKind;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use storage_sqlite::SqliteAccountStorage;
 
@@ -641,6 +641,7 @@ struct FlakyGroupRecordStorage {
     sqlite_reads: Arc<AtomicBool>,
     snapshot_refusal: Arc<Mutex<Option<SnapshotRefusal>>>,
     crash_at_restore: Arc<Mutex<Option<&'static str>>>,
+    list_messages_calls: Arc<AtomicUsize>,
 }
 
 /// A write made on another connection while a read is under way.
@@ -662,6 +663,7 @@ impl FlakyGroupRecordStorage {
             sqlite_reads: Arc::new(AtomicBool::new(false)),
             snapshot_refusal: Arc::new(Mutex::new(None)),
             crash_at_restore: Arc::new(Mutex::new(None)),
+            list_messages_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -912,6 +914,7 @@ impl MessageStorage for FlakyGroupRecordStorage {
         group_id: &GroupId,
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
+        self.list_messages_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list_messages(group_id, at_or_after_epoch)
     }
     fn list_messages_in_states(
@@ -3726,4 +3729,283 @@ fn self_update_reopens_exactly() {
     storage.fail_welcome_read.store(false, Ordering::SeqCst);
     reopened.confirm_published(retained.pending).unwrap();
     assert_eq!(reopened.epoch(&group).unwrap(), EpochId(before.0 + 1));
+}
+
+#[test]
+fn hydrate_stored_group_uses_horizon_filtered_scan_and_preserves_pending_work() {
+    // mdk#4517: startup hydration must not call unfiltered `list_messages(group, EpochId(0))`
+    // that loads every historical Sent/Processed application message and PQ Welcome into RAM.
+    // It must use horizon-scoped `CommitsAndProposalsBetween` for `[Sent, Processed]`
+    // (excluding both Sent and Processed OpenMlsWire applications) while still detecting
+    // below-anchor pending canonical OpenMlsWire applications and `PeelDeferred` rows.
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
+    use cgka_traits::message::StoredMessagePayload;
+
+    let storage = FlakyGroupRecordStorage::new(SqliteAccountStorage::in_memory().unwrap());
+    let mut initial = build_flaky_engine(storage.clone());
+    let sender_hex = hex::encode(initial.self_id().as_slice());
+    let app_payload = |text: &str| {
+        MarmotAppEvent::new(
+            sender_hex.clone(),
+            1_700_000_000,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            vec![],
+            text,
+        )
+        .encode()
+        .unwrap()
+    };
+    let group = create_confirmed_group_flaky(&mut initial);
+    // Produce a real OpenMlsWire application message at epoch 1 (will fall below anchor).
+    let SendResult::ApplicationMessage {
+        msg: mut below_anchor_app_wire,
+        ..
+    } = initial
+        .send(SendIntent::AppMessage {
+            group_id: group.clone(),
+            payload: app_payload("below-anchor-app"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected ApplicationMessage");
+    };
+    // Advance past the default convergence rewind horizon so anchor > 1.
+    for _ in 0..8 {
+        let SendResult::GroupEvolution { pending, .. } = initial
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("expected self-update evolution");
+        };
+        initial.confirm_published(pending).unwrap();
+    }
+    let live_epoch = initial.epoch(&group).unwrap();
+    assert!(live_epoch.0 >= 8);
+    // Produce and store a real OpenMlsWire Processed application message at the live
+    // epoch (>= anchor) to verify `CommitsAndProposalsBetween` excludes it from the scan.
+    let SendResult::ApplicationMessage {
+        msg: live_app_wire, ..
+    } = initial
+        .send(SendIntent::AppMessage {
+            group_id: group.clone(),
+            payload: app_payload("live-epoch-processed-app"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected ApplicationMessage");
+    };
+    let live_processed_app_id = MessageId::new(b"live-processed-app".to_vec());
+    storage
+        .put_message(&MessageRecord {
+            id: live_processed_app_id.clone(),
+            group_id: group.clone(),
+            epoch: live_epoch,
+            payload: StoredMessagePayload::openmls_wire(live_app_wire.clone())
+                .encode()
+                .unwrap(),
+            state: MessageState::Processed,
+            deferred_peel: None,
+        })
+        .unwrap();
+    // Also store a locally-authored Sent OpenMlsWire application message at the
+    // live epoch (>= anchor) to verify `CommitsAndProposalsBetween` skips Sent
+    // applications as well.
+    let live_sent_app_id = MessageId::new(b"live-sent-app".to_vec());
+    storage
+        .put_message(&MessageRecord {
+            id: live_sent_app_id.clone(),
+            group_id: group.clone(),
+            epoch: live_epoch,
+            payload: StoredMessagePayload::openmls_wire(live_app_wire)
+                .encode()
+                .unwrap(),
+            state: MessageState::Sent,
+            deferred_peel: None,
+        })
+        .unwrap();
+    drop(initial);
+
+    let build_sqlite_engine = || {
+        EngineBuilder::new(storage.inner.clone())
+            .legacy_compatibility_profile()
+            .identity(pad32(b"alice-hydration"))
+            .account_identity_proof_signer(proof_signer(b"alice-hydration"))
+            .peeler(Box::new(MockPeeler))
+            .build()
+            .expect("build sqlite engine")
+    };
+
+    // 1. Clean restart on the SQLite override: `load_group_hydration_messages`
+    //    excludes both Sent and Processed OpenMlsWire application rows at the
+    //    live epoch and schedules no convergence work.
+    let sqlite_hydration = storage
+        .inner
+        .load_group_hydration_messages(&group, EpochId(2), live_epoch)
+        .unwrap();
+    assert!(!sqlite_hydration.has_deferred_peels);
+    assert!(
+        sqlite_hydration
+            .records
+            .iter()
+            .all(|r| r.id != live_processed_app_id && r.id != live_sent_app_id),
+        "SQLite load_group_hydration_messages must exclude both Processed and Sent application rows"
+    );
+    let mut reopened_sqlite = build_sqlite_engine();
+    reopened_sqlite.hydrate_all_stored_groups().unwrap();
+    assert!(
+        reopened_sqlite
+            .drain_pending_convergence_groups()
+            .is_empty(),
+        "processed application must not schedule convergence work"
+    );
+    drop(reopened_sqlite);
+
+    // 1b. Clean restart on a default-trait counting backend (`FlakyGroupRecordStorage`
+    //     keeps `MessageStorage::load_group_hydration_messages` at its single-scan
+    //     trait default): both an epoch-0 (`scan_floor == 0`) clean group and the
+    //     epoch-8 group perform exactly ONE `list_messages` scan per group, not 3.
+    let epoch_zero_storage = FlakyGroupRecordStorage::new(
+        SqliteAccountStorage::in_memory_for_test().expect("epoch-0 storage"),
+    );
+    let mut epoch_zero_engine = build_flaky_engine(epoch_zero_storage.clone());
+    let epoch_zero_group = create_confirmed_group_flaky(&mut epoch_zero_engine);
+    assert_eq!(
+        epoch_zero_engine.epoch(&epoch_zero_group).unwrap(),
+        EpochId(0)
+    );
+    drop(epoch_zero_engine);
+    epoch_zero_storage
+        .list_messages_calls
+        .store(0, Ordering::SeqCst);
+    let mut reopened_epoch_zero = build_flaky_engine(epoch_zero_storage.clone());
+    reopened_epoch_zero.hydrate_all_stored_groups().unwrap();
+    assert_eq!(
+        epoch_zero_storage
+            .list_messages_calls
+            .load(Ordering::SeqCst),
+        1,
+        "default-trait backend must pay exactly one list_messages scan on a clean epoch-0 group"
+    );
+    assert!(
+        reopened_epoch_zero
+            .drain_pending_convergence_groups()
+            .is_empty()
+    );
+    drop(reopened_epoch_zero);
+
+    storage.list_messages_calls.store(0, Ordering::SeqCst);
+    let mut reopened_default = build_flaky_engine(storage.clone());
+    reopened_default.hydrate_all_stored_groups().unwrap();
+    assert_eq!(
+        storage.list_messages_calls.load(Ordering::SeqCst),
+        1,
+        "default-trait backend must pay exactly one list_messages scan on a clean group"
+    );
+    assert!(
+        reopened_default
+            .drain_pending_convergence_groups()
+            .is_empty()
+    );
+    drop(reopened_default);
+
+    // 2. A real pending OpenMlsWire application message below the anchor (with no
+    //    PeelDeferred row) must schedule convergence work on BOTH SQLite and the
+    //    single-scan default backend (still 1 `list_messages` call), and receive
+    //    its terminal disposition when convergence advances.
+    let pending_below_id = MessageId::new(b"pending-below-anchor-app".to_vec());
+    below_anchor_app_wire.id = pending_below_id.clone();
+    storage
+        .put_message(&MessageRecord {
+            id: pending_below_id.clone(),
+            group_id: group.clone(),
+            epoch: EpochId(1),
+            payload: StoredMessagePayload::openmls_wire(below_anchor_app_wire)
+                .encode()
+                .unwrap(),
+            state: MessageState::Created,
+            deferred_peel: None,
+        })
+        .unwrap();
+    storage.list_messages_calls.store(0, Ordering::SeqCst);
+    let mut reopened_default_app = build_flaky_engine(storage.clone());
+    reopened_default_app.hydrate_all_stored_groups().unwrap();
+    assert_eq!(
+        storage.list_messages_calls.load(Ordering::SeqCst),
+        1,
+        "default-trait backend must still pay exactly one list_messages scan when pending rows exist"
+    );
+    assert!(
+        reopened_default_app
+            .drain_pending_convergence_groups()
+            .contains(&group)
+    );
+    drop(reopened_default_app);
+
+    let mut reopened_app = build_sqlite_engine();
+    reopened_app.hydrate_all_stored_groups().unwrap();
+    assert!(
+        reopened_app
+            .drain_pending_convergence_groups()
+            .contains(&group),
+        "pending canonical application below anchor must schedule convergence work on hydration"
+    );
+    reopened_app
+        .advance_convergence_inputs_until_settled(&group, 0)
+        .unwrap();
+    assert_eq!(
+        storage.get_message(&pending_below_id).unwrap().state,
+        MessageState::EpochInvalidated,
+        "advancing convergence must give the below-anchor pending application a terminal EpochInvalidated disposition"
+    );
+    drop(reopened_app);
+
+    // Confirm a clean reopen before inserting PeelDeferred schedules no work.
+    let mut reopened_clean = build_sqlite_engine();
+    reopened_clean.hydrate_all_stored_groups().unwrap();
+    assert!(
+        reopened_clean.drain_pending_convergence_groups().is_empty(),
+        "settled below-anchor application must leave scheduling queue clean before PeelDeferred test"
+    );
+    drop(reopened_clean);
+
+    // 3. A PeelDeferred row at epoch 0 (below anchor) must also schedule convergence
+    //    work on both SQLite and the single-scan default backend (1 `list_messages` call).
+    let deferred_peel = MessageRecord {
+        id: MessageId::new(b"deferred-peel-epoch-0".to_vec()),
+        group_id: group.clone(),
+        epoch: EpochId(0),
+        payload: vec![0xCD; 64],
+        state: MessageState::PeelDeferred,
+        deferred_peel: None,
+    };
+    storage.put_message(&deferred_peel).unwrap();
+    storage.list_messages_calls.store(0, Ordering::SeqCst);
+    let mut reopened_default_peel = build_flaky_engine(storage.clone());
+    reopened_default_peel.hydrate_all_stored_groups().unwrap();
+    assert_eq!(
+        storage.list_messages_calls.load(Ordering::SeqCst),
+        1,
+        "default-trait backend must pay exactly one list_messages scan when PeelDeferred exists"
+    );
+    assert!(
+        reopened_default_peel
+            .drain_pending_convergence_groups()
+            .contains(&group)
+    );
+    drop(reopened_default_peel);
+
+    let mut reopened_peel = build_sqlite_engine();
+    reopened_peel.hydrate_all_stored_groups().unwrap();
+    assert!(
+        reopened_peel
+            .drain_pending_convergence_groups()
+            .contains(&group),
+        "PeelDeferred below anchor must still recreate the convergence scheduling edge"
+    );
 }

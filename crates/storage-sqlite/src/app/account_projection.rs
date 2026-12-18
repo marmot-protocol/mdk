@@ -1222,17 +1222,24 @@ impl SqliteAppStorage {
                 .filter(|(group_id_hex, _)| !locally_deleted_group_ids.contains(group_id_hex.as_ref()))
             {
                 let group_id_hex = group_id_hex.as_ref();
-                // The stored row's Welcome, or `None` when the group has no row.
-                let stored_welcome = conn
+                // The stored row's Welcome and `kind = 1210` group-system
+                // eligibility, or `None` when the group has no row.
+                let stored_row = conn
                     .query_row_cached(
-                        "SELECT via_welcome_message_id_hex FROM account_groups
+                        "SELECT via_welcome_message_id_hex,
+                                (trim(profile_name) != '' OR (member_count IS NOT NULL AND member_count != 2))
+                         FROM account_groups
                          WHERE group_id_hex = ?1",
                         params![group_id_hex],
-                        |row| row.get::<_, Option<String>>(0),
+                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)? != 0)),
                     )
                     .optional()
                     .storage()?;
-                let group_was_new = stored_welcome.is_none();
+                let group_was_new = stored_row.is_none();
+                let old_group_system_eligible = stored_row.as_ref().map(|(_, eligible)| *eligible);
+                let stored_welcome = stored_row.map(|(welcome, _)| welcome);
+                let stored_member_count =
+                    group.member_count.and_then(|count| i64::try_from(count).ok());
                 let nostr_routing_last_epoch =
                     i64::try_from(group.nostr_routing_last_epoch).unwrap_or(i64::MAX);
                 let prior_nostr_routes_json = serde_json::to_string(&group.prior_nostr_routes)
@@ -1302,11 +1309,30 @@ impl SqliteAppStorage {
                         prior_nostr_routes_json,
                         now_i64,
                         now_i64,
-                        group.member_count.and_then(|count| i64::try_from(count).ok()),
+                        stored_member_count,
                         bool_i64(group.reinitialized),
                     ],
                 )
                 .storage()?;
+
+                // Invalidate the resolved head's unread readiness whenever a
+                // group is new or its `kind = 1210` group-system eligibility
+                // (`trim(profile_name) != '' OR member_count != 2`) flipped, so
+                // neither delta unread reuse nor `chat_list_projection_complete_tx`
+                // can retain stale unread membership across any writer (mdk#4517).
+                let new_group_system_eligible = !group.profile_name.trim_matches(' ').is_empty()
+                    || stored_member_count.is_some_and(|count| count != 2);
+                if old_group_system_eligible != Some(new_group_system_eligible) {
+                    let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(
+                        &conn,
+                        group_id_hex,
+                    )?;
+                    conn.execute_cached(
+                        "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+                        params![&head_hex],
+                    )
+                    .storage()?;
+                }
 
                 if group_was_new && !group.reinitialized {
                     queue_push_registration_share_on_join_tx(&conn, group_id_hex)?;

@@ -208,8 +208,11 @@ impl SqliteAccountStorage {
     ///
     /// Keeps `predecessor_group_id_hex` hidden (`reinitialized = 1`, `list_scope = 3`)
     /// so it never surfaces as a duplicate dead chat while its imported messages stitch
-    /// into the canonical head conversation. Returns whether the continuity edge is
-    /// new; an identical edge already held changes nothing.
+    /// into the canonical head conversation. Returns `true` when a new continuity edge
+    /// was inserted and `false` when the identical edge was already stored (replaying an
+    /// existing edge still ensures the hidden predecessor row and its suppressed
+    /// metadata exist, clears any predecessor unread dirty markers, and invalidates head
+    /// unread readiness when doing so).
     pub fn ensure_hidden_reinit_predecessor_for_import(
         &self,
         predecessor_group_id_hex: &str,
@@ -290,8 +293,10 @@ impl SqliteAccountStorage {
             // Ensure an imported predecessor has its suppressed chat_list_rows marker
             // if a chat_list_rows row exists, and only carry over state / re-anchor
             // read order class when inserting this continuity edge actually changed
-            // the head's lineage chain.
-            suppress_predecessor_chat_list_row_tx(&conn, &pred_hex)?;
+            // the head's lineage chain. Still invalidate the head's unread readiness
+            // if creating the missing predecessor row or suppressing predecessor
+            // dirty markers could hide unread messages recorded on that hop.
+            let discarded_dirty = suppress_predecessor_chat_list_row_tx(&conn, &pred_hex)?;
             if inserted {
                 let head_hex =
                     crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, &succ_hex)?;
@@ -307,6 +312,14 @@ impl SqliteAccountStorage {
                 prune_superseded_chain_read_items_tx(&conn, &head_hex)?;
                 reproject_stitched_chain_if_needed_tx(&conn, &succ_hex, &head_hex)?;
                 reanchor_head_read_order_class_tx(&conn, &head_hex, &source_chain_before)?;
+                conn.execute_cached(
+                    "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+                    params![&head_hex],
+                )
+                .storage()?;
+            } else if !pred_existed || discarded_dirty {
+                let head_hex =
+                    crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, &succ_hex)?;
                 conn.execute_cached(
                     "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
                     params![&head_hex],
@@ -391,17 +404,19 @@ fn reanchor_head_read_order_class_tx(
     Ok(())
 }
 
-fn suppress_predecessor_chat_list_row_tx(conn: &Connection, pred_hex: &str) -> StorageResult<()> {
+fn suppress_predecessor_chat_list_row_tx(conn: &Connection, pred_hex: &str) -> StorageResult<bool> {
     conn.execute_cached(
         "DELETE FROM chat_list_unread_messages WHERE group_id_hex = ?1",
         params![pred_hex],
     )
     .storage()?;
-    conn.execute_cached(
-        "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
-        params![pred_hex],
-    )
-    .storage()?;
+    let discarded_dirty = conn
+        .execute_cached(
+            "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
+            params![pred_hex],
+        )
+        .storage()?
+        > 0;
     let pred_exists: bool = conn
         .query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
@@ -410,15 +425,62 @@ fn suppress_predecessor_chat_list_row_tx(conn: &Connection, pred_hex: &str) -> S
         )
         .storage()?;
     if !pred_exists {
-        return Ok(());
+        return Ok(discarded_dirty);
     }
     conn.execute_cached(
-        "INSERT INTO chat_list_rows (group_id_hex, updated_at, list_scope, list_unread)
-         SELECT group_id_hex, updated_at, 3, 0
-         FROM account_groups
-         WHERE group_id_hex = ?1
+        "INSERT INTO chat_list_rows (
+             group_id_hex, archived, pending_confirmation, title, group_name,
+             avatar_url,
+             avatar_image_hash_hex, avatar_image_key_hex, avatar_image_nonce_hex,
+             avatar_image_upload_key_hex, avatar_media_type,
+             conversation_created_at, updated_at, self_membership,
+             list_scope, list_unread
+         )
+         SELECT
+             ag.group_id_hex,
+             ag.archived,
+             ag.pending_confirmation,
+             CASE WHEN trim(ag.profile_name) = '' THEN ag.group_id_hex ELSE ag.profile_name END,
+             ag.profile_name,
+             NULL,
+             ag.image_hash_hex,
+             ag.image_key_hex,
+             ag.image_nonce_hex,
+             ag.image_upload_key_hex,
+             ag.image_media_type,
+             ag.conversation_created_at,
+             MAX(
+                 ag.updated_at,
+                 COALESCE((
+                     SELECT MAX(c.updated_at)
+                     FROM account_group_app_components AS c
+                     WHERE c.group_id_hex = ag.group_id_hex
+                 ), 0)
+             ),
+             CASE ag.self_membership
+                 WHEN 'left' THEN 'left'
+                 WHEN 'removed' THEN 'removed'
+                 WHEN 'device_removed' THEN 'device_removed'
+                 ELSE 'member'
+             END,
+             3,
+             0
+         FROM account_groups AS ag
+         WHERE ag.group_id_hex = ?1
          ON CONFLICT(group_id_hex) DO UPDATE SET
+            archived = excluded.archived,
+            pending_confirmation = excluded.pending_confirmation,
+            title = excluded.title,
+            group_name = excluded.group_name,
+            avatar_url = NULL,
+            avatar_image_hash_hex = excluded.avatar_image_hash_hex,
+            avatar_image_key_hex = excluded.avatar_image_key_hex,
+            avatar_image_nonce_hex = excluded.avatar_image_nonce_hex,
+            avatar_image_upload_key_hex = excluded.avatar_image_upload_key_hex,
+            avatar_media_type = excluded.avatar_media_type,
+            conversation_created_at = excluded.conversation_created_at,
             updated_at = MAX(chat_list_rows.updated_at, excluded.updated_at),
+            self_membership = excluded.self_membership,
             list_scope = 3,
             list_unread = 0,
             unread_count = 0,
@@ -449,7 +511,7 @@ fn suppress_predecessor_chat_list_row_tx(conn: &Connection, pred_hex: &str) -> S
         params![pred_hex],
     )
     .storage()?;
-    Ok(())
+    Ok(discarded_dirty)
 }
 
 fn is_device_group_hex_tx(conn: &Connection, group_id_hex: &str) -> StorageResult<bool> {
@@ -685,8 +747,13 @@ fn stitch_single_edge_tx(
         stitched_at,
     )?;
     if !inserted {
-        if updated_pred_flag > 0 {
-            suppress_predecessor_chat_list_row_tx(conn, &pred_hex)?;
+        if updated_pred_flag > 0 && suppress_predecessor_chat_list_row_tx(conn, &pred_hex)? {
+            let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, &succ_hex)?;
+            conn.execute_cached(
+                "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+                params![&head_hex],
+            )
+            .storage()?;
         }
         return Ok(None);
     }
@@ -696,7 +763,7 @@ fn stitch_single_edge_tx(
     let head_hex = crate::app::reinit_lineage::resolve_reinit_head_hex_tx(conn, &succ_hex)?;
     carry_over_conversation_state_tx(conn, &pred_hex, &head_hex)?;
     if pred_projected {
-        suppress_predecessor_chat_list_row_tx(conn, &pred_hex)?;
+        let _ = suppress_predecessor_chat_list_row_tx(conn, &pred_hex)?;
     }
     carry_over_versioned_settings_and_small_state_tx(conn, &pred_hex, &head_hex, pred_projected)?;
     prune_superseded_chain_read_items_tx(conn, &head_hex)?;
@@ -738,30 +805,424 @@ fn reproject_stitched_chain_if_needed_tx(
     if split == 0 || split >= chain.len() {
         return Ok(());
     }
-    let side_has_app_events = |hops: &[String]| -> StorageResult<bool> {
-        if hops.is_empty() {
-            return Ok(false);
-        }
-        let placeholders = crate::in_placeholders(hops.len());
-        let values: Vec<rusqlite::types::Value> = hops
-            .iter()
-            .cloned()
-            .map(rusqlite::types::Value::Text)
-            .collect();
-        conn.prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM app_events WHERE group_id_hex IN ({placeholders}))"
-        ))
-        .storage()?
-        .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
-        .storage()
-    };
-    if side_has_app_events(&chain[..split])? && side_has_app_events(&chain[split..])? {
+    if chain_split_needs_reprojection_tx(conn, &chain[..split], &chain[split..])? {
         crate::app::timeline::rebuild_message_timeline_preserving_recovered_tags_tx(
             conn, head_hex,
         )?;
-        crate::app::chat_list::refresh_existing_chat_list_row_tx(conn, head_hex)?;
     }
+    crate::app::chat_list::refresh_existing_chat_list_row_tx(conn, head_hex)?;
     Ok(())
+}
+
+fn bounded_table_count_tx(
+    conn: &Connection,
+    table: &str,
+    hops: &[String],
+    cap: i64,
+) -> StorageResult<i64> {
+    if hops.is_empty() || cap <= 0 {
+        return Ok(0);
+    }
+    let placeholders = crate::in_placeholders(hops.len());
+    let mut values: Vec<rusqlite::types::Value> = hops
+        .iter()
+        .cloned()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    values.push(rusqlite::types::Value::Integer(cap));
+    conn.prepare_cached(&format!(
+        "SELECT count(*) FROM (
+            SELECT 1 FROM {table} WHERE group_id_hex IN ({placeholders}) LIMIT ?
+         )"
+    ))
+    .storage()?
+    .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
+    .storage()
+}
+
+/// Compare two table slices' cardinalities in `O(min(|A|, |B|))` using
+/// exponentially growing bounded `LIMIT` probes so a 100k-row side is never
+/// scanned just to prove it is larger than a small side (mdk#4517).
+fn table_count_le_other_tx(
+    conn: &Connection,
+    table_a: &str,
+    hops_a: &[String],
+    table_b: &str,
+    hops_b: &[String],
+) -> StorageResult<bool> {
+    let mut cap: i64 = 65;
+    loop {
+        let count_a = bounded_table_count_tx(conn, table_a, hops_a, cap)?;
+        let count_b = bounded_table_count_tx(conn, table_b, hops_b, cap)?;
+        if count_a < cap || count_b < cap {
+            return Ok(count_a <= count_b);
+        }
+        match cap.checked_mul(4) {
+            Some(next) => cap = next,
+            None => return Ok(true),
+        }
+    }
+}
+
+fn cross_split_exists_tx(
+    conn: &Connection,
+    sql: &str,
+    a: &[String],
+    b: &[String],
+) -> StorageResult<bool> {
+    let values: Vec<rusqlite::types::Value> = a
+        .iter()
+        .chain(b.iter())
+        .cloned()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    conn.prepare_cached(sql)
+        .storage()?
+        .query_row(rusqlite::params_from_iter(values.iter()), |row| row.get(0))
+        .storage()
+}
+
+/// Check whether any `agent_item_expired_targets` row in `expired_hops` matches
+/// an `app_events` or `message_modifier_edges` row in `other_hops`, driving
+/// each probe from whichever relation is smaller in `O(min(|expired|, |other|))`.
+fn expired_targets_cross_split_tx(
+    conn: &Connection,
+    expired_hops: &[String],
+    other_hops: &[String],
+) -> StorageResult<bool> {
+    if bounded_table_count_tx(conn, "agent_item_expired_targets", expired_hops, 1)? == 0 {
+        return Ok(false);
+    }
+    let exp_in = crate::in_placeholders(expired_hops.len());
+    let other_in = crate::in_placeholders(other_hops.len());
+    let matches_events = if table_count_le_other_tx(
+        conn,
+        "agent_item_expired_targets",
+        expired_hops,
+        "app_events",
+        other_hops,
+    )? {
+        cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM agent_item_expired_targets AS e
+                    CROSS JOIN app_events AS a
+                      ON a.message_id_hex = e.message_id_hex
+                    WHERE e.group_id_hex IN ({exp_in})
+                      AND a.group_id_hex IN ({other_in})
+                 )"
+            ),
+            expired_hops,
+            other_hops,
+        )?
+    } else {
+        cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM app_events AS a
+                    CROSS JOIN agent_item_expired_targets AS e
+                      ON e.message_id_hex = a.message_id_hex
+                    WHERE a.group_id_hex IN ({other_in})
+                      AND e.group_id_hex IN ({exp_in})
+                 )"
+            ),
+            other_hops,
+            expired_hops,
+        )?
+    };
+    if matches_events {
+        return Ok(true);
+    }
+    if table_count_le_other_tx(
+        conn,
+        "agent_item_expired_targets",
+        expired_hops,
+        "message_modifier_edges",
+        other_hops,
+    )? {
+        cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM agent_item_expired_targets AS e
+                    CROSS JOIN message_modifier_edges AS m
+                      ON m.target_message_id_hex = e.message_id_hex
+                    WHERE e.group_id_hex IN ({exp_in})
+                      AND m.group_id_hex IN ({other_in})
+                 )"
+            ),
+            expired_hops,
+            other_hops,
+        )
+    } else {
+        cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM message_modifier_edges AS m
+                    CROSS JOIN agent_item_expired_targets AS e
+                      ON e.message_id_hex = m.target_message_id_hex
+                    WHERE m.group_id_hex IN ({other_in})
+                      AND e.group_id_hex IN ({exp_in})
+                 )"
+            ),
+            other_hops,
+            expired_hops,
+        )
+    }
+}
+
+/// Check whether any `message_modifier_edges` row in `modifier_hops` targets an
+/// `app_events` row in `event_hops`, choosing the driving relation by comparing
+/// actual edge count against event count in `O(min(|edges|, |events|))`.
+fn modifier_edges_vs_events_cross_split_tx(
+    conn: &Connection,
+    modifier_hops: &[String],
+    event_hops: &[String],
+) -> StorageResult<bool> {
+    if bounded_table_count_tx(conn, "message_modifier_edges", modifier_hops, 1)? == 0 {
+        return Ok(false);
+    }
+    let mod_in = crate::in_placeholders(modifier_hops.len());
+    let ev_in = crate::in_placeholders(event_hops.len());
+    if table_count_le_other_tx(
+        conn,
+        "message_modifier_edges",
+        modifier_hops,
+        "app_events",
+        event_hops,
+    )? {
+        cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM message_modifier_edges AS m
+                    CROSS JOIN app_events AS a
+                      ON a.message_id_hex = m.target_message_id_hex
+                    WHERE m.group_id_hex IN ({mod_in})
+                      AND a.group_id_hex IN ({ev_in})
+                 )"
+            ),
+            modifier_hops,
+            event_hops,
+        )
+    } else {
+        cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM app_events AS a
+                    CROSS JOIN message_modifier_edges AS m
+                      ON m.target_message_id_hex = a.message_id_hex
+                    WHERE a.group_id_hex IN ({ev_in})
+                      AND m.group_id_hex IN ({mod_in})
+                 )"
+            ),
+            event_hops,
+            modifier_hops,
+        )
+    }
+}
+
+/// Check whether `message_modifier_edges` on `left` and `right` share any
+/// `target_message_id_hex` (e.g. held agent items whose edits span hops),
+/// short-circuiting when either side has zero edges and driving from the side
+/// with fewer edges in `O(min(|edges_left|, |edges_right|))`.
+fn modifier_edges_vs_modifier_edges_cross_split_tx(
+    conn: &Connection,
+    left: &[String],
+    right: &[String],
+) -> StorageResult<bool> {
+    if bounded_table_count_tx(conn, "message_modifier_edges", left, 1)? == 0
+        || bounded_table_count_tx(conn, "message_modifier_edges", right, 1)? == 0
+    {
+        return Ok(false);
+    }
+    let (small_mod, large_mod) = if table_count_le_other_tx(
+        conn,
+        "message_modifier_edges",
+        right,
+        "message_modifier_edges",
+        left,
+    )? {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let small_in = crate::in_placeholders(small_mod.len());
+    let large_in = crate::in_placeholders(large_mod.len());
+    cross_split_exists_tx(
+        conn,
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM message_modifier_edges AS s
+                CROSS JOIN message_modifier_edges AS l
+                  ON l.target_message_id_hex = s.target_message_id_hex
+                WHERE s.group_id_hex IN ({small_in})
+                  AND l.group_id_hex IN ({large_in})
+             )"
+        ),
+        small_mod,
+        large_mod,
+    )
+}
+
+/// Whether stitching `left` and `right` can change any projected timeline,
+/// report, or attachment row compared to the two halves projected independently.
+///
+/// Only cross-split references (modifier edges targeting an event or sharing a
+/// target across the split, duplicate `message_id_hex` rows across the split,
+/// or cross-split expired-agent tombstones or moderation removals) can alter an
+/// already-projected hop. Skipping the full chain rebuild when none exist avoids
+/// deleting and re-inserting thousands of predecessor rows on every `ReInit`
+/// join (mdk#4517).
+fn chain_split_needs_reprojection_tx(
+    conn: &Connection,
+    left: &[String],
+    right: &[String],
+) -> StorageResult<bool> {
+    if left.is_empty() || right.is_empty() {
+        return Ok(false);
+    }
+    let left_has_events = bounded_table_count_tx(conn, "app_events", left, 1)? > 0;
+    let right_has_events = bounded_table_count_tx(conn, "app_events", right, 1)? > 0;
+    if !left_has_events && !right_has_events {
+        return Ok(false);
+    }
+
+    // Even when retention has emptied one side's `app_events`, its durable
+    // `agent_item_expired_targets` tombstones can still suppress a held agent
+    // item edited on the opposite side.
+    if !left_has_events {
+        return expired_targets_cross_split_tx(conn, left, right);
+    }
+    if !right_has_events {
+        return expired_targets_cross_split_tx(conn, right, left);
+    }
+
+    // Drive event/removal joins from the smaller `app_events` side, chosen via
+    // exponentially bounded probes in `O(min(|left|, |right|))`.
+    let (small, large) = if table_count_le_other_tx(conn, "app_events", right, "app_events", left)?
+    {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    let small_in = crate::in_placeholders(small.len());
+    let large_in = crate::in_placeholders(large.len());
+
+    // 1. Duplicate message_id_hex across the split (also covers cross-split
+    //    content_scrubbed rows and kept_recipient_receipts, whose composite FK
+    //    references app_events(group_id_hex, message_id_hex)).
+    if cross_split_exists_tx(
+        conn,
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM app_events AS s
+                CROSS JOIN app_events AS l
+                  ON l.message_id_hex = s.message_id_hex
+                WHERE s.group_id_hex IN ({small_in})
+                  AND l.group_id_hex IN ({large_in})
+             )"
+        ),
+        small,
+        large,
+    )? {
+        return Ok(true);
+    }
+
+    // 2. Modifier edges on either side targeting an app_events row on the
+    //    opposite side, or opposite-side modifiers sharing a target (e.g. held
+    //    agent items whose edits span hops). Each join independently picks the
+    //    smaller relation because a single multi-target delete can emit many edges.
+    if modifier_edges_vs_events_cross_split_tx(conn, small, large)?
+        || modifier_edges_vs_events_cross_split_tx(conn, large, small)?
+        || modifier_edges_vs_modifier_edges_cross_split_tx(conn, small, large)?
+    {
+        return Ok(true);
+    }
+
+    // 3. Cross-split expired agent-item tombstones (driving relation chosen
+    //    independently of surviving event count) and validated/legacy-held
+    //    moderation removals (whose FK bounds them by `app_events` size).
+    if expired_targets_cross_split_tx(conn, small, large)?
+        || expired_targets_cross_split_tx(conn, large, small)?
+        || cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM content_removal_validation AS v
+                    CROSS JOIN app_events AS a
+                      ON a.message_id_hex = v.target_message_id_hex
+                    WHERE v.group_id_hex IN ({small_in})
+                      AND v.state = 2
+                      AND a.group_id_hex IN ({large_in})
+                 )"
+            ),
+            small,
+            large,
+        )?
+        || cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM app_events AS a
+                    CROSS JOIN content_removal_validation AS v
+                      ON v.target_message_id_hex = a.message_id_hex
+                    WHERE a.group_id_hex IN ({small_in})
+                      AND v.group_id_hex IN ({large_in})
+                      AND v.state = 2
+                 )"
+            ),
+            small,
+            large,
+        )?
+        || cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM content_removal_legacy_holds AS h
+                    CROSS JOIN app_events AS a
+                      ON a.message_id_hex = h.target_message_id_hex
+                    WHERE h.group_id_hex IN ({small_in})
+                      AND a.group_id_hex IN ({large_in})
+                 )"
+            ),
+            small,
+            large,
+        )?
+        || cross_split_exists_tx(
+            conn,
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM app_events AS a
+                    CROSS JOIN content_removal_legacy_holds AS h
+                      ON h.target_message_id_hex = a.message_id_hex
+                    WHERE a.group_id_hex IN ({small_in})
+                      AND h.group_id_hex IN ({large_in})
+                 )"
+            ),
+            small,
+            large,
+        )?
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn insert_app_continuity_edge_tx(
@@ -2730,5 +3191,492 @@ mod tests {
             store.stitch_all_pending_reinit_continuity(30).unwrap()
         });
         assert!(stitched.is_empty());
+    }
+
+    #[test]
+    fn stitch_without_cross_hop_references_skips_predecessor_timeline_rebuild() {
+        // mdk#4517: when predecessor and successor have independent messages
+        // with no cross-split references, stitching must not DELETE + re-insert
+        // the predecessor's message_timeline rows, while a cross-split report
+        // still triggers full reprojection.
+        use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_REPORT};
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let make_event = |group_hex: &str,
+                          msg_hex: &str,
+                          kind: u64,
+                          sender: &str,
+                          plaintext: &str,
+                          tags: Vec<Vec<String>>,
+                          recorded_at: u64,
+                          moderation_grant: bool| crate::StoredAppEvent {
+            group_id_hex: group_hex.to_owned(),
+            message_id_hex: msg_hex.to_owned(),
+            source_message_id_hex: Some(format!("src-{msg_hex}")),
+            source_epoch: Some(1),
+            direction: "received".to_owned(),
+            sender: sender.to_owned(),
+            plaintext: plaintext.to_owned(),
+            kind,
+            tags,
+            recorded_at,
+            received_at: recorded_at,
+            origin_commit_id: None,
+            moderation_grant,
+        };
+        let g1 = gid(201);
+        let g2 = gid(202);
+        let g1_hex = hex::encode(g1.as_slice());
+        let g2_hex = hex::encode(g2.as_slice());
+        let author = "aa".repeat(32);
+        let m1 = "a1".repeat(32);
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES ('{g1_hex}', '', 'member', 100), ('{g2_hex}', '', 'member', 200);"
+            ))
+            .unwrap();
+        }
+        app.record_app_event(&make_event(
+            &g1_hex,
+            &m1,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            &author,
+            "predecessor message",
+            Vec::new(),
+            10,
+            false,
+        ))
+        .unwrap();
+        // Pre-materialize an empty chat_list_rows row for g2 (having only an
+        // unrelated reaction with no local target) so stitching g1 -> g2 must
+        // refresh g2's preview from g1 even while skipping g1's timeline rebuild.
+        let g2_react = "a9".repeat(32);
+        app.record_app_event(&make_event(
+            &g2_hex,
+            &g2_react,
+            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_REACTION,
+            &author,
+            "👍",
+            vec![vec!["e".into(), "ff".repeat(32)]],
+            15,
+            false,
+        ))
+        .unwrap();
+        let initial_g2_row = app
+            .refresh_chat_list_row(&author, &g2_hex, &|_, _| false)
+            .unwrap()
+            .expect("g2 chat list row materialized before stitch");
+        assert!(
+            initial_g2_row.last_message.is_none(),
+            "g2 starts with an empty preview before stitching"
+        );
+
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER forbid_pred_timeline_delete
+                 BEFORE DELETE ON message_timeline
+                 WHEN OLD.group_id_hex = '{g1_hex}'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'predecessor timeline must not be rebuilt without cross-split references');
+                 END;"
+            ))
+            .unwrap();
+        }
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: g1,
+                successor_group_id: g2,
+                old_group_epoch: EpochId(2),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .stitch_all_pending_reinit_continuity(300)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.chat_list_row(&g2_hex)
+                .unwrap()
+                .expect("head chat list row refreshed on stitch")
+                .last_message
+                .expect("predecessor chat message populates head preview on first read")
+                .message_id_hex,
+            m1
+        );
+        assert_eq!(
+            app.timeline_message(&g2_hex, &m1)
+                .unwrap()
+                .expect("predecessor message remains readable via head")
+                .plaintext,
+            "predecessor message"
+        );
+
+        // Cross-split report on successor targeting predecessor message MUST still reproject.
+        let g3 = gid(203);
+        let g4 = gid(204);
+        let g3_hex = hex::encode(g3.as_slice());
+        let g4_hex = hex::encode(g4.as_slice());
+        let m3 = "a3".repeat(32);
+        let reporter = "bb".repeat(32);
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES ('{g3_hex}', '', 'member', 100), ('{g4_hex}', '', 'member', 200);"
+            ))
+            .unwrap();
+        }
+        app.record_app_event(&make_event(
+            &g3_hex,
+            &m3,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            &author,
+            "reported predecessor message",
+            Vec::new(),
+            10,
+            false,
+        ))
+        .unwrap();
+        app.record_app_event(&make_event(
+            &g4_hex,
+            &"r9".repeat(32),
+            MARMOT_APP_EVENT_KIND_REPORT,
+            &reporter,
+            "spam",
+            vec![
+                vec!["e".into(), m3.clone(), "spam".into()],
+                vec!["p".into(), author.clone()],
+            ],
+            20,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            !app.timeline_message(&g3_hex, &m3)
+                .unwrap()
+                .unwrap()
+                .has_reports
+        );
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: g3,
+                successor_group_id: g4,
+                old_group_epoch: EpochId(2),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .stitch_all_pending_reinit_continuity(300)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            app.timeline_message(&g4_hex, &m3)
+                .unwrap()
+                .unwrap()
+                .has_reports,
+            "cross-split report must trigger reprojection during stitch"
+        );
+
+        // Retention-emptied predecessor (0 app_events, 1 agent_item_expired_targets
+        // tombstone) stitched to a successor holding a valid agent-item edit MUST
+        // still reproject and suppress the held item.
+        let g5 = gid(205);
+        let g6 = gid(206);
+        let g5_hex = hex::encode(g5.as_slice());
+        let g6_hex = hex::encode(g6.as_slice());
+        let expired_agent_item = "e5".repeat(32);
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                 VALUES ('{g5_hex}', '', 'member', 100), ('{g6_hex}', '', 'member', 200);
+                 INSERT INTO agent_item_expired_targets(group_id_hex, message_id_hex)
+                 VALUES ('{g5_hex}', '{expired_agent_item}');"
+            ))
+            .unwrap();
+        }
+        app.record_app_event(&make_event(
+            &g6_hex,
+            &"ed".repeat(32),
+            cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT,
+            &author,
+            "held item body",
+            vec![
+                vec!["e".into(), expired_agent_item.clone()],
+                vec!["v".into(), "2".into()],
+                vec!["state".into(), "done".into()],
+                vec!["title".into(), "Plan".into()],
+                vec!["harness".into(), "test".into()],
+                vec!["item_id".into(), "item-1".into()],
+                vec!["seq".into(), "1".into()],
+                vec!["fields".into(), r#"{"type":"plan"}"#.into()],
+            ],
+            25,
+            false,
+        ))
+        .unwrap();
+        assert!(
+            app.timeline_message(&g6_hex, &expired_agent_item)
+                .unwrap()
+                .is_some(),
+            "before stitching, successor edit creates a visible held agent item"
+        );
+        store
+            .record_group_reinit_lineage(&GroupReInitLineageEdge {
+                predecessor_group_id: g5,
+                successor_group_id: g6,
+                old_group_epoch: EpochId(2),
+                new_ciphersuite: 0x0021,
+                authenticated_at: Timestamp(300),
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .stitch_all_pending_reinit_continuity(300)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            app.timeline_message(&g6_hex, &expired_agent_item)
+                .unwrap()
+                .is_none(),
+            "expired agent-item tombstone on event-empty predecessor must suppress successor held item"
+        );
+    }
+
+    #[test]
+    fn chain_split_needs_reprojection_stays_bounded_on_skewed_histories() {
+        // mdk#4517: exponentially bounded probes must select the smaller side
+        // in O(min(|left|, |right|)) — never scanning a 10,000-row larger side —
+        // across all three shapes:
+        // 1. Both sides saturate 65 events (65 vs 10,000 + populated auxiliary tables).
+        // 2. Event-empty side with 1 tombstone vs 10,000 events, and 10,000 tombstones vs 1 event.
+        // 3. 1 surviving event + 10,000 tombstones vs 2 surviving events.
+        use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measured};
+        let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let small_hex = hex::encode(gid(210).as_slice());
+        let large_hex = hex::encode(gid(211).as_slice());
+        let empty_one_exp_hex = hex::encode(gid(212).as_slice());
+        let empty_many_exp_hex = hex::encode(gid(213).as_slice());
+        let one_event_hex = hex::encode(gid(214).as_slice());
+        let one_event_many_exp_hex = hex::encode(gid(215).as_slice());
+        let two_events_hex = hex::encode(gid(216).as_slice());
+        let many_mod_edges_hex = hex::encode(gid(217).as_slice());
+        let plain_66_hex = hex::encode(gid(218).as_slice());
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            for g in [
+                &small_hex,
+                &large_hex,
+                &empty_one_exp_hex,
+                &empty_many_exp_hex,
+                &one_event_hex,
+                &one_event_many_exp_hex,
+                &two_events_hex,
+                &many_mod_edges_hex,
+                &plain_66_hex,
+            ] {
+                conn.execute(
+                    "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
+                     VALUES (?1, '', 'member', 100)",
+                    params![g],
+                )
+                .unwrap();
+            }
+            for i in 0..65u32 {
+                conn.execute(
+                    "INSERT INTO app_events(
+                        group_id_hex, message_id_hex, direction, sender, plaintext,
+                        kind, tags_json, recorded_at, received_at
+                     ) VALUES (?1, ?2, 'received', 'aa', 'hi', 9, '[]', 10, 10)",
+                    params![&small_hex, format!("small-msg-{i:04}")],
+                )
+                .unwrap();
+            }
+            for i in 0..10_000u32 {
+                let msg_id = format!("large-msg-{i:05}");
+                conn.execute(
+                    "INSERT INTO app_events(
+                        group_id_hex, message_id_hex, direction, sender, plaintext,
+                        kind, tags_json, recorded_at, received_at
+                     ) VALUES (?1, ?2, 'received', 'aa', 'hi', 9, '[]', 10, 10)",
+                    params![&large_hex, &msg_id],
+                )
+                .unwrap();
+                if i < 500 {
+                    conn.execute(
+                        "INSERT INTO agent_item_expired_targets(group_id_hex, message_id_hex)
+                         VALUES (?1, ?2)",
+                        params![&large_hex, format!("large-exp-{i:04}")],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO content_removal_validation(
+                            group_id_hex, message_id_hex, state, target_message_id_hex
+                         ) VALUES (?1, ?2, 2, ?3)",
+                        params![&large_hex, &msg_id, format!("large-rem-{i:04}")],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO agent_item_expired_targets(group_id_hex, message_id_hex)
+                     VALUES (?1, ?2)",
+                    params![&empty_many_exp_hex, format!("em-exp-{i:05}")],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO agent_item_expired_targets(group_id_hex, message_id_hex)
+                     VALUES (?1, ?2)",
+                    params![&one_event_many_exp_hex, format!("oem-exp-{i:05}")],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO agent_item_expired_targets(group_id_hex, message_id_hex)
+                 VALUES (?1, 'single-exp-0001')",
+                params![&empty_one_exp_hex],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_events(
+                    group_id_hex, message_id_hex, direction, sender, plaintext,
+                    kind, tags_json, recorded_at, received_at
+                 ) VALUES (?1, 'single-ev-0001', 'received', 'aa', 'hi', 9, '[]', 10, 10)",
+                params![&one_event_hex],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO app_events(
+                    group_id_hex, message_id_hex, direction, sender, plaintext,
+                    kind, tags_json, recorded_at, received_at
+                 ) VALUES (?1, 'oem-ev-0001', 'received', 'aa', 'hi', 9, '[]', 10, 10)",
+                params![&one_event_many_exp_hex],
+            )
+            .unwrap();
+            for i in 0..2u32 {
+                conn.execute(
+                    "INSERT INTO app_events(
+                        group_id_hex, message_id_hex, direction, sender, plaintext,
+                        kind, tags_json, recorded_at, received_at
+                     ) VALUES (?1, ?2, 'received', 'aa', 'hi', 9, '[]', 10, 10)",
+                    params![&two_events_hex, format!("two-ev-{i:04}")],
+                )
+                .unwrap();
+            }
+            // Multi-target deletion fixture: 65 events emitting 64 modifier
+            // edges each (4,160 edges) vs 66 ordinary events with 0 edges.
+            for i in 0..65u32 {
+                let del_id = format!("mmod-del-{i:04}");
+                conn.execute(
+                    "INSERT INTO app_events(
+                        group_id_hex, message_id_hex, direction, sender, plaintext,
+                        kind, tags_json, recorded_at, received_at
+                     ) VALUES (?1, ?2, 'received', 'aa', '', 5, '[]', 10, 10)",
+                    params![&many_mod_edges_hex, &del_id],
+                )
+                .unwrap();
+                for t in 0..64u32 {
+                    conn.execute(
+                        "INSERT INTO message_modifier_edges(
+                            group_id_hex, modifier_message_id_hex, target_message_id_hex,
+                            kind, sender, recorded_at
+                         ) VALUES (?1, ?2, ?3, 5, 'aa', 10)",
+                        params![
+                            &many_mod_edges_hex,
+                            &del_id,
+                            format!("mmod-tgt-{i:04}-{t:02}")
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+            for i in 0..66u32 {
+                conn.execute(
+                    "INSERT INTO app_events(
+                        group_id_hex, message_id_hex, direction, sender, plaintext,
+                        kind, tags_json, recorded_at, received_at
+                     ) VALUES (?1, ?2, 'received', 'aa', 'hi', 9, '[]', 10, 10)",
+                    params![&plain_66_hex, format!("plain66-ev-{i:04}")],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT;").unwrap();
+        }
+
+        let small_side = vec![small_hex];
+        let large_side = vec![large_hex];
+        let empty_one_exp = vec![empty_one_exp_hex];
+        let empty_many_exp = vec![empty_many_exp_hex];
+        let one_event = vec![one_event_hex];
+        let one_event_many_exp = vec![one_event_many_exp_hex];
+        let two_events = vec![two_events_hex];
+        let many_mod_edges = vec![many_mod_edges_hex];
+        let plain_66 = vec![plain_66_hex];
+        for (label, left, right, budget) in [
+            (
+                "65 vs 10,000 events (small-left)",
+                &small_side,
+                &large_side,
+                12_000,
+            ),
+            (
+                "10,000 vs 65 events (small-right)",
+                &large_side,
+                &small_side,
+                12_000,
+            ),
+            (
+                "1 tombstone (empty events) vs 10,000 events",
+                &empty_one_exp,
+                &large_side,
+                2_500,
+            ),
+            (
+                "10,000 tombstones (empty events) vs 1 event",
+                &empty_many_exp,
+                &one_event,
+                2_500,
+            ),
+            (
+                "1 event + 10,000 tombstones vs 2 events",
+                &one_event_many_exp,
+                &two_events,
+                3_500,
+            ),
+            (
+                "65 events / 4,160 modifier edges vs 66 ordinary events",
+                &many_mod_edges,
+                &plain_66,
+                12_000,
+            ),
+            (
+                "66 ordinary events vs 65 events / 4,160 modifier edges",
+                &plain_66,
+                &many_mod_edges,
+                12_000,
+            ),
+        ] {
+            let needs = measured(&store, label, budget, || {
+                let conn = store.lock().unwrap();
+                super::chain_split_needs_reprojection_tx(&conn, left, right).unwrap()
+            });
+            assert!(!needs, "{label} has no cross-split references");
+        }
     }
 }

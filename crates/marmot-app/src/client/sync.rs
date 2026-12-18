@@ -6169,10 +6169,11 @@ impl AppClient {
         #[cfg(not(test))]
         let audit_fail_before_commit = false;
         let mut known_not_committed = audit_fail_before_commit;
-        // Taken before the save: a foreign commit during or after it stays
-        // visible to the next skip, at the cost of one extra rebuild. A read
-        // after the save could already include a commit the chat list
-        // rebuilt before (mdk#2923).
+        // Sample `PRAGMA data_version` before the save and again after it
+        // commits: any foreign commit before or during the save changes the
+        // version and invalidates the warmed chat list, while our own
+        // connection's commit leaves `data_version` unchanged (mdk#2923,
+        // mdk#4517).
         let pre_save_commit_version = storage
             .as_ref()
             .ok()
@@ -6221,6 +6222,7 @@ impl AppClient {
                     .cloned()
                     .collect(),
             };
+            let local_account_id_hex = hex::encode(self.adapter.account_id().as_slice());
             let created_chat_list_row = if let Some(group_id_hex) = created_group_id_hex {
                 Some(
                     self.app
@@ -6228,6 +6230,7 @@ impl AppClient {
                             &delta,
                             &frontiers_to_clear,
                             &application_event_ids_to_ack,
+                            &local_account_id_hex,
                             group_id_hex,
                         )?,
                 )
@@ -6237,6 +6240,7 @@ impl AppClient {
                     &delta,
                     &frontiers_to_clear,
                     &application_event_ids_to_ack,
+                    Some(&local_account_id_hex),
                 )?;
                 None
             };
@@ -6260,11 +6264,13 @@ impl AppClient {
             }
         }
         if result.is_ok() {
-            // A delta save marks the whole chat list stale, so it covers
-            // every foreign commit before it. A created-row save refreshes
-            // only its new row (the whole list only when other groups were
-            // dirty too), so it compares versions as a skip does: a foreign
-            // commit since the last checkpoint invalidates the list here.
+            // Delta and created-row saves refresh only their touched group rows
+            // (zero rows when `delta.groups` is empty) so they never force a
+            // full-account chat-list rebuild on every checkpoint (mdk#4517).
+            // Compare both pre- and post-save `PRAGMA data_version` samples so
+            // any foreign commit before OR during the save invalidates the
+            // warmed list (our own connection's commit never changes
+            // `data_version`).
             if changed_groups != 0 || created_group_id_hex.is_some() {
                 if storage.as_ref().is_ok_and(|account| {
                     account.app_storage().is_current_thread_transaction_owner()
@@ -6278,13 +6284,18 @@ impl AppClient {
                     self.pending_projection_updates.extend(stitched);
                 }
             }
-            if created_group_id_hex.is_some()
-                && (pre_save_commit_version.is_none()
-                    || self.observed_commit_version != pre_save_commit_version)
+            let post_save_commit_version = storage
+                .as_ref()
+                .ok()
+                .and_then(|storage| storage.app_storage().foreign_commit_version().ok());
+            if pre_save_commit_version.is_none()
+                || post_save_commit_version.is_none()
+                || self.observed_commit_version != pre_save_commit_version
+                || post_save_commit_version != pre_save_commit_version
             {
                 self.app.invalidate_chat_list_projection(&self.state.label);
             }
-            self.observed_commit_version = pre_save_commit_version;
+            self.observed_commit_version = post_save_commit_version;
         }
         if let Some(probe) = &mut self.audit_v5_probe {
             probe.finish_checkpoint(audit_updates, result.is_ok(), audit_fail_before_commit);

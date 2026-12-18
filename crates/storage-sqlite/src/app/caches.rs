@@ -14,7 +14,6 @@
 //! SQLite drops those with the table. Views that name a cache table survive
 //! the drop and read the recreated table.
 
-use crate::SqliteResultExt;
 use crate::app::chat_list::{
     MentionClassifier, rebuild_all_chat_list_rows_tx, rebuild_existing_chat_list_row_for_group_tx,
 };
@@ -23,12 +22,22 @@ use crate::app::reinit_lineage::{has_any_continuity_tx, resolve_reinit_head_hex_
 use crate::app::timeline::{
     rebuild_message_timeline_for_group_tx, rebuild_message_timeline_preserving_recovered_tags_tx,
 };
+use crate::{SqliteResultExt, u64_to_i64};
+use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM;
 use cgka_traits::storage::StorageResult;
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const REINIT_TIMELINE_CONTINUITY_CACHE: &str = "reinit_timeline_continuity";
 const REINIT_TIMELINE_CONTINUITY_VERSION: i64 = 1;
+const GROUP_SYSTEM_UNREAD_CORRELATION_CACHE: &str = "group_system_unread_correlation";
+const GROUP_SYSTEM_UNREAD_CORRELATION_VERSION: i64 = 1;
+
+#[derive(Debug, Default)]
+pub(crate) struct InstalledCaches {
+    pub(crate) timeline_rebuilt: bool,
+    pub(crate) chat_list_rebuilt: bool,
+}
 
 /// One cache: its tables, the DDL that creates them and the function that
 /// fills them.
@@ -101,8 +110,9 @@ impl SqliteAppStorage {
     /// Bring every cache to its registered version. Call once per account
     /// open, before any reader holds the storage.
     pub fn install_caches(&self, context: &CacheRebuildContext<'_>) -> StorageResult<()> {
-        let timeline_rebuilt = install(self, CACHES, context)?;
-        ensure_stitched_reinit_timelines_reprojected(self, timeline_rebuilt, context)
+        let installed = install(self, CACHES, context)?;
+        ensure_stitched_reinit_timelines_reprojected(self, installed.timeline_rebuilt, context)?;
+        ensure_group_system_unread_repaired(self, installed.chat_list_rebuilt, context)
     }
 }
 
@@ -130,8 +140,8 @@ pub(crate) fn install(
     storage: &SqliteAppStorage,
     caches: &[CacheSchema],
     context: &CacheRebuildContext<'_>,
-) -> StorageResult<bool> {
-    let mut timeline_rebuilt = false;
+) -> StorageResult<InstalledCaches> {
+    let mut installed_caches = InstalledCaches::default();
     for cache in caches {
         storage.with_transaction(|| {
             let conn = storage.lock()?;
@@ -139,7 +149,10 @@ pub(crate) fn install(
                 return Ok(());
             }
             if cache.name == TIMELINE.name {
-                timeline_rebuilt = true;
+                installed_caches.timeline_rebuilt = true;
+            }
+            if cache.name == CHAT_LIST.name {
+                installed_caches.chat_list_rebuilt = true;
             }
             for table in cache.tables {
                 // Emptied first so the delete triggers clear what the rows
@@ -152,7 +165,7 @@ pub(crate) fn install(
             record_version_tx(&conn, cache.name, cache.version)
         })?;
     }
-    Ok(timeline_rebuilt)
+    Ok(installed_caches)
 }
 
 /// Databases stitched by PR #4170 (including Canary/RC builds from `master`)
@@ -203,6 +216,143 @@ fn ensure_stitched_reinit_timelines_reprojected(
             &conn,
             REINIT_TIMELINE_CONTINUITY_CACHE,
             REINIT_TIMELINE_CONTINUITY_VERSION,
+        )
+    })
+}
+
+/// Databases built before the correlated `account_groups` predicate in
+/// `chat_list_activity_filter_sql` (mdk#4517) could record phantom unread rows
+/// for `kind = 1210` group-system events in unnamed 2-member direct chats (or
+/// ineligible ReInit predecessor hops) whenever any other group in the account
+/// was named or had `member_count != 2`.
+///
+/// This one-shot repair marker (`group_system_unread_correlation`) rebuilds
+/// only lineage heads that have both a `kind = 1210` row on an ineligible hop
+/// and non-empty persisted unread state, leaving unaffected conversations
+/// untouched on account open.
+fn ensure_group_system_unread_repaired(
+    storage: &SqliteAppStorage,
+    chat_list_rebuilt: bool,
+    context: &CacheRebuildContext<'_>,
+) -> StorageResult<()> {
+    storage.with_transaction(|| {
+        let conn = storage.lock()?;
+        if installed_version_tx(&conn, GROUP_SYSTEM_UNREAD_CORRELATION_CACHE)?
+            == Some(GROUP_SYSTEM_UNREAD_CORRELATION_VERSION)
+        {
+            return Ok(());
+        }
+        if !chat_list_rebuilt {
+            let group_system_kind = u64_to_i64(MARMOT_APP_EVENT_KIND_GROUP_SYSTEM)?;
+            let candidate_hops: Vec<String> = conn
+                .prepare(
+                    "SELECT ag.group_id_hex
+                     FROM account_groups AS ag
+                     WHERE COALESCE(trim(ag.profile_name), '') = ''
+                       AND (ag.member_count IS NULL OR ag.member_count = 2)
+                       AND EXISTS (
+                           SELECT 1 FROM message_timeline AS mt
+                           WHERE mt.group_id_hex = ag.group_id_hex
+                             AND mt.kind = ?1
+                       )
+                     UNION
+                     SELECT DISTINCT rc.predecessor_group_id_hex
+                     FROM app_group_reinit_continuity AS rc
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM account_groups AS ag
+                         WHERE ag.group_id_hex = rc.predecessor_group_id_hex
+                     )
+                       AND EXISTS (
+                           SELECT 1 FROM message_timeline AS mt
+                           WHERE mt.group_id_hex = rc.predecessor_group_id_hex
+                             AND mt.kind = ?1
+                       )",
+                )
+                .storage()?
+                .query_map([group_system_kind], |row| row.get::<_, String>(0))
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?;
+            let mut hops_by_head: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for hop_hex in candidate_hops {
+                let head_hex = resolve_reinit_head_hex_tx(&conn, &hop_hex)?;
+                hops_by_head.entry(head_hex).or_default().push(hop_hex);
+            }
+            for (head_hex, ineligible_hops) in hops_by_head {
+                let mut has_phantom_unread_row = false;
+                for hop_hex in &ineligible_hops {
+                    let hit: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1
+                                 FROM message_timeline AS mt
+                                 JOIN chat_list_unread_messages AS u
+                                   ON u.group_id_hex = ?1
+                                  AND u.message_id_hex = mt.message_id_hex
+                                 WHERE mt.group_id_hex = ?2
+                                   AND mt.kind = ?3
+                             )",
+                            rusqlite::params![&head_hex, hop_hex, group_system_kind],
+                            |row| row.get(0),
+                        )
+                        .storage()?;
+                    if hit {
+                        has_phantom_unread_row = true;
+                        break;
+                    }
+                }
+                let has_summary_only_unread = !has_phantom_unread_row
+                    && conn
+                        .query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM chat_list_rows
+                                 WHERE group_id_hex = ?1
+                                   AND (unread_count > 0
+                                     OR unread_mention_count > 0
+                                     OR first_unread_message_id_hex IS NOT NULL)
+                             ) AND NOT EXISTS(
+                                 SELECT 1 FROM chat_list_unread_messages WHERE group_id_hex = ?1
+                             )",
+                            [&head_hex],
+                            |row| row.get(0),
+                        )
+                        .storage()?;
+                if !has_phantom_unread_row && !has_summary_only_unread {
+                    continue;
+                }
+                let has_row_and_group: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_list_rows WHERE group_id_hex = ?1)
+                            AND EXISTS(SELECT 1 FROM account_groups WHERE group_id_hex = ?1)",
+                        [&head_hex],
+                        |row| row.get(0),
+                    )
+                    .storage()?;
+                if has_row_and_group {
+                    rebuild_existing_chat_list_row_for_group_tx(
+                        &conn,
+                        context.local_account_id_hex,
+                        &head_hex,
+                        context.mention_classifier,
+                    )?;
+                } else {
+                    conn.execute(
+                        "DELETE FROM chat_list_unread_messages WHERE group_id_hex = ?1",
+                        [&head_hex],
+                    )
+                    .storage()?;
+                    conn.execute(
+                        "DELETE FROM chat_list_unread_ready_groups WHERE group_id_hex = ?1",
+                        [&head_hex],
+                    )
+                    .storage()?;
+                }
+            }
+        }
+        record_version_tx(
+            &conn,
+            GROUP_SYSTEM_UNREAD_CORRELATION_CACHE,
+            GROUP_SYSTEM_UNREAD_CORRELATION_VERSION,
         )
     })
 }

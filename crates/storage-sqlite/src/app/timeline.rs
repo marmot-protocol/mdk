@@ -2184,10 +2184,10 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
     let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex)?;
     let head_hex = chain.last().map(String::as_str).unwrap_or(group_id_hex);
     let events = app_events_for_rebuild_chain_tx(tx, &chain, recovery)?;
-    let chat_ids: Vec<_> = events
+    let chat_ids: HashSet<String> = events
         .iter()
         .filter(|event| event.kind == MARMOT_APP_EVENT_KIND_CHAT)
-        .map(|event| (event.group_id_hex.clone(), event.message_id_hex.clone()))
+        .map(|event| event.message_id_hex.clone())
         .collect();
     let removal_targets = removal_validation::targets(tx, head_hex, None)?;
     let expired_agent_items = expired_agent_items_chain_tx(tx, &chain)?;
@@ -2234,9 +2234,7 @@ fn rebuild_message_timeline_for_group_with_recovery_tx(
             synchronize_read_marker_tx(tx, &row)?;
         }
     }
-    for (origin_group, message_id) in chat_ids {
-        reports::refresh(tx, &origin_group, &message_id)?;
-    }
+    reports::refresh_chain(tx, &chain, &chat_ids)?;
     for hop in &chain {
         crate::app::attachment_history::refresh_reaction_attachment_sources_tx(tx, hop, None)?;
         crate::app::attachment_acquisition::reconcile_attachment_acquisition_tx(tx, hop, None)?;
