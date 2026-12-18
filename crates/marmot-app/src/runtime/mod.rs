@@ -4681,6 +4681,17 @@ impl MarmotAppRuntime {
         );
         let work = || -> Result<ChatNotificationSettings, AppError> {
             let account = self.accounts.resolve(account_ref)?;
+            // Hold the permit through the write so teardown drains this open before evicting storage.
+            let _open_permit = self
+                .shared
+                .lifecycle()
+                .begin_account_open(&account.account_id_hex)?;
+            if self
+                .accounts
+                .account_is_tearing_down(&account.account_id_hex)
+            {
+                return Err(AccountHomeError::UnknownAccount(account.label).into());
+            }
             self.accounts
                 .app
                 .set_chat_notification_mode(&account.label, group_id_hex, mode)
