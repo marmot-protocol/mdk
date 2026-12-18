@@ -15,11 +15,7 @@ cargo test -p cgka-traits
 cargo test -p storage-sqlite
 ```
 
-To accept new snapshot shapes after a deliberate change:
-
-```sh
-cargo insta review
-```
+For deliberate JSON changes, follow the [traits verification steps](../../traits/AGENTS.md#verification).
 
 ## Tier 2 — Engine integration tests (3 binaries)
 

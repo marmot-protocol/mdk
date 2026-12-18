@@ -1,0 +1,7 @@
+{
+  "requires": {
+    "Proposal": 10
+  },
+  "level": "Required",
+  "description": "MIP-03"
+}

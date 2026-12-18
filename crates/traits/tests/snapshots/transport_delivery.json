@@ -1,0 +1,48 @@
+{
+  "account_id": [
+    97,
+    108,
+    105,
+    99,
+    101
+  ],
+  "group_id_hint": [
+    170,
+    170,
+    170,
+    170
+  ],
+  "message": {
+    "id": [
+      187,
+      187,
+      187,
+      187
+    ],
+    "payload": [
+      1,
+      2,
+      3
+    ],
+    "timestamp": 1717171717,
+    "causal_deps": [],
+    "source": "nostr",
+    "envelope": {
+      "GroupMessage": {
+        "transport_group_id": [
+          204,
+          204,
+          204,
+          204
+        ]
+      }
+    }
+  },
+  "received_at": 1717171720,
+  "source": {
+    "transport": "nostr",
+    "plane": "Group",
+    "endpoint": "wss://group.example",
+    "subscription_id": "sub-1"
+  }
+}

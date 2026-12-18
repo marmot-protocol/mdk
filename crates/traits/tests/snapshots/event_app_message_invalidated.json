@@ -1,0 +1,19 @@
+{
+  "AppMessageInvalidated": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "message_id": [
+      187,
+      187,
+      187,
+      187
+    ],
+    "epoch": 2,
+    "reason": "LosingBranch",
+    "decrypted_payload_ref": "sha256:payload"
+  }
+}

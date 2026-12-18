@@ -1,0 +1,18 @@
+{
+  "RemoveOwnAccountDevices": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "leaf_signature_keys": [
+      [
+        92,
+        92,
+        92,
+        92
+      ]
+    ]
+  }
+}

@@ -147,7 +147,6 @@ miniz_oxide = "0.8"
 
 # test
 proptest = "1"
-insta = { version = "1", features = ["json"] }
 stateright = "0.31.0"
 criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support", "rayon"] }
 
