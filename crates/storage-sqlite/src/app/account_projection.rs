@@ -1309,28 +1309,7 @@ impl SqliteAppStorage {
                 .storage()?;
 
                 if group_was_new && !group.reinitialized {
-                    let queued = conn
-                        .execute_cached(
-                            "INSERT INTO pending_push_registration_shares (
-                                group_id_hex, token_fingerprint,
-                                registration_updated_at_ms, queued_at_ms,
-                                last_attempted_at_ms
-                             )
-                             SELECT ?1, token_fingerprint, updated_at_ms, ?2, NULL
-                             FROM push_registration
-                             LIMIT 1
-                             ON CONFLICT(group_id_hex) DO UPDATE SET
-                                token_fingerprint = excluded.token_fingerprint,
-                                registration_updated_at_ms = excluded.registration_updated_at_ms,
-                                queued_at_ms = excluded.queued_at_ms,
-                                last_attempted_at_ms = NULL",
-                            params![group_id_hex, unix_now_ms()],
-                        )
-                        .storage()?;
-                    if queued > 0 {
-                        conn.execute_cached("UPDATE push_registration SET last_shared_at_ms = NULL", [])
-                            .storage()?;
-                    }
+                    queue_push_registration_share_on_join_tx(&conn, group_id_hex)?;
                 }
                 // A Welcome that installs or replaces this device's copy opens
                 // its push join window in the group, with the group's row. A
@@ -1797,37 +1776,7 @@ impl SqliteAppStorage {
             }
             match membership {
                 SelfMembership::Member => {
-                    let queued_at_ms = unix_now_ms();
-                    let queued = conn
-                        .execute_cached(
-                            "INSERT INTO pending_push_registration_shares (
-                                group_id_hex, token_fingerprint,
-                                registration_updated_at_ms, queued_at_ms,
-                                last_attempted_at_ms
-                             )
-                             SELECT account_groups.group_id_hex,
-                                    push_registration.token_fingerprint,
-                                    push_registration.updated_at_ms, ?2, NULL
-                             FROM account_groups
-                             CROSS JOIN push_registration
-                             WHERE account_groups.group_id_hex = ?1
-                               AND account_groups.reinitialized = 0
-                             LIMIT 1
-                             ON CONFLICT(group_id_hex) DO UPDATE SET
-                                token_fingerprint = excluded.token_fingerprint,
-                                registration_updated_at_ms = excluded.registration_updated_at_ms,
-                                queued_at_ms = excluded.queued_at_ms,
-                                last_attempted_at_ms = NULL",
-                            params![group_id_hex.as_ref(), queued_at_ms],
-                        )
-                        .storage()?;
-                    if queued > 0 {
-                        conn.execute_cached(
-                            "UPDATE push_registration SET last_shared_at_ms = NULL",
-                            [],
-                        )
-                        .storage()?;
-                    }
+                    queue_push_registration_share_on_join_tx(&conn, group_id_hex.as_ref())?;
                 }
                 SelfMembership::Left | SelfMembership::Removed | SelfMembership::DeviceRemoved => {
                     conn.execute_cached(
@@ -4419,6 +4368,40 @@ fn read_notice_settings(
         },
     )
     .storage()
+}
+
+// A join queues the stored registration even if notification settings are
+// missing or native push is off.
+fn queue_push_registration_share_on_join_tx(
+    conn: &Connection,
+    group_id_hex: &str,
+) -> StorageResult<()> {
+    let queued = conn
+        .execute_cached(
+            "INSERT INTO pending_push_registration_shares (
+                group_id_hex, token_fingerprint, registration_updated_at_ms,
+                queued_at_ms, last_attempted_at_ms
+             )
+             SELECT ?1, token_fingerprint, updated_at_ms, ?2, NULL
+             FROM push_registration
+             WHERE EXISTS (
+                SELECT 1 FROM account_groups
+                WHERE group_id_hex = ?1 AND self_membership = 'member' AND reinitialized = 0
+             )
+             LIMIT 1
+             ON CONFLICT(group_id_hex) DO UPDATE SET
+                token_fingerprint = excluded.token_fingerprint,
+                registration_updated_at_ms = excluded.registration_updated_at_ms,
+                queued_at_ms = excluded.queued_at_ms,
+                last_attempted_at_ms = NULL",
+            params![group_id_hex, unix_now_ms()],
+        )
+        .storage()?;
+    if queued > 0 {
+        conn.execute_cached("UPDATE push_registration SET last_shared_at_ms = NULL", [])
+            .storage()?;
+    }
+    Ok(())
 }
 
 fn queue_push_registration_shares_with_conn(
