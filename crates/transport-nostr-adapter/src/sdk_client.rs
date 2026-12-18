@@ -8118,6 +8118,7 @@ mod tests {
             })
             .await
             .unwrap();
+        let mut changes = adapter.replay_changes(&account_id).await.unwrap();
         for _ in 0..2 {
             let request = wire.recv_kind("REQ").await;
             let id = request[1].as_str().unwrap();
@@ -8127,6 +8128,7 @@ mod tests {
         }
         let counts = timeout(Duration::from_secs(5), async {
             loop {
+                changes.borrow_and_update();
                 let status = adapter.take_replay_status(&account_id).await;
                 let counts = status
                     .sources()
@@ -8139,7 +8141,8 @@ mod tests {
                 if counts.len() == 2 {
                     break counts;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                drop(status);
+                changes.changed().await.unwrap();
             }
         })
         .await
@@ -8897,11 +8900,13 @@ mod tests {
         // Lose the live REQ's raw history and EOSE, but keep the native
         // frontier and dispatch every other payload normally.
         let lost = Arc::new(AtomicU64::new(0));
+        let progressed = Arc::new(tokio::sync::Notify::new());
         let mut notifications = account.notifications();
         let consumer = tokio::spawn({
             let adapter = adapter.clone();
             let group_req = group_req.clone();
             let lost = lost.clone();
+            let progressed = progressed.clone();
             let account = account.clone();
             let account_id = account_id.clone();
             async move {
@@ -8923,6 +8928,7 @@ mod tests {
                                 ..
                             } if id.as_str() == group_req => {
                                 lost.fetch_add(1, Ordering::SeqCst);
+                                progressed.notify_waiters();
                                 continue;
                             }
                             _ => {}
@@ -8932,6 +8938,7 @@ mod tests {
                         account.subscription_refusal(reason)
                     })
                     .await;
+                    progressed.notify_waiters();
                 }
             }
         });
@@ -8945,14 +8952,20 @@ mod tests {
             .await
             .unwrap();
         timeout(Duration::from_secs(5), async {
-            while lost.load(Ordering::SeqCst) == 0
-                || adapter
-                    .account_subscription_eose(&account_id)
-                    .await
-                    .relay_subscription_attempts_with_eose
-                    == 0
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let notified = progressed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if lost.load(Ordering::SeqCst) > 0
+                    && adapter
+                        .account_subscription_eose(&account_id)
+                        .await
+                        .relay_subscription_attempts_with_eose
+                        > 0
+                {
+                    break;
+                }
+                notified.await;
             }
         })
         .await
@@ -9114,6 +9127,7 @@ mod tests {
                 Auth::Opaque => NostrSdkRelayClient::new(Client::default()),
             };
             let adapter = NostrTransportAdapter::new(Arc::new(sdk.clone()));
+            let mut observed = sdk.notifications();
             let forwarder = sdk.spawn_notification_forwarder(adapter.clone());
             adapter
                 .activate_account(crate::TransportAccountActivation {
@@ -9126,12 +9140,22 @@ mod tests {
                 .unwrap();
             let case = format!("{reason:?} {auth:?}");
             let reports = timeout(Duration::from_secs(5), async {
+                while let Some(update) = observed.next().await {
+                    if let NotificationUpdate::Notification(NostrSdkNotification::Payload {
+                        notification: ClientNotification::Message { message, .. },
+                        ..
+                    }) = update
+                        && matches!(message.as_ref(), RelayMessage::Closed { .. })
+                    {
+                        break;
+                    }
+                }
                 loop {
                     let reports = adapter.take_subscription_refusals(&account);
                     if !reports.reports.is_empty() {
                         return reports;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await
@@ -10311,7 +10335,52 @@ mod tests {
             })
             .await
             .unwrap();
-        adapter
+        let mut changes = adapter.replay_changes(&account).await.unwrap();
+        async fn drain_until_synced(
+            adapter: &NostrTransportAdapter,
+            account: &MemberId,
+            sub_id: &str,
+            changes: &mut tokio::sync::watch::Receiver<u64>,
+        ) -> HashSet<String> {
+            let mut delivered = HashSet::new();
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    changes.borrow_and_update();
+                    while let Ok(delivery) = adapter.delivery_rx.lock().await.try_recv() {
+                        delivered.insert(hex::encode(delivery.message.id.as_slice()));
+                        adapter
+                            .ack_replay_delivery(account, &delivery.message.id)
+                            .await;
+                    }
+                    if adapter.subscription_synced(sub_id).await == Some(true) {
+                        while let Ok(delivery) = adapter.delivery_rx.lock().await.try_recv() {
+                            delivered.insert(hex::encode(delivery.message.id.as_slice()));
+                            adapter
+                                .ack_replay_delivery(account, &delivery.message.id)
+                                .await;
+                        }
+                        break;
+                    }
+                    tokio::select! {
+                        delivery = adapter.receive() => {
+                            let delivery = delivery.unwrap().expect("adapter delivery");
+                            delivered.insert(hex::encode(delivery.message.id.as_slice()));
+                            adapter
+                                .ack_replay_delivery(account, &delivery.message.id)
+                                .await;
+                        }
+                        changed = changes.changed() => {
+                            changed.unwrap();
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("maintenance subscription replays through EOSE");
+            delivered
+        }
+
+        let floored_id = adapter
             .install_group_maintenance_recovery_subscription(
                 &account,
                 &group,
@@ -10320,11 +10389,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut delivered = HashSet::new();
-        while let Ok(delivery) = timeout(Duration::from_secs(1), adapter.receive()).await {
-            let delivery = delivery.unwrap().expect("adapter delivery");
-            delivered.insert(hex::encode(delivery.message.id.as_slice()));
-        }
+        let delivered = drain_until_synced(&adapter, &account, &floored_id, &mut changes).await;
         assert!(delivered.contains(&before_join.id.to_hex()));
         assert!(delivered.contains(&slow_clock.id.to_hex()));
         assert!(
@@ -10333,15 +10398,11 @@ mod tests {
         );
 
         // Control: the unfloored request would have returned it.
-        adapter
+        let unfloored_id = adapter
             .install_group_maintenance_subscription(&account, &group)
             .await
             .unwrap();
-        let mut unfloored = HashSet::new();
-        while let Ok(delivery) = timeout(Duration::from_secs(1), adapter.receive()).await {
-            let delivery = delivery.unwrap().expect("adapter delivery");
-            unfloored.insert(hex::encode(delivery.message.id.as_slice()));
-        }
+        let unfloored = drain_until_synced(&adapter, &account, &unfloored_id, &mut changes).await;
         assert!(unfloored.contains(&before_floor.id.to_hex()));
         sdk.client.shutdown().await;
         timeout(Duration::from_secs(2), forwarder)
@@ -10839,7 +10900,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_writes_independent() {
         let stored = Arc::new(Mutex::new(Vec::new()));
-        let stalled = TransportEndpoint(storing_no_ack_relay_url(stored.clone()).await);
+        let (stalled_url, stored_notify) = storing_no_ack_relay_url(stored.clone()).await;
+        let stalled = TransportEndpoint(stalled_url);
         let relay = MockRelay::run().await.unwrap();
         let healthy = TransportEndpoint(relay.url().await.to_string());
         let sdk = NostrSdkRelayClient::from_builder(Client::builder());
@@ -10850,8 +10912,14 @@ mod tests {
                 .await
         });
         timeout(Duration::from_secs(2), async {
-            while stored.lock().await.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let notified = stored_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !stored.lock().await.is_empty() {
+                    break;
+                }
+                notified.await;
             }
         })
         .await
@@ -10961,7 +11029,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn ambiguous_publish_expires() {
         let stored_ids = Arc::new(Mutex::new(Vec::new()));
-        let endpoint = TransportEndpoint(storing_no_ack_relay_url(stored_ids.clone()).await);
+        let (endpoint_url, _stored_notify) = storing_no_ack_relay_url(stored_ids.clone()).await;
+        let endpoint = TransportEndpoint(endpoint_url);
         let keys = Keys::generate();
         let sdk = signed_sdk(keys.clone());
         // kind-445 events must arrive pre-signed by a fresh ephemeral key; the
@@ -13027,6 +13096,7 @@ mod tests {
         let endpoint = RelayUrl::parse(&format!("ws://{addr}")).unwrap();
         let client = Client::builder().build();
         let sdk = NostrSdkRelayClient::new(client.clone());
+        let mut liveness = sdk.liveness_changes();
         sdk.add_subscription_relay(endpoint.clone(), &SubscriptionId::new("cache-test"))
             .await
             .unwrap();
@@ -13034,6 +13104,7 @@ mod tests {
 
         timeout(Duration::from_secs(3), async {
             loop {
+                liveness.borrow_and_update();
                 let status = client
                     .relays()
                     .await
@@ -13043,7 +13114,7 @@ mod tests {
                 if status == RelayStatus::Disconnected {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                liveness.changed().await.unwrap();
             }
         })
         .await
@@ -13058,6 +13129,7 @@ mod tests {
 
         timeout(Duration::from_secs(12), async {
             loop {
+                liveness.borrow_and_update();
                 let status = client
                     .relays()
                     .await
@@ -13067,7 +13139,7 @@ mod tests {
                 if status == RelayStatus::Connected {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                liveness.changed().await.unwrap();
             }
         })
         .await
@@ -13418,12 +13490,17 @@ mod tests {
         format!("ws://{addr}")
     }
 
-    async fn storing_no_ack_relay_url(stored_ids: Arc<Mutex<Vec<String>>>) -> String {
+    async fn storing_no_ack_relay_url(
+        stored_ids: Arc<Mutex<Vec<String>>>,
+    ) -> (String, Arc<tokio::sync::Notify>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let server_notify = notify.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let stored_ids = stored_ids.clone();
+                let server_notify = server_notify.clone();
                 tokio::spawn(async move {
                     let Ok(mut websocket) = tokio_tungstenite::accept_async(stream).await else {
                         return;
@@ -13447,12 +13524,13 @@ mod tests {
                             .and_then(serde_json::Value::as_str)
                         {
                             stored_ids.lock().await.push(id.to_owned());
+                            server_notify.notify_waiters();
                         }
                     }
                 });
             }
         });
-        format!("ws://{addr}")
+        (format!("ws://{addr}"), notify)
     }
 
     async fn stale_then_healthy_relay_url() -> (String, Arc<Mutex<usize>>, Arc<tokio::sync::Notify>)
@@ -13553,14 +13631,19 @@ mod tests {
     /// Add `endpoint` and wait until nostr-sdk refuses REQs for it, which it
     /// does once a relay that never connected has failed two attempts.
     async fn wait_until_refusing(sdk: &NostrSdkRelayClient, endpoint: &RelayUrl) {
+        let mut liveness = sdk.liveness_changes();
         sdk.add_subscription_relay(endpoint.clone(), &SubscriptionId::new("warm-up"))
             .await
             .unwrap();
         sdk.client().connect().await;
         let relay = sdk.client().relay(endpoint.clone()).await.unwrap().unwrap();
         timeout(Duration::from_secs(10), async {
-            while relay.stats().attempts() < 2 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            loop {
+                liveness.borrow_and_update();
+                if relay.stats().attempts() >= 2 {
+                    break;
+                }
+                liveness.changed().await.unwrap();
             }
         })
         .await
@@ -13749,13 +13832,20 @@ mod tests {
     async fn recording_relay(
         addr: std::net::SocketAddr,
         flush_marker: String,
-    ) -> (JoinHandle<()>, Arc<StdMutex<Vec<String>>>) {
+    ) -> (
+        JoinHandle<()>,
+        Arc<StdMutex<Vec<String>>>,
+        Arc<tokio::sync::Notify>,
+    ) {
         let listener = TcpListener::bind(addr).await.unwrap();
         let received = Arc::new(StdMutex::new(Vec::new()));
+        let notify = Arc::new(tokio::sync::Notify::new());
         let recorder = received.clone();
+        let server_notify = notify.clone();
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let recorder = recorder.clone();
+                let server_notify = server_notify.clone();
                 let flush_marker = flush_marker.clone();
                 tokio::spawn(async move {
                     let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
@@ -13770,6 +13860,7 @@ mod tests {
                         };
                         if value[0] == "CLOSE" && value[1].as_str() == Some(flush_marker.as_str()) {
                             recorder.lock().unwrap().push(flush_marker.clone());
+                            server_notify.notify_waiters();
                             continue;
                         }
                         if value[0] != "REQ" {
@@ -13779,6 +13870,7 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push(value[1].as_str().unwrap_or_default().to_owned());
+                        server_notify.notify_waiters();
                         let eose = serde_json::json!(["EOSE", value[1]]);
                         if socket.send(eose.to_string().into()).await.is_err() {
                             return;
@@ -13787,7 +13879,7 @@ mod tests {
                 });
             }
         });
-        (server, received)
+        (server, received, notify)
     }
 
     /// A REQ closed while its relay owed it is never sent when the relay
@@ -13818,10 +13910,17 @@ mod tests {
         assert!(sdk.owed.owes(&endpoint), "the kept REQ is still owed");
 
         let flush_marker = SubscriptionId::generate();
-        let (server, received) = recording_relay(addr, flush_marker.to_string()).await;
+        let (server, received, received_notify) =
+            recording_relay(addr, flush_marker.to_string()).await;
         timeout(Duration::from_secs(10), async {
-            while !received.lock().unwrap().contains(&kept.subscription_id()) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            loop {
+                let notified = received_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if received.lock().unwrap().contains(&kept.subscription_id()) {
+                    break;
+                }
+                notified.await;
             }
         })
         .await
@@ -13841,8 +13940,14 @@ mod tests {
             .await
             .unwrap();
         timeout(Duration::from_secs(2), async {
-            while !received.lock().unwrap().contains(&flush_marker.to_string()) {
-                tokio::task::yield_now().await;
+            loop {
+                let notified = received_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if received.lock().unwrap().contains(&flush_marker.to_string()) {
+                    break;
+                }
+                notified.await;
             }
         })
         .await
@@ -13914,16 +14019,18 @@ mod tests {
                 (1, 0, 1, 0)
             );
 
+            let mut changes = adapter.replay_changes(&account_id).await.unwrap();
             let progress = || async { adapter.account_subscription_eose(&account_id).await };
             timeout(Duration::from_secs(10), async {
                 loop {
+                    changes.borrow_and_update();
                     let eose = progress().await;
                     if eose.relay_subscription_attempts_with_eose + 1
                         == eose.relay_subscription_attempts
                     {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    changes.changed().await.unwrap();
                 }
             })
             .await
@@ -13945,8 +14052,12 @@ mod tests {
 
             let server = relay_on(addr, &[]).await;
             timeout(Duration::from_secs(10), async {
-                while !progress().await.complete() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                loop {
+                    changes.borrow_and_update();
+                    if progress().await.complete() {
+                        break;
+                    }
+                    changes.changed().await.unwrap();
                 }
             })
             .await
