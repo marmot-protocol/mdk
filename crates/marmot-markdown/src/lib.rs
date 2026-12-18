@@ -69,8 +69,9 @@ pub fn classify_link_destination(destination: &str) -> LinkDestinationKind {
 /// and block math; device-local timestamps; bounded disclosures; and Nostr
 /// references. General HTML stays literal.
 ///
-/// Bare URL schemes are `http://`, `https://`, `mailto:`, `tel:`, `marmot://`,
-/// `whitenoise://` and `whitenoise-staging://`, plus `www.` forms. Trailing
+/// Bare URL schemes are `http://`, `https://`, `ws://`, `wss://`, `mailto:`,
+/// `tel:`, `marmot://`, `whitenoise://` and `whitenoise-staging://`, plus
+/// `www.` forms. Trailing
 /// punctuation and unbalanced closing parentheses are excluded. Opaque app
 /// scheme forms without `//` remain literal.
 ///
