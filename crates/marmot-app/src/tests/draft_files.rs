@@ -17,7 +17,12 @@ fn open_app(dir: &std::path::Path) -> MarmotApp {
     MarmotApp::with_relay_and_config(
         dir,
         RELAY,
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+        crate::MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                ..crate::MarmotDeployment::neutral()
+            })
+            .with_allow_loopback_blob_endpoints(true),
     )
     .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
 }

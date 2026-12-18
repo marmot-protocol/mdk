@@ -7,7 +7,7 @@ use cgka_conformance_simulator::node_protocol::{
     MAX_NODE_JSONL_BYTES, NODE_OBSERVATION_SCHEMA_VERSION, NodeCommandV1, NodeRequestV1,
     NodeResponseBodyV1, NodeResponseV1, NodeServer, run_node_jsonl,
 };
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::MockRelay;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// About five seconds of 100 ms observations.

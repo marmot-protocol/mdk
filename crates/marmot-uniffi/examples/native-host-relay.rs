@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(unix)]
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::LocalRelay;
 
 #[cfg(unix)]
 static CHILD_GROUP: AtomicI32 = AtomicI32::new(0);
@@ -50,7 +50,10 @@ fn run() -> Result<u8, Box<dyn Error>> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let relay = runtime.block_on(MockRelay::run())?;
+    let relay = LocalRelay::builder()
+        .max_event_size(2 * 1024 * 1024)
+        .build();
+    runtime.block_on(relay.run())?;
     let url = runtime.block_on(relay.url());
     let result = (|| -> Result<u8, Box<dyn Error>> {
         let signal = INTERRUPTED.load(Ordering::SeqCst);

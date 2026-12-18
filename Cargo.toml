@@ -134,7 +134,8 @@ keyring-core = "1"
 nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["std", "rand", "os-rng", "nip04", "nip49", "nip59"] }
 nostr-sdk = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", features = ["local-relay"] }
 nostr-gossip = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
-nostr-relay-builder = "0.44"
+nostr-database = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
+nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 # OTLP export (behind the marmot-app `otlp-export` feature): map pre-aggregated
 # relay telemetry straight to the OTLP protobuf and POST it over the existing
 # reqwest/rustls stack, so the SDK's record-time histogram API is not needed.
@@ -142,11 +143,10 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
 prost = "0.14"
 rusqlite = { version = "0.41.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "trace"] }
 tempfile = "3"
-flate2 = "1"
+miniz_oxide = "0.8"
 
 # test
 proptest = "1"
-insta = { version = "1", features = ["json"] }
 stateright = "0.31.0"
 criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support", "rayon"] }
 

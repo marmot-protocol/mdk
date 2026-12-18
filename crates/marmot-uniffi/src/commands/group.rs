@@ -1928,7 +1928,7 @@ fn rejoin_token_bytes(value: &str) -> Result<Vec<u8>, MarmotKitError> {
 mod tests {
     use cgka_traits::TransportEndpoint;
     use marmot_app::{AccountSetupRequest, MarmotApp};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
 
@@ -1971,7 +1971,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn app_component_and_key_package_status_ffi_roundtrip() {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        relay.run().await.unwrap();
         let url = relay.url().await.to_string();
         let root = tempfile::tempdir().unwrap();
         let app = MarmotApp::with_relay_and_config(
@@ -2663,7 +2666,10 @@ mod tests {
         };
         use crate::{EventSizeClassFfi, OversizedArtifactFfi};
 
-        let open_relay = MockRelay::run().await.expect("start open mock relay");
+        let open_relay = nostr_sdk::local_relay::LocalRelay::builder()
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        open_relay.run().await.expect("start open relay");
         let tiny_relay = MockRelay::run().await.expect("start tiny mock relay");
         let open_url = open_relay.url().await.to_string();
         let tiny_url = tiny_relay.url().await.to_string();

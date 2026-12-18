@@ -833,7 +833,7 @@ mod tests {
 
     use marmot_account::AccountHome;
     use marmot_app::{AccountRelayListBootstrap, MarmotApp, npub_for_account_id};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     use super::*;
 

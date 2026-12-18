@@ -5,15 +5,15 @@ use crate::tests::limited_relay::relay_publishing_with;
 use crate::{AppMessageQuery, MarmotAppConfig, MarmotAppRuntime};
 use cgka_traits::storage::{GroupStorage, MessageStorage};
 use cgka_traits::{SendAcceptDisposition, StorageError};
+use futures::future::BoxFuture;
 use marmot_account::AccountHome;
-use nostr_relay_builder::RelayBuilder;
-use nostr_relay_builder::prelude::{
-    BoxedFuture, Event, EventId, Kind, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase,
-    PolicyResult, WritePolicy,
-};
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
+use nostr_sdk::prelude::{Event, EventId, Kind, NostrDatabase};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{OnceLock, mpsc as gate};
 use storage_sqlite::SqliteAccountStorage;
@@ -51,13 +51,10 @@ fn run_isolation(io_workers: usize) {
     let app = executor(io_workers);
     let controller = executor(2);
     controller.block_on(boxed(|| async {
-        let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: Some(8192),
-        });
+        let database = Arc::new(MemoryDatabase::bounded(NonZeroUsize::new(8192).unwrap()));
         let arrivals = Arrivals::default();
         let (_relay, url) = relay_publishing_with(
-            RelayBuilder::default()
+            crate::tests::limited_relay::app_relay_builder()
                 .database(database.clone())
                 .write_policy(arrivals.clone()),
             Some(500),
@@ -114,7 +111,7 @@ impl WritePolicy for Arrivals {
         &'a self,
         event: &'a Event,
         _: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, WritePolicyResult> {
         Box::pin(async move {
             if event.kind == Kind::MlsGroupMessage {
                 self.0
@@ -123,7 +120,7 @@ impl WritePolicy for Arrivals {
                     .entry(event.id)
                     .or_insert_with(Instant::now);
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -219,7 +216,7 @@ struct Chat<'a> {
     carol: String,
     group: GroupId,
     arrivals: Arrivals,
-    database: MemoryDatabase,
+    database: Arc<MemoryDatabase>,
 }
 
 tokio::task_local! { static PROBE: Arc<Probe>; }

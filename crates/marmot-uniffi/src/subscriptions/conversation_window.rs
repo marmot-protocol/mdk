@@ -188,7 +188,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_closes_an_observed_pending_generic_command() {
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         marmot_account::AccountHome::open(dir.path())
             .create_account("alice")

@@ -2534,8 +2534,10 @@ Generate Swift with `uniffi-bindgen` from `cargo build --locked -p marmot-uniffi
 cancellation, which UniFFI's own generator does not. Its output still lacks the Swift cancellation adapters. Use the
 packaged `MarmotKit.swift`, or concatenate the generated Swift and the matching support source into one file.
 Run `bash crates/marmot-uniffi/subscription-cancellation-smoke.sh` to exercise Swift cancellation against
-real native subscription futures. It builds the native library with `--release`, matching the Apple artifacts,
-and requires `swiftc` and the native build prerequisites above.
+real native subscription futures. It requires `swiftc` and the native build prerequisites above. The default
+release profile keeps release coverage in CI. Set `MDK_SWIFT_SMOKE_PROFILE=debug` to compare Cargo's dev
+profile with the same Swift smoke. Compare the Rust build, generation, compilation and execution times
+on equivalent hosts with matching cache conditions. Use shell `time` around the script for the total.
 
 No generated Swift or Kotlin files are committed here; the output directories are ignored because generated bindings
 and packaged native libraries are derived artifacts. Regenerate them from this crate before vendoring into an app

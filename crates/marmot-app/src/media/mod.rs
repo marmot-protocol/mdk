@@ -1004,20 +1004,29 @@ async fn upload_blossom_blob_with_fallback(
 }
 
 /// Uploads one history bundle's ciphertext (mdk#2628 4.2c) to the first of
-/// `servers` that takes it, as an attachment tries its chat's endpoints, and
-/// returns that server.
+/// `servers` that takes it, authorized by a fresh ephemeral keypair per
+/// ciphertext bundle (independent of the sending account), and returns that
+/// server.
 pub(crate) async fn upload_history_blob(
     servers: &[String],
     ciphertext: Bytes,
     hash_hex: &str,
-    signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
 ) -> Result<String, AppError> {
+    // One identity for this ciphertext, independent of the sending account.
+    let upload_keys = nostr::prelude::Keys::generate();
     let mut timed_out = false;
     for server in servers {
-        match upload_blossom_blob(server, ciphertext.clone(), hash_hex, signer, transport).await {
+        match upload_blossom_blob(
+            server,
+            ciphertext.clone(),
+            hash_hex,
+            &upload_keys,
+            transport,
+        )
+        .await
+        {
             Ok(_) => return Ok(server.clone()),
-            Err(error) if error.stops_server_fallback() => return Err(error),
             Err(error) => timed_out |= matches!(error, AppError::MediaUploadTimedOut),
         }
     }

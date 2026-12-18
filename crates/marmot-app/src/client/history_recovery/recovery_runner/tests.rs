@@ -48,6 +48,7 @@ use crate::runtime::account_worker::recovery_credits::{
 mod audit_rows;
 mod comparison;
 mod epoch_gap;
+mod held_frames_priority;
 mod inbox;
 
 const RELAY: &str = "wss://a.example";
@@ -8346,3 +8347,5 @@ async fn tail_less_group_does_not_repoll_rolling_windows_across_idle_timers_unre
         "ConnectivityRestored must renew tail-less windows"
     );
 }
+
+mod tx_batching;

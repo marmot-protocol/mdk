@@ -348,7 +348,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let relay = rt.block_on(nostr_relay_builder::MockRelay::run()).unwrap();
+        let relay = rt
+            .block_on(nostr_sdk::local_relay::MockRelay::run())
+            .unwrap();
         let url = rt.block_on(relay.url()).to_string();
         let kit = Marmot::new_with_options(
             dir.path().to_str().unwrap().into(),
@@ -508,7 +510,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let relay = rt.block_on(nostr_relay_builder::MockRelay::run()).unwrap();
+        let relay = rt
+            .block_on(nostr_sdk::local_relay::MockRelay::run())
+            .unwrap();
         let url = rt.block_on(relay.url()).to_string();
         let kit = Marmot::new_with_options(
             dir.path().to_str().unwrap().into(),
@@ -755,7 +759,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let relay = rt.block_on(nostr_relay_builder::MockRelay::run()).unwrap();
+        let relay = rt
+            .block_on(nostr_sdk::local_relay::MockRelay::run())
+            .unwrap();
         let url = rt.block_on(relay.url()).to_string();
         let kit = Marmot::new_with_options(
             dir.path().to_str().unwrap().into(),

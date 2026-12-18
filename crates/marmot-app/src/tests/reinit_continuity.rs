@@ -179,7 +179,12 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
         MarmotApp::with_relay_and_config(
             dir.path(),
             RELAY,
-            MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+            MarmotAppConfig::default()
+                .with_deployment(MarmotDeployment {
+                    new_group_media_endpoints: vec!["http://127.0.0.1:9".into()],
+                    ..MarmotDeployment::neutral()
+                })
+                .with_allow_loopback_blob_endpoints(true),
         )
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()))
     };

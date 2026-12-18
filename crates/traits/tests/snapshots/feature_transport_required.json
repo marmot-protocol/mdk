@@ -1,0 +1,11 @@
+{
+  "requires": {
+    "Extension": 62187
+  },
+  "level": {
+    "TransportRequired": {
+      "transport": "Nostr"
+    }
+  },
+  "description": "nostr metadata"
+}

@@ -15,11 +15,7 @@ cargo test -p cgka-traits
 cargo test -p storage-sqlite
 ```
 
-To accept new snapshot shapes after a deliberate change:
-
-```sh
-cargo insta review
-```
+For deliberate JSON changes, follow the [traits verification steps](../../traits/AGENTS.md#verification).
 
 ## Tier 2 — Engine integration tests (3 binaries)
 
@@ -301,9 +297,10 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     `X-Wing`/`ML-KEM-768`/`ML-KEM-1024`, `ML-DSA-44/65/87`, and MLS Welcome/Commit/Application round-trips on
     `draft-08` `0x0020`/`0x0021`/`0x0022`), explicit `draft-08` codepoint pins rejecting retired `0x0052`/`0x0051`/`0x0907`,
     the `0x0001` non-strict Ed25519 divergence guard explaining Config A retention, and the
-    strict default `[0x0001]` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
-    `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds while normal production builds
-    of `cgka-engine` and `marmot-uniffi` exclude it)
+    strict classical-only `[0x0001]` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
+    `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds, shipped production builds
+    enable it by default on the RustCrypto provider since #4310, and the separate `openmls_libcrux_crypto` provider
+    stays test-only)
 
 - **File:** `engine/multi_suite.rs`
   - **Owns:** Multi-suite `EngineBuilder::supported_ciphersuites` opt-in, strict laziness on default `[0x0001]` builds,

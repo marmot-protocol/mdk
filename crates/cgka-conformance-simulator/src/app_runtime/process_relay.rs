@@ -2,7 +2,7 @@
 use super::process_io::{ProcessClient, WireError};
 use crate::relay_control::{RelayActionEvents, RelayActionExpectation, RelayControl};
 use crate::{ScenarioMessageSelectorV2, SubjectError};
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -51,7 +51,7 @@ impl RelayBackend {
             ))
         } else {
             let control = RelayControl::new();
-            let relay = LocalRelay::new(control.relay_builder());
+            let relay = control.relay_builder().build();
             relay.run().await.map_err(super::environment_error)?;
             let url = relay.url().await.to_string();
             let upstream = url
@@ -144,15 +144,7 @@ impl RelayBackend {
             return Ok(events.clone());
         }
         match self {
-            Self::Local(c) => c
-                .diagnostic_publications()
-                .await
-                .into_iter()
-                .map(|event| {
-                    let json = serde_json::to_string(&event).map_err(super::environment_error)?;
-                    nostr::prelude::Event::from_json(json).map_err(super::environment_error)
-                })
-                .collect(),
+            Self::Local(c) => Ok(c.diagnostic_publications().await),
             Self::Remote(p) => p
                 .client
                 .call_async("publications", json!([]))
@@ -363,7 +355,7 @@ pub(super) struct RelayServer {
 impl RelayServer {
     pub async fn start() -> Result<Self, WireError> {
         let control = RelayControl::new();
-        let relay = LocalRelay::new(control.relay_builder());
+        let relay = control.relay_builder().build();
         relay
             .run()
             .await

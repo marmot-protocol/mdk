@@ -4,7 +4,7 @@ use cgka_traits::transport::EncryptedPayload;
 use cgka_traits::{GroupId, MessageId, SystemWallClock, WelcomeMetadata};
 use cgka_traits::{group::ProtocolProfile, storage::GroupStorage};
 use marmot_account::AccountHome;
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use std::{path::Path, time::Duration};
 
 #[derive(Debug, Default)]
@@ -237,7 +237,7 @@ async fn blocked_inbox_single_unseal() {
     tokio::time::timeout(Duration::from_secs(60), async {
         use cgka_traits::{GroupRecoveryBody, GroupRecoveryMessage};
         use nostr::prelude::Keys;
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
@@ -380,7 +380,7 @@ async fn blocked_inbox_single_unseal() {
 async fn welcome_policy_single_unseal() {
     tokio::time::timeout(Duration::from_secs(60), async {
         use nostr::prelude::Keys;
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
@@ -584,7 +584,7 @@ mod rejoin_policy {
 
     async fn assert_rejoin_policy(path: RejoinPath) {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let relay = MockRelay::run().await.unwrap();
+            let relay = crate::tests::limited_relay::app_relay().await;
             let url = relay.url().await.to_string();
             let alice_dir = tempfile::tempdir().unwrap();
             let bob_dir = tempfile::tempdir().unwrap();
@@ -929,7 +929,7 @@ async fn opened_inventory_selects_current_groups_before_the_64_group_cap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn normal_opt_in_records_real_welcome_and_operational_v5_rows() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let relay_url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();
@@ -1113,7 +1113,7 @@ async fn normal_opt_in_records_real_welcome_and_operational_v5_rows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_into_existing_group_records_prepared_and_publish_rows() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let relay_url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let carol_dir = tempfile::tempdir().unwrap();
@@ -1220,7 +1220,7 @@ async fn invite_into_existing_group_records_prepared_and_publish_rows() {
 }
 
 struct Scenario {
-    _relay: MockRelay,
+    _relay: LocalRelay,
     _alice_dir: tempfile::TempDir,
     _bob_dir: tempfile::TempDir,
     alice: AppClient,
@@ -1253,7 +1253,7 @@ fn chat_key_package_event_id(client: &AppClient) -> [u8; 32] {
 
 impl Scenario {
     async fn new() -> Self {
-        let relay = MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let url = relay.url().await.to_string();
         let alice_dir = tempfile::tempdir().unwrap();
         let bob_dir = tempfile::tempdir().unwrap();

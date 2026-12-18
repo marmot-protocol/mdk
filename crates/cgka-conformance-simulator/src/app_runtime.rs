@@ -17,7 +17,7 @@ use marmot_app::{
     AccountSetupRequest, AppError, AppGroupMlsState, AppMessageQuery, ChatListRow, MarmotApp,
     MarmotAppConfig, MarmotAppEvent, MarmotAppRuntime, Nip46Error, ReInitAutoUpgradeTiers,
 };
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::LocalRelay;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1871,7 +1871,7 @@ impl AppRuntimeHarness {
     }
 
     pub async fn catch_up(&mut self, clients: &[String]) -> Result<(), SubjectError> {
-        if self.catch_up_parallelism > 1 {
+        if self.catch_up_parallelism > 1 && clients.len() > 1 {
             return self.catch_up_parallel(clients).await;
         }
         let progress = std::env::var_os("MDK_SCENARIO_PROGRESS").is_some();
@@ -3585,7 +3585,19 @@ impl ConvergenceSubject for AppRuntimeHarness {
     }
 
     fn set_client_online(&mut self, client: &str, online: bool) -> Result<(), SubjectError> {
-        block_on_subject(self.set_online(client, online))
+        block_on_subject(async {
+            self.set_online(client, online).await?;
+            if online {
+                // Match `process_orchestrator`: settle each reconnected
+                // participant's startup hydration and initial live catch-up
+                // before the next step opens another one, preventing
+                // back-to-back `ReconnectClient` bursts from launching an
+                // unbounded startup storm past `MDK_APP_CATCH_UP_PARALLELISM`.
+                let clients = [client.to_owned()];
+                self.catch_up(&clients).await?;
+            }
+            Ok(())
+        })
     }
 
     fn sync_relay_history(
@@ -4942,5 +4954,36 @@ mod tests {
                 max_event_bytes: 32_768,
             }]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subject_set_client_online_settles_startup_catch_up() {
+        let clients = vec!["alice".to_owned()];
+        let mut subject = AppRuntimeHarness::new_in_process_stress(&clients)
+            .await
+            .unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+
+        // Direct `set_online` and `ConvergenceSubject::restart` keep cold-reopen
+        // semantics (local readiness without waiting on startup catch-up).
+        subject.set_online("alice", false).await.unwrap();
+        subject.set_online("alice", true).await.unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+        ConvergenceSubject::restart(&mut subject, "alice").unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+
+        // Scenario-level `ReconnectClient` (`set_client_online(..., true)`)
+        // settles startup catch-up before returning; going offline does not.
+        ConvergenceSubject::set_client_online(&mut subject, "alice", false).unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 0);
+        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 1);
+
+        // `ReconnectClient` on an already-online participant reopens a fresh
+        // runtime and settles that runtime's startup catch-up too.
+        ConvergenceSubject::set_client_online(&mut subject, "alice", true).unwrap();
+        assert_eq!(subject.participant("alice").unwrap().catch_up_attempts, 2);
+
+        subject.shutdown().await.unwrap();
     }
 }

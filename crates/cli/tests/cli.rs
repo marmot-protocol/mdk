@@ -24,8 +24,8 @@ use marmot_app::{
     AccountRelayListBootstrap, AccountRelayListStatus, MarmotApp, UserProfileMetadata,
 };
 use nostr::nips::nip19::ToBech32;
-use nostr_relay_builder::LocalRelay;
-use nostr_relay_builder::builder::{PolicyResult, RelayBuilder, WritePolicy};
+use nostr_sdk::local_relay::LocalRelay;
+use nostr_sdk::local_relay::{LocalRelayBuilder, WritePolicy, WritePolicyResult};
 use serde_json::Value;
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -103,38 +103,43 @@ impl fmt::Debug for RecordingKind5WritePolicy {
 impl WritePolicy for RecordingKind5WritePolicy {
     fn admit_event<'a>(
         &'a self,
-        event: &'a nostr_relay_builder::prelude::Event,
+        event: &'a nostr::prelude::Event,
         _addr: &'a std::net::SocketAddr,
-    ) -> nostr_relay_builder::prelude::BoxedFuture<'a, PolicyResult> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
             if event.kind.as_u16() != 5 {
-                return PolicyResult::Accept;
+                return WritePolicyResult::Accept;
             }
-            let targets = kind5_tag_targets(event.tags.iter().map(|tag| tag.as_slice()));
+            let targets = kind5_event_targets(event);
             let mut state = self.state.lock().expect("kind5 policy");
-            let reject = targets
-                .iter()
-                .any(|target| state.rejected_targets.contains(target));
+            // A single ACK can finish publication. Only the current relay may
+            // accept deletions, so a lagging ACK cannot win that race.
+            let reject = self.relay == "lagging"
+                || targets
+                    .iter()
+                    .any(|target| state.rejected_targets.contains(target));
             for target in targets {
                 state
                     .attempts
                     .push((self.relay.to_owned(), target, !reject));
             }
             if reject {
-                PolicyResult::Reject("superseded kind-5 target rejected".to_owned())
+                WritePolicyResult::reject(
+                    nostr::prelude::MachineReadablePrefix::Blocked,
+                    "kind-5 target rejected",
+                )
             } else {
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             }
         })
     }
 }
 
 fn kind5_event_targets(event: &nostr::prelude::Event) -> Vec<String> {
-    kind5_tag_targets(event.tags.iter().map(|tag| tag.as_slice()))
-}
-
-fn kind5_tag_targets<'a>(tags: impl IntoIterator<Item = &'a [String]>) -> Vec<String> {
-    tags.into_iter()
+    event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
         .filter_map(|tag| {
             (tag.first().map(String::as_str) == Some("e"))
                 .then(|| tag.get(1).cloned())
@@ -145,38 +150,26 @@ fn kind5_tag_targets<'a>(tags: impl IntoIterator<Item = &'a [String]>) -> Vec<St
 
 impl TestRelay {
     fn new() -> Self {
-        Self::from_local_builder(RelayBuilder::default())
+        Self::from_local_builder(LocalRelay::builder())
     }
 
     fn with_write_policy(policy: impl WritePolicy + 'static) -> Self {
-        Self::from_local_builder(RelayBuilder::default().write_policy(policy))
+        Self::from_local_builder(LocalRelay::builder().write_policy(policy))
     }
 
-    fn from_local_builder(builder: RelayBuilder) -> Self {
+    fn from_local_builder(builder: LocalRelayBuilder) -> Self {
         let runtime = tokio::runtime::Runtime::new().expect("test relay runtime");
-        let relay = LocalRelay::new(builder.max_filter_limit(RELAY_FILTER_LIMIT));
-        let mut last_error = None;
-        for attempt in 0..8 {
-            match runtime.block_on(relay.run()) {
-                Ok(()) => {
-                    let url = publish_relay_information(
-                        &runtime,
-                        &runtime.block_on(relay.url()).to_string(),
-                    );
-                    return Self {
-                        _runtime: runtime,
-                        _relay: relay,
-                        url,
-                    };
-                }
-                Err(err) => {
-                    eprintln!("local relay startup attempt {} failed: {err}", attempt + 1);
-                    last_error = Some(err);
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
+        let relay = builder
+            .max_filter_limit(RELAY_FILTER_LIMIT)
+            .max_event_size(2 * 1024 * 1024)
+            .build();
+        runtime.block_on(relay.run()).expect("start local relay");
+        let url = publish_relay_information(&runtime, &runtime.block_on(relay.url()).to_string());
+        Self {
+            _runtime: runtime,
+            _relay: relay,
+            url,
         }
-        panic!("local relay should start: {last_error:?}");
     }
 
     fn url(&self) -> &str {
@@ -1180,6 +1173,17 @@ fn import_nsec_account_with_relays(home: &std::path::Path, nsec: &str, relay: &s
         .as_str()
         .expect("imported account id")
         .to_owned()
+}
+
+// Replaceable events with equal timestamps compete by ID. Separate the two
+// CLI processes at the wall-clock boundary so the second edit is newer.
+fn next_event_second() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    std::thread::sleep(
+        Duration::from_secs(1) - Duration::from_nanos(u64::from(now.subsec_nanos())),
+    );
 }
 
 fn publish_follow_list(home: &std::path::Path, account_id: &str, relay: &str, follows: &[&str]) {
@@ -2955,6 +2959,7 @@ fn follows_add_fetches_remote_list_before_publishing_replaceable_event() {
     assert_eq!(stale_account, fresh_account);
 
     publish_follow_list(fresh_home.path(), &fresh_account, relay.url(), &[&bob]);
+    next_event_second();
 
     let stale_update =
         run_json_with_relay(stale_home.path(), relay.url(), &["follows", "add", &carol]);
@@ -2982,6 +2987,7 @@ fn follows_add_refuses_when_selected_relay_has_no_current_list_event() {
     let fresh_account = import_nsec_account_with_relays(fresh_home.path(), &nsec, list_relay.url());
     assert_eq!(stale_account, fresh_account);
     publish_follow_list(fresh_home.path(), &fresh_account, list_relay.url(), &[&bob]);
+    next_event_second();
 
     let error = run_json_error_with_relay(
         stale_home.path(),
@@ -3116,12 +3122,14 @@ fn relays_add_fetches_remote_list_before_publishing_replaceable_event() {
     let fresh_account = import_nsec_account_with_relays(fresh_home.path(), &nsec, seed_relay.url());
     assert_eq!(stale_account, fresh_account);
 
+    next_event_second();
     let remote_update = run_json_with_relay(
         fresh_home.path(),
         seed_relay.url(),
         &["relays", "add", existing_relay.url(), "--type", "nip65"],
     );
     assert_relay_urls(&remote_update, &[seed_relay.url(), existing_relay.url()]);
+    next_event_second();
 
     let stale_update = run_json_with_relay(
         stale_home.path(),
@@ -3160,9 +3168,10 @@ fn daemon_relay_edits_preserve_the_previous_edit_on_a_lagging_relay() {
     impl WritePolicy for FirstEditPolicy {
         fn admit_event<'a>(
             &'a self,
-            event: &'a nostr_relay_builder::prelude::Event,
+            event: &'a nostr::prelude::Event,
             _addr: &'a std::net::SocketAddr,
-        ) -> nostr_relay_builder::prelude::BoxedFuture<'a, PolicyResult> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WritePolicyResult> + Send + 'a>>
+        {
             Box::pin(async move {
                 let has_edit = |suffix| {
                     event.tags.iter().any(|tag| {
@@ -3174,12 +3183,15 @@ fn daemon_relay_edits_preserve_the_previous_edit_on_a_lagging_relay() {
                     && !has_edit("/second-edit")
                 {
                     let Some(gate) = &self.0 else {
-                        return PolicyResult::Reject("lagging replica".to_owned());
+                        return WritePolicyResult::reject(
+                            nostr::prelude::MachineReadablePrefix::Blocked,
+                            "lagging replica",
+                        );
                     };
                     gate.entered.notify_one();
                     let _permit = gate.release.acquire().await.unwrap();
                 }
-                PolicyResult::Accept
+                WritePolicyResult::Accept
             })
         }
     }
@@ -3304,12 +3316,14 @@ fn relays_add_refuses_when_selected_relay_has_no_current_list_event() {
     let fresh_account = import_nsec_account_with_relays(fresh_home.path(), &nsec, seed_relay.url());
     assert_eq!(stale_account, fresh_account);
 
+    next_event_second();
     let remote_update = run_json_with_relay(
         fresh_home.path(),
         seed_relay.url(),
         &["relays", "add", existing_relay.url(), "--type", "nip65"],
     );
     assert_relay_urls(&remote_update, &[seed_relay.url(), existing_relay.url()]);
+    next_event_second();
 
     let error = run_json_error_with_relay(
         stale_home.path(),

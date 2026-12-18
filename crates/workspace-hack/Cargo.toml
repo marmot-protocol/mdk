@@ -51,9 +51,9 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 group = { version = "0.14", default-features = false, features = ["alloc"] }
 hashbrown = { version = "0.17" }
-hex = { version = "0.4" }
 hpke-rs = { version = "0.8", features = ["hazmat", "serialization"] }
 hybrid-array = { version = "0.4", default-features = false, features = ["alloc", "ctutils", "extra-sizes", "subtle", "zeroize"] }
 k256 = { version = "0.14", default-features = false, features = ["ecdh", "schnorr"] }
@@ -62,8 +62,7 @@ log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 ml-dsa = { version = "0.1", features = ["zeroize"] }
 module-lattice = { version = "0.2", default-features = false, features = ["alloc", "ctutils", "zeroize"] }
-nostr-246d23c3039e19de = { package = "nostr", git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["nip46", "nip49", "nip59", "os-rng", "std"] }
-nostr-8e56bb57e3bdefa1 = { package = "nostr", version = "0.44", features = ["nip59"] }
+nostr = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8", default-features = false, features = ["nip46", "nip49", "nip59", "os-rng", "std"] }
 num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1" }
 openmls = { git = "https://github.com/openmls/openmls.git", rev = "d8f4c85cd43e8ee62723e4ba1d28ec618dd90562", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites", "extensions-draft"] }
@@ -76,9 +75,9 @@ percent-encoding = { version = "2" }
 primeorder = { version = "0.14", default-features = false, features = ["basepoint-table", "std"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
-rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8" }
+rand = { version = "0.10" }
 rand_chacha = { version = "0.10" }
+rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -122,7 +121,6 @@ syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-trai
 bitflags = { version = "2", default-features = false, features = ["std"] }
 crossbeam-utils = { version = "0.8" }
 futures-io = { version = "0.3" }
-getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }

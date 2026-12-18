@@ -14,7 +14,7 @@ use marmot_app::{
     RelayTelemetryExportConfig, RelayTelemetryResource, RelayTelemetryRuntimeConfig,
     RelayTelemetrySettings,
 };
-use nostr_relay_builder::MockRelay;
+use nostr_sdk::local_relay::MockRelay;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;

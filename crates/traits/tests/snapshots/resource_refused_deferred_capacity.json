@@ -1,0 +1,11 @@
+{
+  "ResourceRefused": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "resource": "TransportDeferredCapacity"
+  }
+}

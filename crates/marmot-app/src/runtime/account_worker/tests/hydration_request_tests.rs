@@ -184,13 +184,29 @@ async fn groups_with_stranded_commits(
     dir: &tempfile::TempDir,
     relay: Arc<ScriptedPushRelayClient>,
     count: usize,
+    first_chat_relays: Option<Vec<String>>,
+) -> Vec<GroupId> {
+    groups_with_stranded_commits_with_config(
+        dir,
+        relay,
+        count,
+        first_chat_relays,
+        MarmotApp::with_relay(dir.path(), "wss://relay.example"),
+    )
+    .await
+}
+
+async fn groups_with_stranded_commits_with_config(
+    dir: &tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    count: usize,
     mut first_chat_relays: Option<Vec<String>>,
+    app: MarmotApp,
 ) -> Vec<GroupId> {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let fixture =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+    let fixture = app.with_test_relay_client(relay);
     let mut client = fixture.client("alice").await.unwrap();
     let mut groups = Vec::new();
     for index in 0..count {
@@ -414,18 +430,37 @@ async fn synchronous_sends_publish_during_hydration_without_waiting_for_secondar
 async fn composer_upload_reaches_blossom_before_an_unrelated_chat_hydrates() {
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let groups = groups_with_stranded_commits(&dir, relay.clone(), 2, None).await;
+    let (url, puts, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
+    let deployment = crate::MarmotDeployment {
+        new_group_media_endpoints: vec![url.clone()],
+        ..crate::MarmotDeployment::neutral()
+    };
+    let groups = groups_with_stranded_commits_with_config(
+        &dir,
+        relay.clone(),
+        2,
+        None,
+        MarmotApp::with_relay_and_config(
+            dir.path(),
+            "wss://relay.example",
+            crate::MarmotAppConfig::default()
+                .with_deployment(deployment.clone())
+                .with_allow_loopback_relay_endpoints(true)
+                .with_allow_loopback_blob_endpoints(true),
+        ),
+    )
+    .await;
     let runtime = crate::MarmotAppRuntime::new(
         MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
-            crate::MarmotAppConfig::white_noise()
+            crate::MarmotAppConfig::default()
+                .with_deployment(deployment)
                 .with_dev_startup_hydration_batch_delay_ms(BATCH_HOLD_MS)
                 .with_allow_loopback_blob_endpoints(true),
         )
         .with_test_relay_client(relay),
     );
-    let (url, puts, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
     runtime.reconcile_accounts().await.unwrap();
     let request = crate::MediaUploadRequest {
         attachments: vec![crate::MediaUploadAttachmentRequest {
@@ -465,15 +500,19 @@ async fn prepared_media_reaction_publishes_while_another_chat_awaits_hydration()
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
+    let (url, _, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise()
+        crate::MarmotAppConfig::default()
+            .with_deployment(crate::MarmotDeployment {
+                new_group_media_endpoints: vec![url.clone()],
+                ..crate::MarmotDeployment::neutral()
+            })
             .with_dev_startup_hydration_batch_delay_ms(BATCH_HOLD_MS)
             .with_allow_loopback_blob_endpoints(true),
     )
     .with_test_relay_client(relay.clone());
-    let (url, _, server) = crate::client::upload_cleanup_tests::upload_endpoint().await;
     let (group, target, reference) = {
         let mut client = app.client("alice").await.unwrap();
         let group = client

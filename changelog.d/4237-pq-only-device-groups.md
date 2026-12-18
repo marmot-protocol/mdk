@@ -9,4 +9,4 @@
   - **No classical retry:** a post-quantum sign-in no longer falls back to its classical KeyPackage. If the other device refuses it before answering, the new device ends with `UpdateOtherDevice`.
   - **Device without `0x0020`:** a device asked to link with a post-quantum suite it lacks shows `UpdateThisDevice` instead of `CannotLink { missing: ["mls_ciphersuite:0x0020"] }`.
   - **Existing classical device groups** keep linking classical-only devices. They refuse post-quantum sign-ins until they are reset and relinked (marmot#562).
-  - **PQ off (the default):** devices without post-quantum enabled found device groups at `0x0001` as before.
+  - **Classical-only configuration:** a device explicitly configured with only `0x0001` in `supported_ciphersuites` (post-quantum is on by default; see #3973) founds device groups at `0x0001` as before.

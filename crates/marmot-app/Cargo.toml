@@ -94,18 +94,15 @@ media-store = { workspace = true, features = ["catalog-conformance", "test-suppo
 nostr-directory = { workspace = true, features = ["test-support"] }
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
-keyring-core.workspace = true
 marmot-forensics.workspace = true
 # Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
 # and `app-performance-telemetry`; this enables the matching observability side.
 marmot-observability = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
-nostr-relay-builder.workspace = true
+nostr-memory.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true
-opentelemetry-proto.workspace = true
 parking_lot = "0.12"
-prost.workspace = true
 tls_codec.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

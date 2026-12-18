@@ -371,18 +371,6 @@ dependencies = [
 
 [[package]]
 name = "async-utility"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34a3b57207a7a1007832416c3e4862378c8451b4e8e093e436f48c2d3d2c151"
-dependencies = [
- "futures-util",
- "gloo-timers",
- "tokio",
- "wasm-bindgen-futures",
-]
-
-[[package]]
-name = "async-utility"
 version = "0.3.2"
 source = "git+https://github.com/yukibtc/async-utility?rev=b323ae0c1c1424b78bf8bb8832b95e86771f1dee#b323ae0c1c1424b78bf8bb8832b95e86771f1dee"
 dependencies = [
@@ -390,24 +378,6 @@ dependencies = [
  "gloo-timers",
  "tokio",
  "wasm-bindgen-futures",
-]
-
-[[package]]
-name = "async-wsocket"
-version = "0.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c92385c7c8b3eb2de1b78aeca225212e4c9a69a78b802832759b108681a5069"
-dependencies = [
- "async-utility 0.3.1",
- "futures",
- "futures-util",
- "js-sys",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.26.2",
- "url",
- "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
@@ -423,18 +393,12 @@ dependencies = [
  "tokio-happy-eyeballs",
  "tokio-rustls",
  "tokio-socks",
- "tokio-tungstenite 0.28.0",
+ "tokio-tungstenite",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
 ]
-
-[[package]]
-name = "atomic-destructor"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef49f5882e4b6afaac09ad239a4f8c70a24b8f2b0897edb1f706008efd109cf4"
 
 [[package]]
 name = "atomic-waker"
@@ -772,17 +736,18 @@ dependencies = [
  "cgka-engine",
  "cgka-traits",
  "fs-private",
+ "futures",
  "hex",
  "libc",
  "marmot-account",
  "marmot-app",
  "marmot-forensics",
  "nostr 0.45.7",
- "nostr-relay-builder",
+ "nostr-database",
+ "nostr-memory",
  "nostr-sdk",
  "openmls",
  "openmls_basic_credential",
- "openmls_rust_crypto",
  "openmls_traits",
  "proptest",
  "rand 0.8.6",
@@ -850,7 +815,6 @@ dependencies = [
  "criterion",
  "getrandom 0.2.17",
  "hex",
- "insta",
  "openmls_traits",
  "rand 0.8.6",
  "serde",
@@ -1056,17 +1020,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console"
-version = "0.16.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d64e8af5551369d19cf50138de61f1c42074ab970f74e99be916646777f8fc87"
-dependencies = [
- "encode_unicode",
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1080,9 +1033,12 @@ dependencies = [
  "cgka-conformance-simulator",
  "clap",
  "fs-private",
+ "futures",
  "hex",
  "libc",
- "nostr-relay-builder",
+ "nostr-database",
+ "nostr-memory",
+ "nostr-sdk",
  "rand 0.8.6",
  "serde",
  "serde_json",
@@ -1484,12 +1440,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "encode_unicode"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
-
-[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1613,16 +1563,6 @@ name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
-
-[[package]]
-name = "flate2"
-version = "1.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
-dependencies = [
- "crc32fast",
- "miniz_oxide",
-]
 
 [[package]]
 name = "fluent-uri"
@@ -2444,19 +2384,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "insta"
-version = "1.47.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4a6248eb93a4401ed2f37dfe8ea592d3cf05b7cf4f8efa867b6895af7e094e"
-dependencies = [
- "console",
- "once_cell",
- "serde",
- "similar",
- "tempfile",
-]
-
-[[package]]
 name = "instant"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3166,12 +3093,6 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "lru"
-version = "0.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
-
-[[package]]
-name = "lru"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a860605968fce16869fd239cf4237a82f3ac470723415db603b0e8b6c8d4fb9"
@@ -3228,7 +3149,6 @@ dependencies = [
  "hpke-rs-crypto",
  "hpke-rs-rust-crypto",
  "jsonschema",
- "keyring-core",
  "marmot-account",
  "marmot-forensics",
  "marmot-markdown",
@@ -3239,15 +3159,13 @@ dependencies = [
  "nostr 0.44.8",
  "nostr 0.45.7",
  "nostr-directory",
- "nostr-relay-builder",
+ "nostr-memory",
  "nostr-sdk",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
  "openssl",
- "opentelemetry-proto",
  "parking_lot",
- "prost",
  "psl",
  "rand 0.8.6",
  "reqwest",
@@ -3262,7 +3180,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tls_codec",
  "tokio",
- "tokio-tungstenite 0.28.0",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "transport-nostr",
@@ -3288,12 +3206,11 @@ dependencies = [
  "marmot-account",
  "marmot-app",
  "marmot-forensics",
- "marmot-observability",
  "marmot-session",
  "media-store",
  "nostr 0.45.7",
  "nostr-directory",
- "nostr-relay-builder",
+ "nostr-memory",
  "nostr-sdk",
  "opentelemetry-proto",
  "prost",
@@ -3304,8 +3221,7 @@ dependencies = [
  "storage-sqlite",
  "tempfile",
  "tokio",
- "tokio-tungstenite 0.28.0",
- "transport-nostr",
+ "tokio-tungstenite",
  "transport-nostr-adapter",
  "transport-nostr-peeler",
  "url",
@@ -3322,7 +3238,6 @@ dependencies = [
  "marmot-app",
  "marmot-uniffi",
  "nostr 0.45.7",
- "nostr-relay-builder",
  "nostr-sdk",
  "serde",
  "serde_json",
@@ -3409,7 +3324,6 @@ dependencies = [
  "cgka-traits",
  "hex",
  "marmot-forensics",
- "nostr-relay-builder",
  "nostr-sdk",
  "opentelemetry-proto",
  "prost",
@@ -3496,8 +3410,7 @@ dependencies = [
  "marmot-markdown",
  "marmot-uniffi-macros",
  "nostr 0.45.7",
- "nostr-relay-builder",
- "rand 0.8.6",
+ "nostr-sdk",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -3552,12 +3465,12 @@ dependencies = [
 name = "media-store"
 version = "0.24.0-dev"
 dependencies = [
- "flate2",
  "fs-private",
  "fs4",
  "hex",
  "hkdf 0.12.4",
  "libc",
+ "miniz_oxide",
  "openssl",
  "sha2 0.10.9",
  "tempfile",
@@ -3601,7 +3514,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
- "simd-adler32",
 ]
 
 [[package]]
@@ -3738,17 +3650,6 @@ dependencies = [
 
 [[package]]
 name = "nostr-database"
-version = "0.44.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7462c9d8ae5ef6a28d66a192d399ad2530f1f2130b13186296dbb11bdef5b3d1"
-dependencies = [
- "lru 0.16.4",
- "nostr 0.44.8",
- "tokio",
-]
-
-[[package]]
-name = "nostr-database"
 version = "0.45.2"
 source = "git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda659a61793f36f03b8#4904ffb85f60178375a1dda659a61793f36f03b8"
 dependencies = [
@@ -3801,25 +3702,8 @@ source = "git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda65
 dependencies = [
  "btreecap",
  "nostr 0.45.7",
- "nostr-database 0.45.2",
+ "nostr-database",
  "tokio",
-]
-
-[[package]]
-name = "nostr-relay-builder"
-version = "0.44.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51ba8e48eaadd5644e7317ca2f892b89a394a8cc57e99fea9f624dc081df1a24"
-dependencies = [
- "async-utility 0.3.1",
- "async-wsocket 0.13.2",
- "atomic-destructor",
- "hex",
- "negentropy",
- "nostr 0.44.8",
- "nostr-database 0.44.0",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -3827,14 +3711,14 @@ name = "nostr-sdk"
 version = "0.45.6"
 source = "git+https://github.com/nostrdevkit/nostr?rev=4904ffb85f60178375a1dda659a61793f36f03b8#4904ffb85f60178375a1dda659a61793f36f03b8"
 dependencies = [
- "async-utility 0.3.2",
- "async-wsocket 0.17.0",
+ "async-utility",
+ "async-wsocket",
  "faster-hex",
  "futures",
- "lru 0.18.0",
+ "lru",
  "negentropy",
  "nostr 0.45.7",
- "nostr-database 0.45.2",
+ "nostr-database",
  "nostr-gossip",
  "nostr-memory",
  "opaquerr",
@@ -5450,18 +5334,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
-
-[[package]]
 name = "siphasher"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5929,22 +5801,6 @@ dependencies = [
 
 [[package]]
 name = "tokio-tungstenite"
-version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
-dependencies = [
- "futures-util",
- "log",
- "rustls",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tungstenite 0.26.2",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "tokio-tungstenite"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d25a406cddcc431a75d3d9afc6a7c0f7428d4891dd973e4d54c56b46127bf857"
@@ -5955,7 +5811,7 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
- "tungstenite 0.28.0",
+ "tungstenite",
  "webpki-roots 0.26.11",
 ]
 
@@ -6144,18 +6000,16 @@ name = "transport-nostr"
 version = "0.24.0-dev"
 dependencies = [
  "async-trait",
- "async-wsocket 0.17.0",
  "cgka-traits",
  "futures",
  "hex",
  "nostr 0.45.7",
- "nostr-relay-builder",
  "nostr-sdk",
  "rand 0.8.6",
  "serde",
  "serde_json",
  "tokio",
- "tokio-tungstenite 0.28.0",
+ "tokio-tungstenite",
  "tracing",
  "transport-nostr-adapter",
  "transport-nostr-peeler",
@@ -6168,7 +6022,7 @@ name = "transport-nostr-adapter"
 version = "0.24.0-dev"
 dependencies = [
  "async-trait",
- "async-wsocket 0.17.0",
+ "async-wsocket",
  "base64",
  "cgka-traits",
  "futures",
@@ -6178,7 +6032,6 @@ dependencies = [
  "nostr 0.45.7",
  "nostr-gossip",
  "nostr-memory",
- "nostr-relay-builder",
  "nostr-sdk",
  "openssl",
  "rustls",
@@ -6189,7 +6042,7 @@ dependencies = [
  "tokio",
  "tokio-happy-eyeballs",
  "tokio-socks",
- "tokio-tungstenite 0.28.0",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "transport-nostr-peeler",
@@ -6227,25 +6080,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "tungstenite"
-version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4793cb5e56680ecbb1d843515b23b6de9a75eb04b66643e256a396d43be33c13"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.9.4",
- "rustls",
- "rustls-pki-types",
- "sha1",
- "thiserror 2.0.18",
- "utf-8",
-]
 
 [[package]]
 name = "tungstenite"
@@ -6929,7 +6763,6 @@ dependencies = [
  "marmot-account",
  "marmot-app",
  "nostr 0.45.7",
- "nostr-relay-builder",
  "nostr-sdk",
  "serde",
  "serde_json",
@@ -7002,7 +6835,6 @@ dependencies = [
  "getrandom 0.4.3",
  "group",
  "hashbrown 0.17.0",
- "hex",
  "hpke-rs",
  "hybrid-array",
  "k256",
@@ -7013,7 +6845,6 @@ dependencies = [
  "memchr",
  "ml-dsa",
  "module-lattice",
- "nostr 0.44.8",
  "nostr 0.45.7",
  "num",
  "num-bigint",
@@ -7030,8 +6861,8 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rand 0.10.1",
- "rand 0.8.6",
  "rand_chacha 0.10.0",
+ "rand_core 0.6.4",
  "regex",
  "regex-automata",
  "regex-syntax",

@@ -251,7 +251,12 @@ pub(crate) struct Admission<'t> {
     /// given-up `EpochGap` groups, once read.
     fenced: Option<BTreeMap<UnitKey, Vec<RecoveryCoverageRange>>>,
     staged: Option<RecoveryStagedUsage>,
+    staged_routes: Option<BTreeSet<TransportReconciliationRoute>>,
     given_up_groups: Option<BTreeSet<Vec<u8>>>,
+    /// Set when `invalidate_fences`, `invalidate_staged`, or `invalidate_all`
+    /// runs within this turn (not `invalidate_debt`, which `select::begin_batch`
+    /// calls unconditionally after `record_recovery_relay_caps`).
+    fences_or_staged_invalidated: bool,
 }
 
 impl<'t> Admission<'t> {
@@ -283,7 +288,9 @@ impl<'t> Admission<'t> {
             relays_left: BTreeMap::new(),
             fenced: None,
             staged: None,
+            staged_routes: None,
             given_up_groups: None,
+            fences_or_staged_invalidated: false,
         }
     }
 
@@ -299,13 +306,16 @@ impl<'t> Admission<'t> {
     pub(super) fn invalidate_fences(&mut self) {
         self.fenced = None;
         self.read.clear();
+        self.fences_or_staged_invalidated = true;
     }
 
     /// Clear cached staging totals and per-group snapshots after reclaiming or
     /// discarding rows from `account_recovery_staged` within this turn.
     pub(super) fn invalidate_staged(&mut self) {
         self.staged = None;
+        self.staged_routes = None;
         self.read.clear();
+        self.fences_or_staged_invalidated = true;
     }
 
     /// Clear all cached reads in this `Admission`.
@@ -314,7 +324,14 @@ impl<'t> Admission<'t> {
         self.relays_left.clear();
         self.fenced = None;
         self.staged = None;
+        self.staged_routes = None;
         self.given_up_groups = None;
+        self.fences_or_staged_invalidated = true;
+    }
+
+    /// Whether a write in this turn invalidated cached fences or staging rows.
+    pub(super) fn fences_or_staged_invalidated(&self) -> bool {
+        self.fences_or_staged_invalidated
     }
 
     /// Groups whose durable `EpochGap` recovery has given up (parked or
@@ -417,20 +434,30 @@ impl<'t> Admission<'t> {
 
     /// Keep each unit's owed capture ranges, at most `per_unit`, so the fence
     /// survives a restart, and drop ranges nothing owes any more, or those a
-    /// relay no longer required keeps. Invalidates cached fences and group
-    /// snapshots only when at least one write occurs.
+    /// relay no longer required keeps. Batches all updates into one SQLite
+    /// transaction and updates cached fences in-place on commit so trailing
+    /// `live_fences()` in the same turn does not rescan every fenced group
+    /// (only groups whose ranges were coalesced past `per_unit` are evicted).
     fn record_fences(&mut self, per_unit: usize) -> StorageResult<()> {
         let app = self.turn.app;
         let keys = self.fence_groups()?;
         self.read_groups(&keys)?;
         let mut updates = Vec::new();
+        let mut widened_groups = Vec::new();
         for key in keys {
             let group = self.group(&key)?;
+            let mut group_widened = false;
             for member in &group.members {
                 let fences = bounded(member.fences.clone(), per_unit);
                 if fences != member.stored {
+                    if fences != member.fences {
+                        group_widened = true;
+                    }
                     updates.push((member.key.clone(), fences));
                 }
+            }
+            if group_widened {
+                widened_groups.push(key);
             }
         }
         for unit in self.fenced.iter().flat_map(BTreeMap::keys).filter(|unit| {
@@ -444,11 +471,37 @@ impl<'t> Admission<'t> {
         if updates.is_empty() {
             return Ok(());
         }
-        // Invalidate before writing so even a partial error leaves no stale
-        // fence/group cache in this `Admission`.
-        self.invalidate_fences();
+        if let Err(error) = app.with_transaction(|| {
+            for (unit, fences) in &updates {
+                app.set_recovery_unit_fences(&unit.route, &unit.relay, fences)?;
+            }
+            Ok::<(), cgka_traits::storage::StorageError>(())
+        }) {
+            // The outer transaction rolled back every update; invalidate
+            // cached fence/group snapshots so no caller that catches the error
+            // observes stale state in this `Admission`.
+            self.invalidate_fences();
+            return Err(error);
+        }
+        if let Some(cached_fenced) = self.fenced.as_mut() {
+            for (unit, fences) in &updates {
+                if fences.is_empty() {
+                    cached_fenced.remove(unit);
+                } else {
+                    cached_fenced.insert(unit.clone(), fences.clone());
+                }
+            }
+        }
         for (unit, fences) in updates {
-            app.set_recovery_unit_fences(&unit.route, &unit.relay, &fences)?;
+            if let Some(group_key) = self.route_groups.get(&unit.route)
+                && let Some(group) = self.read.get_mut(group_key)
+                && let Some(member) = group.members.iter_mut().find(|member| member.key == unit)
+            {
+                member.stored = fences;
+            }
+        }
+        for group_key in widened_groups {
+            self.read.remove(&group_key);
         }
         Ok(())
     }
@@ -478,6 +531,7 @@ impl<'t> Admission<'t> {
                 rows = rows,
             );
         }
+        self.staged_routes = Some(listed.clone());
         Ok(listed)
     }
 
@@ -511,9 +565,12 @@ impl<'t> Admission<'t> {
         }
         if !undecodable.is_empty() {
             self.invalidate_staged();
-            for event_id in &undecodable {
-                app.discard_undecodable_staged_recovery_event(event_id)?;
-            }
+            app.with_transaction(|| {
+                for event_id in &undecodable {
+                    app.discard_undecodable_staged_recovery_event(event_id)?;
+                }
+                Ok::<(), cgka_traits::storage::StorageError>(())
+            })?;
             return Ok(Batch {
                 events: Vec::new(),
                 discarded: undecodable.len(),
@@ -673,19 +730,31 @@ impl<'t> Admission<'t> {
                 .flatten()
                 .map(|route| &route.route)
         };
-        let ranges = pending
-            .iter()
-            .flat_map(|(group, members)| {
-                members.iter().flat_map(move |(_, captures)| {
-                    captures.iter().flat_map(move |capture| {
-                        group_routes(group)
-                            .map(move |route| (route, capture.since_seconds, capture.until_seconds))
+        let ranges = if self.staged.is_some_and(|s| s.events == 0)
+            || self.staged_routes.as_ref().is_some_and(BTreeSet::is_empty)
+        {
+            Vec::new()
+        } else {
+            let staged_routes = self.staged_routes.as_ref();
+            pending
+                .iter()
+                .flat_map(|(group, members)| {
+                    members.iter().flat_map(move |(_, captures)| {
+                        captures.iter().flat_map(move |capture| {
+                            group_routes(group)
+                                .filter(move |route| {
+                                    staged_routes.is_none_or(|routes| routes.contains(*route))
+                                })
+                                .map(move |route| {
+                                    (route, capture.since_seconds, capture.until_seconds)
+                                })
+                        })
                     })
                 })
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         // No capture, no staged range: skip the read and its lock.
         let staged = if ranges.is_empty() {
             BTreeMap::new()
@@ -1548,5 +1617,192 @@ mod tests {
                 }],
             "epoch_gap::advance opening a visit must invalidate cached debt on the same Admission"
         );
+    }
+
+    #[test]
+    fn record_fences_batches_writes_updates_cache_in_place_and_rolls_back_atomically_on_fault() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use storage_sqlite::SqliteTimingOperation;
+
+        thread_local! {
+            static FENCE_READS: Cell<usize> = const { Cell::new(0) };
+            static UNIT_READS: Cell<usize> = const { Cell::new(0) };
+            static STAGED_MIN_READS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn count_sql(event: TraceEvent<'_>) {
+            let TraceEvent::Stmt(_, sql) = event else {
+                return;
+            };
+            let normalized = sql.trim_start();
+            if normalized.starts_with("SELECT")
+                && normalized.contains("account_recovery_unit_fences")
+            {
+                FENCE_READS.with(|c| c.set(c.get() + 1));
+            }
+            if normalized.starts_with("SELECT") && normalized.contains("account_recovery_units") {
+                UNIT_READS.with(|c| c.set(c.get() + 1));
+            }
+            if normalized.starts_with("SELECT MIN(created_at_seconds)") {
+                STAGED_MIN_READS.with(|c| c.set(c.get() + 1));
+            }
+        }
+        let reset = || {
+            FENCE_READS.with(|c| c.set(0));
+            UNIT_READS.with(|c| c.set(0));
+            STAGED_MIN_READS.with(|c| c.set(0));
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fences.db");
+        let key = storage_sqlite::SqlCipherKey::raw([9u8; 32]);
+        let storage = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+        let app = storage.app_storage();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_obs = Arc::clone(&writes);
+        storage.set_timing_observer(Some(Arc::new(move |op, _, _| {
+            if op == SqliteTimingOperation::WriteBegin {
+                writes_obs.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+
+        let floor = NOW - 3_600;
+        let routes = vec![
+            runner_route(1, &[RELAY]),
+            runner_route(2, &[RELAY]),
+            runner_route(3, &[RELAY]),
+            runner_route(4, &[RELAY]),
+        ];
+        let route_keys: Vec<_> = routes.iter().map(|r| r.route.clone()).collect();
+        app.widen_recovery_coverage_goals(&route_keys, floor, CopyFloorReason::Clamp)
+            .unwrap();
+        let capture = RecoveryCoverageRange {
+            since_seconds: NOW - 600,
+            until_seconds: NOW - 300,
+        };
+        let live_counts = vec![LiveCount {
+            routes: route_keys.clone(),
+            relay: RELAY.to_owned(),
+            since: capture.since_seconds,
+            oldest_seen: Some(capture.until_seconds),
+        }];
+        let tails = StaticTails(NOW);
+        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+        let policy = RecoveryRunnerPolicy::default();
+        let turn = DebtTurn {
+            app: &app,
+            routes: &routes,
+            inbox: [0; 32],
+            now: NOW,
+            tails: &tails,
+            live_counts: &live_counts,
+            live_held_frames: &EMPTY_ROUTES,
+            audit: &noop_audit,
+            audits: false,
+            repair_until: None,
+        };
+
+        storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
+            .unwrap();
+
+        // 1. All 4 new fences persist in ONE enclosing transaction, empty staging
+        //    skips per-route MIN queries, and trailing `live_fences()` performs
+        //    zero extra reads of fences or units.
+        writes.store(0, Ordering::SeqCst);
+        reset();
+        let mut admission = Admission::new(&turn);
+        let batch = plan(&turn, &policy, &BTreeSet::new(), false, &mut admission).unwrap();
+        assert!(batch.events.is_empty());
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "record_fences must batch all 4 unit fence writes into one SQLite transaction"
+        );
+        assert_eq!(
+            STAGED_MIN_READS.with(Cell::get),
+            0,
+            "empty staging must short-circuit per-route MIN(created_at_seconds) queries"
+        );
+        reset();
+        let cached = admission.live_fences().unwrap();
+        assert_eq!(
+            FENCE_READS.with(Cell::get),
+            0,
+            "trailing live_fences after non-widening record_fences must reuse cached fences"
+        );
+        assert_eq!(
+            UNIT_READS.with(Cell::get),
+            0,
+            "trailing live_fences after non-widening record_fences must reuse cached group reads"
+        );
+        assert!(cached == live_fences(&turn).unwrap());
+        assert_eq!(app.recovery_unit_fences().unwrap().len(), 4);
+
+        // 2. Inject a fault on the 3rd route during a 4-route fence clear; the
+        //    enclosing transaction must roll back all 4 deletes atomically and
+        //    invalidate the cached fences on `Admission`.
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        let fault_conn = rusqlite::Connection::open(&db_path).unwrap();
+        storage_sqlite::open_hardened_sqlcipher(
+            &fault_conn,
+            &key,
+            storage_sqlite::SqlCipherHardening::cipher_only(),
+        )
+        .unwrap();
+        let r3_hex = hex::encode([3u8; 32]);
+        fault_conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_r3_fence_delete BEFORE DELETE ON account_recovery_unit_fences
+                 WHEN OLD.route_id = x'{r3_hex}'
+                 BEGIN SELECT RAISE(ABORT, 'injected fence delete fault'); END;"
+            ))
+            .unwrap();
+        let clear_turn = DebtTurn {
+            live_counts: &[],
+            ..turn
+        };
+        for route in &route_keys {
+            app.record_recovery_coverage(
+                &[RecoveryCoverageSlice {
+                    route,
+                    relay: RELAY,
+                    since_seconds: floor,
+                    until_seconds: NOW,
+                    proof: RecoveryCoverageProof::LiveBoundary,
+                }],
+                NOW,
+            )
+            .unwrap();
+        }
+        let mut admission = Admission::new(&clear_turn);
+        let err = admission.record_fences(policy.fences_per_unit);
+        assert!(
+            err.is_err(),
+            "injected delete fault must fail record_fences"
+        );
+        assert!(
+            admission.fences_or_staged_invalidated(),
+            "failed record_fences must invalidate Admission fence cache"
+        );
+        assert_eq!(
+            app.recovery_unit_fences().unwrap().len(),
+            4,
+            "failed record_fences must roll back all 4 deletes atomically"
+        );
+        // After dropping the trigger, clearing all 4 fences runs in 1 WriteBegin.
+        fault_conn
+            .execute_batch("DROP TRIGGER fail_r3_fence_delete;")
+            .unwrap();
+        writes.store(0, Ordering::SeqCst);
+        admission.record_fences(policy.fences_per_unit).unwrap();
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "clearing all 4 fences must run in one SQLite transaction"
+        );
+        assert!(app.recovery_unit_fences().unwrap().is_empty());
     }
 }

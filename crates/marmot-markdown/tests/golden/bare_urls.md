@@ -1,9 +1,11 @@
 # Bare URLs
 
-All seven recognized schemes, bare (no `<>`):
+All nine recognized schemes, bare (no `<>`):
 
 - https: https://example.com/path?q=1
 - http: http://example.com
+- ws: ws://relay.example.com
+- wss: wss://relay.example.com
 - mailto: mailto:foo@bar.com
 - tel: tel:+15551234567
 - marmot: marmot://profile/npub1abc

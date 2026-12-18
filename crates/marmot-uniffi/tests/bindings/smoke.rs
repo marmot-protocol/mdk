@@ -5,7 +5,7 @@
 //! confirms the empty case lifecycle behaves as expected.
 //!
 //! Full multi-device send/receive coverage lives in marmot-app's own
-//! integration tests against a built-in nostr-relay-builder relay. The job
+//! integration tests against the SDK’s local relay. The job
 //! here is just to prove the FFI boundary itself is alive.
 
 #![expect(
@@ -1586,7 +1586,7 @@ async fn push_v2_server_kem_config_and_registration_round_trip_and_fail_closed()
 #[tokio::test]
 async fn send_custom_event_to_members_with_client_token_enforces_audience_and_idempotency() {
     use marmot_uniffi::{LocalSendStatusFfi, MarmotOptions, RelayPolicyFfi};
-    use nostr_relay_builder::MockRelay;
+    use nostr_sdk::local_relay::MockRelay;
 
     install_mock_keyring();
     let relay = MockRelay::run().await.expect("start loopback relay");

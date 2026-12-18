@@ -10,7 +10,7 @@ use crate::{AccountRelayListBootstrap, AppError, MarmotApp, MarmotAppRuntime};
 use nostr_directory::MAX_FOLLOW_LIST_ENTRIES;
 
 struct Fixture {
-    _relay: nostr_relay_builder::MockRelay,
+    _relay: nostr_sdk::local_relay::LocalRelay,
     _directory: tempfile::TempDir,
     app: MarmotApp,
     runtime: MarmotAppRuntime,
@@ -21,7 +21,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let relay = crate::tests::limited_relay::app_relay().await;
         let url = relay.url().await.to_string();
         let directory = tempfile::tempdir().unwrap();
         let alice = AccountHome::open(directory.path())

@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cgka_traits::storage::GroupStorage;
-use nostr_relay_builder::prelude::{BoxedFuture, Filter as RelayFilter, PolicyResult, QueryPolicy};
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use futures::future::BoxFuture;
+use nostr_sdk::local_relay::{QueryPolicy, QueryPolicyResult};
+use nostr_sdk::prelude::{Filter, Kind, SingleLetterTag};
 use storage_sqlite::{
     RecoveryCopy, RecoveryLossCause, RecoverySpanRetirement, TransportReconciliationRoute,
 };
@@ -44,28 +45,31 @@ impl GroupSweeps {
 impl QueryPolicy for GroupSweeps {
     fn admit_query<'a>(
         &'a self,
-        query: &'a RelayFilter,
+        query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> BoxFuture<'a, QueryPolicyResult> {
         Box::pin(async move {
-            let query = serde_json::to_value(query).unwrap();
-            let group_messages = query["kinds"]
-                .as_array()
-                .is_some_and(|kinds| kinds.contains(&445.into()));
-            if let Some(until) = query["until"].as_u64()
-                && group_messages
-                && query.get("ids").is_none()
+            if let Some(until) = query.until
+                && query.ids.is_none()
+                && query
+                    .kinds
+                    .as_ref()
+                    .is_some_and(|kinds| kinds.contains(&Kind::MlsGroupMessage))
             {
-                let routes = query["#h"]
-                    .as_array()
+                let routes = query
+                    .generic_tags
+                    .get(&SingleLetterTag::LOWERCASE_H)
                     .into_iter()
                     .flatten()
-                    .filter_map(|route| route.as_str().map(str::to_owned))
+                    .cloned()
                     .collect();
-                let since = query["since"].as_u64().unwrap_or(0);
-                self.0.lock().unwrap().push((routes, since, until));
+                let since = query.since.map_or(0, |since| since.as_secs());
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((routes, since, until.as_secs()));
             }
-            PolicyResult::Accept
+            QueryPolicyResult::Accept
         })
     }
 }
@@ -103,7 +107,9 @@ fn rejoin_notices(notices: &[HistoryNotice], group_hex: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejoined_copy_owes_only_its_own_span_and_says_so_once() {
     let sweeps = GroupSweeps::default();
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(sweeps.clone()));
+    let relay = crate::tests::limited_relay::app_relay_builder()
+        .query_policy(sweeps.clone())
+        .build();
     relay.run().await.unwrap();
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();

@@ -57,7 +57,7 @@ async fn diagnose_retained_app_replay() {
         .with_writer(std::io::stderr)
         .try_init()
         .unwrap();
-    let relay = nostr_relay_builder::LocalRelay::new(Default::default());
+    let relay = cgka_conformance_simulator::harness_relay_builder().build();
     relay.run().await.unwrap();
     let app = marmot_app::MarmotApp::with_relay_and_config(
         &root,

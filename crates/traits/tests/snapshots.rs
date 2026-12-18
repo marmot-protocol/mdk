@@ -1,12 +1,4 @@
-//! Snapshot tests for the cross-boundary value-type surface.
-//!
-//! Locks in the JSON shape of every type that crosses a seam (transport,
-//! peeler, engine API). Wire-level and log-level shape changes break these
-//! tests loudly, which is what we want — a deliberate decision rather than
-//! silent drift.
-//!
-//! Run with `cargo insta test` (or `cargo test`); accept changes with
-//! `cargo insta review`.
+//! Check the serialized JSON of types shared by the transport, peeler, and engine.
 
 use cgka_traits::capabilities::{
     Capability, CapabilityRequirement, FeatureStatus, GroupCapabilities, RequirementLevel,
@@ -31,6 +23,17 @@ use cgka_traits::transport_adapter::{
     TransportEndpoint, TransportGroupSubscription, TransportPublishRequest, TransportPublishTarget,
 };
 use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+
+macro_rules! assert_json_fixture {
+    ($name:literal, $value:expr $(,)?) => {
+        assert_eq!(
+            serde_json::to_string_pretty(&$value).unwrap(),
+            include_str!(concat!("snapshots/", $name, ".json")).trim_end(),
+            "fixture: {}",
+            $name,
+        );
+    };
+}
 
 fn gid() -> GroupId {
     GroupId::new(vec![0xAA; 4])
@@ -90,7 +93,7 @@ fn snapshot_transport_message_group() {
             transport_group_id: vec![0xCC; 4],
         },
     };
-    insta::assert_json_snapshot!(msg);
+    assert_json_fixture!("snapshot_transport_message_group", msg);
 }
 
 #[test]
@@ -99,7 +102,10 @@ fn snapshot_recovery_evolution() {
         request_ids: vec![[51; 32]],
         source_authenticator_hash: [17; 32],
     };
-    insta::assert_snapshot!(serde_json::to_string(&semantic).unwrap(), @r###"{"kind":"recover_members","request_ids":[[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51]],"source_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17]}"###);
+    assert_eq!(
+        serde_json::to_string(&semantic).unwrap(),
+        r#"{"kind":"recover_members","request_ids":[[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51]],"source_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17]}"#
+    );
 }
 
 #[test]
@@ -125,28 +131,40 @@ fn snapshot_recovery_dtos() {
             device_signature: vec![85; 64],
         },
     ];
-    insta::assert_snapshot!(serde_json::to_string(&source).unwrap(), @r###"{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]}"###);
+    assert_eq!(
+        serde_json::to_string(&source).unwrap(),
+        r#"{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]}"#
+    );
     let message = cgka_traits::GroupRecoveryMessage {
         group_id: gid(),
         request_id: [51; 32],
         expires_at: 1234,
         body: bodies[0].clone(),
     };
-    insta::assert_snapshot!(serde_json::to_string(&message).unwrap(), @r###"{"group_id":[170,170,170,170],"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"body":{"type":"request","device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68]}}"###);
+    assert_eq!(
+        serde_json::to_string(&message).unwrap(),
+        r#"{"group_id":[170,170,170,170],"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"body":{"type":"request","device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68]}}"#
+    );
     let message = cgka_traits::GroupRecoveryMessage {
         group_id: gid(),
         request_id: [51; 32],
         expires_at: 1234,
         body: bodies[1].clone(),
     };
-    insta::assert_snapshot!(serde_json::to_string(&message).unwrap(), @r###"{"group_id":[170,170,170,170],"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"body":{"type":"challenge","source":{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]}}}"###);
+    assert_eq!(
+        serde_json::to_string(&message).unwrap(),
+        r#"{"group_id":[170,170,170,170],"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"body":{"type":"challenge","source":{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]}}}"#
+    );
     let message = cgka_traits::GroupRecoveryMessage {
         group_id: gid(),
         request_id: [51; 32],
         expires_at: 1234,
         body: bodies[2].clone(),
     };
-    insta::assert_snapshot!(serde_json::to_string(&message).unwrap(), @r###"{"group_id":[170,170,170,170],"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"body":{"type":"grant","source":{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]},"key_package":{"bytes":[1,2,3],"protocol_profile":"legacy"},"device_signature":[85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85]}}"###);
+    assert_eq!(
+        serde_json::to_string(&message).unwrap(),
+        r#"{"group_id":[170,170,170,170],"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"body":{"type":"grant","source":{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]},"key_package":{"bytes":[1,2,3],"protocol_profile":"legacy"},"device_signature":[85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85]}}"#
+    );
     let member = cgka_traits::GroupMemberRecovery {
         member: mem_id(),
         source,
@@ -155,7 +173,10 @@ fn snapshot_recovery_dtos() {
         expires_at: 1234,
         device_signature: vec![85; 64],
     };
-    insta::assert_snapshot!(serde_json::to_string(&member).unwrap(), @r###"{"member":[97,108,105,99,101],"source":{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]},"key_package":{"bytes":[1,2,3],"protocol_profile":"legacy"},"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"device_signature":[85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85]}"###);
+    assert_eq!(
+        serde_json::to_string(&member).unwrap(),
+        r#"{"member":[97,108,105,99,101],"source":{"epoch":7,"epoch_authenticator_hash":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"leaf_index":3,"leaf_hash":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"device_key_hash":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],"coordinator_key_hash":[102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102]},"key_package":{"bytes":[1,2,3],"protocol_profile":"legacy"},"request_id":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],"expires_at":1234,"device_signature":[85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85]}"#
+    );
 }
 
 #[test]
@@ -175,7 +196,10 @@ fn snapshot_inbox_control() {
         recovery: recovery.clone(),
     };
     let outcome = IngestOutcome::GroupRecovery { recovery };
-    insta::assert_snapshot!(serde_json::to_string(&outcome).unwrap(), @r###"{"GroupRecovery":{"recovery":{"sender":[3],"message":{"group_id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"request_id":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"expires_at":1234,"body":{"type":"request","device_key_hash":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4]}}}}}"###);
+    assert_eq!(
+        serde_json::to_string(&outcome).unwrap(),
+        r#"{"GroupRecovery":{"recovery":{"sender":[3],"message":{"group_id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"request_id":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"expires_at":1234,"body":{"type":"request","device_key_hash":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4]}}}}}"#
+    );
     assert_eq!(
         serde_json::to_value(&content).unwrap(),
         serde_json::to_value(&outcome).unwrap()
@@ -198,7 +222,7 @@ fn snapshot_transport_message_welcome() {
             recipient: mem_id(),
         },
     };
-    insta::assert_json_snapshot!(msg);
+    assert_json_fixture!("snapshot_transport_message_welcome", msg);
 }
 
 #[test]
@@ -254,7 +278,7 @@ fn transport_publish_request_rejects_mismatched_group_target() {
 
 #[test]
 fn snapshot_transport_adapter_boundary_types() {
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "transport_account_activation",
         TransportAccountActivation {
             account_id: mem_id(),
@@ -269,7 +293,7 @@ fn snapshot_transport_adapter_boundary_types() {
         }
     );
 
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "transport_publish_request",
         TransportPublishRequest {
             account_id: mem_id(),
@@ -291,7 +315,7 @@ fn snapshot_transport_adapter_boundary_types() {
         }
     );
 
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "transport_delivery",
         TransportDelivery {
             account_id: mem_id(),
@@ -346,9 +370,9 @@ fn stored_message_payload_distinguishes_raw_outbound_welcome_and_openmls_wire() 
         StoredMessagePayload::outbound_welcome(outbound_welcome, None, None, None);
     let openmls_payload = StoredMessagePayload::openmls_wire(openmls);
 
-    insta::assert_json_snapshot!("stored_payload_raw_transport", raw_payload);
-    insta::assert_json_snapshot!("stored_payload_outbound_welcome", outbound_welcome_payload);
-    insta::assert_json_snapshot!("stored_payload_openmls_wire", openmls_payload);
+    assert_json_fixture!("stored_payload_raw_transport", raw_payload);
+    assert_json_fixture!("stored_payload_outbound_welcome", outbound_welcome_payload);
+    assert_json_fixture!("stored_payload_openmls_wire", openmls_payload);
 }
 
 #[test]
@@ -375,7 +399,7 @@ fn stored_message_payload_own_commit_wire_round_trips_with_stamp() {
     };
     let payload = StoredMessagePayload::own_commit_wire(message.clone(), stamp.clone());
 
-    insta::assert_json_snapshot!("stored_payload_own_commit_wire", payload);
+    assert_json_fixture!("stored_payload_own_commit_wire", payload);
 
     let decoded = StoredMessagePayload::decode(&payload.encode().unwrap()).unwrap();
     // Convergence replay reads the same wire message as a plain OpenMlsWire row;
@@ -445,10 +469,13 @@ fn stored_signed_application_payload_round_trips_and_old_rows_default_to_unstamp
 
 #[test]
 fn snapshot_encrypted_payload() {
-    insta::assert_json_snapshot!(EncryptedPayload {
-        ciphertext: vec![0xCA; 8],
-        aad: vec![0xFE; 4],
-    });
+    assert_json_fixture!(
+        "snapshot_encrypted_payload",
+        EncryptedPayload {
+            ciphertext: vec![0xCA; 8],
+            aad: vec![0xFE; 4],
+        }
+    );
 }
 
 #[test]
@@ -457,21 +484,21 @@ fn snapshot_encrypted_payload() {
     reason = "pins the wire shape of the deprecated outcomes old peers still emit"
 )]
 fn snapshot_ingest_outcomes() {
-    insta::assert_json_snapshot!("processed", IngestOutcome::Processed);
-    insta::assert_json_snapshot!(
+    assert_json_fixture!("processed", IngestOutcome::Processed);
+    assert_json_fixture!(
         "buffered",
         IngestOutcome::Buffered {
             group_id: gid(),
             epoch: EpochId(1),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_already_seen",
         IngestOutcome::Stale {
             reason: StaleReason::AlreadySeen
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_already_at_epoch",
         IngestOutcome::Stale {
             reason: StaleReason::AlreadyAtEpoch {
@@ -480,132 +507,132 @@ fn snapshot_ingest_outcomes() {
             }
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_not_for_this_client",
         IngestOutcome::Stale {
             reason: StaleReason::NotForThisClient
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_unknown_group",
         IngestOutcome::Stale {
             reason: StaleReason::UnknownGroup
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_own_echo",
         IngestOutcome::Stale {
             reason: StaleReason::OwnEcho
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "transport_deferred",
         IngestOutcome::TransportDeferred {
             group_id: gid(),
             lineage: DeferralLineage::Uncontested
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "transport_deferred_contested_fork",
         IngestOutcome::TransportDeferred {
             group_id: gid(),
             lineage: DeferralLineage::ContestedFork
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "resource_refused_deferred_capacity",
         IngestOutcome::ResourceRefused {
             group_id: gid(),
             resource: InboundResourceLimit::TransportDeferredCapacity
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "resource_refused_retry_budget",
         IngestOutcome::ResourceRefused {
             group_id: gid(),
             resource: InboundResourceLimit::TransportDeferredRetryBudget
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "resource_refused_residence_budget",
         IngestOutcome::ResourceRefused {
             group_id: gid(),
             resource: InboundResourceLimit::TransportDeferredResidenceBudget
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_pre_membership",
         IngestOutcome::Stale {
             reason: StaleReason::PreMembership
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_beyond_anchor",
         IngestOutcome::Stale {
             reason: StaleReason::BeyondAnchor
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_beyond_rollback_horizon",
         IngestOutcome::Stale {
             reason: StaleReason::BeyondRollbackHorizon
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_beyond_app_retention",
         IngestOutcome::Stale {
             reason: StaleReason::BeyondAppRetention
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_losing_branch",
         IngestOutcome::Stale {
             reason: StaleReason::LosingBranch
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_invalid_against_canonical_state",
         IngestOutcome::Stale {
             reason: StaleReason::InvalidAgainstCanonicalState
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_self_evicted",
         IngestOutcome::Stale {
             reason: StaleReason::SelfEvicted
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "stale_quarantined",
         IngestOutcome::Stale {
             reason: StaleReason::Quarantined
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "ingest_outcome_rejected_authorization_failed",
         IngestOutcome::Rejected {
             category: cgka_traits::ingest::ProposalRejectionCategory::AuthorizationFailed
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "ingest_outcome_rejected_unsupported_proposal",
         IngestOutcome::Rejected {
             category: cgka_traits::ingest::ProposalRejectionCategory::UnsupportedProposal
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "ingest_outcome_rejected_invalid_encoding",
         IngestOutcome::Rejected {
             category: cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "ingest_outcome_rejected_invalid_signature",
         IngestOutcome::Rejected {
             category: cgka_traits::ingest::ProposalRejectionCategory::InvalidSignature
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "ingest_outcome_rejected_invalid_self_remove",
         IngestOutcome::Rejected {
             category: cgka_traits::ingest::ProposalRejectionCategory::InvalidSelfRemove
@@ -633,12 +660,12 @@ fn snapshot_peeled_message() {
             },
         },
     };
-    insta::assert_json_snapshot!(p);
+    assert_json_fixture!("snapshot_peeled_message", p);
 }
 
 #[test]
 fn snapshot_send_intents() {
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_app_message",
         SendIntent::AppMessage {
             group_id: gid(),
@@ -647,7 +674,7 @@ fn snapshot_send_intents() {
             only_to_members: None,
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_app_message_pinned",
         SendIntent::AppMessage {
             group_id: gid(),
@@ -659,7 +686,7 @@ fn snapshot_send_intents() {
             only_to_members: None,
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_app_message_only_to_members",
         SendIntent::AppMessage {
             group_id: gid(),
@@ -668,7 +695,7 @@ fn snapshot_send_intents() {
             only_to_members: Some(vec![MemberId::new(vec![0xCD; 32])]),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_invite",
         SendIntent::Invite {
             group_id: gid(),
@@ -676,14 +703,14 @@ fn snapshot_send_intents() {
             initial_admins: vec![],
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_remove_members",
         SendIntent::RemoveMembers {
             group_id: gid(),
             members: vec![mem_id()],
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_add_own_account_devices",
         SendIntent::AddOwnAccountDevices {
             group_id: gid(),
@@ -694,18 +721,18 @@ fn snapshot_send_intents() {
             forwarded: Default::default(),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_remove_own_account_devices",
         SendIntent::RemoveOwnAccountDevices {
             group_id: gid(),
             leaf_signature_keys: vec![vec![0x5C; 4]],
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_enable_account_devices",
         SendIntent::EnableAccountDevices { group_id: gid() }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "intent_link_device",
         SendIntent::LinkDevice {
             group_id: gid(),
@@ -714,8 +741,8 @@ fn snapshot_send_intents() {
             deliver_until: Timestamp(1_700_000_600),
         }
     );
-    insta::assert_json_snapshot!("intent_leave", SendIntent::Leave { group_id: gid() });
-    insta::assert_json_snapshot!(
+    assert_json_fixture!("intent_leave", SendIntent::Leave { group_id: gid() });
+    assert_json_fixture!(
         "intent_update_group_data",
         SendIntent::UpdateGroupData {
             group_id: gid(),
@@ -744,15 +771,15 @@ fn snapshot_send_results() {
         source_epoch: EpochId(1),
         retention: cgka_traits::AppMessageRetentionDecision::new(10, 60),
     };
-    insta::assert_json_snapshot!("result_application_message", app);
+    assert_json_fixture!("result_application_message", app);
     if let SendResult::ApplicationMessage { authority, .. } = &mut app {
         *authority = Some(cgka_traits::app_event::AppMessageAuthority {
             source_context: [42; 32],
             moderation_grant: true,
         });
     }
-    insta::assert_json_snapshot!("result_application_message_with_authority", app);
-    insta::assert_json_snapshot!(
+    assert_json_fixture!("result_application_message_with_authority", app);
+    assert_json_fixture!(
         "result_proposal",
         SendResult::Proposal {
             msg: TransportMessage {
@@ -767,7 +794,7 @@ fn snapshot_send_results() {
             },
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "result_group_created",
         SendResult::GroupCreated {
             welcomes: vec![],
@@ -778,18 +805,18 @@ fn snapshot_send_results() {
 
 #[test]
 fn snapshot_group_events() {
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_local_group_copy_terminated",
         GroupEvent::LocalGroupCopyTerminated {
             group_id: gid(),
             voluntary: true
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_local_group_copy_restored",
         GroupEvent::LocalGroupCopyRestored { group_id: gid() }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_queued_intent_refused",
         GroupEvent::QueuedIntentRefused {
             group_id: gid(),
@@ -800,7 +827,7 @@ fn snapshot_group_events() {
             size_class: None,
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_queued_intent_refused_too_large",
         GroupEvent::QueuedIntentRefused {
             group_id: gid(),
@@ -811,7 +838,7 @@ fn snapshot_group_events() {
             size_class: Some(cgka_traits::EventSizeClass::From64To128Kib),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_member_leaves_removed",
         GroupEvent::GroupMemberLeavesRemoved {
             group_id: gid(),
@@ -823,11 +850,11 @@ fn snapshot_group_events() {
             departed_members: vec![mem_id()],
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_created",
         GroupEvent::GroupCreated { group_id: gid() }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_joined",
         GroupEvent::GroupJoined {
             group_id: gid(),
@@ -837,7 +864,7 @@ fn snapshot_group_events() {
             forwarded: Default::default(),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_transport_object_resource_refused",
         GroupEvent::TransportObjectResourceRefused {
             group_id: gid(),
@@ -845,7 +872,7 @@ fn snapshot_group_events() {
             resource: InboundResourceLimit::TransportDeferredResidenceBudget,
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_message_received",
         GroupEvent::MessageReceived {
             authority: None,
@@ -859,7 +886,7 @@ fn snapshot_group_events() {
             encrypted_media_secret: None,
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_message_received_with_authority",
         GroupEvent::MessageReceived {
             authority: Some(cgka_traits::app_event::AppMessageAuthority {
@@ -894,11 +921,11 @@ fn snapshot_group_events() {
             .contains("encrypted_media_secret: Some(EncryptedMediaSecret([REDACTED]))"),
         "Debug must redact the carried media secret"
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_message_received_with_encrypted_media_secret",
         with_media_secret
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_app_message_invalidated",
         GroupEvent::AppMessageInvalidated {
             group_id: gid(),
@@ -908,7 +935,7 @@ fn snapshot_group_events() {
             decrypted_payload_ref: Some("sha256:payload".into()),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_epoch_changed",
         GroupEvent::EpochChanged {
             group_id: gid(),
@@ -916,7 +943,7 @@ fn snapshot_group_events() {
             to: EpochId(2),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_state_changed",
         GroupEvent::GroupStateChanged {
             group_id: gid(),
@@ -926,14 +953,14 @@ fn snapshot_group_events() {
             origin_commit_id: Some(mid()),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_commit_rolled_back",
         GroupEvent::CommitRolledBack {
             group_id: gid(),
             invalidated_commit_id: mid(),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_state_invalidated",
         GroupEvent::GroupStateInvalidated {
             group_id: gid(),
@@ -942,7 +969,7 @@ fn snapshot_group_events() {
             reason: GroupStateInvalidationReason::SupersededByBranchSelection,
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_state_revalidated",
         GroupEvent::GroupStateRevalidated {
             group_id: gid(),
@@ -950,21 +977,21 @@ fn snapshot_group_events() {
             revalidated_commit_id: mid(),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_pending_commit_recovered",
         GroupEvent::PendingCommitRecovered {
             group_id: gid(),
             recovered_epoch: EpochId(1),
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_hydration_quarantined",
         GroupEvent::GroupHydrationQuarantined {
             group_id: gid(),
             reason: GroupHydrationQuarantineReason::OpenMlsGroupMissing,
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "event_group_hydration_recovered",
         GroupEvent::GroupHydrationRecovered {
             group_id: gid(),
@@ -978,9 +1005,9 @@ fn snapshot_capabilities_types() {
     let mut caps = GroupCapabilities::default();
     caps.insert(Capability::Proposal(10));
     caps.insert(Capability::Extension(0xF2EB));
-    insta::assert_json_snapshot!("group_capabilities", caps);
+    assert_json_fixture!("group_capabilities", caps);
 
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "feature_required",
         CapabilityRequirement {
             requires: Capability::Proposal(10),
@@ -988,7 +1015,7 @@ fn snapshot_capabilities_types() {
             description: "MIP-03",
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "feature_optional",
         CapabilityRequirement {
             requires: Capability::Proposal(0xFF01),
@@ -996,7 +1023,7 @@ fn snapshot_capabilities_types() {
             description: "reactions",
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "feature_transport_required",
         CapabilityRequirement {
             requires: Capability::Extension(0xF2EB),
@@ -1007,23 +1034,23 @@ fn snapshot_capabilities_types() {
         }
     );
 
-    insta::assert_json_snapshot!("status_available", FeatureStatus::Available);
-    insta::assert_json_snapshot!("status_upgradeable", FeatureStatus::Upgradeable);
+    assert_json_fixture!("status_available", FeatureStatus::Available);
+    assert_json_fixture!("status_upgradeable", FeatureStatus::Upgradeable);
     let mut missing = GroupCapabilities::default();
     missing.insert(Capability::Proposal(10));
-    insta::assert_json_snapshot!("status_unavailable", FeatureStatus::Unavailable { missing });
+    assert_json_fixture!("status_unavailable", FeatureStatus::Unavailable { missing });
 }
 
 #[test]
 fn snapshot_group_and_member() {
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "member",
         Member {
             id: mem_id(),
             credential: vec![1, 2, 3],
         }
     );
-    insta::assert_json_snapshot!(
+    assert_json_fixture!(
         "group",
         Group {
             id: gid(),

@@ -174,8 +174,10 @@ impl RunnerRoute {
 /// Routes the caller wants served first. Not `Debug`: it carries routes.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PriorityHints {
-    /// Groups whose live frames are held behind a fence. Each survey adds
-    /// every route of each group its own fences hold.
+    /// Groups with buffered live frames held behind a fence (or explicit
+    /// caller priority hints). Each survey adds every route of each group
+    /// with buffered live frames (`survey.held_frames`), keeping quiet
+    /// fenced routes (`survey.fenced`) in a separate tier.
     pub(crate) held: BTreeSet<TransportReconciliationRoute>,
     /// Groups with an open conversation window. Each survey adds the routes
     /// whose group has one open.
@@ -1178,22 +1180,50 @@ impl<H: RunnerHost> LaneContext<H> {
         let outcome = match self
             .host
             .turn(move |turn| {
-                for peer_key in &peer_keys {
-                    open.refund_one(peer_key, turn.app, &policy.unit, turn.now);
-                }
-                if let Some((batch_bytes, route_bytes)) = &batch_charge {
-                    let route_refs: Vec<(&TransportReconciliationRoute, u64)> = route_bytes
-                        .iter()
-                        .map(|(route, bytes)| (route, *bytes))
-                        .collect();
-                    if let Err(error) =
-                        turn.app
-                            .charge_recovery_batch_bytes(*batch_bytes, &route_refs, turn.now)
-                    {
-                        log_failure("batch_charge_bytes", error);
+                let settled = if plan.best_effort && peer_keys.is_empty() && batch_charge.is_none()
+                {
+                    quantum::settle(turn, &plan, &report, &policy)
+                } else {
+                    match turn.app.with_transaction(|| {
+                        let mut refunded_peers = Vec::new();
+                        for peer_key in &peer_keys {
+                            match turn.app.with_savepoint(|| {
+                                open.refund_one_storage(peer_key, turn.app, &policy.unit, turn.now)
+                            }) {
+                                Ok(true) => refunded_peers.push(peer_key.clone()),
+                                Ok(false) => {}
+                                Err(error) => log_failure("refund_open_attempt", error),
+                            }
+                        }
+                        if let Some((batch_bytes, route_bytes)) = &batch_charge {
+                            let route_refs: Vec<(&TransportReconciliationRoute, u64)> = route_bytes
+                                .iter()
+                                .map(|(route, bytes)| (route, *bytes))
+                                .collect();
+                            if let Err(error) = turn.app.with_savepoint(|| {
+                                turn.app.charge_recovery_batch_bytes(
+                                    *batch_bytes,
+                                    &route_refs,
+                                    turn.now,
+                                )
+                            }) {
+                                log_failure("batch_charge_bytes", error);
+                            }
+                        }
+                        let settled = turn
+                            .app
+                            .with_savepoint(|| quantum::settle(turn, &plan, &report, &policy));
+                        Ok::<_, StorageError>((refunded_peers, settled))
+                    }) {
+                        Ok((refunded_peers, settled)) => {
+                            for peer_key in &refunded_peers {
+                                open.settled(peer_key);
+                            }
+                            settled
+                        }
+                        Err(error) => Err(error),
                     }
-                }
-                let settled = quantum::settle(turn, &plan, &report, &policy);
+                };
                 finish_settled_debt(
                     turn,
                     &open,
@@ -1258,93 +1288,146 @@ impl<H: RunnerHost> LaneContext<H> {
         let Some(settled_units) = self
             .host
             .turn(move |turn| {
-                // Charge the single wire-byte total and each route's attributed
-                // share once before per-route stage/settle transactions so a
-                // partial sibling storage fault never drops bytes from the
-                // account budget and never double-charges surviving siblings.
-                let batch_bytes_charged = if batch_bytes > 0 {
-                    let route_refs: Vec<(&TransportReconciliationRoute, u64)> = entries
-                        .iter()
-                        .zip(&staged_routes)
-                        .map(|(entry, stage)| (&entry.plan.key.route, stage.fetched_bytes))
-                        .collect();
-                    match turn
-                        .app
-                        .charge_recovery_batch_bytes(batch_bytes, &route_refs, turn.now)
-                    {
-                        Ok(()) => true,
-                        Err(error) => {
-                            log_failure("batch_charge_bytes", error);
-                            false
+                // Batch the single wire-byte charge and every route's
+                // stage+settle+slicing into one SQLite transaction, with each
+                // step isolated in its own savepoint so a partial sibling
+                // storage fault rolls back only that route (matching single-
+                // route settles). `OpenAttempts` and audit records advance only
+                // after the outer transaction commits, so an outer commit
+                // failure leaves every route open for refund/retry.
+                let batch_outcomes = if entries.is_empty() && batch_bytes == 0 {
+                    Ok(Vec::new())
+                } else {
+                    turn.app.with_transaction(|| {
+                        let batch_bytes_charged = if batch_bytes > 0 {
+                            let route_refs: Vec<(&TransportReconciliationRoute, u64)> = entries
+                                .iter()
+                                .zip(&staged_routes)
+                                .map(|(entry, stage)| (&entry.plan.key.route, stage.fetched_bytes))
+                                .collect();
+                            match turn.app.with_savepoint(|| {
+                                turn.app.charge_recovery_batch_bytes(
+                                    batch_bytes,
+                                    &route_refs,
+                                    turn.now,
+                                )
+                            }) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    log_failure("batch_charge_bytes", error);
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        let mut outcomes = Vec::with_capacity(entries.len());
+                        for (entry, staged_input) in entries.iter().zip(&staged_routes) {
+                            let res = turn.app.with_savepoint(|| {
+                                quantum::stage_and_settle_batch_route(
+                                    turn,
+                                    &entry.plan,
+                                    staged_input,
+                                    batch_bytes_charged,
+                                    &policy,
+                                )
+                            });
+                            outcomes.push(res);
+                        }
+                        Ok::<_, StorageError>(outcomes)
+                    })
+                };
+                let fallback_for =
+                    |staged_input: &quantum::BatchRouteStage| quantum::QuantumReport {
+                        end: SweepEnd::SinkFailed,
+                        requests: 1,
+                        answers: 1,
+                        rate_limited: false,
+                        unstaged_bytes: 0,
+                        fetched_bytes: staged_input.fetched_bytes,
+                        newly_covered_seconds: 0,
+                        proved_seconds: staged_input.proved_seconds,
+                        proved_events: staged_input.proved_events,
+                        events_fetched: staged_input.events_fetched,
+                        events_staged: 0,
+                        delta: staged_input.delta,
+                        observed_cap: staged_input.observed_cap,
+                        stop: Some(quantum::SinkStop::Local),
+                    };
+                let mut results = Vec::with_capacity(entries.len());
+                match batch_outcomes {
+                    Ok(outcomes) => {
+                        for (index, ((((entry, staged_input), fetch_audit), raced), res)) in entries
+                            .into_iter()
+                            .zip(staged_routes)
+                            .zip(audits)
+                            .zip(raced_counts)
+                            .zip(outcomes)
+                            .enumerate()
+                        {
+                            match res {
+                                Ok((report, outcome, after)) => {
+                                    finish_settled_debt(
+                                        turn,
+                                        &open,
+                                        &entry.plan,
+                                        entry.candidate.group_id.as_deref(),
+                                        &report,
+                                        &Ok((outcome, after)),
+                                        FetchAuditFinish {
+                                            audit: fetch_audit,
+                                            end: audit::sweep_end(report.end),
+                                            duration_ms,
+                                            late_findings: 0,
+                                            raced,
+                                        },
+                                    );
+                                    results.push(SettledUnit {
+                                        candidate: entry.candidate,
+                                        report: Some(report),
+                                        outcome,
+                                        recheck_moved: false,
+                                        mark_served: index > 0,
+                                    });
+                                }
+                                Err(error) => {
+                                    log_failure("batch_settle", error);
+                                    let fallback_report = fallback_for(&staged_input);
+                                    finish_settled_attempt(
+                                        turn,
+                                        &open,
+                                        &entry.plan.key,
+                                        &fallback_report,
+                                        None,
+                                        FetchAuditFinish {
+                                            audit: fetch_audit,
+                                            end: audit::sweep_end(SweepEnd::SinkFailed),
+                                            duration_ms,
+                                            late_findings: 0,
+                                            raced,
+                                        },
+                                    );
+                                    results.push(SettledUnit {
+                                        candidate: entry.candidate,
+                                        report: None,
+                                        outcome: RecoveryUnitOutcome::LocalFailure,
+                                        recheck_moved: false,
+                                        mark_served: index > 0,
+                                    });
+                                }
+                            }
                         }
                     }
-                } else {
-                    true
-                };
-                let mut results = Vec::with_capacity(entries.len());
-                for (index, (((entry, staged_input), fetch_audit), raced)) in entries
-                    .into_iter()
-                    .zip(staged_routes)
-                    .zip(audits)
-                    .zip(raced_counts)
-                    .enumerate()
-                {
-                    let res = quantum::stage_and_settle_batch_route(
-                        turn,
-                        &entry.plan,
-                        &staged_input,
-                        batch_bytes_charged,
-                        &policy,
-                    );
-                    match res {
-                        Ok((report, outcome, after)) => {
-                            finish_settled_debt(
-                                turn,
-                                &open,
-                                &entry.plan,
-                                entry.candidate.group_id.as_deref(),
-                                &report,
-                                &Ok((outcome, after)),
-                                FetchAuditFinish {
-                                    audit: fetch_audit,
-                                    end: audit::sweep_end(report.end),
-                                    duration_ms,
-                                    late_findings: 0,
-                                    raced,
-                                },
-                            );
-                            results.push(SettledUnit {
-                                candidate: entry.candidate,
-                                report: Some(report),
-                                outcome,
-                                recheck_moved: false,
-                                mark_served: index > 0,
-                            });
-                        }
-                        Err(error) => {
-                            log_failure("batch_settle", error);
-                            // Match `settle_single_debt` and `run_recheck`: a
-                            // failed settle keeps its attempt open in
-                            // `OpenAttempts` (and retains its rolling-hour
-                            // charge so repeated local storage faults still
-                            // trip the account breaker) until runner stop or
-                            // the unit's next begin.
-                            let fallback_report = quantum::QuantumReport {
-                                end: SweepEnd::SinkFailed,
-                                requests: 1,
-                                answers: 1,
-                                rate_limited: false,
-                                unstaged_bytes: 0,
-                                fetched_bytes: staged_input.fetched_bytes,
-                                newly_covered_seconds: 0,
-                                proved_seconds: staged_input.proved_seconds,
-                                proved_events: staged_input.proved_events,
-                                events_fetched: staged_input.events_fetched,
-                                events_staged: 0,
-                                delta: staged_input.delta,
-                                observed_cap: staged_input.observed_cap,
-                                stop: Some(quantum::SinkStop::Local),
-                            };
+                    Err(error) => {
+                        log_failure("batch_settle", error);
+                        for (index, (((entry, staged_input), fetch_audit), raced)) in entries
+                            .into_iter()
+                            .zip(staged_routes)
+                            .zip(audits)
+                            .zip(raced_counts)
+                            .enumerate()
+                        {
+                            let fallback_report = fallback_for(&staged_input);
                             finish_settled_attempt(
                                 turn,
                                 &open,
@@ -2367,24 +2450,25 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             return Err(exit);
         }
         let mut hints = self.hints.borrow().clone();
-        let mut wake_held = hints.held.clone();
-        wake_held.extend(std::mem::take(&mut survey.held_frames));
-        hints.held.append(&mut survey.fenced);
+        hints.held.extend(std::mem::take(&mut survey.held_frames));
         hints.window.append(&mut survey.window);
         // Under `WakeScope::HeldFramesOnly` (`CursorPersistence::Frozen`), fetch
         // only what live input actually waits on: routes of groups with a
         // buffered live frame held behind a fence (or explicit caller hints).
         // Never fall back to `survey.fenced` so quiet groups sharing a batched
         // live REQ's armed fence wait for an Advance process or explicit repair.
+        // Under `WakeScope::AllDebt`, `survey.fenced` stays separate from
+        // `hints.held` so active groups with buffered live frames run ahead of
+        // quiet fenced groups (`select::class`).
         match wake_scope {
             WakeScope::AllDebt => {}
             WakeScope::HeldFramesOnly => {
                 survey
                     .candidates
-                    .retain(|candidate| wake_held.contains(&candidate.key.route));
+                    .retain(|candidate| hints.held.contains(&candidate.key.route));
                 survey
                     .rechecks
-                    .retain(|candidate| wake_held.contains(&candidate.key.route));
+                    .retain(|candidate| hints.held.contains(&candidate.key.route));
             }
         }
         Ok(PreparedPick {
@@ -2438,7 +2522,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
         };
         for work in picked {
-            let fenced = hints.held.contains(&work.primary.key.route);
+            let fenced = work.fenced;
             let ctx = self.lane_context();
             let req = self.build_lane_request(work, fenced, None, lane_cancel.child_token());
             in_flight.insert(&req.meta);
@@ -2535,7 +2619,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 };
             }
         };
-        let fenced = hints.held.contains(&work.primary.key.route);
+        let fenced = work.fenced;
         let ctx = self.lane_context();
         let req = self.build_lane_request(work, fenced, pass.cloned(), self.cancel.child_token());
         let outcome = ctx.execute(req).await;

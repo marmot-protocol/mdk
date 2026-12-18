@@ -228,14 +228,13 @@ async fn next_health_change(events: &mut broadcast::Receiver<MarmotAppEvent>, id
 /// is announced, and a later check that confirms it announces nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_worker_start_check_fails_only_a_relay_that_refuses_the_local_key() {
-    use nostr_relay_builder::prelude::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
+    use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
 
-    let served = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let served = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let served = served_url(&served).await;
-    let demands_auth =
-        nostr_relay_builder::LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
-            mode: RelayBuilderNip42Mode::Read,
-        }));
+    let demands_auth = LocalRelay::builder()
+        .nip42(LocalRelayBuilderNip42::read())
+        .build();
     demands_auth.run().await.unwrap();
     let demands_auth_url = transport_nostr::canonical_relay(&demands_auth.url().await.to_string());
     let refusing = scripted_relay(Script::RefusesAuth).await;
@@ -328,7 +327,7 @@ async fn the_worker_start_check_fails_only_a_relay_that_refuses_the_local_key() 
     demands_auth.shutdown();
 }
 
-async fn served_url(relay: &nostr_relay_builder::MockRelay) -> String {
+async fn served_url(relay: &nostr_sdk::local_relay::MockRelay) -> String {
     transport_nostr::canonical_relay(&relay.url().await.to_string())
 }
 
@@ -338,7 +337,7 @@ async fn served_url(relay: &nostr_relay_builder::MockRelay) -> String {
 /// asked to sign a challenge nobody requested.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_under_a_remote_signer_is_only_suspected() {
-    let served = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let served = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let served = served_url(&served).await;
     let Scripted {
         url: refuses,
@@ -411,7 +410,7 @@ async fn a_refusal_under_a_remote_signer_is_only_suspected() {
 /// relay answers establishes nothing: the device may be offline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_no_relay_answered_changes_nothing() {
-    let served = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let served = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
     let served = served_url(&served).await;
     let Scripted {
         url: holder,

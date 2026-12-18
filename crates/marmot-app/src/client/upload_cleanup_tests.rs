@@ -172,6 +172,15 @@ impl Default for UploadGate {
 }
 
 /// Serve genuine encrypted PUTs and reject any unexpected acquisition.
+fn loopback_config(media_endpoint: &str) -> crate::MarmotAppConfig {
+    crate::MarmotAppConfig::default()
+        .with_deployment(crate::MarmotDeployment {
+            new_group_media_endpoints: vec![media_endpoint.to_owned()],
+            ..crate::MarmotDeployment::neutral()
+        })
+        .with_allow_loopback_blob_endpoints(true)
+}
+
 pub(crate) async fn upload_endpoint() -> (
     String,
     Arc<std::sync::atomic::AtomicUsize>,
@@ -298,10 +307,11 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
         AccountHome::open(dir.path())
             .create_account("alice")
             .unwrap();
+        let (url, puts, server) = upload_endpoint().await;
         let app = MarmotApp::with_relay_and_config(
             dir.path(),
             "wss://relay.example",
-            crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+            loopback_config(&url),
         )
         .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
         let mut client = app.client("alice").await.unwrap();
@@ -314,7 +324,6 @@ async fn file_backed_sends_retain_bounded_bodies_and_publish_once() {
         let group_hex = hex::encode(group.as_slice());
         drop(client);
         let connection = fault_connection(&app);
-        let (url, puts, server) = upload_endpoint().await;
         let source_dir = tempfile::tempdir().unwrap();
         let plain = (0..(200 * 1024 + 3))
             .map(|i| (i % 249) as u8)
@@ -449,12 +458,10 @@ async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("generated cancel", &[])
@@ -463,7 +470,6 @@ async fn cancelled_file_upload_is_refused_without_upload_or_admission() {
         .operation
         .expect("eligible fixture members");
     drop(client);
-    let (url, puts, server) = upload_endpoint().await;
     let source_dir = tempfile::tempdir().unwrap();
     let path = source_dir.path().join("generated.bin");
     std::fs::write(&path, [9u8; 4096]).unwrap();
@@ -591,10 +597,11 @@ async fn outgoing_sends_ignore_the_budget_and_refuse_what_they_cannot_stage() {
             AccountHome::open(dir.path())
                 .create_account("alice")
                 .unwrap();
+            let (url, puts, server) = upload_endpoint().await;
             let app = MarmotApp::with_relay_and_config(
                 dir.path(),
                 "wss://relay.example",
-                crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+                loopback_config(&url),
             )
             .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
             let mut client = app.client("alice").await.unwrap();
@@ -607,7 +614,6 @@ async fn outgoing_sends_ignore_the_budget_and_refuse_what_they_cannot_stage() {
             let group_hex = hex::encode(group.as_slice());
             let storage = app.account_storage("alice").unwrap().app_storage();
             let connection = fault_connection(&app);
-            let (url, puts, server) = upload_endpoint().await;
             let request = || crate::MediaUploadRequest {
                 attachments: vec![crate::MediaUploadAttachmentRequest {
                     file_name: "generated.bin".into(),
@@ -879,12 +885,10 @@ async fn a_re_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, _puts, _server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("unpolled re-upload", &[])
@@ -892,7 +896,6 @@ async fn a_re_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let (url, _puts, _server) = upload_endpoint().await;
     let source_dir = tempfile::tempdir().unwrap();
     let path = source_dir.path().join("unpolled.bin");
     std::fs::write(&path, vec![6u8; 1024]).unwrap();
@@ -961,12 +964,10 @@ async fn overtaken_upload() -> OvertakenUpload {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, _puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("overtaken upload", &[])
@@ -974,7 +975,6 @@ async fn overtaken_upload() -> OvertakenUpload {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let (url, _puts, server) = upload_endpoint().await;
     let request = crate::MediaUploadRequest {
         attachments: vec![crate::MediaUploadAttachmentRequest {
             file_name: "overtaken.bin".into(),
@@ -1074,7 +1074,7 @@ async fn an_upload_dropped_before_its_first_poll_cancels_the_host_transfer() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+        loopback_config("http://127.0.0.1:9"),
     )
     .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
@@ -1132,7 +1132,7 @@ async fn a_send_dropped_during_staging_releases_its_upload() {
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+        loopback_config("http://127.0.0.1:9"),
     )
     .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
@@ -1208,12 +1208,10 @@ async fn a_completed_upload_dropped_before_admission_is_released() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("generated dropped completion", &[])
@@ -1222,7 +1220,6 @@ async fn a_completed_upload_dropped_before_admission_is_released() {
         .operation
         .expect("eligible fixture members");
     let connection = fault_connection(&app);
-    let (url, puts, server) = upload_endpoint().await;
     let request = crate::MediaUploadRequest {
         attachments: vec![crate::MediaUploadAttachmentRequest {
             file_name: "generated.bin".into(),
@@ -1332,12 +1329,10 @@ async fn media_token_retries_respect_admission_before_blossom_put() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("token preflight", &[])
@@ -1347,8 +1342,6 @@ async fn media_token_retries_respect_admission_before_blossom_put() {
         .expect("eligible fixture members");
     let group_hex = hex::encode(group.as_slice());
     drop(client);
-
-    let (url, puts, server) = upload_endpoint().await;
     let source_dir = tempfile::tempdir().unwrap();
     let file_path = source_dir.path().join("sample.bin");
     std::fs::write(&file_path, [7u8; 4096]).unwrap();
@@ -1538,7 +1531,7 @@ impl UploadFixture {
         Self::with_config(
             gate,
             replies,
-            crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+            crate::MarmotAppConfig::default().with_allow_loopback_blob_endpoints(true),
         )
     }
 
@@ -1548,7 +1541,7 @@ impl UploadFixture {
         Self::with_config(
             gate,
             EndpointReplies::default(),
-            crate::MarmotAppConfig::white_noise()
+            crate::MarmotAppConfig::default()
                 .with_dev_settlement_quiescence_ms(0)
                 .with_dev_scheduled_convergence_delay_ms(0)
                 .with_allow_loopback_blob_endpoints(true),
@@ -1562,6 +1555,15 @@ impl UploadFixture {
         config: crate::MarmotAppConfig,
     ) -> impl Future<Output = Self> {
         boxed(move || async move {
+            let (url, puts, server) = gated_upload_endpoint(gate, replies).await;
+            let config = if config.deployment.new_group_media_endpoints.is_empty() {
+                config.with_deployment(crate::MarmotDeployment {
+                    new_group_media_endpoints: vec![url.clone()],
+                    ..crate::MarmotDeployment::neutral()
+                })
+            } else {
+                config
+            };
             let dir = tempfile::tempdir().unwrap();
             AccountHome::open(dir.path())
                 .create_account("alice")
@@ -1576,7 +1578,6 @@ impl UploadFixture {
                 .operation
                 .expect("eligible fixture members");
             drop(client);
-            let (url, puts, server) = gated_upload_endpoint(gate, replies).await;
             let runtime = crate::MarmotAppRuntime::new(app.clone());
             Self {
                 _dir: dir,
@@ -2075,13 +2076,22 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
     let alice_account = home.create_account("alice").unwrap();
     let bob_account = home.create_account("bob").unwrap();
     let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
+    let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::new(UploadGate {
+        authorizations: Some(authorizations),
+        ..UploadGate::default()
+    });
+    let replies = EndpointReplies {
+        serve_downloads: true,
+        ..EndpointReplies::default()
+    };
+    let (url, puts, server) = gated_upload_endpoint(Some(gate.clone()), replies).await;
     let app = MarmotApp::with_relay_and_config(
         dir.path(),
         "wss://relay.example",
-        crate::MarmotAppConfig::white_noise()
+        loopback_config(&url)
             .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_allow_loopback_blob_endpoints(true),
+            .with_dev_scheduled_convergence_delay_ms(0),
     )
     .with_test_relay_client(relay.clone());
     crate::tests::remember_test_member_inbox(
@@ -2112,16 +2122,6 @@ async fn a_file_batch_another_members_commit_overtakes_opens_for_that_member() {
     };
     let before = alice_epoch();
 
-    let (authorizations, mut captured) = tokio::sync::mpsc::unbounded_channel();
-    let gate = Arc::new(UploadGate {
-        authorizations: Some(authorizations),
-        ..UploadGate::default()
-    });
-    let replies = EndpointReplies {
-        serve_downloads: true,
-        ..EndpointReplies::default()
-    };
-    let (url, puts, server) = gated_upload_endpoint(Some(gate.clone()), replies).await;
     let sources = tempfile::tempdir().unwrap();
     let bodies = [3u8, 5].map(|step| {
         (0..(48 * 1024))
@@ -2543,9 +2543,7 @@ fn stalled_dns_upload_releases_staging_and_media_slot_before_lookup_exits() {
             .create_account("alice")
             .unwrap();
         let relay = Arc::new(crate::tests::ScriptedPushRelayClient::default());
-        let config = crate::MarmotAppConfig::white_noise()
-            .with_allow_loopback_blob_endpoints(true)
-            .with_device_groups(false);
+        let config = loopback_config("http://127.0.0.1:9").with_device_groups(false);
         let app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
             .with_test_relay_client(relay)
             .with_test_blossom_transport(transport);
@@ -2719,12 +2717,10 @@ async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
-    let app = MarmotApp::with_relay_and_config(
-        dir.path(),
-        "wss://relay.example",
-        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-    )
-    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let (url, puts, server) = upload_endpoint().await;
+    let app =
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
     let mut client = app.client("alice").await.unwrap();
     let group = client
         .create_group("exif token retry", &[])
@@ -2733,8 +2729,6 @@ async fn media_token_retry_matches_after_exif_stripping_for_bytes_and_files() {
         .operation
         .expect("eligible fixture members");
     drop(client);
-
-    let (url, puts, server) = upload_endpoint().await;
     let jpeg =
         crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:40.7128,-74.0060;RetryCam\0");
     let expected_clean = crate::media::image_sanitize::sanitize_image_bytes(&jpeg)
@@ -2837,13 +2831,10 @@ async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_
     AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
+    let (url, puts, server) = upload_endpoint().await;
     let open_app = || {
-        MarmotApp::with_relay_and_config(
-            dir.path(),
-            "wss://relay.example",
-            crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
-        )
-        .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
+        MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", loopback_config(&url))
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()))
     };
 
     let app = open_app();
@@ -2856,8 +2847,6 @@ async fn legacy_v1_media_receipt_replays_original_exif_image_across_restart_for_
         .expect("eligible fixture members");
     let group_hex = hex::encode(group.as_slice());
     drop(client);
-
-    let (url, puts, server) = upload_endpoint().await;
     let jpeg = crate::media::tests::test_jpeg_with_exif_secret(6, b"GPS:51.5074,-0.1278;Legacy\0");
     let malformed = b"\xFF\xD8\xFF\xE1\x00\x10truncated".to_vec();
     let source_dir = tempfile::tempdir().unwrap();

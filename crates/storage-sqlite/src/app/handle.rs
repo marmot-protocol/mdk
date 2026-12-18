@@ -15,6 +15,7 @@ use std::sync::{
 pub struct SqliteAppStorage {
     pub(crate) connection: SharedConnection,
     pub(crate) notification_revision: Arc<AtomicU64>,
+    pub(crate) recovery_fence_revision: Arc<AtomicU64>,
 }
 
 impl SqliteAppStorage {
@@ -46,6 +47,15 @@ impl SqliteAppStorage {
     /// replaced database derives it again (mdk#2923).
     pub fn connection_serial(&self) -> u64 {
         self.connection.serial()
+    }
+
+    /// SQL-free, process-local invalidation token for every recovery-ledger
+    /// table/column that feeds `Admission::live_fences()`. File-backed handles
+    /// share it by canonical database path; in-memory handles are independent.
+    /// Rollbacks may also advance it. Pair it with [`Self::connection_serial`]
+    /// when caching across opens.
+    pub fn recovery_fence_revision(&self) -> u64 {
+        self.recovery_fence_revision.load(Ordering::Acquire)
     }
 
     /// Run `f` inside one SQLite write transaction on the shared account

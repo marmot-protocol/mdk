@@ -23,14 +23,16 @@ use cgka_traits::storage::SiblingAddStorage as _;
 use sha2::{Digest as _, Sha256};
 use storage_sqlite::{ParkedBundle, SqliteAppStorage};
 
-/// A Blossom server on loopback: an upload keeps the blob by its SHA-256, a
-/// fetch serves it and a delete drops it, once a valid BUD-11 delete
-/// authorization for that blob allows it; `deleters` records who signed
-/// each. Uploads fail while `refuse_uploads` is set.
+/// A Blossom server on loopback: an upload keeps the blob by its SHA-256 and
+/// records who signed a valid BUD-11 upload authorization for it, a fetch
+/// serves it and a delete drops it, once a valid BUD-11 delete authorization
+/// for that blob allows it; `deleters` records who signed each. Uploads fail
+/// while `refuse_uploads` is set.
 pub(in crate::tests) struct LocalBlossom {
     pub(in crate::tests) url: String,
     pub(in crate::tests) blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub(in crate::tests) refuse_uploads: Arc<AtomicBool>,
+    pub(super) uploaders: Arc<Mutex<Vec<String>>>,
     pub(super) deleters: Arc<Mutex<Vec<String>>>,
     pub(in crate::tests) reads: Arc<Mutex<Vec<String>>>,
     get_gate: Arc<Mutex<Vec<BlossomHttpGate>>>,
@@ -108,17 +110,36 @@ pub(in crate::tests) fn local_blossom() -> LocalBlossom {
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let blobs = Arc::<Mutex<HashMap<String, Vec<u8>>>>::default();
     let refuse_uploads = Arc::<AtomicBool>::default();
+    let uploaders = Arc::<Mutex<Vec<String>>>::default();
     let deleters = Arc::<Mutex<Vec<String>>>::default();
     let reads = Arc::<Mutex<Vec<String>>>::default();
     let get_gate = Arc::<Mutex<Vec<BlossomHttpGate>>>::default();
-    let (served, refused, signed) = (blobs.clone(), refuse_uploads.clone(), deleters.clone());
+    let (served, refused, uploaded_by, signed) = (
+        blobs.clone(),
+        refuse_uploads.clone(),
+        uploaders.clone(),
+        deleters.clone(),
+    );
     let (read_log, gate) = (reads.clone(), get_gate.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (served, refused, signed) = (served.clone(), refused.clone(), signed.clone());
+            let (served, refused, uploaded_by, signed) = (
+                served.clone(),
+                refused.clone(),
+                uploaded_by.clone(),
+                signed.clone(),
+            );
             let (reads, gate) = (read_log.clone(), gate.clone());
             std::thread::spawn(move || {
-                serve_blossom(stream, &served, &refused, &signed, &reads, &gate)
+                serve_blossom(
+                    stream,
+                    &served,
+                    &refused,
+                    &uploaded_by,
+                    &signed,
+                    &reads,
+                    &gate,
+                )
             });
         }
     });
@@ -126,15 +147,16 @@ pub(in crate::tests) fn local_blossom() -> LocalBlossom {
         url,
         blobs,
         refuse_uploads,
+        uploaders,
         deleters,
         reads,
         get_gate,
     }
 }
 
-/// Who signed `authorization`, when it is a valid BUD-11 token to delete
+/// Who signed `authorization`, when it is a valid BUD-11 token for `action` on
 /// blob `hash`.
-fn delete_authorizer(authorization: &str, hash: &str) -> Option<String> {
+fn blossom_authorizer(authorization: &str, action: &str, hash: &str) -> Option<String> {
     use ::nostr::prelude::Event;
     use base64::Engine as _;
     let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -149,7 +171,7 @@ fn delete_authorizer(authorization: &str, hash: &str) -> Option<String> {
         })
     };
     (event.kind.as_u16() == 24242
-        && tag("t").as_deref() == Some("delete")
+        && tag("t").as_deref() == Some(action)
         && tag("x").as_deref() == Some(hash))
     .then(|| event.pubkey.to_hex())
 }
@@ -158,6 +180,7 @@ fn serve_blossom(
     stream: std::net::TcpStream,
     blobs: &Mutex<HashMap<String, Vec<u8>>>,
     refuse_uploads: &AtomicBool,
+    uploaders: &Mutex<Vec<String>>,
     deleters: &Mutex<Vec<String>>,
     reads: &Mutex<Vec<String>>,
     gate: &Mutex<Vec<BlossomHttpGate>>,
@@ -215,6 +238,9 @@ fn serve_blossom(
                 let _ = held.released.recv();
             }
             let hash = hex::encode(Sha256::digest(&body));
+            if let Some(signer) = blossom_authorizer(&authorization, "upload", &hash) {
+                uploaders.lock().unwrap().push(signer);
+            }
             blobs.lock().unwrap().insert(hash.clone(), body);
             respond("200 OK", format!(r#"{{"sha256":"{hash}"}}"#).as_bytes())
         }
@@ -236,16 +262,18 @@ fn serve_blossom(
                 None => respond("404 Not Found", b""),
             }
         }
-        (Some("DELETE"), Some(path)) => match delete_authorizer(&authorization, &path[1..]) {
-            None => respond("401 Unauthorized", b""),
-            Some(signer) => {
-                deleters.lock().unwrap().push(signer);
-                match blobs.lock().unwrap().remove(&path[1..]) {
-                    Some(_) => respond("200 OK", b""),
-                    None => respond("404 Not Found", b""),
+        (Some("DELETE"), Some(path)) => {
+            match blossom_authorizer(&authorization, "delete", &path[1..]) {
+                None => respond("401 Unauthorized", b""),
+                Some(signer) => {
+                    deleters.lock().unwrap().push(signer);
+                    match blobs.lock().unwrap().remove(&path[1..]) {
+                        Some(_) => respond("200 OK", b""),
+                        None => respond("404 Not Found", b""),
+                    }
                 }
             }
-        },
+        }
         _ => respond("405 Method Not Allowed", b""),
     };
     let _ = reader.get_mut().write_all(&response);
@@ -1230,6 +1258,28 @@ async fn a_history_too_long_to_send_inline_goes_through_blossom() {
                 blossom.blobs.lock().unwrap().len(),
                 2,
                 "one bundle per attempt; the held upload had no carrier"
+            );
+            let account_pubkey = devices
+                .phone_app
+                .account_home()
+                .account("alice")
+                .unwrap()
+                .account_id_hex;
+            let uploaders = blossom.uploaders.lock().unwrap().clone();
+            assert_eq!(
+                uploaders.len(),
+                2,
+                "each history bundle upload must carry a valid BUD-11 upload authorization"
+            );
+            for uploader in &uploaders {
+                assert_ne!(
+                    uploader, &account_pubkey,
+                    "history bundle uploads must not authenticate with the account's long-term pubkey"
+                );
+            }
+            assert_ne!(
+                uploaders[0], uploaders[1],
+                "each history bundle upload must use a fresh ephemeral Blossom key"
             );
             assert_eq!(published_count(&devices.relay), before_carrier + 1);
             assert!(
@@ -2399,8 +2449,7 @@ async fn pq_device_group_uses_mlkem768_history_keys_and_delivers_22_kib_inline_o
 
     fn scenario() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
         Box::pin(async {
-            let mut devices =
-                boxed(|| pq_phone_and_laptop_on(MarmotDeployment::white_noise())).await;
+            let mut devices = boxed(|| pq_phone_and_laptop_on(loopback_media_deployment())).await;
             devices
                 .laptop
                 .dev_record_confirmed_device_link(devices.link.clone())
