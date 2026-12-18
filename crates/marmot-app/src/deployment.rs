@@ -29,7 +29,9 @@ pub struct MarmotDeployment {
     /// server, so every client sharing a group must use the same one.
     pub group_image_endpoint: Option<String>,
     /// Public profile-image upload server. The resulting URL is published in
-    /// kind:0 metadata. Peers' avatars load from that URL, never from here.
+    /// kind:0 metadata. Peers' avatars load from their own profile URL, and
+    /// this server's origin is also trusted for automatic `RemoteImage` avatar
+    /// acquisition under `TrustedServersOnly` (never for group attachments).
     pub profile_image_endpoint: Option<String>,
     /// Optional Open Ranking discovery tier for directory search.
     pub open_ranking: Option<OpenRankingProvider>,

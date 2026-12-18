@@ -283,4 +283,69 @@ mod tests {
             &["https://trusted.example".into()]
         ));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn white_noise_avatar_trusted_origins_rejects_unrelated_hosts_and_cross_origin_redirects()
+    {
+        let origins = crate::runtime::attachment_permission::deployment_trusted_avatar_origins(
+            &crate::MarmotAppConfig::white_noise(),
+        );
+        assert!(
+            storage_sqlite::url_matches_trusted_origins(
+                "https://blossom.primal.net/avatar.png",
+                &origins,
+            ),
+            "White Noise profile image server must be in trusted avatar origins: {origins:?}"
+        );
+
+        let unrelated = SelectedAvatar::RemoteImage {
+            url: "https://third-party.example/avatar.png".into(),
+            cache_key: "test-third-party".into(),
+        };
+        let err = fetch_with_origins(
+            &unrelated,
+            None,
+            &BlossomHttpTransport::new(false),
+            Some(origins.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(!retryable(&err));
+        assert!(matches!(err, AppError::UnsafeMediaFetch(_)));
+
+        let start = url::Url::parse("https://blossom.primal.net/avatar.png").unwrap();
+        for allowed_location in [
+            "/cdn/avatar.png",
+            "https://blossom.primal.net/other.png",
+            "https://blossom.divine.video/avatar.png",
+        ] {
+            assert!(
+                super::super::blossom::validate_profile_image_redirect_with_origins(
+                    &start,
+                    allowed_location,
+                    Some(&origins),
+                )
+                .is_ok(),
+                "trusted redirect target must be accepted: {allowed_location}"
+            );
+        }
+        for rejected_location in [
+            "https://evil.example/avatar.png",
+            "https://blossom.primal.net.evil.example/avatar.png",
+            "https://cdn.blossom.primal.net/avatar.png",
+            "https://blossom.primal.net:8443/avatar.png",
+        ] {
+            let err = super::super::blossom::validate_profile_image_redirect_with_origins(
+                &start,
+                rejected_location,
+                Some(&origins),
+            )
+            .unwrap_err();
+            assert!(!retryable(&err));
+            assert!(
+                matches!(err, AppError::UnsafeMediaFetch(_)),
+                "cross-origin redirect must fail with UnsafeMediaFetch for {rejected_location}: {err:?}"
+            );
+        }
+    }
 }
