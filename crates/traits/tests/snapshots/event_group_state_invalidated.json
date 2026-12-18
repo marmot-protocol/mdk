@@ -1,0 +1,18 @@
+{
+  "GroupStateInvalidated": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "epoch": 1,
+    "invalidated_commit_id": [
+      187,
+      187,
+      187,
+      187
+    ],
+    "reason": "SupersededByBranchSelection"
+  }
+}

@@ -146,6 +146,9 @@ pub(crate) fn classify_link_destination(destination: &str) -> LinkDestinationKin
         b'm' if scheme.eq_ignore_ascii_case(b"mailto") => LinkDestinationKind::Contact,
         b'm' if scheme.eq_ignore_ascii_case(b"marmot") => LinkDestinationKind::App,
         b't' if scheme.eq_ignore_ascii_case(b"tel") => LinkDestinationKind::Contact,
+        b'w' if scheme.eq_ignore_ascii_case(b"ws") || scheme.eq_ignore_ascii_case(b"wss") => {
+            LinkDestinationKind::Web
+        }
         b'w' if scheme.eq_ignore_ascii_case(b"whitenoise")
             || scheme.eq_ignore_ascii_case(b"whitenoise-staging") =>
         {

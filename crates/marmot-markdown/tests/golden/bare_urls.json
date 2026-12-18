@@ -14,7 +14,7 @@
       "Paragraph": {
         "inlines": [
           {
-            "Text": "All seven recognized schemes, bare (no "
+            "Text": "All nine recognized schemes, bare (no "
           },
           {
             "Code": "<>"
@@ -69,6 +69,54 @@
                     {
                       "Autolink": {
                         "url": "http://example.com",
+                        "kind": "Uri",
+                        "classification": "Web"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "blank_lines_before": [
+              0
+            ],
+            "checked": null
+          },
+          {
+            "blocks": [
+              {
+                "Paragraph": {
+                  "inlines": [
+                    {
+                      "Text": "ws: "
+                    },
+                    {
+                      "Autolink": {
+                        "url": "ws://relay.example.com",
+                        "kind": "Uri",
+                        "classification": "Web"
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "blank_lines_before": [
+              0
+            ],
+            "checked": null
+          },
+          {
+            "blocks": [
+              {
+                "Paragraph": {
+                  "inlines": [
+                    {
+                      "Text": "wss: "
+                    },
+                    {
+                      "Autolink": {
+                        "url": "wss://relay.example.com",
                         "kind": "Uri",
                         "classification": "Web"
                       }

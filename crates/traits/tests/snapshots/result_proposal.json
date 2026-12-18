@@ -1,0 +1,21 @@
+{
+  "Proposal": {
+    "msg": {
+      "id": [
+        187,
+        187,
+        187,
+        187
+      ],
+      "payload": [],
+      "timestamp": 0,
+      "causal_deps": [],
+      "source": "t",
+      "envelope": {
+        "GroupMessage": {
+          "transport_group_id": []
+        }
+      }
+    }
+  }
+}

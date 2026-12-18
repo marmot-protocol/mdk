@@ -1,0 +1,7 @@
+{
+  "requires": {
+    "Proposal": 65281
+  },
+  "level": "Optional",
+  "description": "reactions"
+}

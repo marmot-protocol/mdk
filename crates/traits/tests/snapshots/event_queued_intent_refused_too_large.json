@@ -1,0 +1,20 @@
+{
+  "QueuedIntentRefused": {
+    "group_id": [
+      170,
+      170,
+      170,
+      170
+    ],
+    "intent_id": [
+      187,
+      187,
+      187,
+      187
+    ],
+    "intent_kind": "invite",
+    "reason": "event_too_large",
+    "artifact": "welcome",
+    "size_class": "from_64_to_128_kib"
+  }
+}

@@ -10,7 +10,7 @@ what lives here is in [`README.md`](README.md#what-lives-in-here).
 - Do not depend on engine internals, storage implementations, Nostr libraries, or OpenMLS concrete engine types.
   OpenMLS appears only where the storage aggregate needs the OpenMLS storage trait bound (`openmls_traits`).
 - Keep `cgka_traits::app_components::*` paths stable: `app_components/mod.rs` re-exports every submodule.
-- Cross-boundary types must keep their `insta` snapshots current; error `Display` must not leak ids or pubkeys.
+- Cross-boundary types must keep their JSON fixtures and inline expectations current; error `Display` must not leak ids or pubkeys.
 
 ## Key files
 
@@ -56,7 +56,7 @@ what lives here is in [`README.md`](README.md#what-lives-in-here).
 | `src/ratchet_tree_reference.rs` | `RatchetTreeReference` / `RatchetTreeLocator`, `0xf2e1` capability marker (`RATCHET_TREE_REFERENCE_FEATURE`), exporter/AEAD constants, and canonical `blossom-v1` URL matching (`marmot-protocol/mdk#3516`). |
 | `src/threads.rs` | Marmot profile of NIP-22 thread messages: which kind-1111 events are comments, and the tags naming a thread's parent and root. |
 | `src/reporting.rs` | Typed group reports, dismissal labels, and admin deletion. |
-| `tests/snapshots.rs` | JSON/debug shape checks for cross-boundary types. |
+| `tests/snapshots.rs` | JSON shape checks for cross-boundary types. |
 | `tests/error_display.rs` | Asserts `EngineError`/`PeelerError` `Display` output leaks no group/member ids or pubkeys. |
 | `tests/host_safety_public.rs` | Public host-safety classifier surface (`reject_non_public_ip` and friends). |
 | `benches/stored_message_codec.rs` | `StoredMessagePayload` codec benchmark. |
@@ -67,8 +67,5 @@ what lives here is in [`README.md`](README.md#what-lives-in-here).
 cargo test -p cgka-traits
 ```
 
-After deliberate snapshot changes:
-
-```sh
-cargo insta review
-```
+For deliberate JSON changes, update the affected files in `tests/snapshots/` or inline strings in `tests/snapshots.rs`.
+Review the diff and run `cargo test -p cgka-traits --test snapshots`.

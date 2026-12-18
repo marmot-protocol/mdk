@@ -1,0 +1,155 @@
+{
+  "id": [
+    170,
+    170,
+    170,
+    170
+  ],
+  "name": "ops",
+  "description": "for ops talk",
+  "epoch": 3,
+  "members": [
+    {
+      "id": [
+        97,
+        108,
+        105,
+        99,
+        101
+      ],
+      "credential": []
+    }
+  ],
+  "required_capabilities": {
+    "proposals": [],
+    "extensions": [],
+    "app_components": {
+      "ids": []
+    }
+  },
+  "protocol_profile": "current",
+  "removed": false,
+  "unrecoverable": false,
+  "join_epoch": 2,
+  "local_copy_install_epoch": 2,
+  "device_roster_departures": [
+    {
+      "label": "Moving laptop",
+      "slot": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "tag_signature_key": [
+        18,
+        18,
+        18,
+        18
+      ],
+      "linked_at": 10,
+      "entry_rename_id": [
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19,
+        19
+      ],
+      "source_epoch": 2,
+      "commit_id": [
+        187,
+        187,
+        187,
+        187
+      ],
+      "cause": "Moved"
+    },
+    {
+      "label": "Old phone",
+      "slot": [
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33,
+        33
+      ],
+      "tag_signature_key": null,
+      "linked_at": 8,
+      "entry_rename_id": null,
+      "source_epoch": 1,
+      "commit_id": [
+        34,
+        34,
+        34,
+        34
+      ],
+      "cause": "Ordinary"
+    }
+  ]
+}
