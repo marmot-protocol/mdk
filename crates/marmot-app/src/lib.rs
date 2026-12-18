@@ -2207,6 +2207,17 @@ impl MarmotApp {
         // `with_deployment`; normalize once where the app keeps it.
         config.deployment = config.deployment.normalize();
         let root = root.as_ref().to_path_buf();
+        Self::build(relay_urls, config, || {
+            let account_home = AccountHome::open(&root);
+            (root, account_home)
+        })
+    }
+
+    fn build(
+        relay_urls: Vec<String>,
+        config: MarmotAppConfig,
+        root_and_home: impl FnOnce() -> (PathBuf, AccountHome),
+    ) -> Self {
         let relay_plane = MarmotRelayPlane::runtime_default_with_relay_safety(
             APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
             config.relay_safety_policy(),
@@ -2218,11 +2229,14 @@ impl MarmotApp {
             config.usage_diagnostics_silent
                 || config.cursor_persistence == CursorPersistence::Frozen,
         );
+        #[cfg(test)]
+        let notification_dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (root, account_home) = root_and_home();
         Self {
             inner: Arc::new(MarmotAppInner {
                 #[cfg(test)]
-                notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                account_home: AccountHome::open(&root),
+                notification_dispatches,
+                account_home,
                 root,
                 root_runtime_lease: Arc::new(Mutex::new(None)),
                 onboarding_transactions: Arc::default(),
@@ -2350,109 +2364,9 @@ impl MarmotApp {
         // `deployment` is a public field, so a struct literal can skip
         // `with_deployment`; normalize once where the app keeps it.
         config.deployment = config.deployment.normalize();
-        let relay_plane = MarmotRelayPlane::runtime_default_with_relay_safety(
-            APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
-            config.relay_safety_policy(),
-        );
-        marmot_observability::hand_in_http_builder(network_proxy::http_builder);
-        let product_analytics = marmot_observability::ProductRecorder::default();
-        marmot_observability::wiring::silence(
-            &product_analytics,
-            config.usage_diagnostics_silent
-                || config.cursor_persistence == CursorPersistence::Frozen,
-        );
-        Self {
-            inner: Arc::new(MarmotAppInner {
-                #[cfg(test)]
-                notification_dispatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                root: root.as_ref().to_path_buf(),
-                root_runtime_lease: Arc::new(Mutex::new(None)),
-                onboarding_transactions: Arc::default(),
-                forget_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-                storage_closed: Arc::new(AtomicBool::new(false)),
-                storage_close_completed: Arc::new(AtomicBool::new(false)),
-                storage_lifecycle: Arc::new(RwLock::new(())),
-                root_closers: root_closers::RootClosers::default(),
-                audit_export_lifecycle: audit_export_lifecycle::AuditExportLifecycle::default(),
-                relay_urls,
-                account_home,
-                relay_plane,
-                relay_caps: relay_caps::RelayCapsCache::default(),
-                #[cfg(any(test, feature = "test-support"))]
-                unvouched_relay_replies: false,
-                config,
-                block_list_locks: Arc::default(),
-                timeline_read_policies: Arc::default(),
-                moderation_reports: Arc::default(),
-                block_list_updates: Arc::new(tokio::sync::watch::channel(HashMap::new()).0),
-                welcome_waves_in_flight: Default::default(),
-                account_storages: Arc::new(Mutex::new(HashMap::new())),
-                account_open_progress: Arc::default(),
-                account_media_stores: Arc::new(Mutex::new(HashMap::new())),
-                legacy_media_migrations: Arc::default(),
-                close_registry: Default::default(),
-                account_session_owners: Arc::new(Mutex::new(HashSet::new())),
-                directory_caches: Arc::new(Mutex::new(HashMap::new())),
-                directory_state: nostr_directory::DirectoryState::default(),
-                future_dated_directory_cache_cleaned: Arc::new(AtomicBool::new(false)),
-                legacy_directory_cache_checked: Arc::new(AtomicBool::new(false)),
-                legacy_directory_cache_migration_lock: Arc::new(Mutex::new(())),
-                #[cfg(test)]
-                directory_test_clock: None,
-                #[cfg(test)]
-                chat_list_virtual_clock: None,
-                #[cfg(test)]
-                directory_cache_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                #[cfg(test)]
-                directory_handle_acquire_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                #[cfg(test)]
-                local_open_gates: local_open_test_gate::LocalOpenGates::default(),
-                #[cfg(test)]
-                legacy_projection_open_hook: Arc::new(Mutex::new(None)),
-                #[cfg(test)]
-                inventory_snapshot_between_reads: Arc::new(Mutex::new(None)),
-                #[cfg(any(test, feature = "test-support"))]
-                test_relay_client: None,
-                #[cfg(test)]
-                test_blossom_transport: None,
-                #[cfg(test)]
-                audit_v5_peel_slot: None,
-                #[cfg(test)]
-                test_fail_unlink_mark: Arc::default(),
-                #[cfg(test)]
-                test_fail_runner_preparation: Arc::default(),
-                #[cfg(test)]
-                test_sign_out_leaving_wait: Arc::default(),
-                #[cfg(test)]
-                extra_supported_app_components: Vec::new(),
-                #[cfg(test)]
-                test_ratchet_tree_inline_threshold_bytes: None,
-                shared_storage: Arc::new(Mutex::new(None)),
-                presentation_signals: Arc::new(Default::default()),
-                sign_in_nudges: Arc::new(Default::default()),
-                reinit_lineage_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                device_group_wakes: Arc::new(Default::default()),
-                unlinked_publish_stops: Arc::default(),
-                signing_out_accounts: Arc::default(),
-                account_state_ready: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_warmed: Arc::new(Mutex::new(HashSet::new())),
-                chat_list_projection_stale: Arc::default(),
-                audit_log_source: Arc::default(),
-                audit_recorders: Arc::default(),
-                product_analytics,
-                startup_diagnostics: Default::default(),
-                external_signers: Arc::new(Mutex::new(HashMap::new())),
-                nip46_owner: Arc::new(()),
-                nip46_sessions: Arc::default(),
-                nip46_adoptions: Arc::default(),
-                public_indexer_copy_tasks: Arc::new(Mutex::new(PublicIndexerCopyTasks::default())),
-                replaceable_identity_created_at: Arc::new(Mutex::new(HashMap::new())),
-                relay_list_replication: Arc::default(),
-                sticker_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
-                emoji_set_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
-                emoji_install_stop: tokio_util::sync::CancellationToken::new(),
-            }),
-        }
+        Self::build(relay_urls, config, || {
+            (root.as_ref().to_path_buf(), account_home)
+        })
     }
 
     /// Constructor that exclusively owns the Marmot root across processes for
