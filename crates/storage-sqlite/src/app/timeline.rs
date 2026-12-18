@@ -1243,107 +1243,17 @@ impl SqliteAppStorage {
         origin_commit_id: &str,
         reason: &str,
     ) -> StorageResult<Option<TimelineProjectionUpdate>> {
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            // Fetch all rows the commit synthesized. They all share one group (a
-            // commit belongs to a single group), so one rebuild + change set covers
-            // them. `origin_commit_id` is non-unique by design (multi-row-per-commit).
-            // Already-invalidated rows are excluded so a replayed or duplicate
-            // withdrawal event is a no-op: it neither rewrites the recorded
-            // invalidation reason nor produces a redundant projection update.
-            let rows: Vec<_> = {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT group_id_hex, message_id_hex, kind, tags_json
-                         FROM app_events
-                         WHERE origin_commit_id = ?1 AND invalidated = 0",
-                    )
-                    .storage()?;
-                stmt.query_map(params![origin_commit_id], |row| {
-                    let kind: u64 = row.get::<_, i64>(2)?.try_into().unwrap_or_default();
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        kind,
-                        decode_app_event_tags(row, 3)?,
-                    ))
-                })
-                .storage()?
-                .collect::<Result<Vec<_>, _>>()
-                .storage()?
-            };
-            let Some(group_id_hex) = rows.first().map(|(group_id_hex, ..)| group_id_hex.clone())
-            else {
-                return Ok(None);
-            };
-            let tags_damaged = rows.iter().any(|(.., tags)| tags.is_none());
-            let rows = rows
-                .into_iter()
-                .map(|(row_group_id_hex, message_id_hex, kind, tags)| {
-                    let tags = decoded_or_recovered_tags_tx(
-                        &conn,
-                        &row_group_id_hex,
-                        &message_id_hex,
-                        tags,
-                    )?;
-                    Ok((row_group_id_hex, message_id_hex, kind, tags))
-                })
-                .collect::<StorageResult<Vec<_>>>()?;
-            // Collect the set of timeline message ids affected across all matched
-            // rows so we can diff before/after for the change set.
-            let mut invalidation_events = BTreeMap::new();
-            for (row_group_id_hex, message_id_hex, kind, tags) in &rows {
-                let ids = affected_timeline_message_ids_for_parts_tx(
-                    &conn,
-                    row_group_id_hex,
-                    message_id_hex,
-                    *kind,
-                    tags,
-                )?;
-                add_invalidation_event(
-                    &mut invalidation_events,
-                    ids,
-                    InvalidationEvent {
-                        message_id_hex,
-                        kind: *kind,
-                        tags,
-                    },
-                );
-            }
-            let mut affected_message_ids =
-                invalidation_events.keys().cloned().collect::<BTreeSet<_>>();
-            if tags_damaged {
-                affected_message_ids.extend(group_timeline_message_ids_tx(&conn, &group_id_hex)?);
-            }
-            let before =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
-            conn.execute_cached(
-                "UPDATE app_events
-                 SET invalidated = 1, invalidation_reason = ?2
-                 WHERE origin_commit_id = ?1 AND invalidated = 0",
-                params![origin_commit_id, reason],
-            )
-            .storage()?;
-            rebuild_message_timeline_for_group_tx(&conn, &group_id_hex)?;
-            let head_hex =
-                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, &group_id_hex)?;
-            let mut messages =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
-            let changes = timeline_changes_for_invalidation(
-                &conn,
-                |row| invalidation_events.get(&row.message_id_hex),
-                &before,
-                &messages,
-            )?;
-            if tags_damaged {
-                retain_changed_messages(&mut messages, &changes);
-            }
-            Ok(Some(TimelineProjectionUpdate {
-                group_id_hex: head_hex,
-                messages,
-                changes,
-            }))
-        })
+        // A replay must not replace an earlier reason or emit another update.
+        self.update_origin_commit_withdrawal(
+            "SELECT group_id_hex, message_id_hex, kind, tags_json
+             FROM app_events
+             WHERE origin_commit_id = ?1 AND invalidated = 0",
+            "UPDATE app_events
+             SET invalidated = 1, invalidation_reason = ?2
+             WHERE origin_commit_id = ?1 AND invalidated = 0",
+            params![origin_commit_id],
+            params![origin_commit_id, reason],
+        )
     }
 
     /// Exact inverse of [`Self::invalidate_app_events_by_origin_commit`] for
@@ -1397,37 +1307,42 @@ impl SqliteAppStorage {
         &self,
         origin_commit_id: &str,
     ) -> StorageResult<Option<TimelineProjectionUpdate>> {
+        let lookup = params![origin_commit_id, BRANCH_SELECTION_WITHDRAWAL_REASON];
+        self.update_origin_commit_withdrawal(
+            "SELECT group_id_hex, message_id_hex, kind, tags_json
+             FROM app_events
+             WHERE origin_commit_id = ?1 AND invalidated = 1 AND invalidation_reason = ?2",
+            "UPDATE app_events
+             SET invalidated = 0, invalidation_reason = NULL
+             WHERE origin_commit_id = ?1 AND invalidated = 1 AND invalidation_reason = ?2",
+            lookup,
+            lookup,
+        )
+    }
+
+    fn update_origin_commit_withdrawal(
+        &self,
+        select_sql: &str,
+        update_sql: &str,
+        select_params: &[&dyn rusqlite::ToSql],
+        update_params: &[&dyn rusqlite::ToSql],
+    ) -> StorageResult<Option<TimelineProjectionUpdate>> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let rows: Vec<_> = {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT group_id_hex, message_id_hex, kind, tags_json
-                         FROM app_events
-                         WHERE origin_commit_id = ?1
-                           AND invalidated = 1
-                           AND invalidation_reason = ?2",
-                    )
-                    .storage()?;
-                stmt.query_map(
-                    params![origin_commit_id, BRANCH_SELECTION_WITHDRAWAL_REASON],
-                    |row| {
-                        let kind: u64 = row.get::<_, i64>(2)?.try_into().unwrap_or_default();
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            kind,
-                            decode_app_event_tags(row, 3)?,
-                        ))
-                    },
-                )
+            let rows = {
+                let mut stmt = conn.prepare_cached(select_sql).storage()?;
+                stmt.query_map(select_params, |row| {
+                    let kind: u64 = row.get::<_, i64>(2)?.try_into().unwrap_or_default();
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        kind,
+                        decode_app_event_tags(row, 3)?,
+                    ))
+                })
                 .storage()?
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?
-            };
-            let Some(group_id_hex) = rows.first().map(|(group_id_hex, ..)| group_id_hex.clone())
-            else {
-                return Ok(None);
             };
             let tags_damaged = rows.iter().any(|(.., tags)| tags.is_none());
             let rows = rows
@@ -1442,6 +1357,10 @@ impl SqliteAppStorage {
                     Ok((row_group_id_hex, message_id_hex, kind, tags))
                 })
                 .collect::<StorageResult<Vec<_>>>()?;
+            // A commit belongs to one group, so one rebuild covers all its rows.
+            let Some((group_id_hex, ..)) = rows.first() else {
+                return Ok(None);
+            };
             let mut invalidation_events = BTreeMap::new();
             for (row_group_id_hex, message_id_hex, kind, tags) in &rows {
                 let ids = affected_timeline_message_ids_for_parts_tx(
@@ -1464,24 +1383,16 @@ impl SqliteAppStorage {
             let mut affected_message_ids =
                 invalidation_events.keys().cloned().collect::<BTreeSet<_>>();
             if tags_damaged {
-                affected_message_ids.extend(group_timeline_message_ids_tx(&conn, &group_id_hex)?);
+                affected_message_ids.extend(group_timeline_message_ids_tx(&conn, group_id_hex)?);
             }
             let before =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
-            conn.execute_cached(
-                "UPDATE app_events
-                 SET invalidated = 0, invalidation_reason = NULL
-                 WHERE origin_commit_id = ?1
-                   AND invalidated = 1
-                   AND invalidation_reason = ?2",
-                params![origin_commit_id, BRANCH_SELECTION_WITHDRAWAL_REASON],
-            )
-            .storage()?;
-            rebuild_message_timeline_for_group_tx(&conn, &group_id_hex)?;
+                timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids.clone())?;
+            conn.execute_cached(update_sql, update_params).storage()?;
+            rebuild_message_timeline_for_group_tx(&conn, group_id_hex)?;
             let head_hex =
-                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, &group_id_hex)?;
+                crate::app::reinit_lineage::resolve_reinit_head_hex_tx(&conn, group_id_hex)?;
             let mut messages =
-                timeline_records_by_ids_tx(&conn, &group_id_hex, affected_message_ids.clone())?;
+                timeline_records_by_ids_tx(&conn, group_id_hex, affected_message_ids)?;
             let changes = timeline_changes_for_invalidation(
                 &conn,
                 |row| invalidation_events.get(&row.message_id_hex),
