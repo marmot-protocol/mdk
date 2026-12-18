@@ -21,7 +21,8 @@ Landed-commit contract (for Stage 3 release tooling reading `master`):
 PR cross-checks (against the branch's merge-base with `base`):
   - A change to a Rust workspace crate (or a shared build input) requires
     `Local-Checks:` to record `just dependents-nextest` (land-change step 2),
-    except an automated Bisect Agent revert. `--advisory-dependents` downgrades
+    except an automated Bisect Agent revert or a metadata-only automated RC
+    promotion sync PR. `--advisory-dependents` downgrades
     only this check to a warning for full-CI PRs (`CI_MODE != fast`, including
     `ci:full` release/promotion PRs and external/fork PRs), which run the full
     Rust CI test matrix.
@@ -62,6 +63,28 @@ EXEMPT_REVIEW = re.compile(r"^exempt\s*\((?P<reason>[^()]+)\)$")
 FRAGMENT_PATH = re.compile(r"(?:^|/)changelog\.d/[^/]+\.md$")
 DEPENDENTS_EVIDENCE = "dependents-nextest"
 BISECT_REVERT_REVIEW = re.compile(r"^exempt\s*\(automated bisect revert of [0-9a-f]{7,40}\)$")
+PROMOTION_SYNC_REVIEW = re.compile(r"^exempt\s*\(automated promotion from verified RC \d+\.\d+\.\d+-rc\.\d+\)$")
+VECTOR_PATH_RE = re.compile(r"^crates/cgka-conformance-simulator/vectors/.*\.json$")
+CHANGELOG_PATH_RE = re.compile(r"^(?:.*/)?CHANGELOG\.md$")
+RELEASE_DOC_RE = re.compile(r"^docs/(?:release|integration)/\d+\.\d+\.\d+\.md$")
+EXACT_METADATA_PATHS = frozenset({
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "release.md",
+    "docs/integration/README.md",
+})
+
+
+def is_allowed_metadata_path(rel_path: str) -> bool:
+    """Return True if `rel_path` belongs strictly to release metadata (shared with `promote_release`)."""
+    return (
+        rel_path in EXACT_METADATA_PATHS
+        or bool(VECTOR_PATH_RE.fullmatch(rel_path))
+        or bool(CHANGELOG_PATH_RE.fullmatch(rel_path))
+        or bool(FRAGMENT_PATH.fullmatch(rel_path))
+        or bool(RELEASE_DOC_RE.fullmatch(rel_path))
+    )
 GITHUB_SQUASH_SEPARATOR = "---------"
 GITHUB_SQUASH_FOOTER_LINE = re.compile(
     r"^(?:Co-authored-by|Signed-off-by|On-behalf-of):[ \t]+(?:\S[^\r\n]*[ \t]+)?<[^<>\s]+>$",
@@ -283,7 +306,10 @@ def validate_dependents_tests(root: Path, base: str, head: str) -> list[str]:
     checks = tip_trailers.get("local-checks") or ""
     if DEPENDENTS_EVIDENCE in checks:
         return []
-    if BISECT_REVERT_REVIEW.match((tip_trailers.get("local-review") or "").strip()):
+    review_value = (tip_trailers.get("local-review") or "").strip()
+    if BISECT_REVERT_REVIEW.match(review_value):
+        return []
+    if PROMOTION_SYNC_REVIEW.match(review_value) and files and all(is_allowed_metadata_path(f) for f in files):
         return []
     return [
         "this change touches a Rust workspace crate, so 'Local-Checks:' must record "

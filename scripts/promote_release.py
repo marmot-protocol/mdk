@@ -30,21 +30,14 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import changelog  # noqa: E402
+from check_pr_trailers import VECTOR_PATH_RE, is_allowed_metadata_path  # noqa: E402
 import classify_release_impact as impact_classifier  # noqa: E402
 import rc_release  # noqa: E402
 import rust_line_counts  # noqa: E402
 
 STABLE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
-VECTOR_PATH_RE = re.compile(r"^crates/cgka-conformance-simulator/vectors/.*\.json$")
-CHANGELOG_PATH_RE = re.compile(r"^(?:.*/)?CHANGELOG\.md$")
-FRAGMENT_PATH_RE = re.compile(r"^(?:.*/)?changelog\.d/[^/]+\.md$")
-RELEASE_DOC_RE = re.compile(r"^docs/(?:release|integration)/\d+\.\d+\.\d+\.md$")
-RELEASE_DOC_INDEX_FILES = frozenset({
-    "README.md",
-    "release.md",
-    "docs/integration/README.md",
-})
-EXACT_METADATA_PATHS = frozenset({"Cargo.toml", "Cargo.lock"}) | RELEASE_DOC_INDEX_FILES
+GITHUB_RELEASE_BODY_MAX_CHARS = 125_000
+TRIM_SECTION_ORDER = ("Fixed", "Changed", "Added", "Security", "Breaking changes")
 
 
 class PromoteError(RuntimeError):
@@ -75,16 +68,6 @@ def next_dev_version_after(stable_version: str, current_master_workspace_version
     if dev_tuple is not None and dev_tuple >= candidate:
         return current_master_workspace_version
     return f"{candidate[0]}.{candidate[1]}.{candidate[2]}-dev"
-
-
-def is_allowed_metadata_path(rel_path: str) -> bool:
-    return (
-        rel_path in EXACT_METADATA_PATHS
-        or bool(VECTOR_PATH_RE.fullmatch(rel_path))
-        or bool(CHANGELOG_PATH_RE.fullmatch(rel_path))
-        or bool(FRAGMENT_PATH_RE.fullmatch(rel_path))
-        or bool(RELEASE_DOC_RE.fullmatch(rel_path))
-    )
 
 
 def verify_metadata_only_diff(root: Path, base_ref: str, head_ref: str | None = None) -> list[str]:
@@ -357,6 +340,63 @@ def command_verify_metadata_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _github_with_optional_env(gh: rc_release.GitHub, env_var: str) -> rc_release.GitHub:
+    token = os.environ.get(env_var)
+    return rc_release.GitHub(gh.repository, token, gh.api_url) if token else gh
+
+
+def format_release_body(
+    notes: str,
+    *,
+    repository: str,
+    version: str,
+    max_chars: int = GITHUB_RELEASE_BODY_MAX_CHARS,
+) -> str:
+    """Resolve relative release-doc links to `v<version>` and fit within GitHub's body limit."""
+    base = f"https://github.com/{repository}/blob/v{version}"
+    notes_url = f"{base}/docs/release/{version}.md"
+    guide_url = f"{base}/docs/integration/{version}.md"
+    body = notes.replace(f"](../integration/{version}.md)", f"]({guide_url})")
+    body = body.replace(
+        "](../../crates/marmot-uniffi/DISTRIBUTION.md)",
+        f"]({base}/crates/marmot-uniffi/DISTRIBUTION.md)",
+    )
+    pointer = f"> **Full release documentation:** [`docs/release/{version}.md`]({notes_url}) | [`docs/integration/{version}.md`]({guide_url})\n\n"
+    heading = f"# MDK {version}\n\n"
+    if notes_url not in body and heading in body:
+        body = body.replace(heading, heading + pointer, 1)
+
+    if len(body) <= max_chars:
+        return body
+
+    total_chars = len(body)
+    parts = re.split(r"(?m)^(?=## )", body)
+    for section_name in TRIM_SECTION_ORDER:
+        if len("".join(parts)) <= max_chars:
+            break
+        prefix = f"## {section_name}\n"
+        anchor = section_name.lower().replace(" ", "-")
+        for idx, part in enumerate(parts):
+            if part.startswith(prefix):
+                bullets = sum(1 for line in part.splitlines() if line.startswith("- "))
+                stub = (
+                    f"{prefix}\n"
+                    f"> Omitted from this GitHub Release body ({bullets} entries) because the full notes "
+                    f"exceed GitHub's {max_chars:,}-character limit ({total_chars:,} characters). "
+                    f"See [`docs/release/{version}.md`]({notes_url}#{anchor}).\n\n"
+                )
+                if len(stub) < len(part):
+                    parts[idx] = stub
+
+    body = "".join(parts)
+    if len(body) <= max_chars:
+        return body
+
+    suffix = f"\n\n… Truncated. Full notes: {notes_url}\n"
+    keep = max(0, max_chars - len(suffix))
+    return (body[:keep].rstrip() + suffix)[:max_chars]
+
+
 def create_signed_commit_from_worktree(
     gh: rc_release.GitHub,
     root: Path,
@@ -364,6 +404,7 @@ def create_signed_commit_from_worktree(
     parent_sha: str,
     branch: str,
     message: str,
+    ref_gh: rc_release.GitHub | None = None,
 ) -> str:
     """Create a GitHub-API-signed commit on `branch` reflecting the worktree diff over `parent_sha`."""
     head_sha = _git(root, "rev-parse", "HEAD").strip()
@@ -421,16 +462,21 @@ def create_signed_commit_from_worktree(
     if verification.get("verified") is not True:
         raise PromoteError(f"GitHub-signed commit {commit['sha']} failed verification: {verification}")
 
-    ref = gh.get(gh.repo(f"git/ref/heads/{branch}"), allow_404=True)
+    # Ref creation can fail with 403 under GITHUB_TOKEN when `.github/workflows/`
+    # changed on master after `parent_sha`; allow a separate token for git/refs
+    # while keeping `gh` for the GitHub-signed commit itself.
+    ref_client = ref_gh or gh
+    ref = ref_client.get(ref_client.repo(f"git/ref/heads/{branch}"), allow_404=True)
     if ref is None:
-        gh.request("POST", gh.repo("git/refs"), {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+        ref_client.request("POST", ref_client.repo("git/refs"), {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
     else:
-        gh.request("PATCH", gh.repo(f"git/refs/heads/{branch}"), {"sha": commit["sha"], "force": True})
+        ref_client.request("PATCH", ref_client.repo(f"git/refs/heads/{branch}"), {"sha": commit["sha"], "force": True})
     return commit["sha"]
 
 
 def command_commit_branch(args: argparse.Namespace) -> int:
     gh = rc_release.github_from_env()
+    ref_gh = _github_with_optional_env(gh, "REF_GH_TOKEN")
     root = Path(args.root).resolve()
     errors = verify_metadata_only_diff(root, args.parent_sha)
     if errors:
@@ -441,6 +487,7 @@ def command_commit_branch(args: argparse.Namespace) -> int:
         parent_sha=args.parent_sha,
         branch=args.branch,
         message=args.message,
+        ref_gh=ref_gh,
     )
     rc_release.write_outputs({"release_commit_sha": sha})
     print(f"created signed release commit {sha} on {args.branch}")
@@ -470,7 +517,11 @@ def command_publish_stable(args: argparse.Namespace) -> int:
         )
 
     mdk_tag = f"v{version}"
-    mdk_notes = Path(args.notes_file).read_text(encoding="utf-8")
+    mdk_notes = format_release_body(
+        Path(args.notes_file).read_text(encoding="utf-8"),
+        repository=gh.repository,
+        version=version,
+    )
     existing_mdk = gh.release_for_tag(mdk_tag)
     if existing_mdk is not None:
         if existing_mdk["draft"]:
@@ -663,12 +714,14 @@ def command_open_sync_pr(args: argparse.Namespace) -> int:
         f"Local-Review: exempt (automated promotion from verified RC {args.rc_version})\n"
         f"Release-Impact: none\n"
     )
+    ref_gh = _github_with_optional_env(gh, "REF_GH_TOKEN")
     commit_sha = create_signed_commit_from_worktree(
         gh,
         root,
         parent_sha=master_sha,
         branch=sync_branch,
         message=msg,
+        ref_gh=ref_gh,
     )
     # Use PR_GH_TOKEN (e.g. RELEASE_TOKEN) when set so GitHub triggers pull_request CI checks
     # on the opened sync PR (PRs opened with GITHUB_TOKEN never start workflow runs).

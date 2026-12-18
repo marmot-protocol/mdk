@@ -1050,6 +1050,14 @@ class RcReleasePolicyTests(unittest.TestCase):
         self.assertIn("Preflight release credentials", workflow)
         self.assertIn("META_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", workflow)
         self.assertIn("PR_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}", workflow)
+        self.assertIn("REF_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}", workflow)
+        commit_step = workflow.split("- name: Push GitHub-signed release commit to release branch", 1)[1].split("run:", 1)[0]
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", commit_step)
+        self.assertIn("REF_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}", commit_step)
+        sync_step = workflow.split("- name: Open signed docs and next-dev sync PR back to master", 1)[1].split("run:", 1)[0]
+        self.assertIn("REF_GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}", sync_step)
+        upload_step = workflow.split("- name: Upload stamped release notes", 1)[1].split("- name:", 1)[0]
+        self.assertIn("overwrite: true", upload_step)
         self.assertIn("validate-published-ios:", workflow)
         self.assertIn("validate-published-macos:", workflow)
         self.assertIn("\n  open-sync-pr:\n", workflow)

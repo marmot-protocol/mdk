@@ -464,6 +464,18 @@ class PrTrailerTests(unittest.TestCase):
                     "Local-Review: exempt (automated bisect revert of 0123456789ab)\nRelease-Impact: none\n",
                     True,
                 ),
+                (
+                    "Cargo.toml",
+                    "check_binding_docs --release-version 0.24.0, changelog check",
+                    "Local-Review: exempt (automated promotion from verified RC 0.24.0-rc.5)\nRelease-Impact: none\n",
+                    True,
+                ),
+                (
+                    "crates/app/src/lib.rs",
+                    "check_binding_docs --release-version 0.24.0, changelog check",
+                    "Local-Review: exempt (automated promotion from verified RC 0.24.0-rc.5)\nRelease-Impact: none\n",
+                    False,
+                ),
             )
             for in_gha in (True, False):
                 env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
