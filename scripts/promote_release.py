@@ -30,14 +30,19 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import changelog  # noqa: E402
-from check_pr_trailers import VECTOR_PATH_RE, is_allowed_metadata_path  # noqa: E402
+from check_pr_trailers import (  # noqa: E402
+    VECTOR_PATH_RE,
+    is_allowed_metadata_path,
+    stamp_cargo_lock_text,
+    stamp_cargo_toml_text,
+    stamp_vector_text,
+)
 import classify_release_impact as impact_classifier  # noqa: E402
 import rc_release  # noqa: E402
 import rust_line_counts  # noqa: E402
 
 STABLE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 GITHUB_RELEASE_BODY_MAX_CHARS = 125_000
-TRIM_SECTION_ORDER = ("Fixed", "Changed", "Added", "Security", "Breaking changes")
 
 
 class PromoteError(RuntimeError):
@@ -103,42 +108,25 @@ def _workspace_package_names(root: Path) -> set[str]:
 def stamp_workspace_version(root: Path, new_version: str) -> None:
     """Update workspace version in `Cargo.toml`, workspace entries in `Cargo.lock`, and vectors."""
     cargo_path = root / "Cargo.toml"
-    cargo_text = cargo_path.read_text(encoding="utf-8")
-    updated_cargo, count = re.subn(
-        r'(?m)^(\[workspace\.package\]\n(?:[^\[]*\n)*?version = ")([^"]+)(")',
-        lambda m: f"{m.group(1)}{new_version}{m.group(3)}",
-        cargo_text,
-        count=1,
-    )
-    if count != 1:
-        raise PromoteError("could not locate [workspace.package] version in Cargo.toml")
+    try:
+        updated_cargo = stamp_cargo_toml_text(cargo_path.read_text(encoding="utf-8"), new_version)
+    except ValueError as exc:
+        raise PromoteError(str(exc)) from exc
     cargo_path.write_text(updated_cargo, encoding="utf-8")
 
     ws_names = _workspace_package_names(root)
     lock_path = root / "Cargo.lock"
     if lock_path.is_file() and ws_names:
-        blocks = lock_path.read_text(encoding="utf-8").split("\n[[package]]\n")
-        for idx in range(1, len(blocks)):
-            block = blocks[idx]
-            name_match = re.search(r'(?m)^name = "([^"]+)"$', block)
-            if name_match and name_match.group(1) in ws_names:
-                blocks[idx] = re.sub(
-                    r'(?m)^version = "[^"]+"$',
-                    f'version = "{new_version}"',
-                    block,
-                    count=1,
-                )
-        lock_path.write_text("\n[[package]]\n".join(blocks), encoding="utf-8")
+        lock_path.write_text(
+            stamp_cargo_lock_text(lock_path.read_text(encoding="utf-8"), ws_names, new_version),
+            encoding="utf-8",
+        )
 
     vectors_root = root / "crates/cgka-conformance-simulator/vectors"
     if vectors_root.is_dir():
         for vec_path in sorted(vectors_root.rglob("*.json")):
             raw = vec_path.read_text(encoding="utf-8")
-            updated = re.sub(
-                r'("conformance_version"\s*:\s*")[^"]+(")',
-                lambda m: f"{m.group(1)}{new_version}{m.group(2)}",
-                raw,
-            )
+            updated = stamp_vector_text(raw, new_version)
             if updated != raw:
                 vec_path.write_text(updated, encoding="utf-8")
 
@@ -371,22 +359,33 @@ def format_release_body(
 
     total_chars = len(body)
     parts = re.split(r"(?m)^(?=## )", body)
-    for section_name in TRIM_SECTION_ORDER:
+    non_breaking = frozenset(s for s in changelog.SECTIONS if s != "Breaking changes")
+    for group in (non_breaking, frozenset({"Breaking changes"})):
         if len("".join(parts)) <= max_chars:
             break
-        prefix = f"## {section_name}\n"
-        anchor = section_name.lower().replace(" ", "-")
+        candidates: list[tuple[int, int, str]] = []
         for idx, part in enumerate(parts):
-            if part.startswith(prefix):
-                bullets = sum(1 for line in part.splitlines() if line.startswith("- "))
-                stub = (
-                    f"{prefix}\n"
-                    f"> Omitted from this GitHub Release body ({bullets} entries) because the full notes "
-                    f"exceed GitHub's {max_chars:,}-character limit ({total_chars:,} characters). "
-                    f"See [`docs/release/{version}.md`]({notes_url}#{anchor}).\n\n"
-                )
-                if len(stub) < len(part):
-                    parts[idx] = stub
+            first_line = part.splitlines()[0] if part else ""
+            if not first_line.startswith("## "):
+                continue
+            section_name = first_line[3:].strip()
+            if section_name not in group:
+                continue
+            anchor = section_name.lower().replace(" ", "-")
+            bullets = sum(1 for line in part.splitlines() if line.startswith("- "))
+            stub = (
+                f"## {section_name}\n\n"
+                f"> Omitted from this GitHub Release body ({bullets} entries) because the full notes "
+                f"exceed GitHub's {max_chars:,}-character limit ({total_chars:,} characters). "
+                f"See [`docs/release/{version}.md`]({notes_url}#{anchor}).\n\n"
+            )
+            savings = len(part) - len(stub)
+            if savings > 0:
+                candidates.append((savings, idx, stub))
+        for _, idx, stub in sorted(candidates, key=lambda item: (-item[0], item[1])):
+            if len("".join(parts)) <= max_chars:
+                break
+            parts[idx] = stub
 
     body = "".join(parts)
     if len(body) <= max_chars:

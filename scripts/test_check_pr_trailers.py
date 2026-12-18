@@ -468,7 +468,7 @@ class PrTrailerTests(unittest.TestCase):
                     "Cargo.toml",
                     "check_binding_docs --release-version 0.24.0, changelog check",
                     "Local-Review: exempt (automated promotion from verified RC 0.24.0-rc.5)\nRelease-Impact: none\n",
-                    True,
+                    False,
                 ),
                 (
                     "crates/app/src/lib.rs",
@@ -558,6 +558,68 @@ class PrTrailerTests(unittest.TestCase):
         self.assertTrue(trailers.is_allowed_metadata_path("crates/traits/changelog.d/nested.md"))
         self.assertFalse(trailers.is_allowed_metadata_path("crates/traits/changelog.d/sub/nested.md"))
         self.assertFalse(trailers.is_allowed_metadata_path("crates/traits/src/lib.rs"))
+
+    def test_promotion_sync_exemption_requires_version_only_build_inputs(self) -> None:
+        tmp, repo, _ = self.make_repo()
+        try:
+            base_cargo = (
+                '[workspace]\nmembers = ["crates/app"]\n\n'
+                '[workspace.package]\nversion = "0.24.0-dev"\n\n'
+                '[profile.release]\nlto = true\n'
+            )
+            base_lock = (
+                'version = 4\n\n'
+                '[[package]]\nname = "app"\nversion = "0.24.0-dev"\n\n'
+                '[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+            )
+            base_vec = '{"conformance_version": "0.24.0-dev", "steps": []}\n'
+            self.commit_file(repo, "Cargo.toml", base_cargo, "Add workspace")
+            self.commit_file(repo, "crates/app/Cargo.toml", '[package]\nname = "app"\nversion.workspace = true\n', "Add crate")
+            self.commit_file(repo, "Cargo.lock", base_lock, "Add lock")
+            base = self.commit_file(repo, "crates/cgka-conformance-simulator/vectors/v1.json", base_vec, "Add vector")
+
+            msg = (
+                "Sync release metadata for v0.24.0 and advance to 0.25.0-dev\n\n"
+                "Local-Checks: check_binding_docs --release-version 0.24.0, changelog check\n"
+                "Local-Review: exempt (automated promotion from verified RC 0.24.0-rc.5)\n"
+                "Release-Impact: none\n"
+            )
+            stamped_cargo = base_cargo.replace('version = "0.24.0-dev"', 'version = "0.25.0-dev"')
+            stamped_lock = base_lock.replace('name = "app"\nversion = "0.24.0-dev"', 'name = "app"\nversion = "0.25.0-dev"')
+            stamped_vec = base_vec.replace("0.24.0-dev", "0.25.0-dev")
+
+            cases = (
+                ("valid-stamp", stamped_cargo, stamped_lock, stamped_vec, None, True),
+                ("lto-edit", stamped_cargo.replace("lto = true", "lto = false"), stamped_lock, stamped_vec, None, False),
+                ("external-dep-bump", stamped_cargo, stamped_lock.replace('version = "1.0.0"', 'version = "1.0.1"'), stamped_vec, None, False),
+                ("vector-payload-edit", stamped_cargo, stamped_lock, stamped_vec.replace("[]", "[1]"), None, False),
+                ("rust-source-edit", stamped_cargo, stamped_lock, stamped_vec, ("crates/app/src/lib.rs", "pub fn x() {}\n"), False),
+                ("deleted-lock", stamped_cargo, None, stamped_vec, None, False),
+            )
+            for name, cargo, lock, vec, extra, expected_ok in cases:
+                with self.subTest(case=name):
+                    git(repo, "checkout", "-q", "-B", f"sync-{name}", base)
+                    (repo / "Cargo.toml").write_text(cargo, encoding="utf-8")
+                    if lock is None:
+                        (repo / "Cargo.lock").unlink()
+                    else:
+                        (repo / "Cargo.lock").write_text(lock, encoding="utf-8")
+                    (repo / "crates/cgka-conformance-simulator/vectors/v1.json").write_text(vec, encoding="utf-8")
+                    (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 0.24.0\n", encoding="utf-8")
+                    if extra is not None:
+                        ep = repo / extra[0]
+                        ep.parent.mkdir(parents=True, exist_ok=True)
+                        ep.write_text(extra[1], encoding="utf-8")
+                    git(repo, "add", "-A")
+                    git(repo, "commit", "-q", "-m", msg)
+                    head = git(repo, "rev-parse", "HEAD").strip()
+                    errors = trailers.validate_dependents_tests(repo, base, head)
+                    if expected_ok:
+                        self.assertEqual(errors, [], errors)
+                    else:
+                        self.assertTrue(any("just dependents-nextest" in e for e in errors), errors)
+        finally:
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

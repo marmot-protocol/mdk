@@ -925,6 +925,43 @@ class StableUpgradeInputTests(unittest.TestCase):
         self.assertLessEqual(len(tiny), 260)
         self.assertIn("https://github.com/o/r/blob/v0.24.0/docs/release/0.24.0.md", tiny)
 
+        # Removed and Deprecated are trimmed before Breaking changes, largest savings first.
+        huge_removed = (
+            "# MDK 0.24.0\n\n"
+            "## Breaking changes\n\n"
+            + f"- Break {'b' * 980}.\n\n"
+            + "## Fixed\n\n"
+            + f"- Small fix {'f' * 400}.\n\n"
+            + "## Deprecated\n\n"
+            + f"- Old API {'d' * 1200}.\n\n"
+            + "## Removed\n\n"
+            + "".join(f"- Removed item {i} {'r' * 1200}.\n" for i in range(105))
+            + "\n## Release artifacts\n\n| Track | Tag |\n"
+        )
+        kept = promote_release.format_release_body(huge_removed, repository="o/r", version="0.24.0", max_chars=125_000)
+        self.assertLessEqual(len(kept), 125_000)
+        self.assertIn(f"- Break {'b' * 980}.", kept)
+        self.assertIn("## Release artifacts", kept)
+        self.assertIn("#removed", kept)
+        self.assertIn(f"- Old API {'d' * 1200}.", kept)
+        self.assertIn(f"- Small fix {'f' * 400}.", kept)
+
+        # When Deprecated and Fixed both exist and only one needs trimming, the larger one goes first.
+        dep_vs_fix = (
+            "# MDK 0.24.0\n\n"
+            "## Breaking changes\n\n- Keep me.\n\n"
+            "## Fixed\n\n" + f"- Small {'f' * 400}.\n\n"
+            "## Deprecated\n\n" + f"- Larger {'d' * 1200}.\n\n"
+            "## Release artifacts\n\n| Track | Tag |\n"
+        )
+        # Stubbing Deprecated (~1200 -> ~240) brings ~2000 down to ~1050, keeping Fixed and Breaking.
+        dep_trimmed = promote_release.format_release_body(dep_vs_fix, repository="o/r", version="0.24.0", max_chars=1300)
+        self.assertLessEqual(len(dep_trimmed), 1300)
+        self.assertIn("#deprecated", dep_trimmed)
+        self.assertIn(f"- Small {'f' * 400}.", dep_trimmed)
+        self.assertIn("- Keep me.", dep_trimmed)
+        self.assertIn("## Release artifacts", dep_trimmed)
+
     def test_promote_release_imports_standalone_without_cycle(self):
         proc = subprocess.run(
             [sys.executable, "-c", "import sys; sys.path.insert(0, 'scripts'); import promote_release"],

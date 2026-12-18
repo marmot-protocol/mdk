@@ -85,6 +85,97 @@ def is_allowed_metadata_path(rel_path: str) -> bool:
         or bool(FRAGMENT_PATH.search(rel_path))
         or bool(RELEASE_DOC_RE.fullmatch(rel_path))
     )
+
+
+def stamp_cargo_toml_text(text: str, new_version: str) -> str:
+    """Replace `[workspace.package] version` in root `Cargo.toml` text."""
+    updated, count = re.subn(
+        r'(?m)^(\[workspace\.package\]\n(?:[^\[]*\n)*?version = ")([^"]+)(")',
+        lambda m: f"{m.group(1)}{new_version}{m.group(3)}",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise ValueError("could not locate [workspace.package] version in Cargo.toml")
+    return updated
+
+
+def stamp_cargo_lock_text(text: str, ws_names: set[str], new_version: str) -> str:
+    """Replace `version` for workspace package entries in `Cargo.lock` text."""
+    blocks = text.split("\n[[package]]\n")
+    for idx in range(1, len(blocks)):
+        block = blocks[idx]
+        name_match = re.search(r'(?m)^name = "([^"]+)"$', block)
+        if name_match and name_match.group(1) in ws_names:
+            blocks[idx] = re.sub(
+                r'(?m)^version = "[^"]+"$',
+                f'version = "{new_version}"',
+                block,
+                count=1,
+            )
+    return "\n[[package]]\n".join(blocks)
+
+
+def stamp_vector_text(text: str, new_version: str) -> str:
+    """Replace `conformance_version` fields in a conformance vector JSON document."""
+    return re.sub(
+        r'("conformance_version"\s*:\s*")[^"]+(")',
+        lambda m: f"{m.group(1)}{new_version}{m.group(2)}",
+        text,
+    )
+
+
+def _is_version_only_promotion_sync(root: Path, base: str, head: str, files: list[str]) -> bool:
+    """Return True if `base...head` touches only release metadata and version-only build-input stamps."""
+    if not files or not all(is_allowed_metadata_path(f) for f in files):
+        return False
+    build_files = [f for f in files if f in {"Cargo.toml", "Cargo.lock"} or VECTOR_PATH_RE.fullmatch(f)]
+    if not build_files:
+        return True
+    try:
+        merge_base = git(root, "merge-base", base, head).strip()
+        base_cargo = git(root, "show", f"{merge_base}:Cargo.toml")
+        head_cargo = git(root, "show", f"{head}:Cargo.toml")
+        target_version = tomllib.loads(head_cargo).get("workspace", {}).get("package", {}).get("version")
+    except (subprocess.CalledProcessError, tomllib.TOMLDecodeError):
+        return False
+    if not isinstance(target_version, str) or not target_version:
+        return False
+
+    ws_names: set[str] | None = None
+    for rel in build_files:
+        try:
+            if rel == "Cargo.toml":
+                if stamp_cargo_toml_text(base_cargo, target_version) != head_cargo:
+                    return False
+            elif rel == "Cargo.lock":
+                if ws_names is None:
+                    members = tomllib.loads(base_cargo).get("workspace", {}).get("members", [])
+                    ws_names = set()
+                    for member in members:
+                        if not isinstance(member, str):
+                            continue
+                        try:
+                            member_toml = git(root, "show", f"{merge_base}:{member}/Cargo.toml")
+                        except subprocess.CalledProcessError:
+                            continue
+                        name = tomllib.loads(member_toml).get("package", {}).get("name")
+                        if name:
+                            ws_names.add(str(name))
+                if not ws_names:
+                    return False
+                base_lock = git(root, "show", f"{merge_base}:Cargo.lock")
+                head_lock = git(root, "show", f"{head}:Cargo.lock")
+                if stamp_cargo_lock_text(base_lock, ws_names, target_version) != head_lock:
+                    return False
+            else:
+                base_vec = git(root, "show", f"{merge_base}:{rel}")
+                head_vec = git(root, "show", f"{head}:{rel}")
+                if stamp_vector_text(base_vec, target_version) != head_vec:
+                    return False
+        except (subprocess.CalledProcessError, tomllib.TOMLDecodeError, ValueError):
+            return False
+    return True
 GITHUB_SQUASH_SEPARATOR = "---------"
 GITHUB_SQUASH_FOOTER_LINE = re.compile(
     r"^(?:Co-authored-by|Signed-off-by|On-behalf-of):[ \t]+(?:\S[^\r\n]*[ \t]+)?<[^<>\s]+>$",
@@ -309,7 +400,7 @@ def validate_dependents_tests(root: Path, base: str, head: str) -> list[str]:
     review_value = (tip_trailers.get("local-review") or "").strip()
     if BISECT_REVERT_REVIEW.match(review_value):
         return []
-    if PROMOTION_SYNC_REVIEW.match(review_value) and files and all(is_allowed_metadata_path(f) for f in files):
+    if PROMOTION_SYNC_REVIEW.match(review_value) and _is_version_only_promotion_sync(root, base, head, files):
         return []
     return [
         "this change touches a Rust workspace crate, so 'Local-Checks:' must record "
