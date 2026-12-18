@@ -151,7 +151,7 @@ mod tests {
     fn replay_fingerprint_ignores_foreign_work_writes_but_tracks_secret_state() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state.sqlite");
-        let key = crate::SqlCipherKey::new("replay fingerprint fixture").unwrap();
+        let key = crate::SqlCipherKey::raw([0x85; 32]);
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let writer = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let group = sample_group(gid(1), 1, 1);
@@ -270,7 +270,7 @@ mod tests {
     fn replay_fingerprint_reads_one_consistent_cross_connection_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state.sqlite");
-        let key = crate::SqlCipherKey::new("replay fingerprint atomic fixture").unwrap();
+        let key = crate::SqlCipherKey::raw([0x86; 32]);
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let writer = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let group_id = gid(1);
@@ -1172,7 +1172,7 @@ mod tests {
     fn create_group_state_snapshot_skips_disk_write_when_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot-dedup.sqlite3");
-        let key = crate::SqlCipherKey::new("snapshot-dedup-key").unwrap();
+        let key = crate::SqlCipherKey::raw([0x87; 32]);
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let group = sample_group(gid(1), 2, 1);
         store.put_group(&group).unwrap();

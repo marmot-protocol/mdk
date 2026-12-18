@@ -46,7 +46,7 @@ async fn recovery_batch_keeps_effects() {
     let connection = rusqlite::Connection::open(peers._dir.path().join("alice.sqlite")).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &connection,
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+        &raw_test_key("live recovery cancellation key"),
         storage_sqlite::SqlCipherHardening::cipher_only(),
     )
     .unwrap();
@@ -174,7 +174,7 @@ async fn recovery_announced_key() {
     };
 
     let mut peers = recovery_peers(0).await;
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let lifecycle = peers
         .recipient
         .key_package_maintenance_status()
@@ -300,7 +300,7 @@ async fn recovery_announced_key() {
         .unwrap();
     let store = SqliteAccountStorage::open_encrypted(
         peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+        &raw_test_key("live recovery cancellation key"),
     )
     .unwrap();
     let initial_challenge = store
@@ -359,7 +359,7 @@ async fn recovery_announced_key() {
     );
     let store = SqliteAccountStorage::open_encrypted(
         peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+        &raw_test_key("live recovery cancellation key"),
     )
     .unwrap();
     let waiting = store
@@ -416,7 +416,7 @@ async fn recovery_announced_key() {
     }
     let store = SqliteAccountStorage::open_encrypted(
         peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+        &raw_test_key("live recovery cancellation key"),
     )
     .unwrap();
     let still_held = store
@@ -469,7 +469,7 @@ async fn recovery_announced_key() {
     );
     let store = SqliteAccountStorage::open_encrypted(
         peers._dir.path().join("bob.sqlite"),
-        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+        &raw_test_key("live recovery cancellation key"),
     )
     .unwrap();
     let retained = store
@@ -578,7 +578,7 @@ async fn rejoin_live_grant_budget() {
     .await
     .message;
     let path = peers._dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     drop(peers.recipient);
     {
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -654,7 +654,7 @@ async fn rejoin_withdrawn_expiry() {
         .await
         .unwrap();
     let path = peers._dir.path().join("alice.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     drop(peers.coordinator);
     {
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -814,7 +814,7 @@ async fn rejoin_remote_epoch_budget() {
     .await
     .message;
     let path = peers._dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     for turn in 1..=64 {
         let cgka_traits::GroupRecoveryBody::Challenge { source } = &mut challenge.body else {
             panic!("expected selected coordinator Challenge")
@@ -960,7 +960,7 @@ async fn rejoin_commit_cooldown() {
     );
     peers.wall.set(now + 11);
     peers.coordinator.prepare_group_recovery().unwrap();
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let path = peers._dir.path().join("alice.sqlite");
     let bob_id = peers.recipient.self_id();
     drop(peers.coordinator);
@@ -1013,7 +1013,7 @@ async fn rejoin_commit_cooldown() {
 async fn rejoin_two_admin_accounts() {
     use cgka_traits::storage::GroupStorage;
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("two admin rejoin key").unwrap();
+    let key = raw_test_key("two admin rejoin key");
     let bob_path = dir.path().join("bob.sqlite");
     let carol_path = dir.path().join("carol.sqlite");
     let mut bob = Device::open(bob_path.clone(), &key, b"two-bob").await;
@@ -1196,7 +1196,7 @@ async fn rejoin_unreachable_budget() {
         marmot_session::GroupRejoinStatus::Parked { attempts: 32 }
     );
     let bob_path = peers._dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let alice_id = peers.coordinator.self_id();
     drop(peers.recipient);
     peers.recipient = eligibility_runtime(
@@ -1359,7 +1359,7 @@ async fn rejoin_deferred_coordinator() {
         .expires_at;
     let alice_id = peers.coordinator.self_id();
     let bob_id = peers.recipient.self_id();
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let path = peers._dir.path().join("alice.sqlite");
     // The live lease has retry authority regardless of the first backoff delay.
     peers.wall.set(expires_at - 1);
@@ -1442,7 +1442,7 @@ async fn rejoin_expiry_is_due_before_a_later_retry() {
     let mut peers = recovery_peers(0).await;
     peers.recipient.prepare_group_recovery().unwrap();
     let path = peers._dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     drop(peers.recipient);
     let expires_at = {
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
@@ -1493,7 +1493,7 @@ async fn parked_recipient_rejoin_quiesces_maintenance_until_fresh_evidence() {
 
     peers.recipient.prepare_group_recovery().unwrap();
     let path = peers._dir.path().join("bob.sqlite");
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     {
         let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let mut row = storage.list_group_recoveries().unwrap().remove(0);
@@ -1560,7 +1560,7 @@ async fn parked_recipient_rejoin_quiesces_maintenance_until_fresh_evidence() {
 async fn recovery_batch_skips_expired_and_unroutable_records_without_poisoning_siblings() {
     use storage_sqlite::{GroupRecoveryPhase, GroupRecoveryRole};
 
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
 
     // Case A: an expired sibling Grant in the same prepared batch must not abort Bob's recovery.
     {
@@ -1660,7 +1660,7 @@ async fn recovery_staging_refusal_does_not_arm_commit_cooldown() {
 
     let mut peers = recovery_peers(0).await;
     exchange_recovery(&mut peers).await;
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let path = peers._dir.path().join("alice.sqlite");
     let now = peers.wall.now().0;
 
@@ -1775,7 +1775,7 @@ async fn receive_recovery_request_prunes_expired_coordinator_jobs_before_capacit
     let request = peers.bob_adapter.publishes().pop().unwrap().message;
 
     // Fill coordinator per-group capacity with expired coordinator jobs before ingesting Request.
-    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let key = raw_test_key("live recovery cancellation key");
     let path = peers._dir.path().join("alice.sqlite");
     let now = peers.wall.now().0;
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();

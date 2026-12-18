@@ -570,7 +570,7 @@ fn reopen_reprojects_preexisting_stitched_reinit_chains_once_without_touching_ot
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account.sqlite3");
-    let key = SqlCipherKey::new("reinit-caches-reopen-key").unwrap();
+    let key = SqlCipherKey::raw([0x92; 32]);
     let options = SqliteStorageOptions {
         cipher_memory_security: strict_storage_test_enabled(),
         ..SqliteStorageOptions::default()

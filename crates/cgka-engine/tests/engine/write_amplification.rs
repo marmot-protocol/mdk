@@ -249,7 +249,7 @@ fn phase1_clean_commit_and_app_send_minimize_snapshots_and_transactions() {
     let dir = tempfile::tempdir().expect("tempdir");
     let alice_path = dir.path().join("alice.sqlite3");
     let bob_path = dir.path().join("bob.sqlite3");
-    let key = SqlCipherKey::new("phase1-write-amp-key").expect("key");
+    let key = SqlCipherKey::raw([0x35; 32]);
 
     let alice_storage = SqliteAccountStorage::open_encrypted(&alice_path, &key).expect("alice db");
     let bob_storage = SqliteAccountStorage::open_encrypted(&bob_path, &key).expect("bob db");
@@ -488,7 +488,7 @@ fn phase1_clean_commit_and_app_send_minimize_snapshots_and_transactions() {
 fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
     let dir = tempfile::tempdir().expect("tempdir");
     let carol_path = dir.path().join("carol.sqlite3");
-    let key = SqlCipherKey::new("phase1-probe-key").expect("key");
+    let key = SqlCipherKey::raw([0x36; 32]);
 
     let mut alice = build_client(
         b"alice-probe",
@@ -789,7 +789,7 @@ fn phase1_read_only_branch_probes_write_zero_snapshots_and_zero_commits() {
 fn phase1_app_message_at_epoch_refreshes_leaving_anchor_ratchet_state() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bob_path = dir.path().join("bob-ratchet.sqlite3");
-    let key = SqlCipherKey::new("phase1-ratchet-key").expect("key");
+    let key = SqlCipherKey::raw([0x37; 32]);
 
     let mut alice = build_client(
         b"alice-ratchet",
@@ -908,7 +908,7 @@ fn phase1_reinit_offer_at_clean_epoch_survives_clean_commit_and_rival_reorg() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let carol_path = dir.path().join("carol-reinit.sqlite3");
-    let key = SqlCipherKey::new("phase1-reinit-key").expect("key");
+    let key = SqlCipherKey::raw([0x38; 32]);
     let carol_storage = SqliteAccountStorage::open_encrypted(&carol_path, &key).expect("carol db");
     let mut carol = build_client(b"carol-reinit", carol_storage.clone(), Box::new(MockPeeler));
 

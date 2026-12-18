@@ -107,7 +107,7 @@ mod reinit_auto_upgrade {
         );
         let config = SessionConfig::new(
             path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            duplicate_test_key(key),
             pad32(account),
             Box::new(MockPeeler),
             Arc::new(MockSealer),
@@ -384,7 +384,7 @@ mod reinit_auto_upgrade {
             bob_account: &[u8],
         ) -> Self {
             let dir = relaxed_storage_dir().unwrap();
-            let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
+            let key = raw_test_key("automatic reinit upgrade");
             let clock = || {
                 Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
                     0,
@@ -996,7 +996,7 @@ mod reinit_auto_upgrade {
         app_components: Vec<AppComponentData>,
     ) -> (tempfile::TempDir, SoloDevice, GroupId) {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("automatic reinit upgrade").unwrap();
+        let key = raw_test_key("automatic reinit upgrade");
         let convergence = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
             0,
             unix_now() * 1_000,

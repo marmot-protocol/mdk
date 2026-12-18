@@ -15,7 +15,7 @@ fn measure_negative_application_discovery_prefix() {
         let directory = tempfile::tempdir().unwrap();
         let storage = storage_sqlite::SqliteAccountStorage::open_encrypted(
             directory.path().join("account.sqlite"),
-            &storage_sqlite::SqlCipherKey::new("synthetic scan measurement").unwrap(),
+            &storage_sqlite::SqlCipherKey::raw([0x21; 32]),
         )
         .unwrap();
         let mut engine =

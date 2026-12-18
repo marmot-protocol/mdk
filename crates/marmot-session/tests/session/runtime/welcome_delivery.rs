@@ -272,7 +272,7 @@ async fn an_invite_whose_commit_every_relay_refuses_for_size_records_why_its_wel
 
 async fn invite_refused_for_commit_size(host_accepts_first: bool) {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot refused invite key").unwrap();
+    let key = raw_test_key("marmot refused invite key");
     let mut alice = nostr_welcome_session(dir.path().join("alice.sqlite"), &key, b"alice-refused");
     let mut bob = nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-refused");
     let mut carol = nostr_welcome_session(dir.path().join("carol.sqlite"), &key, b"carol-refused");
@@ -379,7 +379,7 @@ async fn invite_refused_for_commit_size(host_accepts_first: bool) {
 #[tokio::test]
 async fn a_too_large_welcome_is_named_and_its_sibling_invitee_is_withdrawn() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("marmot two welcome refusal key").unwrap();
+    let key = raw_test_key("marmot two welcome refusal key");
     let mut alice = nostr_welcome_session(dir.path().join("alice.sqlite"), &key, b"alice-two");
     let mut bob = nostr_welcome_session(dir.path().join("bob.sqlite"), &key, b"bob-two");
     let mut carol = nostr_welcome_session(dir.path().join("carol.sqlite"), &key, b"carol-two");
@@ -584,7 +584,7 @@ async fn a_superseded_welcomes_saved_acceptance_goes_with_its_retention() {
         .unwrap();
     SqliteAccountStorage::open_encrypted(
         dir.path().join("alice.sqlite"),
-        &SqlCipherKey::new("marmot welcome withdrawal key").unwrap(),
+        &raw_test_key("marmot welcome withdrawal key"),
     )
     .unwrap()
     .update_message_state(&origin, cgka_traits::MessageState::EpochInvalidated)

@@ -25,7 +25,7 @@ impl FloorFixture {
     async fn new(name: &'static str, relays: &[&TransportEndpoint]) -> (Self, AccountDeviceSession) {
         let dir = relaxed_storage_dir().unwrap();
         let alice_path = dir.path().join(format!("alice-{name}.sqlite"));
-        let key = SqlCipherKey::new(FLOOR_KEY).unwrap();
+        let key = raw_test_key(FLOOR_KEY);
         let alice_seed: &'static [u8] = name.as_bytes();
         let mut alice = session(&alice_path, &key, alice_seed);
         let mut bob = session(dir.path().join(format!("bob-{name}.sqlite")), &key, b"bob");
@@ -69,7 +69,7 @@ impl FloorFixture {
     fn reopen(&self) -> AccountDeviceSession {
         session(
             &self.alice_path,
-            &SqlCipherKey::new(FLOOR_KEY).unwrap(),
+            &raw_test_key(FLOOR_KEY),
             self.alice_seed,
         )
     }

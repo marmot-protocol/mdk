@@ -39,7 +39,7 @@ impl ActivationFixture {
     /// the group is eligible. The wall clock is then at the refresh.
     async fn eligible() -> Self {
         let dir = relaxed_storage_dir().unwrap();
-        let key = SqlCipherKey::new("automatic account-devices activation").unwrap();
+        let key = raw_test_key("automatic account-devices activation");
         let alice_database = dir.path().join("alice.sqlite");
         let bob_clock = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
             0,

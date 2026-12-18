@@ -92,7 +92,7 @@ async fn hydrated_recovery_fixture(
     use cgka_traits::engine::{CgkaEngine, SendResult};
 
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("hydrated welcome ownership key").unwrap();
+    let key = raw_test_key("hydrated welcome ownership key");
     let build = |name: &[u8], storage: SqliteAccountStorage| {
         EngineBuilder::new(storage)
             .identity(pad32(name))

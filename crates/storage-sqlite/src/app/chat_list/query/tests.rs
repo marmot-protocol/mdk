@@ -1702,7 +1702,7 @@ fn message_text_selection_cost_on_a_large_history() {
     let chats = env("MDK_MESSAGE_TEXT_CHATS", 500);
     let per_chat = env("MDK_MESSAGE_TEXT_PER_CHAT", 2_000);
     let dir = tempfile::tempdir().unwrap();
-    let key = crate::SqlCipherKey::new("message-text-cost").unwrap();
+    let key = crate::SqlCipherKey::raw([0x93; 32]);
     let path = dir.path().join("account.sqlite3");
     let built = std::time::Instant::now();
     {

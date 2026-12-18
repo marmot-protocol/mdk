@@ -9,7 +9,7 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
     let dir = relaxed_storage_dir().unwrap();
     let alice_path = dir.path().join("alice-interrupted.sqlite");
     let key_text = "marmot interrupted attempt key";
-    let key = SqlCipherKey::new(key_text).unwrap();
+    let key = raw_test_key(key_text);
     let mut alice = session(&alice_path, &key, b"alice-interrupted");
     let mut bob = session(
         dir.path().join("bob-interrupted.sqlite"),
