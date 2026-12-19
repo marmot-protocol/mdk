@@ -2,23 +2,19 @@ use crate::base::connection::CachedSql;
 use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, serialize};
 use cgka_traits::storage::{DeferredPeelGeneration, DeferredPeelGenerationStorage, StorageResult};
 use cgka_traits::types::GroupId;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 impl DeferredPeelGenerationStorage for SqliteAccountStorage {
     fn deferred_peel_generation(
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Option<DeferredPeelGeneration>> {
-        let encoded: Option<Vec<u8>> = self
-            .lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_deferred_peel_generations WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()
-            .storage()?;
-        encoded.map(|record| deserialize(&record)).transpose()
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_deferred_peel_generations WHERE group_id = ?1",
+            params![group_id.as_slice()],
+            deserialize,
+        )
     }
 
     fn put_deferred_peel_generation(

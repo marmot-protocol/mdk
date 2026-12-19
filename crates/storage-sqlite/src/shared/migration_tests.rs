@@ -9,6 +9,13 @@ fn count(conn: &Connection) -> i64 {
     .unwrap()
 }
 
+fn assert_invalid_history(result: cgka_traits::storage::StorageResult<()>) {
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "backend failure: invalid shared store migration history"
+    );
+}
+
 #[test]
 fn fresh_file_preserves_pragmas_permissions_and_close() {
     let dir = tempfile::tempdir().unwrap();
@@ -218,10 +225,7 @@ fn malformed_ledger_and_gapped_test_registry_are_refused() {
     ] {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(ddl).unwrap();
-        assert_eq!(
-            run_all(&mut conn).unwrap_err().to_string(),
-            "backend failure: invalid shared store migration history"
-        );
+        assert_invalid_history(run_all(&mut conn));
     }
     let mut conn = Connection::open_in_memory().unwrap();
     for versions in [[1, 1], [2, 1], [1, 3]] {
@@ -230,10 +234,7 @@ fn malformed_ledger_and_gapped_test_registry_are_refused() {
             name: "test",
             apply: version_1,
         });
-        assert_eq!(
-            run(&mut conn, &registry).unwrap_err().to_string(),
-            "backend failure: invalid shared store migration history"
-        );
+        assert_invalid_history(run(&mut conn, &registry));
         assert!(!table_exists(&conn, "directory_users").unwrap());
     }
 }
@@ -280,10 +281,7 @@ fn ignored_ledger_insert_cannot_commit_body() {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(LEDGER_SQL).unwrap();
     conn.execute_batch("CREATE TRIGGER skip BEFORE INSERT ON shared_schema_migrations BEGIN SELECT RAISE(IGNORE); END").unwrap();
-    assert_eq!(
-        run_all(&mut conn).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run_all(&mut conn));
     assert_eq!(count(&conn), 0);
     assert!(!table_exists(&conn, "directory_users").unwrap());
 }
@@ -333,17 +331,11 @@ fn recorded_gap_and_duplicate_rows_cannot_bless_a_schema() {
             apply: |_| panic!("gap must fail before body"),
         },
     ];
-    assert_eq!(
-        run(&mut conn, &registry).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run(&mut conn, &registry));
     conn.execute_batch("DROP TABLE shared_schema_migrations;
         CREATE TABLE shared_schema_migrations (version INTEGER, name TEXT NOT NULL, applied_at_unix_seconds INTEGER NOT NULL);
         INSERT INTO shared_schema_migrations VALUES (1, '0001_shared_store', 0), (1, '0001_shared_store', 0)").unwrap();
-    assert_eq!(
-        run_all(&mut conn).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run_all(&mut conn));
     assert!(!table_exists(&conn, "directory_users").unwrap());
 }
 
@@ -485,10 +477,7 @@ fn ledger_integer_primary_key_rejects_text_and_bad_name_is_invalid_history() {
     );
     conn.execute_batch("INSERT INTO shared_schema_migrations VALUES (1, x'ff', 0)")
         .unwrap();
-    assert_eq!(
-        run_all(&mut conn).unwrap_err().to_string(),
-        "backend failure: invalid shared store migration history"
-    );
+    assert_invalid_history(run_all(&mut conn));
 }
 
 #[test]

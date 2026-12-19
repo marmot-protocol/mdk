@@ -4,7 +4,10 @@ use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::types::GroupId;
 use rusqlite::params;
 
-pub(super) fn list(store: &SqliteAccountStorage, group_id: &GroupId) -> StorageResult<Vec<String>> {
+pub(in crate::protocol::storage) fn list(
+    store: &SqliteAccountStorage,
+    group_id: &GroupId,
+) -> StorageResult<Vec<String>> {
     let conn = store.lock()?;
     let mut stmt = conn
         .prepare_cached(
@@ -25,7 +28,7 @@ pub(super) const SNAPSHOT_KEYS: &str = "SELECT group_id, name FROM cgka_group_sn
 
 /// Every group's snapshot names that start with one of `prefixes`, in one scan
 /// of [`SNAPSHOT_KEYS`].
-pub(super) fn list_with_prefixes(
+pub(crate) fn list_with_prefixes(
     store: &SqliteAccountStorage,
     prefixes: &[&str],
 ) -> StorageResult<Vec<(GroupId, String)>> {
@@ -46,7 +49,7 @@ pub(super) fn list_with_prefixes(
     Ok(found)
 }
 
-pub(super) fn release(
+pub(in crate::protocol::storage) fn release(
     store: &SqliteAccountStorage,
     group_id: &GroupId,
     name: &str,

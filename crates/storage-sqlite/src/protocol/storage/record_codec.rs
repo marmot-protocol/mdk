@@ -36,8 +36,8 @@ pub(crate) const GROUP_VERSION: u16 = 1;
 pub(crate) const TRANSPORT_FANOUT_MAGIC: &[u8; 5] = b"MDKTF";
 pub(crate) const TRANSPORT_FANOUT_VERSION: u16 = 1;
 
-const MAX_FIELD_LEN: usize = 1 << 30;
-const MAX_LIST_ITEMS: usize = 1 << 20;
+pub(super) const MAX_FIELD_LEN: usize = 1 << 30;
+pub(super) const MAX_LIST_ITEMS: usize = 1 << 20;
 
 /// Encode a `Group` record in `MDKGR` v1 binary form inside a zeroizing buffer
 /// (a `ReInitTombstone` may carry `openmls_reinit_info` secret material).
@@ -400,7 +400,7 @@ fn decode_group_body(dec: &mut Decoder<'_>) -> StorageResult<Group> {
     let local_copy_install_epoch = EpochId(dec.u64("group local copy install epoch")?);
     let self_removed_sibling_slots: BTreeSet<[u8; 32]> = dec
         .list("self-removed sibling slots", |d| {
-            d.fixed_32("sibling slot id")
+            d.fixed::<32>("sibling slot id")
         })?
         .into_iter()
         .collect();
@@ -478,7 +478,7 @@ fn decode_disband_tombstone(dec: &mut Decoder<'_>) -> StorageResult<DisbandTombs
     let origin_commit_id = dec.option("disband origin commit id", |d| {
         Ok(MessageId::new(d.var("origin commit id")?.to_vec()))
     })?;
-    let commit_digest = dec.fixed_32("disband commit digest")?;
+    let commit_digest = dec.fixed::<32>("disband commit digest")?;
     let local_was_committer_leaf = dec.bool("disband local committer")?;
     let former_members = dec.list("disband former members", decode_member)?;
     let announced = dec.bool("disband announced")?;
@@ -495,13 +495,13 @@ fn decode_disband_tombstone(dec: &mut Decoder<'_>) -> StorageResult<DisbandTombs
 
 fn decode_device_roster_departure(dec: &mut Decoder<'_>) -> StorageResult<DeviceRosterDeparture> {
     let label = dec.str("departure label")?;
-    let slot = dec.fixed_32("departure slot")?;
+    let slot = dec.fixed::<32>("departure slot")?;
     let tag_signature_key = dec.option("departure tag signature key", |d| {
         Ok(d.var("tag signature key")?.to_vec())
     })?;
     let linked_at = dec.u64("departure linked at")?;
     let entry_rename_id = dec.option("departure entry rename id", |d| {
-        d.fixed_16("entry rename id")
+        d.fixed::<16>("entry rename id")
     })?;
     let source_epoch = EpochId(dec.u64("departure source epoch")?);
     let commit_id = MessageId::new(dec.var("departure commit id")?.to_vec());
@@ -563,7 +563,7 @@ fn decode_reinit_tombstone(dec: &mut Decoder<'_>) -> StorageResult<ReInitTombsto
     let origin_commit_id = dec.option("reinit origin commit id", |d| {
         Ok(MessageId::new(d.var("origin commit id")?.to_vec()))
     })?;
-    let commit_digest = dec.fixed_32("reinit commit digest")?;
+    let commit_digest = dec.fixed::<32>("reinit commit digest")?;
     let openmls_reinit_info = dec.option("reinit openmls info", |d| {
         Ok(RedactedSecretBlob::new(
             d.var("openmls reinit info")?.to_vec(),
@@ -588,7 +588,7 @@ fn decode_reinit_tombstone(dec: &mut Decoder<'_>) -> StorageResult<ReInitTombsto
     let accepted_reinit_welcomes = dec.list("reinit accepted welcomes", |d| {
         Ok(AcceptedReInitWelcome {
             new_group_id: GroupId::new(d.var("accepted welcome group id")?.to_vec()),
-            welcome_digest: d.fixed_32("accepted welcome digest")?,
+            welcome_digest: d.fixed::<32>("accepted welcome digest")?,
         })
     })?;
     Ok(ReInitTombstone {
@@ -620,7 +620,9 @@ fn decode_reinit_tombstone(dec: &mut Decoder<'_>) -> StorageResult<ReInitTombsto
 fn decode_group_reinit_lineage(dec: &mut Decoder<'_>) -> StorageResult<GroupReInitLineage> {
     let old_group_id = GroupId::new(dec.var("lineage old group id")?.to_vec());
     let old_group_epoch = EpochId(dec.u64("lineage old group epoch")?);
-    let welcome_digest = dec.option("lineage welcome digest", |d| d.fixed_32("welcome digest"))?;
+    let welcome_digest = dec.option("lineage welcome digest", |d| {
+        d.fixed::<32>("welcome digest")
+    })?;
     let epoch1_external_ratchet_tree = dec.option("lineage epoch1 external ratchet tree", |d| {
         Ok(d.var("epoch1 external ratchet tree")?.to_vec())
     })?;
@@ -970,16 +972,16 @@ impl SensitiveEncoder {
     }
 }
 
-struct Decoder<'a> {
+pub(super) struct Decoder<'a> {
     remaining: &'a [u8],
 }
 
 impl<'a> Decoder<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self { remaining: bytes }
     }
 
-    fn expect(&mut self, expected: &[u8], label: &str) -> StorageResult<()> {
+    pub(super) fn expect(&mut self, expected: &[u8], label: &str) -> StorageResult<()> {
         if !self.remaining.starts_with(expected) {
             return Err(serialization(format!("invalid {label}")));
         }
@@ -996,7 +998,7 @@ impl<'a> Decoder<'a> {
         Ok(value)
     }
 
-    fn u8(&mut self, label: &str) -> StorageResult<u8> {
+    pub(super) fn u8(&mut self, label: &str) -> StorageResult<u8> {
         Ok(self.take(1, label)?[0])
     }
 
@@ -1010,38 +1012,25 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn u16(&mut self, label: &str) -> StorageResult<u16> {
-        let bytes = self.take(2, label)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    fn fixed<const N: usize>(&mut self, label: &str) -> StorageResult<[u8; N]> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N, label)?);
+        Ok(bytes)
+    }
+
+    pub(super) fn u16(&mut self, label: &str) -> StorageResult<u16> {
+        Ok(u16::from_be_bytes(self.fixed(label)?))
     }
 
     fn u32(&mut self, label: &str) -> StorageResult<u32> {
-        let bytes = self.take(4, label)?;
-        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(u32::from_be_bytes(self.fixed(label)?))
     }
 
-    fn u64(&mut self, label: &str) -> StorageResult<u64> {
-        let bytes = self.take(8, label)?;
-        let mut value = [0_u8; 8];
-        value.copy_from_slice(bytes);
-        Ok(u64::from_be_bytes(value))
+    pub(super) fn u64(&mut self, label: &str) -> StorageResult<u64> {
+        Ok(u64::from_be_bytes(self.fixed(label)?))
     }
 
-    fn fixed_16(&mut self, label: &str) -> StorageResult<[u8; 16]> {
-        let bytes = self.take(16, label)?;
-        let mut out = [0_u8; 16];
-        out.copy_from_slice(bytes);
-        Ok(out)
-    }
-
-    fn fixed_32(&mut self, label: &str) -> StorageResult<[u8; 32]> {
-        let bytes = self.take(32, label)?;
-        let mut out = [0_u8; 32];
-        out.copy_from_slice(bytes);
-        Ok(out)
-    }
-
-    fn var(&mut self, label: &str) -> StorageResult<&'a [u8]> {
+    pub(super) fn var(&mut self, label: &str) -> StorageResult<&'a [u8]> {
         let (len, prefix_len) = cgka_traits::app_components::decode_quic_varint(self.remaining)
             .map_err(|error| serialization(format!("{label} length: {error}")))?;
         let len = usize::try_from(len).map_err(|_| serialization(format!("{label} too large")))?;
@@ -1073,7 +1062,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn list<T>(
+    pub(super) fn list<T>(
         &mut self,
         label: &str,
         mut decode: impl FnMut(&mut Decoder<'_>) -> StorageResult<T>,
@@ -1090,7 +1079,7 @@ impl<'a> Decoder<'a> {
         Ok(values)
     }
 
-    fn finish(self, label: &str) -> StorageResult<()> {
+    pub(super) fn finish(self, label: &str) -> StorageResult<()> {
         if self.remaining.is_empty() {
             Ok(())
         } else {

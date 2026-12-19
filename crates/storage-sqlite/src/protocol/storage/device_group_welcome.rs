@@ -4,7 +4,7 @@ use cgka_traits::storage::{
     DeviceGroupWelcomeExpectation, DeviceGroupWelcomeStorage, StorageResult,
 };
 use cgka_traits::types::GroupId;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 impl DeviceGroupWelcomeStorage for SqliteAccountStorage {
     fn put_device_group_welcome_expectation(
@@ -25,33 +25,22 @@ impl DeviceGroupWelcomeStorage for SqliteAccountStorage {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Option<DeviceGroupWelcomeExpectation>> {
-        let record: Option<Vec<u8>> = self
-            .lock()?
-            .query_row_cached(
-                "SELECT record FROM cgka_device_group_welcome_expectations WHERE group_id = ?1",
-                params![group_id.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()
-            .storage()?;
-        record.as_deref().map(deserialize).transpose()
+        super::read_record(
+            &*self.lock()?,
+            "SELECT record FROM cgka_device_group_welcome_expectations WHERE group_id = ?1",
+            params![group_id.as_slice()],
+            deserialize,
+        )
     }
 
     fn device_group_welcome_expectations(
         &self,
     ) -> StorageResult<Vec<DeviceGroupWelcomeExpectation>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT record FROM cgka_device_group_welcome_expectations ORDER BY group_id",
-            )
-            .storage()?;
-        let records = stmt
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))
-            .storage()?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .storage()?;
-        records.iter().map(|record| deserialize(record)).collect()
+        self.list_records(
+            "SELECT record FROM cgka_device_group_welcome_expectations ORDER BY group_id",
+            [],
+            deserialize,
+        )
     }
 
     fn accept_device_group_welcome(

@@ -1,11 +1,9 @@
 use crate::base::connection::CachedSql;
-use crate::{
-    SqliteAccountStorage, SqliteResultExt, base::connection::retry_on_busy, deserialize, serialize,
-};
+use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, serialize};
 use cgka_traits::storage::{StorageError, StorageResult, WelcomeStorage};
 use cgka_traits::types::MessageId;
 use cgka_traits::welcome::PendingWelcome;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, params};
 
 impl WelcomeStorage for SqliteAccountStorage {
     fn put_welcome(&self, welcome: &PendingWelcome) -> StorageResult<()> {
@@ -24,19 +22,7 @@ impl WelcomeStorage for SqliteAccountStorage {
     }
 
     fn take_welcome(&self, id: &MessageId) -> StorageResult<PendingWelcome> {
-        if self.connection.is_current_thread_transaction_owner() {
-            let conn = self.lock()?;
-            return take_welcome_on_connection(&conn, id);
-        }
-        retry_on_busy(|| {
-            let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
-            let welcome = take_welcome_on_connection(&tx, id)?;
-            tx.commit().storage()?;
-            Ok(welcome)
-        })
+        self.with_immediate_write(|conn| take_welcome_on_connection(conn, id))
     }
 
     fn list_welcomes(&self) -> StorageResult<Vec<PendingWelcome>> {
@@ -68,16 +54,13 @@ impl WelcomeStorage for SqliteAccountStorage {
 }
 
 fn take_welcome_on_connection(conn: &Connection, id: &MessageId) -> StorageResult<PendingWelcome> {
-    let record: Vec<u8> = conn
-        .query_row_cached(
-            "SELECT record FROM cgka_welcomes WHERE message_id = ?1",
-            params![id.as_slice()],
-            |row| row.get(0),
-        )
-        .optional()
-        .storage()?
-        .ok_or(StorageError::NotFound)?;
-    let welcome = deserialize(&record)?;
+    let welcome = super::read_record(
+        conn,
+        "SELECT record FROM cgka_welcomes WHERE message_id = ?1",
+        params![id.as_slice()],
+        deserialize,
+    )?
+    .ok_or(StorageError::NotFound)?;
     conn.execute_cached(
         "DELETE FROM cgka_welcomes WHERE message_id = ?1",
         params![id.as_slice()],
