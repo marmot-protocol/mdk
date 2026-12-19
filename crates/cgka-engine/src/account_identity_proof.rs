@@ -185,21 +185,28 @@ impl AccountIdentityProofRequest {
     }
 
     pub fn signature_from_signed_event(&self, event: Event) -> Result<[u8; 64], String> {
-        let proof_event = self.proof_event()?;
-        if event.pubkey.to_bytes().as_slice() != self.account_identity.as_slice() {
-            return Err("proof event signer does not match account identity".into());
-        }
-        let proof_event_id = proof_event
-            .id
-            .ok_or_else(|| "proof event id was not set".to_string())?;
-        if event.id != proof_event_id {
-            return Err("signed proof event does not match proof request".into());
-        }
-        event
-            .verify()
-            .map_err(|err| format!("invalid signed proof event: {err}"))?;
-        Ok(event.sig.to_bytes())
+        signed_proof_signature(self.proof_event()?, &self.account_identity, event)
     }
+}
+
+fn signed_proof_signature(
+    proof_event: UnsignedEvent,
+    account_identity: &[u8],
+    event: Event,
+) -> Result<[u8; SCHNORR_SIGNATURE_LEN], String> {
+    if event.pubkey.to_bytes().as_slice() != account_identity {
+        return Err("proof event signer does not match account identity".into());
+    }
+    let proof_event_id = proof_event
+        .id
+        .ok_or_else(|| "proof event id was not set".to_string())?;
+    if event.id != proof_event_id {
+        return Err("signed proof event does not match proof request".into());
+    }
+    event
+        .verify()
+        .map_err(|err| format!("invalid signed proof event: {err}"))?;
+    Ok(event.sig.to_bytes())
 }
 
 /// Account-key signing hook supplied by the account/session layer.
@@ -344,20 +351,7 @@ impl AccountIdentityProofV3Request {
         &self,
         event: Event,
     ) -> Result<[u8; SCHNORR_SIGNATURE_LEN], String> {
-        let proof_event = self.proof_event()?;
-        if event.pubkey.to_bytes().as_slice() != self.account_identity.as_slice() {
-            return Err("proof event signer does not match account identity".into());
-        }
-        let proof_event_id = proof_event
-            .id
-            .ok_or_else(|| "proof event id was not set".to_string())?;
-        if event.id != proof_event_id {
-            return Err("signed proof event does not match proof request".into());
-        }
-        event
-            .verify()
-            .map_err(|err| format!("invalid signed proof event: {err}"))?;
-        Ok(event.sig.to_bytes())
+        signed_proof_signature(self.proof_event()?, &self.account_identity, event)
     }
 }
 
@@ -1013,8 +1007,6 @@ pub(crate) fn validate_current_proof_for_key(
             .expect("current proof timestamp slice has exact length"),
     );
     validate_current_timestamp(created_at).map_err(EngineError::InvalidAccountIdentityProof)?;
-    let mut signature = [0_u8; SCHNORR_SIGNATURE_LEN];
-    signature.copy_from_slice(&raw[40..]);
     let request = AccountIdentityProofRequest::current(
         signer_pubkey.to_vec(),
         mls_signature_public_key.to_vec(),
@@ -1027,7 +1019,7 @@ pub(crate) fn validate_current_proof_for_key(
             "proof account identity does not match credential identity".into(),
         ));
     }
-    verify_proof_signature(&request, &signature)
+    verify_proof_signature(&request, &raw[40..])
 }
 
 fn validate_pq_v3_mls_signature_key_len(
@@ -1141,7 +1133,11 @@ pub fn validate_v3_proof_for_key(
         proof.classical_proof.created_at,
         proof.pq_pubkey,
     );
-    verify_v3_classical_proof_signature(&request, &proof.classical_proof.signature)?;
+    verify_event_signature(
+        &proof.classical_proof.signature,
+        || request.proof_event(),
+        "v3 proof",
+    )?;
     let tbs = request
         .tbs_bytes()
         .map_err(EngineError::InvalidAccountIdentityProof)?;
@@ -1149,17 +1145,18 @@ pub fn validate_v3_proof_for_key(
     Ok(proof)
 }
 
-fn verify_v3_classical_proof_signature(
-    request: &AccountIdentityProofV3Request,
-    signature_bytes: &[u8; SCHNORR_SIGNATURE_LEN],
+fn verify_event_signature(
+    signature_bytes: &[u8],
+    event: impl FnOnce() -> Result<UnsignedEvent, String>,
+    label: &str,
 ) -> Result<(), EngineError> {
     let signature = Signature::from_slice(signature_bytes).map_err(|_| {
         EngineError::InvalidAccountIdentityProof(
             "proof signature is not a Nostr Schnorr signature".into(),
         )
     })?;
-    let proof_event = request.proof_event().map_err(|err| {
-        EngineError::InvalidAccountIdentityProof(format!("invalid v3 proof event: {err}"))
+    let proof_event = event().map_err(|err| {
+        EngineError::InvalidAccountIdentityProof(format!("invalid {label} event: {err}"))
     })?;
     proof_event.add_signature(signature).map_err(|_| {
         EngineError::InvalidAccountIdentityProof(
@@ -1201,22 +1198,9 @@ fn validate_proof_bindings(
 
 fn verify_proof_signature(
     request: &AccountIdentityProofRequest,
-    signature_bytes: &[u8; SCHNORR_SIGNATURE_LEN],
+    signature_bytes: &[u8],
 ) -> Result<(), EngineError> {
-    let signature = Signature::from_slice(signature_bytes).map_err(|_| {
-        EngineError::InvalidAccountIdentityProof(
-            "proof signature is not a Nostr Schnorr signature".into(),
-        )
-    })?;
-    let proof_event = request.proof_event().map_err(|err| {
-        EngineError::InvalidAccountIdentityProof(format!("invalid proof event: {err}"))
-    })?;
-    proof_event.add_signature(signature).map_err(|_| {
-        EngineError::InvalidAccountIdentityProof(
-            "proof signature does not verify for credential identity".into(),
-        )
-    })?;
-    Ok(())
+    verify_event_signature(signature_bytes, || request.proof_event(), "proof")
 }
 
 fn validate_current_timestamp(created_at: u64) -> Result<(), String> {
@@ -1671,31 +1655,24 @@ mod tests {
     #[test]
     fn current_proof_rejects_zero_and_out_of_range_timestamps() {
         let keys = nostr::prelude::Keys::generate();
-        for created_at in [0, 9_007_199_254_740_992] {
-            let request = AccountIdentityProofRequest::current(
+        let event = |created_at| {
+            AccountIdentityProofRequest::current(
                 keys.public_key().to_bytes(),
                 [0xAB; 32],
                 Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
                 SignatureScheme::ED25519,
                 created_at,
-            );
+            )
+            .proof_event()
+        };
+        for created_at in [0, 9_007_199_254_740_992] {
             assert_eq!(
-                request.proof_event().unwrap_err(),
+                event(created_at).unwrap_err(),
                 "current proof timestamp must be in 1..=9007199254740991"
             );
         }
         for created_at in [1, 9_007_199_254_740_991] {
-            let request = AccountIdentityProofRequest::current(
-                keys.public_key().to_bytes(),
-                [0xAB; 32],
-                Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
-                SignatureScheme::ED25519,
-                created_at,
-            );
-            assert_eq!(
-                request.proof_event().unwrap().created_at.as_secs(),
-                created_at
-            );
+            assert_eq!(event(created_at).unwrap().created_at.as_secs(), created_at);
         }
     }
 
@@ -2034,6 +2011,15 @@ mod tests {
         }
     }
 
+    fn kat_signer(pq: &MlDsa44ProofKeyPair) -> DeterministicTestV3Signer {
+        let sk_bytes: [u8; 32] = hex::decode(TEST_SK_3_HEX).unwrap().try_into().unwrap();
+        let signing_key = k256::schnorr::SigningKey::from_bytes((&sk_bytes).into()).unwrap();
+        DeterministicTestV3Signer {
+            signing_key,
+            pq: pq.clone(),
+        }
+    }
+
     #[test]
     fn v3_matches_exact_openssl_3510_fixture1_and_fixture2() {
         use sha2::{Digest as _, Sha256};
@@ -2048,30 +2034,36 @@ mod tests {
         );
 
         let keys = kat_classical_keys();
-        let sk_bytes: [u8; 32] = hex::decode(TEST_SK_3_HEX).unwrap().try_into().unwrap();
-        let signing_key = k256::schnorr::SigningKey::from_bytes((&sk_bytes).into()).unwrap();
+        let signer = kat_signer(&pq);
         assert_eq!(
             keys.public_key().to_hex(),
             "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
         );
         let created_at = 1_796_000_000_u64;
-        let signer = DeterministicTestV3Signer {
-            signing_key,
-            pq: pq.clone(),
+        let account = keys.public_key().to_bytes();
+        let event = |leaf_key: &[u8], suite, scheme| {
+            AccountIdentityProofV3Request::new(
+                account,
+                leaf_key,
+                suite,
+                scheme,
+                created_at,
+                pq.public_key(),
+            )
+            .proof_event()
+            .unwrap()
+        };
+        let payload = |leaf_key: &[u8], suite, scheme| {
+            account_identity_proof_v3_component(
+                &account, leaf_key, suite, scheme, created_at, &signer,
+            )
+            .unwrap()
         };
 
         // Fixture 1: 0x0001 / Ed25519 leaf (000102..1f)
         let suite1 = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
         let leaf_key1: Vec<u8> = (0_u8..32).collect();
-        let req1 = AccountIdentityProofV3Request::new(
-            keys.public_key().to_bytes(),
-            leaf_key1.clone(),
-            suite1,
-            SignatureScheme::ED25519,
-            created_at,
-            pq.public_key(),
-        );
-        let unsigned1 = req1.proof_event().unwrap();
+        let unsigned1 = event(&leaf_key1, suite1, SignatureScheme::ED25519);
         assert_eq!(unsigned1.kind, Kind::Custom(490));
         assert_eq!(
             unsigned1.id.unwrap().to_hex(),
@@ -2079,15 +2071,7 @@ mod tests {
         );
         let expected_sig1 = "1b95e1561b54e222fd765bfea5ee18857f817d073a0562b8de0aca13acb60c1f\
              a6939b5cac14016148e894e9c7cebdb7cef8968544464296f1eb336dcaee5314";
-        let payload1 = account_identity_proof_v3_component(
-            &keys.public_key().to_bytes(),
-            &leaf_key1,
-            suite1,
-            SignatureScheme::ED25519,
-            created_at,
-            &signer,
-        )
-        .unwrap();
+        let payload1 = payload(&leaf_key1, suite1, SignatureScheme::ED25519);
         assert_eq!(payload1.len(), 3836);
         let decoded1 = decode_account_identity_proof_v3(&payload1).unwrap();
         assert_eq!(
@@ -2103,36 +2087,19 @@ mod tests {
             hex::encode(Sha256::digest(&payload1)),
             "b2f23227816a8118687809f4d66e4568bdd3427f160f2ba20b0e90bf27c6bfd7"
         );
-        validate_v3_proof_for_key(&payload1, &keys.public_key().to_bytes(), &leaf_key1, suite1)
-            .unwrap();
+        validate_v3_proof_for_key(&payload1, &account, &leaf_key1, suite1).unwrap();
 
         // Fixture 2: 0x0020 / ML-DSA-44 leaf (0x11 * 1312)
         let suite2 = Ciphersuite::try_from(0x0020_u16).unwrap();
         let leaf_key2 = vec![0x11_u8; 1312];
-        let req2 = AccountIdentityProofV3Request::new(
-            keys.public_key().to_bytes(),
-            leaf_key2.clone(),
-            suite2,
-            SignatureScheme::MLDSA44,
-            created_at,
-            pq.public_key(),
-        );
-        let unsigned2 = req2.proof_event().unwrap();
+        let unsigned2 = event(&leaf_key2, suite2, SignatureScheme::MLDSA44);
         assert_eq!(
             unsigned2.id.unwrap().to_hex(),
             "623f172070a38aafcf6ffaa16437d1902e978f9fdb8fe1e01434c37d3ffae4a6"
         );
         let expected_sig2 = "2e2f2c462b4095b5722caa941cc76127760611030cb61353e301f096c3737ff4\
              849bbe45043398ebd917a784fcafe294038d262685997b33021a867e083f9849";
-        let payload2 = account_identity_proof_v3_component(
-            &keys.public_key().to_bytes(),
-            &leaf_key2,
-            suite2,
-            SignatureScheme::MLDSA44,
-            created_at,
-            &signer,
-        )
-        .unwrap();
+        let payload2 = payload(&leaf_key2, suite2, SignatureScheme::MLDSA44);
         assert_eq!(payload2.len(), 3836);
         let decoded2 = decode_account_identity_proof_v3(&payload2).unwrap();
         assert_eq!(
@@ -2147,8 +2114,7 @@ mod tests {
             hex::encode(Sha256::digest(&payload2)),
             "94ea46c6d0471333af40e98eb49c072117e8423ea2e3b2d645b1e662bb873b99"
         );
-        validate_v3_proof_for_key(&payload2, &keys.public_key().to_bytes(), &leaf_key2, suite2)
-            .unwrap();
+        validate_v3_proof_for_key(&payload2, &account, &leaf_key2, suite2).unwrap();
     }
 
     #[test]
@@ -2182,82 +2148,44 @@ mod tests {
         verify_ml_dsa_44_v3_signature(&pq.public_key(), &tbs, &hedged_b).unwrap();
 
         // Build full 3,836-byte payload from Fixture 1 for mutation tests.
-        let sk_bytes: [u8; 32] = hex::decode(TEST_SK_3_HEX).unwrap().try_into().unwrap();
-        let signing_key = k256::schnorr::SigningKey::from_bytes((&sk_bytes).into()).unwrap();
-        let signer = DeterministicTestV3Signer {
-            signing_key,
-            pq: pq.clone(),
+        let signer = kat_signer(&pq);
+        let account = keys.public_key().to_bytes();
+        let mint = |key: &[u8]| {
+            account_identity_proof_v3_component(
+                &account,
+                key,
+                suite,
+                SignatureScheme::ED25519,
+                created_at,
+                &signer,
+            )
         };
-        let valid_payload = account_identity_proof_v3_component(
-            &keys.public_key().to_bytes(),
-            &leaf_key,
-            suite,
-            SignatureScheme::ED25519,
-            created_at,
-            &signer,
-        )
-        .unwrap();
+        let verify =
+            |payload: &[u8], key: &[u8]| validate_v3_proof_for_key(payload, &account, key, suite);
+        let valid_payload = mint(&leaf_key).unwrap();
+        let reject_change = |index: usize, byte: u8| {
+            let mut payload = valid_payload.clone();
+            payload[index] = byte;
+            assert!(
+                verify(&payload, &leaf_key).is_err(),
+                "accepted change at byte {index}"
+            );
+        };
 
         // Non-canonical HintBitUnpack padding: in Fixture 1, hint offset starts at 32 + 4*576 = 2336;
         // omega=80, cuts start at 2336+80=2416. The last cut (byte 2419) is < 80, so slot index 78
         // (byte 2336+78) lies after max_cut and must be 0x00 in valid encodings.
-        let mut non_zero_hint_pad = valid_payload.clone();
         let sig_start = 104 + ML_DSA_44_PUBLIC_KEY_LEN;
-        non_zero_hint_pad[sig_start + 2336 + 78] = 0x01;
-        assert!(
-            validate_v3_proof_for_key(
-                &non_zero_hint_pad,
-                &keys.public_key().to_bytes(),
-                &leaf_key,
-                suite,
-            )
-            .is_err()
-        );
-
+        reject_change(sig_start + 2336 + 78, 0x01);
         // Hint cut decreasing (cuts[3] < cuts[2]) violates canonical HintBitUnpack.
-        let mut bad_cuts = valid_payload.clone();
-        bad_cuts[sig_start + 2416 + 3] = 0x00;
-        assert!(
-            validate_v3_proof_for_key(&bad_cuts, &keys.public_key().to_bytes(), &leaf_key, suite)
-                .is_err()
-        );
-
+        reject_change(sig_start + 2416 + 3, 0x00);
         // Wrong PQ signature bitflip in c_tilde.
-        let mut flipped_c_tilde = valid_payload.clone();
-        flipped_c_tilde[sig_start] ^= 0xff;
-        assert!(
-            validate_v3_proof_for_key(
-                &flipped_c_tilde,
-                &keys.public_key().to_bytes(),
-                &leaf_key,
-                suite,
-            )
-            .is_err()
-        );
-
+        reject_change(sig_start, valid_payload[sig_start] ^ 0xff);
         // Classical kind-490 signature bitflip.
-        let mut flipped_classical = valid_payload.clone();
-        flipped_classical[50] ^= 0xff;
-        assert!(
-            validate_v3_proof_for_key(
-                &flipped_classical,
-                &keys.public_key().to_bytes(),
-                &leaf_key,
-                suite,
-            )
-            .is_err()
-        );
+        reject_change(50, valid_payload[50] ^ 0xff);
 
         // Wrong leaf key fails both kind-490 and ML-DSA-44 verification.
-        assert!(
-            validate_v3_proof_for_key(
-                &valid_payload,
-                &keys.public_key().to_bytes(),
-                &[0x99; 32],
-                suite
-            )
-            .is_err()
-        );
+        assert!(verify(&valid_payload, &[0x99; 32]).is_err());
 
         // Wrong context string (empty ctx) fails verify_ml_dsa_44_v3_signature.
         let empty_ctx_sig: [u8; ML_DSA_44_SIGNATURE_LEN] = pq
@@ -2282,15 +2210,7 @@ mod tests {
                 "weak Ed25519 key must be rejected"
             );
             assert!(
-                account_identity_proof_v3_component(
-                    &keys.public_key().to_bytes(),
-                    &weak_ed25519,
-                    suite,
-                    SignatureScheme::ED25519,
-                    created_at,
-                    &signer,
-                )
-                .is_err(),
+                mint(&weak_ed25519).is_err(),
                 "weak Ed25519 key must fail V3 proof generation"
             );
         }
@@ -2321,13 +2241,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            validate_v3_proof_for_key(
-                &weak_payload,
-                &keys.public_key().to_bytes(),
-                &weak_key,
-                suite
-            )
-            .is_err(),
+            verify(&weak_payload, &weak_key).is_err(),
             "small-order Ed25519 leaf key must be rejected by standalone verifier"
         );
     }
@@ -2390,28 +2304,22 @@ mod tests {
         let dummy_v2 = (ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, vec![0xaa; 104]);
         let dummy_v3 = (ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, vec![0xbb; 3836]);
 
-        let v2_leaf = make_kp_leaf(
-            &[
-                APP_COMPONENTS_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-            ],
-            std::slice::from_ref(&dummy_v2),
-        );
-        let v3_leaf = make_kp_leaf(
-            &[
-                APP_COMPONENTS_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-            ],
-            std::slice::from_ref(&dummy_v3),
-        );
-        let dual_leaf = make_kp_leaf(
-            &[
-                APP_COMPONENTS_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-            ],
-            &[dummy_v2.clone(), dummy_v3],
-        );
+        let v2 = [
+            APP_COMPONENTS_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+        ];
+        let v3 = [
+            APP_COMPONENTS_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        ];
+        let both = [
+            APP_COMPONENTS_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
+        ];
+        let v2_leaf = make_kp_leaf(&v2, std::slice::from_ref(&dummy_v2));
+        let v3_leaf = make_kp_leaf(&v3, std::slice::from_ref(&dummy_v3));
+        let dual_leaf = make_kp_leaf(&both, &[dummy_v2.clone(), dummy_v3]);
 
         let req_v2 = AccountProofSet {
             v2: true,
@@ -2423,73 +2331,25 @@ mod tests {
         };
         let req_both = AccountProofSet { v2: true, v3: true };
 
-        validate_leaf_carries_required_account_proofs_structure(
-            &v2_leaf,
-            ProtocolProfile::Current,
-            req_v2,
-            "test",
-        )
-        .unwrap();
-        validate_leaf_carries_required_account_proofs_structure(
-            &v3_leaf,
-            ProtocolProfile::Current,
-            req_v3,
-            "test",
-        )
-        .unwrap();
-        validate_leaf_carries_required_account_proofs_structure(
-            &dual_leaf,
-            ProtocolProfile::Current,
-            req_both,
-            "test",
-        )
-        .unwrap();
-
-        assert!(
+        let validate = |leaf: &LeafNode, required| {
             validate_leaf_carries_required_account_proofs_structure(
-                &v2_leaf,
+                leaf,
                 ProtocolProfile::Current,
-                req_v3,
+                required,
                 "test",
             )
-            .is_err()
-        );
-        assert!(
-            validate_leaf_carries_required_account_proofs_structure(
-                &v3_leaf,
-                ProtocolProfile::Current,
-                req_v2,
-                "test",
-            )
-            .is_err()
-        );
+        };
+        validate(&v2_leaf, req_v2).unwrap();
+        validate(&v3_leaf, req_v3).unwrap();
+        validate(&dual_leaf, req_both).unwrap();
+        assert!(validate(&v2_leaf, req_v3).is_err());
+        assert!(validate(&v3_leaf, req_v2).is_err());
 
         // A 0x8011 advertisement without its entry is opaque in a group that
         // does not require 0x8011, and fails structurally in one that does.
-        let uncoupled = make_kp_leaf(
-            &[
-                APP_COMPONENTS_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-                ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-            ],
-            &[dummy_v2],
-        );
-        validate_leaf_carries_required_account_proofs_structure(
-            &uncoupled,
-            ProtocolProfile::Current,
-            req_v2,
-            "test",
-        )
-        .unwrap();
-        assert!(
-            validate_leaf_carries_required_account_proofs_structure(
-                &uncoupled,
-                ProtocolProfile::Current,
-                req_both,
-                "test",
-            )
-            .is_err()
-        );
+        let uncoupled = make_kp_leaf(&both, &[dummy_v2]);
+        validate(&uncoupled, req_v2).unwrap();
+        assert!(validate(&uncoupled, req_both).is_err());
     }
 
     #[test]
