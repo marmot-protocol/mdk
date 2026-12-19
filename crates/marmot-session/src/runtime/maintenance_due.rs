@@ -82,12 +82,6 @@ where
             due.owed();
         }
         let obligations = self.session.maintenance_obligations()?;
-        let open = |obligation: &&MaintenanceObligation| {
-            !matches!(
-                obligation.phase,
-                MaintenancePhase::Complete | MaintenancePhase::Failed
-            )
-        };
         let founding_welcomes_unfinished = self.session.founding_welcomes_unfinished();
         let live_groups = if !self.maintenance_paused || founding_welcomes_unfinished {
             self.session.live_group_ids()?
@@ -142,11 +136,7 @@ where
                 let Some(state) = state.filter(|state| state.periodic_enrolled) else {
                     continue;
                 };
-                if obligations
-                    .iter()
-                    .filter(open)
-                    .any(|obligation| obligation.group_id == group_id)
-                {
+                if has_open_obligation(&obligations, &group_id) {
                     continue;
                 }
                 // A missing deadline is sampled on the next run.
@@ -159,7 +149,10 @@ where
         if !self.maintenance_paused {
             self.account_devices_activations_due(held, &mut due);
         }
-        for obligation in obligations.iter().filter(open) {
+        for obligation in obligations
+            .iter()
+            .filter(|obligation| obligation_open(obligation))
+        {
             self.obligation_due(obligation, held, &mut due)?;
         }
         Ok(due)
