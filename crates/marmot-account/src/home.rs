@@ -869,7 +869,7 @@ impl AccountHome {
                 return Err(AccountHomeError::AccountIdMismatch);
             }
         } else if let Err(err) = self.secret_store.write_secret(&account, &keys) {
-            let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.remove_failed_import_dir(&account.label);
             self.invalidate_accounts_cache();
             return Err(err);
         }
@@ -877,12 +877,32 @@ impl AccountHome {
             if !reused_account_id_credential {
                 let _ = self.secret_store.remove_secret(&account);
             }
-            let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.remove_failed_import_dir(&account.label);
             self.invalidate_accounts_cache();
             return Err(err);
         }
 
         Ok(NostrAccountImport { account })
+    }
+
+    /// Clean up what a failed import wrote under `label`, but keep
+    /// `key-security.json`: it records the key, not the account, and a retry
+    /// must still read 0x00 for a key the user already revealed.
+    fn remove_failed_import_dir(&self, label: &str) {
+        let Ok(entries) = fs::read_dir(self.account_dir(label)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name() == ACCOUNT_KEY_SECURITY_FILE {
+                continue;
+            }
+            let path = entry.path();
+            let _ = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+        }
     }
 
     /// Create the durable setup journal for a newly-created account.
@@ -1225,6 +1245,13 @@ impl AccountHome {
         &self,
         account_ref: &str,
     ) -> AccountHomeResult<()> {
+        // One lock scope from the snapshot to the restore: a reveal that lands
+        // in between would be written into the directory that is about to move.
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
         let account = self.account(account_ref)?;
         let preserve = self
             .secret_store
@@ -1232,23 +1259,28 @@ impl AccountHome {
         // The reset moves the whole account directory away, `key-security.json`
         // with it, and the same key is imported again right after. Keep a
         // revealed key (0x00) revealed: 0x00 never goes back to the unknown
-        // default. An explicit removal still forgets it.
-        let was_weak = self.key_security_byte(&account.label)? == 0x00;
-        self.remove_account_inner(account_ref, Some(&account), preserve)?;
-        if was_weak {
-            let _guard = self
-                .mutation_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // default. An explicit removal still forgets it. A marker that cannot
+        // be read counts as revealed, so a damaged file neither blocks the
+        // reset nor lowers the key's status.
+        let was_weak = self
+            .key_security_byte(&account.label)
+            .map_or(true, |byte| byte == 0x00);
+        let removed = self.remove_account_locked(account.clone(), preserve);
+        // The removal can commit and still report an error afterwards (the
+        // credential cleanup), so the marker is restored before it is returned.
+        let restored = if was_weak {
             write_private_json(
                 self.account_dir(&account.label)
                     .join(ACCOUNT_KEY_SECURITY_FILE),
                 &StoredKeySecurity {
                     key_security_byte: 0x00,
                 },
-            )?;
-        }
-        Ok(())
+            )
+        } else {
+            Ok(())
+        };
+        removed?;
+        restored
     }
 
     pub fn add_public_account(&self, public_key: &str) -> AccountHomeResult<AccountSummary> {
@@ -2792,6 +2824,12 @@ impl AccountHome {
     /// Mark `account_ref`'s key as handled insecurely (NIP-49 KEY_SECURITY_BYTE
     /// 0x00). Idempotent and monotonic: once 0x00 it stays 0x00 across restarts.
     pub fn mark_key_handled_insecurely(&self, account_ref: &str) -> AccountHomeResult<()> {
+        // Serialize with the setup reset, which snapshots this marker and moves
+        // the directory it lives in.
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let account = self.account(account_ref)?;
         let path = self
             .account_dir(&account.label)

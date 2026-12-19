@@ -4179,3 +4179,80 @@ fn restore_account_onboarding_requires_signed_out_and_restores_or_clears() {
         .unwrap();
     assert_eq!(home.account_onboarding(&account.label).unwrap(), None);
 }
+
+/// A corrupt `key-security.json` must not block the recovery reset. The key may
+/// have been revealed, so it is treated as revealed and the marker is rewritten.
+#[test]
+fn account_home_reset_incomplete_setup_survives_a_corrupt_key_security_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    std::fs::write(
+        home.account_dir(&created.label).join("key-security.json"),
+        b"{not json",
+    )
+    .unwrap();
+
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x00
+    );
+}
+
+/// An error after the removal committed (here the credential cleanup) must not
+/// skip restoring the marker; the error is still reported.
+#[test]
+fn account_home_reset_incomplete_setup_restores_the_marker_when_cleanup_fails_after_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+
+    store.fail_remove_after_delete.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        home.reset_incomplete_setup_preserving_credential(&created.label),
+        Err(AccountHomeError::SecretStore(_))
+    ));
+    store
+        .fail_remove_after_delete
+        .store(false, Ordering::SeqCst);
+    let reimported = home.import_nostr_account(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account_id_hex).unwrap(),
+        0x00
+    );
+}
+
+/// A recovery import that fails and cleans up must keep the restored marker,
+/// so the retry still reads 0x00. The runtime recovers through the idempotent
+/// import.
+#[test]
+fn account_home_failed_import_cleanup_keeps_the_restored_key_security_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+
+    store.fail_write.store(true, Ordering::SeqCst);
+    assert!(home.import_nostr_account_idempotent(&nsec).is_err());
+    store.fail_write.store(false, Ordering::SeqCst);
+    // The injected failure leaves the vault entry behind; only the marker matters here.
+    store.keys.lock().unwrap().clear();
+    let reimported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}
