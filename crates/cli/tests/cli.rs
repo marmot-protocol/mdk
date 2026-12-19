@@ -3343,6 +3343,367 @@ fn relays_add_refuses_when_selected_relay_has_no_current_list_event() {
 }
 
 #[test]
+fn relay_health_local_read_reports_healthy_and_warning_setups_without_dialing() {
+    let (relay_a, relay_b, default_relays) = two_default_relays();
+    let home = tempfile::tempdir().expect("tempdir");
+    let created = create_account_with_relays(home.path(), &default_relays, relay_a.url());
+    let account_id = created["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_owned();
+
+    // Healthy two-relay inbox setup via both singular (`relay`) and plural (`relays`) spellings.
+    let healthy_json =
+        run_json_without_relay(home.path(), &["--account", &account_id, "relay", "health"]);
+    assert_eq!(healthy_json["account_id"], account_id);
+    assert_eq!(healthy_json["inbox_list"], "published");
+    assert_eq!(healthy_json["falls_back_to_defaults"], false);
+    assert_eq!(healthy_json["highest_severity"], Value::Null);
+    assert_eq!(healthy_json["warnings"], serde_json::json!([]));
+    let rows = healthy_json["rows"].as_array().expect("health rows");
+    assert_eq!(rows.len(), 2, "{healthy_json}");
+    for row in rows {
+        assert_eq!(row["state"], "unchecked");
+        assert_eq!(row["fault"], Value::Null);
+        assert_eq!(row["liveness"], "unknown");
+        assert_eq!(row["checked_at_unix"], Value::Null);
+        assert_eq!(row["checking"], false);
+        let roles = row["roles"].as_array().expect("roles");
+        assert!(roles.iter().any(|r| r == "inbox"), "{row}");
+    }
+
+    let healthy_plain = run_plain(home.path(), &["--account", &account_id, "relays", "health"]);
+    assert!(
+        healthy_plain.contains(
+            "relay health: inbox_list=published severity=none falls_back_to_defaults=false"
+        ),
+        "{healthy_plain}"
+    );
+    assert!(healthy_plain.contains("warnings: none"), "{healthy_plain}");
+    assert!(healthy_plain.contains(relay_a.url()), "{healthy_plain}");
+    assert!(healthy_plain.contains(relay_b.url()), "{healthy_plain}");
+
+    // Replace the cached inbox list with one allowed relay plus one retired relay:
+    // local read must surface both `inbox_relays_not_allowed` (warning) and
+    // `single_inbox_relay` (notice) without dialing.
+    let retired = format!(
+        "wss://{}",
+        marmot_app::retired_relay_hosts()
+            .first()
+            .expect("retired relay host")
+    );
+    {
+        let account_home = AccountHome::open(home.path());
+        let app = MarmotApp::with_relays_and_account_home_and_config(
+            home.path(),
+            Vec::new(),
+            account_home,
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let next_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs()
+            + 60;
+        let mut lists = AccountRelayListStatus::empty();
+        lists.nip65.created_at = next_ts;
+        lists.nip65.relays = vec![relay_a.url().to_owned()];
+        lists.nip65.write_relays = vec![relay_a.url().to_owned()];
+        lists.inbox.created_at = next_ts;
+        lists.inbox.relays = vec![relay_a.url().to_owned(), retired.clone()];
+        lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&account_id, &lists)
+            .expect("store relay lists");
+    }
+
+    let warned_json =
+        run_json_without_relay(home.path(), &["--account", &account_id, "relays", "health"]);
+    assert_eq!(warned_json["inbox_list"], "published");
+    assert_eq!(warned_json["falls_back_to_defaults"], false);
+    assert_eq!(warned_json["highest_severity"], "warning");
+    let retired_row = warned_json["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["url"] == retired)
+        .expect("retired row");
+    assert_eq!(retired_row["state"], "not_allowed");
+    assert_eq!(retired_row["fault"], "retired");
+    let warnings = warned_json["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 2, "{warned_json}");
+    assert_eq!(warnings[0]["kind"], "inbox_relays_not_allowed");
+    assert_eq!(warnings[0]["severity"], "warning");
+    assert_eq!(warnings[0]["relays"], serde_json::json!([retired]));
+    assert_eq!(
+        warnings[0]["actions"],
+        serde_json::json!(["remove_inbox_relay"])
+    );
+    assert_eq!(warnings[1]["kind"], "single_inbox_relay");
+    assert_eq!(warnings[1]["severity"], "notice");
+    assert_eq!(warnings[1]["relays"], serde_json::json!([relay_a.url()]));
+    assert_eq!(
+        warnings[1]["actions"],
+        serde_json::json!(["add_inbox_relay"])
+    );
+
+    let warned_plain = run_plain(home.path(), &["--account", &account_id, "relay", "health"]);
+    assert!(warned_plain.contains("severity=warning"), "{warned_plain}");
+    assert!(
+        warned_plain.contains("not allowed (fault=retired, liveness=unknown)"),
+        "{warned_plain}"
+    );
+    assert!(
+        warned_plain.contains("[warning] inbox_relays_not_allowed"),
+        "{warned_plain}"
+    );
+    assert!(
+        warned_plain.contains("actions=remove_inbox_relay"),
+        "{warned_plain}"
+    );
+    assert!(
+        warned_plain.contains("[notice] single_inbox_relay"),
+        "{warned_plain}"
+    );
+    assert!(
+        warned_plain.contains("actions=add_inbox_relay"),
+        "{warned_plain}"
+    );
+
+    // Public-only account: local read works, active `--check` refuses cleanly.
+    let public_home = tempfile::tempdir().expect("public tempdir");
+    let pub_keys = nostr::prelude::Keys::generate();
+    let pub_hex = pub_keys.public_key().to_hex();
+    let _ = run_json_with_relay(public_home.path(), relay_a.url(), &["login", &pub_hex]);
+    let public_health = run_json_without_relay(
+        public_home.path(),
+        &["--account", &pub_hex, "relay", "health"],
+    );
+    assert_eq!(public_health["account_id"], pub_hex);
+    assert_eq!(public_health["inbox_list"], "unknown");
+    let check_err = run_json_error(
+        public_home.path(),
+        &["--account", &pub_hex, "relay", "health", "--check"],
+    );
+    assert_eq!(check_err["code"], "public_account_cannot_sign");
+}
+
+#[test]
+fn relay_health_check_probes_one_shot_and_through_daemon() {
+    let (relay_a, relay_b, default_relays) = two_default_relays();
+    let home = tempfile::tempdir().expect("tempdir");
+    let created = create_account_with_relays(home.path(), &default_relays, relay_a.url());
+    let account_id = created["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_owned();
+
+    // One-shot active probe (no daemon running).
+    let checked_json = run_json_without_relay(
+        home.path(),
+        &["--account", &account_id, "relay", "health", "--check"],
+    );
+    assert_eq!(checked_json["inbox_list"], "published");
+    assert_eq!(checked_json["highest_severity"], Value::Null);
+    assert_eq!(checked_json["warnings"], serde_json::json!([]));
+    let rows = checked_json["rows"].as_array().expect("checked rows");
+    assert_eq!(rows.len(), 2, "{checked_json}");
+    for row in rows {
+        assert_eq!(row["state"], "healthy", "{row}");
+        assert_eq!(row["fault"], Value::Null, "{row}");
+        assert!(row["checked_at_unix"].as_u64().is_some(), "{row}");
+        assert_eq!(row["checking"], false, "{row}");
+    }
+
+    let checked_plain = run_plain(
+        home.path(),
+        &["--account", &account_id, "relays", "health", "--check"],
+    );
+    assert!(checked_plain.contains("healthy ("), "{checked_plain}");
+    assert!(checked_plain.contains("checked_at="), "{checked_plain}");
+    assert!(checked_plain.contains(relay_a.url()), "{checked_plain}");
+    assert!(checked_plain.contains(relay_b.url()), "{checked_plain}");
+
+    // Daemon-hosted probe + subsequent daemon local read.
+    let socket = home.path().join("dev").join("wnd.sock");
+    let socket_str = socket.to_string_lossy().into_owned();
+    let _daemon = DaemonGuard::detached(&socket);
+    start_daemon_on_relay(home.path(), &socket, relay_a.url());
+    wait_for_daemon_worker_startup(home.path(), &socket_str, &account_id);
+
+    // Wait for the daemon worker's own startup inbox check to finish before issuing `--check`.
+    poll_json_without_relay_until(
+        home.path(),
+        &[
+            "--socket",
+            &socket_str,
+            "--account",
+            &account_id,
+            "relays",
+            "health",
+        ],
+        POLL_TIMEOUT,
+        |current| {
+            current["rows"]
+                .as_array()
+                .is_some_and(|rows| !rows.iter().any(|row| row["checking"] == true))
+        },
+    );
+
+    let daemon_checked = run_json(
+        home.path(),
+        &[
+            "--socket",
+            &socket_str,
+            "--account",
+            &account_id,
+            "relay",
+            "health",
+            "--check",
+        ],
+    );
+    let daemon_rows = daemon_checked["rows"].as_array().expect("daemon rows");
+    assert_eq!(daemon_rows.len(), 2, "{daemon_checked}");
+    for row in daemon_rows {
+        assert_eq!(row["state"], "healthy", "{row}");
+        assert!(row["checked_at_unix"].as_u64().is_some(), "{row}");
+        assert_eq!(row["checking"], false, "{row}");
+    }
+
+    // Subsequent local read through the daemon preserves the worker's cached check results.
+    let daemon_local = run_json(
+        home.path(),
+        &[
+            "--socket",
+            &socket_str,
+            "--account",
+            &account_id,
+            "relays",
+            "health",
+        ],
+    );
+    for row in daemon_local["rows"].as_array().expect("daemon local rows") {
+        assert_eq!(row["state"], "healthy", "{row}");
+        assert!(row["checked_at_unix"].as_u64().is_some(), "{row}");
+    }
+
+    stop_daemon_cleanly(&socket);
+}
+
+#[test]
+fn daemon_relay_health_check_reports_relay_check_running_while_probe_in_flight() {
+    let relay = TestRelay::new();
+    let home = tempfile::tempdir().expect("tempdir");
+    let created = create_account_with_relays(home.path(), relay.url(), relay.url());
+    let account_id = created["account_id"]
+        .as_str()
+        .expect("account id")
+        .to_owned();
+
+    // A silent TCP listener accepts connections and holds them open so the
+    // daemon worker's inbox probe remains in flight long enough to assert
+    // `checking: true` and `AppError::RelayCheckRunning`.
+    let holder_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("holding listener runtime");
+    let listener = holder_runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind holding listener");
+    let holder_url = format!(
+        "ws://{}",
+        listener.local_addr().expect("holding listener addr")
+    );
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_task = holder_runtime.spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => held.push(stream),
+                    Err(_) => break,
+                },
+            }
+        }
+        drop(held);
+    });
+
+    {
+        let account_home = AccountHome::open(home.path());
+        let app = MarmotApp::with_relays_and_account_home_and_config(
+            home.path(),
+            vec![relay.url().to_owned()],
+            account_home,
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let next_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs()
+            + 60;
+        let mut lists = AccountRelayListStatus::empty();
+        lists.nip65.created_at = next_ts;
+        lists.nip65.relays = vec![relay.url().to_owned()];
+        lists.nip65.write_relays = vec![relay.url().to_owned()];
+        lists.inbox.created_at = next_ts;
+        lists.inbox.relays = vec![holder_url.clone()];
+        lists.refresh();
+        app.directory()
+            .remember_directory_relay_lists(&account_id, &lists)
+            .expect("store holding inbox relay");
+    }
+
+    let socket = home.path().join("dev").join("wnd.sock");
+    let socket_str = socket.to_string_lossy().into_owned();
+    let _daemon = DaemonGuard::detached(&socket);
+    start_daemon_on_relay(home.path(), &socket, relay.url());
+
+    // Wait until the daemon reports the holding inbox relay as actively checking.
+    poll_json_without_relay_until(
+        home.path(),
+        &[
+            "--socket",
+            &socket_str,
+            "--account",
+            &account_id,
+            "relays",
+            "health",
+        ],
+        POLL_TIMEOUT,
+        |snapshot| {
+            snapshot["rows"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["url"] == holder_url && row["checking"] == true)
+            })
+        },
+    );
+
+    let err = run_json_error(
+        home.path(),
+        &[
+            "--socket",
+            &socket_str,
+            "--account",
+            &account_id,
+            "relay",
+            "health",
+            "--check",
+        ],
+    );
+    assert_eq!(err["code"], "relay_check_running", "{err}");
+    assert_eq!(err["safe_to_retry"], true, "{err}");
+    assert_eq!(err["repair"]["status"], "wn relays health", "{err}");
+
+    stop_daemon_cleanly(&socket);
+    let _ = stop_tx.send(());
+    holder_runtime
+        .block_on(holder_task)
+        .expect("join holding listener task");
+}
+
+#[test]
 fn profile_update_merges_provided_flags_with_current_published_profile() {
     let relay = TestRelay::new();
     let home = tempfile::tempdir().expect("tempdir");

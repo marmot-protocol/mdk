@@ -652,6 +652,8 @@ wn --account <npub-or-hex> profile update --name <name> --about <text>
 wn --account <npub-or-hex> relays list --type nip65
 wn --account <npub-or-hex> relays add <relay-url> --type inbox
 wn --account <npub-or-hex> relays remove <relay-url> --type inbox
+wn --account <npub-or-hex> relays health
+wn --account <npub-or-hex> relays health --check
 wn users show <npub-or-hex>
 wn users search <query> --radius 0..2
 wn settings show
@@ -671,6 +673,12 @@ wn usage-diagnostics disable
 - `users search` searches your follow graph; `--radius START..END` defaults to `0..1` (0 is you, 1 who you follow, 2
   follows-of-follows).
 - `notifications subscribe` (deprecated) streams daemon-backed local notification updates as JSON lines.
+- `relays health` (alias `relay health`) inspects the account's held inbox and NIP-65 relay lists, dial policy, live
+  liveness (when forwarded through `wnd`), and inbox warnings without dialing. Pass `--check` to actively probe allowed
+  inbox relays; when `wnd` is already running an inbox check for the account, `--check` fails with
+  `relay_check_running`. With `--json`, `result` contains `account_id`, `npub`, `inbox_list`,
+  `falls_back_to_defaults`, `highest_severity`, `rows` (`url`, `roles`, `state`, `fault`, `liveness`,
+  `checked_at_unix`, `checking`), and prioritized `warnings` (`kind`, `severity`, `relays`, `actions`).
 - `relay-stats` prints device-local relay telemetry: aggregate lifecycle counters, cross-relay arrival spread,
   per-relay first-deliverer and first-event/EOSE timing, and redacted relay health. It reads the live `wnd` runtime
   when a daemon socket exists. Per-relay rows use opaque device-local indices, never relay URLs.
