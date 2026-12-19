@@ -96,25 +96,9 @@ async fn fixture_on_config(
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            client.synchronize_native_replay().await.unwrap();
-            let observation = client.adapter.replay_admission().await;
-            if client
-                .recovery_owner
-                .native_replay_authorizes(observation.generation())
-                && observation
-                    .sources()
-                    .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
-            {
-                break;
-            }
-            drop(observation);
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the scripted native windows reach owner admission");
+    wait_for_admission(&mut client)
+        .await
+        .expect("the scripted native windows reach owner admission");
     release_held_live_frames(&client).await;
     let storage = app.account_storage("alice").unwrap();
     Fixture {
@@ -184,25 +168,33 @@ pub(super) async fn reactivate(fixture: &mut Fixture) {
 
 pub(in crate::client::history_recovery) async fn reactivate_client(client: &mut AppClient) {
     client.prepare_transport().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            client.synchronize_native_replay().await.unwrap();
-            let observation = client.adapter.replay_admission().await;
-            if client
-                .recovery_owner
-                .native_replay_authorizes(observation.generation())
-                && observation
-                    .sources()
-                    .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
-            {
-                break;
+    wait_for_admission(client)
+        .await
+        .expect("the new generation reaches owner admission");
+}
+
+fn wait_for_admission(
+    client: &mut AppClient,
+) -> impl Future<Output = Result<(), tokio::time::error::Elapsed>> {
+    crate::client::boxed(move || {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+            loop {
+                client.synchronize_native_replay().await.unwrap();
+                let observation = client.adapter.replay_admission().await;
+                if client
+                    .recovery_owner
+                    .native_replay_authorizes(observation.generation())
+                    && observation
+                        .sources()
+                        .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
+                {
+                    break;
+                }
+                drop(observation);
+                tokio::task::yield_now().await;
             }
-            drop(observation);
-            tokio::task::yield_now().await;
-        }
+        })
     })
-    .await
-    .expect("the new generation reaches owner admission");
 }
 
 pub(in crate::client) fn routes(client: &AppClient) -> Vec<TransportReconciliationRoute> {
@@ -866,32 +858,39 @@ async fn current_coverage_routes_excludes_required_relays_from_best_effort() {
     );
 }
 
+fn audited_client() -> impl Future<Output = (tempfile::TempDir, crate::MarmotApp, AppClient)> {
+    crate::client::boxed(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        crate::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay_url = RELAY.to_owned();
+        let relay_mock = Arc::new(ScriptedPushRelayClient::default());
+        let mut app = crate::MarmotApp::with_relays_and_config(
+            dir.path(),
+            vec![relay_url.clone()],
+            crate::MarmotAppConfig::white_noise(),
+        )
+        .with_test_relay_client(relay_mock.clone());
+        app.inner_mut().relay_plane =
+            transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+                None,
+                relay_mock.clone(),
+                relay_mock.clone(),
+                app.inner.config.allow_loopback_relay_endpoints,
+            );
+        app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+            .unwrap();
+        *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
+        relay_mock.connect_relays(&[relay_url.as_str()]).await;
+        let client = client_on_app_relay_plane(&app, "alice").await;
+        (dir, app, client)
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prune_runner_retention_respects_step_boundary_and_attributes_group_remainders() {
-    let dir = tempfile::tempdir().unwrap();
-    crate::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay_url = RELAY.to_owned();
-    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
-    let mut app = crate::MarmotApp::with_relays_and_config(
-        dir.path(),
-        vec![relay_url.clone()],
-        crate::MarmotAppConfig::white_noise(),
-    )
-    .with_test_relay_client(relay_mock.clone());
-    app.inner_mut().relay_plane =
-        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            relay_mock.clone(),
-            relay_mock.clone(),
-            app.inner.config.allow_loopback_relay_endpoints,
-        );
-    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .unwrap();
-    *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
-    relay_mock.connect_relays(&[relay_url.as_str()]).await;
-    let mut client = client_on_app_relay_plane(&app, "alice").await;
+    let (_dir, app, mut client) = audited_client().await;
     let _group = client
         .create_group("prune attr", &[])
         .await
@@ -1134,30 +1133,7 @@ async fn settle_recovery_route_changes_and_tracing_audit_cover_edge_branches() {
 
     // 2. settle_recovery_route_changes: retired == 0 emits no RetiredGone audit row;
     //    settle_recovery_rejoins: Unknown -> settled copy, adding a relay emits trace iff relays > 0.
-    let dir = tempfile::tempdir().unwrap();
-    crate::AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay_url = RELAY.to_owned();
-    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
-    let mut app = crate::MarmotApp::with_relays_and_config(
-        dir.path(),
-        vec![relay_url.clone()],
-        crate::MarmotAppConfig::white_noise(),
-    )
-    .with_test_relay_client(relay_mock.clone());
-    app.inner_mut().relay_plane =
-        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            relay_mock.clone(),
-            relay_mock.clone(),
-            app.inner.config.allow_loopback_relay_endpoints,
-        );
-    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
-        .unwrap();
-    *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
-    relay_mock.connect_relays(&[relay_url.as_str()]).await;
-    let mut client = client_on_app_relay_plane(&app, "alice").await;
+    let (_dir, app, mut client) = audited_client().await;
     let group = client
         .create_group("route and rejoin edges", &[])
         .await

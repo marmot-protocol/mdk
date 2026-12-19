@@ -211,20 +211,7 @@ impl PushV2Device {
     }
 
     fn raw_connection(&self) -> rusqlite::Connection {
-        let app = &self.client.app;
-        let path = app.account_storage_path(&self.label);
-        let keys = app.account_home().load_signing_keys(&self.label).unwrap();
-        let key = app
-            .sqlcipher_key(&self.label, &keys, &path, SqlcipherDatabaseKind::Session)
-            .unwrap();
-        let connection = rusqlite::Connection::open(path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &connection,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
-        connection
+        account_connection(&self.client.app, &self.label, false)
     }
 }
 

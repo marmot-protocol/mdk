@@ -99,50 +99,90 @@ fn populate_directory_fetcher_member(
     ));
 }
 
-/// Ingest the relay's publications since `cursor` into `client`, as the
-/// group and inbox planes would deliver them, and move `cursor` past them.
-pub(crate) async fn deliver_new(
-    client: &mut AppClient,
-    relay: &ScriptedPushRelayClient,
-    cursor: &mut usize,
-) {
-    let events = relay.published_events.lock().unwrap().clone();
-    let account = client
-        .app
-        .account_home()
-        .account(&client.state.label)
-        .unwrap();
-    for event in &events[*cursor..] {
-        let plane = match event.kind {
-            1059 if event.tags.iter().any(|tag| {
-                tag.first().is_some_and(|v| v == "p") && tag.get(1) == Some(&account.account_id_hex)
-            }) =>
-            {
-                cgka_traits::TransportDeliveryPlane::AccountInbox
-            }
-            transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE => {
-                cgka_traits::TransportDeliveryPlane::Group
-            }
-            _ => continue,
-        };
-        client
-            .ingest_received_delivery(cgka_traits::TransportDelivery {
-                account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                group_id_hint: None,
-                message: event.to_transport_message().unwrap(),
-                received_at: cgka_traits::Timestamp(crate::unix_now_seconds()),
-                source: cgka_traits::TransportDeliverySource {
-                    transport: cgka_traits::transport::TransportSource("nostr".into()),
-                    plane,
-                    endpoint: None,
-                    subscription_id: None,
-                    wire: None,
+fn batched_app(
+    dir: &tempfile::TempDir,
+    relay: &Arc<ScriptedPushRelayClient>,
+    limit: u64,
+) -> MarmotApp {
+    app_with_limits(
+        dir,
+        relay.clone(),
+        &["wss://relay.example"],
+        &[
+            ("wss://relay.example", limit),
+            ("wss://inbox.example", 262_144),
+        ],
+    )
+}
+
+fn invitees<'a>(
+    home: &'a AccountHome,
+    app: &'a MarmotApp,
+) -> impl Future<Output = (AccountSummary, AccountSummary, AccountSummary)> + 'a {
+    crate::client::boxed(move || async move {
+        let bob = setup_account_with_kp(home, app, "bob", "wss://inbox.example").await;
+        let carol = setup_account_with_kp(home, app, "carol", "wss://inbox.example").await;
+        let dave = setup_account_with_kp(home, app, "dave", "wss://inbox.example").await;
+        (bob, carol, dave)
+    })
+}
+
+#[cfg(feature = "test-policy-overrides")]
+fn group_with_zoe<'a>(
+    app: &'a MarmotApp,
+    relay: &'a ScriptedPushRelayClient,
+    zoe: &'a AccountSummary,
+    name: &'a str,
+) -> impl Future<Output = (AppClient, GroupId, AppClient, usize, usize)> + 'a {
+    crate::client::boxed(move || async move {
+        let mut alice = app.client("alice").await.unwrap();
+        let group = alice
+            .create_group_with_options(
+                name,
+                &[zoe.account_id_hex.as_str()],
+                crate::AppCreateGroupOptions {
+                    initial_admins: vec![zoe.account_id_hex.clone()],
+                    ..Default::default()
                 },
-            })
+            )
             .await
+            .unwrap()
+            .operation
             .unwrap();
-    }
-    *cursor = events.len();
+
+        let mut zoe_client = app.client("zoe").await.unwrap();
+        let mut zoe_cursor = 0;
+        let alice_cursor = relay.published_events.lock().unwrap().len();
+        deliver_publications(&mut zoe_client, relay, &mut zoe_cursor).await;
+        zoe_client.sync().await.unwrap();
+        zoe_client.accept_group_invite(&group).unwrap();
+        (alice, group, zoe_client, zoe_cursor, alice_cursor)
+    })
+}
+
+fn reject_second_commit<'a>(
+    relay: &'a ScriptedPushRelayClient,
+    alice: &'a mut AppClient,
+    group: &'a GroupId,
+    [bob, carol, dave, erin]: [&'a AccountSummary; 4],
+) -> impl Future<Output = crate::AppInviteMembersOutcome> + 'a {
+    crate::client::boxed(move || async move {
+        relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
+        alice
+            .invite_members_with_plan(
+                group,
+                &[
+                    bob.account_id_hex.as_str(),
+                    carol.account_id_hex.as_str(),
+                    dave.account_id_hex.as_str(),
+                    erin.account_id_hex.as_str(),
+                ],
+                &[],
+                crate::MemberResolutionPolicy::Partial,
+            )
+            .await
+            .unwrap()
+    })
 }
 
 async fn deliver_and_join(
@@ -153,7 +193,7 @@ async fn deliver_and_join(
 ) {
     let mut client = app.client(label).await.unwrap();
     let mut cursor = 0;
-    deliver_new(&mut client, relay, &mut cursor).await;
+    deliver_publications(&mut client, relay, &mut cursor).await;
     client.sync().await.unwrap();
     client.accept_group_invite(group).unwrap();
     assert!(
@@ -265,18 +305,8 @@ async fn large_invite_splits_sequentially_and_colocates_initial_admins() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     // ONE_ADD_LIMIT on the group relay admits 1-member Add Commits (with optional
     // admin grant) while splitting 4 invitees into multiple sequential batches.
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", ONE_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let app = batched_app(&dir, &relay, ONE_ADD_LIMIT);
+    let (bob, carol, dave) = invitees(&home, &app).await;
     let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
 
     let mut alice = app.client("alice").await.unwrap();
@@ -369,18 +399,8 @@ async fn uncertain_publish_holds_in_flight_and_resumes_without_duplicate_commits
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", ONE_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let app = batched_app(&dir, &relay, ONE_ADD_LIMIT);
+    let (bob, carol, dave) = invitees(&home, &app).await;
 
     let mut alice = app.client("alice").await.unwrap();
     let group = alice
@@ -495,18 +515,8 @@ async fn crash_and_restart_between_batches_and_torn_post_confirm_reconcile() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", TWO_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let app = batched_app(&dir, &relay, TWO_ADD_LIMIT);
+    let (bob, carol, dave) = invitees(&home, &app).await;
     let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
 
     let mut alice = app.client("alice").await.unwrap();
@@ -518,21 +528,8 @@ async fn crash_and_restart_between_batches_and_torn_post_confirm_reconcile() {
         .unwrap();
 
     // Batch 1 (bob, carol) Commit + 2 Welcomes succeed; Batch 2 Commit fails cleanly.
-    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
-    let partial = alice
-        .invite_members_with_plan(
-            &group,
-            &[
-                bob.account_id_hex.as_str(),
-                carol.account_id_hex.as_str(),
-                dave.account_id_hex.as_str(),
-                erin.account_id_hex.as_str(),
-            ],
-            &[],
-            crate::MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    let partial =
+        reject_second_commit(&relay, &mut alice, &group, [&bob, &carol, &dave, &erin]).await;
     assert_eq!(partial.result.operation.unwrap().published, 1);
 
     let storage = app.account_storage("alice").unwrap().app_storage();
@@ -581,15 +578,7 @@ async fn crash_and_restart_between_batches_and_torn_post_confirm_reconcile() {
     app.close_storage().unwrap();
     drop(app);
 
-    let reopened_app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", TWO_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
+    let reopened_app = batched_app(&dir, &relay, TWO_ADD_LIMIT);
     let mut reopened_alice = reopened_app.client("alice").await.unwrap();
     reopened_alice.run_due_maintenance().await.unwrap();
 
@@ -624,59 +613,17 @@ async fn revoked_admin_before_batch_two_fails_remaining_invitees_typed() {
     let home = AccountHome::open(dir.path());
     let alice_acct = home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", TWO_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
+    let app = batched_app(&dir, &relay, TWO_ADD_LIMIT);
     let zoe = setup_account_with_kp(&home, &app, "zoe", "wss://inbox.example").await;
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let (bob, carol, dave) = invitees(&home, &app).await;
     let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
 
-    let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group_with_options(
-            "demote-mid-plan",
-            &[zoe.account_id_hex.as_str()],
-            crate::AppCreateGroupOptions {
-                initial_admins: vec![zoe.account_id_hex.clone()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-
-    let mut zoe_client = app.client("zoe").await.unwrap();
-    let mut zoe_cursor = 0;
-    let mut alice_cursor = relay.published_events.lock().unwrap().len();
-    deliver_new(&mut zoe_client, &relay, &mut zoe_cursor).await;
-    zoe_client.sync().await.unwrap();
-    zoe_client.accept_group_invite(&group).unwrap();
+    let (mut alice, group, mut zoe_client, mut zoe_cursor, mut alice_cursor) =
+        group_with_zoe(&app, &relay, &zoe, "demote-mid-plan").await;
 
     // Batch 1 (bob, carol) succeeds; batch 2 (dave, erin) Commit fails cleanly.
-    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
-    let partial = alice
-        .invite_members_with_plan(
-            &group,
-            &[
-                bob.account_id_hex.as_str(),
-                carol.account_id_hex.as_str(),
-                dave.account_id_hex.as_str(),
-                erin.account_id_hex.as_str(),
-            ],
-            &[],
-            crate::MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    let partial =
+        reject_second_commit(&relay, &mut alice, &group, [&bob, &carol, &dave, &erin]).await;
     assert_eq!(partial.result.operation.unwrap().published, 1);
     let after_partial = alice.invite_plans(Some(&group)).unwrap().pop().unwrap();
     assert!(after_partial.in_flight.is_none());
@@ -684,7 +631,7 @@ async fn revoked_admin_before_batch_two_fails_remaining_invitees_typed() {
     let commits_after_batch1 = published_commit_event_ids(&relay).len();
 
     // Zoe catches up, demotes Alice, and Alice observes her demotion.
-    deliver_new(&mut zoe_client, &relay, &mut zoe_cursor).await;
+    deliver_publications(&mut zoe_client, &relay, &mut zoe_cursor).await;
     zoe_client.sync().await.unwrap();
     zoe_client
         .demote_admin(&group, &alice_acct.account_id_hex)
@@ -693,7 +640,7 @@ async fn revoked_admin_before_batch_two_fails_remaining_invitees_typed() {
     let commits_after_demote = published_commit_event_ids(&relay).len();
     assert_eq!(commits_after_demote, commits_after_batch1 + 1);
 
-    deliver_new(&mut alice, &relay, &mut alice_cursor).await;
+    deliver_publications(&mut alice, &relay, &mut alice_cursor).await;
     alice.sync().await.unwrap();
     alice.note_connectivity_restored().unwrap();
     alice.run_due_maintenance().await.unwrap();
@@ -737,65 +684,22 @@ async fn already_joined_invitee_skipped_on_pre_batch_recheck() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", TWO_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
+    let app = batched_app(&dir, &relay, TWO_ADD_LIMIT);
     let zoe = setup_account_with_kp(&home, &app, "zoe", "wss://inbox.example").await;
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let (bob, carol, dave) = invitees(&home, &app).await;
     let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
 
-    let mut alice = app.client("alice").await.unwrap();
-    let group = alice
-        .create_group_with_options(
-            "concurrent-join",
-            &[zoe.account_id_hex.as_str()],
-            crate::AppCreateGroupOptions {
-                initial_admins: vec![zoe.account_id_hex.clone()],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap()
-        .operation
-        .unwrap();
-
-    let mut zoe_client = app.client("zoe").await.unwrap();
-    let mut zoe_cursor = 0;
-    let mut alice_cursor = relay.published_events.lock().unwrap().len();
-    deliver_new(&mut zoe_client, &relay, &mut zoe_cursor).await;
-    zoe_client.sync().await.unwrap();
-    zoe_client.accept_group_invite(&group).unwrap();
+    let (mut alice, group, mut zoe_client, mut zoe_cursor, mut alice_cursor) =
+        group_with_zoe(&app, &relay, &zoe, "concurrent-join").await;
 
     // Batch 1 (bob, carol) succeeds; batch 2 fails cleanly so dave & erin stay pending.
-    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
-    alice
-        .invite_members_with_plan(
-            &group,
-            &[
-                bob.account_id_hex.as_str(),
-                carol.account_id_hex.as_str(),
-                dave.account_id_hex.as_str(),
-                erin.account_id_hex.as_str(),
-            ],
-            &[],
-            crate::MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    reject_second_commit(&relay, &mut alice, &group, [&bob, &carol, &dave, &erin]).await;
     let after_partial = alice.invite_plans(Some(&group)).unwrap().pop().unwrap();
     assert!(after_partial.in_flight.is_none());
     assert!(!after_partial.pending_batches.is_empty());
 
     // Zoe catches up and directly invites dave.
-    deliver_new(&mut zoe_client, &relay, &mut zoe_cursor).await;
+    deliver_publications(&mut zoe_client, &relay, &mut zoe_cursor).await;
     zoe_client.sync().await.unwrap();
     zoe_client
         .invite_members(&group, &[dave.account_id_hex.as_str()])
@@ -803,7 +707,7 @@ async fn already_joined_invitee_skipped_on_pre_batch_recheck() {
         .unwrap();
 
     // Alice observes Zoe's commit adding dave, then resumes her plan.
-    deliver_new(&mut alice, &relay, &mut alice_cursor).await;
+    deliver_publications(&mut alice, &relay, &mut alice_cursor).await;
     alice.sync().await.unwrap();
     alice.note_connectivity_restored().unwrap();
     alice.run_due_maintenance().await.unwrap();
@@ -870,21 +774,7 @@ async fn key_package_missing_on_pre_batch_recheck_fails_only_that_invitee() {
     }
 
     // Batch 1 (bob, carol) succeeds; batch 2 fails cleanly before confirm.
-    relay.reject_nth_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE, 2);
-    alice
-        .invite_members_with_plan(
-            &group,
-            &[
-                bob.account_id_hex.as_str(),
-                carol.account_id_hex.as_str(),
-                dave.account_id_hex.as_str(),
-                erin.account_id_hex.as_str(),
-            ],
-            &[],
-            crate::MemberResolutionPolicy::Partial,
-        )
-        .await
-        .unwrap();
+    reject_second_commit(&relay, &mut alice, &group, [&bob, &carol, &dave, &erin]).await;
     let after_partial = alice.invite_plans(Some(&group)).unwrap().pop().unwrap();
     assert!(after_partial.in_flight.is_none());
     assert!(!after_partial.pending_batches.is_empty());
@@ -1343,18 +1233,8 @@ async fn single_member_invite_queues_behind_unresolved_active_plan() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", ONE_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let app = batched_app(&dir, &relay, ONE_ADD_LIMIT);
+    let (bob, carol, dave) = invitees(&home, &app).await;
     let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
 
     let mut alice = app.client("alice").await.unwrap();
@@ -1462,18 +1342,8 @@ async fn post_batch_one_local_error_returns_ok_pending_and_resumes_batch_two() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", TWO_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let app = batched_app(&dir, &relay, TWO_ADD_LIMIT);
+    let (bob, carol, dave) = invitees(&home, &app).await;
     let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
 
     let mut alice = app.client("alice").await.unwrap();
@@ -1540,18 +1410,8 @@ async fn repeating_non_typed_stage_error_caps_retries_and_unblocks_queued_follow
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", ONE_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let app = batched_app(&dir, &relay, ONE_ADD_LIMIT);
+    let (bob, carol, dave) = invitees(&home, &app).await;
 
     let mut alice = app.client("alice").await.unwrap();
     let group = alice
@@ -1757,18 +1617,8 @@ async fn unstarted_caller_turn_non_typed_error_marks_members_stage_failed() {
     let home = AccountHome::open(dir.path());
     home.create_account("alice").unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = app_with_limits(
-        &dir,
-        relay.clone(),
-        &["wss://relay.example"],
-        &[
-            ("wss://relay.example", ONE_ADD_LIMIT),
-            ("wss://inbox.example", 262_144),
-        ],
-    );
-    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
-    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
-    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let app = batched_app(&dir, &relay, ONE_ADD_LIMIT);
+    let (bob, carol, dave) = invitees(&home, &app).await;
     let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
 
     let mut alice = app.client("alice").await.unwrap();

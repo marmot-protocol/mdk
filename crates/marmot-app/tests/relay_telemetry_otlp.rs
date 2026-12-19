@@ -37,67 +37,19 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 async fn capture_one_request(listener: TcpListener, tx: oneshot::Sender<CapturedRequest>) {
     // A restarted exporter can abandon a push it already connected, so skip
     // connections that close before delivering a whole request.
-    'accept: loop {
+    loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
         };
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let read = match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => continue 'accept,
-                Ok(read) => read,
-            };
-            buf.extend_from_slice(&chunk[..read]);
-
-            let Some(header_end) = find_subsequence(&buf, b"\r\n\r\n").map(|pos| pos + 4) else {
-                continue;
-            };
-            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                match stream.read(&mut chunk).await {
-                    Ok(0) | Err(_) => continue 'accept,
-                    Ok(read) => buf.extend_from_slice(&chunk[..read]),
-                }
-            }
-
-            let request_line = headers.lines().next().unwrap_or_default();
-            let mut parts = request_line.split_whitespace();
-            let method = parts.next().unwrap_or_default().to_owned();
-            let path = parts.next().unwrap_or_default().to_owned();
-            let header_value = |name: &str| {
-                let prefix = format!("{name}:");
-                headers.lines().find_map(|line| {
-                    line.get(..prefix.len())
-                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(&prefix))
-                        .then(|| line[prefix.len()..].trim().to_owned())
-                })
-            };
-            let content_type = header_value("content-type");
-            let authorization = header_value("authorization");
-
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            let _ = stream.shutdown().await;
-            let _ = tx.send(CapturedRequest {
-                method,
-                path,
-                authorization,
-                content_type,
-                body_len: content_length,
-                body: buf[header_end..header_end + content_length].to_vec(),
-            });
-            return;
-        }
+        let Some(request) = read_request(&mut stream).await else {
+            continue;
+        };
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        let _ = stream.shutdown().await;
+        let _ = tx.send(request);
+        return;
     }
 }
 
@@ -146,7 +98,7 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<CapturedRequ
             .unwrap_or(0);
         while buf.len() < header_end + content_length {
             match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => return None,
                 Ok(read) => buf.extend_from_slice(&chunk[..read]),
             }
         }
@@ -308,6 +260,36 @@ async fn export_retries_transient_collector_failures_within_interval() {
     server.await.unwrap();
 }
 
+fn enable_runtime_export(runtime: &MarmotAppRuntime, config: RelayTelemetryRuntimeConfig) {
+    runtime
+        .set_relay_telemetry_runtime_config(config)
+        .expect("runtime telemetry metadata is accepted");
+    runtime.set_usage_diagnostics_consent(true).unwrap();
+    runtime
+        .set_relay_telemetry_settings(RelayTelemetrySettings {
+            export_enabled: true,
+            export_interval_seconds: 10,
+        })
+        .expect("telemetry settings persist");
+}
+
+async fn assert_runtime_push(rx: oneshot::Receiver<CapturedRequest>, expect_authorization: bool) {
+    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("runtime exporter pushed in time")
+        .expect("captured request");
+    assert_eq!(captured.method, "POST");
+    assert_eq!(captured.path, "/v1/metrics");
+    if expect_authorization {
+        assert_eq!(captured.authorization.as_deref(), Some("Bearer test-token"));
+    }
+    assert_eq!(
+        captured.content_type.as_deref(),
+        Some("application/x-protobuf")
+    );
+    assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_runtime_pushes_after_telemetry_settings_toggle() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -321,28 +303,11 @@ async fn running_runtime_pushes_after_telemetry_settings_toggle() {
     let runtime = MarmotAppRuntime::new(app);
     runtime.start().await.expect("runtime starts");
 
-    runtime
-        .set_relay_telemetry_runtime_config(runtime_config(format!("http://{addr}/v1/metrics")))
-        .expect("runtime telemetry metadata is accepted");
-    runtime.set_usage_diagnostics_consent(true).unwrap();
-    runtime
-        .set_relay_telemetry_settings(RelayTelemetrySettings {
-            export_enabled: true,
-            export_interval_seconds: 10,
-        })
-        .expect("telemetry settings persist");
-
-    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .expect("runtime exporter pushed in time")
-        .expect("captured request");
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/v1/metrics");
-    assert_eq!(
-        captured.content_type.as_deref(),
-        Some("application/x-protobuf")
+    enable_runtime_export(
+        &runtime,
+        runtime_config(format!("http://{addr}/v1/metrics")),
     );
-    assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+    assert_runtime_push(rx, false).await;
 
     runtime.shutdown().await;
     server.await.unwrap();
@@ -369,29 +334,8 @@ async fn running_runtime_pushes_to_default_telemetry_endpoint_when_runtime_endpo
     let runtime = MarmotAppRuntime::new(app);
     runtime.start().await.expect("runtime starts");
 
-    runtime
-        .set_relay_telemetry_runtime_config(runtime_config_without_endpoint())
-        .expect("runtime telemetry metadata is accepted");
-    runtime.set_usage_diagnostics_consent(true).unwrap();
-    runtime
-        .set_relay_telemetry_settings(RelayTelemetrySettings {
-            export_enabled: true,
-            export_interval_seconds: 10,
-        })
-        .expect("telemetry settings persist");
-
-    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .expect("runtime exporter pushed in time")
-        .expect("captured request");
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/v1/metrics");
-    assert_eq!(captured.authorization.as_deref(), Some("Bearer test-token"));
-    assert_eq!(
-        captured.content_type.as_deref(),
-        Some("application/x-protobuf")
-    );
-    assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+    enable_runtime_export(&runtime, runtime_config_without_endpoint());
+    assert_runtime_push(rx, true).await;
 
     runtime.shutdown().await;
     server.await.unwrap();
@@ -421,17 +365,7 @@ async fn runtime_start_pushes_from_persisted_telemetry_settings() {
     runtime.set_usage_diagnostics_consent(true).unwrap();
     runtime.start().await.expect("runtime starts");
 
-    let captured = tokio::time::timeout(Duration::from_secs(5), rx)
-        .await
-        .expect("runtime exporter pushed in time")
-        .expect("captured request");
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/v1/metrics");
-    assert_eq!(
-        captured.content_type.as_deref(),
-        Some("application/x-protobuf")
-    );
-    assert!(captured.body_len > 0, "OTLP protobuf body is non-empty");
+    assert_runtime_push(rx, false).await;
 
     runtime.shutdown().await;
     server.await.unwrap();

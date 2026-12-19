@@ -485,45 +485,77 @@ pub(super) async fn exchange(
     .expect("the device group settles");
 }
 
+struct RenamePair {
+    _dirs: [tempfile::TempDir; 2],
+    relay: Arc<ScriptedPushRelayClient>,
+    group: GroupId,
+    slot: String,
+    cursors: (usize, usize),
+}
+
+fn rename_pair() -> impl Future<Output = (RenamePair, AppClient, AppClient)> {
+    crate::client::boxed(|| async {
+        let (
+            Devices {
+                _dirs,
+                relay,
+                phone,
+                laptop,
+                ..
+            },
+            group,
+        ) = linked_devices().await;
+        let laptop_slot = own_slot(&laptop);
+        let start = published_count(&relay);
+        let pair = RenamePair {
+            _dirs,
+            relay,
+            group,
+            slot: laptop_slot,
+            cursors: (start, start),
+        };
+        (pair, phone, laptop)
+    })
+}
+
 /// The phone and the laptop both rename the laptop from the same epoch. The
 /// winning branch holds a rename of the laptop, so the losing one stands down:
 /// both copies show the winner's label, upkeep sends nothing, and the loser
 /// forgets its rename.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_rename_of_the_same_device_stands() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
 
     phone
-        .rename_linked_device(&laptop_slot, "Laptop")
+        .rename_linked_device(&pair.slot, "Laptop")
         .await
         .unwrap();
     laptop
-        .rename_linked_device(&laptop_slot, "Mine")
+        .rename_linked_device(&pair.slot, "Mine")
         .await
         .unwrap();
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
-    let winner = label_of(&mut phone, &laptop_slot);
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
+    let winner = label_of(&mut phone, &pair.slot);
     assert!(winner == "Laptop" || winner == "Mine");
-    assert_eq!(label_of(&mut laptop, &laptop_slot), winner);
+    assert_eq!(label_of(&mut laptop, &pair.slot), winner);
 
-    let settled = published_count(&relay);
+    let settled = published_count(&pair.relay);
     phone.try_device_rename_upkeep().await.unwrap();
     laptop.try_device_rename_upkeep().await.unwrap();
-    assert_eq!(published_count(&relay), settled, "the loser sends nothing");
+    assert_eq!(
+        published_count(&pair.relay),
+        settled,
+        "the loser sends nothing"
+    );
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(label_of(device, &laptop_slot), winner);
+        assert_eq!(label_of(device, &pair.slot), winner);
         assert!(renames(device).iter().all(|rename| rename.label == winner));
     }
 }
@@ -532,32 +564,30 @@ async fn another_rename_of_the_same_device_stands() {
 /// settings winner therefore prevents a lost rename from overwriting it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_winning_settings_edit_retires_a_lost_rename() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
-    phone.rename_linked_device(&slot, "Laptop").await.unwrap();
-    laptop
-        .update_linked_device_settings(&slot, None, None, Some(true))
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
+    phone
+        .rename_linked_device(&pair.slot, "Laptop")
         .await
         .unwrap();
-    edit_own_entry(&mut laptop, &group, &["winner"]).await;
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
-    let sent = published_count(&relay);
+    laptop
+        .update_linked_device_settings(&pair.slot, None, None, Some(true))
+        .await
+        .unwrap();
+    edit_own_entry(&mut laptop, &pair.group, &["winner"]).await;
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
+    let sent = published_count(&pair.relay);
     phone.try_device_rename_upkeep().await.unwrap();
-    assert_eq!(published_count(&relay), sent);
+    assert_eq!(published_count(&pair.relay), sent);
     assert!(renames(&phone).is_empty());
-    assert_eq!(label_of(&mut phone, &slot), "");
-    let slot: [u8; 32] = hex::decode(slot).unwrap().try_into().unwrap();
+    assert_eq!(label_of(&mut phone, &pair.slot), "");
+    let slot: [u8; 32] = hex::decode(pair.slot).unwrap().try_into().unwrap();
     assert!(
         phone.trusted_device_roster().unwrap().unwrap().1.devices[&slot]
             .settings
@@ -602,59 +632,61 @@ async fn settle_renames(
 /// again with a fresh id, over the laptop's own changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_that_loses_a_fork_is_made_again() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
-    let founding = rename_id_of(&mut phone, &laptop_slot);
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
+    let founding = rename_id_of(&mut phone, &pair.slot);
 
     phone
-        .rename_linked_device(&laptop_slot, "Laptop")
+        .rename_linked_device(&pair.slot, "Laptop")
         .await
         .unwrap();
-    let lost = rename_id_of(&mut phone, &laptop_slot);
+    let lost = rename_id_of(&mut phone, &pair.slot);
     // Nothing has lost yet, so upkeep sends nothing.
-    let sent = published_count(&relay);
+    let sent = published_count(&pair.relay);
     phone.try_device_rename_upkeep().await.unwrap();
-    assert_eq!(published_count(&relay), sent);
+    assert_eq!(published_count(&pair.relay), sent);
 
-    edit_own_entry(&mut laptop, &group, &["macOS", "macOS 27"]).await;
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    edit_own_entry(&mut laptop, &pair.group, &["macOS", "macOS 27"]).await;
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(
-            label_of(device, &laptop_slot),
-            "",
-            "the phone's rename lost"
-        );
-        assert_eq!(rename_id_of(device, &laptop_slot), founding);
+        assert_eq!(label_of(device, &pair.slot), "", "the phone's rename lost");
+        assert_eq!(rename_id_of(device, &pair.slot), founding);
     }
 
-    settle_renames(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    settle_renames(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(label_of(device, &laptop_slot), "Laptop");
-        let made_again = rename_id_of(device, &laptop_slot);
+        assert_eq!(label_of(device, &pair.slot), "Laptop");
+        let made_again = rename_id_of(device, &pair.slot);
         assert!(made_again.is_some() && made_again != lost);
         let platform = device
             .linked_devices()
             .unwrap()
             .into_iter()
-            .find(|device| device.slot_id_hex == laptop_slot)
+            .find(|device| device.slot_id_hex == pair.slot)
             .unwrap()
             .platform;
         assert_eq!(platform, "macOS 27", "the laptop's own changes stay");
     }
-    let sent = published_count(&relay);
+    let sent = published_count(&pair.relay);
     phone.try_device_rename_upkeep().await.unwrap();
-    assert_eq!(published_count(&relay), sent, "an applied rename stays put");
+    assert_eq!(
+        published_count(&pair.relay),
+        sent,
+        "an applied rename stays put"
+    );
 }
 
 /// The phone renames the laptop twice while the laptop changes its own entry
@@ -663,38 +695,37 @@ async fn a_rename_that_loses_a_fork_is_made_again() {
 /// phone makes its latest rename again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_renames_that_lose_together_are_made_again() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
 
     for label in ["Work", "Laptop"] {
-        phone
-            .rename_linked_device(&laptop_slot, label)
-            .await
-            .unwrap();
+        phone.rename_linked_device(&pair.slot, label).await.unwrap();
     }
-    edit_own_entry(&mut laptop, &group, &["a", "b", "c"]).await;
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    edit_own_entry(&mut laptop, &pair.group, &["a", "b", "c"]).await;
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
         assert_eq!(
-            label_of(device, &laptop_slot),
+            label_of(device, &pair.slot),
             "",
             "both of the phone's renames lost"
         );
     }
-    settle_renames(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    settle_renames(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(label_of(device, &laptop_slot), "Laptop");
+        assert_eq!(label_of(device, &pair.slot), "Laptop");
     }
 }
 
@@ -705,37 +736,36 @@ async fn two_renames_that_lose_together_are_made_again() {
 /// phone once wrote that label too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rename_with_a_label_the_loser_also_wrote_stands() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
 
     for label in ["Work", "Laptop"] {
-        phone
-            .rename_linked_device(&laptop_slot, label)
-            .await
-            .unwrap();
+        phone.rename_linked_device(&pair.slot, label).await.unwrap();
     }
     for label in ["Mine", "Work"] {
         laptop
-            .rename_linked_device(&laptop_slot, label)
+            .rename_linked_device(&pair.slot, label)
             .await
             .unwrap();
     }
-    edit_own_entry(&mut laptop, &group, &["macOS"]).await;
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
-    settle_renames(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    edit_own_entry(&mut laptop, &pair.group, &["macOS"]).await;
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
+    settle_renames(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(label_of(device, &laptop_slot), "Work");
+        assert_eq!(label_of(device, &pair.slot), "Work");
     }
     assert!(renames(&phone).is_empty());
 }
@@ -745,40 +775,42 @@ async fn a_rename_with_a_label_the_loser_also_wrote_stands() {
 /// still made again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_the_same_label_again_keeps_its_rename() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
 
     phone
-        .rename_linked_device(&laptop_slot, "Laptop")
+        .rename_linked_device(&pair.slot, "Laptop")
         .await
         .unwrap();
-    edit_own_entry(&mut laptop, &group, &["a", "b"]).await;
-    let sent = published_count(&relay);
+    edit_own_entry(&mut laptop, &pair.group, &["a", "b"]).await;
+    let sent = published_count(&pair.relay);
     phone
-        .rename_linked_device(&laptop_slot, "Laptop")
+        .rename_linked_device(&pair.slot, "Laptop")
         .await
         .unwrap();
-    assert_eq!(published_count(&relay), sent);
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    assert_eq!(published_count(&pair.relay), sent);
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     assert_eq!(
-        label_of(&mut phone, &laptop_slot),
+        label_of(&mut phone, &pair.slot),
         "",
         "the phone's rename lost"
     );
-    settle_renames(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    settle_renames(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(label_of(device, &laptop_slot), "Laptop");
+        assert_eq!(label_of(device, &pair.slot), "Laptop");
     }
 }
 
@@ -787,39 +819,41 @@ async fn saving_the_same_label_again_keeps_its_rename() {
 /// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_the_shown_label_after_a_lost_rename_keeps_it() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
 
     phone
-        .rename_linked_device(&laptop_slot, "Laptop")
+        .rename_linked_device(&pair.slot, "Laptop")
         .await
         .unwrap();
-    edit_own_entry(&mut laptop, &group, &["a", "b"]).await;
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    edit_own_entry(&mut laptop, &pair.group, &["a", "b"]).await;
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     assert_eq!(
-        label_of(&mut phone, &laptop_slot),
+        label_of(&mut phone, &pair.slot),
         "",
         "the phone's rename lost"
     );
-    let sent = published_count(&relay);
-    phone.rename_linked_device(&laptop_slot, "").await.unwrap();
-    assert_eq!(published_count(&relay), sent);
+    let sent = published_count(&pair.relay);
+    phone.rename_linked_device(&pair.slot, "").await.unwrap();
+    assert_eq!(published_count(&pair.relay), sent);
     assert!(renames(&phone).is_empty());
 
-    settle_renames(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    settle_renames(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(label_of(device, &laptop_slot), "");
+        assert_eq!(label_of(device, &pair.slot), "");
     }
 }
 
@@ -827,45 +861,47 @@ async fn saving_the_shown_label_after_a_lost_rename_keeps_it() {
 /// the fork, before any upkeep, still makes its lost rename again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_rename_is_made_again_after_a_restart() {
-    let (
-        Devices {
-            _dirs,
-            relay,
-            mut phone,
-            mut laptop,
-            ..
-        },
-        group,
-    ) = linked_devices().await;
-    let laptop_slot = own_slot(&laptop);
-    let start = published_count(&relay);
-    let mut cursors = (start, start);
+    let (mut pair, mut phone, mut laptop) = rename_pair().await;
 
     phone
-        .rename_linked_device(&laptop_slot, "Laptop")
+        .rename_linked_device(&pair.slot, "Laptop")
         .await
         .unwrap();
     phone
-        .update_linked_device_settings(&laptop_slot, None, Some(false), Some(true))
+        .update_linked_device_settings(&pair.slot, None, Some(false), Some(true))
         .await
         .unwrap();
-    edit_own_entry(&mut laptop, &group, &["a", "b", "c"]).await;
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    edit_own_entry(&mut laptop, &pair.group, &["a", "b", "c"]).await;
+    exchange(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     assert_eq!(
-        label_of(&mut phone, &laptop_slot),
+        label_of(&mut phone, &pair.slot),
         "",
         "the phone's rename lost"
     );
     drop((phone, laptop));
-    let phone_app = device_group_app_at(&_dirs[0], relay.clone());
-    let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
+    let phone_app = device_group_app_at(&pair._dirs[0], pair.relay.clone());
+    let laptop_app = device_group_app_at(&pair._dirs[1], pair.relay.clone());
     let mut phone = phone_app.client("alice").await.unwrap();
     let mut laptop = laptop_app.client("alice").await.unwrap();
 
-    settle_renames(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    settle_renames(
+        &mut phone,
+        &mut laptop,
+        &pair.relay,
+        &pair.group,
+        &mut pair.cursors,
+    )
+    .await;
     for device in [&mut phone, &mut laptop] {
-        assert_eq!(label_of(device, &laptop_slot), "Laptop");
-        let slot = <[u8; 32]>::try_from(hex::decode(&laptop_slot).unwrap()).unwrap();
+        assert_eq!(label_of(device, &pair.slot), "Laptop");
+        let slot = <[u8; 32]>::try_from(hex::decode(&pair.slot).unwrap()).unwrap();
         let settings = device.trusted_device_roster().unwrap().unwrap().1.devices[&slot].settings;
         assert!(!settings.bring_history);
         assert!(settings.keep_while_inactive);

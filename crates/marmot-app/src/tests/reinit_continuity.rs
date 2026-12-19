@@ -61,7 +61,7 @@ async fn send_distinct_second_text(
     id
 }
 
-fn synthetic_reinit_tombstone(
+pub(super) fn synthetic_reinit_tombstone(
     old_group: &Group,
     new_group_id: &GroupId,
     new_ciphersuite: u16,
@@ -2626,51 +2626,6 @@ mod pq_e2e {
         kp
     }
 
-    async fn deliver_from(
-        client: &mut AppClient,
-        relay: &ScriptedPushRelayClient,
-        cursor: &mut usize,
-    ) {
-        let events = relay.published_events.lock().unwrap().clone();
-        let account = client
-            .app
-            .account_home()
-            .account(&client.state.label)
-            .unwrap();
-        for event in &events[*cursor..] {
-            let plane = match event.kind {
-                1059 if event.tags.iter().any(|tag| {
-                    tag.first().is_some_and(|v| v == "p")
-                        && tag.get(1) == Some(&account.account_id_hex)
-                }) =>
-                {
-                    cgka_traits::TransportDeliveryPlane::AccountInbox
-                }
-                transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE => {
-                    cgka_traits::TransportDeliveryPlane::Group
-                }
-                _ => continue,
-            };
-            client
-                .ingest_received_delivery(cgka_traits::TransportDelivery {
-                    account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                    group_id_hint: None,
-                    message: event.to_transport_message().unwrap(),
-                    received_at: cgka_traits::Timestamp(unix_now_seconds()),
-                    source: cgka_traits::TransportDeliverySource {
-                        transport: cgka_traits::transport::TransportSource("nostr".into()),
-                        plane,
-                        endpoint: None,
-                        subscription_id: None,
-                        wire: None,
-                    },
-                })
-                .await
-                .unwrap();
-        }
-        *cursor = events.len();
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reinit_pq_e2e_commit_welcome_sibling_auto_accept_and_push_rotation() {
         const PQ_ID: u16 = 0x0020;
@@ -2744,7 +2699,7 @@ mod pq_e2e {
             .operation
             .unwrap();
         let g_old_hex = hex_of(&g_old);
-        deliver_from(&mut bob, &relay, &mut cursor_bob).await;
+        deliver_publications(&mut bob, &relay, &mut cursor_bob).await;
         bob.sync().await.unwrap();
         bob.accept_group_invite(&g_old).unwrap();
 
@@ -2782,10 +2737,10 @@ mod pq_e2e {
             .observe_drained_session_events(&invite_sib)
             .await
             .unwrap();
-        deliver_from(&mut sibling, &relay, &mut cursor_sib).await;
+        deliver_publications(&mut sibling, &relay, &mut cursor_sib).await;
         sibling.sync().await.unwrap();
         sibling.accept_group_invite(&g_old).unwrap();
-        deliver_from(&mut bob, &relay, &mut cursor_bob).await;
+        deliver_publications(&mut bob, &relay, &mut cursor_bob).await;
         bob.sync().await.unwrap();
 
         drop(alice);
@@ -2969,7 +2924,7 @@ mod pq_e2e {
         );
 
         let mut sibling2 = sibling_app.client("alice").await.unwrap();
-        deliver_from(&mut sibling2, &relay, &mut cursor_sib).await;
+        deliver_publications(&mut sibling2, &relay, &mut cursor_sib).await;
         sibling2.sync().await.unwrap();
         let sib_group = sibling_app.group("alice", &g_new_hex).unwrap().unwrap();
         assert!(

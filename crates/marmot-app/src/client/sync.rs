@@ -7800,23 +7800,6 @@ mod runtime_group_subscription_refresh_tests {
         }
     }
 
-    pub(super) fn projection_fault_connection(app: &MarmotApp) -> rusqlite::Connection {
-        let path = app.account_storage_path("alice");
-        let keys = app.account_home().load_signing_keys("alice").unwrap();
-        let key = app
-            .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
-            .unwrap();
-        storage_sqlite::expect_uncounted_writes_for_test(&path);
-        let connection = rusqlite::Connection::open(path).unwrap();
-        storage_sqlite::open_hardened_sqlcipher(
-            &connection,
-            &key,
-            storage_sqlite::SqlCipherHardening::cipher_only(),
-        )
-        .unwrap();
-        connection
-    }
-
     /// Forgetting one copy must remove only its retained native events: other
     /// groups in the same batch still replay, with the later Welcome last.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7842,7 +7825,7 @@ mod runtime_group_subscription_refresh_tests {
             .operation
             .expect("eligible fixture members");
         let kept_hex = hex::encode(kept.as_slice());
-        let connection = projection_fault_connection(&app);
+        let connection = crate::tests::fault_connection(&app);
         connection.execute_batch(&format!("CREATE TRIGGER fail_kept_removal BEFORE UPDATE OF self_membership ON account_groups
             WHEN NEW.group_id_hex = '{kept_hex}' AND NEW.self_membership = 'removed'
             BEGIN SELECT RAISE(FAIL, 'injected kept removal failure'); END;")).unwrap();
@@ -8046,7 +8029,7 @@ mod runtime_group_subscription_refresh_tests {
                     }],
                     ..Default::default()
                 };
-                let connection = projection_fault_connection(&app);
+                let connection = crate::tests::fault_connection(&app);
                 match fault {
                     "routes" => relay.fail_next_subscribe(),
                     "retention" => connection.execute_batch("CREATE TRIGGER fail_retry_tail BEFORE DELETE ON app_events WHEN OLD.message_id_hex = 'expired-before-tail' BEGIN SELECT RAISE(FAIL, 'injected retention tail failure'); END;").unwrap(),

@@ -1148,6 +1148,26 @@ impl TestHost {
         )
     }
 
+    fn with_goals(
+        account: &Account,
+        clock: &Clock,
+        relay: &Arc<ModelRelay>,
+        routes: &[&Route],
+        floor: u64,
+        tail: u64,
+    ) -> Arc<Self> {
+        let required = routes
+            .iter()
+            .map(|route| required(route, &[RELAY]))
+            .collect();
+        let host = Self::new(account, clock, required, &[relay]);
+        for route in routes {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, tail);
+        }
+        host
+    }
+
     /// A host over `client`'s account whose debt turns read its live tails.
     fn on_client(
         app: SqliteAppStorage,
@@ -2351,14 +2371,7 @@ async fn recovery_runner_retries_at_once_when_an_uncover_takes_back_its_proof() 
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(every([1; 32], floor, t0, 10 * 60))
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     relay.gate.hold_from(0);
@@ -2397,14 +2410,7 @@ async fn recovery_runner_saturates_a_unit_only_on_an_unprovable_second() {
     let route = group(1);
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let policy = RecoveryRunnerPolicy {
         quantum: Duration::from_millis(300),
         ..test_policy()
@@ -2499,14 +2505,7 @@ async fn recovery_runner_breaks_a_unit_after_six_answers_without_progress() {
     let route = group(1);
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     for answer in 1..=5 {
@@ -2546,14 +2545,7 @@ async fn recovery_runner_rearms_nothing_on_an_unknown_caps_read() {
     let route = group(1);
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let (mut runner, handle) = runner(&host, test_policy());
     let broken = RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress);
     let state = || {
@@ -2650,14 +2642,7 @@ async fn recovery_runner_reconnect_unblocks_fenced_unit_before_unreachable_retry
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .unreachable()
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // A brief outage settles one Unreachable attempt: per-unit 30s retry wait,
@@ -2785,14 +2770,7 @@ async fn recovery_runner_catches_up_a_cap_only_relay_by_count_proofs() {
         .with_events(events)
         .checking(&account)
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     let outcomes = run_until_idle(&mut runner, 10).await;
@@ -2958,14 +2936,7 @@ async fn recovery_runner_cools_a_relay_that_only_says_rate_limited() {
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .rate_limiting()
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], t0 - HOUR, t0);
     // The starting values: the waits double until one would outlast the
     // quantum, which then ends without an answer.
     let (mut runner, _handle) = runner(&host, RecoveryRunnerPolicy::default());
@@ -3007,14 +2978,7 @@ async fn step_against_rate_limits(
     if let Some(index) = hold_from {
         relay.gate.hold_from(index);
     }
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let (mut runner, _handle) = runner(&host, RecoveryRunnerPolicy::default());
     let summary = ran(runner.step().await);
     (account, relay, summary)
@@ -3058,14 +3022,7 @@ async fn recovery_runner_reads_a_pass_cut_during_a_rate_limit_as_preempted() {
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .rate_limiting_requests(0..1)
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], t0 - HOUR, t0);
     let policy = RecoveryRunnerPolicy::default();
     let (mut runner, _handle) = runner(&host, policy);
 
@@ -3097,21 +3054,12 @@ async fn recovery_runner_reads_a_pass_cut_during_a_rate_limit_as_preempted() {
     assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
 }
 
-#[tokio::test(start_paused = true)]
-async fn recovery_runner_retries_a_failed_reconnect_before_the_cooldown_ends() {
-    let account = account();
+fn cooling_relay(account: &Account) -> (Arc<ModelRelay>, Arc<TestHost>, RecoveryRunnerPolicy) {
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(account, &clock, &relay, &[&route], t0 - HOUR, t0);
     let mut policy = test_policy();
     policy.unit.cooldown_base_seconds = HOUR;
     for _ in 0..policy.unit.cooldown_after_unreachable {
@@ -3120,15 +3068,24 @@ async fn recovery_runner_retries_a_failed_reconnect_before_the_cooldown_ends() {
             .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, t0)
             .unwrap();
     }
-    let cooling = || {
-        account
-            .app
-            .recovery_relay_health(RELAY)
-            .unwrap()
-            .unwrap()
-            .cooldown
-            .is_some()
-    };
+    (relay, host, policy)
+}
+
+fn relay_cooling(account: &Account) -> bool {
+    account
+        .app
+        .recovery_relay_health(RELAY)
+        .unwrap()
+        .unwrap()
+        .cooldown
+        .is_some()
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_retries_a_failed_reconnect_before_the_cooldown_ends() {
+    let account = account();
+    let (relay, host, policy) = cooling_relay(&account);
+    let cooling = || relay_cooling(&account);
     assert!(cooling());
     let (runner, handle) = runner(&host, policy);
     let task = runner.spawn();
@@ -3151,35 +3108,8 @@ async fn recovery_runner_retries_a_failed_reconnect_before_the_cooldown_ends() {
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_hears_the_pools_reconnects() {
     let account = account();
-    let clock = Clock::new();
-    let t0 = clock.now();
-    let route = group(1);
-    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
-    let mut policy = test_policy();
-    policy.unit.cooldown_base_seconds = HOUR;
-    for _ in 0..policy.unit.cooldown_after_unreachable {
-        account
-            .app
-            .settle_recovery_unit(&route, RELAY, Outcome::Unreachable, &policy.unit, t0)
-            .unwrap();
-    }
-    let cooling = || {
-        account
-            .app
-            .recovery_relay_health(RELAY)
-            .unwrap()
-            .unwrap()
-            .cooldown
-            .is_some()
-    };
+    let (relay, host, policy) = cooling_relay(&account);
+    let cooling = || relay_cooling(&account);
     // The pool publishes the relay's URL as it parsed it, with a slash.
     let published = format!("{RELAY}/");
     // A connection made before the runner first looks ends nothing.
@@ -3363,14 +3293,7 @@ async fn recovery_runner_bounds_caps_reads_by_the_pass_and_shutdown() {
     let t0 = clock.now();
     let route = group(1);
     let relay = ModelRelay::new(RELAY, caps(500, true)).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], t0 - HOUR, t0);
     *host.caps_latency.lock().unwrap() = Duration::from_secs(HOUR);
     let credits = recovery_credits::private_recovery_credit_pool_for_test();
     let budget = Duration::from_secs(5);
@@ -3465,14 +3388,7 @@ async fn recovery_runner_leaves_a_slice_owed_while_its_events_route_nowhere() {
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(events.clone())
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     // The account was just given the relay: its installed subscriptions do
     // not route the group there yet.
     host.unrouted
@@ -3517,14 +3433,7 @@ async fn recovery_runner_charges_what_a_dropped_request_already_read() {
         .reading_before_reply(READ)
         .build();
     relay.gate.hold_from(0);
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], t0 - HOUR, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     assert_eq!(ran(runner.step().await).outcome, Outcome::Unanswered);
@@ -3554,14 +3463,7 @@ async fn recovery_runner_charges_the_reply_a_cut_request_was_reading() {
         .interruptible(READ)
         .build();
     relay.gate.hold_from(0);
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], t0 - HOUR, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     let started = Instant::now();
@@ -3597,14 +3499,7 @@ async fn recovery_runner_charges_the_reply_a_stopped_request_was_reading() {
         .interruptible(READ)
         .build();
     relay.gate.hold_from(0);
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], t0 - HOUR, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     let stop = async {
@@ -3645,14 +3540,7 @@ async fn recovery_runner_reads_a_cut_retry_after_a_rate_limit_as_rate_limited() 
         .interruptible(READ)
         .build();
     relay.gate.hold_from(1);
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, t0);
     let (mut runner, _handle) = runner(&host, RecoveryRunnerPolicy::default());
 
     assert_eq!(ran(runner.step().await).outcome, Outcome::RateLimited);
@@ -3679,14 +3567,7 @@ async fn recovery_runner_task_wakes_on_a_bump_and_at_its_retry_time() {
     let route = group(1);
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, floor);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, floor);
     let (runner, handle) = runner(&host, test_policy());
     let task = runner.spawn();
 
@@ -3725,14 +3606,7 @@ async fn recovery_runner_task_wakes_on_its_accounts_sender_and_answers_passes() 
     let route = group(1);
     let floor = t0 - HOUR;
     let relay = stalling_relay([1; 32], floor).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, floor);
-    host.tails.stand(&route, RELAY, floor);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], floor, floor);
     let wake = tokio::sync::watch::channel(0).0;
     let (runner, handle) = RecoveryRunner::waking_on(
         host.clone(),
@@ -4699,6 +4573,31 @@ async fn recovery_runner_never_fences_an_idle_connected_account_for_its_own_tail
     );
 }
 
+fn slow_relay_pair(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    t0: u64,
+) -> (Arc<TestHost>, Arc<ModelRelay>, RecoveryRunnerPolicy) {
+    let floor = t0 - HOUR;
+    let events = every([1; 32], floor, t0, 60);
+    let a = slow_relay(RELAY, events.clone()).build();
+    let b = slow_relay(OTHER_RELAY, events).build();
+    account.goal(route, floor);
+    let host = TestHost::new(
+        account,
+        clock,
+        vec![required(route, &[RELAY, OTHER_RELAY])],
+        &[&a, &b],
+    );
+    host.tails.stand(route, RELAY, t0);
+    host.tails.stand(route, OTHER_RELAY, t0);
+    // Five staged events fill one relay's share of the group.
+    let mut policy = five_minute_slices();
+    policy.staging.group_events = 5;
+    (host, b, policy)
+}
+
 // A paused clock, as above.
 #[tokio::test(start_paused = true)]
 async fn recovery_runner_holds_a_full_relay_back_until_the_laggard_advances_or_leaves() {
@@ -4706,22 +4605,7 @@ async fn recovery_runner_holds_a_full_relay_back_until_the_laggard_advances_or_l
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let floor = t0 - HOUR;
-    let events = every([1; 32], floor, t0, 60);
-    let a = slow_relay(RELAY, events.clone()).build();
-    let b = slow_relay(OTHER_RELAY, events).build();
-    account.goal(&route, floor);
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY, OTHER_RELAY])],
-        &[&a, &b],
-    );
-    host.tails.stand(&route, RELAY, t0);
-    host.tails.stand(&route, OTHER_RELAY, t0);
-    // Five staged events fill one relay's share of the group.
-    let mut policy = five_minute_slices();
-    policy.staging.group_events = 5;
+    let (host, b, policy) = slow_relay_pair(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, policy);
     let routes = [route.clone()];
     let only = |relay: &str, held: bool| {
@@ -4781,21 +4665,7 @@ async fn recovery_runner_stops_waiting_on_a_laggard_without_progress_refused_or_
         let clock = Clock::new();
         let t0 = clock.now();
         let route = group(1);
-        let floor = t0 - HOUR;
-        let events = every([1; 32], floor, t0, 60);
-        let a = slow_relay(RELAY, events.clone()).build();
-        let b = slow_relay(OTHER_RELAY, events).build();
-        account.goal(&route, floor);
-        let host = TestHost::new(
-            &account,
-            &clock,
-            vec![required(&route, &[RELAY, OTHER_RELAY])],
-            &[&a, &b],
-        );
-        host.tails.stand(&route, RELAY, t0);
-        host.tails.stand(&route, OTHER_RELAY, t0);
-        let mut policy = five_minute_slices();
-        policy.staging.group_events = 5;
+        let (host, _b, policy) = slow_relay_pair(&account, &clock, &route, t0);
         let (mut runner, _handle) = runner(&host, policy);
 
         // A goes first, stages past B and waits on it.
@@ -4826,7 +4696,7 @@ async fn recovery_runner_stops_waiting_on_a_laggard_without_progress_refused_or_
             assert!(account.unit(&route, OTHER_RELAY).probe);
             assert_eq!(
                 account.debt(&route, OTHER_RELAY, t0 - 1)[0].since_seconds,
-                floor
+                t0 - HOUR
             );
             assert_eq!(
                 blocked(host.survey(policy).await).get(RELAY),
@@ -5367,6 +5237,30 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
     assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
 }
 
+fn retained_route(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    t0: u64,
+) -> (Arc<TestHost>, Arc<ModelRelay>, u64) {
+    let floor = t0 - HOUR;
+    let ceiling = t0 - HOUR / 2;
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(every([1; 32], floor, t0, 60))
+        .build();
+    let host = TestHost::new(
+        account,
+        clock,
+        vec![RunnerRoute {
+            goal_until: Some(ceiling),
+            ..required(route, &[RELAY])
+        }],
+        &[&relay],
+    );
+    account.goal(route, floor);
+    (host, relay, ceiling)
+}
+
 /// A retained prior route owes history only through its goal's end: the sweep
 /// stops there, and once that is covered the route owes nothing more, though
 /// no live tail stands after it.
@@ -5376,21 +5270,7 @@ async fn recovery_runner_owes_a_retained_route_nothing_past_its_goal() {
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let floor = t0 - HOUR;
-    let ceiling = t0 - HOUR / 2;
-    let relay = ModelRelay::new(RELAY, caps(500, false))
-        .with_events(every([1; 32], floor, t0, 60))
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![RunnerRoute {
-            goal_until: Some(ceiling),
-            ..required(&route, &[RELAY])
-        }],
-        &[&relay],
-    );
-    account.goal(&route, floor);
+    let (host, relay, ceiling) = retained_route(&account, &clock, &route, t0);
     account.rechecked(&route, RELAY, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
@@ -5565,21 +5445,7 @@ async fn recovery_runner_repair_judges_a_retained_route_through_its_goal() {
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let floor = t0 - HOUR;
-    let ceiling = t0 - HOUR / 2;
-    let relay = ModelRelay::new(RELAY, caps(500, false))
-        .with_events(every([1; 32], floor, t0, 60))
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![RunnerRoute {
-            goal_until: Some(ceiling),
-            ..required(&route, &[RELAY])
-        }],
-        &[&relay],
-    );
-    account.goal(&route, floor);
+    let (host, _relay, ceiling) = retained_route(&account, &clock, &route, t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
     let end = runner
@@ -5602,14 +5468,7 @@ async fn recovery_runner_caps_idle_sleep_at_fifteen_minutes_across_clock_jump() 
     // Sweep-only relay (no NIP-77 re-check schedule) so `next_due` becomes
     // `None` once the overdue probe finishes and covers its debt.
     let relay = ModelRelay::new(RELAY, caps(500, false)).build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&route], t0 - HOUR, t0);
 
     // Park the unit under a 4-hour timed probe so `next_due` is far ahead.
     let mut policy = test_policy();
@@ -5656,6 +5515,19 @@ async fn recovery_runner_caps_idle_sleep_at_fifteen_minutes_across_clock_jump() 
     task.await.unwrap();
 }
 
+fn unreachable_relay(
+    account: &Account,
+    clock: &Clock,
+    route: &Route,
+    t0: u64,
+) -> (Arc<ModelRelay>, Arc<TestHost>) {
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .unreachable()
+        .build();
+    let host = TestHost::with_goals(account, clock, &relay, &[route], t0 - HOUR, t0);
+    (relay, host)
+}
+
 /// Rapid 5-second SDK reconnect flaps must not wipe a relay's durable
 /// `unreachable_streak` or exponential cooldown before a recovery attempt
 /// actually answers: the first reconnect during a cooldown spell gets one
@@ -5667,17 +5539,7 @@ async fn recovery_runner_flapping_reconnects_do_not_reset_cooldown_backoff() {
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Attempts 1..=3 fail despite 5s reconnect flaps; streak climbs to 3 and
@@ -5773,17 +5635,7 @@ async fn recovery_runner_unanswered_reconnect_probe_is_spent_and_does_not_spin()
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Enter cooldown via three unreachable attempts.
@@ -6564,17 +6416,7 @@ async fn recovery_runner_connectivity_restored_refreshes_reconnect_probe_allowan
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Three unreachable attempts enter durable cooldown.
@@ -6659,20 +6501,7 @@ async fn recovery_runner_batch_rate_limited_closed_settles_without_immediate_fal
         .rate_limiting()
         .with_group_batching()
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![
-            required(&g1, &[RELAY]),
-            required(&g2, &[RELAY]),
-            required(&g3, &[RELAY]),
-        ],
-        &[&relay],
-    );
-    for route in [&g1, &g2, &g3] {
-        account.goal(route, floor);
-        host.tails.stand(route, RELAY, t0);
-    }
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&g1, &g2, &g3], floor, t0);
 
     let (mut runner, _handle) = runner(&host, test_policy());
     let open = runner.open_attempts();
@@ -6707,20 +6536,7 @@ async fn recovery_runner_batch_unreachable_increments_streak_once_and_refunds_pe
         .unreachable()
         .with_group_batching()
         .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![
-            required(&g1, &[RELAY]),
-            required(&g2, &[RELAY]),
-            required(&g3, &[RELAY]),
-        ],
-        &[&relay],
-    );
-    for route in [&g1, &g2, &g3] {
-        account.goal(route, floor);
-        host.tails.stand(route, RELAY, t0);
-    }
+    let host = TestHost::with_goals(&account, &clock, &relay, &[&g1, &g2, &g3], floor, t0);
 
     let (mut runner, _handle) = runner(&host, test_policy());
     let open = runner.open_attempts();
@@ -6774,20 +6590,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
             .with_events(vec![ev1, ev2])
             .with_group_batching()
             .build();
-        let host = TestHost::new(
-            &account,
-            &clock,
-            vec![
-                required(&g1, &[RELAY]),
-                required(&g2, &[RELAY]),
-                required(&g3, &[RELAY]),
-            ],
-            &[&relay],
-        );
-        for route in [&g1, &g2, &g3] {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
+        let host = TestHost::with_goals(&account, &clock, &relay, &[&g1, &g2, &g3], floor, t0);
         let faults = account.fault_connection();
         faults
             .execute_batch(&format!(
@@ -6934,17 +6737,7 @@ async fn recovery_runner_connectivity_restored_preserves_armed_reconnect_probe()
     let clock = Clock::new();
     let t0 = clock.now();
     let route = group(1);
-    let relay = ModelRelay::new(RELAY, caps(500, true))
-        .unreachable()
-        .build();
-    let host = TestHost::new(
-        &account,
-        &clock,
-        vec![required(&route, &[RELAY])],
-        &[&relay],
-    );
-    account.goal(&route, t0 - HOUR);
-    host.tails.stand(&route, RELAY, t0);
+    let (relay, host) = unreachable_relay(&account, &clock, &route, t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
     // Enter durable cooldown.
@@ -7944,19 +7737,14 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
             .with_events(vec![peer_event])
             .with_group_batching()
             .build();
-        let host = TestHost::new(
+        let host = TestHost::with_goals(
             &account,
             &clock,
-            vec![
-                required(&healthy_primary, &[RELAY]),
-                required(&noisy_peer, &[RELAY]),
-            ],
-            &[&relay],
+            &relay,
+            &[&healthy_primary, &noisy_peer],
+            floor,
+            t0,
         );
-        for route in [&healthy_primary, &noisy_peer] {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
 
         let mut policy = test_policy();
         policy.unit.max_route_event_bytes_per_hour = peer_event_bytes;
@@ -8029,19 +7817,14 @@ async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
             .with_events(vec![peer_ev1, peer_ev2])
             .with_group_batching()
             .build();
-        let host = TestHost::new(
+        let host = TestHost::with_goals(
             &account,
             &clock,
-            vec![
-                required(&healthy_primary, &[RELAY]),
-                required(&noisy_peer, &[RELAY]),
-            ],
-            &[&relay],
+            &relay,
+            &[&healthy_primary, &noisy_peer],
+            floor,
+            t0,
         );
-        for route in [&healthy_primary, &noisy_peer] {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
 
         let mut policy = test_policy();
         policy.unit.max_route_event_bytes_per_hour = total_peer_bytes;

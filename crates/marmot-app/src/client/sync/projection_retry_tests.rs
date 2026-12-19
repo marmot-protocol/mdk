@@ -1,6 +1,6 @@
 //! Failure injection for resumable native projection and ordered subscribers.
 use super::*;
-use crate::tests::ScriptedPushRelayClient;
+use crate::tests::{ScriptedPushRelayClient, fault_connection};
 use crate::{AccountHome, MarmotApp};
 use cgka_traits::app_event::{GROUP_SYSTEM_TYPE_GROUP_RENAMED, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM};
 use cgka_traits::engine::{GroupEvent, GroupStateChange, GroupStateInvalidationReason};
@@ -30,6 +30,64 @@ fn timeline(app: &MarmotApp, group: &GroupId) -> crate::TimelinePage {
     .unwrap()
 }
 
+fn retry_group(
+    name: &str,
+) -> impl Future<
+    Output = (
+        tempfile::TempDir,
+        marmot_account::AccountSummary,
+        MarmotApp,
+        AppClient,
+        GroupId,
+    ),
+> {
+    crate::client::boxed(move || async move {
+        let dir = tempfile::tempdir().unwrap();
+        let account = AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let app =
+            MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group(name, &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        (dir, account, app, client, group)
+    })
+}
+
+fn group_with_pending_route<'a>(
+    client: &'a mut AppClient,
+    name: &'a str,
+    telemetry: &'a PerformanceRecorder,
+) -> impl Future<Output = GroupId> + 'a {
+    crate::client::boxed(move || async move {
+        let group = client
+            .create_group_with_options_and_telemetry(name, &[], Default::default(), telemetry)
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members")
+            .group_id;
+        client
+            .create_group_with_options_and_telemetry(
+                "pending route",
+                &[],
+                Default::default(),
+                telemetry,
+            )
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        group
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_copy_retry_preserves_a_new_pending_send() {
     let dir = tempfile::tempdir().unwrap();
@@ -46,8 +104,7 @@ async fn restored_copy_retry_preserves_a_new_pending_send() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_activity BEFORE INSERT ON app_events WHEN NEW.kind = 1210 BEGIN SELECT RAISE(FAIL, 'injected activity'); END;").unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![
@@ -115,22 +172,8 @@ async fn checkpoint_retry_returns_older_activity_before_retained_withdrawal() {
 }
 
 async fn assert_repaired_activity_precedes_withdrawal(checkpoint_retry: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("retry", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let (_dir, account, app, mut client, group) = retry_group("retry").await;
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_activity BEFORE INSERT ON app_events WHEN NEW.kind = 1210 BEGIN SELECT RAISE(FAIL, 'injected activity'); END;").unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![rename(&group, &account.account_id_hex, 0x76)],
@@ -221,22 +264,8 @@ async fn assert_repaired_activity_precedes_withdrawal(checkpoint_retry: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quiet_public_clients_return_repaired_activity_once() {
     for next_event in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let account = AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app =
-            MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("retry", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let connection =
-            super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+        let (_dir, account, app, mut client, group) = retry_group("retry").await;
+        let connection = fault_connection(&app);
         connection.execute_batch(&format!("CREATE TRIGGER fail_activity BEFORE INSERT ON app_events WHEN NEW.kind = 1210 AND NEW.origin_commit_id = '{}' BEGIN SELECT RAISE(FAIL, 'injected activity'); END;", "77".repeat(32))).unwrap();
         let effects = marmot_session::AccountDeviceEffects {
             events: vec![
@@ -303,24 +332,7 @@ async fn cancelled_drain_checkpoint_retains_progress_and_notifications() {
     let mut client = app.client("alice").await.unwrap();
     client.prepare_transport().await.unwrap();
     let telemetry = PerformanceRecorder::default();
-    let group = client
-        .create_group_with_options_and_telemetry("retry", &[], Default::default(), &telemetry)
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members")
-        .group_id;
-    client
-        .create_group_with_options_and_telemetry(
-            "pending route",
-            &[],
-            Default::default(),
-            &telemetry,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let group = group_with_pending_route(&mut client, "retry", &telemetry).await;
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![
             GroupEvent::LocalGroupCopyTerminated {
@@ -353,8 +365,7 @@ async fn cancelled_drain_checkpoint_retains_progress_and_notifications() {
             .iter()
             .all(|event| event.completed)
     );
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER reject_repeated_cleanup BEFORE UPDATE OF self_membership ON account_groups WHEN NEW.self_membership = 'removed' BEGIN SELECT RAISE(FAIL, 'cleanup repeated'); END;").unwrap();
     let summary = client
         .observe_drained_session_events(&Default::default())
@@ -396,29 +407,7 @@ async fn cancelled_commit_keeps_output() {
         let mut client = app.client("alice").await.unwrap();
         client.prepare_transport().await.unwrap();
         let telemetry = PerformanceRecorder::default();
-        let group = client
-            .create_group_with_options_and_telemetry(
-                "before rename",
-                &[],
-                Default::default(),
-                &telemetry,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-            .group_id;
-        client
-            .create_group_with_options_and_telemetry(
-                "pending route",
-                &[],
-                Default::default(),
-                &telemetry,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
+        let group = group_with_pending_route(&mut client, "before rename", &telemetry).await;
         client.take_pending_applied_sync_summary();
         client.take_pending_projection_updates();
         let mut effects = client
@@ -531,22 +520,8 @@ async fn cancelled_commit_keeps_output() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_sync_failure_transfers_the_committed_prefix_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("retry", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let (_dir, account, app, mut client, group) = retry_group("retry").await;
+    let connection = fault_connection(&app);
     connection.execute_batch(&format!("CREATE TRIGGER fail_activity BEFORE INSERT ON app_events WHEN NEW.kind = 1210 AND NEW.origin_commit_id = '{}' BEGIN SELECT RAISE(FAIL, 'injected activity'); END;", "77".repeat(32))).unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![
@@ -602,8 +577,7 @@ async fn committed_cleanup_retries_conversion_without_sweeping_new_sends() {
         .send(&group, b"purged before restoration")
         .await
         .unwrap();
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_cleanup_conversion BEFORE INSERT ON chat_list_rows WHEN EXISTS (SELECT 1 FROM app_events WHERE direction = 'sent' AND invalidated = 1) BEGIN SELECT RAISE(FAIL, 'injected cleanup conversion'); END;").unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![
@@ -674,26 +648,8 @@ async fn cancelling_public_waits_keeps_repaired_notifications() {
         let mut client = app.client("alice").await.unwrap();
         client.prepare_transport().await.unwrap();
         let telemetry = PerformanceRecorder::default();
-        let group = client
-            .create_group_with_options_and_telemetry("retry", &[], Default::default(), &telemetry)
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members")
-            .group_id;
-        client
-            .create_group_with_options_and_telemetry(
-                "pending route",
-                &[],
-                Default::default(),
-                &telemetry,
-            )
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let connection =
-            super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+        let group = group_with_pending_route(&mut client, "retry", &telemetry).await;
+        let connection = fault_connection(&app);
         connection.execute_batch("CREATE TRIGGER fail_activity BEFORE INSERT ON app_events WHEN NEW.kind = 1210 BEGIN SELECT RAISE(FAIL, 'injected activity'); END;").unwrap();
         let mut events = vec![];
         if next_event {
@@ -763,20 +719,7 @@ async fn cancelling_public_waits_keeps_repaired_notifications() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_message_projection_does_not_duplicate_its_deferred_summary() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("retry", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_dir, account, app, mut client, group) = retry_group("retry").await;
     let payload = cgka_traits::app_event::MarmotAppEvent::new(
         account.account_id_hex.clone(),
         unix_now_seconds(),
@@ -800,8 +743,7 @@ async fn failed_message_projection_does_not_duplicate_its_deferred_summary() {
         }],
         ..Default::default()
     };
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_message BEFORE INSERT ON app_events WHEN NEW.kind = 9 BEGIN SELECT RAISE(FAIL, 'injected message projection'); END;").unwrap();
     let mut failed = SyncSummary::default();
     assert!(
@@ -875,8 +817,7 @@ async fn second_local_delete_discards_retry_that_crossed_the_old_frontier() {
             }],
             ..Default::default()
         };
-        let connection =
-            super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+        let connection = fault_connection(&app);
         connection.execute_batch("CREATE TRIGGER fail_new_chat BEFORE INSERT ON app_events WHEN NEW.kind = 9 BEGIN SELECT RAISE(FAIL, 'injected new chat'); END;").unwrap();
         let failed = if drained {
             client
@@ -980,8 +921,7 @@ async fn identical_fork_activity_adopts_canonical_origin_atomically() {
             })
             .unwrap();
     }
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_revival BEFORE UPDATE OF invalidated ON app_events WHEN OLD.invalidated = 1 AND NEW.invalidated = 0 BEGIN SELECT RAISE(FAIL, 'injected revival'); END;").unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![winner],
@@ -1083,8 +1023,7 @@ async fn eventless_failed_messages_retry_committed_conversion_and_prefix_once() 
         });
     }
     let second = failed_app_messages[1].app_event_id.clone();
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch(&format!("CREATE TRIGGER fail_metadata_conversion BEFORE INSERT ON chat_list_rows WHEN EXISTS (SELECT 1 FROM app_events WHERE message_id_hex = '{second}' AND invalidated = 1) BEGIN SELECT RAISE(FAIL, 'injected metadata conversion'); END;")).unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         failed_app_messages,
@@ -1154,8 +1093,7 @@ async fn never_projected_terminal_group_does_not_stall_live_effects() {
     crate::tests::make_group_terminal(&client, &terminal, true);
     // Model terminal MLS apply completing before the first app projection.
     let terminal_hex = hex::encode(terminal.as_slice());
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection
         .execute(
             "DELETE FROM account_groups WHERE group_id_hex = ?1",
@@ -1252,8 +1190,7 @@ async fn accepted_own_group_command_retains_failed_activity_without_republishing
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_own_activity BEFORE INSERT ON app_events WHEN NEW.kind = 1210 BEGIN SELECT RAISE(FAIL, 'injected own activity'); END;").unwrap();
     let result = client
         .update_group_profile(&group, Some("retained own rename"), None)
@@ -1298,8 +1235,7 @@ async fn accepted_own_activity_survives_later_local_refresh_failure() {
         .expect("eligible fixture members");
     client.take_pending_projection_updates();
     client.take_pending_applied_sync_summary();
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_own_refresh BEFORE INSERT ON account_groups WHEN NEW.profile_name = 'committed rename' BEGIN SELECT RAISE(FAIL, 'injected local refresh'); END;").unwrap();
     assert!(
         client
@@ -1371,8 +1307,7 @@ async fn accepted_source_finalization_rolls_back_when_revival_conversion_fails()
         .await
         .unwrap();
     assert_eq!(effects.published_app_messages.len(), 1);
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_source_revival BEFORE INSERT ON chat_list_rows WHEN EXISTS (SELECT 1 FROM app_events WHERE invalidated = 0 AND source_message_id_hex IS NOT NULL) BEGIN SELECT RAISE(FAIL, 'injected source revival'); END;").unwrap();
     assert!(
         client
@@ -1615,8 +1550,7 @@ async fn resumed_publication_wakes_after_revival_and_checkpoint() {
                     .unwrap();
             }
             let before = relay.published_event_ids().len();
-            let connection =
-                super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+            let connection = fault_connection(&app);
             match fault {
                 "terminal" => crate::tests::make_group_terminal(&client, &group, false),
                 "acknowledgement" => client.fail_next_published_app_message_acknowledgement = true,
@@ -1734,18 +1668,19 @@ async fn resumed_publication_wakes_after_revival_and_checkpoint() {
     }
 }
 
-/// mdk#2318: a hydration-quarantined group's events must not hold the account's
-/// retained projection queue. Covers both entries that used to retain them
-/// (a locally deleted group, and a healthy send before the first drain),
-/// repeated retries, a restart, and recovery that keeps the delete intact.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quarantined_group_events_do_not_retain_account_projection() {
+struct QuarantinedGroups {
+    dir: tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    app: MarmotApp,
+    broken: GroupId,
+    healthy: GroupId,
+    storage: storage_sqlite::SqliteAccountStorage,
+}
+
+fn quarantined_groups(locally_deleted: bool) -> impl Future<Output = QuarantinedGroups> {
     use cgka_traits::storage::MessageStorage;
 
-    for (locally_deleted, outgoing_first) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
-        let case = format!("locally_deleted={locally_deleted} outgoing_first={outgoing_first}");
+    crate::client::boxed(move || async move {
         let dir = tempfile::tempdir().unwrap();
         AccountHome::open(dir.path())
             .create_account("alice")
@@ -1780,6 +1715,72 @@ async fn quarantined_group_events_do_not_retain_account_projection() {
         storage
             .create_group_snapshot(&broken, "openmls-apply-incident-b")
             .unwrap();
+        QuarantinedGroups {
+            dir,
+            relay,
+            app,
+            broken,
+            healthy,
+            storage,
+        }
+    })
+}
+
+fn assert_receives_not_held<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+    healthy: &'a GroupId,
+    broken: &'a GroupId,
+    locally_deleted: bool,
+    case: &'a str,
+) -> impl Future<Output = ()> + 'a {
+    crate::client::boxed(move || async move {
+        // With nothing retained, the next event waits on transport for a
+        // delivery instead of failing on the quarantined group.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), client.next_event())
+                .await
+                .is_err(),
+            "{case}: next_event must reach the transport read"
+        );
+        let before = relay.published_event_ids().len();
+        client.send(healthy, b"healthy outgoing").await.unwrap();
+        assert!(relay.published_event_ids().len() > before, "{case}");
+        assert!(!client.has_pending_effect_projections(), "{case}");
+        assert_eq!(client.quarantined_groups().len(), 1, "{case}");
+        assert_eq!(
+            client.state_group_record(broken).is_none(),
+            locally_deleted,
+            "{case}"
+        );
+        assert_eq!(
+            client.has_local_group_deletion_frontier(broken).unwrap(),
+            locally_deleted,
+            "{case}"
+        );
+    })
+}
+
+/// mdk#2318: a hydration-quarantined group's events must not hold the account's
+/// retained projection queue. Covers both entries that used to retain them
+/// (a locally deleted group, and a healthy send before the first drain),
+/// repeated retries, a restart, and recovery that keeps the delete intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quarantined_group_events_do_not_retain_account_projection() {
+    use cgka_traits::storage::MessageStorage;
+
+    for (locally_deleted, outgoing_first) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let case = format!("locally_deleted={locally_deleted} outgoing_first={outgoing_first}");
+        let QuarantinedGroups {
+            dir: _dir,
+            relay,
+            app,
+            broken,
+            healthy,
+            storage,
+        } = quarantined_groups(locally_deleted).await;
 
         // Open twice: the second open is a restart that re-quarantines.
         for _restart in 0..2 {
@@ -1815,29 +1816,15 @@ async fn quarantined_group_events_do_not_retain_account_projection() {
                     .unwrap();
                 assert!(!client.has_pending_effect_projections(), "{case}");
             }
-            // With nothing retained, the next event waits on transport for a
-            // delivery instead of failing on the quarantined group.
-            assert!(
-                tokio::time::timeout(Duration::from_millis(200), client.next_event())
-                    .await
-                    .is_err(),
-                "{case}: next_event must reach the transport read"
-            );
-            let before = relay.published_event_ids().len();
-            client.send(&healthy, b"healthy outgoing").await.unwrap();
-            assert!(relay.published_event_ids().len() > before, "{case}");
-            assert!(!client.has_pending_effect_projections(), "{case}");
-            assert_eq!(client.quarantined_groups().len(), 1, "{case}");
-            assert_eq!(
-                client.state_group_record(&broken).is_none(),
+            assert_receives_not_held(
+                &mut client,
+                &relay,
+                &healthy,
+                &broken,
                 locally_deleted,
-                "{case}"
-            );
-            assert_eq!(
-                client.has_local_group_deletion_frontier(&broken).unwrap(),
-                locally_deleted,
-                "{case}"
-            );
+                &case,
+            )
+            .await;
         }
 
         // Repair the fixture. Recovery reinstalls the hidden group's route
@@ -1879,41 +1866,16 @@ async fn quarantined_group_events_do_not_retain_account_projection() {
 /// the account queue, where it would hold every conversation's receives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_quarantined_group_read_defers_instead_of_holding_receives() {
-    use cgka_traits::storage::MessageStorage;
-
     for (locally_deleted, outgoing_first) in [(true, false), (false, true), (true, true)] {
         let case = format!("locally_deleted={locally_deleted} outgoing_first={outgoing_first}");
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(relay.clone());
-        let mut client = app.client("alice").await.unwrap();
-        let broken = client
-            .create_group("quarantined", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let healthy = client
-            .create_group("healthy", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        if locally_deleted {
-            assert!(client.delete_group_local(&broken).await.unwrap());
-        }
-        drop(client);
-        let storage = app.account_storage("alice").unwrap();
-        storage
-            .create_group_snapshot(&broken, "openmls-apply-incident-a")
-            .unwrap();
-        storage
-            .create_group_snapshot(&broken, "openmls-apply-incident-b")
-            .unwrap();
+        let QuarantinedGroups {
+            dir: _dir,
+            relay,
+            app,
+            broken,
+            healthy,
+            storage: _storage,
+        } = quarantined_groups(locally_deleted).await;
 
         let mut client = app.client("alice").await.unwrap();
         client.strict_quarantined_group_reads = true;
@@ -1936,27 +1898,15 @@ async fn strict_quarantined_group_read_defers_instead_of_holding_receives() {
                 "{case}: a deferred event still reaches subscribers"
             );
         }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), client.next_event())
-                .await
-                .is_err(),
-            "{case}: next_event must reach the transport read"
-        );
-        let before = relay.published_event_ids().len();
-        client.send(&healthy, b"healthy outgoing").await.unwrap();
-        assert!(relay.published_event_ids().len() > before, "{case}");
-        assert!(!client.has_pending_effect_projections(), "{case}");
-        assert_eq!(client.quarantined_groups().len(), 1, "{case}");
-        assert_eq!(
-            client.state_group_record(&broken).is_none(),
+        assert_receives_not_held(
+            &mut client,
+            &relay,
+            &healthy,
+            &broken,
             locally_deleted,
-            "{case}"
-        );
-        assert_eq!(
-            client.has_local_group_deletion_frontier(&broken).unwrap(),
-            locally_deleted,
-            "{case}"
-        );
+            &case,
+        )
+        .await;
     }
 }
 
@@ -1965,22 +1915,8 @@ async fn strict_quarantined_group_read_defers_instead_of_holding_receives() {
 /// held-receive warning until the batch settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_projection_failure_stays_retained_and_counts_toward_stall_warning() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("retry", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let (_dir, account, app, mut client, group) = retry_group("retry").await;
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_activity BEFORE INSERT ON app_events WHEN NEW.kind = 1210 BEGIN SELECT RAISE(FAIL, 'injected activity'); END;").unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![rename(&group, &account.account_id_hex, 0x76)],
@@ -2101,20 +2037,7 @@ fn deferral_skips_only_unprojected_events_of_deferred_groups() {
 /// failing stays retained, holding receives, so it counts toward the warning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_drained_checkpoint_counts_toward_stall_warning() {
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("checkpoint", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_dir, account, _app, mut client, group) = retry_group("checkpoint").await;
     client.fail_drained_effect_checkpoints = true;
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![rename(&group, &account.account_id_hex, 0x78)],
@@ -2157,20 +2080,7 @@ async fn received_media_key_failure_rolls_back_source_and_replays_after_restart(
     };
     use cgka_traits::storage::MessageStorage;
 
-    let dir = tempfile::tempdir().unwrap();
-    let account = AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app =
-        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
-    let mut client = app.client("alice").await.unwrap();
-    let group = client
-        .create_group("media key retry", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let (_dir, account, app, mut client, group) = retry_group("media key retry").await;
     let group_hex = hex::encode(group.as_slice());
     let (epoch, source_secret) = client
         .runtime
@@ -2230,8 +2140,7 @@ async fn received_media_key_failure_rolls_back_source_and_replays_after_restart(
             &[0xcc; 32],
         )
         .unwrap();
-    let connection =
-        super::runtime_group_subscription_refresh_tests::projection_fault_connection(&app);
+    let connection = fault_connection(&app);
     connection.execute_batch("CREATE TRIGGER fail_media_secret BEFORE UPDATE OF secret ON encrypted_media_epoch_secrets BEGIN SELECT RAISE(FAIL, 'injected media secret cache'); END;").unwrap();
     let effects = marmot_session::AccountDeviceEffects {
         events: vec![received],

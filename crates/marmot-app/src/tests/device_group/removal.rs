@@ -85,26 +85,9 @@ pub(super) async fn chat_with_both(devices: &mut Devices) -> GroupId {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let mut laptop_cursor = published_count(&devices.relay);
+    let laptop_cursor = published_count(&devices.relay);
     let key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
-    let effects = devices
-        .phone
-        .runtime
-        .send(SendIntent::Invite {
-            group_id: chat.clone(),
-            key_packages: vec![key_package],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    devices
-        .phone
-        .observe_drained_session_events(&effects)
-        .await
-        .unwrap();
-    deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor).await;
-    devices.laptop.sync().await.unwrap();
-    devices.laptop.accept_group_invite(&chat).unwrap();
+    super::history_delivery::invite_laptop(devices, &chat, key_package, laptop_cursor).await;
     chat
 }
 
@@ -869,6 +852,47 @@ async fn a_client_kept_after_its_unlink_publishes_nothing() {
     assert_eq!(published_count(&relay), published);
 }
 
+fn reopen_after_unnoted_removal(
+    devices: Devices,
+    group: GroupId,
+) -> impl Future<
+    Output = (
+        [tempfile::TempDir; 2],
+        Arc<ScriptedPushRelayClient>,
+        MarmotApp,
+    ),
+> {
+    crate::client::boxed(move || async move {
+        let mut laptop_cursor = published_count(&devices.relay);
+        let Devices {
+            _dirs,
+            relay,
+            mut phone,
+            laptop_app,
+            mut laptop,
+            ..
+        } = devices;
+        laptop
+            .drive_device_pairing_at(crate::unix_now_seconds())
+            .await;
+        commit_removal_decided_elsewhere(&mut phone, &group, slot_of(&laptop)).await;
+        drop(phone);
+        // Its mark fails as it applies the removal, and the process ends: the
+        // engine holds the removal and nothing durable notes it.
+        laptop_app
+            .inner
+            .test_fail_unlink_mark
+            .store(true, Ordering::Relaxed);
+        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
+        assert!(laptop.runtime.group_record(&group).unwrap().removed);
+        assert!(!laptop_app.account_home().account("alice").unwrap().unlinked);
+        drop((laptop, laptop_app));
+
+        let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
+        (_dirs, relay, laptop_app)
+    })
+}
+
 /// The laptop's engine applies its removal but the app never notes it, as
 /// after a crash between the two (here, its mark fails as it is applied
 /// and the process ends). A caller then opens its client directly, without the runtime or
@@ -878,32 +902,7 @@ async fn a_client_kept_after_its_unlink_publishes_nothing() {
 async fn a_client_opened_after_an_unnoted_removal_is_stopped() {
     let (mut devices, group) = tagging_devices().await;
     let chat = chat_with_both(&mut devices).await;
-    let mut laptop_cursor = published_count(&devices.relay);
-    let Devices {
-        _dirs,
-        relay,
-        mut phone,
-        laptop_app,
-        mut laptop,
-        ..
-    } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
-    commit_removal_decided_elsewhere(&mut phone, &group, slot_of(&laptop)).await;
-    drop(phone);
-    // Its mark fails as it applies the removal, and the process ends: the
-    // engine holds the removal and nothing durable notes it.
-    laptop_app
-        .inner
-        .test_fail_unlink_mark
-        .store(true, Ordering::Relaxed);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    assert!(laptop.runtime.group_record(&group).unwrap().removed);
-    assert!(!laptop_app.account_home().account("alice").unwrap().unlinked);
-    drop((laptop, laptop_app));
-
-    let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
+    let (_dirs, relay, laptop_app) = reopen_after_unnoted_removal(devices, group).await;
     let attempted = relay.attempted_events().len();
     let mut laptop = laptop_app.client("alice").await.unwrap();
     assert!(laptop.device_unlinked(), "the open notes the removal");
@@ -936,32 +935,7 @@ fn profile_bootstrap() -> AccountRelayListBootstrap {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_app_publish_after_an_unnoted_removal_is_refused() {
     let (devices, group) = tagging_devices().await;
-    let mut laptop_cursor = published_count(&devices.relay);
-    let Devices {
-        _dirs,
-        relay,
-        mut phone,
-        laptop_app,
-        mut laptop,
-        ..
-    } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
-    commit_removal_decided_elsewhere(&mut phone, &group, slot_of(&laptop)).await;
-    drop(phone);
-    // Its mark fails as it applies the removal, and the process ends: the
-    // engine holds the removal and nothing durable notes it.
-    laptop_app
-        .inner
-        .test_fail_unlink_mark
-        .store(true, Ordering::Relaxed);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    assert!(laptop.runtime.group_record(&group).unwrap().removed);
-    assert!(!laptop_app.account_home().account("alice").unwrap().unlinked);
-    drop((laptop, laptop_app));
-
-    let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
+    let (_dirs, relay, laptop_app) = reopen_after_unnoted_removal(devices, group).await;
     let attempted = relay.attempted_events().len();
     laptop_app
         .publish_user_profile("alice", UserProfileMetadata::default(), profile_bootstrap())

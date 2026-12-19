@@ -364,23 +364,6 @@ async fn invite_recovery_ignores_many_unrelated_deletions() {
     );
 }
 
-fn signed_by_account(
-    app: &MarmotApp,
-    account: &AccountSummary,
-    event: NostrTransportEvent,
-) -> NostrTransportEvent {
-    let signed = EventBuilder::new(Kind::from(event.kind as u16), event.content)
-        .tags(event.tags.into_iter().map(|tag| Tag::parse(tag).unwrap()))
-        .custom_created_at(NostrTimestamp::from_secs(event.created_at))
-        .finalize(
-            &app.account_home()
-                .load_signing_keys(&account.label)
-                .unwrap(),
-        )
-        .unwrap();
-    NostrTransportEvent::from_nostr_event(&signed).unwrap()
-}
-
 /// A deletion request read with the KeyPackages counts even when the scoped
 /// deletion reads that follow come back empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

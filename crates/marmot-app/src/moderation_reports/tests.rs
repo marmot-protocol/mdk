@@ -191,6 +191,25 @@ impl Fixture {
             .await
     }
 
+    async fn assert_report_refused_without_secret(&self) {
+        let error = self
+            .submit(
+                &Keys::generate().public_key().to_hex(),
+                ReportReason::Spam,
+                "",
+                ModerationReportOrigin::Report,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AppError::AccountHome(AccountHomeError::SecretNotFound(_))
+            ),
+            "{error:?}"
+        );
+    }
+
     async fn submit_at(
         &self,
         reported: &str,
@@ -973,22 +992,7 @@ async fn signed_out_account_cannot_report() {
         .account_home()
         .set_account_signed_out("alice", true)
         .unwrap();
-    let error = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-        ),
-        "{error:?}"
-    );
+    fixture.assert_report_refused_without_secret().await;
     assert!(fixture.publisher.publishes().is_empty());
 }
 
@@ -1165,22 +1169,7 @@ async fn a_teardown_fence_closes_admission_until_the_sign_out_commits() {
     assert_eq!(purged.unwrap(), 0);
 
     // The account is still signed in, but a report arriving mid-teardown is refused.
-    let error = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-        ),
-        "{error:?}"
-    );
+    fixture.assert_report_refused_without_secret().await;
     assert_eq!(
         fixture
             .storage()
@@ -1219,22 +1208,7 @@ async fn a_teardown_fence_closes_admission_until_the_sign_out_commits() {
         .set_account_signed_out("alice", true)
         .unwrap();
     drop(fence);
-    let error = fixture
-        .submit(
-            &Keys::generate().public_key().to_hex(),
-            ReportReason::Spam,
-            "",
-            ModerationReportOrigin::Report,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AppError::AccountHome(AccountHomeError::SecretNotFound(_))
-        ),
-        "{error:?}"
-    );
+    fixture.assert_report_refused_without_secret().await;
     assert!(fixture.publisher.publishes().is_empty());
 }
 

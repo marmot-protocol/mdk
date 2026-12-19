@@ -9,11 +9,33 @@ use nostr_directory::{
     FetchedFollowList, FollowAvailabilityRefreshPhase, FollowAvailabilityState,
     MAX_FOLLOW_AVAILABILITY_RELAY_FETCHES, MAX_FOLLOW_AVAILABILITY_TARGETS,
 };
-use nostr_sdk::prelude::FinalizeEvent;
 use transport_nostr_adapter::{KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST};
 
 use crate::MarmotApp;
 use crate::directory_resources::directory_account;
+
+pub(super) fn replacement_source(
+    events: &[transport_nostr_peeler::NostrTransportEvent],
+    account: &AccountSummary,
+) -> transport_nostr_peeler::NostrTransportEvent {
+    events
+        .iter()
+        .find(|event| {
+            event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == account.account_id_hex
+        })
+        .unwrap()
+        .clone()
+}
+
+pub(super) fn malformed_replacement(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    mut replacement: transport_nostr_peeler::NostrTransportEvent,
+) -> transport_nostr_peeler::NostrTransportEvent {
+    replacement.created_at = replacement.created_at.saturating_add(1);
+    replacement.content = "not-base64".into();
+    crate::tests::signed_by_account(app, account, replacement)
+}
 
 fn remember_follows(app: &MarmotApp, owner: &AccountSummary, follows: Vec<String>) {
     app.directory()
@@ -181,37 +203,11 @@ async fn availability_mixed_outcomes() {
 
     let replacement = {
         let mut events = fetcher.events.lock().unwrap();
-        let mut replacement = events
-            .iter()
-            .find(|event| {
-                event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == accounts[0].account_id_hex
-            })
-            .unwrap()
-            .clone();
-        replacement.id = "ff".repeat(32);
-        replacement.created_at = replacement.created_at.saturating_add(1);
-        replacement.content = "not-base64".into();
-        let signed = nostr_sdk::prelude::EventBuilder::new(
-            nostr_sdk::prelude::Kind::from(replacement.kind as u16),
-            replacement.content.clone(),
-        )
-        .tags(
-            replacement
-                .tags
-                .iter()
-                .map(|tag| nostr_sdk::prelude::Tag::parse(tag.clone()).unwrap()),
-        )
-        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-            replacement.created_at,
-        ))
-        .finalize(
-            &app.account_home()
-                .load_signing_keys(&accounts[0].label)
-                .unwrap(),
-        )
-        .unwrap();
-        let replacement =
-            transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&signed).unwrap();
+        let replacement = malformed_replacement(
+            &app,
+            &accounts[0],
+            replacement_source(&events, &accounts[0]),
+        );
         events.push(replacement.clone());
         replacement
     };
@@ -291,41 +287,8 @@ async fn availability_replacement_fence() {
     });
     entered.notified().await;
 
-    let replacement = {
-        let mut replacement = fetcher
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|event| {
-                event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == accounts[0].account_id_hex
-            })
-            .unwrap()
-            .clone();
-        replacement.id = "ff".repeat(32);
-        replacement.created_at = replacement.created_at.saturating_add(1);
-        replacement.content = "not-base64".into();
-        let signed = nostr_sdk::prelude::EventBuilder::new(
-            nostr_sdk::prelude::Kind::from(replacement.kind as u16),
-            replacement.content.clone(),
-        )
-        .tags(
-            replacement
-                .tags
-                .iter()
-                .map(|tag| nostr_sdk::prelude::Tag::parse(tag.clone()).unwrap()),
-        )
-        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-            replacement.created_at,
-        ))
-        .finalize(
-            &app.account_home()
-                .load_signing_keys(&accounts[0].label)
-                .unwrap(),
-        )
-        .unwrap();
-        transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&signed).unwrap()
-    };
+    let source = replacement_source(&fetcher.events.lock().unwrap(), &accounts[0]);
+    let replacement = malformed_replacement(&app, &accounts[0], source);
     assert!(
         app.directory()
             .ingest_directory_relay_event(transport_nostr::DirectoryRelayEventRecord {
@@ -367,41 +330,8 @@ async fn availability_fetched_malformed_is_journaled() {
         .create_account("availability-owner")
         .unwrap();
     remember_follows(&app, &owner, vec![accounts[0].account_id_hex.clone()]);
-    let replacement = {
-        let mut replacement = fetcher
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|event| {
-                event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == accounts[0].account_id_hex
-            })
-            .unwrap()
-            .clone();
-        replacement.id = "ff".repeat(32);
-        replacement.created_at = replacement.created_at.saturating_add(1);
-        replacement.content = "not-base64".into();
-        let signed = nostr_sdk::prelude::EventBuilder::new(
-            nostr_sdk::prelude::Kind::from(replacement.kind as u16),
-            replacement.content.clone(),
-        )
-        .tags(
-            replacement
-                .tags
-                .iter()
-                .map(|tag| nostr_sdk::prelude::Tag::parse(tag.clone()).unwrap()),
-        )
-        .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(
-            replacement.created_at,
-        ))
-        .finalize(
-            &app.account_home()
-                .load_signing_keys(&accounts[0].label)
-                .unwrap(),
-        )
-        .unwrap();
-        transport_nostr_peeler::NostrTransportEvent::from_nostr_event(&signed).unwrap()
-    };
+    let source = replacement_source(&fetcher.events.lock().unwrap(), &accounts[0]);
+    let replacement = malformed_replacement(&app, &accounts[0], source);
     fetcher.events.lock().unwrap().push(replacement.clone());
 
     app.directory()

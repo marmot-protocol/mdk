@@ -335,22 +335,7 @@ async fn a_search_matches_a_stranger_cached_in_the_un_promoted_tier() {
             ..record_named(&account.account_id_hex, "alice")
         })
         .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_needle(&cache, &stranger, now);
 
     let subscription = app
         .directory()
@@ -494,22 +479,7 @@ async fn radius_two_expands_through_cached_follow_edges_without_a_relay() {
             std::slice::from_ref(&stranger),
         )
         .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_needle(&cache, &stranger, now);
 
     let subscription = app
         .directory()
@@ -577,22 +547,7 @@ async fn a_seeded_account_is_searchable_at_radius_one_without_being_followed() {
     let cache = app.directory_cache_for_account(&account).unwrap();
     let now = unix_now();
 
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: co_member.clone(),
-                npub: npub_for_account_id_lossy(&co_member),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_needle(&cache, &co_member, now);
 
     let subscription = app
         .directory()
@@ -644,6 +599,69 @@ async fn seeding_the_searcher_does_not_duplicate_them_at_radius_one() {
     assert_eq!(radii, vec![0], "the searcher is radius 0 and only radius 0");
 }
 
+fn cache_needle(cache: &nostr_directory::DirectoryCache, stranger: &str, now: i64) {
+    cache
+        .put_search_graph_record_for_test(
+            &DirectorySearchGraphRecord {
+                account_id_hex: stranger.to_owned(),
+                npub: npub_for_account_id_lossy(stranger),
+                profile: Some(UserProfileMetadata {
+                    name: Some("needle".to_owned()),
+                    ..UserProfileMetadata::default()
+                }),
+                follows: None,
+                metadata_updated_at: Some(now as u64),
+                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
+            },
+            now,
+        )
+        .unwrap();
+}
+
+fn publish_on_write_relay<'a>(
+    stranger_app: &'a MarmotApp,
+    stranger_runtime: &'a crate::MarmotAppRuntime,
+    author_endpoint: cgka_traits::TransportEndpoint,
+    searcher_endpoint: cgka_traits::TransportEndpoint,
+    name: &'a str,
+) -> impl Future<Output = marmot_account::AccountSummary> + 'a {
+    crate::client::boxed(move || async move {
+        let stranger = stranger_runtime
+            .create_identity(crate::AccountSetupRequest {
+                default_relays: vec![author_endpoint.clone()],
+                bootstrap_relays: vec![author_endpoint.clone(), searcher_endpoint.clone()],
+                publish_missing_relay_lists: true,
+                ..crate::AccountSetupRequest::default()
+            })
+            .await
+            .expect("create the stranger's identity")
+            .account;
+        wait_for_network_ready(stranger_runtime, &stranger.account_id_hex).await;
+        stranger_app
+            .publish_account_relay_lists(
+                &stranger.account_id_hex,
+                crate::AccountRelayListBootstrap::new(
+                    vec![author_endpoint.clone()],
+                    vec![author_endpoint.clone(), searcher_endpoint],
+                ),
+            )
+            .await
+            .expect("make the stranger's write relay discoverable");
+        stranger_app
+            .publish_user_profile(
+                &stranger.account_id_hex,
+                UserProfileMetadata {
+                    name: Some(name.to_owned()),
+                    ..UserProfileMetadata::default()
+                },
+                crate::AccountRelayListBootstrap::new(vec![author_endpoint], Vec::new()),
+            )
+            .await
+            .expect("publish the stranger's profile");
+        stranger
+    })
+}
+
 /// The outbox model: a profile published only to its author's own relays
 /// is unreachable from the searcher's relay set, and the author's NIP-65
 /// list is the map to it. Here the searcher and the stranger share no relay
@@ -664,38 +682,14 @@ async fn a_profile_only_on_its_authors_write_relay_is_still_found() {
     let stranger_dir = tempfile::tempdir().unwrap();
     let stranger_app = MarmotApp::with_relay(stranger_dir.path(), author_relay_url.clone());
     let stranger_runtime = stranger_app.runtime();
-    let stranger = stranger_runtime
-        .create_identity(crate::AccountSetupRequest {
-            default_relays: vec![author_endpoint.clone()],
-            bootstrap_relays: vec![author_endpoint.clone(), searcher_endpoint.clone()],
-            publish_missing_relay_lists: true,
-            ..crate::AccountSetupRequest::default()
-        })
-        .await
-        .expect("create the stranger's identity")
-        .account;
-    wait_for_network_ready(&stranger_runtime, &stranger.account_id_hex).await;
-    stranger_app
-        .publish_account_relay_lists(
-            &stranger.account_id_hex,
-            crate::AccountRelayListBootstrap::new(
-                vec![author_endpoint.clone()],
-                vec![author_endpoint.clone(), searcher_endpoint],
-            ),
-        )
-        .await
-        .expect("make the stranger's write relay discoverable");
-    stranger_app
-        .publish_user_profile(
-            &stranger.account_id_hex,
-            UserProfileMetadata {
-                name: Some("needle".to_owned()),
-                ..UserProfileMetadata::default()
-            },
-            crate::AccountRelayListBootstrap::new(vec![author_endpoint], Vec::new()),
-        )
-        .await
-        .expect("publish the stranger's profile");
+    let stranger = publish_on_write_relay(
+        &stranger_app,
+        &stranger_runtime,
+        author_endpoint,
+        searcher_endpoint,
+        "needle",
+    )
+    .await;
 
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());
@@ -755,22 +749,7 @@ async fn an_empty_graph_falls_back_to_the_configured_seed_and_says_so() {
             std::slice::from_ref(&stranger),
         )
         .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_needle(&cache, &stranger, now);
 
     let subscription = app
         .directory()
@@ -823,22 +802,7 @@ async fn a_searcher_with_follows_never_reaches_the_fallback_seed() {
             std::slice::from_ref(&seeded_stranger),
         )
         .unwrap();
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: seeded_stranger.clone(),
-                npub: npub_for_account_id_lossy(&seeded_stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_needle(&cache, &seeded_stranger, now);
 
     let subscription = app
         .directory()
@@ -905,22 +869,7 @@ async fn a_promoted_row_without_a_profile_does_not_mask_the_cached_one() {
         })
         .unwrap();
     // The profile an earlier search resolved, cached un-promoted.
-    cache
-        .put_search_graph_record_for_test(
-            &DirectorySearchGraphRecord {
-                account_id_hex: stranger.clone(),
-                npub: npub_for_account_id_lossy(&stranger),
-                profile: Some(UserProfileMetadata {
-                    name: Some("needle".to_owned()),
-                    ..UserProfileMetadata::default()
-                }),
-                follows: None,
-                metadata_updated_at: Some(now as u64),
-                metadata_expires_at: Some((now + SEARCH_GRAPH_PROFILE_TTL_SECONDS) as u64),
-            },
-            now,
-        )
-        .unwrap();
+    cache_needle(&cache, &stranger, now);
 
     let subscription = app
         .directory()
@@ -955,38 +904,14 @@ async fn an_npub_match_resolved_by_the_outbox_tier_is_reported_once() {
     let stranger_dir = tempfile::tempdir().unwrap();
     let stranger_app = MarmotApp::with_relay(stranger_dir.path(), author_relay_url.clone());
     let stranger_runtime = stranger_app.runtime();
-    let stranger = stranger_runtime
-        .create_identity(crate::AccountSetupRequest {
-            default_relays: vec![author_endpoint.clone()],
-            bootstrap_relays: vec![author_endpoint.clone(), searcher_endpoint.clone()],
-            publish_missing_relay_lists: true,
-            ..crate::AccountSetupRequest::default()
-        })
-        .await
-        .expect("create the stranger's identity")
-        .account;
-    wait_for_network_ready(&stranger_runtime, &stranger.account_id_hex).await;
-    stranger_app
-        .publish_account_relay_lists(
-            &stranger.account_id_hex,
-            crate::AccountRelayListBootstrap::new(
-                vec![author_endpoint.clone()],
-                vec![author_endpoint.clone(), searcher_endpoint],
-            ),
-        )
-        .await
-        .expect("make the stranger's write relay discoverable");
-    stranger_app
-        .publish_user_profile(
-            &stranger.account_id_hex,
-            UserProfileMetadata {
-                name: Some("bob".to_owned()),
-                ..UserProfileMetadata::default()
-            },
-            crate::AccountRelayListBootstrap::new(vec![author_endpoint], Vec::new()),
-        )
-        .await
-        .expect("publish the stranger's profile");
+    let stranger = publish_on_write_relay(
+        &stranger_app,
+        &stranger_runtime,
+        author_endpoint,
+        searcher_endpoint,
+        "bob",
+    )
+    .await;
 
     let dir = tempfile::tempdir().unwrap();
     let home = AccountHome::open(dir.path());

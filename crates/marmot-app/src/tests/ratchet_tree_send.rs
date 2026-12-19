@@ -9,31 +9,20 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cgka_engine::DEFAULT_CIPHERSUITE;
-use cgka_engine::account_identity_proof::{
-    AccountIdentityProofRequest, AccountIdentityProofSigner, account_identity_proof_component,
-};
 use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::ratchet_tree_blob::padded_len;
-use cgka_traits::app_components::{
-    ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
-    BLOSSOM_LOCATOR_KIND_V1, SAFE_AAD_COMPONENT_ID, encode_components_list,
-};
+use cgka_traits::app_components::BLOSSOM_LOCATOR_KIND_V1;
 use cgka_traits::ratchet_tree_reference::{
     RATCHET_TREE_REFERENCE_EXTENSION_TYPE, RatchetTreeCustodyPolicy,
 };
 use cgka_traits::storage::AccountDeviceSignerStorage as _;
 use cgka_traits::{
     EngineError, InboxSealer as _, MemberId, RatchetTreeCustodyStorage as _, StorageProvider as _,
-    Timestamp,
 };
-use nostr_sdk::prelude::{Event as NostrSdkEvent, FinalizeEvent as _, Keys};
-use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
+use nostr_sdk::prelude::{Event as NostrSdkEvent, Keys};
+use openmls::extensions::Extension;
 use openmls::group::MlsGroup;
-use openmls::prelude::tls_codec::Serialize as _;
-use openmls::prelude::{
-    Capabilities, CredentialType, CredentialWithKey, ExtensionType, Extensions,
-    KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut, OpenMlsProvider, ProposalType,
-};
+use openmls::prelude::{ExtensionType, OpenMlsProvider};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use sha2::{Digest, Sha256};
@@ -520,22 +509,6 @@ fn register_directory_member(
     ));
 }
 
-struct TestAccountIdentitySigner(Keys);
-
-impl AccountIdentityProofSigner for TestAccountIdentitySigner {
-    fn sign_account_identity_proof(
-        &self,
-        request: &AccountIdentityProofRequest,
-    ) -> Result<[u8; 64], String> {
-        Ok(request
-            .proof_event()?
-            .finalize(&self.0)
-            .map_err(|err| err.to_string())?
-            .sig
-            .to_bytes())
-    }
-}
-
 fn build_variant_key_package(
     keys: &Keys,
     account_id_hex: &str,
@@ -545,80 +518,15 @@ fn build_variant_key_package(
     with_0xf2e1: bool,
     with_0x800d: bool,
 ) -> KeyPackage {
-    let account_bytes = hex::decode(account_id_hex).unwrap();
-    let proof = account_identity_proof_component(
-        &account_bytes,
-        sig_keys.public(),
-        DEFAULT_CIPHERSUITE,
-        DEFAULT_CIPHERSUITE.signature_algorithm(),
-        unix_now_seconds(),
-        &TestAccountIdentitySigner(keys.clone()),
-    )
-    .unwrap();
-    let mut advertised: BTreeSet<u16> = supported_components.iter().copied().collect();
-    advertised.remove(&cgka_traits::app_components::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID);
-    // A hand-built leaf carries no `0x8011` proof, so it must not advertise it.
-    advertised.remove(&cgka_traits::app_components::ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-    advertised.insert(APP_COMPONENTS_COMPONENT_ID);
-    advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-    if with_0x800d {
-        advertised.insert(ACCOUNT_DEVICES_COMPONENT_ID);
-    } else {
-        advertised.remove(&ACCOUNT_DEVICES_COMPONENT_ID);
+    PackageVariant {
+        suite: DEFAULT_CIPHERSUITE,
+        advertised_suites: &[DEFAULT_CIPHERSUITE],
+        supported_components,
+        with_0xf2e1,
+        with_0x800d,
+        lifetime_days: 30,
     }
-    let mut dict = AppDataDictionary::new();
-    dict.insert(
-        APP_COMPONENTS_COMPONENT_ID,
-        encode_components_list(&advertised),
-    );
-    dict.insert(
-        SAFE_AAD_COMPONENT_ID,
-        encode_components_list(&BTreeSet::new()),
-    );
-    dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
-    let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
-        AppDataDictionaryExtension::new(dict),
-    )])
-    .unwrap();
-
-    let mut supported_ext = vec![
-        ExtensionType::AppDataDictionary,
-        ExtensionType::Unknown(0xF2D1),
-    ];
-    if with_0xf2e1 {
-        supported_ext.push(ExtensionType::Unknown(
-            RATCHET_TREE_REFERENCE_EXTENSION_TYPE,
-        ));
-    }
-    supported_ext.sort();
-    supported_ext.dedup();
-    let capabilities = Capabilities::new(
-        None,
-        Some(&[DEFAULT_CIPHERSUITE]),
-        Some(&supported_ext),
-        Some(&[ProposalType::AppDataUpdate, ProposalType::from(10)]),
-        Some(&[CredentialType::Basic]),
-    );
-    let credential = openmls::prelude::BasicCredential::new(account_bytes);
-    let bundle = MlsKeyPackage::builder()
-        .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
-        .leaf_node_capabilities(capabilities)
-        .leaf_node_extensions(leaf_extensions)
-        .mark_as_last_resort()
-        .build(
-            DEFAULT_CIPHERSUITE,
-            provider,
-            &sig_keys.signer(provider.crypto()),
-            CredentialWithKey {
-                credential: credential.into(),
-                signature_key: sig_keys.public().into(),
-            },
-        )
-        .unwrap();
-    let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
-        .tls_serialize_detached()
-        .unwrap();
-    KeyPackage::new(kp_bytes).with_protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+    .build(keys, account_id_hex, provider, sig_keys)
 }
 
 fn generate_synthetic_member(
@@ -754,44 +662,6 @@ async fn create_account_kp_variant(
     }
 }
 
-async fn deliver_to_client(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
-    let events = relay.published_events.lock().unwrap().clone();
-    let account = client
-        .app
-        .account_home()
-        .account(&client.state.label)
-        .unwrap();
-    for event in &events {
-        let plane = match event.kind {
-            1059 if event.tags.iter().any(|tag| {
-                tag.first().is_some_and(|v| v == "p") && tag.get(1) == Some(&account.account_id_hex)
-            }) =>
-            {
-                cgka_traits::TransportDeliveryPlane::AccountInbox
-            }
-            KIND_MARMOT_GROUP_MESSAGE => cgka_traits::TransportDeliveryPlane::Group,
-            _ => continue,
-        };
-        client
-            .ingest_received_delivery(cgka_traits::TransportDelivery {
-                account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-                group_id_hint: None,
-                message: event.to_transport_message().unwrap(),
-                received_at: Timestamp(unix_now_seconds()),
-                source: cgka_traits::TransportDeliverySource {
-                    transport: cgka_traits::transport::TransportSource("nostr".into()),
-                    plane,
-                    endpoint: None,
-                    subscription_id: None,
-                    wire: None,
-                },
-            })
-            .await
-            .unwrap();
-    }
-    let _ = client.sync().await;
-}
-
 async fn setup_large_capable_group(
     alice: &mut AppClient,
     fetcher: &MemberResolutionDirectoryFetcher,
@@ -901,7 +771,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
     );
     let small_group = small_res.operation.unwrap();
     assert_eq!(blossom_inviter.put_count(), 0);
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert!(
         bob.state_group_record(&small_group).is_some(),
         "bob must join small_group (published={}, pending={:?})",
@@ -1072,7 +942,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         found_carol_ref,
         "expected kind 442 external Welcome with ratchet_tree reference for Carol"
     );
-    deliver_to_client(&mut carol, &relay).await;
+    deliver_to(&mut carol, &relay).await;
     assert_eq!(
         carol.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -1096,7 +966,7 @@ async fn pr5_app_form_choice_small_inline_large_external_and_subsequent_inline()
         puts_before_dave,
         "legacy invitee must use inline Welcome without Blossom PUT"
     );
-    deliver_to_client(&mut dave, &relay).await;
+    deliver_to(&mut dave, &relay).await;
     assert!(dave.state_group_record(&large_group).is_some());
 }
 
@@ -1190,7 +1060,7 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
         .await
         .expect("an invite over a known inbox limit goes by reference");
     assert_eq!(blossom.put_count(), puts_before_bob + 1);
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     assert!(bob.state_group_record(&small).is_some());
 
@@ -1208,7 +1078,7 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
         .await
         .expect("an invite over the unknown-relay floor goes by reference");
     assert_eq!(blossom.put_count(), puts_before_carol + 1);
-    deliver_to_client(&mut carol, &relay).await;
+    deliver_to(&mut carol, &relay).await;
     assert_eq!(
         carol.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -1232,9 +1102,9 @@ async fn a_later_invite_too_large_for_the_inbox_goes_by_reference_under_the_inli
         .await
         .expect("a mixed invite over a known inbox limit runs its reference batch");
     assert_eq!(blossom.put_count(), puts_before_mixed + 1);
-    deliver_to_client(&mut dave, &relay).await;
+    deliver_to(&mut dave, &relay).await;
     assert!(dave.state_group_record(&mixed).is_some());
-    deliver_to_client(&mut erin, &relay).await;
+    deliver_to(&mut erin, &relay).await;
     assert_eq!(erin.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     assert!(erin.state_group_record(&mixed).is_some());
 }
@@ -1300,7 +1170,7 @@ async fn pr5_app_r5_upload_failure_fallback_or_typed_refusal() {
         .filter(|e| e.kind == KIND_MARMOT_GROUP_MESSAGE)
         .count();
     assert_eq!(commits_after, commits_before + 1);
-    deliver_to_client(&mut bob1, &relay1).await;
+    deliver_to(&mut bob1, &relay1).await;
     assert!(bob1.state_group_record(&large1).is_some());
 
     // 2. Tight 32 KiB inbox relay limit: Blossom upload failure publishes NOTHING, claims NOTHING,
@@ -1599,10 +1469,10 @@ async fn pr5_app_mixed_capability_invite_splits_inline_first_reference_second_an
 
     // All four invited members receive Welcomes and join (inline for leg1/leg2, Blossom for cap1/cap2).
     let mut leg1_r = app_restarted.client("leg1").await.unwrap();
-    deliver_to_client(&mut leg1_r, &relay).await;
+    deliver_to(&mut leg1_r, &relay).await;
     assert!(leg1_r.state_group_record(&group_id).is_some());
     let mut cap1_r = app_restarted.client("cap1").await.unwrap();
-    deliver_to_client(&mut cap1_r, &relay).await;
+    deliver_to(&mut cap1_r, &relay).await;
     assert_eq!(
         cap1_r.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -1702,12 +1572,12 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     assert!(blossom.has_blob(&sha_hex));
 
     // Carol joins AND Erin sends an MLS app message -> blob is NEVER deleted early on completion evidence!
-    deliver_to_client(&mut carol, &relay).await;
+    deliver_to(&mut carol, &relay).await;
     assert_eq!(
         carol.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
     );
-    deliver_to_client(&mut erin, &relay).await;
+    deliver_to(&mut erin, &relay).await;
     assert_eq!(erin.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     erin.accept_group_invite(&group_id).unwrap();
     let _ = crate::client::boxed(|| {
@@ -1720,7 +1590,7 @@ async fn pr5_app_r8_custody_no_early_delete_repair_restart_abandon_deadline_and_
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to(&mut alice, &relay).await;
 
     assert!(
         blossom.delete_records().is_empty(),
@@ -2019,7 +1889,7 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
     assert!(admins.contains(&to_32(&cap_admin_acc.account_id_hex)));
     assert!(admins.contains(&to_32(&leg_admin_acc.account_id_hex)));
 
-    deliver_to_client(&mut cap_admin, &relay2).await;
+    deliver_to(&mut cap_admin, &relay2).await;
     assert_eq!(
         cap_admin
             .drive_ratchet_tree_fetches_for_test()
@@ -2028,7 +1898,7 @@ async fn pr5_app_decision9_mixed_founding_legacy_plan_admins_and_0x800d_refusal(
         1
     );
     assert!(cap_admin.state_group_record(&gid).is_some());
-    deliver_to_client(&mut leg_admin, &relay2).await;
+    deliver_to(&mut leg_admin, &relay2).await;
     assert!(leg_admin.state_group_record(&gid).is_some());
 }
 
@@ -2110,7 +1980,7 @@ async fn pr5_app_founding_mixed_over_64k_that_fits_relays_uses_single_inline_com
         legacy_welcome_len > 65_536,
         "fixture must genuinely exceed 64 KiB inline threshold (got {legacy_welcome_len})"
     );
-    deliver_to_client(&mut legacy, &relay).await;
+    deliver_to(&mut legacy, &relay).await;
     assert!(
         legacy.state_group_record(&gid).is_some(),
         "legacy member lacking 0x800d/0xF2E1 must join directly"
@@ -2709,7 +2579,7 @@ async fn pr5_app_reference_probe_uses_real_endpoints_and_revalidates_before_publ
         .expect("single tight short endpoint must succeed without multi-URL false rejection");
     assert_eq!(short_blossom_b.put_count(), 1);
     let mut bob_b = case_b.app.client("bob").await.unwrap();
-    deliver_to_client(&mut bob_b, &case_b.relay).await;
+    deliver_to(&mut bob_b, &case_b.relay).await;
     assert_eq!(
         bob_b.drive_ratchet_tree_fetches_for_test().await.unwrap(),
         1
@@ -3024,7 +2894,7 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
     assert!(admins.contains(&to_32(&leg_admin_id)));
 
     let mut cap_admin_reopened = app2_reopened.client("cap_admin").await.unwrap();
-    deliver_to_client(&mut cap_admin_reopened, &relay2).await;
+    deliver_to(&mut cap_admin_reopened, &relay2).await;
     assert_eq!(
         cap_admin_reopened
             .drive_ratchet_tree_fetches_for_test()
@@ -3038,7 +2908,7 @@ async fn pr5_app_decision9_founding_plan_survives_crash_and_handles_write_failur
             .is_some()
     );
     let mut leg_admin_reopened = app2_reopened.client("leg_admin").await.unwrap();
-    deliver_to_client(&mut leg_admin_reopened, &relay2).await;
+    deliver_to(&mut leg_admin_reopened, &relay2).await;
     assert!(
         leg_admin_reopened
             .state_group_record(&created_gid)
@@ -3220,7 +3090,7 @@ async fn pr5_app_external_founding_ref_lookup_failure_defers_to_maintenance_and_
         "maintenance must publish the deferred external founding Welcome"
     );
 
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert!(
         bob.drive_ratchet_tree_fetches_for_test().await.unwrap() >= 1,
         "recipient must fetch external ratchet_tree from Blossom using the tag"
@@ -3238,44 +3108,27 @@ mod sibling_v4_send {
     use crate::tests::device_group::deliver_all;
     use marmot_session::SiblingWelcome;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pr5_app_external_sibling_add_and_founding_sibling_selection() {
-        let blossom = SendBlossomServer::start();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-        let phone_dir = tempfile::tempdir().unwrap();
-        let laptop_dir = tempfile::tempdir().unwrap();
+    struct Siblings {
+        blossom: SendBlossomServer,
+        relay: Arc<ScriptedPushRelayClient>,
+        fetcher: Arc<MemberResolutionDirectoryFetcher>,
+        _phone_dir: tempfile::TempDir,
+        laptop_dir: tempfile::TempDir,
+        alice_id: String,
+        deployment: MarmotDeployment,
+        _phone_app: MarmotApp,
+        laptop_app: MarmotApp,
+        phone: AppClient,
+        laptop: AppClient,
+    }
 
-        let home_p = AccountHome::open(phone_dir.path());
-        let alice_id = home_p.create_account("alice").unwrap().account_id_hex;
-        let secret = home_p
-            .load_signing_keys("alice")
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        AccountHome::open(laptop_dir.path())
-            .import_account("alice", &secret)
-            .unwrap();
-
-        let deployment = MarmotDeployment {
-            new_group_media_endpoints: vec![blossom.base_url.clone()],
-            ..MarmotDeployment::white_noise()
-        };
-        let phone_app = MarmotApp::with_relay_and_config(
-            phone_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment.clone())
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        let mut laptop_app = MarmotApp::with_relay_and_config(
-            laptop_dir.path(),
+    fn sibling_app(
+        dir: &tempfile::TempDir,
+        deployment: MarmotDeployment,
+        relay: &Arc<ScriptedPushRelayClient>,
+    ) -> MarmotApp {
+        MarmotApp::with_relay_and_config(
+            dir.path(),
             "wss://relay.example",
             MarmotAppConfig::white_noise()
                 .with_deployment(deployment)
@@ -3286,59 +3139,136 @@ mod sibling_v4_send {
                 .with_allow_loopback_relay_endpoints(true),
         )
         .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
+        .with_ratchet_tree_inline_threshold_for_test(65_536)
+    }
+
+    fn laptop_app_at(
+        dir: &tempfile::TempDir,
+        deployment: MarmotDeployment,
+        relay: &Arc<ScriptedPushRelayClient>,
+        fetcher: &Arc<MemberResolutionDirectoryFetcher>,
+    ) -> MarmotApp {
+        let mut laptop_app = sibling_app(dir, deployment, relay);
         laptop_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
-            Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
-            Arc::clone(&fetcher) as Arc<dyn transport_nostr::DirectoryRelayFetcher>,
+            Arc::clone(relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
+            Arc::clone(fetcher) as Arc<dyn transport_nostr::DirectoryRelayFetcher>,
             false,
         );
-        for app in [&phone_app, &laptop_app] {
-            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-        }
-        let mut phone = crate::client::boxed(|| phone_app.client("alice"))
-            .await
-            .unwrap();
-        published_key_package(&mut phone, &relay).await;
-        let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
-            .await
-            .unwrap();
-        let laptop_kp = published_key_package(&mut laptop, &relay).await;
-        let link = ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                laptop_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: marmot_session::key_package_metadata(&laptop_kp)
-                .unwrap()
-                .key_package_ref_hex,
-            device_group_id: GroupId::new(vec![0x5a; 16]),
-            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
-        };
+        laptop_app
+    }
 
-        laptop
-            .dev_record_confirmed_device_link(link.clone())
-            .unwrap();
-        let _dg = crate::client::boxed(|| phone.dev_create_device_group(link))
-            .await
-            .unwrap();
-        deliver_all(&mut laptop, &relay).await;
-        let _ = crate::client::boxed(|| laptop.sync()).await;
+    fn linked_siblings(group_byte: u8) -> impl Future<Output = Siblings> {
+        crate::client::boxed(move || async move {
+            let blossom = SendBlossomServer::start();
+            let relay = Arc::new(ScriptedPushRelayClient::default());
+            let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
+            let phone_dir = tempfile::tempdir().unwrap();
+            let laptop_dir = tempfile::tempdir().unwrap();
+
+            let home_p = AccountHome::open(phone_dir.path());
+            let alice_id = home_p.create_account("alice").unwrap().account_id_hex;
+            let secret = home_p
+                .load_signing_keys("alice")
+                .unwrap()
+                .secret_key()
+                .to_secret_hex();
+            AccountHome::open(laptop_dir.path())
+                .import_account("alice", &secret)
+                .unwrap();
+
+            let deployment = MarmotDeployment {
+                new_group_media_endpoints: vec![blossom.base_url.clone()],
+                ..MarmotDeployment::white_noise()
+            };
+            let phone_app = sibling_app(&phone_dir, deployment.clone(), &relay);
+            let laptop_app = laptop_app_at(&laptop_dir, deployment.clone(), &relay, &fetcher);
+            for app in [&phone_app, &laptop_app] {
+                remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+            }
+            let mut phone = crate::client::boxed(|| phone_app.client("alice"))
+                .await
+                .unwrap();
+            published_key_package(&mut phone, &relay).await;
+            let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
+                .await
+                .unwrap();
+            let laptop_kp = published_key_package(&mut laptop, &relay).await;
+            let link = ConfirmedDeviceLink {
+                key_package_event_id_hex: hex::encode(
+                    laptop_kp.source.as_ref().unwrap().event_id.as_slice(),
+                ),
+                key_package_ref_hex: marmot_session::key_package_metadata(&laptop_kp)
+                    .unwrap()
+                    .key_package_ref_hex,
+                device_group_id: GroupId::new(vec![group_byte; 16]),
+                welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
+            };
+
+            laptop
+                .dev_record_confirmed_device_link(link.clone())
+                .unwrap();
+            let _dg = crate::client::boxed(|| phone.dev_create_device_group(link))
+                .await
+                .unwrap();
+            deliver_all(&mut laptop, &relay).await;
+            let _ = crate::client::boxed(|| laptop.sync()).await;
+            Siblings {
+                blossom,
+                relay,
+                fetcher,
+                _phone_dir: phone_dir,
+                laptop_dir,
+                alice_id,
+                deployment,
+                _phone_app: phone_app,
+                laptop_app,
+                phone,
+                laptop,
+            }
+        })
+    }
+
+    fn exchange_stock<'a>(
+        phone: &'a mut AppClient,
+        laptop: &'a mut AppClient,
+        relay: &'a ScriptedPushRelayClient,
+    ) -> impl Future<Output = ()> + 'a {
+        crate::client::boxed(move || async move {
+            for _ in 0..3 {
+                let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
+                deliver_all(phone, relay).await;
+                let _ = crate::client::boxed(|| phone.sync()).await;
+                let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
+                deliver_all(laptop, relay).await;
+                let _ = crate::client::boxed(|| laptop.sync()).await;
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pr5_app_external_sibling_add_and_founding_sibling_selection() {
+        let Siblings {
+            blossom,
+            relay,
+            fetcher,
+            _phone_dir,
+            laptop_dir: _laptop_dir,
+            _phone_app,
+            laptop_app: _laptop_app,
+            mut phone,
+            mut laptop,
+            ..
+        } = linked_siblings(0x5a).await;
 
         // Create existing large chat on laptop BEFORE tagging/stock so `add_sibling_to_chat` runs later.
         let existing_large_chat = setup_large_capable_group(&mut laptop, &fetcher, 57).await;
 
         // Tag both devices & exchange private KP stock -> triggers gap-fill `add_sibling_to_chat` on `existing_large_chat`.
-        for _ in 0..3 {
-            let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
-            deliver_all(&mut phone, &relay).await;
-            let _ = crate::client::boxed(|| phone.sync()).await;
-            let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
-            deliver_all(&mut laptop, &relay).await;
-            let _ = crate::client::boxed(|| laptop.sync()).await;
-        }
+        exchange_stock(&mut phone, &mut laptop, &relay).await;
         if let Ok(list) = laptop
             .runtime
-            .owed_sibling_welcomes(Timestamp(unix_now_seconds()))
+            .owed_sibling_welcomes(cgka_traits::Timestamp(unix_now_seconds()))
         {
             for item in list {
                 if let Ok(sw) = SiblingWelcome::decode(&item.content) {
@@ -3374,98 +3304,22 @@ mod sibling_v4_send {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pr5_app_external_founding_claims_sibling_stock_before_commit_and_survives_crash() {
-        let blossom = SendBlossomServer::start();
-        let relay = Arc::new(ScriptedPushRelayClient::default());
-        let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
-        let phone_dir = tempfile::tempdir().unwrap();
-        let laptop_dir = tempfile::tempdir().unwrap();
-
-        let home_p = AccountHome::open(phone_dir.path());
-        let alice_id = home_p.create_account("alice").unwrap().account_id_hex;
-        let secret = home_p
-            .load_signing_keys("alice")
-            .unwrap()
-            .secret_key()
-            .to_secret_hex();
-        AccountHome::open(laptop_dir.path())
-            .import_account("alice", &secret)
-            .unwrap();
-
-        let deployment = MarmotDeployment {
-            new_group_media_endpoints: vec![blossom.base_url.clone()],
-            ..MarmotDeployment::white_noise()
-        };
-        let phone_app = MarmotApp::with_relay_and_config(
-            phone_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment.clone())
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        let mut laptop_app = MarmotApp::with_relay_and_config(
-            laptop_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment.clone())
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        laptop_app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
-            Arc::clone(&fetcher) as Arc<dyn transport_nostr::DirectoryRelayFetcher>,
-            false,
-        );
-        for app in [&phone_app, &laptop_app] {
-            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-        }
-        let mut phone = crate::client::boxed(|| phone_app.client("alice"))
-            .await
-            .unwrap();
-        published_key_package(&mut phone, &relay).await;
-        let mut laptop = crate::client::boxed(|| laptop_app.client("alice"))
-            .await
-            .unwrap();
-        let laptop_kp = published_key_package(&mut laptop, &relay).await;
-        let link = ConfirmedDeviceLink {
-            key_package_event_id_hex: hex::encode(
-                laptop_kp.source.as_ref().unwrap().event_id.as_slice(),
-            ),
-            key_package_ref_hex: marmot_session::key_package_metadata(&laptop_kp)
-                .unwrap()
-                .key_package_ref_hex,
-            device_group_id: GroupId::new(vec![0x5b; 16]),
-            welcome_sender_key: crate::tests::link_sender_key(&phone, &laptop_kp),
-        };
-        laptop
-            .dev_record_confirmed_device_link(link.clone())
-            .unwrap();
-        let _dg = crate::client::boxed(|| phone.dev_create_device_group(link))
-            .await
-            .unwrap();
-        deliver_all(&mut laptop, &relay).await;
-        let _ = crate::client::boxed(|| laptop.sync()).await;
+        let Siblings {
+            blossom,
+            relay,
+            fetcher,
+            _phone_dir,
+            laptop_dir,
+            alice_id,
+            deployment,
+            _phone_app,
+            laptop_app,
+            mut phone,
+            mut laptop,
+        } = linked_siblings(0x5b).await;
 
         // Exchange private sibling KP stock from phone -> laptop.
-        for _ in 0..3 {
-            let _ = crate::client::boxed(|| laptop.run_due_maintenance()).await;
-            deliver_all(&mut phone, &relay).await;
-            let _ = crate::client::boxed(|| phone.sync()).await;
-            let _ = crate::client::boxed(|| phone.run_due_maintenance()).await;
-            deliver_all(&mut laptop, &relay).await;
-            let _ = crate::client::boxed(|| laptop.sync()).await;
-        }
+        exchange_stock(&mut phone, &mut laptop, &relay).await;
 
         let before_refs: BTreeSet<String> = laptop_app
             .account_storage("alice")
@@ -3554,25 +3408,7 @@ mod sibling_v4_send {
         drop(laptop);
         drop(laptop_app);
 
-        let mut laptop_app2 = MarmotApp::with_relay_and_config(
-            laptop_dir.path(),
-            "wss://relay.example",
-            MarmotAppConfig::white_noise()
-                .with_deployment(deployment)
-                .with_dev_settlement_quiescence_ms(0)
-                .with_dev_scheduled_convergence_delay_ms(0)
-                .with_device_groups(true)
-                .with_allow_loopback_blob_endpoints(true)
-                .with_allow_loopback_relay_endpoints(true),
-        )
-        .with_test_relay_client(relay.clone())
-        .with_ratchet_tree_inline_threshold_for_test(65_536);
-        laptop_app2.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            Some(Duration::from_secs(120)),
-            Arc::clone(&relay) as Arc<dyn transport_nostr_adapter::NostrRelayClient>,
-            Arc::clone(&fetcher) as Arc<dyn transport_nostr::DirectoryRelayFetcher>,
-            false,
-        );
+        let laptop_app2 = laptop_app_at(&laptop_dir, deployment, &relay, &fetcher);
         remember_test_member_inbox(&laptop_app2, &alice_id, "wss://relay.example");
         let mut laptop2 = crate::client::boxed(|| laptop_app2.client("alice"))
             .await
@@ -3779,7 +3615,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     // 4. Once Bob joins and provides MLS completion evidence (zero Active invitees
     //    remain), HEAD probing stops completely even if the interval elapses or is 0,
     //    while the blob is still never deleted before `available_until`.
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert_eq!(bob.drive_ratchet_tree_fetches_for_test().await.unwrap(), 1);
     bob.accept_group_invite(&group_id).unwrap();
     let _ = crate::client::boxed(|| {
@@ -3792,7 +3628,7 @@ async fn custody_probes_avoid_fixed_6h_beaconing_jitter_over_window_and_stop_onc
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to(&mut alice, &relay).await;
 
     let active_left = alice
         .runtime
@@ -4106,7 +3942,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
     let t1_until = blob1.available_until.expect("blob 1 deadline");
 
     assert!(blossom.evict_blob(&sha1_hex).is_some());
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert_eq!(
         bob_storage.list_held_ratchet_tree_welcomes().unwrap().len(),
         1
@@ -4167,7 +4003,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
     })
     .await
     .unwrap();
-    deliver_to_client(&mut alice, &relay).await;
+    deliver_to(&mut alice, &relay).await;
     assert!(
         alice
             .runtime
@@ -4240,7 +4076,7 @@ async fn custody_repair_and_receiver_retries_recover_early_and_mid_window_blob_l
 
     // Day 3: Blossom loses blob 2 and Bob comes online to fetch it.
     assert!(blossom.evict_blob(&sha2_hex).is_some());
-    deliver_to_client(&mut bob, &relay).await;
+    deliver_to(&mut bob, &relay).await;
     assert_eq!(
         bob_storage.list_held_ratchet_tree_welcomes().unwrap().len(),
         1

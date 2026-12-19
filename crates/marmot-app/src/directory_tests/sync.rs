@@ -673,6 +673,43 @@ async fn spawn_mock_directory_relay(
     }
 }
 
+async fn start_lag_worker(
+    app: &MarmotApp,
+) -> (
+    mpsc::Sender<DirectorySyncCommand>,
+    tokio::sync::broadcast::Sender<transport_nostr::DirectoryRelayPlaneEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (commands, command_rx) = mpsc::channel(32);
+    // Deliberately narrow broadcast capacity so a burst overflows into Lagged.
+    let (events, event_rx) = tokio::sync::broadcast::channel(16);
+    let worker = tokio::spawn(run_directory_sync_worker(
+        app.directory(),
+        app.inner.relay_plane.clone(),
+        command_rx,
+        event_rx,
+        Arc::new(AtomicBool::new(false)),
+    ));
+
+    // Initial rebuild establishes 4 live subscriptions: local, users, local-deletions, users-deletions.
+    let (respond, response) = oneshot::channel();
+    commands
+        .send(DirectorySyncCommand::Rebuild {
+            respond: Some(respond),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    (commands, events, worker)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_directory_lag_burst_converges_without_force_rebuild_storm() {
     use crate::MarmotAppConfig;
@@ -717,30 +754,7 @@ async fn live_directory_lag_burst_converges_without_force_rebuild_storm() {
     }
     let mut profile_updates = app.inner.presentation_signals.profile_updates.subscribe();
 
-    let (commands, command_rx) = mpsc::channel(32);
-    // Deliberately narrow broadcast capacity so a burst overflows into Lagged.
-    let (events, event_rx) = tokio::sync::broadcast::channel(16);
-    let worker = tokio::spawn(run_directory_sync_worker(
-        app.directory(),
-        app.inner.relay_plane.clone(),
-        command_rx,
-        event_rx,
-        Arc::new(AtomicBool::new(false)),
-    ));
-
-    // Initial rebuild establishes 4 live subscriptions: local, users, local-deletions, users-deletions.
-    let (respond, response) = oneshot::channel();
-    commands
-        .send(DirectorySyncCommand::Rebuild {
-            respond: Some(respond),
-        })
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), response)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let (commands, events, worker) = start_lag_worker(&app).await;
     timeout(Duration::from_secs(5), relay.initial_subscribed_rx)
         .await
         .unwrap()
@@ -873,28 +887,7 @@ async fn live_directory_lag_recovery_preserves_multi_relay_author_coverage() {
     }
     let mut profile_updates = app.inner.presentation_signals.profile_updates.subscribe();
 
-    let (commands, command_rx) = mpsc::channel(32);
-    let (events, event_rx) = tokio::sync::broadcast::channel(16);
-    let worker = tokio::spawn(run_directory_sync_worker(
-        app.directory(),
-        app.inner.relay_plane.clone(),
-        command_rx,
-        event_rx,
-        Arc::new(AtomicBool::new(false)),
-    ));
-
-    let (respond, response) = oneshot::channel();
-    commands
-        .send(DirectorySyncCommand::Rebuild {
-            respond: Some(respond),
-        })
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), response)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let (commands, events, worker) = start_lag_worker(&app).await;
     timeout(Duration::from_secs(5), relay_1.initial_subscribed_rx)
         .await
         .unwrap()
@@ -979,28 +972,7 @@ async fn failed_directory_lag_recovery_retries_without_second_lag_notice() {
         .unwrap();
     let mut profile_updates = app.inner.presentation_signals.profile_updates.subscribe();
 
-    let (commands, command_rx) = mpsc::channel(32);
-    let (events, event_rx) = tokio::sync::broadcast::channel(16);
-    let worker = tokio::spawn(run_directory_sync_worker(
-        app.directory(),
-        app.inner.relay_plane.clone(),
-        command_rx,
-        event_rx,
-        Arc::new(AtomicBool::new(false)),
-    ));
-
-    let (respond, response) = oneshot::channel();
-    commands
-        .send(DirectorySyncCommand::Rebuild {
-            respond: Some(respond),
-        })
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(5), response)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let (commands, events, worker) = start_lag_worker(&app).await;
     timeout(Duration::from_secs(5), relay.initial_subscribed_rx)
         .await
         .unwrap()
