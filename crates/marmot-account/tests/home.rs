@@ -4283,3 +4283,67 @@ fn account_home_reset_retries_a_failed_credential_cleanup_despite_the_restored_m
         0x00
     );
 }
+
+/// The recovery import can fail after it created the account (a relay that is
+/// down) and the app rolls it back. The rollback must not take the restored
+/// marker with it, or the retry reads the unknown default.
+#[test]
+fn account_home_setup_rollback_keeps_the_restored_key_security_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let created = home.create_nostr_account().unwrap();
+    let nsec = home.reveal_nsec(&created.account_id_hex).unwrap();
+    home.reset_incomplete_setup_preserving_credential(&created.label)
+        .unwrap();
+    let imported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    home.rollback_nostr_account_import(&imported).unwrap();
+    let retried = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&retried.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}
+
+/// A failed import of a key that was never revealed leaves no directory behind.
+#[test]
+fn account_home_failed_import_cleanup_leaves_no_empty_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let account_id = keys.public_key().to_hex();
+
+    store.fail_write.store(true, Ordering::SeqCst);
+    assert!(
+        home.import_nostr_account_idempotent(&keys.secret_key().to_secret_hex())
+            .is_err()
+    );
+
+    assert!(!home.account_dir(&account_id).exists());
+}
+
+/// The reimport always uses the public-key hex as its label, so the marker of an
+/// account with a custom label must be restored under that name.
+#[test]
+fn account_home_reset_restores_the_marker_under_the_reimport_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let keys = nostr::prelude::Keys::generate();
+    let account = home
+        .import_account("alice", &keys.secret_key().to_secret_hex())
+        .unwrap();
+    let nsec = home.reveal_nsec(&account.label).unwrap();
+
+    home.reset_incomplete_setup_preserving_credential(&account.label)
+        .unwrap();
+    let reimported = home.import_nostr_account_idempotent(&nsec).unwrap();
+
+    assert_eq!(
+        home.key_security_byte(&reimported.account().account_id_hex)
+            .unwrap(),
+        0x00
+    );
+}

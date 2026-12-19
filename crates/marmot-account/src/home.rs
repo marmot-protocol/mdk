@@ -484,14 +484,17 @@ struct StoredKeySecurity {
     key_security_byte: u8,
 }
 
-/// Whether `dir` holds nothing but the key-security marker.
+/// Whether `dir` holds the key-security marker and nothing else. An empty
+/// directory does not count: it keeps its old meaning of an unfinished label.
 fn holds_only_key_security(dir: &Path) -> AccountHomeResult<bool> {
+    let mut found_marker = false;
     for entry in fs::read_dir(dir)? {
         if entry?.file_name() != ACCOUNT_KEY_SECURITY_FILE {
             return Ok(false);
         }
+        found_marker = true;
     }
-    Ok(true)
+    Ok(found_marker)
 }
 
 fn external_database_credential(account: &AccountSummary) -> AccountSummary {
@@ -913,6 +916,8 @@ impl AccountHome {
                 fs::remove_file(&path)
             };
         }
+        // Non-recursive: this only succeeds when nothing, marker included, is left.
+        let _ = fs::remove_dir(self.account_dir(label));
     }
 
     /// Create the durable setup journal for a newly-created account.
@@ -1266,21 +1271,36 @@ impl AccountHome {
         let preserve = self
             .secret_store
             .has_secret_for_account_id(&account.account_id_hex)?;
-        // The reset moves the whole account directory away, `key-security.json`
-        // with it, and the same key is imported again right after. Keep a
-        // revealed key (0x00) revealed: 0x00 never goes back to the unknown
-        // default. An explicit removal still forgets it. A marker that cannot
-        // be read counts as revealed, so a damaged file neither blocks the
-        // reset nor lowers the key's status.
+        self.remove_account_keeping_key_security_locked(account, preserve)
+    }
+
+    /// Remove `account` like [`Self::remove_account_locked`], but keep a revealed
+    /// key (0x00) revealed. It is for removals that undo a setup and are
+    /// followed by an import of the same key: the whole account directory
+    /// moves away, `key-security.json` with it, and 0x00 never goes back to the
+    /// unknown default. An explicit removal still forgets it.
+    ///
+    /// A marker that cannot be read counts as revealed, so a damaged file neither
+    /// blocks the removal nor lowers the key's status. The removal can commit
+    /// and still report an error afterwards (the credential cleanup), so the
+    /// marker is restored before that error is returned. The restore goes to the
+    /// public-key label the reimport uses, unless a different record already
+    /// sits there.
+    fn remove_account_keeping_key_security_locked(
+        &self,
+        account: AccountSummary,
+        preserve_account_id_credential: bool,
+    ) -> AccountHomeResult<()> {
         let was_weak = self
             .key_security_byte(&account.label)
             .map_or(true, |byte| byte == 0x00);
-        let removed = self.remove_account_locked(account.clone(), preserve);
-        // The removal can commit and still report an error afterwards (the
-        // credential cleanup), so the marker is restored before it is returned.
-        let restored = if was_weak {
+        let removed = self.remove_account_locked(account.clone(), preserve_account_id_credential);
+        let restored = if was_weak
+            && (account.label == account.account_id_hex
+                || !path_present(&self.account_record_path(&account.account_id_hex))?)
+        {
             write_private_json(
-                self.account_dir(&account.label)
+                self.account_dir(&account.account_id_hex)
                     .join(ACCOUNT_KEY_SECURITY_FILE),
                 &StoredKeySecurity {
                     key_security_byte: 0x00,
@@ -2125,7 +2145,7 @@ impl AccountHome {
 
         self.reconcile_pending_credential_cleanups_best_effort_locked();
         before_remove()?;
-        self.remove_account_locked(account, setup.reused_account_id_credential)
+        self.remove_account_keeping_key_security_locked(account, setup.reused_account_id_credential)
             .map_err(E::from)
     }
 
