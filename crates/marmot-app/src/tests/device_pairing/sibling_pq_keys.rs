@@ -131,19 +131,16 @@ async fn a_contact_of_a_multi_device_account_accepts_its_invites() {
                 .operation
                 .expect("bob is invited")
         };
+        let mut passes =
+            async |phone: &mut Device, laptop: &mut Device, bob: &mut AppClient, rounds| {
+                passes_with_bob(&relay, &mut [phone, laptop], bob, &mut bob_cursor, rounds).await;
+            };
 
         // The phone invites Bob twice; the device group adds the laptop to
         // each chat. Bob first sees the phone's key alone, then the laptop's.
         let chat = invite(&mut phone, &mut bob).await;
         let declined = invite(&mut phone, &mut bob).await;
-        passes_with_bob(
-            &relay,
-            &mut [&mut phone, &mut laptop],
-            &mut bob,
-            &mut bob_cursor,
-            4,
-        )
-        .await;
+        passes(&mut phone, &mut laptop, &mut bob, 4).await;
         let mut both = vec![phone_key.clone(), laptop_key.clone()];
         both.sort();
         for group in [&chat, &declined] {
@@ -178,24 +175,10 @@ async fn a_contact_of_a_multi_device_account_accepts_its_invites() {
 
         // A declined invite leaves its alerts behind.
         boxed(|| bob.decline_group_invite(&declined)).await.unwrap();
-        passes_with_bob(
-            &relay,
-            &mut [&mut phone, &mut laptop],
-            &mut bob,
-            &mut bob_cursor,
-            4,
-        )
-        .await;
+        passes(&mut phone, &mut laptop, &mut bob, 4).await;
         tokio::time::timeout(Duration::from_secs(30), async {
             while !bob.runtime.group_record(&declined).unwrap().removed {
-                passes_with_bob(
-                    &relay,
-                    &mut [&mut phone, &mut laptop],
-                    &mut bob,
-                    &mut bob_cursor,
-                    1,
-                )
-                .await;
+                passes(&mut phone, &mut laptop, &mut bob, 1).await;
                 // Direct clients have no worker to advance a leave request's
                 // next step.
                 for client in [&mut phone.client, &mut laptop.client, &mut bob] {
@@ -258,14 +241,7 @@ async fn a_contact_of_a_multi_device_account_accepts_its_invites() {
 
         // An invite from the laptop is accepted as it comes.
         let from_laptop = invite(&mut laptop, &mut bob).await;
-        passes_with_bob(
-            &relay,
-            &mut [&mut phone, &mut laptop],
-            &mut bob,
-            &mut bob_cursor,
-            4,
-        )
-        .await;
+        passes(&mut phone, &mut laptop, &mut bob, 4).await;
         bob.accept_group_invite(&from_laptop).unwrap();
         assert!(bob.peer_pq_key_alerts().unwrap().is_empty());
 
@@ -282,14 +258,7 @@ async fn a_contact_of_a_multi_device_account_accepts_its_invites() {
         for group in [&chat, &from_laptop] {
             self_update(&mut laptop, group).await;
         }
-        passes_with_bob(
-            &relay,
-            &mut [&mut phone, &mut laptop],
-            &mut bob,
-            &mut bob_cursor,
-            4,
-        )
-        .await;
+        passes(&mut phone, &mut laptop, &mut bob, 4).await;
         for group in [&chat, &from_laptop] {
             assert_eq!(
                 leaf_keys(&bob, group, &alice),

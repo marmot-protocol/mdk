@@ -2314,6 +2314,15 @@ impl AppClient {
         first_error.map_or(Ok(()), Err)
     }
 
+    fn ensure_linked_for_anonymous_publish(&self) -> Result<(), AppError> {
+        if self.device_unlinked {
+            return Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
+            ));
+        }
+        Ok(())
+    }
+
     /// Publish one already-signed ephemeral `kind:1059` gift wrap (push
     /// triggers or device pairing) without NIP-42 account authentication,
     /// enforcing the unlinked-account stop first (mdk#2628 D67).
@@ -2322,11 +2331,7 @@ impl AppClient {
         endpoints: &[TransportEndpoint],
         event: &transport_nostr_peeler::NostrTransportEvent,
     ) -> Result<transport_nostr_adapter::NostrPublishOutcome, AppError> {
-        if self.device_unlinked {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
-            ));
-        }
+        self.ensure_linked_for_anonymous_publish()?;
         #[expect(
             clippy::disallowed_methods,
             reason = "this helper refuses an unlinked account above and the adapter carries the account publish gate"
@@ -2341,29 +2346,15 @@ impl AppClient {
         &self,
         tokens: Vec<notifications::StoredGroupPushTokenV2>,
     ) -> Result<(), AppError> {
-        // An unlinked account wakes no one (mdk#2628 D67).
-        if self.device_unlinked {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
-            ));
-        }
+        self.ensure_linked_for_anonymous_publish()?;
         let account = self.app.account_home().account(&self.state.label)?;
         let by_server = notifications::token_records_by_server_v2(tokens, &account.account_id_hex);
-        if by_server.is_empty() {
-            return Ok(());
-        }
         let mut first_error = None;
         for (server_pubkey_hex, records) in by_server {
             let endpoints = self.notification_trigger_target_relays(
                 &server_pubkey_hex,
                 records.iter().map(|s| s.record.relay_hint.as_deref()),
             )?;
-            let endpoints = self
-                .relay_plane
-                .sanitize_relay_endpoints(endpoints, "notification trigger publish")
-                .map_err(|err| {
-                    AppError::Transport(cgka_traits::TransportAdapterError::Publish(err))
-                })?;
             if endpoints.is_empty() {
                 // No relay hint and no published kind-10050 inbox list for this
                 // server: it is unreachable, so skip it as the genuine last
@@ -2395,29 +2386,15 @@ impl AppClient {
         &self,
         tokens: Vec<notifications::GroupPushTokenRecord>,
     ) -> Result<(), AppError> {
-        // An unlinked account wakes no one (mdk#2628 D67).
-        if self.device_unlinked {
-            return Err(AppError::AccountHome(
-                marmot_account::AccountHomeError::AccountUnlinked(self.state.label.clone()),
-            ));
-        }
+        self.ensure_linked_for_anonymous_publish()?;
         let account = self.app.account_home().account(&self.state.label)?;
         let by_server = notifications::token_records_by_server(tokens, &account.account_id_hex);
-        if by_server.is_empty() {
-            return Ok(());
-        }
         let mut first_error = None;
         for (server_pubkey_hex, records) in by_server {
             let endpoints = self.notification_trigger_target_relays(
                 &server_pubkey_hex,
                 records.iter().map(|r| r.relay_hint.as_deref()),
             )?;
-            let endpoints = self
-                .relay_plane
-                .sanitize_relay_endpoints(endpoints, "notification trigger publish")
-                .map_err(|err| {
-                    AppError::Transport(cgka_traits::TransportAdapterError::Publish(err))
-                })?;
             if endpoints.is_empty() {
                 // No relay hint and no published kind-10050 inbox list for this
                 // server: it is unreachable, so skip it as the genuine last
@@ -2518,7 +2495,7 @@ impl AppClient {
         } else {
             Vec::new()
         };
-        Ok(self.app.retain_safe_discovered_endpoints(
+        let endpoints = self.app.retain_safe_discovered_endpoints(
             notifications::select_notification_trigger_relays(
                 &record_relay_hints,
                 &server_inbox_relays,
@@ -2527,7 +2504,10 @@ impl AppClient {
             .map(TransportEndpoint)
             .collect(),
             "notification trigger relay discovery",
-        ))
+        );
+        self.relay_plane
+            .sanitize_relay_endpoints(endpoints, "notification trigger publish")
+            .map_err(|err| AppError::Transport(cgka_traits::TransportAdapterError::Publish(err)))
     }
 
     /// Diagnostics only: reads stored active v2/v1 push tokens and annotates

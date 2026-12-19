@@ -160,22 +160,51 @@ fn streaming_wire_matches_existing_aead_across_chunk_boundaries_and_versions() {
     }
 }
 
+const FIXTURE_KEY: [u8; 32] = [5; 32];
+const FIXTURE_NONCE: [u8; 12] = [8; 12];
+
+fn encrypted_fixture(
+    source: &PrivateMediaFile,
+    directory: &Path,
+    control: &MediaFileTransferControl,
+) -> PrivateMediaFile {
+    encrypt_file(
+        source,
+        directory,
+        &FIXTURE_KEY,
+        &FIXTURE_NONCE,
+        b"metadata",
+        control,
+    )
+    .unwrap()
+}
+
+fn assert_download_rejected(
+    encrypted: &PrivateMediaFile,
+    directory: &Path,
+    plaintext_hash: [u8; 32],
+    control: &MediaFileTransferControl,
+) {
+    assert!(
+        decrypt_file(
+            encrypted,
+            directory,
+            &FIXTURE_KEY,
+            &FIXTURE_NONCE,
+            b"metadata",
+            plaintext_hash,
+            control
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn rejected_tag_never_returns_plaintext_and_cleans_private_partial() {
     let directory = tempfile::tempdir().unwrap();
     let source = fixture(directory.path(), b"sensitive test fixture");
-    let key = [5u8; 32];
-    let nonce = [8u8; 12];
     let control = MediaFileTransferControl::default();
-    let mut encrypted = encrypt_file(
-        &source,
-        directory.path(),
-        &key,
-        &nonce,
-        b"metadata",
-        &control,
-    )
-    .unwrap();
+    let mut encrypted = encrypted_fixture(&source, directory.path(), &control);
     let last = *bytes(&encrypted).last().unwrap() ^ 1;
     encrypted.file.seek(SeekFrom::End(-1)).unwrap();
     encrypted.file.write_all(&[last]).unwrap();
@@ -185,16 +214,7 @@ fn rejected_tag_never_returns_plaintext_and_cleans_private_partial() {
     encrypted.digest = Sha256::digest(bytes(&encrypted)).into();
     let before = std::fs::read_dir(directory.path()).unwrap().count();
     let plaintext_directory = directory.path().join("never-created-plaintext");
-    let outcome = decrypt_file(
-        &encrypted,
-        &plaintext_directory,
-        &key,
-        &nonce,
-        b"metadata",
-        source.digest,
-        &control,
-    );
-    assert!(outcome.is_err());
+    assert_download_rejected(&encrypted, &plaintext_directory, source.digest, &control);
     assert!(
         !plaintext_directory.exists(),
         "rejected plaintext never reaches disk"
@@ -206,59 +226,16 @@ fn rejected_tag_never_returns_plaintext_and_cleans_private_partial() {
 fn ciphertext_digest_plaintext_digest_and_length_are_verified_independently() {
     let directory = tempfile::tempdir().unwrap();
     let source = fixture(directory.path(), b"test payload");
-    let key = [5u8; 32];
-    let nonce = [8u8; 12];
     let control = MediaFileTransferControl::default();
-    let mut encrypted = encrypt_file(
-        &source,
-        directory.path(),
-        &key,
-        &nonce,
-        b"metadata",
-        &control,
-    )
-    .unwrap();
+    let mut encrypted = encrypted_fixture(&source, directory.path(), &control);
     let plaintext_directory = directory.path().join("never-created-plaintext");
-    assert!(
-        decrypt_file(
-            &encrypted,
-            &plaintext_directory,
-            &key,
-            &nonce,
-            b"metadata",
-            [0; 32],
-            &control
-        )
-        .is_err()
-    );
+    assert_download_rejected(&encrypted, &plaintext_directory, [0; 32], &control);
     let digest = encrypted.digest;
     encrypted.digest = [0; 32];
-    assert!(
-        decrypt_file(
-            &encrypted,
-            &plaintext_directory,
-            &key,
-            &nonce,
-            b"metadata",
-            source.digest,
-            &control
-        )
-        .is_err()
-    );
+    assert_download_rejected(&encrypted, &plaintext_directory, source.digest, &control);
     encrypted.digest = digest;
     encrypted.file.as_file().set_len(encrypted.len - 1).unwrap();
-    assert!(
-        decrypt_file(
-            &encrypted,
-            &plaintext_directory,
-            &key,
-            &nonce,
-            b"metadata",
-            source.digest,
-            &control
-        )
-        .is_err()
-    );
+    assert_download_rejected(&encrypted, &plaintext_directory, source.digest, &control);
     assert!(
         !plaintext_directory.exists(),
         "failed hashes/length never create plaintext"

@@ -1063,7 +1063,7 @@ fn plan_webp(
             data_end - pos
         };
 
-        match &fourcc {
+        let copy_chunk = match &fourcc {
             b"VP8X" => {
                 if pos != 12 || chunk_size != 10 || vp8x_payload.is_some() {
                     return Err(SanitizeError::Malformed("invalid WebP VP8X chunk"));
@@ -1073,67 +1073,24 @@ fn plan_webp(
                     return Err(SanitizeError::Io);
                 }
                 vp8x_payload = Some(payload);
+                false
             }
             b"VP8 " | b"VP8L" => {
                 saw_image = true;
                 image_chunk_count = image_chunk_count.saturating_add(1);
-                push_webp_chunk(
-                    &mut body_steps,
-                    &mut body_len,
-                    &mut changed,
-                    pos,
-                    chunk_copy_len,
-                    pad == 1 && !has_source_pad,
-                );
-                saw_canonical_exif_at_end = false;
+                true
             }
-            b"ICCP" => {
-                if vp8x_payload.is_none() {
-                    changed = true;
-                } else {
-                    saw_iccp = true;
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
-                    saw_canonical_exif_at_end = false;
-                }
+            b"ICCP" if vp8x_payload.is_some() => {
+                saw_iccp = true;
+                true
             }
-            b"ALPH" => {
-                if vp8x_payload.is_none() {
-                    changed = true;
-                } else {
-                    saw_alph = true;
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
-                    saw_canonical_exif_at_end = false;
-                }
+            b"ALPH" if vp8x_payload.is_some() => {
+                saw_alph = true;
+                true
             }
-            b"ANIM" => {
-                if vp8x_payload.is_none() {
-                    changed = true;
-                } else {
-                    saw_anim = true;
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
-                    saw_canonical_exif_at_end = false;
-                }
+            b"ANIM" if vp8x_payload.is_some() => {
+                saw_anim = true;
+                true
             }
             b"ANMF" => {
                 if vp8x_payload.is_none() || chunk_size < 16 {
@@ -1145,21 +1102,10 @@ fn plan_webp(
                     plan_webp_anmf(source, pos, data_start, data_end, cancelled)?;
                 if frame_changed {
                     changed = true;
-                    for step in frame_steps {
-                        body_steps.push(step);
-                    }
+                    body_steps.extend(frame_steps);
                     body_len = body_len.saturating_add(frame_len);
-                } else {
-                    push_webp_chunk(
-                        &mut body_steps,
-                        &mut body_len,
-                        &mut changed,
-                        pos,
-                        chunk_copy_len,
-                        pad == 1 && !has_source_pad,
-                    );
                 }
-                saw_canonical_exif_at_end = false;
+                !frame_changed
             }
             b"EXIF" => {
                 let mut is_canonical_at_end = false;
@@ -1187,11 +1133,22 @@ fn plan_webp(
                 } else {
                     saw_canonical_exif_at_end = true;
                 }
+                false
             }
             _ => {
-                // Drop `XMP ` and any unknown chunks.
                 changed = true;
+                false
             }
+        };
+        if copy_chunk {
+            push_webp_chunk(
+                &mut body_steps,
+                &mut body_len,
+                &mut changed,
+                pos,
+                chunk_copy_len,
+                pad == 1 && !has_source_pad,
+            );
         }
         pos = padded_end.min(riff_end);
     }
@@ -1347,31 +1304,18 @@ fn plan_webp_anmf(
         } else {
             sub_data_end - pos
         };
-        match &fourcc {
-            b"VP8 " | b"VP8L" => {
-                saw_frame_image = true;
-                push_webp_chunk(
-                    &mut sub_steps,
-                    &mut sub_len,
-                    &mut sub_changed,
-                    pos,
-                    copy_len,
-                    pad == 1 && !has_pad,
-                );
-            }
-            b"ALPH" => {
-                push_webp_chunk(
-                    &mut sub_steps,
-                    &mut sub_len,
-                    &mut sub_changed,
-                    pos,
-                    copy_len,
-                    pad == 1 && !has_pad,
-                );
-            }
-            _ => {
-                sub_changed = true;
-            }
+        if matches!(&fourcc, b"VP8 " | b"VP8L" | b"ALPH") {
+            saw_frame_image |= &fourcc != b"ALPH";
+            push_webp_chunk(
+                &mut sub_steps,
+                &mut sub_len,
+                &mut sub_changed,
+                pos,
+                copy_len,
+                pad == 1 && !has_pad,
+            );
+        } else {
+            sub_changed = true;
         }
         pos = sub_padded_end.min(data_end);
     }

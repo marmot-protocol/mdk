@@ -55,6 +55,11 @@ pub enum AttachmentControl {
     Remove,
 }
 
+enum ExplicitDemand {
+    Join,
+    DownloadAgain,
+}
+
 /// Explicit Remove. The released media files are unlinked now, not at the
 /// next sweep, so removal frees file-backed space at once. The store is
 /// opened first: a store that cannot open fails the call before anything is
@@ -184,51 +189,30 @@ impl MarmotAppRuntime {
         &self,
         account_ref: &str,
         group: &GroupId,
-        mut target: AttachmentLocalTarget,
+        target: AttachmentLocalTarget,
     ) -> Result<Option<AttachmentAssetRef>, AppError> {
-        super::attachment_access::validate_targets(std::slice::from_mut(&mut target))?;
-        let group = hex::encode(group.as_slice());
-        let result = self
-            .attachment_read(account_ref, move |s, loopback| {
-                let now = crate::unix_now_seconds();
-                let Some(entry) = s.app_storage().attachment_control_entry(
-                    &group,
-                    &target.message_id_hex,
-                    &target.source_message_id_hex,
-                    target.attachment_index,
-                    now,
-                )?
-                else {
-                    return Ok(None);
-                };
-                let Some(epoch) = entry.source_epoch else {
-                    return Ok(None);
-                };
-                let tag: Vec<String> =
-                    serde_json::from_value(entry.slot.clone()).map_err(|_| {
-                        AppError::InvalidEncryptedMedia("invalid attachment slot".into())
-                    })?;
-                let parsed = crate::parse_media_attachment(&tag, Some(epoch), loopback)?;
-                let digest = crate::media::media_hash_from_reference(&parsed)?;
-                match s
-                    .app_storage()
-                    .request_explicit_attachment(&group, &entry, digest, now)?
-                {
-                    storage_sqlite::AttachmentDemand::Requested(reference) => Ok(Some(reference)),
-                    _ => Ok(None),
-                }
-            })
-            .await?;
-        self.wake_attachment_work();
-        Ok(result)
+        self.request_current_attachment(account_ref, group, target, ExplicitDemand::Join)
+            .await
     }
+
     /// Explicitly request the exact current source, clearing removal/cancellation.
     /// This persists demand; it does not wait for a worker or network readiness.
     pub async fn download_attachment_again(
         &self,
         account_ref: &str,
         group: &GroupId,
+        target: AttachmentLocalTarget,
+    ) -> Result<Option<AttachmentAssetRef>, AppError> {
+        self.request_current_attachment(account_ref, group, target, ExplicitDemand::DownloadAgain)
+            .await
+    }
+
+    async fn request_current_attachment(
+        &self,
+        account_ref: &str,
+        group: &GroupId,
         mut target: AttachmentLocalTarget,
+        demand: ExplicitDemand,
     ) -> Result<Option<AttachmentAssetRef>, AppError> {
         super::attachment_access::validate_targets(std::slice::from_mut(&mut target))?;
         let group = hex::encode(group.as_slice());
@@ -254,10 +238,16 @@ impl MarmotAppRuntime {
                     })?;
                 let reference = crate::parse_media_attachment(&tag, Some(epoch), loopback)?;
                 let digest = crate::media::media_hash_from_reference(&reference)?;
-                match s
-                    .app_storage()
-                    .request_attachment_download_again(&group, &entry, digest, now)?
-                {
+                let storage = s.app_storage();
+                let requested = match demand {
+                    ExplicitDemand::Join => {
+                        storage.request_explicit_attachment(&group, &entry, digest, now)?
+                    }
+                    ExplicitDemand::DownloadAgain => {
+                        storage.request_attachment_download_again(&group, &entry, digest, now)?
+                    }
+                };
+                match requested {
                     storage_sqlite::AttachmentDemand::Requested(reference) => Ok(Some(reference)),
                     _ => Ok(None),
                 }

@@ -131,6 +131,32 @@ async fn converge_until_it_takes_a_commit(
     .await;
 }
 
+fn found_and_sync(
+    phone: &mut AppClient,
+    laptop: &mut AppClient,
+    link: ConfirmedDeviceLink,
+    relay: &ScriptedPushRelayClient,
+) -> impl Future<Output = (GroupId, (usize, usize))> {
+    crate::client::boxed(move || async move {
+        laptop
+            .dev_record_confirmed_device_link(link.clone())
+            .unwrap();
+        let group = phone.dev_create_device_group(link).await.unwrap();
+        let mut cursor = 0;
+        deliver_new(laptop, relay, &mut cursor).await;
+        laptop.sync().await.unwrap();
+        let mut cursors = (cursor, cursor);
+        exchange(phone, laptop, relay, &group, &mut cursors).await;
+        (group, cursors)
+    })
+}
+
+fn assert_backups_cleared(phone: &AppClient, laptop: &AppClient, group: &GroupId) {
+    for device in [phone, laptop] {
+        assert_eq!(account_entry(device, group), AccountEntryV1::default());
+    }
+}
+
 /// A device with no device group keeps the key its confirmed words derive,
 /// writes the backups, and founds its device group with that key and
 /// itself as writer; trusting the group forgets the kept key. A sibling
@@ -348,24 +374,14 @@ async fn a_sibling_turning_off_a_founded_key_stands() {
         ..
     } = phone_and_laptop().await;
     confirm_new_words(&mut phone).await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    let mut cursors = (cursor, cursor);
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    let (group, mut cursors) = found_and_sync(&mut phone, &mut laptop, link, &relay).await;
     settings(ON, &mut laptop);
 
     laptop.turn_off_backups().await.unwrap();
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
     phone.run_due_maintenance().await.unwrap();
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
-    for device in [&phone, &laptop] {
-        assert_eq!(account_entry(device, &group), AccountEntryV1::default());
-    }
+    assert_backups_cleared(&phone, &laptop, &group);
     settings(OFF, &mut phone);
 }
 
@@ -385,15 +401,7 @@ async fn an_unsettled_creation_is_settled_before_backups_change() {
         ..
     } = phone_and_laptop().await;
     let founded_key = confirm_new_words(&mut phone).await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    let mut cursors = (cursor, cursor);
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    let (group, mut cursors) = found_and_sync(&mut phone, &mut laptop, link, &relay).await;
     let as_if_trust_failed = |phone: &AppClient, key: &[u8]| {
         let storage = phone
             .app
@@ -427,9 +435,7 @@ async fn an_unsettled_creation_is_settled_before_backups_change() {
     phone.turn_off_backups().await.unwrap();
     assert_eq!(kept(&phone), None);
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
-    for device in [&phone, &laptop] {
-        assert_eq!(account_entry(device, &group), AccountEntryV1::default());
-    }
+    assert_backups_cleared(&phone, &laptop, &group);
     settings(OFF, &mut phone);
 }
 
@@ -450,20 +456,10 @@ async fn a_joining_device_leaves_the_groups_backups_as_they_are() {
     } = phone_and_laptop().await;
     let public_key = confirm_new_words(&mut laptop).await;
     assert_eq!(kept(&laptop), Some(public_key));
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    let mut cursors = (cursor, cursor);
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    let (group, _) = found_and_sync(&mut phone, &mut laptop, link, &relay).await;
 
     assert_eq!(kept(&laptop), None);
-    for device in [&phone, &laptop] {
-        assert_eq!(account_entry(device, &group), AccountEntryV1::default());
-    }
+    assert_backups_cleared(&phone, &laptop, &group);
     settings(OFF, &mut laptop);
     settings(OFF, &mut phone);
     assert_eq!(
@@ -633,9 +629,7 @@ async fn a_reissued_turn_on_is_awaited_and_a_later_turn_off_stands() {
     let mut phone = phone_app.client("alice").await.unwrap();
     phone.run_due_maintenance().await.unwrap();
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
-    for device in [&phone, &laptop] {
-        assert_eq!(account_entry(device, &group), AccountEntryV1::default());
-    }
+    assert_backups_cleared(&phone, &laptop, &group);
     settings(OFF, &mut phone);
 }
 
@@ -818,9 +812,7 @@ async fn turning_backups_off_clears_the_entry_and_keeps_it_clear() {
         device.run_due_maintenance().await.unwrap();
     }
     exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
-    for device in [&phone, &laptop] {
-        assert_eq!(account_entry(device, &group), AccountEntryV1::default());
-    }
+    assert_backups_cleared(&phone, &laptop, &group);
 
     let phone_key = confirm_new_words(&mut phone).await;
     assert_ne!(phone_key, laptop_key);
@@ -923,15 +915,7 @@ async fn the_words_and_the_private_half_never_reach_storage() {
         .confirm_recovery_words(&answers(&kept_words))
         .await
         .unwrap();
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
-    let mut cursors = (cursor, cursor);
-    exchange(&mut phone, &mut laptop, &relay, &group, &mut cursors).await;
+    found_and_sync(&mut phone, &mut laptop, link, &relay).await;
     let committed_words = phone.begin_recovery_words().unwrap();
     phone
         .confirm_recovery_words(&answers(&committed_words))

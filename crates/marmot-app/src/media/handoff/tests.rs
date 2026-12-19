@@ -85,24 +85,21 @@ pub(super) fn record_discard_thread() {
     DISCARDED_HERE.with(|here| here.set(true));
 }
 
-/// A finished copy that never reached the host is discarded with its lease,
-/// on the runtime's blocking pool even when it is dropped on another thread
-/// (a host cancelling a finished call), never on the dropping thread.
-#[test]
-fn an_undelivered_copy_is_discarded_on_the_blocking_pool() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+fn handoff_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(8 * 1024 * 1024)
         .build()
-        .unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let lease = "44".repeat(16);
-    let copy = directory.path().join(&lease);
-    std::fs::create_dir_all(&copy).unwrap();
-    std::fs::write(copy.join("left.bin"), b"plaintext").unwrap();
-    lock_leases().insert(lease.clone(), copy.clone());
+        .unwrap()
+}
+
+fn pending_copy(
+    runtime: &tokio::runtime::Runtime,
+    lease: String,
+    copy: &std::path::Path,
+) -> PendingHandoff {
     let handoff = AttachmentHandoff {
-        lease: lease.clone(),
+        lease,
         path: copy.join("left.bin"),
         byte_count: 9,
         media_type: "application/octet-stream".into(),
@@ -114,9 +111,24 @@ fn an_undelivered_copy_is_discarded_on_the_blocking_pool() {
         ),
     };
     // Made on the blocking pool, as `open` does.
-    let pending = runtime
+    runtime
         .block_on(runtime.spawn_blocking(move || PendingHandoff::new(handoff)))
-        .unwrap();
+        .unwrap()
+}
+
+/// A finished copy that never reached the host is discarded with its lease,
+/// on the runtime's blocking pool even when it is dropped on another thread
+/// (a host cancelling a finished call), never on the dropping thread.
+#[test]
+fn an_undelivered_copy_is_discarded_on_the_blocking_pool() {
+    let runtime = handoff_runtime();
+    let directory = tempfile::tempdir().unwrap();
+    let lease = "44".repeat(16);
+    let copy = directory.path().join(&lease);
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("left.bin"), b"plaintext").unwrap();
+    lock_leases().insert(lease.clone(), copy.clone());
+    let pending = pending_copy(&runtime, lease, &copy);
     // Dropped on a plain host thread.
     std::thread::spawn(move || {
         drop(pending);
@@ -158,26 +170,8 @@ fn a_discard_lost_with_its_runtime_leaves_the_copy_to_the_wipe() {
     std::fs::create_dir_all(&copy).unwrap();
     std::fs::write(copy.join("left.bin"), b"plaintext").unwrap();
     lock_leases().insert(lease.clone(), copy.clone());
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(8 * 1024 * 1024)
-        .build()
-        .unwrap();
-    let handoff = AttachmentHandoff {
-        lease: lease.clone(),
-        path: copy.join("left.bin"),
-        byte_count: 9,
-        media_type: "application/octet-stream".into(),
-        file_name: "left.bin".into(),
-        verification: AttachmentVerification::of_bytes(
-            b"plaintext",
-            "application/octet-stream",
-            "left.bin",
-        ),
-    };
-    let pending = runtime
-        .block_on(runtime.spawn_blocking(move || PendingHandoff::new(handoff)))
-        .unwrap();
+    let runtime = handoff_runtime();
+    let pending = pending_copy(&runtime, lease, &copy);
     runtime.shutdown_background();
     drop(pending);
     assert_eq!(

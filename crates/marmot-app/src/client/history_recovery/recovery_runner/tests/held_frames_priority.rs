@@ -20,6 +20,36 @@ fn route_for(idx: u16) -> Route {
     Route::Group(group_id_for(idx))
 }
 
+fn reopen_debt(account: &Account, route: &Route, since: u64) {
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(route),
+            since,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+}
+
+fn open_windows(
+    account: &Account,
+    clock: &Clock,
+    relay: &Arc<ModelRelay>,
+    windows: [(&Route, &[u8]); 2],
+    requested: u64,
+) -> Arc<TestHost> {
+    let routes = windows.map(|(route, group_id)| RunnerRoute {
+        window: true,
+        group_id: Some(group_id.to_vec()),
+        ..required(route, &[RELAY])
+    });
+    let host = TestHost::new(account, clock, routes.into(), &[relay]);
+    for (route, _) in windows {
+        host.tails.stand(route, RELAY, requested);
+    }
+    host
+}
+
 /// Multiple required relays + NIP-77 comparison:
 /// Under `WakeScope::AllDebt`, active background groups with actual buffered
 /// live frames (`survey.held_frames`) placed at the end of a 64-group keyspace
@@ -424,14 +454,7 @@ async fn recovery_runner_demoted_active_held_frames_yields_to_quiet_fenced_group
     let (mut runner, _handle) = runner(&host, policy);
 
     for expected_streak in 1..=2 {
-        account
-            .app
-            .uncover_recovery_coverage(
-                std::slice::from_ref(&slow_active),
-                t0 - 40,
-                storage_sqlite::CopyFloorReason::Loss,
-            )
-            .unwrap();
+        reopen_debt(&account, &slow_active, t0 - 40);
         let ran_unit = ran(runner.step().await);
         assert_eq!(ran_unit.key.route, slow_active);
         let sched = account
@@ -445,14 +468,7 @@ async fn recovery_runner_demoted_active_held_frames_yields_to_quiet_fenced_group
     // Reopen debt on `slow_active` while it STILL has `held_frames`: now that
     // `route_demoted == true`, `quiet_fenced` (Class 3) MUST run ahead of
     // demoted `slow_active` (Class 5).
-    account
-        .app
-        .uncover_recovery_coverage(
-            std::slice::from_ref(&slow_active),
-            t0 - 40,
-            storage_sqlite::CopyFloorReason::Loss,
-        )
-        .unwrap();
+    reopen_debt(&account, &slow_active, t0 - 40);
     let next = ran(runner.step().await);
     assert_eq!(
         next.key.route, quiet_fenced,
@@ -529,14 +545,7 @@ async fn recovery_runner_continuously_active_held_frames_cannot_starve_quiet_fen
     let first = ran(runner.step().await);
     assert!(first.key.route == noisy_active || first.key.route == stalled_active);
     if first.key.route == noisy_active {
-        account
-            .app
-            .uncover_recovery_coverage(
-                std::slice::from_ref(&noisy_active),
-                since,
-                storage_sqlite::CopyFloorReason::Loss,
-            )
-            .unwrap();
+        reopen_debt(&account, &noisy_active, since);
     }
     let second = ran(runner.step().await);
     assert!(second.key.route == noisy_active || second.key.route == stalled_active);
@@ -545,28 +554,14 @@ async fn recovery_runner_continuously_active_held_frames_cannot_starve_quiet_fen
         "within Class 2, round-robin serves both active groups before repeating"
     );
 
-    account
-        .app
-        .uncover_recovery_coverage(
-            std::slice::from_ref(&noisy_active),
-            since,
-            storage_sqlite::CopyFloorReason::Loss,
-        )
-        .unwrap();
+    reopen_debt(&account, &noisy_active, since);
     let third = ran(runner.step().await);
     assert_eq!(third.key.route, noisy_active);
 
     // Even with newly uncovered debt while still in `held_frames`,
     // `noisy_active` has hit its per-route hourly quota and `stalled_active`
     // is backed off -> `quiet_fenced` runs immediately.
-    account
-        .app
-        .uncover_recovery_coverage(
-            std::slice::from_ref(&noisy_active),
-            since,
-            storage_sqlite::CopyFloorReason::Loss,
-        )
-        .unwrap();
+    reopen_debt(&account, &noisy_active, since);
     let fourth = ran(runner.step().await);
     assert_eq!(
         fourth.key.route, quiet_fenced,
@@ -680,25 +675,16 @@ async fn recovery_runner_separates_mixed_fence_open_windows_and_preserves_audit_
         let relay = ModelRelay::new(RELAY, caps(500, true))
             .with_group_batching()
             .build();
-        let host = TestHost::new(
+        let host = open_windows(
             &account,
             &clock,
-            vec![
-                RunnerRoute {
-                    window: true,
-                    group_id: Some(fenced_group_id.clone()),
-                    ..required(&fenced_route, &[RELAY])
-                },
-                RunnerRoute {
-                    window: true,
-                    group_id: Some(unfenced_group_id.clone()),
-                    ..required(&unfenced_route, &[RELAY])
-                },
+            &relay,
+            [
+                (&fenced_route, &fenced_group_id),
+                (&unfenced_route, &unfenced_group_id),
             ],
-            &[&relay],
+            requested,
         );
-        host.tails.stand(&fenced_route, RELAY, requested);
-        host.tails.stand(&unfenced_route, RELAY, requested);
         // Only `fenced_route` carries a quiet fence (no buffered live frames).
         host.set_counts(vec![LiveCount {
             routes: vec![fenced_route.clone()],
@@ -769,25 +755,13 @@ async fn recovery_runner_separates_mixed_fence_open_windows_and_preserves_audit_
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_group_batching()
         .build();
-    let host = TestHost::new(
+    let host = open_windows(
         &account,
         &clock,
-        vec![
-            RunnerRoute {
-                window: true,
-                group_id: Some(group_a.clone()),
-                ..required(&open_a, &[RELAY])
-            },
-            RunnerRoute {
-                window: true,
-                group_id: Some(group_b.clone()),
-                ..required(&open_b, &[RELAY])
-            },
-        ],
-        &[&relay],
+        &relay,
+        [(&open_a, &group_a), (&open_b, &group_b)],
+        requested,
     );
-    host.tails.stand(&open_a, RELAY, requested);
-    host.tails.stand(&open_b, RELAY, requested);
     host.set_counts(vec![LiveCount {
         routes: vec![open_a.clone(), open_b.clone()],
         relay: RELAY.to_owned(),
