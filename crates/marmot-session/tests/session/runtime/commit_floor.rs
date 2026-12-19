@@ -29,24 +29,7 @@ impl FloorFixture {
         let alice_seed: &'static [u8] = name.as_bytes();
         let mut alice = session(&alice_path, &key, alice_seed);
         let mut bob = session(dir.path().join(format!("bob-{name}.sqlite")), &key, b"bob");
-        let created = alice
-            .create_group(CreateGroupRequest {
-                name: name.into(),
-                description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .await
-            .unwrap();
-        let group_id = created.group_id.clone();
-        let (create_pending, welcome) = match &created.effects.publish[0] {
-            PublishWork::GroupCreated { pending, welcomes } => (*pending, seal_and_bind(&mut alice, welcomes).await.remove(0)),
-            other => panic!("expected GroupCreated publish work, got {other:?}"),
-        };
-        alice.confirm_published(create_pending).await.unwrap();
-        bob.ingest(welcome).await.unwrap();
+        let group_id = joined_pair(&mut alice, &mut bob, name).await;
         let policy = StaticTransportRouting::new(vec![TransportEndpoint(
             "wss://commit-floor-inbox.example".into(),
         )])
@@ -79,25 +62,16 @@ impl FloorFixture {
         alice: AccountDeviceSession,
         adapter: &RecordingAdapter,
     ) -> AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages> {
-        AccountDeviceRuntime::new(
+        fanout_runtime(
             alice,
             adapter.clone(),
             self.policy.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
             self.wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
         )
     }
 
     fn rename(&self) -> SendIntent {
-        SendIntent::UpdateGroupData {
-            group_id: self.group_id.clone(),
-            name: Some("renamed".into()),
-            description: None,
-        }
+        rename_intent(self.group_id.clone(), "renamed")
     }
 }
 
@@ -139,10 +113,7 @@ async fn a_commit_every_relay_refuses_for_size_rolls_back_unsent() {
 
     let effects = runtime.send(fixture.rename()).await.unwrap();
 
-    assert!(matches!(
-        effects.pending.as_slice(),
-        [PendingResolution::RolledBack { .. }]
-    ));
+    assert_one_rollback(&effects.pending);
     assert!(
         matches!(
             effects.failures.as_slice(),
@@ -177,7 +148,7 @@ async fn a_self_update_every_relay_refuses_for_size_waits_for_the_tree_to_change
         runtime.run_due_maintenance().await.unwrap();
     }
     assert_eq!(built(&adapter), 1, "refused once");
-    let waiting = runtime.session().maintenance_obligation(&obligation).unwrap().unwrap();
+    let waiting = stored_obligation(&runtime, &obligation);
     assert_eq!(waiting.last_failure_code.as_deref(), Some("event_too_large"));
 
     for _ in 0..3 {
@@ -215,10 +186,7 @@ async fn a_commit_one_relay_refuses_for_size_confirms_on_the_other() {
 
     let effects = runtime.send(fixture.rename()).await.unwrap();
 
-    assert!(matches!(
-        effects.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
+    assert_one_confirmation(&effects.pending);
     assert_eq!(runtime.session().epoch(&fixture.group_id).unwrap().0, 2);
     let refused = effects
         .reports
@@ -269,10 +237,7 @@ async fn a_stalled_size_check_holds_back_no_other_relay() {
         .expect("the ready relay's send waits for no other relay's check")
         .unwrap();
 
-    assert!(matches!(
-        effects.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
+    assert_one_confirmation(&effects.pending);
     let commit_targets = || {
         adapter
             .commit_publishes()
@@ -283,13 +248,7 @@ async fn a_stalled_size_check_holds_back_no_other_relay() {
     assert_eq!(commit_targets(), vec![vec![ready.clone()]]);
     let stored = runtime.session().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1);
-    let index = stored[0]
-        .request()
-        .target
-        .endpoints()
-        .iter()
-        .position(|target| *target == stalled)
-        .unwrap();
+    let index = fanout_index(&stored[0], &stalled);
     assert_eq!(
         stored[0].target_status(index),
         Some(FanoutTargetStatus::NotAttempted)
@@ -316,10 +275,7 @@ async fn a_stalled_size_check_holds_back_no_other_relay() {
 
     let effects = runtime.send(fixture.rename()).await.unwrap();
 
-    assert!(matches!(
-        effects.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
+    assert_one_confirmation(&effects.pending);
     assert_eq!(adapter.commit_size_checks().len(), 2);
     assert!(
         adapter
@@ -329,13 +285,7 @@ async fn a_stalled_size_check_holds_back_no_other_relay() {
         "no send to the relay checked late"
     );
     let stored = runtime.session().outbound_fanouts().unwrap();
-    let index = stored[0]
-        .request()
-        .target
-        .endpoints()
-        .iter()
-        .position(|target| *target == late)
-        .unwrap();
+    let index = fanout_index(&stored[0], &late);
     assert_eq!(
         stored[0].target_status(index),
         Some(FanoutTargetStatus::NotAttempted)
@@ -353,8 +303,7 @@ async fn a_size_refusal_before_marking_leaves_no_attempt_behind() {
     let (fixture, alice) = FloorFixture::new("floor-no-attempt", &[&refusing, &held]).await;
     let adapter = RecordingAdapter::default();
     adapter.refuse_commits_as_too_large(vec![refusing.clone()]);
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((held.clone(), Arc::new(tokio::sync::Semaphore::new(0))));
+    gate_relay(&adapter, held.clone());
     let mut runtime = fixture.runtime(alice, &adapter);
     crash_when(runtime.send(fixture.rename()), || !adapter.publishes().is_empty()).await;
     drop(runtime);
@@ -362,26 +311,18 @@ async fn a_size_refusal_before_marking_leaves_no_attempt_behind() {
     let stored = fixture.reopen().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1);
     let fanout = &stored[0];
-    let index = |endpoint: &TransportEndpoint| {
-        fanout
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == endpoint)
-            .unwrap()
-    };
+    let refused_index = fanout_index(fanout, &refusing);
     assert_eq!(
-        fanout.target_status(index(&refusing)),
+        fanout.target_status(refused_index),
         Some(FanoutTargetStatus::Failed)
     );
-    assert_eq!(fanout.target_attempt_count(index(&refusing)), 0);
+    assert_eq!(fanout.target_attempt_count(refused_index), 0);
     assert_eq!(
-        fanout.target_failure(index(&refusing)),
+        fanout.target_failure(refused_index),
         Some(&RecordingAdapter::commit_size_refusal(&refusing))
     );
     assert_eq!(
-        fanout.target_status(index(&held)),
+        fanout.target_status(fanout_index(fanout, &held)),
         Some(FanoutTargetStatus::Attempting)
     );
 
@@ -407,10 +348,7 @@ async fn a_size_refusal_before_marking_leaves_no_attempt_behind() {
     );
 
     let effects = restarted.resume_outbound_fanouts().await.unwrap();
-    assert!(matches!(
-        effects.pending.as_slice(),
-        [PendingResolution::RolledBack { .. }]
-    ));
+    assert_one_rollback(&effects.pending);
     assert!(matches!(
         effects.failures.as_slice(),
         [marmot_session::PublishFailure { oversized, .. }] if *oversized == oversized_commit()
@@ -434,8 +372,7 @@ async fn a_size_refusal_after_an_interrupted_send_keeps_the_commit_pending() {
     let relay = TransportEndpoint("wss://floor-interrupted.example".into());
     let (fixture, alice) = FloorFixture::new("floor-interrupted", &[&relay]).await;
     let adapter = RecordingAdapter::default();
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((relay.clone(), Arc::new(tokio::sync::Semaphore::new(0))));
+    gate_relay(&adapter, relay.clone());
     let mut runtime = fixture.runtime(alice, &adapter);
     crash_when(runtime.send(fixture.rename()), || !adapter.publishes().is_empty()).await;
     drop(runtime);
@@ -534,16 +471,7 @@ async fn a_relay_that_answered_rate_limited_keeps_the_commit_pending() {
     assert_eq!(adapter.publishes().len(), 3, "the rate-limited relay was retried");
     let stored = runtime.session().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1);
-    let status = |endpoint: &TransportEndpoint| {
-        let index = stored[0]
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == endpoint)
-            .unwrap();
-        stored[0].target_status(index)
-    };
+    let status = |endpoint| stored[0].target_status(fanout_index(&stored[0], endpoint));
     assert_eq!(status(&limited), Some(FanoutTargetStatus::PossiblyExposed));
     assert_eq!(status(&refusing), Some(FanoutTargetStatus::Failed));
     assert!(matches!(stored[0].mls_state(), FanoutMlsState::Pending(_)));
@@ -603,21 +531,12 @@ async fn a_held_relay_keeps_the_exposure_it_had() {
     assert!(epoch_is_pending(&runtime, &fixture));
     let stored = runtime.session().outbound_fanouts().unwrap();
     let fanout = &stored[0];
-    let index = |endpoint: &TransportEndpoint| {
-        fanout
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == endpoint)
-            .unwrap()
-    };
     assert_eq!(
-        fanout.target_status(index(&exposed)),
+        fanout.target_status(fanout_index(fanout, &exposed)),
         Some(FanoutTargetStatus::PossiblyExposed)
     );
     assert_eq!(
-        fanout.target_status(index(&fresh)),
+        fanout.target_status(fanout_index(fanout, &fresh)),
         Some(FanoutTargetStatus::RetryableUnavailable)
     );
     assert!(matches!(fanout.mls_state(), FanoutMlsState::Pending(_)));
@@ -638,39 +557,12 @@ async fn a_relay_answer_stored_before_the_upgrade_keeps_the_commit_pending() {
         let answered = TransportEndpoint(format!("wss://{name}-answered.example"));
         let refusing = TransportEndpoint(format!("wss://{name}-refusing.example"));
         let (fixture, alice) = FloorFixture::new(name, &[&answered, &refusing]).await;
-        let failure = |endpoint: &TransportEndpoint, kind, category, pre_send| {
-            TransportEndpointFailure {
-                endpoint: endpoint.clone(),
-                reason: "scripted".into(),
-                kind,
-                rejection_category: category,
-                size_class: None,
-                required_pow_difficulty: None,
-                pre_send,
-            }
-        };
         let adapter = RecordingAdapter::default();
         adapter.script_failures(
             answered.clone(),
-            vec![
-                failure(&answered, TransportEndpointFailureKind::RetryableUnavailable, None, true),
-                failure(
-                    &answered,
-                    TransportEndpointFailureKind::TerminalRejected,
-                    Some(TransportEndpointRejectionCategory::Invalid),
-                    false,
-                ),
-            ],
+            vec![unreachable(&answered), invalid_relay_answer(&answered)],
         );
-        adapter.script_failures(
-            refusing.clone(),
-            vec![failure(
-                &refusing,
-                TransportEndpointFailureKind::TerminalRejected,
-                Some(TransportEndpointRejectionCategory::Invalid),
-                false,
-            )],
-        );
+        adapter.script_failures(refusing.clone(), vec![invalid_relay_answer(&refusing)]);
         let mut runtime = fixture.runtime(alice, &adapter);
         let first = runtime.send(fixture.rename()).await.unwrap();
         assert!(first.pending.is_empty(), "{name}: {:?}", first.pending);
@@ -679,23 +571,12 @@ async fn a_relay_answer_stored_before_the_upgrade_keeps_the_commit_pending() {
         // Rewrite the waiting target as the previous release stored an answer.
         let alice = fixture.reopen();
         let stored = alice.outbound_fanouts().unwrap().remove(0);
-        let index = stored
-            .request()
-            .target
-            .endpoints()
-            .iter()
-            .position(|target| target == &answered)
-            .unwrap();
+        let index = fanout_index(&stored, &answered);
         assert_eq!(
             stored.target_status(index),
             Some(FanoutTargetStatus::RetryableUnavailable)
         );
-        let answer = failure(
-            &answered,
-            TransportEndpointFailureKind::RetryableUnavailable,
-            Some(TransportEndpointRejectionCategory::RateLimited),
-            false,
-        );
+        let answer = rate_limited(&answered);
         let mut row = serde_json::to_value(&stored).unwrap();
         row["target_failures"][index] = serde_json::to_value(&answer).unwrap();
         assert!(!row.to_string().contains("pre_send"), "{name}: no proof field");

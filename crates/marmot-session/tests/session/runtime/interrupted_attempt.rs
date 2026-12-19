@@ -16,29 +16,11 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
         &key,
         b"bob-interrupted",
     );
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "interrupted attempt".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let group_id = created.group_id.clone();
-    let (create_pending, welcome) = match &created.effects.publish[0] {
-        PublishWork::GroupCreated { pending, welcomes } => (*pending, seal_and_bind(&mut alice, welcomes).await.remove(0)),
-        other => panic!("expected GroupCreated publish work, got {other:?}"),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    bob.ingest(welcome).await.unwrap();
+    let group_id = joined_pair(&mut alice, &mut bob, "interrupted attempt").await;
 
     let relay = TransportEndpoint("wss://interrupted-attempt.example".into());
     let adapter = RecordingAdapter::default();
-    *adapter.inner.endpoint_gate.lock().unwrap() =
-        Some((relay.clone(), Arc::new(tokio::sync::Semaphore::new(0))));
+    gate_relay(&adapter, relay.clone());
     let policy = StaticTransportRouting::new(vec![TransportEndpoint(
         "wss://interrupted-attempt-inbox.example".into(),
     )])
@@ -48,24 +30,10 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
         vec![relay.clone()],
     );
     let wall = Arc::new(TestWallClock::new(100_000));
-    let mut runtime = AccountDeviceRuntime::new(
-        alice,
-        adapter.clone(),
-        policy.clone(),
-        RecordingKeyPackages::default(),
-    )
-    .with_maintenance_sources(
-        wall.clone(),
-        Arc::new(TestMonotonicClock::default()),
-        Arc::new(TestRandom::new(0)),
-    );
+    let mut runtime = fanout_runtime(alice, adapter.clone(), policy.clone(), wall.clone());
 
     // The relay holds the attempt open; the process dies while it is in flight.
-    let mut send = Box::pin(runtime.send(SendIntent::UpdateGroupData {
-        group_id: group_id.clone(),
-        name: Some("interrupted".into()),
-        description: None,
-    }));
+    let mut send = Box::pin(runtime.send(rename_intent(group_id.clone(), "interrupted")));
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
             _ = async {
@@ -100,16 +68,11 @@ async fn interrupted_commit_attempt_stays_possibly_exposed_after_restart() {
         TransportEndpointFailureKind::TerminalRejected,
     );
     let reopen = || {
-        AccountDeviceRuntime::new(
+        fanout_runtime(
             session(&alice_path, &key, b"alice-interrupted"),
             adapter.clone(),
             policy.clone(),
-            RecordingKeyPackages::default(),
-        )
-        .with_maintenance_sources(
             wall.clone(),
-            Arc::new(TestMonotonicClock::default()),
-            Arc::new(TestRandom::new(0)),
         )
     };
     let mut restarted = reopen();

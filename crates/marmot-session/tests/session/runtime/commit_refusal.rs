@@ -14,6 +14,29 @@ type RelayAnswer = fn(&TransportEndpoint) -> TransportEndpointFailure;
 
 const HOUR: u64 = 60 * 60;
 
+impl RecordingAdapter {
+    fn unavailable(&self, endpoints: Vec<TransportEndpoint>) {
+        self.fail_endpoints_as(
+            endpoints,
+            TransportEndpointFailureKind::RetryableUnavailable,
+        );
+    }
+
+    fn possibly_exposed(&self, endpoints: Vec<TransportEndpoint>) {
+        self.fail_endpoints_as(endpoints, TransportEndpointFailureKind::PossiblyExposed);
+    }
+}
+
+fn fanout_index(fanout: &OutboundFanout, endpoint: &TransportEndpoint) -> usize {
+    fanout
+        .request()
+        .target
+        .endpoints()
+        .iter()
+        .position(|target| target == endpoint)
+        .unwrap()
+}
+
 /// A relay's answer as the adapter reports it, sent to the relay.
 fn relay_answer(
     endpoint: &TransportEndpoint,
@@ -50,6 +73,14 @@ fn too_large_after_ambiguity(endpoint: &TransportEndpoint) -> TransportEndpointF
         endpoint,
         TransportEndpointFailureKind::PossiblyExposed,
         Some(TransportEndpointRejectionCategory::TooLarge),
+    )
+}
+
+fn invalid_relay_answer(endpoint: &TransportEndpoint) -> TransportEndpointFailure {
+    relay_answer(
+        endpoint,
+        TransportEndpointFailureKind::TerminalRejected,
+        Some(TransportEndpointRejectionCategory::Invalid),
     )
 }
 
@@ -110,13 +141,7 @@ fn stored_fanout(runtime: &FloorRuntime, endpoint: &TransportEndpoint) -> (Outbo
     let mut stored = runtime.session().outbound_fanouts().unwrap();
     assert_eq!(stored.len(), 1, "{stored:?}");
     let fanout = stored.remove(0);
-    let index = fanout
-        .request()
-        .target
-        .endpoints()
-        .iter()
-        .position(|target| target == endpoint)
-        .unwrap();
+    let index = fanout_index(&fanout, endpoint);
     (fanout, index)
 }
 
@@ -264,7 +289,7 @@ async fn a_size_answer_after_ambiguity_refuses_only_a_confirmed_commit() {
     fixture.wall.set(100_000 + HOUR);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
     assert_eq!(publishes_to(&adapter, &only), 2, "the relay was retried");
-    assert!(matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]));
+    assert_one_confirmation(&effects.pending);
 
     // `blocked:` after a timeout: a policy answer, so the relay stays owed.
     let (fixture, alice) = FloorFixture::new("ambiguity-blocked", &[&accepting, &refusing]).await;
@@ -333,7 +358,7 @@ async fn a_clean_size_answer_after_an_earlier_call_refuses_only_a_confirmed_comm
     fixture.wall.set(100_000 + 2 * HOUR);
     let effects = runtime.resume_outbound_fanouts().await.unwrap();
     assert_eq!(publishes_to(&adapter, &only), 3, "the relay was retried");
-    assert!(matches!(effects.pending.as_slice(), [PendingResolution::Confirmed { .. }]));
+    assert_one_confirmation(&effects.pending);
 }
 
 /// P5, the size check before resending (mdk#2332): the relay's first call
@@ -514,11 +539,7 @@ async fn a_late_refusal_warns_and_an_acknowledged_one_never_returns() {
     runtime.send(fixture.rename()).await.unwrap();
     let refused_commit = undelivered(&runtime, &fixture).unwrap().message_id;
     runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: fixture.group_id.clone(),
-            name: Some("renamed again".into()),
-            description: None,
-        })
+        .send(rename_intent(fixture.group_id.clone(), "renamed again"))
         .await
         .unwrap();
     assert_eq!(runtime.session().outbound_fanouts().unwrap().len(), 1, "the newer commit is delivered");
@@ -610,22 +631,25 @@ async fn a_refusal_outlives_later_commits_and_the_hold_waits_on_the_newest() {
         .with_maintenance_timing(MaintenanceTiming::immediate());
     runtime.send(fixture.rename()).await.unwrap();
     let refused_commit = undelivered(&runtime, &fixture).unwrap().message_id;
-    let phase = |runtime: &FloorRuntime, id| runtime.session().maintenance_obligation(id).unwrap().unwrap();
 
     let held = runtime.schedule_manual_self_update(&fixture.group_id).unwrap();
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(phase(&runtime, &held).last_failure_code.as_deref(), Some("commit_delivery_hold"));
+    assert_eq!(
+        stored_obligation(&runtime, &held)
+            .last_failure_code
+            .as_deref(),
+        Some("commit_delivery_hold")
+    );
     fixture.wall.set(100_000 + HOUR);
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    assert_eq!(phase(&runtime, &held).phase, cgka_traits::MaintenancePhase::Complete);
+    assert_eq!(
+        stored_obligation(&runtime, &held).phase,
+        cgka_traits::MaintenancePhase::Complete
+    );
     runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: fixture.group_id.clone(),
-            name: Some("renamed again".into()),
-            description: None,
-        })
+        .send(rename_intent(fixture.group_id.clone(), "renamed again"))
         .await
         .unwrap();
     let report = undelivered(&runtime, &fixture).unwrap();
@@ -636,17 +660,13 @@ async fn a_refusal_outlives_later_commits_and_the_hold_waits_on_the_newest() {
     // report names is an hour old.
     adapter.script_failures(refusing.clone(), vec![timed_out(&refusing)]);
     runtime
-        .send(SendIntent::UpdateGroupData {
-            group_id: fixture.group_id.clone(),
-            name: Some("renamed once more".into()),
-            description: None,
-        })
+        .send(rename_intent(fixture.group_id.clone(), "renamed once more"))
         .await
         .unwrap();
     let next = runtime.schedule_manual_self_update(&fixture.group_id).unwrap();
     runtime.run_due_maintenance().await.unwrap();
     runtime.run_due_maintenance().await.unwrap();
-    let next = phase(&runtime, &next);
+    let next = stored_obligation(&runtime, &next);
     assert_eq!(next.phase, cgka_traits::MaintenancePhase::Retry);
     assert_eq!(next.last_failure_code.as_deref(), Some("commit_delivery_hold"));
 }
