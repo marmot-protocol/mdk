@@ -213,11 +213,7 @@ where
         if ciphersuite == DEFAULT_CIPHERSUITE_ID {
             for secondary_cs in self.session.secondary_ciphersuite_ids() {
                 if let Some(secondary) = self.session.key_package_lifecycle_for(secondary_cs)?
-                    && (secondary.authored_event_id.is_some()
-                        || secondary
-                            .pending_replacement
-                            .as_ref()
-                            .is_some_and(|pending| pending.signed_event.is_some()))
+                    && Self::slot_has_published_or_signed_pending(&secondary)
                 {
                     let supersede_at = secondary
                         .pending_replacement
@@ -397,7 +393,7 @@ where
         ciphersuite: u16,
         event_id: &MessageId,
     ) -> AccountResult<bool> {
-        let mut endpoints = self.routing.key_package_endpoints().to_vec();
+        let mut endpoints = self.routing.key_package_endpoints();
         if let Some(lifecycle) = self.session.key_package_lifecycle_for(ciphersuite)? {
             for target in &lifecycle.publication_targets {
                 if !endpoints.contains(&target.endpoint) {
@@ -411,7 +407,7 @@ where
         let now = self.wall_clock.now();
         let refresh_at = self.make_refresh_due_for(ciphersuite, now)?;
         let deletion = KeyPackageEventDeletion {
-            account_id: self.session.self_id().clone(),
+            account_id: self.session.self_id(),
             event_id: event_id.clone(),
             created_at: now,
             endpoints,
