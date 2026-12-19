@@ -532,6 +532,15 @@ fn try_from_raw_record(
 mod tests {
     use super::*;
 
+    fn read_upload(app: &SqliteAppStorage, id: &str) -> PreparedGroupImageUploadRecord {
+        app.prepared_group_image_upload(id).unwrap().unwrap()
+    }
+
+    fn stage(app: &SqliteAppStorage, id: String, at: u64) {
+        app.stage_prepared_group_image_upload(&staged_record_with(id, at))
+            .unwrap();
+    }
+
     fn staged_record() -> PreparedGroupImageUploadRecord {
         PreparedGroupImageUploadRecord {
             upload_id: "upload-1".into(),
@@ -559,64 +568,36 @@ mod tests {
 
     #[test]
     fn staged_upload_moves_through_failure_upload_and_consumption_and_drops_its_secrets() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .stage_prepared_group_image_upload(&staged_record())
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        app.stage_prepared_group_image_upload(&staged_record())
             .unwrap();
-        assert_eq!(
-            store
-                .app_storage()
-                .prepared_group_image_upload("upload-1")
-                .unwrap()
-                .unwrap(),
-            staged_record()
-        );
+        assert_eq!(read_upload(&app, "upload-1"), staged_record());
 
-        store
-            .app_storage()
-            .mark_prepared_group_image_upload_failed("upload-1", "blob_store", 11)
+        app.mark_prepared_group_image_upload_failed("upload-1", "blob_store", 11)
             .unwrap();
-        let failed = store
-            .app_storage()
-            .prepared_group_image_upload("upload-1")
-            .unwrap()
-            .unwrap();
+        let failed = read_upload(&app, "upload-1");
         assert_eq!(failed.state, PreparedGroupImageUploadState::Failed);
         assert_eq!(failed.attempt_count, 1);
         assert_eq!(failed.last_error_kind.as_deref(), Some("blob_store"));
 
-        store
-            .app_storage()
-            .mark_prepared_group_image_upload_uploaded("upload-1", 12)
+        app.mark_prepared_group_image_upload_uploaded("upload-1", 12)
             .unwrap();
         let report =
             r#"[1,[{"account_id_hex":"account","status":"selected","selected_device_count":2}]]"#;
-        store
-            .app_storage()
-            .save_prepared_image_members("upload-1", report)
+        app.save_prepared_image_members("upload-1", report).unwrap();
+        app.consume_prepared_group_image_upload("upload-1", "abcd", 13)
             .unwrap();
-        store
-            .app_storage()
-            .consume_prepared_group_image_upload("upload-1", "abcd", 13)
-            .unwrap();
-        let consumed = store
-            .app_storage()
-            .prepared_group_image_upload("upload-1")
-            .unwrap()
-            .unwrap();
+        let consumed = read_upload(&app, "upload-1");
         assert_eq!(consumed.state, PreparedGroupImageUploadState::Consumed);
         assert_eq!(consumed.group_id_hex.as_deref(), Some("abcd"));
         assert_eq!(consumed.member_outcomes_json.as_deref(), Some(report));
-        assert!(
-            matches!(store.app_storage().save_prepared_image_members("upload-1", "[]"), Err(StorageError::Backend(message)) if message == "prepared group image upload is not ready for member resolution")
-        );
+        assert!(matches!(
+            app.save_prepared_image_members("upload-1", "[]"),
+            Err(StorageError::Backend(message))
+                if message == "prepared group image upload is not ready for member resolution"
+        ));
         assert_eq!(
-            store
-                .app_storage()
-                .prepared_group_image_upload("upload-1")
-                .unwrap()
-                .unwrap()
+            read_upload(&app, "upload-1")
                 .member_outcomes_json
                 .as_deref(),
             Some(report)
@@ -629,35 +610,17 @@ mod tests {
 
     #[test]
     fn uploaded_and_consumed_transitions_are_idempotent() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        store
-            .app_storage()
-            .stage_prepared_group_image_upload(&staged_record())
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        app.stage_prepared_group_image_upload(&staged_record())
             .unwrap();
-        store
-            .app_storage()
-            .mark_prepared_group_image_upload_uploaded("upload-1", 11)
+        app.mark_prepared_group_image_upload_uploaded("upload-1", 11)
             .unwrap();
-        store
-            .app_storage()
-            .mark_prepared_group_image_upload_uploaded("upload-1", 12)
+        app.mark_prepared_group_image_upload_uploaded("upload-1", 12)
             .unwrap();
-        assert_eq!(
-            store
-                .app_storage()
-                .prepared_group_image_upload("upload-1")
-                .unwrap()
-                .unwrap()
-                .attempt_count,
-            1
-        );
-        store
-            .app_storage()
-            .consume_prepared_group_image_upload("upload-1", "abcd", 13)
+        assert_eq!(read_upload(&app, "upload-1").attempt_count, 1);
+        app.consume_prepared_group_image_upload("upload-1", "abcd", 13)
             .unwrap();
-        store
-            .app_storage()
-            .consume_prepared_group_image_upload("upload-1", "abcd", 14)
+        app.consume_prepared_group_image_upload("upload-1", "abcd", 14)
             .unwrap();
     }
 
@@ -684,47 +647,27 @@ mod tests {
         }
         let reopened = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         assert_eq!(
-            reopened
-                .app_storage()
-                .prepared_group_image_upload("upload-1")
-                .unwrap()
-                .unwrap(),
+            read_upload(&reopened.app_storage(), "upload-1"),
             staged_record()
         );
     }
 
     #[test]
     fn active_uploads_are_capped_and_expired_rows_reclaim_capacity() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let now = ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS + 100;
         for index in 0..MAX_ACTIVE_PREPARED_GROUP_IMAGE_UPLOADS {
-            store
-                .app_storage()
-                .stage_prepared_group_image_upload(&staged_record_with(
-                    format!("upload-{index}"),
-                    now,
-                ))
-                .unwrap();
+            stage(&app, format!("upload-{index}"), now);
         }
         assert!(
-            store
-                .app_storage()
-                .stage_prepared_group_image_upload(&staged_record_with("over-cap".into(), now,))
+            app.stage_prepared_group_image_upload(&staged_record_with("over-cap".into(), now,))
                 .is_err()
         );
 
         let after_ttl = now + ACTIVE_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS + 1;
-        store
-            .app_storage()
-            .stage_prepared_group_image_upload(&staged_record_with(
-                "after-expiry".into(),
-                after_ttl,
-            ))
-            .unwrap();
+        stage(&app, "after-expiry".into(), after_ttl);
         assert_eq!(
-            store
-                .app_storage()
-                .list_prepared_group_image_upload_statuses()
+            app.list_prepared_group_image_upload_statuses()
                 .unwrap()
                 .len(),
             1
@@ -733,34 +676,21 @@ mod tests {
 
     #[test]
     fn consumed_idempotency_markers_evict_oldest_at_bound() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let now = CONSUMED_PREPARED_GROUP_IMAGE_UPLOAD_TTL_SECONDS + 100;
         for index in 0..=MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS {
             let upload_id = format!("upload-{index:04}");
-            store
-                .app_storage()
-                .stage_prepared_group_image_upload(&staged_record_with(
-                    upload_id.clone(),
-                    now + index as u64,
-                ))
+            stage(&app, upload_id.clone(), now + index as u64);
+            app.mark_prepared_group_image_upload_uploaded(&upload_id, now + index as u64)
                 .unwrap();
-            store
-                .app_storage()
-                .mark_prepared_group_image_upload_uploaded(&upload_id, now + index as u64)
-                .unwrap();
-            store
-                .app_storage()
-                .consume_prepared_group_image_upload(
-                    &upload_id,
-                    &format!("group-{index}"),
-                    now + index as u64,
-                )
-                .unwrap();
-        }
-        let rows = store
-            .app_storage()
-            .list_prepared_group_image_upload_statuses()
+            app.consume_prepared_group_image_upload(
+                &upload_id,
+                &format!("group-{index}"),
+                now + index as u64,
+            )
             .unwrap();
+        }
+        let rows = app.list_prepared_group_image_upload_statuses().unwrap();
         assert_eq!(rows.len(), MAX_CONSUMED_PREPARED_GROUP_IMAGE_UPLOADS);
         assert!(rows.iter().all(|row| row.upload_id != "upload-0000"));
     }
@@ -769,13 +699,7 @@ mod tests {
     /// group must never name an image that was never uploaded.
     #[test]
     fn only_an_uploaded_record_is_consumed_and_unknown_uploads_are_not_found() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        let record = || {
-            app.prepared_group_image_upload("upload-1")
-                .unwrap()
-                .unwrap()
-        };
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let not_ready = |result: StorageResult<()>| match result {
             Err(StorageError::Backend(message)) => {
                 assert_eq!(
@@ -788,25 +712,25 @@ mod tests {
         app.stage_prepared_group_image_upload(&staged_record())
             .unwrap();
         not_ready(app.consume_prepared_group_image_upload("upload-1", "abcd", 11));
-        assert_eq!(record(), staged_record());
+        assert_eq!(read_upload(&app, "upload-1"), staged_record());
         app.mark_prepared_group_image_upload_failed("upload-1", "blob_store", 12)
             .unwrap();
-        let failed = record();
+        let failed = read_upload(&app, "upload-1");
         not_ready(app.consume_prepared_group_image_upload("upload-1", "abcd", 13));
-        assert_eq!(record(), failed);
+        assert_eq!(read_upload(&app, "upload-1"), failed);
 
         app.mark_prepared_group_image_upload_uploaded("upload-1", 14)
             .unwrap();
         app.consume_prepared_group_image_upload("upload-1", "abcd", 15)
             .unwrap();
-        let consumed = record();
+        let consumed = read_upload(&app, "upload-1");
         not_ready(app.consume_prepared_group_image_upload("upload-1", "other", 16));
         // Marks on a consumed record are no-ops.
         app.mark_prepared_group_image_upload_uploaded("upload-1", 17)
             .unwrap();
         app.mark_prepared_group_image_upload_failed("upload-1", "late", 18)
             .unwrap();
-        assert_eq!(record(), consumed);
+        assert_eq!(read_upload(&app, "upload-1"), consumed);
 
         assert!(matches!(
             app.consume_prepared_group_image_upload("missing", "abcd", 19),
@@ -825,8 +749,7 @@ mod tests {
     /// Staging accepts only a fresh, unbound record; each row breaks one rule.
     #[test]
     fn staging_refuses_anything_but_an_unbound_fresh_record() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         type BreakRule = fn(&mut PreparedGroupImageUploadRecord);
         let rows: [(&str, BreakRule); 9] = [
             ("uploaded", |r| {
@@ -863,16 +786,12 @@ mod tests {
     /// holds them, oldest first, without the image, ciphertext or secret.
     #[test]
     fn the_status_list_answers_each_records_status_oldest_first() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        app.stage_prepared_group_image_upload(&staged_record_with("upload-b".into(), 20))
-            .unwrap();
-        app.stage_prepared_group_image_upload(&staged_record_with("upload-a".into(), 10))
-            .unwrap();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        stage(&app, "upload-b".into(), 20);
+        stage(&app, "upload-a".into(), 10);
         app.mark_prepared_group_image_upload_failed("upload-b", "blob_store", 21)
             .unwrap();
-        let records = ["upload-a", "upload-b"]
-            .map(|upload_id| app.prepared_group_image_upload(upload_id).unwrap().unwrap());
+        let records = ["upload-a", "upload-b"].map(|upload_id| read_upload(&app, upload_id));
         assert_eq!(records[1].last_error_kind.as_deref(), Some("blob_store"));
         assert_eq!(
             app.list_prepared_group_image_upload_statuses().unwrap(),
@@ -885,8 +804,7 @@ mod tests {
     /// not decode as, fails the record and leaves the list answering.
     #[test]
     fn the_record_check_flags_exactly_the_records_the_record_read_fails_on() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
         let cases = [
             ("healthy", None, true),
             ("component-text", Some("component_data = 'x'"), false),
@@ -905,8 +823,7 @@ mod tests {
             ),
         ];
         for (at, (upload_id, corruption, _)) in (10..).zip(cases) {
-            app.stage_prepared_group_image_upload(&staged_record_with(upload_id.into(), at))
-                .unwrap();
+            stage(&app, upload_id.into(), at);
             if let Some(corruption) = corruption {
                 app.execute_batch_for_test(&format!(
                     "UPDATE app_prepared_group_image_upload SET {corruption} \
@@ -916,8 +833,7 @@ mod tests {
             }
         }
         // A consumed record holds no ciphertext or secret.
-        app.stage_prepared_group_image_upload(&staged_record_with("consumed".into(), 30))
-            .unwrap();
+        stage(&app, "consumed".into(), 30);
         app.mark_prepared_group_image_upload_uploaded("consumed", 31)
             .unwrap();
         app.consume_prepared_group_image_upload("consumed", "abcd", 32)
@@ -955,24 +871,13 @@ mod tests {
 
     #[test]
     fn replace_pending_payload_updates_only_staged_or_failed_rows() {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        app.stage_prepared_group_image_upload(&staged_record_with("staged-id".into(), 10))
-            .unwrap();
-        assert!(
-            app.replace_pending_prepared_group_image_payload(
-                "staged-id",
-                b"new-component",
-                b"new-blob",
-                &[9_u8; 32],
-                20,
-            )
-            .unwrap()
-        );
-        let updated = app
-            .prepared_group_image_upload("staged-id")
-            .unwrap()
-            .unwrap();
+        let app = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        stage(&app, "staged-id".into(), 10);
+        let replace = |id: &str, component: &[u8], blob: &[u8], byte, at| {
+            app.replace_pending_prepared_group_image_payload(id, component, blob, &[byte; 32], at)
+        };
+        assert!(replace("staged-id", b"new-component", b"new-blob", 9, 20).unwrap());
+        let updated = read_upload(&app, "staged-id");
         assert_eq!(updated.state, PreparedGroupImageUploadState::Staged);
         assert_eq!(updated.component_data, b"new-component");
         assert_eq!(
@@ -987,20 +892,8 @@ mod tests {
 
         app.mark_prepared_group_image_upload_failed("staged-id", "network", 25)
             .unwrap();
-        assert!(
-            app.replace_pending_prepared_group_image_payload(
-                "staged-id",
-                b"failed-component",
-                b"failed-blob",
-                &[8_u8; 32],
-                30,
-            )
-            .unwrap()
-        );
-        let updated_failed = app
-            .prepared_group_image_upload("staged-id")
-            .unwrap()
-            .unwrap();
+        assert!(replace("staged-id", b"failed-component", b"failed-blob", 8, 30).unwrap());
+        let updated_failed = read_upload(&app, "staged-id");
         assert_eq!(updated_failed.state, PreparedGroupImageUploadState::Failed);
         assert_eq!(updated_failed.attempt_count, 1);
         assert_eq!(updated_failed.component_data, b"failed-component");
@@ -1008,43 +901,13 @@ mod tests {
         // Uploaded, consumed, and missing rows must not be modified.
         app.mark_prepared_group_image_upload_uploaded("staged-id", 35)
             .unwrap();
-        assert!(
-            !app.replace_pending_prepared_group_image_payload(
-                "staged-id",
-                b"late-component",
-                b"late-blob",
-                &[7_u8; 32],
-                40,
-            )
-            .unwrap()
-        );
+        assert!(!replace("staged-id", b"late-component", b"late-blob", 7, 40).unwrap());
         assert_eq!(
-            app.prepared_group_image_upload("staged-id")
-                .unwrap()
-                .unwrap()
-                .component_data,
+            read_upload(&app, "staged-id").component_data,
             b"failed-component"
         );
-        assert!(
-            !app.replace_pending_prepared_group_image_payload(
-                "missing-id",
-                b"x",
-                b"y",
-                &[7_u8; 32],
-                40,
-            )
-            .unwrap()
-        );
-        assert!(
-            app.replace_pending_prepared_group_image_payload(
-                "staged-id",
-                b"",
-                b"y",
-                &[7_u8; 32],
-                40
-            )
-            .is_err()
-        );
+        assert!(!replace("missing-id", b"x", b"y", 7, 40).unwrap());
+        assert!(replace("staged-id", b"", b"y", 7, 40).is_err());
         assert!(
             app.replace_pending_prepared_group_image_payload(
                 "staged-id",

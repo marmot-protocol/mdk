@@ -69,33 +69,43 @@ impl ScrubDeletedAppEventsResult {
 }
 
 struct ScrubTarget {
-    group_id_hex: String,
-    message_id_hex: String,
     kind: u64,
     kept_tags_json: String,
 }
 
 struct SyntheticTimelineScrubTarget {
-    group_id_hex: String,
-    message_id_hex: String,
     sender: String,
     recorded_at: i64,
     received_at: i64,
     kept_tags_json: String,
 }
 
+#[derive(Default)]
 struct ScrubPlan {
     head_hex: String,
-    targets: Vec<ScrubTarget>,
-    synthetic_timeline_targets: Vec<SyntheticTimelineScrubTarget>,
+    targets: BTreeMap<(String, String), ScrubTarget>,
+    synthetic_timeline_targets: BTreeMap<(String, String), SyntheticTimelineScrubTarget>,
     retire_epochs_by_hop: BTreeMap<String, BTreeSet<i64>>,
 }
 
 impl ScrubPlan {
+    fn for_group(tx: &Connection, group_id_hex: &str) -> StorageResult<(Self, Vec<String>)> {
+        let group = canonical_group_id_hex(group_id_hex);
+        let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group.as_ref())?;
+        let head_hex = chain.last().cloned().unwrap_or_else(|| group.into_owned());
+        Ok((
+            Self {
+                head_hex,
+                ..Self::default()
+            },
+            chain,
+        ))
+    }
+
     fn is_empty(&self) -> bool {
         self.targets.is_empty()
             && self.synthetic_timeline_targets.is_empty()
-            && self.retire_epochs_by_hop.values().all(BTreeSet::is_empty)
+            && self.retire_epochs_by_hop.is_empty()
     }
 }
 
@@ -133,6 +143,15 @@ pub(crate) fn has_control_scrub_work_tx(
     Ok(!plan.is_empty())
 }
 
+fn assert_secure_delete(_tx: &Connection) {
+    debug_assert_eq!(
+        _tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0),
+        1,
+        "secure_delete must be ON before the scrub transaction is opened"
+    );
+}
+
 /// Scrub all settled deleted targets (and their dependent edits) across
 /// `group_id_hex`'s `ReInit` lineage chain. Caller must enable
 /// `PRAGMA secure_delete = ON` before opening the `IMMEDIATE` transaction.
@@ -142,12 +161,7 @@ pub(crate) fn scrub_settled_deleted_app_events_tx(
     settled_before_epoch: Option<u64>,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubDeletedAppEventsResult> {
-    debug_assert_eq!(
-        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0),
-        1,
-        "secure_delete must be ON before the scrub transaction is opened"
-    );
+    assert_secure_delete(tx);
     let plan = resolve_settled_scrub_plan_tx(
         tx,
         group_id_hex,
@@ -167,12 +181,7 @@ pub(crate) fn scrub_deleted_app_events_by_control_tx(
     control_message_id_hex: &str,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubDeletedAppEventsResult> {
-    debug_assert_eq!(
-        tx.query_row_cached("PRAGMA secure_delete", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0),
-        1,
-        "secure_delete must be ON before the scrub transaction is opened"
-    );
+    assert_secure_delete(tx);
     let plan = resolve_control_scrub_plan_tx(
         tx,
         group_id_hex,
@@ -287,12 +296,7 @@ fn resolve_settled_scrub_plan_tx(
     settled_before_epoch: Option<u64>,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubPlan> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex.as_ref())?;
-    let head_hex = chain
-        .last()
-        .cloned()
-        .unwrap_or_else(|| group_id_hex.into_owned());
+    let (mut plan, chain) = ScrubPlan::for_group(tx, group_id_hex)?;
     let mut controls = Vec::new();
     let chain_t_clause = crate::app::reinit_lineage::group_in_clause("t.group_id_hex", chain.len());
     let chain_em_clause =
@@ -380,7 +384,7 @@ fn resolve_settled_scrub_plan_tx(
         // >= 0`) never satisfy `c.source_epoch < 0` while published local
         // deletes (`direction = 'sent' AND source_message_id_hex IS NOT NULL`)
         // still recover across restarts without waiting for epoch advance.
-        let cutoff_i64 = hop_cutoff_i64(hop, &head_hex, settled_before_epoch)?.unwrap_or(0);
+        let cutoff_i64 = hop_cutoff_i64(hop, &plan.head_hex, settled_before_epoch)?.unwrap_or(0);
         let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(2 + chain.len() * 4);
         values.push(rusqlite::types::Value::Text(hop.clone()));
         values.push(rusqlite::types::Value::Integer(cutoff_i64));
@@ -388,35 +392,24 @@ fn resolve_settled_scrub_plan_tx(
             values.extend(chain.iter().cloned().map(rusqlite::types::Value::Text));
         }
         let mut stmt = tx.prepare_cached(&control_sql).storage()?;
-        let hop_controls = stmt
+        for row in stmt
             .query_map(params_from_iter(values.iter()), raw_event_from_row)
             .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        controls.extend(hop_controls);
+        {
+            controls.push(row.storage()?);
+        }
     }
 
-    let mut targets_by_key = BTreeMap::<(String, String), ScrubTarget>::new();
-    let mut synthetic_by_key = BTreeMap::<(String, String), SyntheticTimelineScrubTarget>::new();
-    let mut retire_epochs_by_hop = BTreeMap::<String, BTreeSet<i64>>::new();
     for control in &controls {
-        collect_targets_for_control_tx(
-            tx,
-            &chain,
-            &head_hex,
-            control,
-            retire_media_before_epoch,
-            &mut targets_by_key,
-            &mut synthetic_by_key,
-            &mut retire_epochs_by_hop,
-        )?;
+        collect_targets_for_control_tx(tx, &chain, control, retire_media_before_epoch, &mut plan)?;
     }
 
     // Also retire any retention-managed epoch secrets whose last reference was
     // already cleared earlier (e.g. an immediate local delete while the epoch
     // was still active) now that the epoch has passed the retirement horizon.
     for hop in &chain {
-        let Some(media_cutoff_i64) = hop_cutoff_i64(hop, &head_hex, retire_media_before_epoch)?
+        let Some(media_cutoff_i64) =
+            hop_cutoff_i64(hop, &plan.head_hex, retire_media_before_epoch)?
         else {
             continue;
         };
@@ -434,25 +427,19 @@ fn resolve_settled_scrub_plan_tx(
                    )",
             )
             .storage()?;
-        let epochs = stmt
+        let mut epochs = stmt
             .query_map(params![hop, media_cutoff_i64], |row| row.get::<_, i64>(0))
             .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        if !epochs.is_empty() {
-            retire_epochs_by_hop
-                .entry(hop.clone())
-                .or_default()
-                .extend(epochs);
+            .peekable();
+        if epochs.peek().is_some() {
+            let retiring = plan.retire_epochs_by_hop.entry(hop.clone()).or_default();
+            for epoch in epochs {
+                retiring.insert(epoch.storage()?);
+            }
         }
     }
 
-    Ok(ScrubPlan {
-        head_hex,
-        targets: targets_by_key.into_values().collect(),
-        synthetic_timeline_targets: synthetic_by_key.into_values().collect(),
-        retire_epochs_by_hop,
-    })
+    Ok(plan)
 }
 
 fn resolve_control_scrub_plan_tx(
@@ -461,81 +448,37 @@ fn resolve_control_scrub_plan_tx(
     control_message_id_hex: &str,
     retire_media_before_epoch: Option<u64>,
 ) -> StorageResult<ScrubPlan> {
-    let group_id_hex = canonical_group_id_hex(group_id_hex);
-    let chain = crate::app::reinit_lineage::reinit_lineage_chain_hex_tx(tx, group_id_hex.as_ref())?;
-    let head_hex = chain
-        .last()
-        .cloned()
-        .unwrap_or_else(|| group_id_hex.into_owned());
-    let mut control = None;
+    let (mut plan, chain) = ScrubPlan::for_group(tx, group_id_hex)?;
     for hop in chain.iter().rev() {
-        if let Some(event) = raw_app_event_tx(tx, hop, control_message_id_hex)? {
-            control = Some(event);
+        if let Some(control) = raw_app_event_tx(tx, hop, control_message_id_hex)? {
+            if !control.invalidated {
+                collect_targets_for_control_tx(
+                    tx,
+                    &chain,
+                    &control,
+                    retire_media_before_epoch,
+                    &mut plan,
+                )?;
+            }
             break;
         }
     }
-    let Some(control) = control else {
-        return Ok(ScrubPlan {
-            head_hex,
-            targets: Vec::new(),
-            synthetic_timeline_targets: Vec::new(),
-            retire_epochs_by_hop: BTreeMap::new(),
-        });
-    };
-    if control.invalidated
-        || !matches!(
-            control.kind,
-            MARMOT_APP_EVENT_KIND_DELETE | MARMOT_APP_EVENT_KIND_REMOVE
-        )
-    {
-        return Ok(ScrubPlan {
-            head_hex,
-            targets: Vec::new(),
-            synthetic_timeline_targets: Vec::new(),
-            retire_epochs_by_hop: BTreeMap::new(),
-        });
-    }
-    let mut targets_by_key = BTreeMap::<(String, String), ScrubTarget>::new();
-    let mut synthetic_by_key = BTreeMap::<(String, String), SyntheticTimelineScrubTarget>::new();
-    let mut retire_epochs_by_hop = BTreeMap::<String, BTreeSet<i64>>::new();
-    collect_targets_for_control_tx(
-        tx,
-        &chain,
-        &head_hex,
-        &control,
-        retire_media_before_epoch,
-        &mut targets_by_key,
-        &mut synthetic_by_key,
-        &mut retire_epochs_by_hop,
-    )?;
-    Ok(ScrubPlan {
-        head_hex,
-        targets: targets_by_key.into_values().collect(),
-        synthetic_timeline_targets: synthetic_by_key.into_values().collect(),
-        retire_epochs_by_hop,
-    })
+    Ok(plan)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal collector threading lineage, horizon, and target maps"
-)]
 fn collect_targets_for_control_tx(
     tx: &Connection,
     chain: &[String],
-    head_hex: &str,
     control: &RawAppEvent,
     retire_media_before_epoch: Option<u64>,
-    targets_by_key: &mut BTreeMap<(String, String), ScrubTarget>,
-    synthetic_by_key: &mut BTreeMap<(String, String), SyntheticTimelineScrubTarget>,
-    retire_epochs_by_hop: &mut BTreeMap<String, BTreeSet<i64>>,
+    plan: &mut ScrubPlan,
 ) -> StorageResult<()> {
     let target_ids: BTreeSet<String> = match control.kind {
         MARMOT_APP_EVENT_KIND_REMOVE => {
             if !control.moderation_grant {
                 return Ok(());
             }
-            removal_validation::targets(tx, head_hex, Some(&control.message_id_hex))?
+            removal_validation::targets(tx, &plan.head_hex, Some(&control.message_id_hex))?
                 .remove(&control.message_id_hex)
                 .unwrap_or_default()
         }
@@ -558,32 +501,20 @@ fn collect_targets_for_control_tx(
             // edits targeting `target_id`, plus a synthetic `message_timeline`
             // row keyed by `target_id`.
             if control.kind == MARMOT_APP_EVENT_KIND_DELETE {
-                for (edit_hop, edit_id) in
-                    edit_events_targeting_message_in_chain_tx(tx, chain, target_id)?
-                {
-                    let Some((edit, scrubbed)) =
-                        raw_app_event_with_scrubbed_tx(tx, &edit_hop, &edit_id)?
-                    else {
-                        continue;
-                    };
-                    if !scrubbed && (edit.sender == control.sender || control.moderation_grant) {
-                        insert_scrub_target(
-                            tx,
-                            &edit,
-                            "[]".to_owned(),
-                            head_hex,
-                            retire_media_before_epoch,
-                            targets_by_key,
-                            retire_epochs_by_hop,
-                        )?;
-                    }
-                }
+                collect_target_edits_tx(
+                    tx,
+                    chain,
+                    target_id,
+                    retire_media_before_epoch,
+                    plan,
+                    |edit| edit.sender == control.sender || control.moderation_grant,
+                )?;
                 collect_synthetic_held_agent_item_timeline_targets_tx(
                     tx,
                     chain,
                     target_id,
                     control,
-                    synthetic_by_key,
+                    &mut plan.synthetic_timeline_targets,
                 )?;
             }
             continue;
@@ -593,53 +524,37 @@ fn collect_targets_for_control_tx(
             if !control_authorizes_target(control, &target) {
                 continue;
             }
+            let modifier = matches!(
+                target.kind,
+                MARMOT_APP_EVENT_KIND_EDIT | MARMOT_APP_EVENT_KIND_REACTION
+            );
             if !already_scrubbed {
-                let kept_tags = if matches!(
-                    target.kind,
-                    MARMOT_APP_EVENT_KIND_EDIT | MARMOT_APP_EVENT_KIND_REACTION
-                ) {
+                let kept_tags = if modifier {
                     Vec::new()
                 } else {
                     scrubbed_structural_tags(target.kind, &target.tags)
                 };
                 insert_scrub_target(
                     tx,
-                    &target,
+                    target,
                     tags_json(&kept_tags)?,
-                    head_hex,
                     retire_media_before_epoch,
-                    targets_by_key,
-                    retire_epochs_by_hop,
+                    plan,
                 )?;
             }
             // Also scrub any unscrubbed `kind: 1009` edits targeting this
             // deleted message (including cross-hop ReInit edits and
             // invalidated/superseded edits, even if the target itself was
             // already scrubbed earlier).
-            if !matches!(
-                target.kind,
-                MARMOT_APP_EVENT_KIND_EDIT | MARMOT_APP_EVENT_KIND_REACTION
-            ) {
-                for (edit_hop, edit_id) in
-                    edit_events_targeting_message_in_chain_tx(tx, chain, target_id)?
-                {
-                    let Some((edit, edit_scrubbed)) =
-                        raw_app_event_with_scrubbed_tx(tx, &edit_hop, &edit_id)?
-                    else {
-                        continue;
-                    };
-                    if !edit_scrubbed {
-                        insert_scrub_target(
-                            tx,
-                            &edit,
-                            "[]".to_owned(),
-                            head_hex,
-                            retire_media_before_epoch,
-                            targets_by_key,
-                            retire_epochs_by_hop,
-                        )?;
-                    }
-                }
+            if !modifier {
+                collect_target_edits_tx(
+                    tx,
+                    chain,
+                    target_id,
+                    retire_media_before_epoch,
+                    plan,
+                    |_| true,
+                )?;
             }
         }
     }
@@ -668,45 +583,50 @@ fn control_authorizes_target(control: &RawAppEvent, target: &RawAppEvent) -> boo
     }
 }
 
+fn collect_target_edits_tx(
+    tx: &Connection,
+    chain: &[String],
+    target_id: &str,
+    retire_media_before_epoch: Option<u64>,
+    plan: &mut ScrubPlan,
+    authorized: impl Fn(&RawAppEvent) -> bool,
+) -> StorageResult<()> {
+    for (hop, id) in edit_events_targeting_message_in_chain_tx(tx, chain, target_id)? {
+        if let Some((edit, false)) = raw_app_event_with_scrubbed_tx(tx, &hop, &id)?
+            && authorized(&edit)
+        {
+            insert_scrub_target(tx, edit, "[]".to_owned(), retire_media_before_epoch, plan)?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_scrub_target(
     tx: &Connection,
-    target: &RawAppEvent,
+    target: RawAppEvent,
     kept_tags_json: String,
-    head_hex: &str,
     retire_media_before_epoch: Option<u64>,
-    targets_by_key: &mut BTreeMap<(String, String), ScrubTarget>,
-    retire_epochs_by_hop: &mut BTreeMap<String, BTreeSet<i64>>,
+    plan: &mut ScrubPlan,
 ) -> StorageResult<()> {
-    let key = (target.group_id_hex.clone(), target.message_id_hex.clone());
-    if targets_by_key.contains_key(&key) {
+    let key = (target.group_id_hex, target.message_id_hex);
+    let std::collections::btree_map::Entry::Vacant(slot) = plan.targets.entry(key) else {
         return Ok(());
-    }
-    if let Some(media_cutoff_i64) =
-        hop_cutoff_i64(&target.group_id_hex, head_hex, retire_media_before_epoch)?
-    {
-        let ref_epochs = encrypted_media_secret_reference_epochs_for_message_tx(
-            tx,
-            &target.group_id_hex,
-            &target.message_id_hex,
-        )?;
-        for epoch in ref_epochs {
-            if epoch < media_cutoff_i64 {
-                retire_epochs_by_hop
-                    .entry(target.group_id_hex.clone())
+    };
+    let (group, id) = slot.key();
+    if let Some(cutoff) = hop_cutoff_i64(group, &plan.head_hex, retire_media_before_epoch)? {
+        for epoch in encrypted_media_secret_reference_epochs_for_message_tx(tx, group, id)? {
+            if epoch < cutoff {
+                plan.retire_epochs_by_hop
+                    .entry(group.clone())
                     .or_default()
                     .insert(epoch);
             }
         }
     }
-    targets_by_key.insert(
-        key,
-        ScrubTarget {
-            group_id_hex: target.group_id_hex.clone(),
-            message_id_hex: target.message_id_hex.clone(),
-            kind: target.kind,
-            kept_tags_json,
-        },
-    );
+    slot.insert(ScrubTarget {
+        kind: target.kind,
+        kept_tags_json,
+    });
     Ok(())
 }
 
@@ -753,10 +673,7 @@ fn execute_scrub_plan_tx(
     let mut seen_candidate_files = BTreeSet::<[u8; 16]>::new();
     let mut scrubbed_events = 0usize;
 
-    for target in &plan.targets {
-        let group = target.group_id_hex.as_str();
-        let msg = target.message_id_hex.as_str();
-
+    for ((group, msg), target) in &plan.targets {
         // 1. Collect any media_files referenced by attachment_acquisition or
         //    outgoing_attachment_uploads for this message before detaching them.
         collect_candidate_media_files_tx(
@@ -850,9 +767,7 @@ fn execute_scrub_plan_tx(
         )?;
     }
 
-    for syn in &plan.synthetic_timeline_targets {
-        let group = syn.group_id_hex.as_str();
-        let msg = syn.message_id_hex.as_str();
+    for ((group, msg), syn) in &plan.synthetic_timeline_targets {
         collect_candidate_media_files_tx(
             tx,
             group,
@@ -971,8 +886,6 @@ fn collect_synthetic_held_agent_item_timeline_targets_tx(
         synthetic_by_key.insert(
             key,
             SyntheticTimelineScrubTarget {
-                group_id_hex: hop.clone(),
-                message_id_hex: target_id.to_owned(),
                 sender,
                 recorded_at: timeline_at,
                 received_at,
@@ -1101,14 +1014,11 @@ fn collect_candidate_media_files_tx(
          WHERE o.group_id_hex = ?1 AND o.message_id_hex = ?2 AND u.file_id IS NOT NULL",
     ] {
         let mut stmt = tx.prepare_cached(sql).storage()?;
-        let rows = stmt
-            .query_map(params![group_id_hex, message_id_hex], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
+        let mut rows = stmt
+            .query(params![group_id_hex, message_id_hex])
             .storage()?;
-        for bytes in rows {
+        while let Some(row) = rows.next().storage()? {
+            let bytes: Vec<u8> = row.get(0).storage()?;
             if let Some(file_id) = FileId::from_slice(&bytes)
                 && seen.insert(*file_id.as_bytes())
             {
@@ -1220,6 +1130,68 @@ mod tests {
         }
     }
 
+    fn seeded_store() -> (SqliteAccountStorage, SqliteAppStorage) {
+        let store = SqliteAccountStorage::in_memory_for_test().unwrap();
+        seed_group(&store, GROUP);
+        let app = store.app_storage();
+        (store, app)
+    }
+
+    fn chat(id: &str, sender: &str, epoch: u64, at: u64, body: &str) -> StoredAppEvent {
+        event(
+            id,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            sender,
+            epoch,
+            at,
+            body,
+            Vec::new(),
+        )
+    }
+
+    fn deletion(id: &str, sender: &str, epoch: u64, at: u64, target: &str) -> StoredAppEvent {
+        let tags = vec![vec!["e".to_owned(), target.to_owned()]];
+        event(
+            id,
+            MARMOT_APP_EVENT_KIND_DELETE,
+            sender,
+            epoch,
+            at,
+            "",
+            tags,
+        )
+    }
+
+    #[track_caller]
+    fn assert_scrubbed(store: &SqliteAccountStorage, group: &str, id: &str) {
+        assert_eq!(
+            raw_plaintext_and_tags(store, group, id),
+            (String::new(), "[]".to_owned(), 1),
+            "{id}"
+        );
+    }
+
+    fn scrub_before(app: &SqliteAppStorage, epoch: u64) -> ScrubDeletedAppEventsResult {
+        app.scrub_settled_deleted_app_events(GROUP, Some(epoch), Some(epoch))
+            .unwrap()
+    }
+
+    fn remember_epoch_secret(app: &SqliteAppStorage, epoch: u64, byte: u8) {
+        app.remember_encrypted_media_epoch_secret(
+            GROUP,
+            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            epoch,
+            &[byte; 32],
+        )
+        .unwrap();
+    }
+
+    fn has_epoch_secret(app: &SqliteAppStorage, epoch: u64) -> bool {
+        app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, epoch)
+            .unwrap()
+            .is_some()
+    }
+
     fn imeta_tag(url: &str, filename: &str, sha: &str, nonce: &str) -> Vec<String> {
         vec![
             "imeta".to_owned(),
@@ -1310,13 +1282,7 @@ mod tests {
         let secret_file = "classified-budget-4433.png";
         let sha = "ab".repeat(32);
 
-        app.remember_encrypted_media_epoch_secret(
-            GROUP,
-            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            2,
-            &[0x42; 32],
-        )
-        .unwrap();
+        remember_epoch_secret(&app, 2, 0x42);
 
         let msg = event(
             "m1",
@@ -1378,21 +1344,11 @@ mod tests {
         }
 
         // Alice deletes m1 in epoch 3.
-        let delete = event(
-            "d1",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            ALICE,
-            3,
-            110,
-            "",
-            vec![vec!["e".to_owned(), "m1".to_owned()]],
-        );
+        let delete = deletion("d1", ALICE, 3, 110, "m1");
         app.record_app_event(&delete).unwrap();
 
         // Within rollback horizon (current_epoch = 8, max_rewind = 5 -> threshold = 3; 3 < 3 is false):
-        let within = app
-            .scrub_settled_deleted_app_events(GROUP, Some(3), Some(3))
-            .unwrap();
+        let within = scrub_before(&app, 3);
         assert_eq!(within.scrubbed_events, 0);
         assert_eq!(within.pruned_media_epoch_secrets, 0);
         assert_eq!(raw_plaintext_and_tags(&store, GROUP, "m1").0, secret_body);
@@ -1408,15 +1364,7 @@ mod tests {
 
         // Re-delete m1 with a fresh control d2 at epoch 3, then advance past rollback horizon
         // (current_epoch = 9, max_rewind = 5 -> settled_before_epoch = 4; 3 < 4 is true).
-        let delete2 = event(
-            "d2",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            ALICE,
-            3,
-            115,
-            "",
-            vec![vec!["e".to_owned(), "m1".to_owned()]],
-        );
+        let delete2 = deletion("d2", ALICE, 3, 115, "m1");
         app.record_app_event(&delete2).unwrap();
 
         // Toggle caller's secure_delete OFF right before scrub to verify the
@@ -1427,9 +1375,7 @@ mod tests {
             .unwrap()
             .execute_batch("PRAGMA secure_delete = OFF;")
             .unwrap();
-        let scrubbed = app
-            .scrub_settled_deleted_app_events(GROUP, Some(4), Some(4))
-            .unwrap();
+        let scrubbed = scrub_before(&app, 4);
         let restored_pragma: i64 = store
             .lock()
             .unwrap()
@@ -1445,23 +1391,13 @@ mod tests {
         assert!(!scrubbed.erasure_pending);
 
         // Forensic SQLite table checks.
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "m1"),
-            (String::new(), "[]".to_owned(), 1)
-        );
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "e1"),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, GROUP, "m1");
+        assert_scrubbed(&store, GROUP, "e1");
         assert_eq!(
             timeline_plaintext_and_tags(&store, GROUP, "m1"),
             (String::new(), "[]".to_owned(), None, true)
         );
-        assert!(
-            app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 2)
-                .unwrap()
-                .is_none()
-        );
+        assert!(!has_epoch_secret(&app, 2));
         {
             let conn = store.lock().unwrap();
             for (table, sql) in [
@@ -1490,10 +1426,7 @@ mod tests {
 
         // Relay replay of m1 cannot resurrect plaintext, tags, or media secret references.
         app.record_app_event(&msg).unwrap();
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "m1"),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, GROUP, "m1");
         let ref_count: i64 = store
             .lock()
             .unwrap()
@@ -1517,15 +1450,10 @@ mod tests {
             vec![vec!["e".to_owned(), "m1".to_owned()]],
         );
         app.record_app_event(&late_edit).unwrap();
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "e-late"),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, GROUP, "e-late");
 
         // Repeat settled scrub is a fast no-op.
-        let repeat = app
-            .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
-            .unwrap();
+        let repeat = scrub_before(&app, 10);
         assert_eq!(repeat.scrubbed_events, 0);
         assert_eq!(repeat.pruned_media_epoch_secrets, 0);
 
@@ -1559,24 +1487,14 @@ mod tests {
 
     #[test]
     fn unauthorized_delete_and_removal_never_scrub_while_authorized_admin_removal_does() {
-        let store = SqliteAccountStorage::in_memory_for_test().unwrap();
-        seed_group(&store, GROUP);
-        let app = store.app_storage();
+        let (store, app) = seeded_store();
 
         let m_chat = "aa".repeat(32);
         let m_poll = "bb".repeat(32);
         let remove_body = r#"{"v":1,"action":"remove"}"#;
 
-        app.record_app_event(&event(
-            &m_chat,
-            MARMOT_APP_EVENT_KIND_CHAT,
-            ALICE,
-            1,
-            100,
-            "alice chat secret",
-            Vec::new(),
-        ))
-        .unwrap();
+        app.record_app_event(&chat(&m_chat, ALICE, 1, 100, "alice chat secret"))
+            .unwrap();
         app.record_app_event(&event(
             &m_poll,
             MARMOT_APP_EVENT_KIND_POLL,
@@ -1588,57 +1506,37 @@ mod tests {
         ))
         .unwrap();
 
-        // Bob tries an unauthorized kind:5 delete against Alice's chat.
-        app.record_app_event(&event(
-            "d-unauth",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            BOB,
-            2,
-            110,
-            "",
-            vec![vec!["e".to_owned(), m_chat.clone()]],
-        ))
-        .unwrap();
-        // Bob tries an unauthorized kind:4891 removal (moderation_grant = false).
-        app.record_app_event_with_source(
-            &event(
-                "r-unauth",
+        let remove = |id, sender, epoch, at, target: &str, context, moderation_grant| {
+            let tags = vec![vec!["e".to_owned(), target.to_owned()]];
+            let removal = event(
+                id,
                 MARMOT_APP_EVENT_KIND_REMOVE,
-                BOB,
-                2,
-                111,
+                sender,
+                epoch,
+                at,
                 remove_body,
-                vec![vec!["e".to_owned(), m_chat.clone()]],
-            ),
-            None,
-            Some(AppMessageAuthority {
-                source_context: [1u8; 32],
-                moderation_grant: false,
-            }),
-        )
-        .unwrap();
-        // Admin sends kind:4891 targeting a non-chat poll (4891 is chat-only).
-        app.record_app_event_with_source(
-            &event(
-                "r-poll",
-                MARMOT_APP_EVENT_KIND_REMOVE,
-                ADMIN,
-                2,
-                112,
-                remove_body,
-                vec![vec!["e".to_owned(), m_poll.clone()]],
-            ),
-            None,
-            Some(AppMessageAuthority {
-                source_context: [2u8; 32],
-                moderation_grant: true,
-            }),
-        )
-        .unwrap();
-
-        let noop = app
-            .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
+                tags,
+            );
+            app.record_app_event_with_source(
+                &removal,
+                None,
+                Some(AppMessageAuthority {
+                    source_context: [context; 32],
+                    moderation_grant,
+                }),
+            )
             .unwrap();
+        };
+
+        // Bob tries an unauthorized kind:5 delete against Alice's chat.
+        app.record_app_event(&deletion("d-unauth", BOB, 2, 110, &m_chat))
+            .unwrap();
+        // Bob tries an unauthorized kind:4891 removal (moderation_grant = false).
+        remove("r-unauth", BOB, 2, 111, &m_chat, 1, false);
+        // Admin sends kind:4891 targeting a non-chat poll (4891 is chat-only).
+        remove("r-poll", ADMIN, 2, 112, &m_poll, 2, true);
+
+        let noop = scrub_before(&app, 10);
         assert_eq!(noop.scrubbed_events, 0);
         assert_eq!(
             raw_plaintext_and_tags(&store, GROUP, &m_chat).0,
@@ -1650,31 +1548,10 @@ mod tests {
         );
 
         // Authorized admin kind:4891 removal targeting m_chat scrubs once settled.
-        app.record_app_event_with_source(
-            &event(
-                "r-auth",
-                MARMOT_APP_EVENT_KIND_REMOVE,
-                ADMIN,
-                3,
-                120,
-                remove_body,
-                vec![vec!["e".to_owned(), m_chat.clone()]],
-            ),
-            None,
-            Some(AppMessageAuthority {
-                source_context: [3u8; 32],
-                moderation_grant: true,
-            }),
-        )
-        .unwrap();
-        let scrubbed = app
-            .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
-            .unwrap();
+        remove("r-auth", ADMIN, 3, 120, &m_chat, 3, true);
+        let scrubbed = scrub_before(&app, 10);
         assert_eq!(scrubbed.scrubbed_events, 1);
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, &m_chat),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, GROUP, &m_chat);
         assert_eq!(
             raw_plaintext_and_tags(&store, GROUP, &m_poll).0,
             "alice poll"
@@ -1683,9 +1560,7 @@ mod tests {
 
     #[test]
     fn retracted_edit_and_reaction_scrub_while_live_edited_message_keeps_history_and_export() {
-        let store = SqliteAccountStorage::in_memory_for_test().unwrap();
-        seed_group(&store, GROUP);
-        let app = store.app_storage();
+        let (store, app) = seeded_store();
 
         // Build a valid NIP-01 MarmotAppEvent so history_export_page verifies its event ID.
         let orig_ev = cgka_traits::MarmotAppEvent::new(
@@ -1695,16 +1570,8 @@ mod tests {
             Vec::new(),
             "original live text".to_owned(),
         );
-        app.record_app_event(&event(
-            &orig_ev.id,
-            MARMOT_APP_EVENT_KIND_CHAT,
-            ALICE,
-            1,
-            100,
-            "original live text",
-            Vec::new(),
-        ))
-        .unwrap();
+        app.record_app_event(&chat(&orig_ev.id, ALICE, 1, 100, "original live text"))
+            .unwrap();
 
         let edit_kept = cgka_traits::MarmotAppEvent::new(
             ALICE.to_owned(),
@@ -1769,18 +1636,10 @@ mod tests {
         ))
         .unwrap();
 
-        let scrubbed = app
-            .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
-            .unwrap();
+        let scrubbed = scrub_before(&app, 10);
         assert_eq!(scrubbed.scrubbed_events, 2);
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "edit-retracted"),
-            (String::new(), "[]".to_owned(), 1)
-        );
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "react-retracted"),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, GROUP, "edit-retracted");
+        assert_scrubbed(&store, GROUP, "react-retracted");
 
         // Live target + kept edit remain intact for both edit history and NIP-01 export.
         assert_eq!(
@@ -1806,20 +1665,10 @@ mod tests {
 
     #[test]
     fn scrubbed_deleted_thread_comment_strips_imeta_and_keeps_thread_placement() {
-        let store = SqliteAccountStorage::in_memory_for_test().unwrap();
-        seed_group(&store, GROUP);
-        let app = store.app_storage();
+        let (store, app) = seeded_store();
 
-        app.record_app_event(&event(
-            "root-msg",
-            MARMOT_APP_EVENT_KIND_CHAT,
-            ALICE,
-            1,
-            100,
-            "thread root",
-            Vec::new(),
-        ))
-        .unwrap();
+        app.record_app_event(&chat("root-msg", ALICE, 1, 100, "thread root"))
+            .unwrap();
         app.record_app_event(&event(
             "comment-1",
             NIP22_COMMENT_KIND,
@@ -1843,20 +1692,10 @@ mod tests {
             ],
         ))
         .unwrap();
-        app.record_app_event(&event(
-            "d-comment",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            ALICE,
-            2,
-            110,
-            "",
-            vec![vec!["e".to_owned(), "comment-1".to_owned()]],
-        ))
-        .unwrap();
-
-        let scrubbed = app
-            .scrub_settled_deleted_app_events(GROUP, Some(10), Some(10))
+        app.record_app_event(&deletion("d-comment", ALICE, 2, 110, "comment-1"))
             .unwrap();
+
+        let scrubbed = scrub_before(&app, 10);
         assert_eq!(scrubbed.scrubbed_events, 1);
 
         let (pt, tags, flag) = raw_plaintext_and_tags(&store, GROUP, "comment-1");
@@ -1879,17 +1718,9 @@ mod tests {
 
     #[test]
     fn immediate_local_delete_scrubs_content_now_and_retires_active_epoch_secret_once_settled() {
-        let store = SqliteAccountStorage::in_memory_for_test().unwrap();
-        seed_group(&store, GROUP);
-        let app = store.app_storage();
+        let (store, app) = seeded_store();
 
-        app.remember_encrypted_media_epoch_secret(
-            GROUP,
-            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            2,
-            &[0x33; 32],
-        )
-        .unwrap();
+        remember_epoch_secret(&app, 2, 0x33);
         let mut msg = event(
             "local-m1",
             MARMOT_APP_EVENT_KIND_CHAT,
@@ -1907,15 +1738,7 @@ mod tests {
         msg.direction = "sent".to_owned();
         app.record_app_event(&msg).unwrap();
 
-        let mut del = event(
-            "local-d1",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            ALICE,
-            2,
-            105,
-            "",
-            vec![vec!["e".to_owned(), "local-m1".to_owned()]],
-        );
+        let mut del = deletion("local-d1", ALICE, 2, 105, "local-m1");
         del.direction = "sent".to_owned();
         app.record_app_event(&del).unwrap();
 
@@ -1926,42 +1749,25 @@ mod tests {
             .unwrap();
         assert_eq!(immediate.scrubbed_events, 1);
         assert_eq!(immediate.pruned_media_epoch_secrets, 0);
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "local-m1"),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, GROUP, "local-m1");
         assert!(
-            app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 2)
-                .unwrap()
-                .is_some(),
+            has_epoch_secret(&app, 2),
             "active epoch secret must stay available until the epoch leaves the active window"
         );
 
         // Once the group advances past the horizon, settled scrub retires the now-unreferenced
         // retention-managed epoch 2 secret automatically.
-        let settled = app
-            .scrub_settled_deleted_app_events(GROUP, Some(4), Some(4))
-            .unwrap();
+        let settled = scrub_before(&app, 4);
         assert_eq!(settled.scrubbed_events, 0);
         assert_eq!(settled.pruned_media_epoch_secrets, 1);
-        assert!(
-            app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 2)
-                .unwrap()
-                .is_none()
-        );
+        assert!(!has_epoch_secret(&app, 2));
 
         // Even with `settled_before_epoch = None` (quiet group inside rollback
         // horizon), `scrub_settled_deleted_app_events` recovers a published
         // local delete (`direction = 'sent'`, `source_message_id_hex IS NOT
         // NULL`) while keeping a remote delete at the same epoch unscrubbed
         // (SC-083) and keeping an active-epoch media secret intact.
-        app.remember_encrypted_media_epoch_secret(
-            GROUP,
-            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
-            3,
-            &[0x88; 32],
-        )
-        .unwrap();
+        remember_epoch_secret(&app, 3, 0x88);
         let mut local_m2 = event(
             "local-m2",
             MARMOT_APP_EVENT_KIND_CHAT,
@@ -1978,37 +1784,19 @@ mod tests {
         );
         local_m2.direction = "sent".to_owned();
         app.record_app_event(&local_m2).unwrap();
-        let mut local_d2 = event(
-            "local-d2",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            ALICE,
-            3,
-            205,
-            "",
-            vec![vec!["e".to_owned(), "local-m2".to_owned()]],
-        );
+        let mut local_d2 = deletion("local-d2", ALICE, 3, 205, "local-m2");
         local_d2.direction = "sent".to_owned();
         app.record_app_event(&local_d2).unwrap();
 
-        let peer_m = event(
+        let peer_m = chat(
             "peer-m3",
-            MARMOT_APP_EVENT_KIND_CHAT,
             BOB,
             3,
             210,
             "peer secret inside rollback horizon",
-            Vec::new(),
         );
         app.record_app_event(&peer_m).unwrap();
-        let peer_d = event(
-            "peer-d3",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            BOB,
-            3,
-            215,
-            "",
-            vec![vec!["e".to_owned(), "peer-m3".to_owned()]],
-        );
+        let peer_d = deletion("peer-d3", BOB, 3, 215, "peer-m3");
         app.record_app_event(&peer_d).unwrap();
 
         let recovered = app
@@ -2016,10 +1804,7 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.scrubbed_events, 1);
         assert_eq!(recovered.pruned_media_epoch_secrets, 0);
-        assert_eq!(
-            raw_plaintext_and_tags(&store, GROUP, "local-m2"),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, GROUP, "local-m2");
         assert_eq!(
             raw_plaintext_and_tags(&store, GROUP, "peer-m3"),
             (
@@ -2029,9 +1814,7 @@ mod tests {
             )
         );
         assert!(
-            app.encrypted_media_epoch_secret(GROUP, GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID, 3)
-                .unwrap()
-                .is_some(),
+            has_epoch_secret(&app, 3),
             "active epoch 3 media secret must not retire when retire_media_before_epoch is None"
         );
     }
@@ -2064,15 +1847,7 @@ mod tests {
         store.stitch_all_pending_reinit_continuity(110).unwrap();
 
         let app = store.app_storage();
-        let mut g1_msg = event(
-            "g1-m1",
-            MARMOT_APP_EVENT_KIND_CHAT,
-            ALICE,
-            3,
-            100,
-            "g1 predecessor secret",
-            Vec::new(),
-        );
+        let mut g1_msg = chat("g1-m1", ALICE, 3, 100, "g1 predecessor secret");
         g1_msg.group_id_hex = g1_hex.clone();
         app.record_app_event(&g1_msg).unwrap();
 
@@ -2089,15 +1864,7 @@ mod tests {
         app.record_app_event(&g2_edit).unwrap();
 
         // Delete recorded on predecessor hop g1 (terminal once stitched!).
-        let mut g1_del = event(
-            "g1-d1",
-            MARMOT_APP_EVENT_KIND_DELETE,
-            ALICE,
-            4,
-            105,
-            "",
-            vec![vec!["e".to_owned(), "g1-m1".to_owned()]],
-        );
+        let mut g1_del = deletion("g1-d1", ALICE, 4, 105, "g1-m1");
         g1_del.group_id_hex = g1_hex.clone();
         app.record_app_event(&g1_del).unwrap();
 
@@ -2107,13 +1874,7 @@ mod tests {
             .scrub_settled_deleted_app_events(&g2_hex, None, None)
             .unwrap();
         assert_eq!(scrubbed.scrubbed_events, 2);
-        assert_eq!(
-            raw_plaintext_and_tags(&store, &g1_hex, "g1-m1"),
-            (String::new(), "[]".to_owned(), 1)
-        );
-        assert_eq!(
-            raw_plaintext_and_tags(&store, &g2_hex, "g2-e1"),
-            (String::new(), "[]".to_owned(), 1)
-        );
+        assert_scrubbed(&store, &g1_hex, "g1-m1");
+        assert_scrubbed(&store, &g2_hex, "g2-e1");
     }
 }
