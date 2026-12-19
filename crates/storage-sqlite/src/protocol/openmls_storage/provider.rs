@@ -2,19 +2,98 @@ use super::labels::*;
 use super::{SqliteOpenMlsStorage, SqliteOpenMlsStorageError};
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider, traits};
 
+macro_rules! group_entity {
+    ($entity:ident, $label:ident, $write:ident, $read:ident, $delete:ident) => {
+        fn $write<
+            GroupId: traits::GroupId<CURRENT_VERSION>,
+            $entity: traits::$entity<CURRENT_VERSION>,
+        >(
+            &self,
+            group_id: &GroupId,
+            value: &$entity,
+        ) -> Result<(), Self::Error> {
+            self.write_group_entity($label, group_id, value)
+        }
+
+        fn $read<
+            GroupId: traits::GroupId<CURRENT_VERSION>,
+            $entity: traits::$entity<CURRENT_VERSION>,
+        >(
+            &self,
+            group_id: &GroupId,
+        ) -> Result<Option<$entity>, Self::Error> {
+            self.read_group_entity($label, group_id)
+        }
+
+        fn $delete<GroupId: traits::GroupId<CURRENT_VERSION>>(
+            &self,
+            group_id: &GroupId,
+        ) -> Result<(), Self::Error> {
+            self.delete_group_value($label, group_id)
+        }
+    };
+}
+
 impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
     type Error = SqliteOpenMlsStorageError;
 
-    fn write_mls_join_config<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        MlsGroupJoinConfig: traits::MlsGroupJoinConfig<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        config: &MlsGroupJoinConfig,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(JOIN_CONFIG_LABEL, group_id, config)
-    }
+    group_entity!(
+        MlsGroupJoinConfig,
+        JOIN_CONFIG_LABEL,
+        write_mls_join_config,
+        mls_group_join_config,
+        delete_group_config
+    );
+    group_entity!(TreeSync, TREE_LABEL, write_tree, tree, delete_tree);
+    group_entity!(
+        InterimTranscriptHash,
+        INTERIM_TRANSCRIPT_HASH_LABEL,
+        write_interim_transcript_hash,
+        interim_transcript_hash,
+        delete_interim_transcript_hash
+    );
+    group_entity!(
+        GroupContext,
+        GROUP_CONTEXT_LABEL,
+        write_context,
+        group_context,
+        delete_context
+    );
+    group_entity!(
+        ConfirmationTag,
+        CONFIRMATION_TAG_LABEL,
+        write_confirmation_tag,
+        confirmation_tag,
+        delete_confirmation_tag
+    );
+    group_entity!(
+        MessageSecrets,
+        MESSAGE_SECRETS_LABEL,
+        write_message_secrets,
+        message_secrets,
+        delete_message_secrets
+    );
+    group_entity!(
+        ResumptionPskStore,
+        RESUMPTION_PSK_STORE_LABEL,
+        write_resumption_psk_store,
+        resumption_psk_store,
+        delete_all_resumption_psk_secrets
+    );
+    group_entity!(
+        LeafNodeIndex,
+        OWN_LEAF_NODE_INDEX_LABEL,
+        write_own_leaf_index,
+        own_leaf_index,
+        delete_own_leaf_index
+    );
+    group_entity!(
+        GroupEpochSecrets,
+        EPOCH_SECRETS_LABEL,
+        write_group_epoch_secrets,
+        group_epoch_secrets,
+        delete_group_epoch_secrets
+    );
 
     fn append_own_leaf_node<
         GroupId: traits::GroupId<CURRENT_VERSION>,
@@ -61,54 +140,6 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         })
     }
 
-    fn write_tree<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        TreeSync: traits::TreeSync<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        tree: &TreeSync,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(TREE_LABEL, group_id, tree)
-    }
-
-    fn write_interim_transcript_hash<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        InterimTranscriptHash: traits::InterimTranscriptHash<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        interim_transcript_hash: &InterimTranscriptHash,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(
-            INTERIM_TRANSCRIPT_HASH_LABEL,
-            group_id,
-            interim_transcript_hash,
-        )
-    }
-
-    fn write_context<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        GroupContext: traits::GroupContext<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        group_context: &GroupContext,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(GROUP_CONTEXT_LABEL, group_id, group_context)
-    }
-
-    fn write_confirmation_tag<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        ConfirmationTag: traits::ConfirmationTag<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        confirmation_tag: &ConfirmationTag,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(CONFIRMATION_TAG_LABEL, group_id, confirmation_tag)
-    }
-
     fn write_group_state<
         GroupState: traits::GroupState<CURRENT_VERSION>,
         GroupId: traits::GroupId<CURRENT_VERSION>,
@@ -118,50 +149,6 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         group_state: &GroupState,
     ) -> Result<(), Self::Error> {
         self.write_group_entity(GROUP_STATE_LABEL, group_id, group_state)
-    }
-
-    fn write_message_secrets<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        MessageSecrets: traits::MessageSecrets<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        message_secrets: &MessageSecrets,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(MESSAGE_SECRETS_LABEL, group_id, message_secrets)
-    }
-
-    fn write_resumption_psk_store<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        ResumptionPskStore: traits::ResumptionPskStore<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        resumption_psk_store: &ResumptionPskStore,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(RESUMPTION_PSK_STORE_LABEL, group_id, resumption_psk_store)
-    }
-
-    fn write_own_leaf_index<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        LeafNodeIndex: traits::LeafNodeIndex<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        own_leaf_index: &LeafNodeIndex,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(OWN_LEAF_NODE_INDEX_LABEL, group_id, own_leaf_index)
-    }
-
-    fn write_group_epoch_secrets<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        GroupEpochSecrets: traits::GroupEpochSecrets<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-        group_epoch_secrets: &GroupEpochSecrets,
-    ) -> Result<(), Self::Error> {
-        self.write_group_entity(EPOCH_SECRETS_LABEL, group_id, group_epoch_secrets)
     }
 
     fn write_signature_key_pair<
@@ -240,16 +227,6 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         psk: &PskBundle,
     ) -> Result<(), Self::Error> {
         self.write_entity(PSK_LABEL, serde_json::to_vec(psk_id)?, None, psk)
-    }
-
-    fn mls_group_join_config<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        MlsGroupJoinConfig: traits::MlsGroupJoinConfig<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<MlsGroupJoinConfig>, Self::Error> {
-        self.read_group_entity(JOIN_CONFIG_LABEL, group_id)
     }
 
     fn own_leaf_nodes<
@@ -341,46 +318,6 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         Ok(proposals)
     }
 
-    fn tree<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        TreeSync: traits::TreeSync<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<TreeSync>, Self::Error> {
-        self.read_group_entity(TREE_LABEL, group_id)
-    }
-
-    fn group_context<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        GroupContext: traits::GroupContext<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<GroupContext>, Self::Error> {
-        self.read_group_entity(GROUP_CONTEXT_LABEL, group_id)
-    }
-
-    fn interim_transcript_hash<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        InterimTranscriptHash: traits::InterimTranscriptHash<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<InterimTranscriptHash>, Self::Error> {
-        self.read_group_entity(INTERIM_TRANSCRIPT_HASH_LABEL, group_id)
-    }
-
-    fn confirmation_tag<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        ConfirmationTag: traits::ConfirmationTag<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<ConfirmationTag>, Self::Error> {
-        self.read_group_entity(CONFIRMATION_TAG_LABEL, group_id)
-    }
-
     fn group_state<
         GroupState: traits::GroupState<CURRENT_VERSION>,
         GroupId: traits::GroupId<CURRENT_VERSION>,
@@ -389,46 +326,6 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         group_id: &GroupId,
     ) -> Result<Option<GroupState>, Self::Error> {
         self.read_group_entity(GROUP_STATE_LABEL, group_id)
-    }
-
-    fn message_secrets<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        MessageSecrets: traits::MessageSecrets<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<MessageSecrets>, Self::Error> {
-        self.read_group_entity(MESSAGE_SECRETS_LABEL, group_id)
-    }
-
-    fn resumption_psk_store<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        ResumptionPskStore: traits::ResumptionPskStore<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<ResumptionPskStore>, Self::Error> {
-        self.read_group_entity(RESUMPTION_PSK_STORE_LABEL, group_id)
-    }
-
-    fn own_leaf_index<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        LeafNodeIndex: traits::LeafNodeIndex<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<LeafNodeIndex>, Self::Error> {
-        self.read_group_entity(OWN_LEAF_NODE_INDEX_LABEL, group_id)
-    }
-
-    fn group_epoch_secrets<
-        GroupId: traits::GroupId<CURRENT_VERSION>,
-        GroupEpochSecrets: traits::GroupEpochSecrets<CURRENT_VERSION>,
-    >(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<Option<GroupEpochSecrets>, Self::Error> {
-        self.read_group_entity(EPOCH_SECRETS_LABEL, group_id)
     }
 
     fn signature_key_pair<
@@ -525,74 +422,11 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
         self.delete_group_value(OWN_LEAF_NODES_LABEL, group_id)
     }
 
-    fn delete_group_config<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(JOIN_CONFIG_LABEL, group_id)
-    }
-
-    fn delete_tree<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(TREE_LABEL, group_id)
-    }
-
-    fn delete_confirmation_tag<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(CONFIRMATION_TAG_LABEL, group_id)
-    }
-
     fn delete_group_state<GroupId: traits::GroupId<CURRENT_VERSION>>(
         &self,
         group_id: &GroupId,
     ) -> Result<(), Self::Error> {
         self.delete_group_value(GROUP_STATE_LABEL, group_id)
-    }
-
-    fn delete_context<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(GROUP_CONTEXT_LABEL, group_id)
-    }
-
-    fn delete_interim_transcript_hash<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(INTERIM_TRANSCRIPT_HASH_LABEL, group_id)
-    }
-
-    fn delete_message_secrets<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(MESSAGE_SECRETS_LABEL, group_id)
-    }
-
-    fn delete_all_resumption_psk_secrets<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(RESUMPTION_PSK_STORE_LABEL, group_id)
-    }
-
-    fn delete_own_leaf_index<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(OWN_LEAF_NODE_INDEX_LABEL, group_id)
-    }
-
-    fn delete_group_epoch_secrets<GroupId: traits::GroupId<CURRENT_VERSION>>(
-        &self,
-        group_id: &GroupId,
-    ) -> Result<(), Self::Error> {
-        self.delete_group_value(EPOCH_SECRETS_LABEL, group_id)
     }
 
     fn clear_proposal_queue<
