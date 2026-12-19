@@ -220,10 +220,21 @@ async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_noti
     }
 
     // 2) Push #1 for Group A hydrates ONLY Group A and returns its notification.
+    // Wait for the worker to ingest each injected frame before calling
+    // `collect_notifications_after_wake`: under `CursorPersistence::Frozen`,
+    // `CatchUp` forces a fresh activation whose scope replacement drops
+    // unconsumed non-retained test frames that `ScriptedPushRelayClient` does
+    // not replay on REQ.
     let cursor = fx.relay.published_events.lock().unwrap().len();
     fx.bob.send(&fx.group_a, b"hello in group A").await.unwrap();
-    let cursor =
-        deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
+    let (cursor, _) = deliver_and_await_worker_ingest(
+        &fx.relay,
+        &frozen_runtime,
+        &frozen_app,
+        cursor,
+        "hello in group A",
+    )
+    .await;
 
     let wake1 = frozen_runtime
         .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
@@ -266,8 +277,14 @@ async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_noti
         .send(&fx.group_a, b"second push in group A")
         .await
         .unwrap();
-    let _cursor =
-        deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
+    let _ = deliver_and_await_worker_ingest(
+        &fx.relay,
+        &frozen_runtime,
+        &frozen_app,
+        cursor,
+        "second push in group A",
+    )
+    .await;
 
     let wake2 = frozen_runtime
         .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)

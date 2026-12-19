@@ -951,9 +951,29 @@ impl ProcessOrchestrator {
             failure_capsules: Vec::new(),
             completed: false,
         };
+        let mut observe_maintenance_paused: Option<String> = None;
         for action in &compiled.actions {
             let action_id = action.schedule.action_id.clone();
-            match self.execute_action(action, &mut report, hook).await {
+            let is_observe = is_observe_step(&action.step);
+            let step_result = async {
+                if is_observe && observe_maintenance_paused.is_none() {
+                    // Pause unrelated background account maintenance (e.g.
+                    // jittered post-Welcome KeyPackage replacements or startup
+                    // own-slot directory reads) across consecutive observations
+                    // so terminal checkpoint telemetry compares protocol/app
+                    // settlement cleanly.
+                    self.set_all_maintenance_paused(&action_id, true).await?;
+                    observe_maintenance_paused = Some(action_id.clone());
+                } else if !is_observe
+                    && let Some(paused_action_id) = observe_maintenance_paused.take()
+                {
+                    self.set_all_maintenance_paused(&paused_action_id, false)
+                        .await?;
+                }
+                self.execute_action(action, &mut report, hook).await
+            }
+            .await;
+            match step_result {
                 Ok((participants, status)) => report.actions.push(ProcessActionResultV1 {
                     action_id,
                     action_type: action.schedule.action_type.clone(),
@@ -961,6 +981,11 @@ impl ProcessOrchestrator {
                     status,
                 }),
                 Err((participant, error)) => {
+                    if let Some(paused_action_id) = observe_maintenance_paused.take() {
+                        let _ = self
+                            .set_all_maintenance_paused(&paused_action_id, false)
+                            .await;
+                    }
                     report.actions.push(ProcessActionResultV1 {
                         action_id: action_id.clone(),
                         action_type: action.schedule.action_type.clone(),
@@ -980,6 +1005,16 @@ impl ProcessOrchestrator {
                     return Ok(report);
                 }
             }
+        }
+        if let Some(paused_action_id) = observe_maintenance_paused.take()
+            && let Err((_, error)) = self
+                .set_all_maintenance_paused(&paused_action_id, false)
+                .await
+        {
+            return Err(ProcessOrchestratorError::new(
+                error.code,
+                format!("{} (action {paused_action_id})", error.message),
+            ));
         }
         report.lifecycle = self.lifecycle.clone();
         report.completed = true;
@@ -2649,6 +2684,16 @@ fn action_participant(step: &ScenarioStep) -> Option<String> {
         | ScenarioStep::ClearStorageFault { target: client } => Some(client.clone()),
         ScenarioStep::InjectStorageFault { fault } => Some(fault.target.clone()),
         _ => None,
+    }
+}
+
+fn is_observe_step(step: &ScenarioStep) -> bool {
+    match step {
+        ScenarioStep::InGroup { action, .. } => is_observe_step(action),
+        ScenarioStep::Observe { .. }
+        | ScenarioStep::ObserveExact { .. }
+        | ScenarioStep::ObserveAdminPolicy { .. } => true,
+        _ => false,
     }
 }
 

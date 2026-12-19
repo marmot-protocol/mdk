@@ -1005,6 +1005,21 @@ impl NodeServer {
                     .pause_maintenance(&state.account_id)
                     .await
                     .map_err(app_node_error)?;
+                // Let any already-started background directory fetch (e.g.,
+                // startup own-slot monitoring) finish before returning so
+                // subsequent checkpoint observations do not race its counter.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                while state
+                    .app
+                    .relay_telemetry()
+                    .await
+                    .health
+                    .directory_inflight_fetches
+                    > 0
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
                 Ok(ack(action_id, 0, None))
             }
             NodeCommandV1::ResumeMaintenance { action_id } => {

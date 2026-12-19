@@ -2501,16 +2501,29 @@ impl AppRuntimeHarness {
                 drain_runtime_events(participant)?;
                 continue;
             }
-            let members = participant
+            let members = match participant
                 .runtime()?
                 .group_members(&participant.account_id, &group_id)
                 .await
-                .map_err(|error| {
+            {
+                Ok(members) => members,
+                // A pending invite row or a group just removed/unlinked in the
+                // worker can exist in `app.group(...)` while absent from active
+                // MLS state. Clear cached state and keep explicit observations
+                // strict rather than aborting background catch-up.
+                Err(AppError::UnknownGroup(_)) => {
+                    participant.cached_members.remove(&group_label);
+                    participant.cached_mls.remove(&group_label);
+                    drain_runtime_events(participant)?;
+                    continue;
+                }
+                Err(error) => {
                     record_failure(participant, &error);
                     let mut error = app_error(error);
                     error.message = format!("reading group members: {}", error.message);
-                    error
-                })?;
+                    return Err(error);
+                }
+            };
             participant.cached_members.insert(
                 group_label.clone(),
                 members
@@ -2518,16 +2531,25 @@ impl AppRuntimeHarness {
                     .map(|member| member.member_id_hex)
                     .collect(),
             );
-            let state = participant
+            let state = match participant
                 .runtime()?
                 .group_mls_state(&participant.account_id, &group_id)
                 .await
-                .map_err(|error| {
+            {
+                Ok(state) => state,
+                Err(AppError::UnknownGroup(_)) => {
+                    participant.cached_members.remove(&group_label);
+                    participant.cached_mls.remove(&group_label);
+                    drain_runtime_events(participant)?;
+                    continue;
+                }
+                Err(error) => {
                     record_failure(participant, &error);
                     let mut error = app_error(error);
                     error.message = format!("reading group MLS state: {}", error.message);
-                    error
-                })?;
+                    return Err(error);
+                }
+            };
             participant.cached_mls.insert(
                 group_label.clone(),
                 CachedMlsProtocolState {

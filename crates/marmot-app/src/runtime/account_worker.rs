@@ -6679,6 +6679,11 @@ impl WorkerTaskScope {
         self.cancel.is_cancelled()
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.tasks.len()
+    }
+
     pub(super) fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,

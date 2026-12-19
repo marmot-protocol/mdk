@@ -2313,23 +2313,57 @@ mod tests {
     #[test]
     fn version_one_cursor_near_the_size_cap_upgrades_and_resumes() {
         let (_dir, active, state_dir, recorder) = setup();
-        seal_segments(&recorder, &active, 1, 3400);
-        let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
-        // The stalled device: most segments delivered, a backlog behind them.
-        let backlog = worker.state.journals.len() - 10;
-        for journal in &mut worker.state.journals[..backlog] {
-            journal.acknowledged = journal.observed_len;
+        // Size the v1 cursor to this host's actual serialized row width:
+        // Windows NTFS volume serials and 64-bit file indexes have more
+        // decimal digits than typical Unix dev/ino values, so a fixed segment
+        // count can cross MAX_STATE_BYTES on Windows (#4635).
+        let encode_legacy = |state: &State| {
+            let mut legacy = serde_json::to_value(state).unwrap();
+            legacy["version"] = 1.into();
+            legacy.as_object_mut().unwrap().remove("source");
+            for journal in legacy["journals"].as_array_mut().unwrap() {
+                journal.as_object_mut().unwrap().remove("change_time");
+            }
+            serde_json::to_vec(&legacy).unwrap()
+        };
+        let calibration = 10u32;
+        seal_segments(&recorder, &active, 1, calibration);
+        let sample = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
+        let row_bytes = encode_legacy(&sample.state).len() / sample.state.journals.len();
+        drop(sample);
+        // Target 15/16 of the cap (comfortably above 7/8 and strictly <= cap),
+        // padding 4 bytes per row for 4-digit generation/index growth.
+        let target_total = ((MAX_STATE_BYTES as usize * 15 / 16) / (row_bytes + 4)) as u32;
+        let mut sealed = calibration;
+        if target_total > sealed {
+            seal_segments(&recorder, &active, sealed + 1, target_total - sealed);
+            sealed = target_total;
         }
-        let mut legacy = serde_json::to_value(&worker.state).unwrap();
-        legacy["version"] = 1.into();
-        legacy.as_object_mut().unwrap().remove("source");
-        for journal in legacy["journals"].as_array_mut().unwrap() {
-            journal.as_object_mut().unwrap().remove("change_time");
+        loop {
+            // Re-discover from scratch so `active` stays the final journal
+            // behind all sealed segments, matching a fresh stalled device.
+            fs::remove_file(state_dir.join("local-delivery.json")).unwrap();
+            let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
+            // The stalled device: most segments delivered, a backlog behind them.
+            let backlog = worker.state.journals.len() - 10;
+            for journal in &mut worker.state.journals[..backlog] {
+                journal.acknowledged = journal.observed_len;
+            }
+            let legacy = encode_legacy(&worker.state);
+            if legacy.len() as u64 > MAX_STATE_BYTES * 7 / 8 {
+                assert!(
+                    legacy.len() as u64 <= MAX_STATE_BYTES,
+                    "v1 cursor must fit within MAX_STATE_BYTES ({} > {MAX_STATE_BYTES})",
+                    legacy.len()
+                );
+                drop(worker);
+                fs::write(state_dir.join("local-delivery.json"), legacy).unwrap();
+                break;
+            }
+            drop(worker);
+            seal_segments(&recorder, &active, sealed + 1, 50);
+            sealed += 50;
         }
-        let legacy = serde_json::to_vec(&legacy).unwrap();
-        assert!(legacy.len() as u64 > MAX_STATE_BYTES * 7 / 8);
-        drop(worker);
-        fs::write(state_dir.join("local-delivery.json"), legacy).unwrap();
         record(&recorder, "after-upgrade");
         let mut worker = LocalAuditDelivery::open(&active, &state_dir, "receiver-A").unwrap();
         let mut sink = FakeReceiver::default();

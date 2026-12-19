@@ -206,73 +206,96 @@ fn visible_messages(client: &AppClient, group: &GroupId) -> Vec<crate::AppMessag
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_cursor_save_retry() {
-    let mut fixture = crypto_fixture().await;
-    let (events, expected) = encrypted_texts(&mut fixture.sender, &fixture.group).await;
-    let event = events[0].clone();
-    let baseline = unix_now_seconds().saturating_sub(600);
-    let connection = fault_connection(&fixture.receiver);
-    connection
-        .execute(
-            "UPDATE account_state SET last_transport_timestamp=?1 WHERE label='receiver'",
-            [baseline as i64],
-        )
-        .unwrap();
-    fixture.receiver.state.last_transport_timestamp = Some(baseline);
-    fixture.receiver.checkpointed_transport_timestamp = Some(baseline);
-    reject_cursor_save(&connection);
-    lease_native(&mut fixture.receiver, &fixture.group, vec![event.clone()]).await;
-    assert!(
-        fixture.receiver.next_event().await.is_err(),
-        "the cursor save error remains observable"
-    );
-    assert_eq!(
-        visible_messages(&fixture.receiver, &fixture.group).len(),
-        1,
-        "the MLS input was durable before its cursor save failed"
-    );
-    assert_eq!(
-        fixture
-            .receiver
-            .app
-            .load_state("receiver")
-            .unwrap()
-            .last_transport_timestamp,
-        Some(baseline)
-    );
+#[test]
+fn native_cursor_save_retry() {
+    use crate::tests::run_composed_app_runtime_test_on_one_thread;
 
-    connection
-        .execute_batch("DROP TRIGGER fail_native_cursor")
-        .unwrap();
-    let summary = timeout(Duration::from_secs(5), fixture.receiver.next_event())
+    // `seal_transport_cursor` acquires the adapter lock with `now_or_never()`
+    // and defers on contention; run on one thread so background relay-plane
+    // tasks cannot transiently hold the adapter lock during the seal (#4573).
+    run_composed_app_runtime_test_on_one_thread("native-cursor-save-retry", || async {
+        let mut fixture = crypto_fixture().await;
+        let (events, expected) = encrypted_texts(&mut fixture.sender, &fixture.group).await;
+        let event = events[0].clone();
+        // Wait for any post-join replay admission from `crypto_fixture` to
+        // settle before rewinding the cursor and injecting the save fault.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let mut changes = fixture.receiver.adapter.replay_changes().await;
+                let observation = fixture.receiver.adapter.replay_admission().await;
+                let drained = !observation.pending && !observation.spill_pending;
+                drop(observation);
+                if drained {
+                    break;
+                }
+                super::super::native_ingress::wait_native_change(&mut changes).await;
+            }
+        })
         .await
-        .expect("a cursor retry must not need another relay event")
-        .unwrap();
-    assert_eq!(summary.messages.len(), 1);
-    assert_eq!(
-        expected.get(&summary.messages[0].message_id_hex),
-        Some(&summary.messages[0].plaintext)
-    );
-    assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
-    assert!(
-        fixture
-            .receiver
-            .app
-            .load_state("receiver")
-            .unwrap()
-            .last_transport_timestamp
-            .is_some_and(|cursor| cursor >= event.event.created_at)
-    );
-    fixture.receiver.admit_native_turn(None).await.unwrap();
-    assert!(
-        fixture
-            .receiver
-            .take_pending_applied_sync_summary()
-            .messages
-            .is_empty(),
-        "cursor settlement must not publish duplicate plaintext"
-    );
+        .expect("fixture replay admission settles before cursor fault test");
+        let baseline = unix_now_seconds().saturating_sub(600);
+        let connection = fault_connection(&fixture.receiver);
+        connection
+            .execute(
+                "UPDATE account_state SET last_transport_timestamp=?1 WHERE label='receiver'",
+                [baseline as i64],
+            )
+            .unwrap();
+        fixture.receiver.state.last_transport_timestamp = Some(baseline);
+        fixture.receiver.checkpointed_transport_timestamp = Some(baseline);
+        reject_cursor_save(&connection);
+        lease_native(&mut fixture.receiver, &fixture.group, vec![event.clone()]).await;
+        assert!(
+            fixture.receiver.next_event().await.is_err(),
+            "the cursor save error remains observable"
+        );
+        assert_eq!(
+            visible_messages(&fixture.receiver, &fixture.group).len(),
+            1,
+            "the MLS input was durable before its cursor save failed"
+        );
+        assert_eq!(
+            fixture
+                .receiver
+                .app
+                .load_state("receiver")
+                .unwrap()
+                .last_transport_timestamp,
+            Some(baseline)
+        );
+
+        connection
+            .execute_batch("DROP TRIGGER fail_native_cursor")
+            .unwrap();
+        let summary = timeout(Duration::from_secs(5), fixture.receiver.next_event())
+            .await
+            .expect("a cursor retry must not need another relay event")
+            .unwrap();
+        assert_eq!(summary.messages.len(), 1);
+        assert_eq!(
+            expected.get(&summary.messages[0].message_id_hex),
+            Some(&summary.messages[0].plaintext)
+        );
+        assert_eq!(visible_messages(&fixture.receiver, &fixture.group).len(), 1);
+        assert!(
+            fixture
+                .receiver
+                .app
+                .load_state("receiver")
+                .unwrap()
+                .last_transport_timestamp
+                .is_some_and(|cursor| cursor >= event.event.created_at)
+        );
+        fixture.receiver.admit_native_turn(None).await.unwrap();
+        assert!(
+            fixture
+                .receiver
+                .take_pending_applied_sync_summary()
+                .messages
+                .is_empty(),
+            "cursor settlement must not publish duplicate plaintext"
+        );
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
