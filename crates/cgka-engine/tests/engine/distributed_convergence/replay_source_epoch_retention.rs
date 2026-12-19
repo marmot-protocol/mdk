@@ -7,46 +7,6 @@ use super::*;
 use cgka_traits::app_components::{AppComponentData, GROUP_MESSAGE_RETENTION_COMPONENT_ID};
 use cgka_traits::app_event::AppMessageRetentionDecision;
 
-fn create_group_with_members(
-    creator: &mut Engine<SqliteAccountStorage>,
-    members: &mut [&mut Engine<SqliteAccountStorage>],
-    name: &str,
-    initial_admins: Vec<MemberId>,
-) -> GroupId {
-    let mut key_packages = Vec::with_capacity(members.len());
-    for member in members.iter_mut() {
-        key_packages.push(member.fresh_key_package().unwrap());
-    }
-    let (group_id, create) = creator
-        .create_group(CreateGroupRequest {
-            name: name.into(),
-            description: String::new(),
-            members: key_packages,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins,
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected GroupCreated, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(creator, &welcomes);
-    creator.confirm_published(pending).unwrap();
-    for welcome in welcomes {
-        let recipient = match &welcome.envelope {
-            TransportEnvelope::Welcome { recipient } => recipient.clone(),
-            other => panic!("expected Welcome envelope, got {other:?}"),
-        };
-        let target = members
-            .iter_mut()
-            .find(|member| member.self_id() == recipient)
-            .expect("matching invitee");
-        join_raw(target, welcome).unwrap();
-    }
-    group_id
-}
-
 fn set_retention(
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
@@ -60,18 +20,6 @@ fn set_retention(
                     component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
                     data: seconds.to_be_bytes().to_vec(),
                 }],
-            })
-            .unwrap(),
-    );
-    engine.confirm_published(pending).unwrap();
-    route(commit, group_id)
-}
-
-fn self_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
-    let (commit, pending) = evolution(
-        engine
-            .send(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
             })
             .unwrap(),
     );
@@ -94,25 +42,30 @@ fn send_app_at(
     )
     .encode()
     .unwrap();
-    match engine
-        .send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .unwrap()
-    {
-        SendResult::ApplicationMessage { msg, .. } => route(msg, group_id),
-        other => panic!("expected ApplicationMessage, got {other:?}"),
-    }
+    send_payload(engine, group_id, payload)
+}
+
+fn drain_app_at(
+    observer: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    app: TransportMessage,
+    arrival_ms: u64,
+    advance_ms: u64,
+) {
+    observer
+        .buffer_openmls_convergence_message_at(group_id, app, arrival_ms)
+        .unwrap();
+    assert!(
+        observer
+            .advance_convergence_inputs_until_settled(group_id, advance_ms)
+            .unwrap()
+    );
 }
 
 fn received_retention_map(
-    engine: &mut Engine<SqliteAccountStorage>,
+    events: Vec<GroupEvent>,
 ) -> std::collections::BTreeMap<String, (EpochId, Option<AppMessageRetentionDecision>)> {
-    engine
-        .drain_events()
+    events
         .into_iter()
         .filter_map(|event| match event {
             GroupEvent::MessageReceived {
@@ -134,10 +87,9 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
     // Subcase A: 0 -> 60s across a multi-pass convergence batch that prunes the
     // source epoch's retained anchor before completion.
     {
-        let (mut alice, _) = build_client(b"alice-apply-subcase-a");
-        let (mut carol, carol_storage) = build_client(b"carol-apply-subcase-a");
-        let group_id =
-            create_group_with_members(&mut alice, &mut [&mut carol], "apply-subcase-a", vec![]);
+        let mut alice = client(b"alice-apply-subcase-a");
+        let (mut carol, carol_storage) = client_and_storage(b"carol-apply-subcase-a");
+        let group_id = joined_group("apply-subcase-a", vec![], &mut alice, &mut [&mut carol]);
         let start = carol.epoch(&group_id).unwrap().0;
 
         let commit_e1 = self_update(&mut alice, &group_id);
@@ -172,15 +124,16 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
                 .unwrap();
         }
         assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(start + 7));
+        let pruned_anchor = format!("openmls-retained-anchor-{}", start + 1);
         assert!(
             carol_storage
                 .list_group_snapshots(&group_id)
                 .unwrap()
                 .iter()
-                .all(|name| name != &format!("openmls-retained-anchor-{}", start + 1)),
+                .all(|name| name != &pruned_anchor),
             "source anchor must be pruned once tip advances past the rewind horizon"
         );
-        let received = received_retention_map(&mut carol);
+        let received = received_retention_map(carol.drain_events());
         assert_eq!(
             received.get("disabled-e2"),
             Some(&(
@@ -193,33 +146,20 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
 
     // Subcase B: disabling (60 -> 0), shortening (60 -> 15), and extending (15 -> 300).
     {
-        let (mut alice, _) = build_client(b"alice-apply-subcase-b");
-        let (mut carol, _) = build_client(b"carol-apply-subcase-b");
-        let group_id =
-            create_group_with_members(&mut alice, &mut [&mut carol], "apply-subcase-b", vec![]);
+        let mut alice = client(b"alice-apply-subcase-b");
+        let mut carol = client(b"carol-apply-subcase-b");
+        let group_id = joined_group("apply-subcase-b", vec![], &mut alice, &mut [&mut carol]);
 
         let commit_60 = set_retention(&mut alice, &group_id, 60);
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, commit_60, 1_000)
-            .unwrap();
-        carol
-            .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-            .unwrap();
+        apply_commit_at(&mut carol, &group_id, commit_60, 1_000, 1_000_000);
         carol.drain_events();
 
-        // 60 -> 0 (disable), while shortening 60 -> 15 is tested right after in a parallel branch check,
-        // and extending 15 -> 300 follows sequentially.
         let t_before_shorten = 1_700_000_100;
         let app_60_before_shorten =
             send_app_at(&mut alice, &group_id, t_before_shorten, "app-60-before-15");
         let e_app_60 = alice.epoch(&group_id).unwrap();
         let commit_15 = set_retention(&mut alice, &group_id, 15);
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, commit_15, 2_000_000)
-            .unwrap();
-        carol
-            .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-            .unwrap();
+        apply_commit_at(&mut carol, &group_id, commit_15, 2_000_000, 3_000_000);
         carol.drain_events();
 
         let commit_after_15 = self_update(&mut alice, &group_id);
@@ -237,12 +177,7 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
             send_app_at(&mut alice, &group_id, t_before_extend, "app-15-before-300");
         let e_app_15 = alice.epoch(&group_id).unwrap();
         let commit_300 = set_retention(&mut alice, &group_id, 300);
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, commit_300, 6_000_000)
-            .unwrap();
-        carol
-            .converge_stored_openmls_messages_at(&group_id, 7_000_000)
-            .unwrap();
+        apply_commit_at(&mut carol, &group_id, commit_300, 6_000_000, 7_000_000);
 
         let commit_after_300 = self_update(&mut alice, &group_id);
         for msg in [app_15_before_extend, commit_after_300] {
@@ -259,12 +194,7 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
             send_app_at(&mut alice, &group_id, t_before_disable, "app-300-before-0");
         let e_app_300 = alice.epoch(&group_id).unwrap();
         let commit_0 = set_retention(&mut alice, &group_id, 0);
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, commit_0, 10_000_000)
-            .unwrap();
-        carol
-            .converge_stored_openmls_messages_at(&group_id, 11_000_000)
-            .unwrap();
+        apply_commit_at(&mut carol, &group_id, commit_0, 10_000_000, 11_000_000);
 
         let commit_after_0 = self_update(&mut alice, &group_id);
         for msg in [app_300_before_disable, commit_after_0] {
@@ -276,7 +206,7 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
             .converge_stored_openmls_messages_at(&group_id, 13_000_000)
             .unwrap();
 
-        let received = received_retention_map(&mut carol);
+        let received = received_retention_map(carol.drain_events());
         assert_eq!(
             received.get("app-60-before-15"),
             Some(&(
@@ -304,14 +234,14 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
     // already `Processed` at tip; a losing rival commit opens a pass where a
     // late pre-change application is admitted with `source_epoch < apply_start_epoch`).
     {
-        let (mut alice, _) = build_client(b"alice-apply-subcase-c");
-        let (mut bob, _) = build_client(b"bob-apply-subcase-c");
-        let (mut carol, _) = build_client(b"carol-apply-subcase-c");
-        let group_id = create_group_with_members(
-            &mut alice,
-            &mut [&mut bob, &mut carol],
+        let mut alice = client(b"alice-apply-subcase-c");
+        let mut bob = client(b"bob-apply-subcase-c");
+        let mut carol = client(b"carol-apply-subcase-c");
+        let group_id = joined_group(
             "apply-subcase-c",
             vec![],
+            &mut alice,
+            &mut [&mut bob, &mut carol],
         );
         let pre_fork_epoch = carol.epoch(&group_id).unwrap();
 
@@ -322,12 +252,7 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
         let alice_enable_commit = set_retention(&mut alice, &group_id, 60);
         let alice_enable_id = content_hex(&alice_enable_commit);
 
-        carol
-            .buffer_openmls_convergence_message_at(&group_id, alice_enable_commit, 1_000)
-            .unwrap();
-        carol
-            .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-            .unwrap();
+        apply_commit_at(&mut carol, &group_id, alice_enable_commit, 1_000, 1_000_000);
         let tip_after_enable = carol.epoch(&group_id).unwrap();
         assert_eq!(tip_after_enable.0, pre_fork_epoch.0 + 1);
         carol.drain_events();
@@ -347,7 +272,7 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
         assert_eq!(carol.epoch(&group_id).unwrap(), tip_after_enable);
         assert_eq!(result.accepted_commits, vec![alice_enable_id]);
 
-        let received = received_retention_map(&mut carol);
+        let received = received_retention_map(carol.drain_events());
         assert_eq!(
             received.get("pre-fork-zero"),
             Some(&(
@@ -361,158 +286,79 @@ fn canonical_apply_pins_source_epoch_retention_when_policy_enables_disables_or_c
 
 #[test]
 fn background_application_replay_pins_source_epoch_retention_across_policy_changes() {
-    let (mut alice, _) = build_client(b"alice-drain-retention");
-    let (mut carol, carol_storage) = build_client(b"carol-drain-retention");
-    let group_id =
-        create_group_with_members(&mut alice, &mut [&mut carol], "drain-retention", vec![]);
+    let mut alice = client(b"alice-drain-retention");
+    let (mut carol, carol_storage) = client_and_storage(b"carol-drain-retention");
+    let group_id = joined_group("drain-retention", vec![], &mut alice, &mut [&mut carol]);
 
     // 1. Source retention = 0 (disabled), later commit enables 60s.
     let t_from_0 = 1_700_001_000;
     let app_from_0 = send_app_at(&mut alice, &group_id, t_from_0, "drain-from-0");
     let e_0 = alice.epoch(&group_id).unwrap();
     let commit_60 = set_retention(&mut alice, &group_id, 60);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_60, 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_60, 1_000, 1_000_000);
     carol.drain_events();
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_from_0, 2_000_000)
-        .unwrap();
-    assert!(
-        carol
-            .advance_convergence_inputs_until_settled(&group_id, 3_000_000)
-            .unwrap()
-    );
+    drain_app_at(&mut carol, &group_id, app_from_0, 2_000_000, 3_000_000);
 
     // 2. Source retention = 60s, later commit shortens to 15s.
     let t_from_60 = 1_700_001_100;
     let app_from_60 = send_app_at(&mut alice, &group_id, t_from_60, "drain-from-60");
     let e_60 = alice.epoch(&group_id).unwrap();
     let commit_15 = set_retention(&mut alice, &group_id, 15);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_15, 4_000_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 5_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_15, 4_000_000, 5_000_000);
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_from_60, 6_000_000)
-        .unwrap();
-    assert!(
-        carol
-            .advance_convergence_inputs_until_settled(&group_id, 7_000_000)
-            .unwrap()
-    );
+    drain_app_at(&mut carol, &group_id, app_from_60, 6_000_000, 7_000_000);
 
     // 3. Source retention = 15s, later commit extends to 300s.
     let t_from_15 = 1_700_001_200;
     let app_from_15 = send_app_at(&mut alice, &group_id, t_from_15, "drain-from-15");
     let e_15 = alice.epoch(&group_id).unwrap();
     let commit_300 = set_retention(&mut alice, &group_id, 300);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_300, 8_000_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 9_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_300, 8_000_000, 9_000_000);
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_from_15, 10_000_000)
-        .unwrap();
-    assert!(
-        carol
-            .advance_convergence_inputs_until_settled(&group_id, 11_000_000)
-            .unwrap()
-    );
+    drain_app_at(&mut carol, &group_id, app_from_15, 10_000_000, 11_000_000);
 
     // 4. Source retention = 300s, later commit disables (0s).
     let t_from_300 = 1_700_001_300;
     let app_from_300 = send_app_at(&mut alice, &group_id, t_from_300, "drain-from-300");
     let e_300 = alice.epoch(&group_id).unwrap();
     let commit_0 = set_retention(&mut alice, &group_id, 0);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_0, 12_000_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 13_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_0, 12_000_000, 13_000_000);
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_from_300, 14_000_000)
-        .unwrap();
-    assert!(
-        carol
-            .advance_convergence_inputs_until_settled(&group_id, 15_000_000)
-            .unwrap()
-    );
+    drain_app_at(&mut carol, &group_id, app_from_300, 14_000_000, 15_000_000);
 
-    let received = received_retention_map(&mut carol);
-    assert_eq!(
-        received.get("drain-from-0"),
-        Some(&(e_0, Some(AppMessageRetentionDecision::new(t_from_0, 0))))
-    );
-    assert_eq!(
-        received.get("drain-from-60"),
-        Some(&(e_60, Some(AppMessageRetentionDecision::new(t_from_60, 60))))
-    );
-    assert_eq!(
-        received.get("drain-from-15"),
-        Some(&(e_15, Some(AppMessageRetentionDecision::new(t_from_15, 15))))
-    );
-    assert_eq!(
-        received.get("drain-from-300"),
-        Some(&(
-            e_300,
-            Some(AppMessageRetentionDecision::new(t_from_300, 300))
-        ))
-    );
-
-    let persisted = carol_storage
-        .list_pending_application_events()
-        .unwrap()
-        .into_iter()
-        .filter_map(|event| match event {
-            GroupEvent::MessageReceived {
-                payload, retention, ..
-            } => Some((
-                String::from_utf8(app_content(&payload)).expect("utf8 content"),
-                retention,
-            )),
-            _ => None,
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    assert_eq!(
-        persisted.get("drain-from-0"),
-        Some(&Some(AppMessageRetentionDecision::new(t_from_0, 0)))
-    );
-    assert_eq!(
-        persisted.get("drain-from-60"),
-        Some(&Some(AppMessageRetentionDecision::new(t_from_60, 60)))
-    );
-    assert_eq!(
-        persisted.get("drain-from-15"),
-        Some(&Some(AppMessageRetentionDecision::new(t_from_15, 15)))
-    );
-    assert_eq!(
-        persisted.get("drain-from-300"),
-        Some(&Some(AppMessageRetentionDecision::new(t_from_300, 300)))
-    );
+    let received = received_retention_map(carol.drain_events());
+    let persisted =
+        received_retention_map(carol_storage.list_pending_application_events().unwrap());
+    for (text, epoch, sent_at, seconds) in [
+        ("drain-from-0", e_0, t_from_0, 0),
+        ("drain-from-60", e_60, t_from_60, 60),
+        ("drain-from-15", e_15, t_from_15, 15),
+        ("drain-from-300", e_300, t_from_300, 300),
+    ] {
+        let decision = Some(AppMessageRetentionDecision::new(sent_at, seconds));
+        assert_eq!(
+            persisted.get(text).map(|(_, retention)| retention),
+            Some(&decision),
+            "persisted {text}"
+        );
+        assert_eq!(
+            received.get(text),
+            Some(&(epoch, decision)),
+            "received {text}"
+        );
+    }
 }
 
 #[test]
 fn late_replay_emits_none_retention_when_source_anchor_is_pruned() {
-    let (mut alice, _) = build_client(b"alice-missing-anchor-retention");
-    let (mut carol, carol_storage) = build_client(b"carol-missing-anchor-retention");
-    let group_id = create_group_with_members(
-        &mut alice,
-        &mut [&mut carol],
+    let mut alice = client(b"alice-missing-anchor-retention");
+    let (mut carol, carol_storage) = client_and_storage(b"carol-missing-anchor-retention");
+    let group_id = joined_group(
         "missing-anchor-retention",
         vec![],
+        &mut alice,
+        &mut [&mut carol],
     );
 
     // Direction 1: 0 -> 60s, then delete source anchor before late drain / apply.
@@ -520,26 +366,14 @@ fn late_replay_emits_none_retention_when_source_anchor_is_pruned() {
     let app_for_drain = send_app_at(&mut alice, &group_id, 1_700_002_000, "pruned-drain-0");
     let app_for_apply = send_app_at(&mut alice, &group_id, 1_700_002_001, "pruned-apply-0");
     let commit_60 = set_retention(&mut alice, &group_id, 60);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_60, 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_60, 1_000, 1_000_000);
     carol.drain_events();
 
     carol_storage
         .release_group_snapshot(&group_id, &format!("openmls-retained-anchor-{}", e_zero.0))
         .unwrap();
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_for_drain, 2_000_000)
-        .unwrap();
-    assert!(
-        carol
-            .advance_convergence_inputs_until_settled(&group_id, 3_000_000)
-            .unwrap()
-    );
+    drain_app_at(&mut carol, &group_id, app_for_drain, 2_000_000, 3_000_000);
 
     let commit_after = self_update(&mut alice, &group_id);
     for msg in [app_for_apply, commit_after] {
@@ -555,27 +389,21 @@ fn late_replay_emits_none_retention_when_source_anchor_is_pruned() {
     let e_sixty = alice.epoch(&group_id).unwrap();
     let app_for_drain_rev = send_app_at(&mut alice, &group_id, 1_700_002_100, "pruned-drain-60");
     let commit_0 = set_retention(&mut alice, &group_id, 0);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_0, 6_000_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 7_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_0, 6_000_000, 7_000_000);
 
     carol_storage
         .release_group_snapshot(&group_id, &format!("openmls-retained-anchor-{}", e_sixty.0))
         .unwrap();
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, app_for_drain_rev, 8_000_000)
-        .unwrap();
-    assert!(
-        carol
-            .advance_convergence_inputs_until_settled(&group_id, 9_000_000)
-            .unwrap()
+    drain_app_at(
+        &mut carol,
+        &group_id,
+        app_for_drain_rev,
+        8_000_000,
+        9_000_000,
     );
 
-    let received = received_retention_map(&mut carol);
+    let received = received_retention_map(carol.drain_events());
     assert_eq!(
         received.get("pruned-drain-0"),
         Some(&(e_zero, None)),
@@ -639,10 +467,9 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
         (value, restores)
     }
 
-    let (mut alice, _) = build_client(b"alice-replay-openmls");
-    let (mut carol, carol_storage) = build_client(b"carol-replay-openmls");
-    let group_id =
-        create_group_with_members(&mut alice, &mut [&mut carol], "replay-openmls", vec![]);
+    let mut alice = client(b"alice-replay-openmls");
+    let (mut carol, carol_storage) = client_and_storage(b"carol-replay-openmls");
+    let group_id = joined_group("replay-openmls", vec![], &mut alice, &mut [&mut carol]);
 
     // Case A: in-pass commits before delayed app (`0 -> 60s`).
     let e_zero = alice.epoch(&group_id).unwrap();
@@ -667,12 +494,7 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
     assert_eq!(carol.epoch(&group_id).unwrap(), e_zero);
 
     // Advance Carol to `60s` epoch (`e_zero + 1`), keeping `e_zero`'s anchor retained.
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_60, 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_60, 1_000, 1_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap().0, e_zero.0 + 1);
 
     // Case B (anchor present): `replay_openmls_messages` starting past `e_zero`
@@ -751,12 +573,7 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
         (e_60.0, Some(AppMessageRetentionDecision::new(t_60, 60)))
     );
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_15, 2_000_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 3_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_15, 2_000_000, 3_000_000);
 
     let e_15 = alice.epoch(&group_id).unwrap();
     let t_15 = 1_700_003_200;
@@ -773,12 +590,7 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
         (e_15.0, Some(AppMessageRetentionDecision::new(t_15, 15)))
     );
 
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_300, 4_000_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 5_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_300, 4_000_000, 5_000_000);
 
     let e_300 = alice.epoch(&group_id).unwrap();
     let t_300 = 1_700_003_300;
@@ -799,7 +611,7 @@ fn replay_openmls_messages_pins_source_epoch_retention_across_in_pass_commits_an
     // `replay_openmls_messages` and `materialize_openmls_candidate_paths` emit
     // `retention: None`, never tip retention.
     carol_storage
-        .release_group_snapshot(&group_id, &format!("openmls-retained-anchor-{}", e_zero.0))
+        .release_group_snapshot(&group_id, &expected_anchor)
         .unwrap();
     let obs_late_pruned =
         replay_openmls_messages(&carol_storage, &group_id, std::slice::from_ref(&app_e_zero))
@@ -835,10 +647,9 @@ fn background_application_replay_defers_anchor_lookup_until_authenticated() {
         atomic::{AtomicUsize, Ordering},
     };
 
-    let (mut alice, _) = build_client(b"alice-drain-defer-anchor");
-    let (mut carol, carol_storage) = build_client(b"carol-drain-defer-anchor");
-    let group_id =
-        create_group_with_members(&mut alice, &mut [&mut carol], "drain-defer-anchor", vec![]);
+    let mut alice = client(b"alice-drain-defer-anchor");
+    let (mut carol, carol_storage) = client_and_storage(b"carol-drain-defer-anchor");
+    let group_id = joined_group("drain-defer-anchor", vec![], &mut alice, &mut [&mut carol]);
 
     let e_0 = alice.epoch(&group_id).unwrap();
     let t_auth = 1_700_004_000;
@@ -860,12 +671,7 @@ fn background_application_replay_defers_anchor_lookup_until_authenticated() {
     assert_eq!(proj.source_epoch, Some(e_0.0));
 
     let commit_60 = set_retention(&mut alice, &group_id, 60);
-    carol
-        .buffer_openmls_convergence_message_at(&group_id, commit_60, 1_000)
-        .unwrap();
-    carol
-        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
-        .unwrap();
+    apply_commit_at(&mut carol, &group_id, commit_60, 1_000, 1_000_000);
     assert_eq!(carol.epoch(&group_id).unwrap().0, e_0.0 + 1);
     carol.drain_events();
 
@@ -956,7 +762,7 @@ fn background_application_replay_defers_anchor_lookup_until_authenticated() {
             .advance_convergence_inputs_until_settled(&group_id, 6_000_000)
             .unwrap()
     );
-    let recovered = received_retention_map(&mut carol);
+    let recovered = received_retention_map(carol.drain_events());
     assert_eq!(
         recovered.get("authentic-e0"),
         Some(&(e_0, Some(AppMessageRetentionDecision::new(t_auth, 0)))),

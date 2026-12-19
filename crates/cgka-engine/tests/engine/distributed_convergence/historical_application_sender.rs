@@ -43,31 +43,16 @@ fn check_historical_sender(
     change: MembershipChange,
     forge_replacement_author: bool,
 ) {
-    let (mut alice, storage) = build_client(b"alice");
-    let (mut bob, bob_storage) = build_client(b"bob");
-    let (mut carol, _) = build_client(b"carol");
-    let (mut david, _) = build_client(b"david");
-    let (group, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "historical sender".into(),
-            description: "".into(),
-            members: vec![
-                bob.fresh_key_package().unwrap(),
-                carol.fresh_key_package().unwrap(),
-            ],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let (pending, welcomes) = match create {
-        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
-        other => panic!("expected group creation, got {other:?}"),
-    };
-    let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
+    let (mut alice, storage) = client_and_storage(b"alice");
+    let (mut bob, bob_storage) = client_and_storage(b"bob");
+    let mut carol = client(b"carol");
+    let mut david = client(b"david");
+    let group = joined_group(
+        "historical sender",
+        vec![],
+        &mut alice,
+        &mut [&mut bob, &mut carol],
+    );
     let source_epoch = bob.epoch(&group).unwrap();
     let old_leaf = bob.own_leaf_index(&group).unwrap();
     let content = b"sent before removal";
@@ -77,7 +62,7 @@ fn check_historical_sender(
         let payload = app_payload_for(&david, content);
         raw_app_message_with_payload(&bob_storage, &bob.self_id(), &group, &payload)
     } else {
-        send_app(&mut bob, &group, content.to_vec())
+        send_app(&mut bob, &group, content)
     };
     let (removal, pending) = evolution(
         alice
@@ -91,10 +76,7 @@ fn check_historical_sender(
     if matches!(change, MembershipChange::Rejoin) {
         // The returning device must learn its removal before accepting a
         // replacement Welcome through the normal authenticated join path.
-        bob.buffer_openmls_convergence_message_at(&group, route(removal, &group), 1_000)
-            .unwrap();
-        bob.converge_stored_openmls_messages_at(&group, 2_000_000)
-            .unwrap();
+        apply_commit_at(&mut bob, &group, route(removal, &group), 1_000, 2_000_000);
     }
     if !matches!(change, MembershipChange::Remove) {
         let joining = if matches!(change, MembershipChange::Rejoin) {
@@ -102,21 +84,8 @@ fn check_historical_sender(
         } else {
             &mut david
         };
-        let invite = alice
-            .send(SendIntent::Invite {
-                group_id: group.clone(),
-                key_packages: vec![joining.fresh_key_package().unwrap()],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let (pending, welcomes) = match invite {
-            SendResult::GroupEvolution {
-                pending, welcomes, ..
-            } => (pending, welcomes),
-            other => panic!("expected invite, got {other:?}"),
-        };
-        let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).unwrap();
+        let (_, mut welcomes) =
+            invite_and_bind(&mut alice, &group, joining.fresh_key_package().unwrap());
         join_raw(joining, welcomes.remove(0)).unwrap();
         assert_eq!(joining.own_leaf_index(&group).unwrap(), old_leaf);
     }

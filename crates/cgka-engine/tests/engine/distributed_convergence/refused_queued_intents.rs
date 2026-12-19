@@ -62,9 +62,9 @@ impl DemotedDrain {
 /// Carol queues `intent` behind alice's unsettled demotion of her, then a
 /// self-update behind it, and drains three times. Every drain must succeed.
 fn drain_after_demotion(intent: impl FnOnce(&GroupId) -> SendIntent) -> DemotedDrain {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "refused-queued");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "refused-queued");
 
     let demotion = alice_demotes_carol(&mut alice, &group_id);
     assert!(matches!(
@@ -183,7 +183,7 @@ fn a_queued_rename_refused_after_demotion_is_retired_and_never_prepared_again() 
 
 #[test]
 fn a_queued_invite_refused_after_demotion_is_retired() {
-    let (mut dave, _dave_storage) = build_client(b"dave");
+    let mut dave = client(b"dave");
     let dave_kp = dave.fresh_key_package().unwrap();
     let drain = drain_after_demotion(|group_id| SendIntent::Invite {
         group_id: group_id.clone(),
@@ -195,7 +195,7 @@ fn a_queued_invite_refused_after_demotion_is_retired() {
 
 #[test]
 fn a_queued_removal_refused_after_demotion_is_retired() {
-    let alice_id = build_client(b"alice").0.self_id();
+    let alice_id = client(b"alice").self_id();
     let drain = drain_after_demotion(|group_id| SendIntent::RemoveMembers {
         group_id: group_id.clone(),
         members: vec![alice_id],
@@ -213,7 +213,7 @@ fn a_queued_enable_disbanding_refused_after_demotion_is_retired() {
 
 #[test]
 fn a_queued_admin_policy_edit_refused_after_demotion_is_retired() {
-    let carol_id = build_client(b"carol").0.self_id();
+    let carol_id = client(b"carol").self_id();
     let drain = drain_after_demotion(|group_id| SendIntent::UpdateAppComponents {
         group_id: group_id.clone(),
         updates: vec![cgka_traits::app_components::AppComponentData {
@@ -229,13 +229,13 @@ fn a_queued_admin_policy_edit_refused_after_demotion_is_retired() {
 /// direct send, rather than by a later refusal announcement.
 #[test]
 fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol = build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock);
-    let (mut dave, _dave_storage) = build_client(b"dave");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "bad-key-package");
-    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled");
+    let mut dave = client(b"dave");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "bad-key-package");
+    let rename = confirmed_rename(&mut alice, &group_id, "unsettled");
     assert!(matches!(
         carol.ingest(rename).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -261,13 +261,7 @@ fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
             .is_empty(),
         "nothing was queued"
     );
-    let valid = carol
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![valid_key_package],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let valid = invite(&mut carol, &group_id, valid_key_package);
     assert!(matches!(valid, SendResult::Queued { .. }), "{valid:?}");
     assert_eq!(
         carol_storage
@@ -283,12 +277,12 @@ fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
 /// "Retirement"), and the chat queued behind it still goes out.
 #[test]
 fn a_queued_retired_stream_start_is_retired_not_published() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
+    let mut alice = client(b"alice");
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol = build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock);
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "stream-start");
-    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "stream-start");
+    let rename = confirmed_rename(&mut alice, &group_id, "unsettled");
     assert!(matches!(
         carol.ingest(rename).unwrap(),
         IngestOutcome::Buffered { .. }
@@ -304,12 +298,7 @@ fn a_queued_retired_stream_start_is_retired_not_published() {
             MarmotAppEvent::new(carol_hex.clone(), created_at, kind, vec![], "x".to_owned())
                 .encode()
                 .unwrap();
-        match carol.send(SendIntent::AppMessage {
-            group_id: group_id.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        }) {
+        match carol.send(app_message(group_id.clone(), payload)) {
             Ok(SendResult::Queued { intent_id, .. }) => intent_ids.push(intent_id),
             other => panic!("the send waits for the rename to settle: {other:?}"),
         }
@@ -348,10 +337,10 @@ fn a_queued_retired_stream_start_is_retired_not_published() {
 /// goes out, and a direct send is refused the same way.
 #[test]
 fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
-    let (mut alice, _alice_storage) = build_client(b"alice");
-    let (mut carol, carol_storage) = build_client(b"carol");
-    let (mut dave, _dave_storage) = build_client(b"dave");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "only-to-members");
+    let mut alice = client(b"alice");
+    let (mut carol, carol_storage) = client_and_storage(b"carol");
+    let mut dave = client(b"dave");
+    let group_id = coadmin_pair(&mut alice, &mut carol, "only-to-members");
     let carol_hex = hex::encode(carol.self_id().as_slice());
     let members = vec![alice.self_id(), carol.self_id()];
     let payload = |created_at| {
@@ -383,19 +372,9 @@ fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
         Some(members.clone()),
         None,
     ));
-    let dave_kp = dave.fresh_key_package().unwrap();
-    let (add, pending) = evolution(
-        alice
-            .send(SendIntent::Invite {
-                group_id: group_id.clone(),
-                key_packages: vec![dave_kp],
-                initial_admins: vec![],
-            })
-            .unwrap(),
-    );
-    alice.confirm_published(pending).unwrap();
+    let add = confirmed_invite(&mut alice, &group_id, &mut dave);
     assert!(matches!(
-        carol.ingest(route(add, &group_id)).unwrap(),
+        carol.ingest(add).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let sent_payload = payload(1_700_000_001);
