@@ -120,21 +120,15 @@ impl AppClient {
         let outermost = !storage.is_current_thread_transaction_owner();
         let snapshot = outermost.then(|| AppStorageTxSnapshot::capture(self));
         let result = storage.with_transaction(|| f(self));
-        match result {
-            Ok(value) => {
-                if outermost && std::mem::take(&mut self.pending_reinit_stitch_after_commit) {
-                    let stitched = self.stitch_reinit_continuity_after_commit();
-                    self.pending_projection_updates.extend(stitched);
-                }
-                Ok(value)
-            }
-            Err(error) => {
-                if let Some(snapshot) = snapshot {
-                    snapshot.restore(self);
-                }
-                Err(error)
+        if let Some(snapshot) = snapshot {
+            if result.is_err() {
+                snapshot.restore(self);
+            } else if std::mem::take(&mut self.pending_reinit_stitch_after_commit) {
+                let stitched = self.stitch_reinit_continuity_after_commit();
+                self.pending_projection_updates.extend(stitched);
             }
         }
+        result
     }
 
     pub(crate) fn with_app_storage_tx_ref<T>(
@@ -228,7 +222,7 @@ impl AppClient {
             message_id_hex: event.id.clone(),
             source_message_id_hex,
             direction: "sent".to_owned(),
-            group_id_hex: group_id_hex.clone(),
+            group_id_hex,
             sender: sender.to_owned(),
             plaintext: event.content.clone(),
             kind: event.kind,
@@ -259,7 +253,7 @@ impl AppClient {
             if should_mark_read {
                 let read_marker = this.app.mark_timeline_message_read(
                     &this.state.label,
-                    &group_id_hex,
+                    &message_projection.group_id_hex,
                     &event.id,
                 );
                 if let Err(err) = read_marker {
@@ -325,7 +319,8 @@ impl AppClient {
         };
         // A device group is never projected, whatever its events say. Its
         // join settles whether it is one.
-        if self.state_group_record(group_id).is_none()
+        let projected = self.state.groups.contains(group_id);
+        if !projected
             && self.is_device_group(group_id)?
             && (!matches!(event, cgka_traits::engine::GroupEvent::GroupJoined { .. })
                 || self.settle_held_device_group(group_id)?)
@@ -337,10 +332,9 @@ impl AppClient {
             self.observe_device_group_event(event)?;
             return Ok(Some(self.ensure_device_group_route(group_id)?));
         }
-        if batch_start_frontier.is_none() && self.state_group_record(group_id).is_some() {
-            return Ok(None);
-        }
-        if batch_start_frontier.is_none() && !self.has_local_group_deletion_frontier(group_id)? {
+        if batch_start_frontier.is_none()
+            && (projected || !self.has_local_group_deletion_frontier(group_id)?)
+        {
             return Ok(None);
         }
         let terminal = matches!(
@@ -357,7 +351,7 @@ impl AppClient {
                 Vec::<TransportGroupSubscription>::new(),
             )));
         }
-        if self.state_group_record(group_id).is_some() {
+        if projected {
             // rebuilt the in-memory group. Historical events are still judged
             // against the batch-start frontier and stay suppressed.
             return Ok(Some(false));
@@ -384,7 +378,7 @@ impl AppClient {
             else {
                 continue;
             };
-            if self.state_group_record(group_id).is_none() {
+            if !self.state.groups.contains(group_id) {
                 storage
                     .app_storage()
                     .clear_local_group_deletion_frontier(&hex::encode(group_id.as_slice()))?;
@@ -394,7 +388,7 @@ impl AppClient {
     }
 
     pub(crate) fn refresh_group(&mut self, group_id: &GroupId) {
-        if self.state_group_record(group_id).is_none() {
+        if !self.state.groups.contains(group_id) {
             match self.is_device_group(group_id) {
                 Ok(true) => {
                     let _ = self.ensure_device_group_route(group_id);
@@ -428,7 +422,7 @@ impl AppClient {
             &projection,
             GroupConfirmationProjection::Preserve,
         );
-        if previous != self.state_group_record(group_id) {
+        if previous.as_ref() != self.state.groups.get(group_id) {
             self.mark_group_projection_dirty(group_id);
         }
     }
@@ -483,13 +477,7 @@ impl AppClient {
             else {
                 return Ok(Vec::new());
             };
-            let current = AppPriorNostrRoute {
-                nostr_group_id_hex: current.nostr_group_id_hex,
-                relays: current.relays,
-                last_epoch: current.last_epoch,
-                replaced_at: None,
-            }
-            .subscription(group_id)?;
+            let current = prior_nostr_route(current).subscription(group_id)?;
             self.local_deleted_group_subscriptions_from(&storage, group_id, current)
         };
         if self.skips_quarantined_group_reads(group_id) {
@@ -555,20 +543,14 @@ impl AppClient {
             .into_iter()
             .filter(|route| route.group_id == *group_id)
             .collect::<Vec<_>>();
-        let mut subscriptions = vec![current.clone()];
+        let mut subscriptions = vec![current];
         for route in storage
             .app_storage()
             .local_group_deletion_prior_nostr_routes(&hex::encode(group_id.as_slice()))?
         {
-            let route = AppPriorNostrRoute {
-                nostr_group_id_hex: route.nostr_group_id_hex,
-                relays: route.relays,
-                last_epoch: route.last_epoch,
-                replaced_at: route.replaced_at,
-            };
-            match route.subscription(group_id) {
+            match prior_nostr_route(route).subscription(group_id) {
                 Ok(subscription)
-                    if !same_transport_route(&subscription, &current)
+                    if !same_transport_route(&subscription, &subscriptions[0])
                         && indexed_routes.iter().any(|route| {
                             route.transport_group_id == subscription.transport_group_id
                         }) =>
@@ -596,7 +578,7 @@ impl AppClient {
                 subscriptions.push(TransportGroupSubscription {
                     group_id: group_id.clone(),
                     transport_group_id: route.transport_group_id,
-                    endpoints: current.endpoints.clone(),
+                    endpoints: subscriptions[0].endpoints.clone(),
                     retained_since: None,
                 });
             }
@@ -632,14 +614,9 @@ impl AppClient {
             .app_storage()
             .local_group_deletion_prior_nostr_routes(&group_id_hex)?
             .into_iter()
-            .map(|route| AppPriorNostrRoute {
-                nostr_group_id_hex: route.nostr_group_id_hex,
-                relays: route.relays,
-                last_epoch: route.last_epoch,
-                replaced_at: route.replaced_at,
-            })
+            .map(prior_nostr_route)
             .collect::<Vec<_>>();
-        let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) else {
+        let Some(group) = self.state.groups.get_mut(group_id) else {
             return Ok(false);
         };
         group.adopt_prior_nostr_routes(routes);
@@ -766,25 +743,22 @@ impl AppClient {
                 changed = true;
                 continue;
             }
-            let Some(projected_group) = self.state.groups.get_hex_mut(&group_id_hex) else {
+            let Some(projected_group) = self.state.groups.get_mut(&group_id) else {
                 continue;
             };
-            let mut dirty = false;
-            if let Ok(group) = self.runtime.group_record(&group_id) {
-                let live_count =
-                    u64::try_from(crate::groups::member_account_count(&group.members)).ok();
-                if projected_group.member_count != live_count {
-                    projected_group.member_count = live_count;
-                    dirty = true;
-                }
-                let previous_direct_members = projected_group.direct_member_ids_hex.clone();
-                let previous_presentation_members =
-                    projected_group.presentation_member_ids_hex.clone();
-                projected_group.set_direct_member_ids_from_roster(&group.members);
-                dirty |= projected_group.direct_member_ids_hex != previous_direct_members
-                    || projected_group.presentation_member_ids_hex != previous_presentation_members;
-            }
-            if dirty {
+            let Ok(group) = self.runtime.group_record(&group_id) else {
+                continue;
+            };
+            let previous_count = projected_group.member_count;
+            let previous_direct = projected_group.direct_member_ids_hex.clone();
+            let previous_presentation = projected_group.presentation_member_ids_hex.clone();
+            projected_group.member_count =
+                u64::try_from(crate::groups::member_account_count(&group.members)).ok();
+            projected_group.set_direct_member_ids_from_roster(&group.members);
+            if projected_group.member_count != previous_count
+                || projected_group.direct_member_ids_hex != previous_direct
+                || projected_group.presentation_member_ids_hex != previous_presentation
+            {
                 self.mark_group_projection_dirty_hex(group_id_hex);
                 changed = true;
             }
@@ -843,13 +817,9 @@ impl AppClient {
             .state
             .groups
             .iter()
-            .map(|group| group.group_id_hex.clone())
+            .filter_map(|group| hex::decode(&group.group_id_hex).ok().map(GroupId::new))
             .collect::<Vec<_>>();
-        for group_id_hex in groups {
-            let Ok(bytes) = hex::decode(&group_id_hex) else {
-                continue;
-            };
-            let group_id = GroupId::new(bytes);
+        for group_id in groups {
             let Ok(record) = self.runtime.group_record(&group_id) else {
                 continue;
             };
@@ -878,7 +848,9 @@ impl AppClient {
                     .extend(summary.projection_updates);
             } else if record.reinitialized.is_some()
                 && self
-                    .state_group_record(&group_id)
+                    .state
+                    .groups
+                    .get(&group_id)
                     .is_some_and(|group| !group.reinitialized)
                 && let Err(error) = self.retire_reinitialized_group_push_and_state(&group_id)
             {
@@ -939,11 +911,11 @@ impl AppClient {
         self.pending_own_add_push_snapshots.remove(group_id);
         self.pending_push_leaf_reconciliations.remove(group_id);
         self.pending_push_v2_leaf_reconciliations.remove(group_id);
-        if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex)
+        if let Some(group) = self.state.groups.get_mut(group_id)
             && !group.reinitialized
         {
             group.reinitialized = true;
-            self.mark_group_projection_dirty(group_id);
+            self.mark_group_projection_dirty_hex(group_id_hex);
         }
         Ok(())
     }
@@ -1163,8 +1135,7 @@ impl AppClient {
         )? {
             return Ok(());
         }
-        let group_id_hex = hex::encode(group_id.as_slice());
-        if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
+        if let Some(group) = self.state.groups.get_mut(group_id) {
             let previous = group.pending_confirmation;
             group.apply_confirmation_state(GroupConfirmationProjection::ReInitAutoAccepted {
                 via_welcome_message_id_hex: via_welcome_hex,
@@ -1276,17 +1247,17 @@ impl AppClient {
             return Ok(Vec::new());
         }
 
-        while let Some(hop_hex) = self.pending_stitch_retire_hops.first().cloned() {
-            let hop_bytes = hex::decode(&hop_hex)?;
+        while let Some(hop_hex) = self.pending_stitch_retire_hops.first() {
+            let hop_bytes = hex::decode(hop_hex)?;
             self.retire_reinitialized_group_push_and_state(&GroupId::new(hop_bytes))?;
             self.pending_stitch_retire_hops.remove(0);
         }
 
         let mut synced_heads = HashSet::new();
-        while let Some(queued_head) = self.pending_stitch_head_syncs.first().cloned() {
-            let head_hex = app_storage.resolve_reinit_lineage_head_hex_rw(&queued_head)?;
-            if queued_head != head_hex {
-                let intermediate_bytes = hex::decode(&queued_head)?;
+        while let Some(queued_head) = self.pending_stitch_head_syncs.first() {
+            let head_hex = app_storage.resolve_reinit_lineage_head_hex_rw(queued_head)?;
+            if *queued_head != head_hex {
+                let intermediate_bytes = hex::decode(queued_head)?;
                 self.retire_reinitialized_group_push_and_state(&GroupId::new(intermediate_bytes))?;
             }
             if synced_heads.insert(head_hex.clone()) {
@@ -1925,30 +1896,25 @@ impl AppClient {
         retry_projection_writes: bool,
         cursor: &mut usize,
     ) -> Result<(), AppError> {
-        // Last verdict wins, per commit. `true` = withdrawn, `false` = revalidated.
-        let mut final_verdict: std::collections::HashMap<&[u8], bool> =
-            std::collections::HashMap::new();
+        // Last verdict wins, per commit, including verdicts before the retry cursor.
+        let mut superseded_commits = HashSet::new();
         for event in events {
             match event {
                 cgka_traits::engine::GroupEvent::GroupStateInvalidated {
                     invalidated_commit_id,
                     ..
                 } => {
-                    final_verdict.insert(invalidated_commit_id.as_slice(), true);
+                    superseded_commits.insert(invalidated_commit_id.as_slice());
                 }
                 cgka_traits::engine::GroupEvent::GroupStateRevalidated {
                     revalidated_commit_id,
                     ..
                 } => {
-                    final_verdict.insert(revalidated_commit_id.as_slice(), false);
+                    superseded_commits.remove(revalidated_commit_id.as_slice());
                 }
                 _ => {}
             }
         }
-        let superseded_commits: std::collections::HashSet<&[u8]> = final_verdict
-            .into_iter()
-            .filter_map(|(commit_id, withdrawn)| withdrawn.then_some(commit_id))
-            .collect();
         for (index, event) in events.iter().enumerate().skip(*cursor) {
             if let cgka_traits::engine::GroupEvent::GroupStateChanged {
                 group_id,
@@ -2072,6 +2038,15 @@ pub(crate) fn protocol_profile_of(
     group_metadata
         .map(|group| group.protocol_profile)
         .unwrap_or(ProtocolProfile::Legacy)
+}
+
+fn prior_nostr_route(route: StoredNostrRoute) -> AppPriorNostrRoute {
+    AppPriorNostrRoute {
+        nostr_group_id_hex: route.nostr_group_id_hex,
+        relays: route.relays,
+        last_epoch: route.last_epoch,
+        replaced_at: route.replaced_at,
+    }
 }
 
 /// The same route id over the same relay set, the identity the transport
