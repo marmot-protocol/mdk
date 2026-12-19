@@ -264,6 +264,7 @@ fn same_answer<T>(
 }
 
 /// The answers for one group in the mirror.
+#[cfg_attr(test, derive(Clone))]
 #[derive(Debug)]
 pub(crate) struct GroupAnswers {
     /// The group's mirror record.
@@ -2388,6 +2389,15 @@ fn group_entry(
 pub(crate) type ReadStateSlot = Mutex<ReadStatePublisher>;
 
 impl AppClient {
+    fn lock_read_state(&self) -> Option<std::sync::MutexGuard<'_, ReadStatePublisher>> {
+        Some(
+            self.read_state
+                .as_ref()?
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     /// Start publishing A from this client: the account worker calls this
     /// once, before its first unit.
     pub(crate) fn start_read_state(
@@ -2405,9 +2415,7 @@ impl AppClient {
     /// How long until the published version's `valid_until` passes, when it
     /// has one: the worker publishes then (mdk#3273).
     pub(crate) fn read_state_deadline(&self) -> Option<Duration> {
-        let slot = self.read_state.as_ref()?;
-        slot.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.lock_read_state()?
             .deadline(self.runtime.wall_clock_now(), system_clock_now())
     }
 
@@ -2415,10 +2423,9 @@ impl AppClient {
     /// a host event, and on a catch-up drain turn. A no-op without a
     /// publisher, and when nothing changed since the last publish.
     pub(crate) fn publish_read_state(&self) {
-        let Some(slot) = self.read_state.as_ref() else {
+        let Some(mut publisher) = self.lock_read_state() else {
             return;
         };
-        let mut publisher = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let _changed = publisher.publish(self);
         // Every changed publish checks every answer, reused entries included,
         // and so does every publish that kept answers it read nothing for
@@ -2485,11 +2492,8 @@ impl AppClient {
     /// (mdk#3805). Call it before any write whose effect on A no narrower
     /// mark names.
     pub(crate) fn mark_read_state_dirty(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .dirty
-                .all = true;
+        if let Some(mut publisher) = self.lock_read_state() {
+            publisher.dirty.all = true;
         }
     }
 
@@ -2499,9 +2503,8 @@ impl AppClient {
         &self,
         group_ids: impl IntoIterator<Item = &'a GroupId>,
     ) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        if let Some(mut publisher) = self.lock_read_state() {
+            publisher
                 .dirty
                 .groups
                 .extend(group_ids.into_iter().cloned());
@@ -2513,11 +2516,8 @@ impl AppClient {
     /// entries' change generations and the recovery and KeyPackage counts
     /// cover (mdk#3805).
     pub(crate) fn mark_read_state_recheck(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .dirty
-                .recheck = true;
+        if let Some(mut publisher) = self.lock_read_state() {
+            publisher.dirty.recheck = true;
         }
     }
 
@@ -2526,11 +2526,8 @@ impl AppClient {
     /// still holds, and refreshes only recovery status and notice-changed
     /// group entries when it moved (mdk#3941).
     pub(crate) fn mark_read_state_recovery(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .dirty
-                .recovery = true;
+        if let Some(mut publisher) = self.lock_read_state() {
+            publisher.dirty.recovery = true;
         }
     }
 
@@ -2539,8 +2536,7 @@ impl AppClient {
     /// one of them is still published (mdk#3805). The next
     /// [`Self::close_read_state_unit`] lets a publish take them.
     pub(crate) fn open_read_state_unit(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            let mut publisher = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut publisher) = self.lock_read_state() {
             publisher.dirty.all = true;
             publisher.unit_open = true;
         }
@@ -2548,11 +2544,8 @@ impl AppClient {
 
     /// Whether a worker unit is open.
     pub(crate) fn read_state_unit_is_open(&self) -> bool {
-        self.read_state.as_ref().is_some_and(|slot| {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .unit_open
-        })
+        self.lock_read_state()
+            .is_some_and(|publisher| publisher.unit_open)
     }
 
     /// Close and publish only when a pre-select step left an open unit, a
@@ -2560,8 +2553,7 @@ impl AppClient {
     /// is pending and the kept recovery read still holds, clear the mark
     /// without invoking a no-op publish (mdk#3941).
     pub(crate) fn publish_pending_read_state(&self) {
-        let pending = self.read_state.as_ref().is_some_and(|slot| {
-            let mut publisher = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending = self.lock_read_state().is_some_and(|mut publisher| {
             let non_recovery_pending = publisher.unit_open
                 || publisher.dirty.all
                 || publisher.dirty.recheck
@@ -2570,36 +2562,26 @@ impl AppClient {
             if non_recovery_pending {
                 return true;
             }
-            if !publisher.dirty.recovery {
-                #[cfg(test)]
-                if publisher
-                    .counts
-                    .runner_turn_pending
-                    .swap(false, Ordering::AcqRel)
+            if publisher.dirty.recovery {
+                let recovery_inputs = self.recovery_inputs();
+                if !publisher
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|answer| answer.read_holds(&recovery_inputs))
                 {
-                    publisher.counts.note(&publisher.counts.runner_turn_skipped);
+                    return true;
                 }
-                return false;
-            }
-            let recovery_inputs = self.recovery_inputs();
-            if publisher
-                .recovery
-                .as_ref()
-                .is_some_and(|answer| answer.read_holds(&recovery_inputs))
-            {
                 publisher.dirty.recovery = false;
-                #[cfg(test)]
-                if publisher
-                    .counts
-                    .runner_turn_pending
-                    .swap(false, Ordering::AcqRel)
-                {
-                    publisher.counts.note(&publisher.counts.runner_turn_skipped);
-                }
-                false
-            } else {
-                true
             }
+            #[cfg(test)]
+            if publisher
+                .counts
+                .runner_turn_pending
+                .swap(false, Ordering::AcqRel)
+            {
+                publisher.counts.note(&publisher.counts.runner_turn_skipped);
+            }
+            false
         });
         if pending {
             self.close_read_state_unit();
@@ -2609,10 +2591,8 @@ impl AppClient {
 
     /// Close the open worker unit: the next publish takes its marks.
     pub(crate) fn close_read_state_unit(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .unit_open = false;
+        if let Some(mut publisher) = self.lock_read_state() {
+            publisher.unit_open = false;
         }
     }
 
@@ -2620,23 +2600,16 @@ impl AppClient {
     /// test can count what the publish alone reads; whether it published.
     #[cfg(test)]
     pub(crate) fn publish_read_state_without_oracle(&self) -> bool {
-        self.read_state.as_ref().is_some_and(|slot| {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .publish(self)
-        })
+        self.lock_read_state()
+            .is_some_and(|mut publisher| publisher.publish(self))
     }
 
     /// Tag this worker turn as a pure wake, for a test: the next publish
     /// counts whether it read nothing.
     #[cfg(test)]
     pub(crate) fn note_read_state_wake(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .counts
-                .wake_pending
-                .store(true, Ordering::Release);
+        if let Some(publisher) = self.lock_read_state() {
+            publisher.counts.wake_pending.store(true, Ordering::Release);
         }
     }
 
@@ -2644,9 +2617,8 @@ impl AppClient {
     /// counts whether it kept the account answers or fell back to a full build.
     #[cfg(test)]
     pub(crate) fn note_read_state_message_delivery(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        if let Some(publisher) = self.lock_read_state() {
+            publisher
                 .counts
                 .delivery_pending
                 .store(true, Ordering::Release);
@@ -2658,9 +2630,8 @@ impl AppClient {
     /// back to a full build.
     #[cfg(test)]
     pub(crate) fn note_read_state_runner_turn(&self) {
-        if let Some(slot) = self.read_state.as_ref() {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        if let Some(publisher) = self.lock_read_state() {
+            publisher
                 .counts
                 .runner_turn_pending
                 .store(true, Ordering::Release);
@@ -2670,12 +2641,8 @@ impl AppClient {
     /// Publishes that found nothing marked and read nothing.
     #[cfg(test)]
     pub(crate) fn read_state_skipped_publishes(&self) -> u64 {
-        self.read_state.as_ref().map_or(0, |slot| {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .counts
-                .skipped()
-        })
+        self.lock_read_state()
+            .map_or(0, |publisher| publisher.counts.skipped())
     }
 
     /// Take the publisher off a client the worker is about to drop, so the
@@ -2704,21 +2671,15 @@ impl AppClient {
     /// client's last publish.
     #[cfg(test)]
     pub(crate) fn read_state_read_key_packages_afresh(&self) -> bool {
-        self.read_state.as_ref().is_some_and(|slot| {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .key_packages_read_afresh
-        })
+        self.lock_read_state()
+            .is_some_and(|publisher| publisher.key_packages_read_afresh)
     }
 
     /// Whether this client's last publish reused the owned KeyPackage list.
     #[cfg(test)]
     pub(crate) fn read_state_reused_key_packages(&self) -> bool {
-        self.read_state.as_ref().is_some_and(|slot| {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .key_packages_reused
-        })
+        self.lock_read_state()
+            .is_some_and(|publisher| publisher.key_packages_reused)
     }
 
     /// The account recovery status this client's last publish read or kept:
@@ -2727,9 +2688,7 @@ impl AppClient {
     pub(crate) fn read_state_recovery_status(
         &self,
     ) -> Option<ReadAnswer<Arc<AccountRecoveryStatus>>> {
-        let slot = self.read_state.as_ref()?;
-        let publisher = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        publisher
+        self.lock_read_state()?
             .recovery
             .as_ref()
             .map(|answer| answer.status().clone())
@@ -2739,20 +2698,13 @@ impl AppClient {
     /// a long unit that holds the client acknowledges a hydration request
     /// that needs no hydration from its latest version (mdk#3273 PR 4).
     pub(crate) fn subscribe_read_state(&self) -> Option<watch::Receiver<Arc<ReadState>>> {
-        self.read_state.as_ref().map(|slot| {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .subscribe()
-        })
+        self.lock_read_state()
+            .map(|publisher| publisher.subscribe())
     }
 
     /// The version this client published last, if it publishes.
     pub(crate) fn published_read_state(&self) -> Option<Arc<ReadState>> {
-        self.read_state.as_ref().map(|slot| {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .current()
-        })
+        self.lock_read_state().map(|publisher| publisher.current())
     }
 }
 
@@ -3578,6 +3530,33 @@ mod tests {
         assert!(publisher.deadline_passed(Timestamp(0), Timestamp(50_010)));
     }
 
+    fn read_fixture() -> impl Future<Output = (tempfile::TempDir, crate::MarmotApp, AppClient)> {
+        crate::client::boxed(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            marmot_account::AccountHome::open(dir.path())
+                .create_account("alice")
+                .unwrap();
+            let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+                .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+            let client = app.client("alice").await.unwrap();
+            (dir, app, client)
+        })
+    }
+
+    fn create_group<'a>(
+        client: &'a mut AppClient,
+        name: &'a str,
+    ) -> impl Future<Output = GroupId> + 'a {
+        crate::client::boxed(|| async move {
+            client
+                .create_group(name, &[])
+                .await
+                .unwrap()
+                .operation
+                .unwrap()
+        })
+    }
+
     /// A group entry holds only while the system clock is inside the window
     /// its recovery status's reinvite KeyPackages leave it in: from the
     /// reading they were judged at until the first `not_after`, exclusive.
@@ -3585,21 +3564,8 @@ mod tests {
     /// (mdk#3273 PR 8).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_entry_holds_only_inside_its_key_package_window() {
-        let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(std::sync::Arc::new(
-                crate::tests::ScriptedPushRelayClient::default(),
-            ));
-        let mut client = app.client("alice").await.unwrap();
-        let group = client
-            .create_group("windowed", &[])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
+        let (_dir, _app, mut client) = read_fixture().await;
+        let group = create_group(&mut client, "windowed").await;
         let record = client
             .state
             .groups
@@ -3666,22 +3632,9 @@ mod tests {
             OutboundIntentStorage as _, OwnCommitBaseline, OwnCommitIntent, ReinviteRetry,
         };
 
-        let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(std::sync::Arc::new(
-                crate::tests::ScriptedPushRelayClient::default(),
-            ));
-        let mut client = app.client("alice").await.unwrap();
+        let (_dir, app, mut client) = read_fixture().await;
         client.publish_key_package().await.unwrap();
-        let group = client
-            .create_group("windowed", &[])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
+        let group = create_group(&mut client, "windowed").await;
         // A retained reinvite of Alice's own live KeyPackage, which the
         // group's recovery status judges against the system clock.
         let key_package = client.durably_owned_key_packages().unwrap().remove(0);
@@ -3732,21 +3685,9 @@ mod tests {
         let mut marked = None;
         publisher.sender.send_modify(|state| {
             let published = &state.groups[&group];
-            let answers = Arc::new(GroupAnswers {
-                record: published.record.clone(),
-                host_may_see: published.host_may_see,
-                awaits_hydration: published.awaits_hydration,
-                serves_reads: published.serves_reads,
-                roster_revision: published.roster_revision.clone(),
-                members: published.members.clone(),
-                standing: published.standing.clone(),
-                mls_state: published.mls_state.clone(),
-                commit_delivery: published.commit_delivery.clone(),
-                maintenance_status: published.maintenance_status.clone(),
-                app_components: published.app_components.clone(),
-                recovery_status: Err(Arc::new(AppError::UnknownGroup("marker".to_owned()))),
-                reinit_successor_wait: published.reinit_successor_wait.clone(),
-            });
+            let mut answers = GroupAnswers::clone(published);
+            answers.recovery_status = Err(Arc::new(AppError::UnknownGroup("marker".to_owned())));
+            let answers = Arc::new(answers);
             let mut groups = HashMap::clone(&state.groups);
             groups.insert(group.clone(), Arc::clone(&answers));
             marked = Some(answers);
@@ -3841,17 +3782,18 @@ mod tests {
             ..Default::default()
         };
         let (updates, _) = watch::channel(published.clone());
-        let state = ReadState {
-            version: 1,
+        let snapshot = |version, backup_restore_status| ReadState {
+            version,
             valid_until: None,
             account: Arc::new(AccountAnswers {
-                backup_restore_status: published.clone(),
+                backup_restore_status,
                 backup_restore_updates: updates.subscribe(),
                 ..empty_account_answers()
             }),
             groups: Arc::default(),
             reinit_lineage_heads: Arc::default(),
         };
+        let state = snapshot(1, published.clone());
         assert!(!state.watch_backup_restore().receiver.has_changed().unwrap());
 
         let later = BackupRestoreStatus {
@@ -3874,17 +3816,7 @@ mod tests {
             revision: 3,
             ..Default::default()
         };
-        let state = ReadState {
-            version: 2,
-            valid_until: None,
-            account: Arc::new(AccountAnswers {
-                backup_restore_status: announced.clone(),
-                backup_restore_updates: updates.subscribe(),
-                ..empty_account_answers()
-            }),
-            groups: Arc::default(),
-            reinit_lineage_heads: Arc::default(),
-        };
+        let state = snapshot(2, announced.clone());
         let mut watch = state.watch_backup_restore();
         assert_eq!(watch.snapshot(), announced);
         updates.send_replace(announced.clone());
@@ -3980,25 +3912,9 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        marmot_account::AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
-            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let affected = client
-            .create_group("affected-gap", &[])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
-        let unaffected = client
-            .create_group("unaffected-gap", &[])
-            .await
-            .unwrap()
-            .operation
-            .unwrap();
+        let (_dir, app, mut client) = read_fixture().await;
+        let affected = create_group(&mut client, "affected-gap").await;
+        let unaffected = create_group(&mut client, "unaffected-gap").await;
         let (sender, reader) = read_state_channel();
         let counts = reader.counts();
         client.start_read_state(sender, UploadsInFlight::default());

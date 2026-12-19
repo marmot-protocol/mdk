@@ -596,32 +596,27 @@ impl AppClient {
         for slot_kp in std::mem::take(&mut read.all_valid_key_packages) {
             let slot_hex = slot_kp.fetched.key_package_id.as_str();
             let event_id_hex = slot_kp.fetched.key_package_event_id.as_str();
-            if own.slot.as_deref() == Some(slot_hex) {
-                let outcome = classify(
+            let classify_slot = || {
+                classify(
                     slot_hex,
                     event_id_hex,
                     &own,
                     roster.as_ref(),
                     &rejected_here,
-                );
-                report.slots.insert(slot_hex.to_owned(), outcome);
+                )
+            };
+            if own.slot.as_deref() == Some(slot_hex) {
+                report.slots.insert(slot_hex.to_owned(), classify_slot());
                 continue;
             }
-            let classify_recognized = |report: &mut SignInCheckReport| {
-                let outcome = classify(
-                    slot_hex,
-                    event_id_hex,
-                    &own,
-                    roster.as_ref(),
-                    &rejected_here,
-                );
-                if outcome != SlotOutcome::Unrecognized && slot_kp.fresh {
+            let mut recognized = |outcome: SlotOutcome| {
+                if slot_kp.fresh && outcome != SlotOutcome::Unrecognized {
                     report.slots.insert(slot_hex.to_owned(), outcome.clone());
                 }
                 outcome
             };
             if slot_kp.ciphersuite == DEFAULT_CIPHERSUITE_ID {
-                if classify_recognized(&mut report) == SlotOutcome::Unrecognized {
+                if recognized(classify_slot()) == SlotOutcome::Unrecognized {
                     if let Some(bytes) = roster_slot(slot_hex) {
                         unrecognized_primaries.push((bytes, slot_kp));
                     } else {
@@ -632,7 +627,7 @@ impl AppClient {
             }
             let cs = slot_kp.ciphersuite;
             let Some(derived_bytes) = roster_slot(slot_hex) else {
-                if classify_recognized(&mut report) == SlotOutcome::Unrecognized {
+                if recognized(classify_slot()) == SlotOutcome::Unrecognized {
                     non_canonical_unrecognized.push(slot_kp);
                 }
                 continue;
@@ -660,11 +655,7 @@ impl AppClient {
                 .is_some_and(|r| r.rejected_slots.contains_key(&derived_bytes))
                 || rejected_here.contains(slot_hex)
             {
-                if slot_kp.fresh {
-                    report
-                        .slots
-                        .insert(slot_hex.to_owned(), SlotOutcome::Rejected);
-                }
+                recognized(SlotOutcome::Rejected);
                 continue;
             }
             // Condition 2: roster device whose current device-group leaf advertises `cs`.
@@ -676,11 +667,7 @@ impl AppClient {
                             .is_some_and(|suites| suites.contains(&cs))
                 })
             }) {
-                if slot_kp.fresh {
-                    report
-                        .slots
-                        .insert(slot_hex.to_owned(), SlotOutcome::KnownDevice);
-                }
+                recognized(SlotOutcome::KnownDevice);
                 continue;
             }
             // Condition 3: rejected slot or remembered removal up to removal timestamp.
@@ -699,11 +686,7 @@ impl AppClient {
                     })
                 });
             if is_rejected_or_removed {
-                if slot_kp.fresh {
-                    report
-                        .slots
-                        .insert(slot_hex.to_owned(), SlotOutcome::Rejected);
-                }
+                recognized(SlotOutcome::Rejected);
                 continue;
             }
             remaining_secondaries.push((derived_bytes, slot_kp));
@@ -768,14 +751,31 @@ impl AppClient {
         let mut unrecognized = Vec::new();
         let mut paired_secondary_slots = Vec::new();
 
+        let mut observe =
+            |report: &mut SignInCheckReport, kp: SlotKeyPackage, fallback, paired_at| {
+                let fetched = kp.fetched;
+                let pq_key_hash = pq_key_hash(&fetched);
+                let slot_hex = fetched.key_package_id;
+                unrecognized.push(ObservedSignIn {
+                    slot_id_hex: slot_hex.clone(),
+                    client: kp.client.or(fallback).unwrap_or_default(),
+                    published_at: fetched.created_at.max(paired_at),
+                    key_package_event_id_hex: fetched.key_package_event_id,
+                    pq_key_hash,
+                    key_package_ref_hex: fetched.key_package_ref_hex,
+                    ciphersuite: kp.ciphersuite,
+                });
+                report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
+            };
+
         for (sec_bytes, sec_kp) in remaining_secondaries {
             let cs = sec_kp.ciphersuite;
-            let sec_slot_hex = sec_kp.fetched.key_package_id.clone();
             if let Some(primary) = primaries.iter_mut().find(|primary| {
                 primary.bytes != sec_bytes
                     && derive_suite_slot(&primary.bytes, cs) == sec_bytes
                     && primary.kp.advertised_ciphersuites.contains(&cs)
             }) {
+                let sec_slot_hex = sec_kp.fetched.key_package_id;
                 paired_secondary_slots.push((sec_slot_hex.clone(), cs));
                 report
                     .slots
@@ -792,6 +792,7 @@ impl AppClient {
                 .iter()
                 .find(|(bytes, _)| *bytes != sec_bytes && derive_suite_slot(bytes, cs) == sec_bytes)
             {
+                let sec_slot_hex = sec_kp.fetched.key_package_id;
                 paired_secondary_slots.push((sec_slot_hex.clone(), cs));
                 report
                     .slots
@@ -801,55 +802,22 @@ impl AppClient {
                 continue;
             }
             if sec_kp.fresh {
-                let pq_key_hash = pq_key_hash(&sec_kp.fetched);
-                unrecognized.push(ObservedSignIn {
-                    slot_id_hex: sec_slot_hex.clone(),
-                    client: sec_kp.client.unwrap_or_default(),
-                    published_at: sec_kp.fetched.created_at,
-                    key_package_event_id_hex: sec_kp.fetched.key_package_event_id,
-                    pq_key_hash,
-                    key_package_ref_hex: sec_kp.fetched.key_package_ref_hex,
-                    ciphersuite: cs,
-                });
-                report.slots.insert(sec_slot_hex, SlotOutcome::Unrecognized);
+                observe(&mut report, sec_kp, None, 0);
             }
         }
         for primary in primaries {
             if primary.kp.fresh || primary.paired_fresh {
-                let fetched = primary.kp.fetched;
-                let pq_key_hash = pq_key_hash(&fetched);
-                let slot_hex = fetched.key_package_id;
-                unrecognized.push(ObservedSignIn {
-                    slot_id_hex: slot_hex.clone(),
-                    client: primary
-                        .kp
-                        .client
-                        .or(primary.paired_fallback_client)
-                        .unwrap_or_default(),
-                    published_at: fetched.created_at.max(primary.paired_max_created_at),
-                    key_package_event_id_hex: fetched.key_package_event_id,
-                    pq_key_hash,
-                    key_package_ref_hex: fetched.key_package_ref_hex,
-                    ciphersuite: primary.kp.ciphersuite,
-                });
-                report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
+                observe(
+                    &mut report,
+                    primary.kp,
+                    primary.paired_fallback_client,
+                    primary.paired_max_created_at,
+                );
             }
         }
         for slot_kp in non_canonical_unrecognized {
             if slot_kp.fresh {
-                let fetched = slot_kp.fetched;
-                let pq_key_hash = pq_key_hash(&fetched);
-                let slot_hex = fetched.key_package_id;
-                unrecognized.push(ObservedSignIn {
-                    slot_id_hex: slot_hex.clone(),
-                    client: slot_kp.client.unwrap_or_default(),
-                    published_at: fetched.created_at,
-                    key_package_event_id_hex: fetched.key_package_event_id,
-                    pq_key_hash,
-                    key_package_ref_hex: fetched.key_package_ref_hex,
-                    ciphersuite: slot_kp.ciphersuite,
-                });
-                report.slots.insert(slot_hex, SlotOutcome::Unrecognized);
+                observe(&mut report, slot_kp, None, 0);
             }
         }
 
@@ -913,7 +881,13 @@ impl AppClient {
                     .insert(slot_hex.to_owned(), SlotOutcome::OwnSlotForeign);
                 // Warn before replacing, so a failed write leaves the
                 // publication for the next check to find.
-                let not_made = key_packages_not_made_here_for(own_read, events, &own_sig_keys);
+                let not_made = key_packages_not_made_here_for(
+                    own_read
+                        .current
+                        .iter()
+                        .filter(|publication| !events.contains(&publication.event_id)),
+                    &own_sig_keys,
+                );
                 if !not_made.is_empty()
                     && storage.record_foreign_own_slot_key_packages(slot_hex, &not_made, now)?
                 {
@@ -933,18 +907,7 @@ impl AppClient {
             }
         }
         for (derived_slot_hex, publications) in &read.observed_own_derived_slots {
-            let not_made = publications
-                .iter()
-                .filter_map(|publication| publication.key_package.as_ref())
-                .filter(|key_package| {
-                    !own_sig_keys
-                        .iter()
-                        .any(|key| key.as_slice() == key_package.leaf_signature_key.as_slice())
-                })
-                .map(|key_package| key_package.key_package_ref_hex.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
+            let not_made = key_packages_not_made_here_for(publications, &own_sig_keys);
             if !not_made.is_empty()
                 && storage.record_foreign_own_slot_key_packages(derived_slot_hex, &not_made, now)?
             {
@@ -1048,13 +1011,8 @@ impl AppClient {
     /// cannot replace a foreign publication in this device's slot.
     pub(crate) async fn check_sign_ins_now(&mut self) -> Result<Vec<UnrecognizedSignIn>, AppError> {
         let now = Instant::now();
-        let report = self.check_sign_ins().await?;
-        if !self.runtime.maintenance_is_paused() {
-            let next = self.next_sign_in_check_after(&report);
-            self.sign_in_schedule.last = Some(now);
-            self.sign_in_schedule.due = Some(now + next);
-        }
-        self.unrecognized_sign_ins()
+        let report = self.check_sign_ins().await;
+        self.host_sign_in_check_ended(now, report)
     }
 
     /// The account worker reads the slots beside the writer from now on.
@@ -1607,17 +1565,17 @@ impl AppClient {
     }
 
     fn own_key_packages(&self) -> Result<OwnKeyPackages, AppError> {
-        let lifecycles = self
+        let mut lifecycles = self
             .app
             .account_storage(&self.state.label)?
             .list_key_package_lifecycles()?
             .into_iter()
             .collect::<BTreeMap<_, _>>();
-        let Some(primary_lifecycle) = lifecycles.get(&DEFAULT_CIPHERSUITE_ID).cloned() else {
+        let Some(primary_lifecycle) = lifecycles.remove(&DEFAULT_CIPHERSUITE_ID) else {
             return Ok(OwnKeyPackages::default());
         };
         let primary_state = own_slot_state_from_lifecycle(primary_lifecycle);
-        let primary_slot = (!primary_state.slot.is_empty()).then(|| primary_state.slot.clone());
+        let primary_slot = (!primary_state.slot.is_empty()).then_some(primary_state.slot);
         let primary_slot_bytes = primary_slot.as_deref().and_then(roster_slot);
         let mut secondary = BTreeMap::new();
         if let Some(primary_bytes) = primary_slot_bytes {
@@ -1781,14 +1739,12 @@ fn foreign_slot_publications_for(
 /// The `KeyPackageRef` of each valid KeyPackage of the account in a foreign
 /// publication in one of this device's own slots whose LeafNode signature key
 /// is not among `own_signature_keys`.
-fn key_packages_not_made_here_for(
-    read: &OwnSlotRead,
-    authored_events: &BTreeSet<String>,
+fn key_packages_not_made_here_for<'a>(
+    publications: impl IntoIterator<Item = &'a nostr_directory::SlotPublication>,
     own_signature_keys: &[Vec<u8>],
 ) -> Vec<String> {
-    read.current
-        .iter()
-        .filter(|publication| !authored_events.contains(&publication.event_id))
+    publications
+        .into_iter()
         .filter_map(|publication| publication.key_package.as_ref())
         .filter(|key_package| {
             !own_signature_keys

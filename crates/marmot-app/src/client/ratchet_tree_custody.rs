@@ -325,19 +325,13 @@ impl RatchetTreeCustodyWork {
                 attempts,
                 transport,
             } => {
-                if unix_now_seconds() >= available_until {
+                let past_deadline = unix_now_seconds() >= available_until;
+                if past_deadline || locators.is_empty() {
                     CustodyWorkResult::Verified {
                         attempts,
                         failed_locators: Vec::new(),
                         all_ok: false,
-                        past_deadline: true,
-                    }
-                } else if locators.is_empty() {
-                    CustodyWorkResult::Verified {
-                        attempts,
-                        failed_locators: Vec::new(),
-                        all_ok: false,
-                        past_deadline: false,
+                        past_deadline,
                     }
                 } else {
                     let mut all_ok = true;
@@ -670,7 +664,7 @@ impl AppClient {
                     .contains(&blob.blob_sha256)
                     && blob.next_retry_at.is_none_or(|at| at <= now)
             })
-            && let Some(blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
+            && let Some(mut blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
         {
             self.ratchet_tree_repair_failed_locators
                 .remove(&blob.blob_sha256);
@@ -679,7 +673,7 @@ impl AppClient {
                 blob_sha256: blob.blob_sha256,
                 op: CustodyWorkOp::Delete {
                     upload_secret_key: blob.upload_secret_key,
-                    locators: blob.locators.clone(),
+                    locators: std::mem::take(&mut blob.locators),
                     delete_attempts: blob.delete_attempts,
                     transport: self.blossom_http_transport.clone(),
                 },
@@ -731,51 +725,29 @@ impl AppClient {
             }
         }
         if let Some(meta) = selected
-            && let Some(blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
+            && let Some(mut blob) = self.runtime.outbound_ratchet_tree_blob(&meta.blob_sha256)?
         {
             let available_until = blob.available_until.unwrap_or(0);
-            let locators = if blob.repair_attempts > 0 {
-                match self
+            let mut locators = std::mem::take(&mut blob.locators);
+            if blob.repair_attempts > 0
+                && let Some((recorded_at, failed)) = self
                     .ratchet_tree_repair_failed_locators
                     .get(&blob.blob_sha256)
-                {
-                    Some((recorded_at, failed))
-                        if now.saturating_sub(*recorded_at)
-                            <= CUSTODY_REPAIR_FAILED_LOCATORS_TTL_SECS =>
-                    {
-                        let filtered: Vec<_> = blob
-                            .locators
-                            .iter()
-                            .filter(|loc| failed.contains(loc))
-                            .cloned()
-                            .collect();
-                        if filtered.is_empty() {
-                            self.ratchet_tree_repair_failed_locators
-                                .remove(&blob.blob_sha256);
-                            blob.locators.clone()
-                        } else {
-                            filtered
-                        }
-                    }
-                    Some(_) => {
-                        self.ratchet_tree_repair_failed_locators
-                            .remove(&blob.blob_sha256);
-                        blob.locators.clone()
-                    }
-                    None => blob.locators.clone(),
-                }
+                && now.saturating_sub(*recorded_at) <= CUSTODY_REPAIR_FAILED_LOCATORS_TTL_SECS
+                && locators.iter().any(|locator| failed.contains(locator))
+            {
+                locators.retain(|locator| failed.contains(locator));
             } else {
                 self.ratchet_tree_repair_failed_locators
                     .remove(&blob.blob_sha256);
-                blob.locators.clone()
-            };
+            }
             self.ratchet_tree_custody_in_flight.insert(blob.blob_sha256);
             return Ok(Some(RatchetTreeCustodyWork {
                 blob_sha256: blob.blob_sha256,
                 op: CustodyWorkOp::VerifyAndRepair {
                     blob_size: blob.blob_size,
                     available_until,
-                    ciphertext: Bytes::copy_from_slice(&blob.ciphertext),
+                    ciphertext: Bytes::from(std::mem::take(&mut blob.ciphertext)),
                     upload_secret_key: blob.upload_secret_key,
                     locators,
                     attempts: blob.repair_attempts,
@@ -988,11 +960,11 @@ mod tests {
         RATCHET_TREE_CUSTODY_REPAIR_CHECK_INTERVAL_SECS, RATCHET_TREE_CUSTODY_RETENTION_SECS,
     };
 
+    const UPLOADED_AT: u64 = 1_700_000_000;
+
     fn sample_meta(
         sha_byte: u8,
-        uploaded_at: Option<u64>,
         last_verified_at: Option<u64>,
-        available_until: Option<u64>,
         next_retry_at: Option<u64>,
     ) -> OutboundRatchetTreeBlobMetadata {
         OutboundRatchetTreeBlobMetadata {
@@ -1005,9 +977,9 @@ mod tests {
             locators: Vec::new(),
             attempted_locators: Vec::new(),
             state: OutboundRatchetTreeBlobState::Released,
-            created_at: 1_700_000_000,
-            uploaded_at,
-            available_until,
+            created_at: UPLOADED_AT,
+            uploaded_at: Some(UPLOADED_AT),
+            available_until: Some(UPLOADED_AT + RATCHET_TREE_CUSTODY_RETENTION_SECS),
             last_verified_at,
             repair_attempts: 0,
             delete_attempts: 0,
@@ -1022,17 +994,11 @@ mod tests {
         assert_eq!(base, 7 * 24 * 60 * 60);
         let seed_a = [0x11u8; 16];
         let seed_b = [0x22u8; 16];
-        let t0 = 1_700_000_000;
+        let t0 = UPLOADED_AT;
 
         let mut distinct_offsets = HashSet::new();
         for sha in 0u8..16 {
-            let meta = sample_meta(
-                sha,
-                Some(t0),
-                None,
-                Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
-                None,
-            );
+            let meta = sample_meta(sha, None, None);
             let due = repair_check_due_at(&meta, base, &seed_a);
             assert!(
                 due >= t0 + CUSTODY_EARLY_REPAIR_CHECK_MIN_SECS
@@ -1047,13 +1013,7 @@ mod tests {
             "blobs uploaded together must spread across early jitter window"
         );
 
-        let meta = sample_meta(
-            0x5a,
-            Some(t0),
-            None,
-            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
-            None,
-        );
+        let meta = sample_meta(0x5a, None, None);
         let due_a = repair_check_due_at(&meta, base, &seed_a);
         let due_b = repair_check_due_at(&meta, base, &seed_b);
         assert_ne!(
@@ -1061,22 +1021,10 @@ mod tests {
             "distinct account store_epoch seeds must produce distinct schedules"
         );
 
-        let after_first = sample_meta(
-            0x5a,
-            Some(t0),
-            Some(due_a),
-            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
-            None,
-        );
+        let after_first = sample_meta(0x5a, Some(due_a), None);
         let due_second = repair_check_due_at(&after_first, base, &seed_a);
         assert!(due_second >= due_a + base && due_second <= due_a + base * 2);
-        let after_second = sample_meta(
-            0x5a,
-            Some(t0),
-            Some(due_second),
-            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
-            None,
-        );
+        let after_second = sample_meta(0x5a, Some(due_second), None);
         let due_third = repair_check_due_at(&after_second, base, &seed_a);
         assert!(due_third >= due_second + base && due_third <= due_second + base * 2);
         assert_ne!(
@@ -1090,22 +1038,14 @@ mod tests {
         assert!(short_due >= t0 + 600 && short_due <= t0 + 1_200);
 
         // Retry backoff cannot fire earlier than `check_due`, and checks at/past `available_until` return `None`.
-        let with_retry = sample_meta(
-            0x5a,
-            Some(t0),
-            None,
-            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
-            Some(due_a + 300),
-        );
+        let with_retry = sample_meta(0x5a, None, Some(due_a + 300));
         assert_eq!(
             next_blob_repair_due_at(&with_retry, base, &seed_a),
             Some(due_a + 300)
         );
         let near_deadline = sample_meta(
             0x5a,
-            Some(t0),
             Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS - 100),
-            Some(t0 + RATCHET_TREE_CUSTODY_RETENTION_SECS),
             None,
         );
         assert_eq!(next_blob_repair_due_at(&near_deadline, base, &seed_a), None);

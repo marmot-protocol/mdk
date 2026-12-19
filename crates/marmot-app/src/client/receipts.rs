@@ -172,6 +172,16 @@ mod tests {
     use std::sync::Arc;
     use storage_sqlite::TransportReconciliationRoute;
 
+    fn receipt_app() -> (tempfile::TempDir, MarmotApp) {
+        let dir = tempfile::tempdir().unwrap();
+        AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = MarmotApp::with_relay(dir.path(), "wss://receipts.example")
+            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        (dir, app)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_access_retires_lost_releases_without_caller_reconciliation() {
         for (boundary, fail_reload) in [
@@ -182,12 +192,7 @@ mod tests {
             ("inventory", true),
             ("checkpoint", true),
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
-            let app = MarmotApp::with_relay(dir.path(), "wss://receipts.example")
-                .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+            let (_dir, app) = receipt_app();
             let mut client = app.client("alice").await.unwrap();
             let group = client
                 .create_group("receipt boundary", &[])
@@ -234,14 +239,15 @@ mod tests {
                 .app_storage()
                 .record_reconciliation_items(std::iter::once((&route, &item)))
                 .unwrap();
-            assert!(
+            let in_inventory = || {
                 storage
                     .app_storage()
                     .transport_reconciliation_inventory(&route, item.created_at)
                     .unwrap()
                     .items
                     .contains(&item)
-            );
+            };
+            assert!(in_inventory());
             // No effect observation or explicit reconcile between release and
             // accessing receipts, including an unsaved checkpoint tail.
             if fail_reload {
@@ -273,14 +279,7 @@ mod tests {
             match boundary {
                 "duplicate" => assert!(!receipts.contains(&id)),
                 "inventory" => {
-                    assert!(
-                        !storage
-                            .app_storage()
-                            .transport_reconciliation_inventory(&route, item.created_at)
-                            .unwrap()
-                            .items
-                            .contains(&item)
-                    );
+                    assert!(!in_inventory());
                     assert!(!receipts.contains(&id));
                 }
                 "checkpoint" => assert!(!receipts.pending_seen_events().contains(&id)),
@@ -303,12 +302,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_access_propagates_closed_storage() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://receipts.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+        let (_dir, app) = receipt_app();
         let mut client = app.client("alice").await.unwrap();
         app.account_storage("alice").unwrap().close().unwrap();
         assert!(client.transport_receipts().is_err());
@@ -322,12 +316,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_empty_journal_access_keeps_cache_and_reload_idle() {
         for ring_size in [0, crate::MAX_SEEN_EVENT_IDS] {
-            let dir = tempfile::tempdir().unwrap();
-            AccountHome::open(dir.path())
-                .create_account("alice")
-                .unwrap();
-            let app = MarmotApp::with_relay(dir.path(), "wss://receipts.example")
-                .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+            let (_dir, app) = receipt_app();
             let mut client = app.client("alice").await.unwrap();
             for id in 0..ring_size {
                 client.remember_seen_event(format!("{id:064x}"));
