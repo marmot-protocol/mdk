@@ -361,27 +361,7 @@ fn daemon_socket_parent_rejects_group_writable_custom_directory() {
 #[cfg(unix)]
 async fn daemon_socket_is_owner_only_after_bind() {
     let home = tempfile::tempdir().expect("tempdir");
-    let socket = home.path().join("dev").join("wnd.sock");
-    let relay_url = "wss://relay.example".to_owned();
-    let args = DaemonArgs {
-        home: Some(home.path().to_path_buf()),
-        data_dir: None,
-        logs_dir: None,
-        socket: Some(socket.clone()),
-        relay: Some(relay_url),
-        discovery_relays: Vec::new(),
-        default_account_relays: Vec::new(),
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("wn-test-keychain".to_owned()),
-    };
-    let server = tokio::spawn(run_server(args));
-    for _ in 0..50 {
-        if socket.try_exists().expect("socket existence check") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(socket.try_exists().expect("socket existence check"));
+    let (socket, server) = start_test_server(home.path()).await;
 
     assert_eq!(
         socket
@@ -397,46 +377,39 @@ async fn daemon_socket_is_owner_only_after_bind() {
         "staging dir should be removed after bind"
     );
 
-    let shutdown_output = tokio::time::timeout(
-        Duration::from_secs(5),
-        send_request(&socket, &DaemonRequest::Shutdown),
-    )
-    .await
-    .expect("shutdown request should not time out")
-    .expect("shutdown request should succeed");
-    assert_eq!(shutdown_output.code, 0);
+    stop_test_server(&socket, server).await;
+}
 
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .expect("server task should not time out")
-        .expect("server task should not panic")
-        .expect("server should shut down cleanly");
+fn test_defaults(suffix: &str) -> DaemonDefaults {
+    DaemonDefaults {
+        home: PathBuf::from(format!("/tmp/wn-daemon-home{suffix}")),
+        socket: PathBuf::from(format!("/tmp/wn-daemon{suffix}.sock")),
+        pid_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.pid")),
+        log_path: PathBuf::from(format!("/tmp/wn-daemon{suffix}.log")),
+        relay: None,
+        discovery_relays: Vec::new(),
+        default_account_relays: Vec::new(),
+        secret_store: Some(crate::SecretStoreKind::File),
+        keychain_service: Some("daemon-keychain".to_owned()),
+    }
+}
+
+fn relay_defaults() -> DaemonDefaults {
+    DaemonDefaults {
+        relay: Some("wss://daemon.example".to_owned()),
+        discovery_relays: vec!["wss://discovery.example".to_owned()],
+        default_account_relays: vec!["wss://account.example".to_owned()],
+        ..test_defaults("")
+    }
 }
 
 #[test]
 fn apply_defaults_overwrites_forwarded_cli_relay_with_daemon_relay() {
-    let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
-        socket: PathBuf::from("/tmp/wn-daemon.sock"),
-        pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
-        log_path: PathBuf::from("/tmp/wn-daemon.log"),
-        relay: Some("wss://daemon.example".to_owned()),
-        discovery_relays: vec!["wss://discovery.example".to_owned()],
-        default_account_relays: vec!["wss://account.example".to_owned()],
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("daemon-keychain".to_owned()),
-    };
+    let defaults = relay_defaults();
     let mut cli = Cli {
-        home: None,
         socket: Some(PathBuf::from("/tmp/forwarded.sock")),
         relay: Some("wss://client.example".to_owned()),
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
-        secret_store: None,
-        keychain_service: None,
-        account: None,
-        json: true,
-        command: crate::Command::Sync,
+        ..daemon_test_cli(crate::Command::Sync)
     };
 
     apply_defaults(&mut cli, &defaults);
@@ -448,27 +421,15 @@ fn apply_defaults_overwrites_forwarded_cli_relay_with_daemon_relay() {
 #[test]
 fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
-        socket: PathBuf::from("/tmp/wn-daemon.sock"),
-        pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
-        log_path: PathBuf::from("/tmp/wn-daemon.log"),
         relay: Some("wss://daemon.example".to_owned()),
-        discovery_relays: Vec::new(),
-        default_account_relays: Vec::new(),
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("daemon-keychain".to_owned()),
+        ..test_defaults("")
     };
     let mut cli = Cli {
         home: Some(PathBuf::from("/tmp/client-selected-home")),
         socket: Some(PathBuf::from("/tmp/forwarded.sock")),
-        relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
         secret_store: Some(crate::SecretStoreKind::Keychain),
         keychain_service: Some("client-keychain".to_owned()),
-        account: None,
-        json: true,
-        command: crate::Command::Sync,
+        ..daemon_test_cli(crate::Command::Sync)
     };
 
     apply_defaults(&mut cli, &defaults);
@@ -480,28 +441,10 @@ fn apply_defaults_overwrites_client_storage_scope_with_daemon_defaults() {
 
 #[test]
 fn apply_defaults_adds_daemon_account_relays_to_account_create() {
-    let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
-        socket: PathBuf::from("/tmp/wn-daemon.sock"),
-        pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
-        log_path: PathBuf::from("/tmp/wn-daemon.log"),
-        relay: Some("wss://daemon.example".to_owned()),
-        discovery_relays: vec!["wss://discovery.example".to_owned()],
-        default_account_relays: vec!["wss://account.example".to_owned()],
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("daemon-keychain".to_owned()),
-    };
+    let defaults = relay_defaults();
     let mut cli = Cli {
-        home: None,
         socket: Some(PathBuf::from("/tmp/forwarded.sock")),
-        relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
-        secret_store: None,
-        keychain_service: None,
-        account: None,
-        json: true,
-        command: crate::Command::Account {
+        ..daemon_test_cli(crate::Command::Account {
             command: crate::AccountCommand::Create {
                 identity: None,
                 nsec_stdin: false,
@@ -509,7 +452,7 @@ fn apply_defaults_adds_daemon_account_relays_to_account_create() {
                 bootstrap_relays: Vec::new(),
                 publish_missing_relay_lists: false,
             },
-        },
+        })
     };
 
     apply_defaults(&mut cli, &defaults);
@@ -701,16 +644,13 @@ async fn daemon_request_reader_times_out_on_stalled_client() {
     // because the peer is connected but silent.
 }
 
-#[tokio::test]
-async fn daemon_ping_is_not_blocked_by_stalled_request_reader() {
-    // Regression for #191: accepting one same-UID client that writes a partial
-    // frame and then stalls must not keep the accept loop from serving another
-    // client's Ping/Status/Shutdown request.
-    let home = tempfile::tempdir().expect("tempdir");
-    let socket = home.path().join("dev").join("wnd.sock");
+type ServerTask = JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>;
+
+async fn start_test_server(home: &Path) -> (PathBuf, ServerTask) {
+    let socket = home.join("dev").join("wnd.sock");
     let relay_url = "wss://relay.example".to_owned();
     let args = DaemonArgs {
-        home: Some(home.path().to_path_buf()),
+        home: Some(home.to_path_buf()),
         data_dir: None,
         logs_dir: None,
         socket: Some(socket.clone()),
@@ -728,6 +668,33 @@ async fn daemon_ping_is_not_blocked_by_stalled_request_reader() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(socket.try_exists().expect("socket existence check"));
+    (socket, server)
+}
+
+async fn stop_test_server(socket: &Path, server: ServerTask) {
+    let shutdown_output = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_request(socket, &DaemonRequest::Shutdown),
+    )
+    .await
+    .expect("shutdown request should not time out")
+    .expect("shutdown request should succeed");
+    assert_eq!(shutdown_output.code, 0);
+
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task should not time out")
+        .expect("server task should not panic")
+        .expect("server should shut down cleanly");
+}
+
+#[tokio::test]
+async fn daemon_ping_is_not_blocked_by_stalled_request_reader() {
+    // Regression for #191: accepting one same-UID client that writes a partial
+    // frame and then stalls must not keep the accept loop from serving another
+    // client's Ping/Status/Shutdown request.
+    let home = tempfile::tempdir().expect("tempdir");
+    let (socket, server) = start_test_server(home.path()).await;
 
     let mut stalled = UnixStream::connect(&socket)
         .await
@@ -744,20 +711,7 @@ async fn daemon_ping_is_not_blocked_by_stalled_request_reader() {
     .await;
     drop(stalled);
 
-    let shutdown_output = tokio::time::timeout(
-        Duration::from_secs(5),
-        send_request(&socket, &DaemonRequest::Shutdown),
-    )
-    .await
-    .expect("shutdown request should not time out")
-    .expect("shutdown request should succeed");
-    assert_eq!(shutdown_output.code, 0);
-
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .expect("server task should not time out")
-        .expect("server task should not panic")
-        .expect("server should shut down cleanly");
+    stop_test_server(&socket, server).await;
 
     let output = ping
         .expect("ping should not wait behind stalled request reader")
@@ -771,23 +725,8 @@ async fn daemon_status_response_does_not_wait_for_busy_workers() {
     // worker mutex while a long command is in flight. Status must use a
     // best-effort worker snapshot instead of waiting on that mutex; otherwise a
     // long Execute still starves daemon status/stop at the next request.
-    let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home"),
-        socket: PathBuf::from("/tmp/wn-daemon.sock"),
-        pid_path: PathBuf::from("/tmp/wn-daemon.pid"),
-        log_path: PathBuf::from("/tmp/wn-daemon.log"),
-        relay: None,
-        discovery_relays: Vec::new(),
-        default_account_relays: Vec::new(),
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("daemon-keychain".to_owned()),
-    };
-    let state = Arc::new(Mutex::new(DaemonState {
-        pid: 42,
-        started_at: 7,
-        starting: false,
-        last_runtime_activity: None,
-    }));
+    let defaults = test_defaults("");
+    let state = test_state(42, 7, false);
     let workers = SharedDaemonWorkers::default();
     let _busy = workers.lock().await;
 
@@ -811,23 +750,8 @@ async fn daemon_execute_local_command_runs_without_holding_worker_lock() {
     // workers lock, so a concurrent lock holder (e.g. another command mid-reconcile against a
     // slow relay) cannot head-of-line block it (#633). We hold the workers lock for the entire
     // call: if the handler tried to lock it, this would deadlock and hit the timeout.
-    let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home-hol"),
-        socket: PathBuf::from("/tmp/wn-daemon-hol.sock"),
-        pid_path: PathBuf::from("/tmp/wn-daemon-hol.pid"),
-        log_path: PathBuf::from("/tmp/wn-daemon-hol.log"),
-        relay: None,
-        discovery_relays: Vec::new(),
-        default_account_relays: Vec::new(),
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("daemon-keychain".to_owned()),
-    };
-    let state = Arc::new(Mutex::new(DaemonState {
-        pid: 1,
-        started_at: 0,
-        starting: false,
-        last_runtime_activity: None,
-    }));
+    let defaults = test_defaults("-hol");
+    let state = test_state(1, 0, false);
     let events = DaemonEventHub::new();
     let workers = SharedDaemonWorkers::default();
 
@@ -864,15 +788,7 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let socket = temp.path().join("missing.sock");
-    let mut cli = daemon_test_cli(crate::Command::Login {
-        identity: None,
-        nsec_stdin: true,
-        nip46: crate::args::Nip46PairArgs::default(),
-        relay: Some("wss://relay.example".to_owned()),
-        default_relays: Vec::new(),
-        bootstrap_relays: Vec::new(),
-    });
-    cli.json = true;
+    let cli = login_cli();
     let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
     let import_nsec = Some(crate::ImportNsec::new(zeroize::Zeroizing::new(
         nsec.to_owned(),
@@ -895,24 +811,10 @@ async fn send_execute_connect_failure_recovers_cli_and_import_nsec() {
 #[tokio::test]
 async fn disabled_app_runtime_skips_relay_validation_and_preserves_nsec_sidecar() {
     let defaults = DaemonDefaults {
-        home: PathBuf::from("/tmp/wn-daemon-home-nsec-fallback"),
-        socket: PathBuf::from("/tmp/wn-daemon-nsec-fallback.sock"),
-        pid_path: PathBuf::from("/tmp/wn-daemon-nsec-fallback.pid"),
-        log_path: PathBuf::from("/tmp/wn-daemon-nsec-fallback.log"),
-        relay: None,
-        discovery_relays: Vec::new(),
         default_account_relays: vec!["not-a-valid-relay-url".to_owned()],
-        secret_store: Some(crate::SecretStoreKind::File),
-        keychain_service: Some("daemon-keychain".to_owned()),
+        ..test_defaults("-nsec-fallback")
     };
-    let mut cli = daemon_test_cli(crate::Command::Login {
-        identity: None,
-        nsec_stdin: true,
-        nip46: crate::args::Nip46PairArgs::default(),
-        relay: Some("wss://relay.example".to_owned()),
-        default_relays: Vec::new(),
-        bootstrap_relays: Vec::new(),
-    });
+    let mut cli = login_cli();
     apply_defaults(&mut cli, &defaults);
     let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
     let mut import_nsec = Some(crate::ImportNsec::new(zeroize::Zeroizing::new(
@@ -923,12 +825,7 @@ async fn disabled_app_runtime_skips_relay_validation_and_preserves_nsec_sidecar(
         &cli,
         &mut import_nsec,
         &defaults,
-        Arc::new(Mutex::new(DaemonState {
-            pid: 1,
-            started_at: 0,
-            starting: false,
-            last_runtime_activity: None,
-        })),
+        test_state(1, 0, false),
         DaemonEventHub::new(),
         &SharedDaemonWorkers::default(),
     )
@@ -980,14 +877,7 @@ async fn daemon_request_reader_within_returns_request_before_timeout() {
 #[test]
 fn execute_request_roundtrip_carries_import_nsec_sidecar_not_cli_identity() {
     let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
-    let mut cli = daemon_test_cli(crate::Command::Login {
-        identity: None,
-        nsec_stdin: true,
-        nip46: crate::args::Nip46PairArgs::default(),
-        relay: Some("wss://relay.example".to_owned()),
-        default_relays: Vec::new(),
-        bootstrap_relays: Vec::new(),
-    });
+    let mut cli = login_cli();
     cli.daemon_default_account_relays = vec!["wss://relay.example".to_owned()];
     let request = DaemonRequest::Execute {
         cli: Box::new(cli),
@@ -1058,6 +948,26 @@ fn encode_daemon_request_accepts_normal_payloads() {
     assert!(bytes.len() <= MAX_DAEMON_REQUEST_BYTES + 1);
 }
 
+fn test_state(pid: u32, started_at: u64, starting: bool) -> Arc<Mutex<DaemonState>> {
+    Arc::new(Mutex::new(DaemonState {
+        pid,
+        started_at,
+        starting,
+        last_runtime_activity: None,
+    }))
+}
+
+fn login_cli() -> Cli {
+    daemon_test_cli(crate::Command::Login {
+        identity: None,
+        nsec_stdin: true,
+        nip46: crate::args::Nip46PairArgs::default(),
+        relay: Some("wss://relay.example".to_owned()),
+        default_relays: Vec::new(),
+        bootstrap_relays: Vec::new(),
+    })
+}
+
 fn daemon_test_cli(command: crate::Command) -> Cli {
     Cli {
         home: None,
@@ -1073,75 +983,53 @@ fn daemon_test_cli(command: crate::Command) -> Cli {
     }
 }
 
-#[test]
-fn runtime_message_json_marks_account_id_sender_as_me() {
+const ALICE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BOB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn runtime_message(
+    id: &str,
+    sender: &str,
+    name: &str,
+    group: u8,
+    text: &str,
+    recorded_at: u64,
+    received_at: u64,
+) -> serde_json::Value {
     let message = marmot_app::ReceivedMessage {
         authority: None,
-        message_id_hex: "01".to_owned(),
-        source_message_id_hex: "source-01".to_owned(),
-        sender: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        sender_display_name: Some("Alice Example".to_owned()),
-        group_id: GroupId::new(vec![0xab; 32]),
+        message_id_hex: id.to_owned(),
+        source_message_id_hex: format!("source-{id}"),
+        sender: sender.to_owned(),
+        sender_display_name: Some(name.to_owned()),
+        group_id: GroupId::new(vec![group; 32]),
         source_epoch: 0,
         retention: None,
-        plaintext: "hello".to_owned(),
+        plaintext: text.to_owned(),
         kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
         tags: Vec::new(),
-        recorded_at: 0,
-        received_at: 0,
+        recorded_at,
+        received_at,
     };
+    runtime_message_json(&message, ALICE, "Alice Example")
+}
 
-    let value = runtime_message_json(
-        &message,
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "Alice Example",
-    );
+#[test]
+fn runtime_message_json_marks_account_id_sender_as_me() {
+    let value = runtime_message("01", ALICE, "Alice Example", 0xab, "hello", 0, 0);
 
     assert_eq!(value["direction"], "sent");
-    assert_eq!(
-        value["from"],
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    );
-    assert_eq!(
-        value["account_id"],
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    );
+    assert_eq!(value["from"], ALICE);
+    assert_eq!(value["account_id"], ALICE);
     assert_eq!(value["from_display_name"], serde_json::Value::Null);
 }
 
 #[test]
 fn runtime_message_json_carries_named_peer_display_name() {
-    let message = marmot_app::ReceivedMessage {
-        authority: None,
-        message_id_hex: "02".to_owned(),
-        source_message_id_hex: "source-02".to_owned(),
-        sender: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        sender_display_name: Some("Bob Example".to_owned()),
-        group_id: GroupId::new(vec![0xcd; 32]),
-        source_epoch: 0,
-        retention: None,
-        plaintext: "hello back".to_owned(),
-        kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-        tags: Vec::new(),
-        recorded_at: 0,
-        received_at: 0,
-    };
-
-    let value = runtime_message_json(
-        &message,
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "Alice Example",
-    );
+    let value = runtime_message("02", BOB, "Bob Example", 0xcd, "hello back", 0, 0);
 
     assert_eq!(value["direction"], "received");
-    assert_eq!(
-        value["from"],
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    );
-    assert_eq!(
-        value["account_id"],
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    );
+    assert_eq!(value["from"], BOB);
+    assert_eq!(value["account_id"], ALICE);
     assert_eq!(value["from_display_name"], "Bob Example");
 }
 
@@ -1151,26 +1039,14 @@ fn runtime_message_json_keeps_source_recorded_at_and_live_received_at() {
     // ingest rather than replacing observation time during JSON rendering.
     let source_recorded_at = 1_700_000_000;
     let source_received_at = 1_700_000_123;
-    let message = marmot_app::ReceivedMessage {
-        authority: None,
-        message_id_hex: "03".to_owned(),
-        source_message_id_hex: "source-03".to_owned(),
-        sender: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        sender_display_name: Some("Bob Example".to_owned()),
-        group_id: GroupId::new(vec![0xcd; 32]),
-        source_epoch: 0,
-        retention: None,
-        plaintext: "hello back".to_owned(),
-        kind: cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
-        tags: Vec::new(),
-        recorded_at: source_recorded_at,
-        received_at: source_received_at,
-    };
-
-    let value = runtime_message_json(
-        &message,
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "Alice Example",
+    let value = runtime_message(
+        "03",
+        BOB,
+        "Bob Example",
+        0xcd,
+        "hello back",
+        source_recorded_at,
+        source_received_at,
     );
     assert_eq!(value["recorded_at"], source_recorded_at);
     assert_eq!(value["received_at"], source_received_at);
@@ -1209,12 +1085,7 @@ fn account_error_activity_message_excludes_account_identity() {
     // The recorded string is stored verbatim into the report exposed via
     // `wn daemon status --json`, so the privacy guarantee carries
     // through to the surfaced `errors` field.
-    let state = Arc::new(Mutex::new(DaemonState {
-        pid: 0,
-        started_at: 0,
-        starting: false,
-        last_runtime_activity: None,
-    }));
+    let state = test_state(0, 0, false);
     record_runtime_activity_error(&state, recorded.clone());
     let exposed = state
         .lock()
@@ -1283,48 +1154,26 @@ fn message_subscription_seen_message_ids_are_bounded_to_recent_ids() {
 
 #[test]
 fn messages_subscribe_args_allow_all_groups() {
-    let cli = Cli {
-        home: None,
-        socket: None,
-        relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
-        secret_store: None,
-        keychain_service: None,
-        account: None,
-        json: true,
-        command: crate::Command::Messages {
-            command: crate::MessageCommand::Subscribe {
-                group: None,
-                kinds: Vec::new(),
-                limit: Some(250),
-            },
+    let cli = daemon_test_cli(crate::Command::Messages {
+        command: crate::MessageCommand::Subscribe {
+            group: None,
+            kinds: Vec::new(),
+            limit: Some(250),
         },
-    };
+    });
 
     assert_eq!(messages_subscribe_args(&cli), Ok((None, None, Some(200))));
 }
 
 #[test]
 fn messages_subscribe_args_passes_kind_filters_through() {
-    let cli = Cli {
-        home: None,
-        socket: None,
-        relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
-        secret_store: None,
-        keychain_service: None,
-        account: None,
-        json: true,
-        command: crate::Command::Messages {
-            command: crate::MessageCommand::Subscribe {
-                group: None,
-                kinds: vec![30078, 30079],
-                limit: None,
-            },
+    let cli = daemon_test_cli(crate::Command::Messages {
+        command: crate::MessageCommand::Subscribe {
+            group: None,
+            kinds: vec![30078, 30079],
+            limit: None,
         },
-    };
+    });
 
     assert_eq!(
         messages_subscribe_args(&cli),
@@ -1507,12 +1356,7 @@ async fn daemon_subscription_guard_errors_are_followed_by_stream_end() {
         account.account_id_hex
     );
     let workers = SharedDaemonWorkers::default();
-    let state = Arc::new(Mutex::new(DaemonState {
-        pid: 1,
-        started_at: 0,
-        starting: false,
-        last_runtime_activity: None,
-    }));
+    let state = test_state(1, 0, false);
     let events = DaemonEventHub::new();
     // The public account is a supported login mode. Runtime reconciliation
     // opens no signing worker for it; the subscription must refuse it itself.
@@ -1625,25 +1469,14 @@ async fn daemon_subscription_guard_errors_are_followed_by_stream_end() {
 
 #[test]
 fn timeline_messages_subscribe_is_routed_by_command_shape() {
-    let cli = Cli {
-        home: None,
-        socket: None,
-        relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
-        secret_store: None,
-        keychain_service: None,
-        account: None,
-        json: true,
-        command: crate::Command::Messages {
-            command: crate::MessageCommand::Timeline {
-                command: crate::MessageTimelineCommand::Subscribe {
-                    group: Some("not-hex".to_owned()),
-                    limit: Some(25),
-                },
+    let cli = daemon_test_cli(crate::Command::Messages {
+        command: crate::MessageCommand::Timeline {
+            command: crate::MessageTimelineCommand::Subscribe {
+                group: Some("not-hex".to_owned()),
+                limit: Some(25),
             },
         },
-    };
+    });
 
     assert!(is_timeline_messages_subscribe(&cli));
     assert!(timeline_messages_subscribe_args(&cli).is_err());
@@ -1651,20 +1484,9 @@ fn timeline_messages_subscribe_is_routed_by_command_shape() {
 
 #[test]
 fn notifications_subscribe_args_accept_only_notifications_subscribe() {
-    let cli = Cli {
-        home: None,
-        socket: None,
-        relay: None,
-        daemon_discovery_relays: Vec::new(),
-        daemon_default_account_relays: Vec::new(),
-        secret_store: None,
-        keychain_service: None,
-        account: None,
-        json: true,
-        command: crate::Command::Notifications {
-            command: crate::NotificationsCommand::Subscribe,
-        },
-    };
+    let cli = daemon_test_cli(crate::Command::Notifications {
+        command: crate::NotificationsCommand::Subscribe,
+    });
 
     assert_eq!(notifications_subscribe_args(&cli), Ok(()));
 
@@ -1878,20 +1700,12 @@ fn gated_daemon(home: &Path) -> (DaemonDefaults, Arc<StartGate>) {
 async fn serve_gated_daemon(
     defaults: &DaemonDefaults,
     gate: &Arc<StartGate>,
-) -> (
-    JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
-    SharedDaemonWorkers,
-) {
+) -> (ServerTask, SharedDaemonWorkers) {
     let listener = UnixListener::bind(&defaults.socket).expect("bind daemon socket");
     write_pid_file(&defaults.pid_path).expect("write pid file");
     let workers = SharedDaemonWorkers::default();
     workers.lock().await.runtime.start_gate = Some(gate.clone());
-    let state = Arc::new(Mutex::new(DaemonState {
-        pid: std::process::id(),
-        started_at: 0,
-        starting: true,
-        last_runtime_activity: None,
-    }));
+    let state = test_state(std::process::id(), 0, true);
     let server = tokio::spawn(serve_daemon(
         listener,
         defaults.clone(),
@@ -1998,12 +1812,7 @@ async fn abort_all_shuts_down_a_runtime_whose_start_was_cancelled() {
     let (defaults, gate) = gated_daemon(home.path());
     let workers = SharedDaemonWorkers::default();
     workers.lock().await.runtime.start_gate = Some(gate.clone());
-    let state = Arc::new(Mutex::new(DaemonState {
-        pid: 0,
-        started_at: 0,
-        starting: true,
-        last_runtime_activity: None,
-    }));
+    let state = test_state(0, 0, true);
     let start = tokio::spawn(start_app_runtime(
         defaults.clone(),
         state.clone(),

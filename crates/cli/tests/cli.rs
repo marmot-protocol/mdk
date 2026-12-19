@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::thread::JoinHandle;
@@ -483,13 +484,30 @@ fn cli_binary(program: &str) -> Command {
     command
 }
 
-fn wn(home: &std::path::Path) -> Command {
+#[track_caller]
+fn successful_output(command: &mut Command) -> Output {
+    let output = command.output().expect("wn should start");
+    assert!(
+        output.status.success(),
+        "wn failed\n{}",
+        command_output_summary(&output)
+    );
+    output
+}
+
+fn wn_socket(socket: &Path) -> Command {
+    let mut command = cli_binary(env!("CARGO_BIN_EXE_wn"));
+    command.arg("--socket").arg(socket).arg("--json");
+    command
+}
+
+fn wn(home: &Path) -> Command {
     let mut command = wn_plain(home);
     command.arg("--json");
     command
 }
 
-fn wn_plain(home: &std::path::Path) -> Command {
+fn wn_plain(home: &Path) -> Command {
     let mut command = cli_binary(env!("CARGO_BIN_EXE_wn"));
     command.arg("--home").arg(home);
     command.env("WN_SECRET_STORE", "file");
@@ -507,7 +525,7 @@ fn wn_plain(home: &std::path::Path) -> Command {
     command
 }
 
-fn run_plain(home: &std::path::Path, args: &[&str]) -> String {
+fn run_plain(home: &Path, args: &[&str]) -> String {
     let output = wn_plain(home)
         .args(args)
         .output()
@@ -520,13 +538,13 @@ fn run_plain(home: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("plain stdout should be UTF-8")
 }
 
-fn wn_without_relay(home: &std::path::Path) -> Command {
+fn wn_without_relay(home: &Path) -> Command {
     let mut command = wn(home);
     command.env_remove("WN_RELAY");
     command
 }
 
-fn wn_with_relay(home: &std::path::Path, relay: &str) -> Command {
+fn wn_with_relay(home: &Path, relay: &str) -> Command {
     let mut command = wn(home);
     command.arg("--relay").arg(relay);
     command
@@ -563,19 +581,101 @@ fn assert_two_word_pseudonym(value: &str) {
     }
 }
 
-fn run_json(home: &std::path::Path, args: &[&str]) -> Value {
-    try_run_json(home, args).unwrap_or_else(|failure| panic!("wn failed\n{failure}"))
+#[derive(Clone, Copy)]
+struct TestCli<'a> {
+    home: &'a Path,
+    relay: Option<&'a str>,
+    socket: Option<&'a str>,
+    account: Option<&'a str>,
 }
 
-fn run_json_with_stdin(home: &std::path::Path, args: &[&str], stdin: &str) -> Value {
+fn cli(home: &Path) -> TestCli<'_> {
+    TestCli {
+        home,
+        relay: None,
+        socket: None,
+        account: None,
+    }
+}
+
+impl<'a> TestCli<'a> {
+    fn relay(self, relay: &'a str) -> Self {
+        Self {
+            relay: Some(relay),
+            ..self
+        }
+    }
+
+    fn socket(self, socket: &'a str) -> Self {
+        Self {
+            socket: Some(socket),
+            ..self
+        }
+    }
+
+    fn account(self, account: &'a str) -> Self {
+        Self {
+            account: Some(account),
+            ..self
+        }
+    }
+
+    fn command(self) -> Command {
+        let mut command = wn(self.home);
+        if let Some(relay) = self.relay {
+            command.args(["--relay", relay]);
+        }
+        if let Some(socket) = self.socket {
+            command.args(["--socket", socket]);
+        }
+        if let Some(account) = self.account {
+            command.args(["--account", account]);
+        }
+        command
+    }
+
+    #[track_caller]
+    fn run(self, args: &[&str]) -> Value {
+        json_output(&mut self.command(), args, true)
+    }
+
+    #[track_caller]
+    fn error(self, args: &[&str]) -> Value {
+        json_output(&mut self.command(), args, false)
+    }
+}
+
+#[track_caller]
+fn json_output(command: &mut Command, args: &[&str], success: bool) -> Value {
+    let output = command
+        .args(args)
+        .output()
+        .expect("wn command should start");
+    checked_json(output, args, success)
+}
+
+#[track_caller]
+fn checked_json(output: Output, args: &[&str], success: bool) -> Value {
+    assert_eq!(
+        output.status.success(),
+        success,
+        "wn args={args:?}\n{}",
+        command_output_summary(&output)
+    );
+    let mut value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
+    assert_eq!(value["ok"], success);
+    value[if success { "result" } else { "error" }].take()
+}
+
+fn run_json_with_stdin(home: &Path, args: &[&str], stdin: &str) -> Value {
     run_json_with_stdin_command(wn(home), args, stdin)
 }
 
-fn run_json_with_stdin_without_relay(home: &std::path::Path, args: &[&str], stdin: &str) -> Value {
-    run_json_with_stdin_command(wn_without_relay(home), args, stdin)
+fn run_json_with_stdin_command(command: Command, args: &[&str], stdin: &str) -> Value {
+    checked_json(output_with_stdin(command, args, stdin), args, true)
 }
 
-fn run_json_with_stdin_command(mut command: Command, args: &[&str], stdin: &str) -> Value {
+fn output_with_stdin(mut command: Command, args: &[&str], stdin: &str) -> Output {
     let mut child = command
         .args(args)
         .stdin(Stdio::piped())
@@ -589,23 +689,15 @@ fn run_json_with_stdin_command(mut command: Command, args: &[&str], stdin: &str)
         .expect("stdin should be piped")
         .write_all(stdin.as_bytes())
         .expect("stdin should accept nsec input");
-    let output = child.wait_with_output().expect("wn command should finish");
-    assert!(
-        output.status.success(),
-        "wn failed\nargs={args:?}\n{}",
-        command_output_summary(&output)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["ok"], true);
-    value["result"].clone()
+    child.wait_with_output().expect("wn command should finish")
 }
 
-fn run_json_without_relay(home: &std::path::Path, args: &[&str]) -> Value {
-    try_run_json_without_relay(home, args).unwrap_or_else(|failure| panic!("wn failed\n{failure}"))
+fn run_json_without_relay(home: &Path, args: &[&str]) -> Value {
+    json_output(&mut wn_without_relay(home), args, true)
 }
 
-fn try_run_json(home: &std::path::Path, args: &[&str]) -> Result<Value, String> {
-    let output = wn(home)
+fn try_run_json(mut command: Command, args: &[&str]) -> Result<Value, String> {
+    let output = command
         .args(args)
         .output()
         .expect("wn command should start");
@@ -615,63 +707,17 @@ fn try_run_json(home: &std::path::Path, args: &[&str]) -> Result<Value, String> 
             command_output_summary(&output)
         ));
     }
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
+    let mut value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
     if value["ok"] != true {
         return Err(format!("unexpected json response: {value}"));
     }
-    Ok(value["result"].clone())
-}
-
-fn try_run_json_without_relay(home: &std::path::Path, args: &[&str]) -> Result<Value, String> {
-    let output = wn_without_relay(home)
-        .args(args)
-        .output()
-        .expect("wn command should start");
-    if !output.status.success() {
-        return Err(format!(
-            "wn failed\nargs={args:?}\n{}",
-            command_output_summary(&output)
-        ));
-    }
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    if value["ok"] != true {
-        return Err(format!("unexpected json response: {value}"));
-    }
-    Ok(value["result"].clone())
+    Ok(value["result"].take())
 }
 
 /// Run `wn --json` with the process working directory set to `dir`, for
 /// commands whose relative file arguments must resolve against the caller.
-fn run_json_in_dir(home: &std::path::Path, dir: &std::path::Path, args: &[&str]) -> Value {
-    let output = wn(home)
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .expect("wn command should start");
-    assert!(
-        output.status.success(),
-        "wn failed\ndir={}\nargs={args:?}\n{}",
-        dir.display(),
-        command_output_summary(&output)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["ok"], true);
-    value["result"].clone()
-}
-
-fn run_json_with_relay(home: &std::path::Path, relay: &str, args: &[&str]) -> Value {
-    let output = wn_with_relay(home, relay)
-        .args(args)
-        .output()
-        .expect("wn command should start");
-    assert!(
-        output.status.success(),
-        "wn failed\nrelay=<REDACTED_RELAY>\nargs={args:?}\n{}",
-        command_output_summary(&output)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["ok"], true);
-    value["result"].clone()
+fn run_json_in_dir(home: &Path, dir: &Path, args: &[&str]) -> Value {
+    json_output(wn(home).current_dir(dir), args, true)
 }
 
 /// Wait until the daemon's worker for `account` has finished startup.
@@ -681,109 +727,43 @@ fn run_json_with_relay(home: &std::path::Path, relay: &str, args: &[&str]) -> Va
 /// ends, today the pending Welcome deliveries. A read answered from the
 /// published read state answers at once and fences nothing (mdk#3273), and
 /// `wn sync` restarts the worker. Change this with that helper.
-fn wait_for_daemon_worker_startup(home: &std::path::Path, socket: &str, account: &str) {
-    let pending = run_json(
-        home,
-        &[
-            "--socket",
-            socket,
-            "--account",
-            account,
-            "groups",
-            "pending-welcomes",
-        ],
-    );
+fn wait_for_daemon_worker_startup(home: &Path, socket: &str, account: &str) {
+    let pending = cli(home)
+        .socket(socket)
+        .account(account)
+        .run(&["groups", "pending-welcomes"]);
     assert!(pending["pending_welcome_deliveries"].is_array());
 }
 
-fn run_json_error(home: &std::path::Path, args: &[&str]) -> Value {
-    let output = wn(home)
-        .args(args)
+fn run_json_error_with_stdin(home: &Path, args: &[&str], stdin: &str) -> Value {
+    checked_json(output_with_stdin(wn(home), args, stdin), args, false)
+}
+
+fn run_json_with_env(home: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    json_output(wn(home).envs(envs.iter().copied()), args, true)
+}
+
+fn help(binary: &str, subcommands: &[&str]) -> String {
+    let output = cli_binary(binary)
+        .args(subcommands)
+        .arg("--help")
         .output()
-        .expect("wn command should start");
-    assert!(
-        !output.status.success(),
-        "wn unexpectedly succeeded\nargs={args:?}\n{}",
-        command_output_summary(&output)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["ok"], false);
-    value["error"].clone()
-}
-
-fn run_json_error_with_relay(home: &std::path::Path, relay: &str, args: &[&str]) -> Value {
-    let output = wn_with_relay(home, relay)
-        .args(args)
-        .output()
-        .expect("wn command should start");
-    assert!(
-        !output.status.success(),
-        "wn unexpectedly succeeded\nrelay=<REDACTED_RELAY>\nargs={args:?}\n{}",
-        command_output_summary(&output)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["ok"], false);
-    value["error"].clone()
-}
-
-fn run_json_error_with_stdin(home: &std::path::Path, args: &[&str], stdin: &str) -> Value {
-    let mut child = wn(home)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("wn command should start");
-    child
-        .stdin
-        .take()
-        .expect("stdin should be piped")
-        .write_all(stdin.as_bytes())
-        .expect("stdin should accept nsec input");
-    let output = child.wait_with_output().expect("wn command should finish");
-    assert!(
-        !output.status.success(),
-        "wn unexpectedly succeeded\nargs={args:?}\n{}",
-        command_output_summary(&output)
-    );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["ok"], false);
-    value["error"].clone()
-}
-
-fn run_json_with_env(home: &std::path::Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
-    let mut command = wn(home);
-    command.args(args);
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    let output = command.output().expect("wn command should start");
+        .expect("help should run");
     assert!(
         output.status.success(),
-        "wn failed\nargs={args:?}\n{}",
+        "{subcommands:?} --help: {}",
         command_output_summary(&output)
     );
-    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
-    assert_eq!(value["ok"], true);
-    value["result"].clone()
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 #[test]
 fn whitenoise_command_surface_names_are_present() {
-    let wn_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--help")
-        .output()
-        .expect("wn help should run");
-    assert!(
-        wn_help.status.success(),
-        "{}",
-        command_output_summary(&wn_help)
-    );
-    let wn_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&wn_help.stdout),
-        String::from_utf8_lossy(&wn_help.stderr)
-    );
+    let wn_help = help(env!("CARGO_BIN_EXE_wn"), &[]);
     for (command, description) in [
         ("daemon", "Start, stop, and inspect"),
         ("debug", "Inspect local runtime diagnostics"),
@@ -817,20 +797,7 @@ fn whitenoise_command_surface_names_are_present() {
         !wn_help.contains("--relay"),
         "wn --help should not expose a global relay flag"
     );
-    let login_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["login", "--help"])
-        .output()
-        .expect("wn login help should run");
-    assert!(
-        login_help.status.success(),
-        "{}",
-        command_output_summary(&login_help)
-    );
-    let login_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&login_help.stdout),
-        String::from_utf8_lossy(&login_help.stderr)
-    );
+    let login_help = help(env!("CARGO_BIN_EXE_wn"), &["login"]);
     assert!(
         login_help.contains("--relay"),
         "wn login --help should expose the command-local relay override"
@@ -840,20 +807,7 @@ fn whitenoise_command_surface_names_are_present() {
         "wn login --help should expose stdin-based nsec import"
     );
 
-    let wnd_help = cli_binary(env!("CARGO_BIN_EXE_wnd"))
-        .arg("--help")
-        .output()
-        .expect("wnd help should run");
-    assert!(
-        wnd_help.status.success(),
-        "{}",
-        command_output_summary(&wnd_help)
-    );
-    let wnd_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&wnd_help.stdout),
-        String::from_utf8_lossy(&wnd_help.stderr)
-    );
+    let wnd_help = help(env!("CARGO_BIN_EXE_wnd"), &[]);
     for flag in [
         "--data-dir",
         "--logs-dir",
@@ -867,39 +821,13 @@ fn whitenoise_command_surface_names_are_present() {
         "wnd --help should match wnd-style relay defaults instead of singular --relay"
     );
 
-    let daemon_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["daemon", "--help"])
-        .output()
-        .expect("wn daemon help should run");
-    assert!(
-        daemon_help.status.success(),
-        "{}",
-        command_output_summary(&daemon_help)
-    );
-    let daemon_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&daemon_help.stdout),
-        String::from_utf8_lossy(&daemon_help.stderr)
-    );
+    let daemon_help = help(env!("CARGO_BIN_EXE_wn"), &["daemon"]);
     assert!(
         !daemon_help.contains("sync-now"),
         "daemon sync-now should not be a user-facing command"
     );
 
-    let daemon_start_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["daemon", "start", "--help"])
-        .output()
-        .expect("wn daemon start help should run");
-    assert!(
-        daemon_start_help.status.success(),
-        "{}",
-        command_output_summary(&daemon_start_help)
-    );
-    let daemon_start_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&daemon_start_help.stdout),
-        String::from_utf8_lossy(&daemon_start_help.stderr)
-    );
+    let daemon_start_help = help(env!("CARGO_BIN_EXE_wn"), &["daemon", "start"]);
     for flag in [
         "--data-dir",
         "--discovery-relays",
@@ -912,20 +840,7 @@ fn whitenoise_command_surface_names_are_present() {
         );
     }
 
-    let messages_list_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["messages", "list", "--help"])
-        .output()
-        .expect("messages list help should run");
-    assert!(
-        messages_list_help.status.success(),
-        "{}",
-        command_output_summary(&messages_list_help)
-    );
-    let messages_list_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&messages_list_help.stdout),
-        String::from_utf8_lossy(&messages_list_help.stderr)
-    );
+    let messages_list_help = help(env!("CARGO_BIN_EXE_wn"), &["messages", "list"]);
     for flag in [
         "--before",
         "--before-message-id",
@@ -938,20 +853,7 @@ fn whitenoise_command_surface_names_are_present() {
         );
     }
 
-    let keys_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["keys", "--help"])
-        .output()
-        .expect("keys help should run");
-    assert!(
-        keys_help.status.success(),
-        "{}",
-        command_output_summary(&keys_help)
-    );
-    let keys_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&keys_help.stdout),
-        String::from_utf8_lossy(&keys_help.stderr)
-    );
+    let keys_help = help(env!("CARGO_BIN_EXE_wn"), &["keys"]);
     for expected in [
         "Publish or retry the durable stable-slot KeyPackage replacement",
         "Force mint and publish a fresh replacement KeyPackage",
@@ -966,20 +868,7 @@ fn whitenoise_command_surface_names_are_present() {
         );
     }
 
-    let groups_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["groups", "--help"])
-        .output()
-        .expect("groups help should run");
-    assert!(
-        groups_help.status.success(),
-        "{}",
-        command_output_summary(&groups_help)
-    );
-    let groups_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&groups_help.stdout),
-        String::from_utf8_lossy(&groups_help.stderr)
-    );
+    let groups_help = help(env!("CARGO_BIN_EXE_wn"), &["groups"]);
     for expected in ["invites", "accept", "decline"] {
         assert!(
             groups_help.contains(expected),
@@ -1012,20 +901,7 @@ fn whitenoise_command_surface_names_are_present() {
         );
     }
 
-    let messages_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["messages", "--help"])
-        .output()
-        .expect("messages help should run");
-    assert!(
-        messages_help.status.success(),
-        "{}",
-        command_output_summary(&messages_help)
-    );
-    let messages_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&messages_help.stdout),
-        String::from_utf8_lossy(&messages_help.stderr)
-    );
+    let messages_help = help(env!("CARGO_BIN_EXE_wn"), &["messages"]);
     for (command, description) in [
         ("edit", "Edit one of your own messages"),
         ("delete", "Publish an authenticated delete tombstone"),
@@ -1045,20 +921,7 @@ fn whitenoise_command_surface_names_are_present() {
         );
     }
 
-    let chats_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["chats", "--help"])
-        .output()
-        .expect("chats help should run");
-    assert!(
-        chats_help.status.success(),
-        "{}",
-        command_output_summary(&chats_help)
-    );
-    let chats_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&chats_help.stdout),
-        String::from_utf8_lossy(&chats_help.stderr)
-    );
+    let chats_help = help(env!("CARGO_BIN_EXE_wn"), &["chats"]);
     for expected in ["mute", "unmute"] {
         assert!(
             chats_help.contains(expected),
@@ -1066,20 +929,7 @@ fn whitenoise_command_surface_names_are_present() {
         );
     }
 
-    let media_help = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .args(["media", "--help"])
-        .output()
-        .expect("media help should run");
-    assert!(
-        media_help.status.success(),
-        "{}",
-        command_output_summary(&media_help)
-    );
-    let media_help = format!(
-        "{}{}",
-        String::from_utf8_lossy(&media_help.stdout),
-        String::from_utf8_lossy(&media_help.stderr)
-    );
+    let media_help = help(env!("CARGO_BIN_EXE_wn"), &["media"]);
     for command in ["upload", "download", "list", "send", "set-endpoints"] {
         assert!(
             media_help.contains(command),
@@ -1088,8 +938,8 @@ fn whitenoise_command_surface_names_are_present() {
     }
 }
 
-fn create_account(home: &std::path::Path) -> String {
-    run_json(home, &["account", "create"])["account_id"]
+fn create_account(home: &Path) -> String {
+    cli(home).run(&["account", "create"])["account_id"]
         .as_str()
         .expect("account id")
         .to_owned()
@@ -1122,22 +972,34 @@ fn current_relay_row(listed: &Value, slot: &str) -> Value {
     rows[0].clone()
 }
 
-fn create_account_with_relays(
-    home: &std::path::Path,
-    default_relays: &str,
-    bootstrap_relays: &str,
-) -> Value {
-    run_json(
-        home,
-        &[
-            "account",
-            "create",
-            "--default-relays",
-            default_relays,
-            "--bootstrap-relays",
-            bootstrap_relays,
-        ],
-    )
+fn advance_peer_epoch(alice: TestCli<'_>, bob: TestCli<'_>, group_id: &str, name: &str) {
+    let before = bob.run(&["groups", "show", group_id]);
+    let epoch = before["mls"]["epoch"].as_u64().expect("epoch");
+    alice.run(&["groups", "rename", group_id, name]);
+    bob.run(&["sync"]);
+    let after = bob.run(&["groups", "show", group_id]);
+    assert_eq!(after["mls"]["epoch"], epoch + 1);
+}
+
+fn create_group_with_bob(home: &Path, namespace: &str, name: &str) -> (String, String, Value) {
+    let alice = create_account(home);
+    let bob = create_account(home);
+    cli(home).account(&bob).run(&["keys", "publish"]);
+    let created = cli(home)
+        .account(&alice)
+        .run(&[namespace, "create", name, &bob]);
+    (alice, bob, created)
+}
+
+fn create_account_with_relays(home: &Path, default_relays: &str, bootstrap_relays: &str) -> Value {
+    cli(home).run(&[
+        "account",
+        "create",
+        "--default-relays",
+        default_relays,
+        "--bootstrap-relays",
+        bootstrap_relays,
+    ])
 }
 
 fn generated_nsec() -> String {
@@ -1147,16 +1009,16 @@ fn generated_nsec() -> String {
         .expect("nsec")
 }
 
-fn create_local_account_id(home: &std::path::Path) -> String {
+fn create_local_account_id(home: &Path) -> String {
     AccountHome::open(home)
         .create_nostr_account()
         .expect("create local account")
         .account_id_hex
 }
 
-fn import_nsec_account_with_relays(home: &std::path::Path, nsec: &str, relay: &str) -> String {
-    let imported = run_json_with_stdin_without_relay(
-        home,
+fn import_nsec_account_with_relays(home: &Path, nsec: &str, relay: &str) -> String {
+    let imported = run_json_with_stdin_command(
+        wn_without_relay(home),
         &[
             "account",
             "create",
@@ -1186,7 +1048,7 @@ fn next_event_second() {
     );
 }
 
-fn publish_follow_list(home: &std::path::Path, account_id: &str, relay: &str, follows: &[&str]) {
+fn publish_follow_list(home: &Path, account_id: &str, relay: &str, follows: &[&str]) {
     let account_home = AccountHome::open(home);
     let account = account_home.account(account_id).expect("account");
     let app = MarmotApp::with_relay(home, relay.to_owned());
@@ -1201,7 +1063,7 @@ fn publish_follow_list(home: &std::path::Path, account_id: &str, relay: &str, fo
         .expect("publish follow list");
 }
 
-fn fetch_remote_follow_list(home: &std::path::Path, account_id: &str, relay: &str) -> Vec<String> {
+fn fetch_remote_follow_list(home: &Path, account_id: &str, relay: &str) -> Vec<String> {
     let app = MarmotApp::with_relay(home, relay.to_owned());
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     runtime
@@ -1214,7 +1076,7 @@ fn fetch_remote_follow_list(home: &std::path::Path, account_id: &str, relay: &st
 }
 
 fn fetch_remote_relay_status(
-    home: &std::path::Path,
+    home: &Path,
     account_id: &str,
     relay: &str,
     relay_type: &str,
@@ -1234,11 +1096,7 @@ fn fetch_remote_relay_status(
         .expect("current relay status")
 }
 
-fn fetch_remote_profile(
-    home: &std::path::Path,
-    account_id: &str,
-    relay: &str,
-) -> UserProfileMetadata {
+fn fetch_remote_profile(home: &Path, account_id: &str, relay: &str) -> UserProfileMetadata {
     let app = MarmotApp::with_relay(home, relay.to_owned());
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     runtime
@@ -1260,75 +1118,45 @@ fn assert_string_list(mut actual: Vec<String>, expected: &[&str]) {
     assert_eq!(actual, expected);
 }
 
-fn follow_account_ids(value: &Value) -> Vec<String> {
-    let mut follows = value["follows"]
-        .as_array()
-        .expect("follows array")
-        .iter()
-        .filter_map(|follow| follow["account_id"].as_str().map(ToOwned::to_owned))
-        .collect::<Vec<_>>();
-    follows.sort();
-    follows
-}
-
 fn assert_follow_account_ids(value: &Value, expected: &[&str]) {
-    let mut expected = expected
-        .iter()
-        .map(|account_id| (*account_id).to_owned())
-        .collect::<Vec<_>>();
-    expected.sort();
-    assert_eq!(follow_account_ids(value), expected);
+    assert_string_list(account_ids(value, "follows", "account_id"), expected);
 }
 
-fn relay_urls(value: &Value) -> Vec<String> {
-    let mut relays = value["relays"]
+fn assert_relay_urls(value: &Value, expected: &[&str]) {
+    let relays = value["relays"]
         .as_array()
         .expect("relays array")
         .iter()
         .filter_map(|relay| relay.as_str().map(ToOwned::to_owned))
-        .collect::<Vec<_>>();
-    relays.sort();
-    relays
+        .collect();
+    assert_string_list(relays, expected);
 }
 
-fn assert_relay_urls(value: &Value, expected: &[&str]) {
-    let mut expected = expected
+fn account_ids(value: &Value, list: &str, field: &str) -> Vec<String> {
+    value[list]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected {list} array"))
         .iter()
-        .map(|relay| (*relay).to_owned())
-        .collect::<Vec<_>>();
-    expected.sort();
-    assert_eq!(relay_urls(value), expected);
+        .filter_map(|row| row[field].as_str().map(ToOwned::to_owned))
+        .collect()
 }
 
 fn member_accounts(value: &Value) -> Vec<String> {
-    let mut accounts = value["members"]
-        .as_array()
-        .expect("members array")
-        .iter()
-        .filter_map(|member| member["member_id"].as_str().map(ToOwned::to_owned))
-        .collect::<Vec<_>>();
+    let mut accounts = account_ids(value, "members", "member_id");
     accounts.sort();
     accounts
 }
 
 fn admin_accounts(value: &Value) -> Vec<String> {
-    let mut accounts = value["admins"]
-        .as_array()
-        .expect("admins array")
-        .iter()
-        .filter_map(|admin| admin["admin_id"].as_str().map(ToOwned::to_owned))
-        .collect::<Vec<_>>();
+    let mut accounts = account_ids(value, "admins", "admin_id");
     accounts.sort();
     accounts
 }
 
 fn sorted_accounts<const N: usize>(accounts: [&str; N]) -> Vec<String> {
-    let mut accounts = accounts
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
+    let mut accounts = accounts.map(str::to_owned);
     accounts.sort();
-    accounts
+    accounts.into()
 }
 
 fn message_plaintexts(value: &Value) -> Vec<String> {
@@ -1364,10 +1192,10 @@ fn assert_no_message_plaintext(value: &Value, unexpected: &str) {
 }
 
 fn run_json_until_child_exits(
-    home: &std::path::Path,
+    home: &Path,
     mut child: KillOnDrop,
     timeout: Duration,
-    mut run_command: impl FnMut(&std::path::Path) -> Result<Value, String>,
+    mut run_command: impl FnMut(&Path) -> Result<Value, String>,
 ) -> (Value, Output) {
     let deadline = Instant::now() + timeout;
     let mut last_error = None;
@@ -1421,7 +1249,7 @@ fn run_json_until_child_exits_does_not_repeat_successful_command() {
 }
 
 fn poll_json_without_relay_until(
-    home: &std::path::Path,
+    home: &Path,
     args: &[&str],
     timeout: Duration,
     predicate: impl Fn(&Value) -> bool,
@@ -1430,7 +1258,7 @@ fn poll_json_without_relay_until(
     let mut last_value = None;
     let mut last_error = None;
     while Instant::now() < deadline {
-        match try_run_json_without_relay(home, args) {
+        match try_run_json(wn_without_relay(home), args) {
             Ok(value) if predicate(&value) => return value,
             Ok(value) => last_value = Some(value),
             Err(error) => last_error = Some(error),
@@ -1483,36 +1311,33 @@ fn local_relay_available(relay: &str) -> bool {
     })
 }
 
-fn create_account_with_real_relay(home: &std::path::Path, relay: &str) -> String {
-    run_json_with_relay(
-        home,
+fn create_account_with_real_relay(home: &Path, relay: &str) -> String {
+    cli(home).relay(relay).run(&[
+        "account",
+        "create",
+        "--default-relays",
         relay,
-        &[
-            "account",
-            "create",
-            "--default-relays",
-            relay,
-            "--bootstrap-relays",
-            relay,
-        ],
-    )["account_id"]
+        "--bootstrap-relays",
+        relay,
+    ])["account_id"]
         .as_str()
         .expect("account id")
         .to_owned()
 }
 
-fn sync_until_joined(home: &std::path::Path, relay: &str, account: &str, group_id: &str) -> Value {
+fn sync_until_joined(home: &Path, relay: &str, account: &str, group_id: &str) -> Value {
+    let subject = cli(home).relay(relay).account(account);
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let mut sync = run_json_with_relay(home, relay, &["--account", account, "sync"]);
+        let mut sync = subject.run(&["sync"]);
         if sync["joined_groups"]
             .as_array()
             .is_some_and(|groups| groups.iter().any(|group| group == group_id))
         {
             return sync;
         }
-        let chats = run_json_with_relay(home, relay, &["--account", account, "chats", "list"]);
+        let chats = subject.run(&["chats", "list"]);
         if chats["chats"]
             .as_array()
             .is_some_and(|chats| chats.iter().any(|chat| chat["group_id"] == group_id))
@@ -1529,23 +1354,19 @@ fn sync_until_joined(home: &std::path::Path, relay: &str, account: &str, group_i
     );
 }
 
-fn sync_until_message(
-    home: &std::path::Path,
-    relay: &str,
-    account: &str,
-    plaintext: &str,
-) -> Value {
+fn sync_until_message(home: &Path, relay: &str, account: &str, plaintext: &str) -> Value {
+    let subject = cli(home).relay(relay).account(account);
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let sync = run_json_with_relay(home, relay, &["--account", account, "sync"]);
+        let sync = subject.run(&["sync"]);
         if message_plaintexts(&sync)
             .iter()
             .any(|message| message == plaintext)
         {
             return sync;
         }
-        let messages = run_json_with_relay(home, relay, &["--account", account, "message", "list"]);
+        let messages = subject.run(&["message", "list"]);
         if message_plaintexts(&messages)
             .iter()
             .any(|message| message == plaintext)
@@ -1574,20 +1395,21 @@ fn sync_until_message(
 /// `target` via an `e` tag arrives (used for reactions/deletes whose content is
 /// empty or just an emoji, so plaintext matching doesn't apply).
 fn sync_until_message_with_kind(
-    home: &std::path::Path,
+    home: &Path,
     relay: &str,
     account: &str,
     kind: u64,
     target: &str,
 ) -> Value {
+    let subject = cli(home).relay(relay).account(account);
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let sync = run_json_with_relay(home, relay, &["--account", account, "sync"]);
+        let sync = subject.run(&["sync"]);
         if first_message_with_kind_and_target(&sync, kind, target).is_some() {
             return sync;
         }
-        let messages = run_json_with_relay(home, relay, &["--account", account, "message", "list"]);
+        let messages = subject.run(&["message", "list"]);
         if first_message_with_kind_and_target(&messages, kind, target).is_some() {
             return messages;
         }
@@ -1638,12 +1460,14 @@ fn message_tag_value<'a>(message: &'a Value, name: &str) -> Option<&'a str> {
     })
 }
 
-fn sync_until_member(home: &std::path::Path, account: &str, group_id: &str, member: &str) -> Value {
+fn sync_until_member(home: &Path, account: &str, group_id: &str, member: &str) -> Value {
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let _ = run_json(home, &["--account", account, "sync"]);
-        let members = run_json(home, &["--account", account, "group", "members", group_id]);
+        let _ = cli(home).account(account).run(&["sync"]);
+        let members = cli(home)
+            .account(account)
+            .run(&["group", "members", group_id]);
         if member_accounts(&members)
             .iter()
             .any(|candidate| candidate == member)
@@ -1660,7 +1484,7 @@ fn sync_until_member(home: &std::path::Path, account: &str, group_id: &str, memb
 }
 
 fn sync_until_admins<const N: usize>(
-    home: &std::path::Path,
+    home: &Path,
     account: &str,
     group_id: &str,
     expected: [&str; N],
@@ -1674,7 +1498,7 @@ fn sync_until_admins<const N: usize>(
     let mut observed_admins = 0;
     let mut polls = 0;
     while Instant::now() < deadline {
-        let sync = run_json(home, &["--account", account, "sync"]);
+        let sync = cli(home).account(account).run(&["sync"]);
         polls += 1;
         let sync_counts = [
             sync["joined_groups"].as_array().map_or(0, Vec::len) as u64,
@@ -1693,7 +1517,9 @@ fn sync_until_admins<const N: usize>(
             "projection_updates": sync_counts[3],
             "epoch_escalations": sync_counts[4],
         });
-        let admins = run_json(home, &["--account", account, "groups", "admins", group_id]);
+        let admins = cli(home)
+            .account(account)
+            .run(&["groups", "admins", group_id]);
         let observed = admin_accounts(&admins);
         if observed == expected {
             return admins;
@@ -1716,16 +1542,12 @@ fn sync_until_admins<const N: usize>(
     );
 }
 
-fn wait_until_chat_visible(
-    home: &std::path::Path,
-    relay: &str,
-    account: &str,
-    group_id: &str,
-) -> Value {
+fn wait_until_chat_visible(home: &Path, relay: &str, account: &str, group_id: &str) -> Value {
+    let subject = cli(home).relay(relay).account(account);
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let chats = run_json_with_relay(home, relay, &["--account", account, "chats", "list"]);
+        let chats = subject.run(&["chats", "list"]);
         if chats["chats"]
             .as_array()
             .is_some_and(|chats| chats.iter().any(|chat| chat["group_id"] == group_id))
@@ -1742,20 +1564,17 @@ fn wait_until_chat_visible(
 }
 
 fn wait_until_projected_message(
-    home: &std::path::Path,
+    home: &Path,
     relay: &str,
     account: &str,
     group_id: &str,
     plaintext: &str,
 ) -> Value {
+    let subject = cli(home).relay(relay).account(account);
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let messages = run_json_with_relay(
-            home,
-            relay,
-            &["--account", account, "message", "list", "--group", group_id],
-        );
+        let messages = subject.run(&["message", "list", "--group", group_id]);
         if message_plaintexts(&messages)
             .iter()
             .any(|message| message == plaintext)
@@ -1778,7 +1597,7 @@ fn wait_until_projected_message(
 /// before it runs (mdk#2696).
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn daemon_answers(socket: &std::path::Path) -> bool {
+fn daemon_answers(socket: &Path) -> bool {
     let output = cli_binary(env!("CARGO_BIN_EXE_wn"))
         .arg("--socket")
         .arg(socket)
@@ -1793,7 +1612,7 @@ fn daemon_answers(socket: &std::path::Path) -> bool {
             == Some(true)
 }
 
-fn wait_for_daemon(socket: &std::path::Path) {
+fn wait_for_daemon(socket: &Path) {
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
     while !daemon_answers(socket) {
         assert!(
@@ -1833,14 +1652,39 @@ enum DaemonProcess {
     Detached { pids: Vec<libc::pid_t> },
 }
 
+fn local_daemon<'a>(wnd: &'a mut Command, home: &Path, relay: &str) -> &'a mut Command {
+    wnd.arg("--home")
+        .arg(home)
+        .arg("--discovery-relays")
+        .arg(relay)
+        .arg("--default-account-relays")
+        .arg(relay)
+        .args(["--secret-store", "file"])
+        // Daemon tests drive an in-process test relay at loopback; production
+        // rejects non-public relay hosts unless this dev gate is set.
+        .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+}
+
 impl DaemonGuard {
+    fn start_local(home: &Path, socket: &Path, relay: &str) -> Self {
+        Self::start(socket, |wnd| local_daemon(wnd, home, relay))
+    }
+
+    fn start_instant(home: &Path, socket: &Path, relay: &str) -> Self {
+        Self::start(socket, |wnd| {
+            local_daemon(wnd, home, relay)
+                // Instant convergence settlement (dev/test) so the daemon surfaces
+                // synced state without waiting on the pinned quiescence window.
+                .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+        })
+    }
+
     /// Spawn `wnd --socket <socket>` with the arguments `configure` adds, and
     /// wait until it answers on that socket.
     #[track_caller]
-    fn start(
-        socket: &std::path::Path,
-        configure: impl FnOnce(&mut Command) -> &mut Command,
-    ) -> Self {
+    fn start(socket: &Path, configure: impl FnOnce(&mut Command) -> &mut Command) -> Self {
         let mut command = cli_binary(env!("CARGO_BIN_EXE_wnd"));
         command.arg("--socket").arg(socket);
         let child = configure(&mut command).spawn().expect("wnd should start");
@@ -1871,7 +1715,7 @@ impl DaemonGuard {
     /// Guard the daemon a `wn daemon start` for `socket` spawns. Take it
     /// before running the start: the test can fail, or the start can be
     /// killed, while that daemon is still coming up.
-    fn detached(socket: &std::path::Path) -> Self {
+    fn detached(socket: &Path) -> Self {
         Self {
             socket: socket.to_owned(),
             process: DaemonProcess::Detached { pids: Vec::new() },
@@ -1983,7 +1827,7 @@ fn stop_owned_test_daemon(mut daemon: DaemonGuard) {
 
 /// The pids of running `wnd` processes started with `--socket <socket>`. A
 /// zombie has no arguments left to match, so it is never returned.
-fn wnd_pids_for_socket(socket: &std::path::Path) -> Vec<libc::pid_t> {
+fn wnd_pids_for_socket(socket: &Path) -> Vec<libc::pid_t> {
     // `ucomm` is the bare executable name, so the match does not depend on
     // how the path to `wnd` is spelled.
     let Ok(ps) = Command::new("ps")
@@ -1998,7 +1842,7 @@ fn wnd_pids_for_socket(socket: &std::path::Path) -> Vec<libc::pid_t> {
 
 /// Pick the `wnd` processes serving `socket` out of `ps -o pid= -o ucomm=
 /// -o command=` output.
-fn wnd_pids_in_ps_output(ps: &str, socket: &std::path::Path) -> Vec<libc::pid_t> {
+fn wnd_pids_in_ps_output(ps: &str, socket: &Path) -> Vec<libc::pid_t> {
     let socket_arg = format!(" --socket {}", socket.display());
     ps.lines()
         .filter_map(|line| {
@@ -2095,17 +1939,7 @@ fn daemon_guard_stops_wnd_when_its_test_panics() {
     let socket = home.path().join("dev").join("wnd.sock");
 
     let pid = pid_after_panicking_with(|| {
-        let daemon = DaemonGuard::start(&socket, |wnd| {
-            wnd.arg("--home")
-                .arg(home.path())
-                .arg("--discovery-relays")
-                .arg(test_relay_url())
-                .arg("--default-account-relays")
-                .arg(test_relay_url())
-                .arg("--secret-store")
-                .arg("file")
-                .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-        });
+        let daemon = DaemonGuard::start_local(home.path(), &socket, test_relay_url());
         let DaemonProcess::Child(child) = &daemon.process else {
             unreachable!("a started daemon is the test's child");
         };
@@ -2124,30 +1958,7 @@ fn daemon_guard_stops_a_detached_wnd_when_its_test_panics() {
 
     let pid = pid_after_panicking_with(|| {
         let daemon = DaemonGuard::detached(&socket);
-        let start = cli_binary(env!("CARGO_BIN_EXE_wn"))
-            .arg("--home")
-            .arg(home.path())
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--secret-store")
-            .arg("file")
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            .arg("--json")
-            .args([
-                "daemon",
-                "start",
-                "--discovery-relays",
-                test_relay_url(),
-                "--default-account-relays",
-                test_relay_url(),
-            ])
-            .output()
-            .expect("wn daemon start should run");
-        assert!(
-            start.status.success(),
-            "daemon start failed\n{}",
-            command_output_summary(&start)
-        );
+        let start = successful_output(&mut daemon_start_command(home.path(), &socket));
         let start: Value = serde_json::from_slice(&start.stdout).expect("start stdout JSON");
         let pid = start["result"]["pid"]
             .as_i64()
@@ -2232,14 +2043,11 @@ impl Drop for JsonLineSubscription {
     }
 }
 
-fn spawn_json_subscription(home: &std::path::Path, args: &[&str]) -> JsonLineSubscription {
+fn spawn_json_subscription(home: &Path, args: &[&str]) -> JsonLineSubscription {
     spawn_json_subscription_with_command(wn(home), args)
 }
 
-fn spawn_json_subscription_without_relay(
-    home: &std::path::Path,
-    args: &[&str],
-) -> JsonLineSubscription {
+fn spawn_json_subscription_without_relay(home: &Path, args: &[&str]) -> JsonLineSubscription {
     spawn_json_subscription_with_command(wn_without_relay(home), args)
 }
 
@@ -2282,12 +2090,12 @@ fn account_create_list_and_status_are_json_addressable() {
     let home = tempfile::tempdir().expect("tempdir");
     let relay = test_relay_url();
 
-    let created = run_json(home.path(), &["account", "create"]);
+    let created = cli(home.path()).run(&["account", "create"]);
     let account_id = created["account_id"].as_str().expect("account id");
     assert_eq!(created["local_signing"], true);
     assert!(created["npub"].as_str().expect("npub").starts_with("npub1"));
 
-    let listed = run_json(home.path(), &["account", "list"]);
+    let listed = cli(home.path()).run(&["account", "list"]);
     assert_eq!(listed["accounts"][0]["account_id"], account_id);
     assert_eq!(listed["accounts"][0]["npub"], created["npub"]);
     assert_eq!(listed["accounts"][0]["profile"], created["profile"]);
@@ -2296,7 +2104,7 @@ fn account_create_list_and_status_are_json_addressable() {
         created["profile"]["display_name"]
     );
 
-    let status = run_json(home.path(), &["account", "status", account_id]);
+    let status = cli(home.path()).run(&["account", "status", account_id]);
     assert_eq!(status["account_id"], account_id);
     assert_eq!(status["npub"], created["npub"]);
     assert_eq!(status["relay_lists"]["complete"], true);
@@ -2332,7 +2140,7 @@ fn account_create_accepts_nsec_without_echoing_it() {
     assert_eq!(account_id.len(), 64);
     assert_eq!(imported["local_signing"], true);
 
-    let status = run_json(home.path(), &["account", "status", account_id]);
+    let status = cli(home.path()).run(&["account", "status", account_id]);
     assert_eq!(status["account_id"], account_id);
 }
 
@@ -2342,18 +2150,15 @@ fn account_create_rejects_nsec_argv_and_accepts_stdin_secret() {
     let relay = test_relay_url();
     let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
 
-    let error = run_json_error(
-        home.path(),
-        &[
-            "account",
-            "create",
-            nsec,
-            "--default-relays",
-            "wss://relay.example",
-            "--bootstrap-relays",
-            relay,
-        ],
-    );
+    let error = cli(home.path()).error(&[
+        "account",
+        "create",
+        nsec,
+        "--default-relays",
+        "wss://relay.example",
+        "--bootstrap-relays",
+        relay,
+    ]);
     assert_eq!(error["code"], "secret_argument_rejected");
     assert!(!error.to_string().contains(nsec));
 
@@ -2392,7 +2197,7 @@ fn whitenoise_identity_commands_create_login_and_show_accounts() {
     let relay = dedicated_relay.url();
     let nsec = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99";
 
-    let created = run_json_with_relay(home.path(), relay, &["create-identity"]);
+    let created = cli(home.path()).relay(relay).run(&["create-identity"]);
     assert_eq!(created["local_signing"], true);
     assert!(created["npub"].as_str().expect("npub").starts_with("npub1"));
     assert_eq!(created["key_package"]["published"], true);
@@ -2405,14 +2210,13 @@ fn whitenoise_identity_commands_create_login_and_show_accounts() {
     assert_eq!(display_name, profile_name);
     assert_two_word_pseudonym(profile_name);
 
-    let shown_profile = run_json_with_relay(
-        home.path(),
-        relay,
-        &["--account", created_id, "profile", "show"],
-    );
+    let shown_profile = cli(home.path())
+        .relay(relay)
+        .account(created_id)
+        .run(&["profile", "show"]);
     assert_eq!(shown_profile["profile"], created["profile"]);
 
-    let positional_error = run_json_error(home.path(), &["login", nsec, "--relay", relay]);
+    let positional_error = cli(home.path()).error(&["login", nsec, "--relay", relay]);
     assert_eq!(positional_error["code"], "secret_argument_rejected");
     assert!(!positional_error.to_string().contains(nsec));
 
@@ -2426,7 +2230,7 @@ fn whitenoise_identity_commands_create_login_and_show_accounts() {
     assert_eq!(logged_in["key_package"]["published"], true);
     assert!(logged_in["key_package"]["bytes"].as_u64().expect("bytes") > 0);
 
-    let whoami = run_json_with_relay(home.path(), relay, &["whoami"]);
+    let whoami = cli(home.path()).relay(relay).run(&["whoami"]);
     let accounts = whoami["accounts"].as_array().expect("accounts");
     assert_eq!(accounts.len(), 2);
     assert!(
@@ -2435,7 +2239,7 @@ fn whitenoise_identity_commands_create_login_and_show_accounts() {
             .all(|account| account["local_signing"] == true)
     );
 
-    let accounts_list = run_json_with_relay(home.path(), relay, &["accounts", "list"]);
+    let accounts_list = cli(home.path()).relay(relay).run(&["accounts", "list"]);
     assert_eq!(
         accounts_list["accounts"]
             .as_array()
@@ -2460,15 +2264,13 @@ fn whitenoise_identity_commands_create_login_and_show_accounts() {
 fn create_identity_publishes_key_package_for_direct_invites() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = run_json(home.path(), &["create-identity"]);
-    let bob = run_json(home.path(), &["create-identity"]);
+    let alice = cli(home.path()).run(&["create-identity"]);
+    let bob = cli(home.path()).run(&["create-identity"]);
     let alice_id = alice["account_id"].as_str().expect("alice account id");
     let bob_id = bob["account_id"].as_str().expect("bob account id");
 
-    let created_group = run_json(
-        home.path(),
-        &["--account", alice_id, "groups", "create", "general", bob_id],
-    );
+    let alice_cli = cli(home.path()).account(alice_id);
+    let created_group = alice_cli.run(&["groups", "create", "general", bob_id]);
     assert!(created_group["group_id"].as_str().is_some());
 
     // Regression: `groups create` must report persisted membership, not the raw
@@ -2481,10 +2283,7 @@ fn create_identity_publishes_key_package_for_direct_invites() {
         "create output members should come from persisted group state"
     );
     let group_id = created_group["group_id"].as_str().expect("group id");
-    let members = run_json(
-        home.path(),
-        &["--account", alice_id, "groups", "members", group_id],
-    );
+    let members = alice_cli.run(&["groups", "members", group_id]);
     assert_eq!(
         member_accounts(&created_group),
         member_accounts(&members),
@@ -2498,11 +2297,11 @@ fn whitenoise_parity_commands_have_real_or_explicit_contracts() {
 
     let alice = create_account(home.path());
     let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
+    cli(home.path()).account(&bob).run(&["keys", "publish"]);
 
-    let settings = run_json(home.path(), &["settings", "show"]);
+    let settings = cli(home.path()).run(&["settings", "show"]);
     assert_eq!(settings["language"], "system");
-    let settings = run_json(home.path(), &["settings", "language", "en"]);
+    let settings = cli(home.path()).run(&["settings", "language", "en"]);
     assert_eq!(settings["language"], "en");
     // A settings file written while `settings theme` existed still loads, and
     // its theme is no longer reported.
@@ -2513,7 +2312,7 @@ fn whitenoise_parity_commands_have_real_or_explicit_contracts() {
         r#"{"theme":"dark","language":"de"}"#,
     )
     .expect("legacy settings file");
-    let settings = run_json(legacy_home.path(), &["settings", "show"]);
+    let settings = cli(legacy_home.path()).run(&["settings", "show"]);
     assert_eq!(settings["language"], "de");
     assert!(settings.get("theme").is_none(), "{settings}");
     #[cfg(unix)]
@@ -2540,36 +2339,25 @@ fn whitenoise_parity_commands_have_real_or_explicit_contracts() {
         );
     }
 
-    let health = run_json(home.path(), &["--account", &alice, "debug", "health"]);
+    let alice_cli = cli(home.path()).account(&alice);
+    let health = alice_cli.run(&["debug", "health"]);
     assert_eq!(health["healthy"], true);
 
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "parity", &bob],
-    );
+    let created_group = alice_cli.run(&["groups", "create", "parity", &bob]);
     let group_id = created_group["group_id"].as_str().expect("group id");
-    let admins = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "admins", group_id],
-    );
+    let admins = alice_cli.run(&["groups", "admins", group_id]);
     assert_eq!(admins["admins"][0]["admin_id"], alice);
-    let relays = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "relays", group_id],
-    );
+    let relays = alice_cli.run(&["groups", "relays", group_id]);
     assert!(!relays["relays"].as_array().expect("relays").is_empty());
 
-    let export_error = run_json_error(home.path(), &["export-nsec", &alice]);
+    let export_error = cli(home.path()).error(&["export-nsec", &alice]);
     assert_eq!(export_error["code"], "private_key_export_disabled");
-    let media = run_json(
-        home.path(),
-        &["--account", &alice, "media", "list", group_id],
-    );
+    let media = alice_cli.run(&["media", "list", group_id]);
     assert_eq!(media["media"], serde_json::json!([]));
 
-    let logout = run_json(home.path(), &["logout", &bob]);
+    let logout = cli(home.path()).run(&["logout", &bob]);
     assert_eq!(logout["logged_out"], true);
-    let accounts = run_json(home.path(), &["accounts", "list"]);
+    let accounts = cli(home.path()).run(&["accounts", "list"]);
     assert_eq!(accounts["accounts"].as_array().expect("accounts").len(), 1);
 }
 
@@ -2578,36 +2366,26 @@ fn media_upload_and_download_round_trip_through_blossom() {
     let home = tempfile::tempdir().expect("tempdir");
     let blossom = TestBlossom::new();
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "media", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "media");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["sync"]);
 
     let source_path = home.path().join("note.txt");
     let plaintext = b"hello encrypted cli media";
     std::fs::write(&source_path, plaintext).expect("write source media");
     let source_path = source_path.to_string_lossy().to_string();
-    let upload = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "upload",
-            group_id,
-            &source_path,
-            "--send",
-            "--message",
-            "caption",
-            "--server",
-            blossom.url(),
-        ],
-    );
+    let upload = cli(home.path()).account(&alice).run(&[
+        "media",
+        "upload",
+        group_id,
+        &source_path,
+        "--send",
+        "--message",
+        "caption",
+        "--server",
+        blossom.url(),
+    ]);
     let uploaded_attachment = &upload["attachments"][0];
     let encrypted_hash = uploaded_attachment["media"]["ciphertext_sha256"]
         .as_str()
@@ -2619,26 +2397,21 @@ fn media_upload_and_download_round_trip_through_blossom() {
         .expect("plaintext hash")
         .to_owned();
 
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    let listed = run_json(home.path(), &["--account", &bob, "media", "list", group_id]);
+    bob_cli.run(&["sync"]);
+    let listed = bob_cli.run(&["media", "list", group_id]);
     assert_eq!(listed["media"][0]["caption"], "caption");
     assert_eq!(listed["media"][0]["plaintext_sha256"], file_hash);
 
     let output_path = home.path().join("downloaded-note.txt");
     let output_path_string = output_path.to_string_lossy().to_string();
-    let download = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "media",
-            "download",
-            group_id,
-            &file_hash,
-            "--output",
-            &output_path_string,
-        ],
-    );
+    let download = bob_cli.run(&[
+        "media",
+        "download",
+        group_id,
+        &file_hash,
+        "--output",
+        &output_path_string,
+    ]);
     assert_eq!(download["output_path"], output_path_string);
     assert_eq!(
         std::fs::read(&output_path).expect("downloaded file"),
@@ -2679,19 +2452,14 @@ fn media_upload_and_download_round_trip_through_blossom() {
         "{bare}"
     );
     // A directory `--output` receives the attachment's own file name.
-    let dir_out = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "media",
-            "download",
-            group_id,
-            &file_hash,
-            "--output",
-            bare_dir.to_str().expect("utf-8 path"),
-        ],
-    );
+    let dir_out = bob_cli.run(&[
+        "media",
+        "download",
+        group_id,
+        &file_hash,
+        "--output",
+        bare_dir.to_str().expect("utf-8 path"),
+    ]);
     assert_eq!(
         std::fs::read(bare_dir.join("note.txt")).expect("directory download"),
         plaintext
@@ -2707,7 +2475,7 @@ fn media_upload_and_download_round_trip_through_blossom() {
     // file itself is private.
     #[cfg(unix)]
     {
-        let mode = |path: &std::path::Path| {
+        let mode = |path: &Path| {
             std::fs::metadata(path)
                 .expect("metadata")
                 .permissions()
@@ -2765,7 +2533,7 @@ fn account_create_uses_global_relay_for_required_relay_lists() {
     let home = tempfile::tempdir().expect("tempdir");
     let relay = test_relay_url();
 
-    let created = run_json_with_relay(home.path(), relay, &["account", "create"]);
+    let created = cli(home.path()).relay(relay).run(&["account", "create"]);
 
     assert_eq!(created["relay_lists"]["complete"], true);
     assert_eq!(
@@ -2815,17 +2583,19 @@ fn account_create_accepts_public_nostr_identity_without_signing() {
     let public_key = "npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy";
     let account_id = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4";
 
-    let created = run_json(home.path(), &["account", "create", public_key]);
+    let created = cli(home.path()).run(&["account", "create", public_key]);
 
     assert_eq!(created["account_id"], account_id);
     assert_eq!(created["local_signing"], false);
     assert!(created["npub"].as_str().unwrap().starts_with("npub1"));
 
-    let status = run_json(home.path(), &["account", "status", public_key]);
+    let status = cli(home.path()).run(&["account", "status", public_key]);
     assert_eq!(status["account_id"], account_id);
     assert_eq!(status["local_signing"], false);
 
-    let error = run_json_error(home.path(), &["--account", public_key, "keys", "publish"]);
+    let error = cli(home.path())
+        .account(public_key)
+        .error(&["keys", "publish"]);
     assert_eq!(error["code"], "public_account_cannot_sign");
 }
 
@@ -2850,7 +2620,7 @@ fn account_create_publishes_required_relay_lists_from_default_relays() {
     assert!(created["relay_lists"]["key_package"].is_null());
 
     let account_id = created["account_id"].as_str().expect("account id");
-    let status = run_json(home.path(), &["account", "status", account_id]);
+    let status = cli(home.path()).run(&["account", "status", account_id]);
     assert_eq!(status["relay_lists"], created["relay_lists"]);
 }
 
@@ -2876,7 +2646,7 @@ fn account_create_reports_missing_relay_lists_without_storing_the_nsec() {
     assert_eq!(error["repair"]["requires"], "--default-relays");
     assert!(!error.to_string().contains(nsec));
 
-    let listed = run_json(home.path(), &["account", "list"]);
+    let listed = cli(home.path()).run(&["account", "list"]);
     assert_eq!(listed["accounts"], serde_json::json!([]));
 }
 
@@ -2884,13 +2654,11 @@ fn account_create_reports_missing_relay_lists_without_storing_the_nsec() {
 fn account_create_rejects_invalid_relay_before_creating_account() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let error = run_json_error(
-        home.path(),
-        &["account", "create", "--default-relays", "not-a-relay-url"],
-    );
+    let error =
+        cli(home.path()).error(&["account", "create", "--default-relays", "not-a-relay-url"]);
     assert_eq!(error["code"], "invalid_relay_url");
 
-    let listed = run_json(home.path(), &["account", "list"]);
+    let listed = cli(home.path()).run(&["account", "list"]);
     assert_eq!(listed["accounts"], serde_json::json!([]));
 }
 
@@ -2921,7 +2689,7 @@ fn account_create_can_publish_missing_relay_lists_from_default_relays() {
         imported["relay_lists"]["default_relays"],
         relay_pair_json(&default_relay_a, &default_relay_b)
     );
-    let listed = run_json(home.path(), &["account", "list"]);
+    let listed = cli(home.path()).run(&["account", "list"]);
     assert_eq!(listed["accounts"][0]["account_id"], imported["account_id"]);
 }
 
@@ -2942,8 +2710,9 @@ fn follows_add_fetches_remote_list_before_publishing_replaceable_event() {
     publish_follow_list(fresh_home.path(), &fresh_account, relay.url(), &[&bob]);
     next_event_second();
 
-    let stale_update =
-        run_json_with_relay(stale_home.path(), relay.url(), &["follows", "add", &carol]);
+    let stale_update = cli(stale_home.path())
+        .relay(relay.url())
+        .run(&["follows", "add", &carol]);
     assert_follow_account_ids(&stale_update, &[&bob, &carol]);
 
     let verify_home = tempfile::tempdir().expect("verify tempdir");
@@ -2970,19 +2739,15 @@ fn follows_add_refuses_when_selected_relay_has_no_current_list_event() {
     publish_follow_list(fresh_home.path(), &fresh_account, list_relay.url(), &[&bob]);
     next_event_second();
 
-    let error = run_json_error_with_relay(
-        stale_home.path(),
-        empty_relay.url(),
-        &["follows", "add", &carol],
-    );
+    let error = cli(stale_home.path())
+        .relay(empty_relay.url())
+        .error(&["follows", "add", &carol]);
     assert_eq!(error["code"], "replaceable_list_inconclusive");
     assert_eq!(error["list"], "follows");
 
-    let safe_update = run_json_with_relay(
-        stale_home.path(),
-        list_relay.url(),
-        &["follows", "add", &carol],
-    );
+    let safe_update = cli(stale_home.path())
+        .relay(list_relay.url())
+        .run(&["follows", "add", &carol]);
     assert_follow_account_ids(&safe_update, &[&bob, &carol]);
 
     let verify_home = tempfile::tempdir().expect("verify tempdir");
@@ -3001,22 +2766,18 @@ fn users_search_finds_a_followed_stranger_whose_profile_only_lives_on_the_relay(
     // Bob publishes a distinctive profile from his own home, so nothing about
     // him was ever cached in Alice's directory.
     let bob = create_account_on_relay(bob_home.path(), relay.url());
-    run_json_with_relay(
-        bob_home.path(),
-        relay.url(),
-        &["profile", "update", "--about", "marmotneedle"],
-    );
+    cli(bob_home.path())
+        .relay(relay.url())
+        .run(&["profile", "update", "--about", "marmotneedle"]);
 
     // Alice's follow list reaches the relay without going through her own
     // cache, so her only route to Bob is traversing the live graph.
     let alice = create_account_on_relay(alice_home.path(), relay.url());
     publish_follow_list(alice_home.path(), &alice, relay.url(), &[&bob]);
 
-    let found = run_json_with_relay(
-        alice_home.path(),
-        relay.url(),
-        &["users", "search", "marmotneedle"],
-    );
+    let found = cli(alice_home.path())
+        .relay(relay.url())
+        .run(&["users", "search", "marmotneedle"]);
 
     let users = found["users"].as_array().expect("users array");
     assert_eq!(users.len(), 1, "expected exactly Bob: {found}");
@@ -3050,20 +2811,20 @@ fn users_search_does_not_promote_a_discovered_stranger_into_the_directory() {
     let bob_home = tempfile::tempdir().expect("bob tempdir");
 
     let bob = create_account_on_relay(bob_home.path(), relay.url());
-    run_json_with_relay(
-        bob_home.path(),
-        relay.url(),
-        &["profile", "update", "--about", "marmotstranger"],
-    );
+    cli(bob_home.path()).relay(relay.url()).run(&[
+        "profile",
+        "update",
+        "--about",
+        "marmotstranger",
+    ]);
 
     let alice = create_account_on_relay(alice_home.path(), relay.url());
     publish_follow_list(alice_home.path(), &alice, relay.url(), &[&bob]);
 
-    let found = run_json_with_relay(
-        alice_home.path(),
-        relay.url(),
-        &["users", "search", "marmotstranger"],
-    );
+    let found =
+        cli(alice_home.path())
+            .relay(relay.url())
+            .run(&["users", "search", "marmotstranger"]);
     assert_eq!(
         found["users"][0]["profile"]["about"], "marmotstranger",
         "the search must have resolved Bob's profile: {found}"
@@ -3072,19 +2833,22 @@ fn users_search_does_not_promote_a_discovered_stranger_into_the_directory() {
     // Resolving a stranger's profile to answer a search must not persist it:
     // a promoted directory entry becomes a live per-author subscription, which
     // is exactly the unbounded social-graph crawl the directory forbids.
-    let shown = run_json_error_with_relay(alice_home.path(), relay.url(), &["users", "show", &bob]);
+    let shown = cli(alice_home.path())
+        .relay(relay.url())
+        .error(&["users", "show", &bob]);
     assert_eq!(shown["code"], "missing_directory_entry", "got: {shown}");
 
     // Positive control: `users show` does resolve a genuinely promoted entry,
     // so the assertion above is about Bob being absent, not about the command
     // always failing.
-    let alice_entry =
-        run_json_with_relay(alice_home.path(), relay.url(), &["users", "show", &alice]);
+    let alice_entry = cli(alice_home.path())
+        .relay(relay.url())
+        .run(&["users", "show", &alice]);
     assert_eq!(alice_entry["user"]["account_id_hex"], alice);
 }
 
-fn create_account_on_relay(home: &std::path::Path, relay: &str) -> String {
-    run_json_with_relay(home, relay, &["account", "create"])["account_id"]
+fn create_account_on_relay(home: &Path, relay: &str) -> String {
+    cli(home).relay(relay).run(&["account", "create"])["account_id"]
         .as_str()
         .expect("account id")
         .to_owned()
@@ -3104,19 +2868,23 @@ fn relays_add_fetches_remote_list_before_publishing_replaceable_event() {
     assert_eq!(stale_account, fresh_account);
 
     next_event_second();
-    let remote_update = run_json_with_relay(
-        fresh_home.path(),
-        seed_relay.url(),
-        &["relays", "add", existing_relay.url(), "--type", "nip65"],
-    );
+    let remote_update = cli(fresh_home.path()).relay(seed_relay.url()).run(&[
+        "relays",
+        "add",
+        existing_relay.url(),
+        "--type",
+        "nip65",
+    ]);
     assert_relay_urls(&remote_update, &[seed_relay.url(), existing_relay.url()]);
     next_event_second();
 
-    let stale_update = run_json_with_relay(
-        stale_home.path(),
-        seed_relay.url(),
-        &["relays", "add", added_relay.url(), "--type", "nip65"],
-    );
+    let stale_update = cli(stale_home.path()).relay(seed_relay.url()).run(&[
+        "relays",
+        "add",
+        added_relay.url(),
+        "--type",
+        "nip65",
+    ]);
     assert_relay_urls(
         &stale_update,
         &[seed_relay.url(), existing_relay.url(), added_relay.url()],
@@ -3298,27 +3066,33 @@ fn relays_add_refuses_when_selected_relay_has_no_current_list_event() {
     assert_eq!(stale_account, fresh_account);
 
     next_event_second();
-    let remote_update = run_json_with_relay(
-        fresh_home.path(),
-        seed_relay.url(),
-        &["relays", "add", existing_relay.url(), "--type", "nip65"],
-    );
+    let remote_update = cli(fresh_home.path()).relay(seed_relay.url()).run(&[
+        "relays",
+        "add",
+        existing_relay.url(),
+        "--type",
+        "nip65",
+    ]);
     assert_relay_urls(&remote_update, &[seed_relay.url(), existing_relay.url()]);
     next_event_second();
 
-    let error = run_json_error_with_relay(
-        stale_home.path(),
-        empty_relay.url(),
-        &["relays", "add", added_relay.url(), "--type", "nip65"],
-    );
+    let error = cli(stale_home.path()).relay(empty_relay.url()).error(&[
+        "relays",
+        "add",
+        added_relay.url(),
+        "--type",
+        "nip65",
+    ]);
     assert_eq!(error["code"], "replaceable_list_inconclusive");
     assert_eq!(error["list"], "relays:nip65");
 
-    let safe_update = run_json_with_relay(
-        stale_home.path(),
-        seed_relay.url(),
-        &["relays", "add", added_relay.url(), "--type", "nip65"],
-    );
+    let safe_update = cli(stale_home.path()).relay(seed_relay.url()).run(&[
+        "relays",
+        "add",
+        added_relay.url(),
+        "--type",
+        "nip65",
+    ]);
     assert_relay_urls(
         &safe_update,
         &[seed_relay.url(), existing_relay.url(), added_relay.url()],
@@ -3359,11 +3133,10 @@ fn profile_update_merges_provided_flags_with_current_published_profile() {
         .expect("seeded display name")
         .to_owned();
 
-    let updated = run_json_with_relay(
-        home.path(),
-        relay.url(),
-        &["profile", "update", "--about", "hello world"],
-    );
+    let updated =
+        cli(home.path())
+            .relay(relay.url())
+            .run(&["profile", "update", "--about", "hello world"]);
     assert_eq!(updated["profile"]["about"], "hello world");
     assert_eq!(updated["profile"]["name"], original_name);
     assert_eq!(updated["profile"]["display_name"], original_display_name);
@@ -3397,7 +3170,9 @@ fn profile_update_rejects_when_no_field_flags_are_provided() {
 
     // A no-flags `profile update` would otherwise publish an empty {} and wipe
     // the profile. It must be rejected without publishing anything.
-    let error = run_json_error_with_relay(home.path(), relay.url(), &["profile", "update"]);
+    let error = cli(home.path())
+        .relay(relay.url())
+        .error(&["profile", "update"]);
     assert_eq!(error["code"], "empty_profile_update");
 
     // The published profile is untouched.
@@ -3425,20 +3200,22 @@ fn profile_update_refuses_when_selected_relay_has_no_current_profile() {
 
     // Updating against a relay that has no current profile event must refuse
     // rather than clobber the profile with a partial replacement.
-    let error = run_json_error_with_relay(
-        home.path(),
-        empty_relay.url(),
-        &["profile", "update", "--about", "from empty relay"],
-    );
+    let error = cli(home.path()).relay(empty_relay.url()).error(&[
+        "profile",
+        "update",
+        "--about",
+        "from empty relay",
+    ]);
     assert_eq!(error["code"], "profile_update_inconclusive");
 
     // Retrying against the relay that holds the current profile succeeds and
     // merges correctly.
-    let safe_update = run_json_with_relay(
-        home.path(),
-        seed_relay.url(),
-        &["profile", "update", "--about", "from seed relay"],
-    );
+    let safe_update = cli(home.path()).relay(seed_relay.url()).run(&[
+        "profile",
+        "update",
+        "--about",
+        "from seed relay",
+    ]);
     assert_eq!(safe_update["profile"]["about"], "from seed relay");
     assert_eq!(safe_update["profile"]["name"], original_name);
 
@@ -3476,7 +3253,7 @@ fn account_import_requires_explicit_repair_before_publishing_missing_relay_lists
     );
     assert!(!error.to_string().contains(nsec));
 
-    let listed = run_json(home.path(), &["account", "list"]);
+    let listed = cli(home.path()).run(&["account", "list"]);
     assert_eq!(listed["accounts"], serde_json::json!([]));
 }
 
@@ -3499,7 +3276,7 @@ fn account_import_rejects_invalid_relay_before_creating_account() {
     assert_eq!(error["code"], "invalid_relay_url");
     assert!(!error.to_string().contains(nsec));
 
-    let listed = run_json(home.path(), &["account", "list"]);
+    let listed = cli(home.path()).run(&["account", "list"]);
     assert_eq!(listed["accounts"], serde_json::json!([]));
 }
 
@@ -3512,16 +3289,13 @@ fn account_relay_lists_checks_a_pubkey_from_bootstrap_relays() {
     let created = create_account_with_relays(home.path(), &default_relays, relay);
     let account_id = created["account_id"].as_str().expect("account id");
 
-    let checked = run_json(
-        home.path(),
-        &[
-            "account",
-            "relay-lists",
-            account_id,
-            "--bootstrap-relays",
-            relay,
-        ],
-    );
+    let checked = cli(home.path()).run(&[
+        "account",
+        "relay-lists",
+        account_id,
+        "--bootstrap-relays",
+        relay,
+    ]);
 
     assert_eq!(checked["account_id"], account_id);
     assert_eq!(checked["relay_lists"]["complete"], true);
@@ -3539,24 +3313,19 @@ fn key_package_fetches_latest_package_via_relay_list_discovery() {
     let created = create_account_with_relays(home.path(), relay, relay);
     let account_id = created["account_id"].as_str().expect("account id");
 
-    let published = run_json(home.path(), &["--account", account_id, "keys", "publish"]);
+    let account_cli = cli(home.path()).account(account_id);
+    let published = account_cli.run(&["keys", "publish"]);
     let published_bytes = published["key_package_bytes"].as_u64().expect("bytes");
     assert!(published_bytes > 0);
 
-    let fetched = run_json(
-        home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
-    );
+    let fetched = cli(home.path()).run(&["keys", "fetch", account_id, "--bootstrap-relays", relay]);
 
     assert_eq!(fetched["account_id"], account_id);
     // `keys publish` reports the `0x0001` KeyPackage and `keys fetch` the
     // account's latest, its `0x0020` one on the shipped default (#3973):
     // each matches the current row of its own slot.
-    let listed = run_json(home.path(), &["--account", account_id, "keys", "list"]);
-    let primary_slot = primary_key_package_slot(&run_json(
-        home.path(),
-        &["--account", account_id, "keys", "maintenance-status"],
-    ));
+    let listed = account_cli.run(&["keys", "list"]);
+    let primary_slot = primary_key_package_slot(&account_cli.run(&["keys", "maintenance-status"]));
     assert_eq!(
         current_relay_row(&listed, &primary_slot)["key_package_bytes"].as_u64(),
         Some(published_bytes)
@@ -3580,31 +3349,28 @@ fn keys_publish_republishes_create_identity_key_package_under_stable_slot() {
     let home = tempfile::tempdir().expect("tempdir");
     let relay = test_relay_url();
 
-    let created = run_json_with_relay(home.path(), relay, &["create-identity"]);
+    let created = cli(home.path()).relay(relay).run(&["create-identity"]);
     let account_id = created["account_id"].as_str().expect("account id");
-    let first = run_json(
-        home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
-    );
+    let first = cli(home.path()).run(&["keys", "fetch", account_id, "--bootstrap-relays", relay]);
     // `keys publish` republishes the `0x0001` KeyPackage, while `keys fetch`
     // reports the account's latest, its `0x0020` one on the shipped default
     // (#3973): compare the republished one with its own slot's current row.
-    let primary_slot = primary_key_package_slot(&run_json(
-        home.path(),
-        &["--account", account_id, "keys", "maintenance-status"],
-    ));
+    let primary_slot = primary_key_package_slot(
+        &cli(home.path())
+            .account(account_id)
+            .run(&["keys", "maintenance-status"]),
+    );
     let primary_before = current_relay_row(
-        &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+        &cli(home.path()).account(account_id).run(&["keys", "list"]),
         &primary_slot,
     );
 
-    let republished = run_json(home.path(), &["--account", account_id, "keys", "publish"]);
-    let second = run_json(
-        home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
-    );
+    let republished = cli(home.path())
+        .account(account_id)
+        .run(&["keys", "publish"]);
+    let second = cli(home.path()).run(&["keys", "fetch", account_id, "--bootstrap-relays", relay]);
     let primary_after = current_relay_row(
-        &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+        &cli(home.path()).account(account_id).run(&["keys", "list"]),
         &primary_slot,
     );
 
@@ -3644,38 +3410,40 @@ fn keys_rotate_changes_ref_and_publish_republishes_current_ref() {
     let home = tempfile::tempdir().expect("tempdir");
     let relay = test_relay_url();
 
-    let created = run_json_with_relay(home.path(), relay, &["create-identity"]);
+    let created = cli(home.path()).relay(relay).run(&["create-identity"]);
     let account_id = created["account_id"].as_str().expect("account id");
     // `keys rotate` and `keys publish` report on the `0x0001` KeyPackage;
     // `keys fetch` reports the account's latest, its `0x0020` one on the
     // shipped default (#3973). Follow the `0x0001` slot's current row.
-    let primary_slot = primary_key_package_slot(&run_json(
-        home.path(),
-        &["--account", account_id, "keys", "maintenance-status"],
-    ));
+    let primary_slot = primary_key_package_slot(
+        &cli(home.path())
+            .account(account_id)
+            .run(&["keys", "maintenance-status"]),
+    );
     let primary_row = || {
         current_relay_row(
-            &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+            &cli(home.path()).account(account_id).run(&["keys", "list"]),
             &primary_slot,
         )
     };
     let first = primary_row();
 
-    let rotated = run_json(home.path(), &["--account", account_id, "keys", "rotate"]);
+    let rotated = cli(home.path())
+        .account(account_id)
+        .run(&["keys", "rotate"]);
     assert_eq!(rotated["rotated"], true);
     let second = primary_row();
-    run_json(home.path(), &["--account", account_id, "keys", "publish"]);
+    cli(home.path())
+        .account(account_id)
+        .run(&["keys", "publish"]);
     let third = primary_row();
     // The relay fetch reports the current KeyPackage of the slot it names.
-    let fetched = run_json(
-        home.path(),
-        &["keys", "fetch", account_id, "--bootstrap-relays", relay],
-    );
+    let fetched = cli(home.path()).run(&["keys", "fetch", account_id, "--bootstrap-relays", relay]);
     let fetched_slot = fetched["key_package_id"].as_str().expect("fetched slot");
     assert_eq!(
         fetched["key_package_event_id"],
         current_relay_row(
-            &run_json(home.path(), &["--account", account_id, "keys", "list"]),
+            &cli(home.path()).account(account_id).run(&["keys", "list"]),
             fetched_slot,
         )["key_package_event_id"]
     );
@@ -3709,31 +3477,19 @@ fn global_account_selects_subject_for_keys_fetch_and_relay_lists() {
     let created = create_account_with_relays(home.path(), relay, relay);
     let account_id = created["account_id"].as_str().expect("account id");
 
-    let relay_lists = run_json(
-        home.path(),
-        &[
-            "--account",
-            account_id,
-            "account",
-            "relay-lists",
-            "--bootstrap-relays",
-            relay,
-        ],
-    );
+    let account_cli = cli(home.path()).account(account_id);
+    let relay_lists = account_cli.run(&["account", "relay-lists", "--bootstrap-relays", relay]);
     assert_eq!(relay_lists["account_id"], account_id);
     assert_eq!(relay_lists["relay_lists"]["complete"], true);
 
-    let published = run_json(home.path(), &["--account", account_id, "keys", "publish"]);
-    let fetched = run_json(home.path(), &["--account", account_id, "keys", "fetch"]);
+    let published = account_cli.run(&["keys", "publish"]);
+    let fetched = account_cli.run(&["keys", "fetch"]);
     assert_eq!(fetched["account_id"], account_id);
     // `keys publish` reports the `0x0001` KeyPackage and `keys fetch` the
     // account's latest, its `0x0020` one on the shipped default (#3973):
     // each matches the current row of its own slot.
-    let listed = run_json(home.path(), &["--account", account_id, "keys", "list"]);
-    let primary_slot = primary_key_package_slot(&run_json(
-        home.path(),
-        &["--account", account_id, "keys", "maintenance-status"],
-    ));
+    let listed = account_cli.run(&["keys", "list"]);
+    let primary_slot = primary_key_package_slot(&account_cli.run(&["keys", "maintenance-status"]));
     assert_eq!(
         current_relay_row(&listed, &primary_slot)["key_package_bytes"],
         published["key_package_bytes"]
@@ -3753,7 +3509,7 @@ fn keys_namespace_uses_account_resolution() {
 
     let account_id = create_account(home.path());
 
-    let published = run_json(home.path(), &["keys", "publish"]);
+    let published = cli(home.path()).run(&["keys", "publish"]);
     assert_eq!(published["account_id"], account_id);
     assert!(published["key_package_bytes"].as_u64().unwrap() > 0);
 }
@@ -3764,7 +3520,7 @@ fn keys_list_reports_startup_published_key_package() {
 
     let account_id = create_account(home.path());
 
-    let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
+    let listed = cli(home.path()).account(&account_id).run(&["keys", "list"]);
     assert_eq!(listed["account_id"], account_id);
     let keys = listed["keys"].as_array().expect("keys array");
     // One startup-published KeyPackage per suite the device operates, each in
@@ -3795,12 +3551,13 @@ fn keys_list_reports_published_key_package() {
     let home = tempfile::tempdir().expect("tempdir");
 
     let account_id = create_account(home.path());
-    run_json(home.path(), &["--account", &account_id, "keys", "publish"]);
+    let account_cli = cli(home.path()).account(&account_id);
+    account_cli.run(&["keys", "publish"]);
 
     // With a published KeyPackage on the reachable relay, `keys list` must
     // surface the merged local+relay row for the current package rather than
     // returning an empty list or a separate retained duplicate.
-    let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
+    let listed = account_cli.run(&["keys", "list"]);
     assert_eq!(listed["account_id"], account_id);
     let keys = listed["keys"].as_array().expect("keys array");
     // One merged row per slot: `0x0001` and `0x0020` on the shipped default
@@ -3827,10 +3584,11 @@ fn keys_list_reports_published_key_package() {
 fn keys_list_after_rotate_keeps_one_current_row() {
     let home = tempfile::tempdir().expect("tempdir");
     let account_id = create_account(home.path());
-    run_json(home.path(), &["--account", &account_id, "keys", "publish"]);
-    run_json(home.path(), &["--account", &account_id, "keys", "rotate"]);
+    let account_cli = cli(home.path()).account(&account_id);
+    account_cli.run(&["keys", "publish"]);
+    account_cli.run(&["keys", "rotate"]);
 
-    let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
+    let listed = account_cli.run(&["keys", "list"]);
     let keys = listed["keys"].as_array().expect("keys array");
     let relay_rows = keys
         .iter()
@@ -3855,10 +3613,7 @@ fn keys_list_after_rotate_keeps_one_current_row() {
         );
     }
 
-    let delete_all = run_json(
-        home.path(),
-        &["--account", &account_id, "keys", "delete-all", "--confirm"],
-    );
+    let delete_all = account_cli.run(&["keys", "delete-all", "--confirm"]);
     assert!(
         delete_all["deleted_count"]
             .as_u64()
@@ -3874,8 +3629,9 @@ fn keys_delete_and_delete_all_use_runtime_relay_deletion() {
     let relay_url = relay.url();
 
     let account_id = create_account_with_real_relay(home.path(), relay_url);
-    run_json(home.path(), &["--account", &account_id, "keys", "publish"]);
-    let listed = run_json(home.path(), &["--account", &account_id, "keys", "list"]);
+    let account_cli = cli(home.path()).account(&account_id);
+    account_cli.run(&["keys", "publish"]);
+    let listed = account_cli.run(&["keys", "list"]);
     let event_id = listed["keys"]
         .as_array()
         .expect("keys array")
@@ -3886,10 +3642,7 @@ fn keys_delete_and_delete_all_use_runtime_relay_deletion() {
         .expect("key package event id")
         .to_owned();
 
-    let deleted = run_json(
-        home.path(),
-        &["--account", &account_id, "keys", "delete", &event_id],
-    );
+    let deleted = account_cli.run(&["keys", "delete", &event_id]);
     assert_eq!(deleted["event_id"], event_id);
     assert_eq!(deleted["deleted"], true);
     assert!(
@@ -3900,11 +3653,8 @@ fn keys_delete_and_delete_all_use_runtime_relay_deletion() {
 
     // NIP-09 prevents republishing the deleted authored event. Mint the
     // explicit replacement before exercising delete-all.
-    run_json(home.path(), &["--account", &account_id, "keys", "rotate"]);
-    let delete_all = run_json(
-        home.path(),
-        &["--account", &account_id, "keys", "delete-all", "--confirm"],
-    );
+    account_cli.run(&["keys", "rotate"]);
+    let delete_all = account_cli.run(&["keys", "delete-all", "--confirm"]);
     assert!(
         delete_all["deleted_count"]
             .as_u64()
@@ -3927,19 +3677,12 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
     let home = tempfile::tempdir().expect("tempdir");
     let account_id = create_account_with_real_relay(home.path(), current.url());
 
-    let listed = run_json_with_relay(
-        home.path(),
-        current.url(),
-        &["--account", &account_id, "keys", "list"],
-    );
+    let account_cli = cli(home.path()).relay(current.url()).account(&account_id);
+    let listed = account_cli.run(&["keys", "list"]);
     // The `0x0001` slot's key. `keys rotate` also replaces the `0x0020` one
     // in its own slot on the shipped default, which the lagging relay never
     // sees: this test follows the `0x0001` slot (#3973).
-    let primary_slot = primary_key_package_slot(&run_json_with_relay(
-        home.path(),
-        current.url(),
-        &["--account", &account_id, "keys", "maintenance-status"],
-    ));
+    let primary_slot = primary_key_package_slot(&account_cli.run(&["keys", "maintenance-status"]));
     let older = current_relay_row(&listed, &primary_slot);
     let older_id = older["key_package_event_id"]
         .as_str()
@@ -3953,38 +3696,14 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         .clone();
     lagging.send_event(&older_event);
 
-    run_json_with_relay(
-        home.path(),
-        current.url(),
-        &["--account", &account_id, "keys", "rotate"],
-    );
+    account_cli.run(&["keys", "rotate"]);
     // Evict the superseded event from the current relay only. The lagging copy
     // remains so delete-all can still observe both IDs while the current
     // listing has a single winner.
-    run_json_with_relay(
-        home.path(),
-        current.url(),
-        &["--account", &account_id, "keys", "delete", &older_id],
-    );
-    run_json_with_relay(
-        home.path(),
-        current.url(),
-        &[
-            "--account",
-            &account_id,
-            "relays",
-            "add",
-            lagging.url(),
-            "--type",
-            "nip65",
-        ],
-    );
+    account_cli.run(&["keys", "delete", &older_id]);
+    account_cli.run(&["relays", "add", lagging.url(), "--type", "nip65"]);
 
-    let listed = run_json_with_relay(
-        home.path(),
-        current.url(),
-        &["--account", &account_id, "keys", "list"],
-    );
+    let listed = account_cli.run(&["keys", "list"]);
     let keys = listed["keys"].as_array().expect("keys array");
     let relay_rows = keys
         .iter()
@@ -4081,11 +3800,7 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
     current_policy.reject_target(&older_id);
     let baseline_attempts = current_policy.attempt_count();
 
-    let unconfirmed = run_json_error_with_relay(
-        home.path(),
-        current.url(),
-        &["--account", &account_id, "keys", "delete-all"],
-    );
+    let unconfirmed = account_cli.error(&["keys", "delete-all"]);
     assert_eq!(unconfirmed["code"], "confirmation_required");
     assert_eq!(unconfirmed["flag"], "--confirm");
     assert_eq!(
@@ -4094,11 +3809,7 @@ fn keys_delete_all_attempts_current_and_superseded_same_slot_events() {
         "confirmation must fail before any delete-all publication"
     );
 
-    let delete_all = run_json_with_relay(
-        home.path(),
-        current.url(),
-        &["--account", &account_id, "keys", "delete-all", "--confirm"],
-    );
+    let delete_all = account_cli.run(&["keys", "delete-all", "--confirm"]);
     let deleted_ids = delete_all["deleted"]
         .as_array()
         .expect("deleted array")
@@ -4211,38 +3922,32 @@ fn legacy_or_duplicate_command_shapes_are_not_supported() {
     let home = tempfile::tempdir().expect("tempdir");
 
     assert_eq!(
-        run_json_error(home.path(), &["key-package", "publish"])["code"],
+        cli(home.path()).error(&["key-package", "publish"])["code"],
         "usage"
     );
     assert_eq!(
-        run_json_error(home.path(), &["directory", "get", "--pubkey", "00"])["code"],
+        cli(home.path()).error(&["directory", "get", "--pubkey", "00"])["code"],
         "usage"
     );
     assert_eq!(
-        run_json_error(
-            home.path(),
-            &["account", "import", "alice", "--nsec", "nsec1"]
-        )["code"],
+        cli(home.path()).error(&["account", "import", "alice", "--nsec", "nsec1"])["code"],
+        "usage"
+    );
+    assert_eq!(cli(home.path()).error(&["group", "list"])["code"], "usage");
+    assert_eq!(
+        cli(home.path()).error(&["group", "show", "00"])["code"],
         "usage"
     );
     assert_eq!(
-        run_json_error(home.path(), &["group", "list"])["code"],
+        cli(home.path()).error(&["keys", "publish", "--account", "bob"])["code"],
         "usage"
     );
     assert_eq!(
-        run_json_error(home.path(), &["group", "show", "00"])["code"],
+        cli(home.path()).error(&["group", "create", "--name", "general"])["code"],
         "usage"
     );
     assert_eq!(
-        run_json_error(home.path(), &["keys", "publish", "--account", "bob"])["code"],
-        "usage"
-    );
-    assert_eq!(
-        run_json_error(home.path(), &["group", "create", "--name", "general"])["code"],
-        "usage"
-    );
-    assert_eq!(
-        run_json_error(home.path(), &["group", "invite", "00", "--member", "bob"])["code"],
+        cli(home.path()).error(&["group", "invite", "00", "--member", "bob"])["code"],
         "usage"
     );
 }
@@ -4251,21 +3956,18 @@ fn legacy_or_duplicate_command_shapes_are_not_supported() {
 fn account_resolution_errors_are_stable_json_contracts() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let missing = run_json_error(home.path(), &["keys", "publish"]);
+    let missing = cli(home.path()).error(&["keys", "publish"]);
     assert_eq!(missing["code"], "missing_account");
     assert_eq!(missing["repair"]["select"], "--account <npub-or-hex>");
 
     create_account(home.path());
     create_account(home.path());
 
-    let multiple = run_json_error(home.path(), &["keys", "publish"]);
+    let multiple = cli(home.path()).error(&["keys", "publish"]);
     assert_eq!(multiple["code"], "multiple_accounts");
     assert_eq!(multiple["repair"]["env"], "WN_ACCOUNT");
 
-    let unknown = run_json_error(
-        home.path(),
-        &["--account", "not-a-pubkey", "keys", "publish"],
-    );
+    let unknown = cli(home.path()).error(&["--account", "not-a-pubkey", "keys", "publish"]);
     assert_eq!(unknown["code"], "invalid_public_key");
 }
 
@@ -4273,14 +3975,7 @@ fn account_resolution_errors_are_stable_json_contracts() {
 fn positional_group_and_message_commands_use_global_or_env_account() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
 
     let bob_join = run_json_with_env(home.path(), &["sync"], &[("WN_ACCOUNT", &bob)]);
@@ -4295,17 +3990,9 @@ fn positional_group_and_message_commands_use_global_or_env_account() {
         assert_eq!(bob_join["joined_groups"][0], group_id);
     }
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            group_id,
-            "hello bob",
-        ],
-    );
+    cli(home.path())
+        .account(&alice)
+        .run(&["message", "send", group_id, "hello bob"]);
 
     let bob_sync = run_json_with_env(home.path(), &["sync"], &[("WN_ACCOUNT", &bob)]);
     if bob_sync["messages"][0]["plaintext"].is_null() {
@@ -4326,48 +4013,17 @@ fn messages_subscribe_streams_initial_messages_from_daemon() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "agent", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "agent");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["sync"]);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            group_id,
-            "hello",
-            "bob",
-        ],
-    );
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    cli(home.path())
+        .account(&alice)
+        .run(&["message", "send", group_id, "hello", "bob"]);
+    bob_cli.run(&["sync"]);
 
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            // Instant convergence settlement (dev/test) so the daemon surfaces
-            // synced state without waiting on the pinned quiescence window.
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
     let subscription = spawn_json_subscription(
         home.path(),
@@ -4397,24 +4053,7 @@ fn daemon_defaults_create_identities_and_deliver_messages_without_manual_sync_or
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
 
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            // Instant convergence settlement (dev/test) so the daemon surfaces
-            // synced state without waiting on the pinned quiescence window.
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
     let alice_created = run_json_without_relay(home.path(), &["create-identity"]);
     let bob_created = run_json_without_relay(home.path(), &["create-identity"]);
@@ -4493,29 +4132,17 @@ fn daemon_defaults_create_identities_and_deliver_messages_without_manual_sync_or
 fn message_send_accepts_hyphen_leading_text_after_group_flag() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "--starts-with-dash",
-        ],
-    );
+    cli(home.path()).account(&alice).run(&[
+        "message",
+        "send",
+        "--group",
+        group_id,
+        "--starts-with-dash",
+    ]);
 
     let bob_sync = sync_until_message(home.path(), test_relay_url(), &bob, "--starts-with-dash");
     assert_eq!(bob_sync["messages"][0]["plaintext"], "--starts-with-dash");
@@ -4525,71 +4152,22 @@ fn message_send_accepts_hyphen_leading_text_after_group_flag() {
 fn messages_plural_send_and_list_are_the_canonical_message_surface() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "plural",
-            "surface",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    alice_cli.run(&["messages", "send", group_id, "plural", "surface"]);
     sync_until_message(home.path(), test_relay_url(), &bob, "plural surface");
 
-    let listed = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "list",
-            group_id,
-            "--limit",
-            "20",
-        ],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    let listed = bob_cli.run(&["messages", "list", group_id, "--limit", "20"]);
     assert_message_plaintexts(&listed, &["plural surface"]);
 
-    let timeline_listed = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "timeline",
-            "list",
-            group_id,
-            "--limit",
-            "20",
-        ],
-    );
+    let timeline_listed = bob_cli.run(&["messages", "timeline", "list", group_id, "--limit", "20"]);
     assert_message_plaintexts(&timeline_listed, &["plural surface"]);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "another searchable line",
-        ],
-    );
+    alice_cli.run(&["messages", "send", group_id, "another searchable line"]);
     sync_until_message(
         home.path(),
         test_relay_url(),
@@ -4597,32 +4175,11 @@ fn messages_plural_send_and_list_are_the_canonical_message_surface() {
         "another searchable line",
     );
 
-    let search = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "search",
-            group_id,
-            "searchable",
-        ],
-    );
+    let search = bob_cli.run(&["messages", "search", group_id, "searchable"]);
     assert_message_plaintexts(&search, &["another searchable line"]);
     assert_no_message_plaintext(&search, "plural surface");
 
-    let timeline_search = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "timeline",
-            "search",
-            "searchable",
-            group_id,
-        ],
-    );
+    let timeline_search = bob_cli.run(&["messages", "timeline", "search", "searchable", group_id]);
     assert_message_plaintexts(&timeline_search, &["another searchable line"]);
     assert_no_message_plaintext(&timeline_search, "plural surface");
 
@@ -4630,82 +4187,59 @@ fn messages_plural_send_and_list_are_the_canonical_message_surface() {
     let at = hit["timeline_at"].as_u64().expect("timeline timestamp");
     let since = at.to_string();
     let until = (at + 1).to_string();
-    let filtered = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "timeline",
-            "search",
-            "searchable",
-            "--sender",
-            &alice,
-            "--since",
-            &since,
-            "--until",
-            &until,
-            "--attachment-type",
-            "any",
-            "--limit",
-            "1",
-        ],
-    );
+    let filtered = bob_cli.run(&[
+        "messages",
+        "timeline",
+        "search",
+        "searchable",
+        "--sender",
+        &alice,
+        "--since",
+        &since,
+        "--until",
+        &until,
+        "--attachment-type",
+        "any",
+        "--limit",
+        "1",
+    ]);
     assert_eq!(filtered["messages"], timeline_search["messages"]);
 
-    let older = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "timeline",
-            "search",
-            "searchable",
-            "--before",
-            &since,
-            "--before-message-id",
-            hit["message_id"].as_str().expect("message id"),
-            "--cursor-group-id",
-            group_id,
-        ],
-    );
+    let older = bob_cli.run(&[
+        "messages",
+        "timeline",
+        "search",
+        "searchable",
+        "--before",
+        &since,
+        "--before-message-id",
+        hit["message_id"].as_str().expect("message id"),
+        "--cursor-group-id",
+        group_id,
+    ]);
     assert_eq!(older["messages"], serde_json::json!([]));
 
-    let wrong_sender = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "timeline",
-            "search",
-            "searchable",
-            "--sender",
-            &bob,
-        ],
-    );
+    let wrong_sender = bob_cli.run(&[
+        "messages",
+        "timeline",
+        "search",
+        "searchable",
+        "--sender",
+        &bob,
+    ]);
     assert_eq!(wrong_sender["messages"], serde_json::json!([]));
 
-    let attachments = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "timeline",
-            "search",
-            "searchable",
-            "--attachment-type",
-            "image",
-        ],
-    );
+    let attachments = bob_cli.run(&[
+        "messages",
+        "timeline",
+        "search",
+        "searchable",
+        "--attachment-type",
+        "image",
+    ]);
     assert_eq!(attachments["messages"], serde_json::json!([]));
 
-    let search_all = run_json(
-        home.path(),
-        &["--account", &bob, "messages", "search-all", "plural"],
-    );
+    let search_all = bob_cli.run(&["messages", "search-all", "plural"]);
     assert_message_plaintexts(&search_all, &["plural surface"]);
 }
 
@@ -4713,45 +4247,17 @@ fn messages_plural_send_and_list_are_the_canonical_message_surface() {
 fn messages_react_unreact_and_delete_are_typed_app_messages() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "lifecycle", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "lifecycle");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    let sent = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "needs",
-            "a",
-            "reaction",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let sent = alice_cli.run(&["messages", "send", group_id, "needs", "a", "reaction"]);
     let target_message_id = sent["message_ids"][0].as_str().expect("message id");
     sync_until_message(home.path(), test_relay_url(), &bob, "needs a reaction");
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "react",
-            group_id,
-            target_message_id,
-            "+",
-        ],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["messages", "react", group_id, target_message_id, "+"]);
     // A reaction is now an inner kind-7 Nostr event: content is the emoji and an
     // `e` tag references the reacted-to message.
     let reaction_sync =
@@ -4764,17 +4270,7 @@ fn messages_react_unreact_and_delete_are_typed_app_messages() {
     assert_eq!(reaction["plaintext"], "+");
     assert_eq!(message_e_tag(reaction), Some(target_message_id));
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "unreact",
-            group_id,
-            target_message_id,
-        ],
-    );
+    bob_cli.run(&["messages", "unreact", group_id, target_message_id]);
     // Un-react is a NIP-25-style kind-5 delete of the reaction event id, so its
     // `e` tag points at the kind-7 reaction, not the original message.
     let unreact_sync = sync_until_message_with_kind(
@@ -4788,29 +4284,9 @@ fn messages_react_unreact_and_delete_are_typed_app_messages() {
         .expect("unreact delete message");
     assert_eq!(message_e_tag(unreact), Some(reaction_message_id.as_str()));
 
-    let rejected = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "delete",
-            group_id,
-            target_message_id,
-        ],
-    );
+    let rejected = bob_cli.error(&["messages", "delete", group_id, target_message_id]);
     assert_eq!(rejected["code"], "invalid_app_message_payload");
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "delete",
-            group_id,
-            target_message_id,
-        ],
-    );
+    alice_cli.run(&["messages", "delete", group_id, target_message_id]);
     // An admin retracts their own chat as its author, with kind 5.
     let delete_sync =
         sync_until_message_with_kind(home.path(), test_relay_url(), &bob, 5, target_message_id);
@@ -4821,23 +4297,10 @@ fn messages_react_unreact_and_delete_are_typed_app_messages() {
 
     // A non-admin's own chat uses author-only kind 5 too, independently of
     // the kind-5 reaction retraction above.
-    let own = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "send",
-            group_id,
-            "ordinary retraction",
-        ],
-    );
+    let own = bob_cli.run(&["messages", "send", group_id, "ordinary retraction"]);
     let own_id = own["message_ids"][0].as_str().expect("own message id");
     sync_until_message(home.path(), test_relay_url(), &alice, "ordinary retraction");
-    run_json(
-        home.path(),
-        &["--account", &bob, "messages", "delete", group_id, own_id],
-    );
+    bob_cli.run(&["messages", "delete", group_id, own_id]);
     let retraction_sync =
         sync_until_message_with_kind(home.path(), test_relay_url(), &alice, 5, own_id);
     let retraction =
@@ -4845,17 +4308,7 @@ fn messages_react_unreact_and_delete_are_typed_app_messages() {
     assert_eq!(retraction["plaintext"], "");
     assert_eq!(message_e_tag(retraction), Some(own_id));
 
-    let retry = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "retry",
-            group_id,
-            target_message_id,
-        ],
-    );
+    let retry = alice_cli.run(&["messages", "retry", group_id, target_message_id]);
     assert_eq!(retry["target_event_id"], target_message_id);
     assert_eq!(retry["retry_scope"], "group_convergence");
 }
@@ -4864,29 +4317,13 @@ fn messages_react_unreact_and_delete_are_typed_app_messages() {
 fn messages_send_reply_to_round_trips_into_timeline_reply_preview() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "replies", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "replies");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice sends the message Bob will reply to.
-    let parent = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "original from alice",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let parent = alice_cli.run(&["messages", "send", group_id, "original from alice"]);
     let parent_id = parent["message_ids"][0]
         .as_str()
         .expect("parent message id")
@@ -4895,20 +4332,15 @@ fn messages_send_reply_to_round_trips_into_timeline_reply_preview() {
 
     // Bob replies to Alice's message. `--reply-to` is additive input; the JSON
     // response shape matches a plain send.
-    let reply = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "send",
-            "--group",
-            group_id,
-            "--reply-to",
-            &parent_id,
-            "reply from bob",
-        ],
-    );
+    let reply = cli(home.path()).account(&bob).run(&[
+        "messages",
+        "send",
+        "--group",
+        group_id,
+        "--reply-to",
+        &parent_id,
+        "reply from bob",
+    ]);
     assert!(
         reply["published"]
             .as_u64()
@@ -4925,19 +4357,7 @@ fn messages_send_reply_to_round_trips_into_timeline_reply_preview() {
     // reference and a hydrated preview of Alice's original text. This proves the
     // send-side wire format (`q`/`e` tags on a kind-9 chat) matches the
     // ingest-side reply parser.
-    let timeline = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "timeline",
-            "list",
-            group_id,
-            "--limit",
-            "20",
-        ],
-    );
+    let timeline = alice_cli.run(&["messages", "timeline", "list", group_id, "--limit", "20"]);
     let bob_reply = timeline["messages"]
         .as_array()
         .expect("timeline messages")
@@ -4961,34 +4381,23 @@ fn messages_send_reply_to_round_trips_into_timeline_reply_preview() {
 fn messages_send_reply_to_unknown_parent_still_sends() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "dangling", &bob],
-    );
+    let (alice, _bob, created_group) = create_group_with_bob(home.path(), "groups", "dangling");
     let group_id = created_group["group_id"].as_str().expect("group id");
 
     // A well-formed but locally-unknown parent id: replies to messages that have
     // not synced yet are legitimate (the preview hydrates lazily on arrival), so
     // the send must succeed rather than be rejected.
     let unknown_parent = "ab".repeat(32);
-    let reply = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            "--group",
-            group_id,
-            "--reply-to",
-            &unknown_parent,
-            "reply to a ghost",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let reply = alice_cli.run(&[
+        "messages",
+        "send",
+        "--group",
+        group_id,
+        "--reply-to",
+        &unknown_parent,
+        "reply to a ghost",
+    ]);
     assert!(
         reply["published"]
             .as_u64()
@@ -4998,19 +4407,7 @@ fn messages_send_reply_to_unknown_parent_still_sends() {
 
     // The sender's own timeline carries the reply reference but no hydrated
     // preview, because the parent is not present locally.
-    let timeline = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "timeline",
-            "list",
-            group_id,
-            "--limit",
-            "20",
-        ],
-    );
+    let timeline = alice_cli.run(&["messages", "timeline", "list", group_id, "--limit", "20"]);
     let reply_row = timeline["messages"]
         .as_array()
         .expect("timeline messages")
@@ -5039,18 +4436,15 @@ fn messages_send_reply_to_after_text_errors_loudly_on_both_surfaces() {
     // before any account/relay work, so the plural `messages send` and the older
     // singular `message send` fail identically.
     for namespace in ["messages", "message"] {
-        let error = run_json_error(
-            home.path(),
-            &[
-                namespace,
-                "send",
-                "--group",
-                "GROUP",
-                "hello",
-                "--reply-to",
-                "PARENT",
-            ],
-        );
+        let error = cli(home.path()).error(&[
+            namespace,
+            "send",
+            "--group",
+            "GROUP",
+            "hello",
+            "--reply-to",
+            "PARENT",
+        ]);
         assert_eq!(
             error["code"], "reply_to_after_message_text",
             "namespace={namespace}: {error}"
@@ -5070,59 +4464,36 @@ fn whitenoise_groups_commands_cover_core_group_workflows() {
     let alice = create_account(home.path());
     let bob = create_account(home.path());
     let carol = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    run_json(home.path(), &["--account", &carol, "keys", "publish"]);
+    cli(home.path()).account(&bob).run(&["keys", "publish"]);
+    cli(home.path()).account(&carol).run(&["keys", "publish"]);
 
-    let created = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "create",
-            "general",
-            &bob,
-            "--description",
-            "launch room",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let created = alice_cli.run(&[
+        "groups",
+        "create",
+        "general",
+        &bob,
+        "--description",
+        "launch room",
+    ]);
     let group_id = created["group_id"].as_str().expect("group id");
     assert_eq!(created["profile"]["description"], "launch room");
 
-    let shown = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "show", group_id],
-    );
+    let shown = alice_cli.run(&["groups", "show", group_id]);
     assert_eq!(shown["group"]["group_id"], group_id);
 
-    let listed = run_json(home.path(), &["--account", &alice, "groups", "list"]);
+    let listed = alice_cli.run(&["groups", "list"]);
     assert!(
         listed["groups"]
             .as_array()
             .is_some_and(|groups| groups.iter().any(|group| group["group_id"] == group_id))
     );
 
-    let renamed = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "rename", group_id, "ops"],
-    );
+    let renamed = alice_cli.run(&["groups", "rename", group_id, "ops"]);
     assert_eq!(renamed["group"]["profile"]["name"], "ops");
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "add-members",
-            group_id,
-            &carol,
-        ],
-    );
-    let members = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "members", group_id],
-    );
+    alice_cli.run(&["groups", "add-members", group_id, &carol]);
+    let members = alice_cli.run(&["groups", "members", group_id]);
     assert_eq!(
         member_accounts(&members),
         sorted_accounts([&alice, &bob, &carol])
@@ -5142,37 +4513,23 @@ fn groups_leave_publishes_self_remove() {
 
     let alice = create_account_with_real_relay(alice_home.path(), relay_url);
     let bob = create_account_with_real_relay(bob_home.path(), relay_url);
-    run_json_with_relay(
-        bob_home.path(),
-        relay_url,
-        &["--account", &bob, "keys", "publish"],
-    );
+    let bob_cli = cli(bob_home.path()).relay(relay_url).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
 
-    let created = run_json_with_relay(
-        alice_home.path(),
-        relay_url,
-        &["--account", &alice, "groups", "create", "departures", &bob],
-    );
+    let alice_cli = cli(alice_home.path()).relay(relay_url).account(&alice);
+    let created = alice_cli.run(&["groups", "create", "departures", &bob]);
     let group_id = created["group_id"].as_str().expect("group id");
     sync_until_joined(bob_home.path(), relay_url, &bob, group_id);
     let group_events_before_leave = relay.event_count(445);
 
-    let leave = run_json_with_relay(
-        bob_home.path(),
-        relay_url,
-        &["--account", &bob, "groups", "leave", group_id],
-    );
+    let leave = bob_cli.run(&["groups", "leave", group_id]);
     assert_eq!(leave["group_id"], group_id);
     assert_eq!(leave["published"], 1);
     assert!(
         relay.event_count(445) > group_events_before_leave,
         "leave must add a group event to the selected relay"
     );
-    let local = run_json_with_relay(
-        bob_home.path(),
-        relay_url,
-        &["--account", &bob, "chats", "show", group_id],
-    );
+    let local = bob_cli.run(&["chats", "show", group_id]);
     assert_eq!(local["group"]["self_membership"], "left");
     assert!(
         local["group"]["leave_requested_at_ms"]
@@ -5183,26 +4540,10 @@ fn groups_leave_publishes_self_remove() {
     // The peer's SelfRemove timer belongs to a live runtime. Keep that runtime
     // alive after the cold local-intent read, through normal daemon scheduling.
     let socket = alice_home.path().join("dev/wnd.sock");
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(alice_home.path())
-            .arg("--discovery-relays")
-            .arg(relay_url)
-            .arg("--default-account-relays")
-            .arg(relay_url)
-            .args(["--secret-store", "file"])
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(alice_home.path(), &socket, relay_url);
     let deadline = Instant::now() + POLL_TIMEOUT;
     loop {
-        let members = run_json_with_relay(
-            alice_home.path(),
-            relay_url,
-            &["--account", &alice, "groups", "members", group_id],
-        );
+        let members = alice_cli.run(&["groups", "members", group_id]);
         if member_accounts(&members) == sorted_accounts([&alice]) {
             break;
         }
@@ -5213,12 +4554,8 @@ fn groups_leave_publishes_self_remove() {
         std::thread::sleep(POLL_INTERVAL);
     }
     stop_owned_test_daemon(daemon);
-    run_json_with_relay(bob_home.path(), relay_url, &["--account", &bob, "sync"]);
-    let retained = run_json_with_relay(
-        bob_home.path(),
-        relay_url,
-        &["--account", &bob, "chats", "show", group_id],
-    );
+    bob_cli.run(&["sync"]);
+    let retained = bob_cli.run(&["chats", "show", group_id]);
     assert_eq!(retained["group"]["self_membership"], "left");
     assert_eq!(retained["group"]["leave_requested_at_ms"], Value::Null);
 }
@@ -5232,62 +4569,46 @@ fn groups_invites_accept_and_decline_use_pending_invite_state() {
     let alice = create_account_with_real_relay(home.path(), relay_url);
     let bob = create_account_with_real_relay(home.path(), relay_url);
     let carol = create_account_with_real_relay(home.path(), relay_url);
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    run_json(home.path(), &["--account", &carol, "keys", "publish"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
+    let carol_cli = cli(home.path()).account(&carol);
+    carol_cli.run(&["keys", "publish"]);
 
-    let accept_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "accept-me", &bob],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let accept_group = alice_cli.run(&["groups", "create", "accept-me", &bob]);
     let accept_group_id = accept_group["group_id"].as_str().expect("accept group id");
     sync_until_joined(home.path(), relay_url, &bob, accept_group_id);
 
-    let bob_invites = run_json(home.path(), &["--account", &bob, "groups", "invites"]);
+    let bob_invites = bob_cli.run(&["groups", "invites"]);
     assert_eq!(bob_invites["invites"][0]["group_id"], accept_group_id);
     assert_eq!(bob_invites["invites"][0]["pending_confirmation"], true);
     assert_eq!(bob_invites["invites"][0]["welcomer_account_id"], alice);
 
-    let accepted = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "accept", accept_group_id],
-    );
+    let accepted = bob_cli.run(&["groups", "accept", accept_group_id]);
     assert_eq!(accepted["accepted"], true);
     assert_eq!(accepted["group"]["group_id"], accept_group_id);
     assert_eq!(accepted["group"]["pending_confirmation"], false);
     assert_eq!(accepted["group"]["archived"], false);
-    let bob_invites = run_json(home.path(), &["--account", &bob, "groups", "invites"]);
+    let bob_invites = bob_cli.run(&["groups", "invites"]);
     assert_eq!(bob_invites["invites"], serde_json::json!([]));
 
-    let decline_group = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "create",
-            "decline-me",
-            &carol,
-        ],
-    );
+    let decline_group = alice_cli.run(&["groups", "create", "decline-me", &carol]);
     let decline_group_id = decline_group["group_id"]
         .as_str()
         .expect("decline group id");
     sync_until_joined(home.path(), relay_url, &carol, decline_group_id);
 
-    let carol_invites = run_json(home.path(), &["--account", &carol, "groups", "invites"]);
+    let carol_invites = carol_cli.run(&["groups", "invites"]);
     assert_eq!(carol_invites["invites"][0]["group_id"], decline_group_id);
     assert_eq!(carol_invites["invites"][0]["pending_confirmation"], true);
 
-    let declined = run_json(
-        home.path(),
-        &["--account", &carol, "groups", "decline", decline_group_id],
-    );
+    let declined = carol_cli.run(&["groups", "decline", decline_group_id]);
     assert_eq!(declined["declined"], true);
     assert_eq!(declined["published"], 1);
     assert_eq!(declined["group"]["group_id"], decline_group_id);
     assert_eq!(declined["group"]["pending_confirmation"], false);
     assert_eq!(declined["group"]["archived"], true);
-    let carol_visible = run_json(home.path(), &["--account", &carol, "groups", "list"]);
+    let carol_visible = carol_cli.run(&["groups", "list"]);
     assert!(
         !carol_visible["groups"]
             .as_array()
@@ -5302,34 +4623,11 @@ fn chats_subscribe_streams_initial_chat_rows_from_daemon() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            // Instant convergence settlement (dev/test) so the daemon surfaces
-            // synced state without waiting on the pinned quiescence window.
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
     let subscription =
         spawn_json_subscription(home.path(), &["--account", &bob, "chats", "subscribe"]);
@@ -5348,17 +4646,9 @@ fn chats_subscribe_streams_initial_chat_rows_from_daemon() {
     assert!(initial_chat.get("last_read_message_id_hex").is_some());
     assert!(initial_chat.get("last_read_timeline_at").is_some());
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "rename",
-            group_id,
-            "general-renamed",
-        ],
-    );
+    cli(home.path())
+        .account(&alice)
+        .run(&["groups", "rename", group_id, "general-renamed"]);
     let updated = subscription.wait_for(Duration::from_secs(20), |line| {
         line["result"]["trigger"] == "ChatUpdated"
             && line["result"]["type"] == "chat"
@@ -5370,10 +4660,9 @@ fn chats_subscribe_streams_initial_chat_rows_from_daemon() {
     // The archived feed carries the same additive projection keys. Archive the
     // chat and open `chats subscribe-archived` against the same running daemon:
     // its initial snapshot row must expose the projection keys too.
-    run_json(
-        home.path(),
-        &["--account", &bob, "chats", "archive", group_id],
-    );
+    cli(home.path())
+        .account(&bob)
+        .run(&["chats", "archive", group_id]);
     let archived_subscription = spawn_json_subscription(
         home.path(),
         &["--account", &bob, "chats", "subscribe-archived"],
@@ -5401,38 +4690,14 @@ fn notifications_subscribe_streams_runtime_notifications_from_daemon() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "notify", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "notify");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
-    run_json(
-        home.path(),
-        &["--account", &bob, "groups", "accept", group_id],
-    );
+    cli(home.path())
+        .account(&bob)
+        .run(&["groups", "accept", group_id]);
 
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            // Instant convergence settlement (dev/test) so the daemon surfaces
-            // synced state without waiting on the pinned quiescence window.
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
     let subscription = spawn_json_subscription(home.path(), &["notifications", "subscribe"]);
     let ready = subscription.wait_for(Duration::from_secs(20), |line| {
@@ -5441,17 +4706,9 @@ fn notifications_subscribe_streams_runtime_notifications_from_daemon() {
     });
     assert_eq!(ready["result"]["type"], "notification_subscription_ready");
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "hello notification",
-        ],
-    );
+    cli(home.path())
+        .account(&alice)
+        .run(&["messages", "send", group_id, "hello notification"]);
     let notification = subscription.wait_for(Duration::from_secs(20), |line| {
         line["result"]["trigger"] == "Notification"
             && line["result"]["type"] == "notification"
@@ -5477,42 +4734,18 @@ fn chats_mute_suppresses_and_unmute_restores_notifications() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "muted", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "muted");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
-    run_json(
-        home.path(),
-        &["--account", &bob, "groups", "accept", group_id],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["groups", "accept", group_id]);
 
-    let muted = run_json(
-        home.path(),
-        &["--account", &bob, "chats", "mute", group_id, "1h"],
-    );
+    let muted = bob_cli.run(&["chats", "mute", group_id, "1h"]);
     assert_eq!(muted["group_id"], group_id);
     assert_eq!(muted["muted"], true);
     assert!(muted["muted_until_ms"].as_i64().is_some());
 
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
     let subscription = spawn_json_subscription(home.path(), &["notifications", "subscribe"]);
     subscription.wait_for(Duration::from_secs(20), |line| {
@@ -5520,17 +4753,8 @@ fn chats_mute_suppresses_and_unmute_restores_notifications() {
             && line["result"]["type"] == "notification_subscription_ready"
     });
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "quiet while muted",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    alice_cli.run(&["messages", "send", group_id, "quiet while muted"]);
     // Await Bob's live projection without a separate sync consuming the message.
     wait_until_projected_message(
         home.path(),
@@ -5546,24 +4770,11 @@ fn chats_mute_suppresses_and_unmute_restores_notifications() {
             && line["result"]["notification"]["preview_text"] == "quiet while muted"
     });
 
-    let unmuted = run_json(
-        home.path(),
-        &["--account", &bob, "chats", "unmute", group_id],
-    );
+    let unmuted = bob_cli.run(&["chats", "unmute", group_id]);
     assert_eq!(unmuted["group_id"], group_id);
     assert_eq!(unmuted["muted"], false);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "loud after unmute",
-        ],
-    );
+    alice_cli.run(&["messages", "send", group_id, "loud after unmute"]);
     let notification = subscription.wait_for(Duration::from_secs(20), |line| {
         line["result"]["trigger"] == "Notification"
             && line["result"]["type"] == "notification"
@@ -5584,33 +4795,10 @@ fn groups_subscribe_state_streams_initial_group_state_from_daemon() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "general", &bob],
-    );
+    let (alice, _bob, created_group) = create_group_with_bob(home.path(), "groups", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
 
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            // Instant convergence settlement (dev/test) so the daemon surfaces
-            // synced state without waiting on the pinned quiescence window.
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
     let subscription = spawn_json_subscription(
         home.path(),
@@ -5625,17 +4813,9 @@ fn groups_subscribe_state_streams_initial_group_state_from_daemon() {
     assert_eq!(initial["result"]["mls"]["group_id"], group_id);
     assert_eq!(initial["result"]["mls"]["member_count"], 2);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "rename",
-            group_id,
-            "general-renamed",
-        ],
-    );
+    cli(home.path())
+        .account(&alice)
+        .run(&["groups", "rename", group_id, "general-renamed"]);
     let updated = subscription.wait_for(Duration::from_secs(20), |line| {
         line["result"]["trigger"] == "GroupStateUpdated"
             && line["result"]["type"] == "group_state"
@@ -5654,21 +4834,15 @@ fn groups_subscribe_state_streams_initial_group_state_from_daemon() {
 fn chats_list_projects_unread_and_last_message() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
     // A freshly joined chat with no messages still carries the additive
     // projection keys, as empty defaults (never absent), alongside the existing
     // group-record keys.
-    let bob_chats = run_json(home.path(), &["--account", &bob, "chats", "list"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    let bob_chats = bob_cli.run(&["chats", "list"]);
     let bob_row = &bob_chats["chats"][0];
     assert_eq!(bob_row["group_id"], group_id);
     assert_eq!(bob_row["profile"]["name"], "general");
@@ -5681,69 +4855,27 @@ fn chats_list_projects_unread_and_last_message() {
 
     // Alice sends first: a local send advances the sender's own read marker, so
     // this establishes Alice's read state. Bob receives it.
-    let seed = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "seed",
-            "from",
-            "alice",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let seed = alice_cli.run(&[
+        "message", "send", "--group", group_id, "seed", "from", "alice",
+    ]);
     sync_until_message(home.path(), test_relay_url(), &bob, "seed from alice");
     let seed_id = seed["message_ids"][0].as_str().expect("seed message id");
-    let seed_read = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let seed_read = alice_cli.run(&["chats", "list"]);
     assert_eq!(seed_read["chats"][0]["last_read_message_id_hex"], seed_id);
 
     // Accepted history sorts by source epoch before timestamp/id. A real
     // profile commit puts Bob's reply after Alice's read marker regardless of
     // whether these fast CLI processes publish within the same second.
-    let before = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "show", group_id],
-    );
-    let seed_epoch = before["mls"]["epoch"].as_u64().expect("seed epoch");
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "rename",
-            group_id,
-            "general-updated",
-        ],
-    );
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    let advanced = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "show", group_id],
-    );
-    assert_eq!(advanced["mls"]["epoch"], seed_epoch + 1);
+    advance_peer_epoch(alice_cli, bob_cli, group_id, "general-updated");
 
     // Bob replies in the new epoch; Alice now has an unread message from Bob.
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "reply",
-            "from",
-            "bob",
-        ],
-    );
+    bob_cli.run(&[
+        "message", "send", "--group", group_id, "reply", "from", "bob",
+    ]);
     sync_until_message(home.path(), test_relay_url(), &alice, "reply from bob");
 
-    let alice_chats = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let alice_chats = alice_cli.run(&["chats", "list"]);
     let alice_row = &alice_chats["chats"][0];
     assert_eq!(alice_row["group_id"], group_id);
     assert!(
@@ -5775,7 +4907,7 @@ fn chats_list_projects_unread_and_last_message() {
 
     // The CLI exposes no read-marker command today, so unread does not clear on
     // re-list: the projection is durable, not a per-invocation tally.
-    let alice_again = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let alice_again = alice_cli.run(&["chats", "list"]);
     assert!(
         alice_again["chats"][0]["unread_count"]
             .as_u64()
@@ -5788,75 +4920,27 @@ fn chats_list_projects_unread_and_last_message() {
 fn chats_mark_read_clears_unread_and_persists() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice sends first (establishing her own read marker), then Bob replies so
     // Alice accrues one unread message from Bob.
-    let seed = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "seed",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let seed = alice_cli.run(&["message", "send", "--group", group_id, "seed"]);
     sync_until_message(home.path(), test_relay_url(), &bob, "seed");
     let seed_id = seed["message_ids"][0].as_str().expect("seed message id");
-    let seed_read = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let seed_read = alice_cli.run(&["chats", "list"]);
     assert_eq!(seed_read["chats"][0]["last_read_message_id_hex"], seed_id);
 
     // The unread prerequisite needs a reply after the seed's canonical key.
     // Observe a real epoch advance instead of relying on process wall clocks.
-    let before_commit = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "show", group_id],
-    );
-    let seed_epoch = before_commit["mls"]["epoch"].as_u64().expect("seed epoch");
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "rename",
-            group_id,
-            "general-mark-read",
-        ],
-    );
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    let advanced = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "show", group_id],
-    );
-    assert_eq!(advanced["mls"]["epoch"], seed_epoch + 1);
-    let ping = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "ping",
-        ],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    advance_peer_epoch(alice_cli, bob_cli, group_id, "general-mark-read");
+    let ping = bob_cli.run(&["message", "send", "--group", group_id, "ping"]);
     sync_until_message(home.path(), test_relay_url(), &alice, "ping");
 
-    let before = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let before = alice_cli.run(&["chats", "list"]);
     assert!(
         before["chats"][0]["unread_count"]
             .as_u64()
@@ -5875,10 +4959,7 @@ fn chats_mark_read_clears_unread_and_persists() {
 
     // `chats mark-read <group>` with no explicit id marks the newest timeline
     // message read (chat-open semantics), clearing the unread count.
-    let marked = run_json(
-        home.path(),
-        &["--account", &alice, "chats", "mark-read", group_id],
-    );
+    let marked = alice_cli.run(&["chats", "mark-read", group_id]);
     assert_eq!(marked["group_id"], group_id);
     assert_eq!(marked["account_id"], alice);
     assert!(marked["npub"].is_string(), "npub present: {marked}");
@@ -5892,7 +4973,7 @@ fn chats_mark_read_clears_unread_and_persists() {
     );
 
     // Durable: a fresh `chats list` agrees the chat is now read.
-    let after = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let after = alice_cli.run(&["chats", "list"]);
     let after_row = &after["chats"][0];
     assert_eq!(after_row["group_id"], group_id);
     assert_eq!(after_row["unread_count"], 0);
@@ -5904,100 +4985,49 @@ fn chats_mark_read_clears_unread_and_persists() {
 fn chats_mark_read_at_older_message_leaves_newer_unread() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice seeds (establishing her own marker), then Bob sends two messages
     // Alice syncs one at a time so she can capture each id from the projection's
     // last-message preview.
-    let seed = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "seed",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let seed = alice_cli.run(&["message", "send", "--group", group_id, "seed"]);
     sync_until_message(home.path(), test_relay_url(), &bob, "seed");
     let seed_id = seed["message_ids"][0].as_str().expect("seed message id");
-    let seed_read = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let seed_read = alice_cli.run(&["chats", "list"]);
     assert_eq!(seed_read["chats"][0]["last_read_message_id_hex"], seed_id);
     // Separate accepted source epochs establish the two unread positions.
     // A profile commit does not mark a chat message read.
-    let advance_peer_epoch = |name: &str| {
-        let before = run_json(
-            home.path(),
-            &["--account", &bob, "groups", "show", group_id],
-        );
-        let epoch = before["mls"]["epoch"].as_u64().expect("epoch");
-        run_json(
-            home.path(),
-            &["--account", &alice, "groups", "rename", group_id, name],
-        );
-        run_json(home.path(), &["--account", &bob, "sync"]);
-        let after = run_json(
-            home.path(),
-            &["--account", &bob, "groups", "show", group_id],
-        );
-        assert_eq!(after["mls"]["epoch"], epoch + 1);
-    };
-    advance_peer_epoch("general-older");
+    let bob_cli = cli(home.path()).account(&bob);
+    advance_peer_epoch(alice_cli, bob_cli, group_id, "general-older");
 
-    let older = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "older",
-        ],
-    );
+    let older = cli(home.path())
+        .account(&bob)
+        .run(&["message", "send", "--group", group_id, "older"]);
     sync_until_message(home.path(), test_relay_url(), &alice, "older");
     let older_id = older["message_ids"][0]
         .as_str()
         .expect("older message id")
         .to_owned();
-    let after_older = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let after_older = alice_cli.run(&["chats", "list"]);
     assert_eq!(
         after_older["chats"][0]["last_message"]["message_id_hex"],
         older_id
     );
     assert_eq!(after_older["chats"][0]["unread_count"], 1);
-    advance_peer_epoch("general-newer");
+    advance_peer_epoch(alice_cli, bob_cli, group_id, "general-newer");
 
-    let newer = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "newer",
-        ],
-    );
+    let newer = cli(home.path())
+        .account(&bob)
+        .run(&["message", "send", "--group", group_id, "newer"]);
     sync_until_message(home.path(), test_relay_url(), &alice, "newer");
     let newer_id = newer["message_ids"][0]
         .as_str()
         .expect("newer message id")
         .to_owned();
-    let before_partial = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let before_partial = alice_cli.run(&["chats", "list"]);
     assert_eq!(
         before_partial["chats"][0]["last_message"]["message_id_hex"],
         newer_id
@@ -6011,50 +5041,20 @@ fn chats_mark_read_at_older_message_leaves_newer_unread() {
 
     // Marking read at the older message advances the forward-only marker only up
     // to it: the newer message stays unread.
-    let partial = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "chats",
-            "mark-read",
-            group_id,
-            &older_id,
-        ],
-    );
+    let partial = alice_cli.run(&["chats", "mark-read", group_id, &older_id]);
     assert_eq!(partial["unread_count"], 1);
     assert_eq!(partial["has_unread"], true);
     assert_eq!(partial["last_read_message_id_hex"], older_id);
 
     // Marking the newest read clears the rest.
-    let cleared = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "chats",
-            "mark-read",
-            group_id,
-            &newer_id,
-        ],
-    );
+    let cleared = alice_cli.run(&["chats", "mark-read", group_id, &newer_id]);
     assert_eq!(cleared["unread_count"], 0);
     assert_eq!(cleared["has_unread"], false);
     assert_eq!(cleared["last_read_message_id_hex"], newer_id);
 
     // Re-marking the older message never moves the marker backward (monotonic):
     // the chat stays fully read and the marker stays at the newest message.
-    let monotonic = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "chats",
-            "mark-read",
-            group_id,
-            &older_id,
-        ],
-    );
+    let monotonic = alice_cli.run(&["chats", "mark-read", group_id, &older_id]);
     assert_eq!(monotonic["unread_count"], 0);
     assert_eq!(monotonic["last_read_message_id_hex"], newer_id);
 }
@@ -6063,23 +5063,15 @@ fn chats_mark_read_at_older_message_leaves_newer_unread() {
 fn chats_mark_read_empty_chat_is_noop_success() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (_alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
     // A chat with no messages has nothing to mark; mark-read succeeds as a no-op
     // and reports the empty projection rather than erroring.
-    let marked = run_json(
-        home.path(),
-        &["--account", &bob, "chats", "mark-read", group_id],
-    );
+    let marked = cli(home.path())
+        .account(&bob)
+        .run(&["chats", "mark-read", group_id]);
     assert_eq!(marked["group_id"], group_id);
     assert_eq!(marked["account_id"], bob);
     assert_eq!(marked["unread_count"], 0);
@@ -6093,64 +5085,25 @@ fn chats_mark_read_empty_chat_is_noop_success() {
 fn chats_mark_read_unknown_message_id_is_silent_noop() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
     // Alice seeds (establishing her own read marker at "seed"); Bob syncs it and
     // reacts to it, producing a real kind-7 (reaction) event id — a valid event
     // that is not a kind-9 chat message.
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "seed",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    alice_cli.run(&["message", "send", "--group", group_id, "seed"]);
     sync_until_message(home.path(), test_relay_url(), &bob, "seed");
-    let seed_id = run_json(home.path(), &["--account", &bob, "chats", "list"])["chats"][0]
-        ["last_message"]["message_id_hex"]
+    let bob_cli = cli(home.path()).account(&bob);
+    let seed_id = bob_cli.run(&["chats", "list"])["chats"][0]["last_message"]["message_id_hex"]
         .as_str()
         .expect("seed message id")
         .to_owned();
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "react",
-            group_id,
-            &seed_id,
-            "+",
-        ],
-    );
+    bob_cli.run(&["messages", "react", group_id, &seed_id, "+"]);
 
     // Bob then sends a chat message so Alice accrues a genuine unread.
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "ping",
-        ],
-    );
+    bob_cli.run(&["message", "send", "--group", group_id, "ping"]);
     sync_until_message(home.path(), test_relay_url(), &alice, "ping");
     let reaction_sync =
         sync_until_message_with_kind(home.path(), test_relay_url(), &alice, 7, &seed_id);
@@ -6161,7 +5114,7 @@ fn chats_mark_read_unknown_message_id_is_silent_noop() {
             .to_owned();
 
     // Baseline: Alice has an unread and her marker sits at her own seed.
-    let before = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let before = alice_cli.run(&["chats", "list"]);
     let before_row = &before["chats"][0];
     let before_unread = before_row["unread_count"]
         .as_u64()
@@ -6179,10 +5132,7 @@ fn chats_mark_read_unknown_message_id_is_silent_noop() {
     // wrong kind (a kind-7 reaction).
     let bogus = "f".repeat(64);
     for unknown in [bogus.as_str(), reaction_id.as_str()] {
-        let marked = run_json(
-            home.path(),
-            &["--account", &alice, "chats", "mark-read", group_id, unknown],
-        );
+        let marked = alice_cli.run(&["chats", "mark-read", group_id, unknown]);
         assert_eq!(
             marked["unread_count"].as_u64(),
             Some(before_unread),
@@ -6193,7 +5143,7 @@ fn chats_mark_read_unknown_message_id_is_silent_noop() {
     }
 
     // Durable: a fresh list agrees the unread state never moved.
-    let after = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let after = alice_cli.run(&["chats", "list"]);
     assert_eq!(
         after["chats"][0]["unread_count"].as_u64(),
         Some(before_unread)
@@ -6205,27 +5155,18 @@ fn chats_mark_read_unknown_message_id_is_silent_noop() {
 fn chats_list_archived_rows_carry_projection_keys() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (_alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    let archived = run_json(
-        home.path(),
-        &["--account", &bob, "chats", "archive", group_id],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    let archived = bob_cli.run(&["chats", "archive", group_id]);
     assert_eq!(archived["group"]["archived"], true);
 
     // `chats list-archived` goes through the same batched projection read as
     // `chats list`, so its rows carry the same five additive projection keys
     // (empty defaults for a chat with no messages or reads).
-    let listed = run_json(home.path(), &["--account", &bob, "chats", "list-archived"]);
+    let listed = bob_cli.run(&["chats", "list-archived"]);
     let row = &listed["chats"][0];
     assert_eq!(row["group_id"], group_id);
     assert_eq!(row["archived"], true);
@@ -6241,33 +5182,12 @@ fn daemon_executes_cli_commands_over_socket() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
+        local_daemon(wnd, home.path(), test_relay_url())
             // The forwarded media upload below targets a loopback Blossom server.
             .env("WN_ALLOW_LOOPBACK_BLOB_ENDPOINTS", "1")
     });
 
-    let output = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
-        .args(["account", "create"])
-        .output()
-        .expect("wn should start");
-    assert!(
-        output.status.success(),
-        "wn failed\n{}",
-        command_output_summary(&output)
-    );
+    let output = successful_output(wn_socket(&socket).args(["account", "create"]));
     let value: Value = serde_json::from_slice(&output.stdout).expect("stdout should be JSON");
     assert_eq!(value["result"]["local_signing"], true);
     assert!(
@@ -6287,10 +5207,7 @@ fn daemon_executes_cli_commands_over_socket() {
         (["groups", "quarantined"], "quarantined"),
         (["groups", "pending-welcomes"], "pending_welcome_deliveries"),
     ] {
-        let output = cli_binary(env!("CARGO_BIN_EXE_wn"))
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--json")
+        let output = wn_socket(&socket)
             .args(["--account", &account_id])
             .args(args)
             .output()
@@ -6311,10 +5228,7 @@ fn daemon_executes_cli_commands_over_socket() {
     // mean the caller's files: run the client from an unrelated directory
     // holding `note.txt` and upload through the daemon.
     let blossom = TestBlossom::new();
-    let created = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
+    let created = wn_socket(&socket)
         .args([
             "--account",
             &account_id,
@@ -6385,11 +5299,10 @@ fn daemon_uses_discovery_relays_independently_from_operational_relays() {
     let operational_relay = TestRelay::new();
     let bob_home = tempfile::tempdir().expect("bob tempdir");
     let bob = create_account_with_real_relay(bob_home.path(), discovery_relay.url());
-    run_json_with_relay(
-        bob_home.path(),
-        discovery_relay.url(),
-        &["--account", &bob, "keys", "rotate"],
-    );
+    cli(bob_home.path())
+        .relay(discovery_relay.url())
+        .account(&bob)
+        .run(&["keys", "rotate"]);
 
     let alice_home = tempfile::tempdir().expect("alice tempdir");
     let alice = create_account_with_real_relay(alice_home.path(), discovery_relay.url());
@@ -6438,19 +5351,7 @@ fn daemon_uses_discovery_relays_independently_from_operational_relays() {
 fn daemon_socket_path_is_private() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-    });
+    let daemon = DaemonGuard::start_local(home.path(), &socket, test_relay_url());
 
     let socket_mode = socket
         .metadata()
@@ -6487,24 +5388,9 @@ fn daemon_socket_path_is_private() {
 fn daemon_refuses_reset_over_socket() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-    });
+    let daemon = DaemonGuard::start_local(home.path(), &socket, test_relay_url());
 
-    let output = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
+    let output = wn_socket(&socket)
         .args(["reset", "--confirm"])
         .output()
         .expect("wn reset should start");
@@ -6526,19 +5412,7 @@ fn daemon_running_does_not_auto_forward_logout() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let account = create_local_account_id(home.path());
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            // Daemon tests drive an in-process test relay at loopback; production
-            // rejects non-public relay hosts unless this dev gate is set.
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-    });
+    let daemon = DaemonGuard::start_local(home.path(), &socket, test_relay_url());
 
     let mut logout_command = wn_without_relay(home.path());
     logout_command.env_remove("WN_SOCKET");
@@ -6674,45 +5548,9 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
     let socket = home.path().join("dev").join("wnd.sock");
 
     let _daemon = DaemonGuard::detached(&socket);
-    let start = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--home")
-        .arg(home.path())
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--secret-store")
-        .arg("file")
-        // Daemon tests drive an in-process test relay at loopback; production
-        // rejects non-public relay hosts unless this dev gate is set.
-        .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-        .arg("--json")
-        .args([
-            "daemon",
-            "start",
-            "--discovery-relays",
-            test_relay_url(),
-            "--default-account-relays",
-            test_relay_url(),
-        ])
-        .output()
-        .expect("wn daemon start should run");
-    assert!(
-        start.status.success(),
-        "daemon start failed\n{}",
-        command_output_summary(&start)
-    );
+    successful_output(&mut daemon_start_command(home.path(), &socket));
 
-    let status = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
-        .args(["daemon", "status"])
-        .output()
-        .expect("wn daemon status should run");
-    assert!(
-        status.status.success(),
-        "daemon status failed\n{}",
-        command_output_summary(&status)
-    );
+    let status = successful_output(wn_socket(&socket).args(["daemon", "status"]));
     let status_json: Value =
         serde_json::from_slice(&status.stdout).expect("status stdout should be JSON");
     assert_eq!(status_json["result"]["running"], true);
@@ -6722,18 +5560,7 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
     assert!(status_json["result"].get("last_sync").is_none());
     assert!(status_json["result"].get("last_runtime_activity").is_some());
 
-    let alice_created = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
-        .args(["create-identity"])
-        .output()
-        .expect("wn create-identity should run through daemon");
-    assert!(
-        alice_created.status.success(),
-        "daemon execute failed\n{}",
-        command_output_summary(&alice_created)
-    );
+    let alice_created = successful_output(wn_socket(&socket).args(["create-identity"]));
     let created_json: Value =
         serde_json::from_slice(&alice_created.stdout).expect("created stdout should be JSON");
     assert_eq!(created_json["result"]["local_signing"], true);
@@ -6742,18 +5569,7 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
         .as_str()
         .expect("alice account id");
 
-    let bob_created = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
-        .args(["create-identity"])
-        .output()
-        .expect("wn second create-identity should run through daemon");
-    assert!(
-        bob_created.status.success(),
-        "daemon second create failed\n{}",
-        command_output_summary(&bob_created)
-    );
+    let bob_created = successful_output(wn_socket(&socket).args(["create-identity"]));
     let bob_created_json: Value =
         serde_json::from_slice(&bob_created.stdout).expect("bob created stdout should be JSON");
     let bob = bob_created_json["result"]["account_id"]
@@ -6775,18 +5591,7 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
         command_output_summary(&group_created)
     );
 
-    let whoami = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
-        .args(["whoami"])
-        .output()
-        .expect("wn whoami should run through daemon");
-    assert!(
-        whoami.status.success(),
-        "daemon whoami failed\n{}",
-        command_output_summary(&whoami)
-    );
+    let whoami = successful_output(wn_socket(&socket).args(["whoami"]));
     let whoami_json: Value = serde_json::from_slice(&whoami.stdout).expect("whoami stdout JSON");
     assert_eq!(
         whoami_json["result"]["accounts"]
@@ -6796,25 +5601,16 @@ fn daemon_start_status_execute_and_stop_are_user_facing_commands() {
         2
     );
 
-    let stop = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--json")
-        .args(["daemon", "stop"])
-        .output()
-        .expect("wn daemon stop should run");
-    assert!(
-        stop.status.success(),
-        "daemon stop failed\n{}",
-        command_output_summary(&stop)
-    );
+    successful_output(wn_socket(&socket).args(["daemon", "stop"]));
     // `daemon stop` reports success only once the daemon has exited, so a
     // passing run leaves nothing for the guard to clean up.
     assert_eq!(wnd_pids_for_socket(&socket), Vec::<libc::pid_t>::new());
 }
 
 /// `wn --json daemon start` for `home` on `socket`, against the test relay.
-fn daemon_start_command(home: &std::path::Path, socket: &std::path::Path) -> Command {
+fn daemon_start_command(home: &Path, socket: &Path) -> Command {
+    // Daemon tests drive an in-process test relay at loopback; production
+    // rejects non-public relay hosts unless this dev gate is set.
     let mut command = cli_binary(env!("CARGO_BIN_EXE_wn"));
     command
         .arg("--home")
@@ -6989,42 +5785,11 @@ fn daemon_start_stops_the_daemon_it_spawned_at_the_cap() {
 fn daemon_runtime_subscriptions_update_local_accounts_without_manual_sync() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (_alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
 
     let daemon = DaemonGuard::detached(&socket);
-    let start = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--home")
-        .arg(home.path())
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--secret-store")
-        .arg("file")
-        // Daemon tests drive an in-process test relay at loopback; production
-        // rejects non-public relay hosts unless this dev gate is set.
-        .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-        .arg("--json")
-        .args([
-            "daemon",
-            "start",
-            "--discovery-relays",
-            test_relay_url(),
-            "--default-account-relays",
-            test_relay_url(),
-        ])
-        .output()
-        .expect("wn daemon start should run");
-    assert!(
-        start.status.success(),
-        "daemon start failed\n{}",
-        command_output_summary(&start)
-    );
+    successful_output(&mut daemon_start_command(home.path(), &socket));
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_group = false;
@@ -7069,26 +5834,15 @@ fn group_create_can_invite_a_member_by_fetched_pubkey() {
     let bob = create_account_with_relays(home.path(), relay, relay);
     let bob_account_id = bob["account_id"].as_str().expect("bob account id");
 
-    run_json(
-        home.path(),
-        &["--account", bob_account_id, "keys", "publish"],
-    );
-    run_json(
-        home.path(),
-        &["keys", "fetch", bob_account_id, "--bootstrap-relays", relay],
-    );
+    cli(home.path())
+        .account(bob_account_id)
+        .run(&["keys", "publish"]);
+    cli(home.path()).run(&["keys", "fetch", bob_account_id, "--bootstrap-relays", relay]);
 
-    let created_group = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "group",
-            "create",
-            "pubkey",
-            bob_account_id,
-        ],
-    );
+    let created_group =
+        cli(home.path())
+            .account(&alice)
+            .run(&["group", "create", "pubkey", bob_account_id]);
     let group_id = created_group["group_id"].as_str().expect("group id");
 
     let bob_join = sync_until_joined(home.path(), test_relay_url(), bob_account_id, group_id);
@@ -7104,22 +5858,14 @@ fn group_create_fetches_missing_key_package_for_pubkey_members() {
     let bob = create_account_with_relays(home.path(), relay, relay);
     let bob_account_id = bob["account_id"].as_str().expect("bob account id");
 
-    run_json(
-        home.path(),
-        &["--account", bob_account_id, "keys", "publish"],
-    );
+    cli(home.path())
+        .account(bob_account_id)
+        .run(&["keys", "publish"]);
 
-    let created_group = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "group",
-            "create",
-            "pubkey",
-            bob_account_id,
-        ],
-    );
+    let created_group =
+        cli(home.path())
+            .account(&alice)
+            .run(&["group", "create", "pubkey", bob_account_id]);
     let group_id = created_group["group_id"].as_str().expect("group id");
 
     let bob_join = sync_until_joined(home.path(), test_relay_url(), bob_account_id, group_id);
@@ -7134,11 +5880,8 @@ fn unavailable_create_is_noop() {
     let relay_url = relay.url();
 
     let bob = create_account_with_real_relay(bob_home.path(), relay_url);
-    let listed = run_json_with_relay(
-        bob_home.path(),
-        relay_url,
-        &["--account", &bob, "keys", "list"],
-    );
+    let bob_cli = cli(bob_home.path()).relay(relay_url).account(&bob);
+    let listed = bob_cli.run(&["keys", "list"]);
     // Both of Bob's KeyPackages: the classical and the post-quantum one.
     for key in listed["keys"]
         .as_array()
@@ -7147,20 +5890,13 @@ fn unavailable_create_is_noop() {
         let event_id = key["key_package_event_id"]
             .as_str()
             .expect("Bob's published KeyPackage event id");
-        let deleted = run_json_with_relay(
-            bob_home.path(),
-            relay_url,
-            &["--account", &bob, "keys", "delete", event_id],
-        );
+        let deleted = bob_cli.run(&["keys", "delete", event_id]);
         assert_eq!(deleted["deleted"], true);
     }
 
     let alice = create_account_with_real_relay(alice_home.path(), relay_url);
-    let result = run_json_with_relay(
-        alice_home.path(),
-        relay_url,
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let alice_cli = cli(alice_home.path()).relay(relay_url).account(&alice);
+    let result = alice_cli.run(&["group", "create", "general", &bob]);
 
     assert!(result["group_id"].is_null());
     assert_eq!(
@@ -7171,11 +5907,7 @@ fn unavailable_create_is_noop() {
             "selected_device_count": 0
         }])
     );
-    let chats = run_json_with_relay(
-        alice_home.path(),
-        relay_url,
-        &["--account", &alice, "chats", "list"],
-    );
+    let chats = alice_cli.run(&["chats", "list"]);
     assert_eq!(chats["chats"], serde_json::json!([]));
 }
 
@@ -7185,32 +5917,26 @@ fn group_create_fetches_rotated_remote_key_package_via_discovery_relays() {
     let bob_home = tempfile::tempdir().expect("bob tempdir");
     let relay = test_relay_url();
 
-    let bob_created = run_json_with_relay(bob_home.path(), relay, &["create-identity"]);
+    let bob_created = cli(bob_home.path()).relay(relay).run(&["create-identity"]);
     let bob = bob_created["account_id"].as_str().expect("bob account id");
-    run_json_with_relay(
-        bob_home.path(),
-        relay,
-        &["--account", bob, "keys", "rotate"],
-    );
+    let bob_cli = cli(bob_home.path()).relay(relay).account(bob);
+    bob_cli.run(&["keys", "rotate"]);
 
-    let alice_created = run_json_with_relay(alice_home.path(), relay, &["create-identity"]);
+    let alice_created = cli(alice_home.path())
+        .relay(relay)
+        .run(&["create-identity"]);
     let alice = alice_created["account_id"]
         .as_str()
         .expect("alice account id");
 
-    let created_group = run_json_with_relay(
-        alice_home.path(),
-        relay,
-        &["--account", alice, "groups", "create", "remote", bob],
-    );
+    let created_group = cli(alice_home.path())
+        .relay(relay)
+        .account(alice)
+        .run(&["groups", "create", "remote", bob]);
 
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(bob_home.path(), relay, bob, group_id);
-    let members = run_json_with_relay(
-        bob_home.path(),
-        relay,
-        &["--account", bob, "groups", "members", group_id],
-    );
+    let members = bob_cli.run(&["groups", "members", group_id]);
     assert_eq!(member_accounts(&members), sorted_accounts([alice, bob]));
 }
 
@@ -7218,51 +5944,33 @@ fn group_create_fetches_rotated_remote_key_package_via_discovery_relays() {
 fn group_archive_is_local_state_not_membership_state() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["sync"]);
 
-    let archived = run_json(
-        home.path(),
-        &["--account", &bob, "chats", "archive", group_id],
-    );
+    let archived = bob_cli.run(&["chats", "archive", group_id]);
     assert_eq!(archived["group"]["archived"], true);
 
-    let visible = run_json(home.path(), &["--account", &bob, "chats", "list"]);
+    let visible = bob_cli.run(&["chats", "list"]);
     assert_eq!(visible["chats"], serde_json::json!([]));
 
-    let included = run_json(
-        home.path(),
-        &["--account", &bob, "chats", "list", "--include-archived"],
-    );
+    let included = bob_cli.run(&["chats", "list", "--include-archived"]);
     assert_eq!(included["chats"][0]["group_id"], group_id);
     assert_eq!(included["chats"][0]["archived"], true);
 
-    let bob_members = run_json(
-        home.path(),
-        &["--account", &bob, "group", "members", group_id],
-    );
+    let bob_members = bob_cli.run(&["group", "members", group_id]);
     assert_eq!(
         member_accounts(&bob_members),
         sorted_accounts([&alice, &bob])
     );
 
-    let alice_chats = run_json(home.path(), &["--account", &alice, "chats", "list"]);
+    let alice_chats = cli(home.path()).account(&alice).run(&["chats", "list"]);
     assert_eq!(alice_chats["chats"][0]["archived"], false);
 
-    let unarchived = run_json(
-        home.path(),
-        &["--account", &bob, "chats", "unarchive", group_id],
-    );
+    let unarchived = bob_cli.run(&["chats", "unarchive", group_id]);
     assert_eq!(unarchived["group"]["archived"], false);
-    let visible = run_json(home.path(), &["--account", &bob, "chats", "list"]);
+    let visible = bob_cli.run(&["chats", "list"]);
     assert_eq!(visible["chats"][0]["group_id"], group_id);
 }
 
@@ -7271,31 +5979,22 @@ fn local_group_message_workflow_runs_through_the_dm_contract() {
     let home = tempfile::tempdir().expect("tempdir");
 
     let alice = create_account(home.path());
-    let alice_profile = run_json(home.path(), &["--account", &alice, "profile", "show"]);
+    let alice_cli = cli(home.path()).account(&alice);
+    let alice_profile = alice_cli.run(&["profile", "show"]);
     let alice_display_name = alice_profile["profile"]["display_name"]
         .as_str()
         .expect("alice display name")
         .to_owned();
     let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
     let unpublished_home = tempfile::tempdir().expect("unpublished peer tempdir");
     let unavailable = marmot_account::AccountHome::open(unpublished_home.path())
         .create_account("unpublished")
         .unwrap()
         .account_id_hex;
 
-    let created_group = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "group",
-            "create",
-            "general",
-            &bob,
-            &unavailable,
-        ],
-    );
+    let created_group = alice_cli.run(&["group", "create", "general", &bob, &unavailable]);
     let group_id = created_group["group_id"].as_str().expect("group id");
     assert_eq!(
         created_group["member_outcomes"],
@@ -7312,19 +6011,7 @@ fn local_group_message_workflow_runs_through_the_dm_contract() {
     let bob_join = sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
     assert_eq!(bob_join["joined_groups"][0], group_id);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "hello",
-            "bob",
-        ],
-    );
+    alice_cli.run(&["message", "send", "--group", group_id, "hello", "bob"]);
 
     let bob_sync = sync_until_message(home.path(), test_relay_url(), &bob, "hello bob");
     assert_eq!(bob_sync["messages"][0]["from"], alice);
@@ -7335,7 +6022,7 @@ fn local_group_message_workflow_runs_through_the_dm_contract() {
     assert_eq!(bob_sync["messages"][0]["group_id"], group_id);
     assert_eq!(bob_sync["messages"][0]["plaintext"], "hello bob");
 
-    let bob_messages = run_json(home.path(), &["--account", &bob, "message", "list"]);
+    let bob_messages = bob_cli.run(&["message", "list"]);
     assert_eq!(bob_messages["messages"][0]["from"], alice);
     assert_eq!(
         bob_messages["messages"][0]["from_display_name"],
@@ -7349,14 +6036,7 @@ fn local_group_message_workflow_runs_through_the_dm_contract() {
 fn cli_can_inspect_projected_groups_messages_and_status() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
     assert_eq!(created_group["profile"]["component_id"], 0x8001);
     assert_eq!(
@@ -7378,9 +6058,10 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
         created_group["admin_policy"]["admins"],
         serde_json::json!([alice])
     );
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["sync"]);
 
-    let chats = run_json(home.path(), &["--account", &bob, "chats", "list"]);
+    let chats = bob_cli.run(&["chats", "list"]);
     assert_eq!(chats["chats"][0]["group_id"], group_id);
     assert_eq!(chats["chats"][0]["profile"]["name"], "general");
     assert_eq!(
@@ -7388,14 +6069,11 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
         serde_json::json!([alice])
     );
 
-    let group = run_json(home.path(), &["--account", &bob, "chats", "show", group_id]);
+    let group = bob_cli.run(&["chats", "show", group_id]);
     assert_eq!(group["group"]["group_id"], group_id);
     assert_eq!(group["group"]["profile"]["name"], "general");
 
-    let group = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "show", group_id],
-    );
+    let group = bob_cli.run(&["groups", "show", group_id]);
     assert_eq!(group["group"]["group_id"], group_id);
     assert_eq!(group["group"]["profile"]["name"], "general");
     assert_eq!(
@@ -7405,20 +6083,10 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
     assert_eq!(group["mls"]["epoch"], 1);
     assert_eq!(group["mls"]["member_count"], 2);
 
-    let first_send = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "first",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let first_send = alice_cli.run(&["message", "send", "--group", group_id, "first"]);
     let first_message_id = first_send["message_ids"][0].as_str().expect("message id");
-    let alice_messages = run_json(home.path(), &["--account", &alice, "message", "list"]);
+    let alice_messages = alice_cli.run(&["message", "list"]);
     assert_eq!(alice_messages["messages"].as_array().unwrap().len(), 1);
     assert_eq!(alice_messages["messages"][0]["direction"], "sent");
     assert_eq!(
@@ -7428,9 +6096,8 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
     assert_eq!(alice_messages["messages"][0]["from"], alice);
     assert_eq!(alice_messages["messages"][0]["plaintext"], "first");
 
-    run_json(home.path(), &["--account", &alice, "sync"]);
-    let alice_messages_after_echo =
-        run_json(home.path(), &["--account", &alice, "message", "list"]);
+    alice_cli.run(&["sync"]);
+    let alice_messages_after_echo = alice_cli.run(&["message", "list"]);
     assert_eq!(
         alice_messages_after_echo["messages"]
             .as_array()
@@ -7440,34 +6107,11 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
         "author relay echoes should not duplicate a published outbound message"
     );
 
-    let second_send = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "second",
-        ],
-    );
+    let second_send = alice_cli.run(&["message", "send", "--group", group_id, "second"]);
     assert!(second_send["message_ids"][0].as_str().is_some());
     sync_until_message(home.path(), test_relay_url(), &bob, "second");
 
-    let messages = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "message",
-            "list",
-            "--group",
-            group_id,
-            "--limit",
-            "2",
-        ],
-    );
+    let messages = bob_cli.run(&["message", "list", "--group", group_id, "--limit", "2"]);
     assert_eq!(messages["messages"].as_array().unwrap().len(), 2);
     assert_message_plaintexts(&messages, &["first", "second"]);
     assert!(
@@ -7478,7 +6122,7 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
             .all(|message| message["direction"] == "received")
     );
 
-    let status = run_json(home.path(), &["account", "status", &bob]);
+    let status = cli(home.path()).run(&["account", "status", &bob]);
     assert_eq!(status["counts"]["groups"], 1);
     assert_eq!(status["counts"]["messages"], 2);
     assert_eq!(status["secret_store"]["backend"], "file");
@@ -7490,31 +6134,20 @@ fn cli_can_inspect_projected_groups_messages_and_status() {
 fn group_update_publishes_profile_component_changes() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "group", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["sync"]);
 
-    let updated = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "group",
-            "update",
-            group_id,
-            "--name",
-            "team room",
-            "--description",
-            "daily coordination",
-        ],
-    );
+    let updated = cli(home.path()).account(&alice).run(&[
+        "group",
+        "update",
+        group_id,
+        "--name",
+        "team room",
+        "--description",
+        "daily coordination",
+    ]);
     assert_eq!(updated["group"]["profile"]["name"], "team room");
     assert_eq!(
         updated["group"]["profile"]["description"],
@@ -7522,8 +6155,8 @@ fn group_update_publishes_profile_component_changes() {
     );
     assert_eq!(updated["published"], 1);
 
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    let bob_group = run_json(home.path(), &["--account", &bob, "chats", "show", group_id]);
+    bob_cli.run(&["sync"]);
+    let bob_group = bob_cli.run(&["chats", "show", group_id]);
     assert_eq!(bob_group["group"]["profile"]["name"], "team room");
     assert_eq!(
         bob_group["group"]["profile"]["description"],
@@ -7535,32 +6168,22 @@ fn group_update_publishes_profile_component_changes() {
 fn groups_set_avatar_url_round_trips_through_sync_and_show() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "general", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "general");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["sync"]);
 
     // Set the URL avatar on alice.
-    let set = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "set-avatar-url",
-            group_id,
-            "--url",
-            "https://cdn.example.com/a.png",
-            "--dim",
-            "512x512",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let set = alice_cli.run(&[
+        "groups",
+        "set-avatar-url",
+        group_id,
+        "--url",
+        "https://cdn.example.com/a.png",
+        "--dim",
+        "512x512",
+    ]);
     assert_eq!(set["group"]["avatar_url"]["present"], true);
     assert_eq!(
         set["group"]["avatar_url"]["url"],
@@ -7570,18 +6193,15 @@ fn groups_set_avatar_url_round_trips_through_sync_and_show() {
     assert_eq!(set["published"], 1);
 
     // alice's own show renders it (human + JSON).
-    let alice_show = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "show", group_id],
-    );
+    let alice_show = alice_cli.run(&["groups", "show", group_id]);
     assert_eq!(
         alice_show["group"]["avatar_url"]["url"],
         "https://cdn.example.com/a.png"
     );
 
     // bob syncs and sees the avatar in the projection.
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    let bob_group = run_json(home.path(), &["--account", &bob, "chats", "show", group_id]);
+    bob_cli.run(&["sync"]);
+    let bob_group = bob_cli.run(&["chats", "show", group_id]);
     assert_eq!(bob_group["group"]["avatar_url"]["present"], true);
     assert_eq!(
         bob_group["group"]["avatar_url"]["url"],
@@ -7589,70 +6209,39 @@ fn groups_set_avatar_url_round_trips_through_sync_and_show() {
     );
 
     // Updating to a new URL replaces the previous one.
-    let updated = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "set-avatar-url",
-            group_id,
-            "--url",
-            "https://cdn.example.com/b.png",
-        ],
-    );
+    let updated = alice_cli.run(&[
+        "groups",
+        "set-avatar-url",
+        group_id,
+        "--url",
+        "https://cdn.example.com/b.png",
+    ]);
     assert_eq!(
         updated["group"]["avatar_url"]["url"],
         "https://cdn.example.com/b.png"
     );
 
     // Clearing removes the avatar.
-    let cleared = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "set-avatar-url",
-            group_id,
-            "--clear",
-        ],
-    );
+    let cleared = alice_cli.run(&["groups", "set-avatar-url", group_id, "--clear"]);
     assert_eq!(cleared["group"]["avatar_url"]["present"], false);
 
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    let bob_cleared = run_json(home.path(), &["--account", &bob, "chats", "show", group_id]);
+    bob_cli.run(&["sync"]);
+    let bob_cleared = bob_cli.run(&["chats", "show", group_id]);
     assert_eq!(bob_cleared["group"]["avatar_url"]["present"], false);
 
     // A non-HTTPS URL surfaces the stable typed error code.
-    let err = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "set-avatar-url",
-            group_id,
-            "--url",
-            "http://cdn.example.com/a.png",
-        ],
-    );
+    let err = alice_cli.error(&[
+        "groups",
+        "set-avatar-url",
+        group_id,
+        "--url",
+        "http://cdn.example.com/a.png",
+    ]);
     assert_eq!(err["code"], "invalid_group_avatar_url");
 
     // An explicitly empty `--url ""` is rejected as a malformed URL rather than
     // silently clearing the avatar.
-    let empty_err = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "set-avatar-url",
-            group_id,
-            "--url",
-            "",
-        ],
-    );
+    let empty_err = alice_cli.error(&["groups", "set-avatar-url", group_id, "--url", ""]);
     assert_eq!(empty_err["code"], "invalid_group_avatar_url");
 
     for args in [
@@ -7667,7 +6256,7 @@ fn groups_set_avatar_url_round_trips_through_sync_and_show() {
             "512x512",
         ],
     ] {
-        let error = run_json_error(home.path(), &args);
+        let error = cli(home.path()).error(&args);
         assert_eq!(error["code"], "usage");
         assert!(error["message"].as_str().unwrap().contains("--url"));
     }
@@ -7680,34 +6269,20 @@ fn non_admin_group_mutations_return_admin_policy_errors() {
     let alice = create_account(home.path());
     let bob = create_account(home.path());
     let carol = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    run_json(home.path(), &["--account", &carol, "keys", "publish"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
+    cli(home.path()).account(&carol).run(&["keys", "publish"]);
 
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let created_group = cli(home.path())
+        .account(&alice)
+        .run(&["group", "create", "general", &bob]);
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    bob_cli.run(&["sync"]);
 
-    let invite_error = run_json_error(
-        home.path(),
-        &["--account", &bob, "group", "invite", group_id, &carol],
-    );
+    let invite_error = bob_cli.error(&["group", "invite", group_id, &carol]);
     assert_eq!(invite_error["code"], "not_group_admin");
 
-    let update_error = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "group",
-            "update",
-            group_id,
-            "--name",
-            "nope",
-        ],
-    );
+    let update_error = bob_cli.error(&["group", "update", group_id, "--name", "nope"]);
     assert_eq!(update_error["code"], "not_group_admin");
 }
 
@@ -7715,25 +6290,13 @@ fn non_admin_group_mutations_return_admin_policy_errors() {
 fn groups_promote_and_demote_update_admin_policy_authorization() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "admins", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "admins");
     let group_id = created_group["group_id"].as_str().expect("group id");
-    let initial_admins = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "admins", group_id],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let initial_admins = alice_cli.run(&["groups", "admins", group_id]);
     assert_eq!(admin_accounts(&initial_admins), sorted_accounts([&alice]));
 
-    let promoted = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "promote", group_id, &bob],
-    );
+    let promoted = alice_cli.run(&["groups", "promote", group_id, &bob]);
     assert_eq!(promoted["published"], 1);
     assert_eq!(
         promoted["group"]["admin_policy"]["admins"],
@@ -7748,45 +6311,24 @@ fn groups_promote_and_demote_update_admin_policy_authorization() {
         [&alice, &bob],
         "first-promotion",
     );
-    let bob_rename = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "rename", group_id, "bob-led"],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    let bob_rename = bob_cli.run(&["groups", "rename", group_id, "bob-led"]);
     assert_eq!(bob_rename["published"], 1);
     assert_eq!(bob_rename["group"]["profile"]["name"], "bob-led");
 
-    let self_demoted = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "self-demote", group_id],
-    );
+    let self_demoted = bob_cli.run(&["groups", "self-demote", group_id]);
     assert_eq!(self_demoted["published"], 1);
     assert_eq!(
         self_demoted["group"]["admin_policy"]["admins"],
         serde_json::json!(sorted_accounts([&alice]))
     );
-    let self_demoted_error = run_json_error(
-        home.path(),
-        &["--account", &bob, "groups", "rename", group_id, "nope"],
-    );
+    let self_demoted_error = bob_cli.error(&["groups", "rename", group_id, "nope"]);
     assert_eq!(self_demoted_error["code"], "not_group_admin");
 
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let demote_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "demotions", &bob],
-    );
+    bob_cli.run(&["keys", "publish"]);
+    let demote_group = alice_cli.run(&["groups", "create", "demotions", &bob]);
     let demote_group_id = demote_group["group_id"].as_str().expect("group id");
-    let second_promoted = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "promote",
-            demote_group_id,
-            &bob,
-        ],
-    );
+    let second_promoted = alice_cli.run(&["groups", "promote", demote_group_id, &bob]);
     sync_until_joined(home.path(), test_relay_url(), &bob, demote_group_id);
     let observed = std::panic::catch_unwind(|| {
         sync_until_admins(
@@ -7810,17 +6352,7 @@ fn groups_promote_and_demote_update_admin_policy_authorization() {
         std::panic::resume_unwind(failure);
     }
 
-    let demoted = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "demote",
-            demote_group_id,
-            &bob,
-        ],
-    );
+    let demoted = alice_cli.run(&["groups", "demote", demote_group_id, &bob]);
     assert_eq!(demoted["published"], 1);
     assert_eq!(
         demoted["group"]["admin_policy"]["admins"],
@@ -7834,17 +6366,7 @@ fn groups_promote_and_demote_update_admin_policy_authorization() {
         [&alice],
         "second-demotion",
     );
-    let demoted_error = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "groups",
-            "rename",
-            demote_group_id,
-            "nope",
-        ],
-    );
+    let demoted_error = bob_cli.error(&["groups", "rename", demote_group_id, "nope"]);
     assert_eq!(demoted_error["code"], "not_group_admin");
 }
 
@@ -7855,98 +6377,62 @@ fn group_members_invite_and_remove_flow_updates_projected_members() {
     let alice = create_account(home.path());
     let bob = create_account(home.path());
     let carol = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    run_json(home.path(), &["--account", &carol, "keys", "publish"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
+    let carol_cli = cli(home.path()).account(&carol);
+    carol_cli.run(&["keys", "publish"]);
 
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "general", &bob],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let created_group = alice_cli.run(&["group", "create", "general", &bob]);
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    bob_cli.run(&["sync"]);
 
-    let initial_members = run_json(
-        home.path(),
-        &["--account", &alice, "group", "members", group_id],
-    );
+    let initial_members = alice_cli.run(&["group", "members", group_id]);
     assert_eq!(
         member_accounts(&initial_members),
         sorted_accounts([&alice, &bob])
     );
 
-    let invite = run_json(
-        home.path(),
-        &["--account", &alice, "group", "invite", group_id, &carol],
-    );
+    let invite = alice_cli.run(&["group", "invite", group_id, &carol]);
     assert_eq!(invite["published"], 1);
     sync_until_member(home.path(), &bob, group_id, &carol);
     sync_until_joined(home.path(), test_relay_url(), &carol, group_id);
 
-    let invited_members = run_json(
-        home.path(),
-        &["--account", &alice, "group", "members", group_id],
-    );
+    let invited_members = alice_cli.run(&["group", "members", group_id]);
     assert_eq!(
         member_accounts(&invited_members),
         sorted_accounts([&alice, &bob, &carol])
     );
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "history",
-            "stays",
-        ],
-    );
+    alice_cli.run(&["message", "send", "--group", group_id, "history", "stays"]);
     sync_until_message(home.path(), test_relay_url(), &bob, "history stays");
     sync_until_message(home.path(), test_relay_url(), &carol, "history stays");
 
-    let remove = run_json(
-        home.path(),
-        &["--account", &alice, "group", "remove", group_id, &bob],
-    );
+    let remove = alice_cli.run(&["group", "remove", group_id, &bob]);
     assert_eq!(remove["published"], 1);
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    run_json(home.path(), &["--account", &carol, "sync"]);
+    bob_cli.run(&["sync"]);
+    carol_cli.run(&["sync"]);
 
-    let alice_members = run_json(
-        home.path(),
-        &["--account", &alice, "group", "members", group_id],
-    );
+    let alice_members = alice_cli.run(&["group", "members", group_id]);
     assert_eq!(
         member_accounts(&alice_members),
         sorted_accounts([&alice, &carol])
     );
 
-    let carol_members = run_json(
-        home.path(),
-        &["--account", &carol, "group", "members", group_id],
-    );
+    let carol_members = carol_cli.run(&["group", "members", group_id]);
     assert_eq!(
         member_accounts(&carol_members),
         sorted_accounts([&alice, &carol])
     );
 
-    let bob_group = run_json(home.path(), &["--account", &bob, "chats", "show", group_id]);
+    let bob_group = bob_cli.run(&["chats", "show", group_id]);
     assert_eq!(bob_group["group"]["profile"]["name"], "general");
-    let bob_members = run_json(
-        home.path(),
-        &["--account", &bob, "group", "members", group_id],
-    );
+    let bob_members = bob_cli.run(&["group", "members", group_id]);
     assert_eq!(
         member_accounts(&bob_members),
         sorted_accounts([&alice, &carol])
     );
-    let bob_history = run_json(
-        home.path(),
-        &["--account", &bob, "message", "list", "--group", group_id],
-    );
+    let bob_history = bob_cli.run(&["message", "list", "--group", group_id]);
     // bob retains chat history after removal. The list now also carries a
     // kind-1210 group system row for his removal, so assert by content rather
     // than position.
@@ -7968,108 +6454,53 @@ fn three_user_message_lifecycle_covers_invite_remove_and_later_delivery() {
     let alice = create_account(home.path());
     let bob = create_account(home.path());
     let carol = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    run_json(home.path(), &["--account", &carol, "keys", "publish"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
+    let carol_cli = cli(home.path()).account(&carol);
+    carol_cli.run(&["keys", "publish"]);
 
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", "three-way", &bob],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let created_group = alice_cli.run(&["group", "create", "three-way", &bob]);
     let group_id = created_group["group_id"].as_str().expect("group id");
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    bob_cli.run(&["sync"]);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "before",
-            "carol",
-        ],
-    );
+    alice_cli.run(&["message", "send", "--group", group_id, "before", "carol"]);
     let bob_sync = sync_until_message(home.path(), test_relay_url(), &bob, "before carol");
     assert_message_plaintexts(&bob_sync, &["before carol"]);
 
-    let invite = run_json(
-        home.path(),
-        &["--account", &alice, "group", "invite", group_id, &carol],
-    );
+    let invite = alice_cli.run(&["group", "invite", group_id, &carol]);
     assert_eq!(invite["published"], 1);
-    run_json(home.path(), &["--account", &bob, "sync"]);
+    bob_cli.run(&["sync"]);
     let carol_join = sync_until_joined(home.path(), test_relay_url(), &carol, group_id);
     assert_eq!(carol_join["joined_groups"][0], group_id);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &carol,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "carol",
-            "joined",
-        ],
-    );
+    carol_cli.run(&["message", "send", "--group", group_id, "carol", "joined"]);
     let alice_after_carol =
         sync_until_message(home.path(), test_relay_url(), &alice, "carol joined");
     assert_message_plaintexts(&alice_after_carol, &["carol joined"]);
     let bob_after_carol = sync_until_message(home.path(), test_relay_url(), &bob, "carol joined");
     assert_message_plaintexts(&bob_after_carol, &["carol joined"]);
 
-    let remove = run_json(
-        home.path(),
-        &["--account", &alice, "group", "remove", group_id, &bob],
-    );
+    let remove = alice_cli.run(&["group", "remove", group_id, &bob]);
     assert_eq!(remove["published"], 1);
-    run_json(home.path(), &["--account", &bob, "sync"]);
-    run_json(home.path(), &["--account", &carol, "sync"]);
+    bob_cli.run(&["sync"]);
+    carol_cli.run(&["sync"]);
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &carol,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "after",
-            "bob",
-            "removed",
-        ],
-    );
+    carol_cli.run(&[
+        "message", "send", "--group", group_id, "after", "bob", "removed",
+    ]);
     let alice_after_remove =
         sync_until_message(home.path(), test_relay_url(), &alice, "after bob removed");
     assert_message_plaintexts(&alice_after_remove, &["after bob removed"]);
-    let bob_after_remove = run_json(home.path(), &["--account", &bob, "sync"]);
+    let bob_after_remove = bob_cli.run(&["sync"]);
     assert_no_message_plaintext(&bob_after_remove, "after bob removed");
 
-    let bob_messages = run_json(
-        home.path(),
-        &["--account", &bob, "message", "list", "--group", group_id],
-    );
+    let bob_messages = bob_cli.run(&["message", "list", "--group", group_id]);
     assert_message_plaintexts(&bob_messages, &["before carol", "carol joined"]);
     assert_no_message_plaintext(&bob_messages, "after bob removed");
 
-    let bob_send_error = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            "removed",
-            "sender",
-        ],
-    );
+    let bob_send_error =
+        bob_cli.error(&["message", "send", "--group", group_id, "removed", "sender"]);
     // A copy whose canonical state records our own removal is terminal for
     // outbound work (#376 realization semantics). The app-layer send preflight
     // now refuses it before any optimistic projection, so the deterministic
@@ -8083,10 +6514,7 @@ fn three_user_message_lifecycle_covers_invite_remove_and_later_delivery() {
         "removed-copy send should explain the terminal state; got {message}"
     );
     // Refused before projection: the failed send left no optimistic row behind.
-    let bob_messages = run_json(
-        home.path(),
-        &["--account", &bob, "message", "list", "--group", group_id],
-    );
+    let bob_messages = bob_cli.run(&["message", "list", "--group", group_id]);
     assert_no_message_plaintext(&bob_messages, "removed sender");
 }
 
@@ -8111,44 +6539,38 @@ fn real_local_relays_deliver_cli_messages_over_sdk_path() {
         let home = tempfile::tempdir().expect("tempdir");
         let alice = create_account_with_real_relay(home.path(), relay);
         let bob = create_account_with_real_relay(home.path(), relay);
-        run_json_with_relay(home.path(), relay, &["--account", &bob, "keys", "publish"]);
+        cli(home.path())
+            .relay(relay)
+            .account(&bob)
+            .run(&["keys", "publish"]);
 
         let group_name = format!(
             "real-relay-{}",
             relay.rsplit(':').next().unwrap_or("unknown")
         );
-        let created_group = run_json_with_relay(
-            home.path(),
-            relay,
-            &["--account", &alice, "group", "create", &group_name, &bob],
-        );
+        let created_group = cli(home.path()).relay(relay).account(&alice).run(&[
+            "group",
+            "create",
+            &group_name,
+            &bob,
+        ]);
         let group_id = created_group["group_id"].as_str().expect("group id");
 
         let bob_join = sync_until_joined(home.path(), relay, &bob, group_id);
         assert_eq!(bob_join["joined_groups"][0], group_id);
 
         let body = format!("hello over {relay}");
-        run_json_with_relay(
-            home.path(),
-            relay,
-            &[
-                "--account",
-                &alice,
-                "message",
-                "send",
-                "--group",
-                group_id,
-                &body,
-            ],
-        );
+        cli(home.path())
+            .relay(relay)
+            .account(&alice)
+            .run(&["message", "send", "--group", group_id, &body]);
         let bob_sync = sync_until_message(home.path(), relay, &bob, &body);
         assert_message_plaintexts(&bob_sync, &[&body]);
 
-        let bob_messages = run_json_with_relay(
-            home.path(),
-            relay,
-            &["--account", &bob, "message", "list", "--group", group_id],
-        );
+        let bob_messages = cli(home.path())
+            .relay(relay)
+            .account(&bob)
+            .run(&["message", "list", "--group", group_id]);
         assert_message_plaintexts(&bob_messages, &[&body]);
     }
 }
@@ -8170,7 +6592,10 @@ fn daemon_real_relay_keeps_live_subscriptions_without_polling_knobs() {
 
     let alice = create_account_with_real_relay(home.path(), relay);
     let bob = create_account_with_real_relay(home.path(), relay);
-    run_json_with_relay(home.path(), relay, &["--account", &bob, "keys", "publish"]);
+    cli(home.path())
+        .relay(relay)
+        .account(&bob)
+        .run(&["keys", "publish"]);
 
     let daemon = DaemonGuard::detached(&socket);
     let start = wn_with_relay(home.path(), relay)
@@ -8188,29 +6613,14 @@ fn daemon_real_relay_keeps_live_subscriptions_without_polling_knobs() {
         "live-daemon-{}",
         relay.rsplit(':').next().unwrap_or("unknown")
     );
-    let created_group = run_json_with_relay(
-        home.path(),
-        relay,
-        &["--account", &alice, "group", "create", &group_name, &bob],
-    );
+    let alice_cli = cli(home.path()).relay(relay).account(&alice);
+    let created_group = alice_cli.run(&["group", "create", &group_name, &bob]);
     let group_id = created_group["group_id"].as_str().expect("group id");
 
     wait_until_chat_visible(home.path(), relay, &bob, group_id);
 
     let body = format!("daemon live hello over {relay}");
-    run_json_with_relay(
-        home.path(),
-        relay,
-        &[
-            "--account",
-            &alice,
-            "message",
-            "send",
-            "--group",
-            group_id,
-            &body,
-        ],
-    );
+    alice_cli.run(&["message", "send", "--group", group_id, &body]);
 
     let messages = wait_until_projected_message(home.path(), relay, &bob, group_id, &body);
     assert_message_plaintexts(&messages, &[&body]);
@@ -8278,30 +6688,21 @@ fn plain_human_output_sanitizes_untrusted_remote_text_without_mutating_json_or_s
 
     let alice = create_account(home.path());
     let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    run_json_with_relay(
-        home.path(),
-        test_relay_url(),
-        &[
-            "--account",
-            &alice,
-            "profile",
-            "update",
-            "--display-name",
-            HOSTILE_DISPLAY,
-        ],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
+    cli(home.path())
+        .relay(test_relay_url())
+        .account(&alice)
+        .run(&["profile", "update", "--display-name", HOSTILE_DISPLAY]);
 
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "group", "create", HOSTILE_NAME, &bob],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let created_group = alice_cli.run(&["group", "create", HOSTILE_NAME, &bob]);
     let group_id = created_group["group_id"].as_str().expect("group id");
     assert_eq!(created_group["name"], HOSTILE_NAME);
     assert_eq!(created_group["profile"]["name"], HOSTILE_NAME);
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    let invites_json = run_json(home.path(), &["--account", &bob, "groups", "invites"]);
+    let invites_json = bob_cli.run(&["groups", "invites"]);
     assert_eq!(invites_json["invites"][0]["profile"]["name"], HOSTILE_NAME);
     let invites_plain = run_plain(home.path(), &["--account", &bob, "groups", "invites"]);
     assert!(
@@ -8313,17 +6714,7 @@ fn plain_human_output_sanitizes_untrusted_remote_text_without_mutating_json_or_s
         "pending invite plain output must drop BiDi controls: {invites_plain:?}"
     );
 
-    run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            HOSTILE_TEXT,
-        ],
-    );
+    alice_cli.run(&["messages", "send", group_id, HOSTILE_TEXT]);
     sync_until_message(home.path(), test_relay_url(), &bob, HOSTILE_TEXT);
 
     let listed_plain = run_plain(
@@ -8395,58 +6786,23 @@ fn plain_human_output_sanitizes_untrusted_remote_text_without_mutating_json_or_s
     );
     assert!(!accounts_plain.contains('\u{1b}'));
     let whoami_plain = run_plain(home.path(), &["--account", &alice, "whoami"]);
-    let whoami_json = run_json(home.path(), &["--account", &alice, "whoami"]);
+    let whoami_json = alice_cli.run(&["whoami"]);
     assert!(
         !whoami_plain.contains('\u{1b}'),
         "whoami pretty dump must not emit raw ESC: {whoami_plain:?}"
     );
     assert_eq!(whoami_json["account_id"], alice);
 
-    let listed_json = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "list",
-            group_id,
-            "--limit",
-            "20",
-        ],
-    );
+    let listed_json = bob_cli.run(&["messages", "list", group_id, "--limit", "20"]);
     assert_message_plaintexts(&listed_json, &[HOSTILE_TEXT]);
-    let reread = run_json(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "list",
-            group_id,
-            "--limit",
-            "20",
-        ],
-    );
+    let reread = bob_cli.run(&["messages", "list", group_id, "--limit", "20"]);
     assert_eq!(reread, listed_json);
 
-    let groups_json = run_json(home.path(), &["--account", &alice, "groups", "list"]);
+    let groups_json = alice_cli.run(&["groups", "list"]);
     assert_eq!(groups_json["groups"][0]["profile"]["name"], HOSTILE_NAME);
 
     let socket = home.path().join("dev").join("wnd.sock");
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .arg("--secret-store")
-            .arg("file")
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
 
     let daemon_list = {
         let output = wn_plain(home.path())
@@ -8662,7 +7018,7 @@ fn daemon_human_startup_errors_sanitize_hostile_relays_without_changing_json() {
 /// Poll `sync` then `predicate(command output)` until it holds or the bounded
 /// deadline passes. Returns the last command output that satisfied the check.
 fn poll_after_sync_until(
-    home: &std::path::Path,
+    home: &Path,
     account: &str,
     args: &[&str],
     timeout: Duration,
@@ -8671,10 +7027,10 @@ fn poll_after_sync_until(
     let deadline = Instant::now() + timeout;
     let mut last = Value::Null;
     while Instant::now() < deadline {
-        let _ = try_run_json(home, &["--account", account, "sync"]);
+        let _ = try_run_json(wn(home), &["--account", account, "sync"]);
         let mut full = vec!["--account", account];
         full.extend_from_slice(args);
-        match try_run_json(home, &full) {
+        match try_run_json(wn(home), &full) {
             Ok(value) if predicate(&value) => return value,
             Ok(value) => last = value,
             Err(_) => {}
@@ -8691,75 +7047,33 @@ fn poll_after_sync_until(
 fn messages_edit_publishes_replacement_and_enforces_local_authorship() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "edits", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "edits");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    let sent = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "orignal",
-            "text",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let sent = alice_cli.run(&["messages", "send", group_id, "orignal", "text"]);
     let target_message_id = sent["message_ids"][0].as_str().expect("message id");
     sync_until_message(home.path(), test_relay_url(), &bob, "orignal text");
 
     // Authorship is enforced before anything is published: Bob cannot edit
     // Alice's message, and an unknown target is rejected rather than sent.
-    let foreign = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "messages",
-            "edit",
-            group_id,
-            target_message_id,
-            "hijacked",
-        ],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    let foreign = bob_cli.error(&["messages", "edit", group_id, target_message_id, "hijacked"]);
     assert_eq!(foreign["code"], "not_message_author");
     assert_eq!(foreign["target_message_id"], target_message_id);
     let unknown_id = "ab".repeat(32);
-    let unknown = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "edit",
-            group_id,
-            &unknown_id,
-            "nothing",
-        ],
-    );
+    let unknown = alice_cli.error(&["messages", "edit", group_id, &unknown_id, "nothing"]);
     assert_eq!(unknown["code"], "unknown_message");
 
-    let edited = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "edit",
-            group_id,
-            target_message_id,
-            "original",
-            "--text",
-        ],
-    );
+    let edited = alice_cli.run(&[
+        "messages",
+        "edit",
+        group_id,
+        target_message_id,
+        "original",
+        "--text",
+    ]);
     assert_eq!(edited["target_message_id"], target_message_id);
     assert_eq!(edited["published"], 1);
     assert_eq!(edited["kind"], 1009);
@@ -8780,10 +7094,7 @@ fn messages_edit_publishes_replacement_and_enforces_local_authorship() {
 
     // Raw edits stay available above; the transcript exposes the original row
     // with effective content and metadata instead of a separate modifier row.
-    let timeline = run_json(
-        home.path(),
-        &["--account", &bob, "messages", "timeline", "list", group_id],
-    );
+    let timeline = bob_cli.run(&["messages", "timeline", "list", group_id]);
     let rows = timeline["messages"].as_array().expect("timeline rows");
     assert!(rows.iter().all(|row| row["kind"] != 1009));
     let target = rows
@@ -8799,26 +7110,12 @@ fn messages_edit_publishes_replacement_and_enforces_local_authorship() {
     );
 
     // Kind 1009 stays reserved on the custom-event path.
-    let reserved = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send-event",
-            group_id,
-            "1009",
-            "forged",
-        ],
-    );
+    let reserved = alice_cli.error(&["messages", "send-event", group_id, "1009", "forged"]);
     assert_eq!(reserved["code"], "reserved_app_event_kind");
 
     // `messages retry` is a group-scoped convergence retry; the event id is
     // optional context and never scopes the action.
-    let retry = run_json(
-        home.path(),
-        &["--account", &alice, "messages", "retry", group_id],
-    );
+    let retry = alice_cli.run(&["messages", "retry", group_id]);
     assert_eq!(retry["retry_scope"], "group_convergence");
     assert_eq!(retry["group_id"], group_id);
     assert_eq!(retry["target_event_id"], Value::Null);
@@ -8830,23 +7127,20 @@ fn groups_retention_is_inspectable_settable_and_founding() {
 
     let alice = create_account(home.path());
     let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
 
-    let created = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "create",
-            "ephemeral",
-            &bob,
-            "--description",
-            "founding options description",
-            "--retention",
-            "1h",
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let created = alice_cli.run(&[
+        "groups",
+        "create",
+        "ephemeral",
+        &bob,
+        "--description",
+        "founding options description",
+        "--retention",
+        "1h",
+    ]);
     let group_id = created["group_id"].as_str().expect("group id");
     assert_eq!(
         created["message_retention"]["disappearing_message_secs"],
@@ -8858,10 +7152,7 @@ fn groups_retention_is_inspectable_settable_and_founding() {
     );
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    let shown = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "retention", group_id],
-    );
+    let shown = alice_cli.run(&["groups", "retention", group_id]);
     assert_eq!(shown["group_id"], group_id);
     assert_eq!(shown["disappearing_message_secs"], 3600);
     assert_eq!(shown["enabled"], true);
@@ -8871,23 +7162,9 @@ fn groups_retention_is_inspectable_settable_and_founding() {
     );
 
     // A message sent under the founding policy carries that policy durably.
-    let sent = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "expires",
-            "later",
-        ],
-    );
+    let sent = alice_cli.run(&["messages", "send", group_id, "expires", "later"]);
     let message_id = sent["message_ids"][0].as_str().expect("message id");
-    let listed = run_json(
-        home.path(),
-        &["--account", &alice, "messages", "list", group_id],
-    );
+    let listed = alice_cli.run(&["messages", "list", group_id]);
     let message = listed["messages"]
         .as_array()
         .expect("messages")
@@ -8898,46 +7175,13 @@ fn groups_retention_is_inspectable_settable_and_founding() {
     assert!(message["retention"]["expires_at"].as_u64().is_some());
 
     // Only admins change the policy, and the duration must parse.
-    let denied = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "groups",
-            "retention",
-            group_id,
-            "--set",
-            "1d",
-        ],
-    );
+    let denied = bob_cli.error(&["groups", "retention", group_id, "--set", "1d"]);
     assert_eq!(denied["code"], "not_group_admin");
-    let invalid = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "retention",
-            group_id,
-            "--set",
-            "soon",
-        ],
-    );
+    let invalid = alice_cli.error(&["groups", "retention", group_id, "--set", "soon"]);
     assert_eq!(invalid["code"], "invalid_retention_duration");
 
     // Explicit zero disables retention through a real component update.
-    let disabled = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "retention",
-            group_id,
-            "--set",
-            "0",
-        ],
-    );
+    let disabled = alice_cli.run(&["groups", "retention", group_id, "--set", "0"]);
     assert_eq!(disabled["disappearing_message_secs"], 0);
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["published"], 1);
@@ -8953,10 +7197,7 @@ fn groups_retention_is_inspectable_settable_and_founding() {
         |value| value["disappearing_message_secs"] == 0,
     );
     assert_eq!(bob_policy["enabled"], false);
-    let bob_messages = run_json(
-        home.path(),
-        &["--account", &bob, "messages", "list", group_id],
-    );
+    let bob_messages = bob_cli.run(&["messages", "list", group_id]);
     let bob_message = bob_messages["messages"]
         .as_array()
         .expect("messages")
@@ -8965,16 +7206,10 @@ fn groups_retention_is_inspectable_settable_and_founding() {
         .expect("received message");
     assert_eq!(bob_message["retention"]["retention_seconds"], 3600);
 
-    let sent_after = run_json(
-        home.path(),
-        &["--account", &alice, "messages", "send", group_id, "stays"],
-    );
+    let sent_after = alice_cli.run(&["messages", "send", group_id, "stays"]);
     let after_id = sent_after["message_ids"][0].as_str().expect("message id");
     sync_until_message(home.path(), test_relay_url(), &bob, "stays");
-    let bob_messages = run_json(
-        home.path(),
-        &["--account", &bob, "messages", "list", group_id],
-    );
+    let bob_messages = bob_cli.run(&["messages", "list", group_id]);
     let bob_after = bob_messages["messages"]
         .as_array()
         .expect("messages")
@@ -8989,10 +7224,7 @@ fn groups_retention_is_inspectable_settable_and_founding() {
     );
 
     // The sweep runs on the production clock and reports per-group outcomes.
-    let sweep = run_json(
-        home.path(),
-        &["--account", &alice, "messages", "sweep-expired"],
-    );
+    let sweep = alice_cli.run(&["messages", "sweep-expired"]);
     assert!(sweep["now_ms"].as_u64().is_some());
     assert!(sweep["groups"].is_array());
     assert_eq!(sweep["pruned_messages"], 0);
@@ -9002,20 +7234,12 @@ fn groups_retention_is_inspectable_settable_and_founding() {
 fn groups_disband_lifecycle_exposes_pending_and_terminal_state() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "farewell", &bob],
-    );
+    let (alice, bob, created) = create_group_with_bob(home.path(), "groups", "farewell");
     let group_id = created["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
-    let status = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "disband-status", group_id],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let status = alice_cli.run(&["groups", "disband-status", group_id]);
     assert_eq!(status["group_id"], group_id);
     assert_eq!(status["lifecycle_state"], "stable");
     assert_eq!(status["disbanding"], false);
@@ -9023,49 +7247,21 @@ fn groups_disband_lifecycle_exposes_pending_and_terminal_state() {
     assert_eq!(status["disband_request"], Value::Null);
 
     // Non-admins can neither enable disbanding nor disband.
-    let denied = run_json_error(
-        home.path(),
-        &["--account", &bob, "groups", "enable-disbanding", group_id],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    let denied = bob_cli.error(&["groups", "enable-disbanding", group_id]);
     assert_eq!(denied["code"], "not_group_admin");
-    let denied = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "groups",
-            "disband",
-            group_id,
-            "--confirm",
-        ],
-    );
+    let denied = bob_cli.error(&["groups", "disband", group_id, "--confirm"]);
     assert_eq!(denied["code"], "not_group_admin");
 
-    let enabled = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "enable-disbanding", group_id],
-    );
+    let enabled = alice_cli.run(&["groups", "enable-disbanding", group_id]);
     assert_eq!(enabled["disbanding_enabled"], true);
     assert_eq!(enabled["group_id"], group_id);
 
     // Disbanding is irreversible and requires explicit confirmation.
-    let unconfirmed = run_json_error(
-        home.path(),
-        &["--account", &alice, "groups", "disband", group_id],
-    );
+    let unconfirmed = alice_cli.error(&["groups", "disband", group_id]);
     assert_eq!(unconfirmed["code"], "confirmation_required");
 
-    let requested = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "disband",
-            group_id,
-            "--confirm",
-        ],
-    );
+    let requested = alice_cli.run(&["groups", "disband", group_id, "--confirm"]);
     // The response echoes the durable request that was recorded, while
     // `state` is the freshest observation at return time. The runtime's
     // post-request catch-up may already have published the terminal commit,
@@ -9085,10 +7281,7 @@ fn groups_disband_lifecycle_exposes_pending_and_terminal_state() {
     // also the restart case: the durable outcome survived the process that
     // recorded the request. Either way the group is gated: a pending request
     // blocks ordinary outbound work, and a terminal copy refuses it.
-    let after_request = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "disband-status", group_id],
-    );
+    let after_request = alice_cli.run(&["groups", "disband-status", group_id]);
     assert!(
         ["pending", "disbanded"].contains(&after_request["state"].as_str().unwrap_or("")),
         "{after_request}"
@@ -9099,31 +7292,17 @@ fn groups_disband_lifecycle_exposes_pending_and_terminal_state() {
     } else {
         assert_eq!(after_request["disbanded"], true);
     }
-    let blocked = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "messages",
-            "send",
-            group_id,
-            "too",
-            "late",
-        ],
-    );
+    let blocked = alice_cli.error(&["messages", "send", group_id, "too", "late"]);
     assert_eq!(blocked["code"], "group_disbanding");
 
     // Driving the group's convergence pass publishes the terminal commit.
     let deadline = Instant::now() + POLL_TIMEOUT * 3;
     let terminal = loop {
         let _ = try_run_json(
-            home.path(),
+            wn(home.path()),
             &["--account", &alice, "messages", "retry", group_id],
         );
-        let status = run_json(
-            home.path(),
-            &["--account", &alice, "groups", "disband-status", group_id],
-        );
+        let status = alice_cli.run(&["groups", "disband-status", group_id]);
         if status["disbanded"] == true {
             break status;
         }
@@ -9155,26 +7334,14 @@ fn groups_disband_lifecycle_exposes_pending_and_terminal_state() {
         bob_end["disbanded"] == true || bob_end["self_membership"] == "removed",
         "{bob_end}"
     );
-    let bob_blocked = run_json_error(
-        home.path(),
-        &["--account", &bob, "messages", "send", group_id, "gone"],
-    );
+    let bob_blocked = bob_cli.error(&["messages", "send", group_id, "gone"]);
     assert!(
         ["group_disbanding", "group_removed"].contains(&bob_blocked["code"].as_str().unwrap_or("")),
         "{bob_blocked}"
     );
 
     // Acknowledging a failure is a no-op when no failed request exists.
-    let acknowledged = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "acknowledge-disband-failure",
-            group_id,
-        ],
-    );
+    let acknowledged = alice_cli.run(&["groups", "acknowledge-disband-failure", group_id]);
     assert_eq!(acknowledged["acknowledged"], false);
 }
 
@@ -9182,24 +7349,17 @@ fn groups_disband_lifecycle_exposes_pending_and_terminal_state() {
 fn groups_update_is_canonical_and_legacy_group_update_still_works() {
     let home = tempfile::tempdir().expect("tempdir");
     let alice = create_account(home.path());
-    let created = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "docs"],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let created = alice_cli.run(&["groups", "create", "docs"]);
     let group_id = created["group_id"].as_str().expect("group id");
 
-    let described = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "update",
-            group_id,
-            "--description",
-            "canonical description",
-        ],
-    );
+    let described = alice_cli.run(&[
+        "groups",
+        "update",
+        group_id,
+        "--description",
+        "canonical description",
+    ]);
     assert_eq!(
         described["group"]["profile"]["description"],
         "canonical description"
@@ -9207,42 +7367,23 @@ fn groups_update_is_canonical_and_legacy_group_update_still_works() {
     assert_eq!(described["group"]["profile"]["name"], "docs");
     assert_eq!(described["published"], 1);
 
-    let both = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "update",
-            group_id,
-            "--name",
-            "docs-2",
-            "--description",
-            "second",
-        ],
-    );
+    let both = alice_cli.run(&[
+        "groups",
+        "update",
+        group_id,
+        "--name",
+        "docs-2",
+        "--description",
+        "second",
+    ]);
     assert_eq!(both["group"]["profile"]["name"], "docs-2");
     assert_eq!(both["group"]["profile"]["description"], "second");
 
-    let legacy = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "group",
-            "update",
-            group_id,
-            "--description",
-            "legacy",
-        ],
-    );
+    let legacy = alice_cli.run(&["group", "update", group_id, "--description", "legacy"]);
     assert_eq!(legacy["group"]["profile"]["description"], "legacy");
 
     assert_eq!(
-        run_json_error(
-            home.path(),
-            &["--account", &alice, "groups", "update", group_id]
-        )["code"],
+        alice_cli.error(&["groups", "update", group_id])["code"],
         "usage"
     );
 }
@@ -9251,130 +7392,72 @@ fn groups_update_is_canonical_and_legacy_group_update_still_works() {
 fn groups_recovery_quarantine_welcome_and_management_inspection_have_stable_contracts() {
     let home = tempfile::tempdir().expect("tempdir");
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "recovery", &bob],
-    );
+    let (alice, bob, created) = create_group_with_bob(home.path(), "groups", "recovery");
     let group_id = created["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
     // Management checks an active member, not an auto-joined invitation that
     // still awaits this device's consent under the shared capability selector.
-    run_json(
-        home.path(),
-        &["--account", &bob, "groups", "accept", group_id],
-    );
+    let bob_cli = cli(home.path()).account(&bob);
+    bob_cli.run(&["groups", "accept", group_id]);
 
-    let recovery = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "recovery-status", group_id],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let recovery = alice_cli.run(&["groups", "recovery-status", group_id]);
     assert_eq!(recovery["group_id"], group_id);
     assert_eq!(recovery["automatic_recovery_failed"], false);
     assert_eq!(recovery["pending_reinvites"], 0);
     assert_eq!(recovery["failed_reinvites"], 0);
     assert_eq!(recovery["rejoin_invitations"], serde_json::json!([]));
 
-    let quarantined = run_json(home.path(), &["--account", &alice, "groups", "quarantined"]);
+    let quarantined = alice_cli.run(&["groups", "quarantined"]);
     assert_eq!(quarantined["quarantined"], serde_json::json!([]));
-    let not_quarantined = run_json_error(
-        home.path(),
-        &["--account", &alice, "groups", "retry-hydrate", group_id],
-    );
+    let not_quarantined = alice_cli.error(&["groups", "retry-hydrate", group_id]);
     assert_eq!(not_quarantined["code"], "unknown_group");
 
     // Rejoin consent is branch-bound: it needs the exact offer id and token
     // from a reviewed recovery snapshot plus an explicit confirmation.
     let welcome_id = "cd".repeat(32);
     let token = "ef".repeat(32);
-    let unconfirmed = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "confirm-rejoin",
-            &welcome_id,
-            "--local-state-token",
-            &token,
-        ],
-    );
+    let unconfirmed = alice_cli.error(&[
+        "groups",
+        "confirm-rejoin",
+        &welcome_id,
+        "--local-state-token",
+        &token,
+    ]);
     assert_eq!(unconfirmed["code"], "confirmation_required");
-    let bad_token = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "confirm-rejoin",
-            &welcome_id,
-            "--local-state-token",
-            "zz",
-            "--confirm",
-        ],
-    );
+    let bad_token = alice_cli.error(&[
+        "groups",
+        "confirm-rejoin",
+        &welcome_id,
+        "--local-state-token",
+        "zz",
+        "--confirm",
+    ]);
     assert_eq!(bad_token["code"], "invalid_rejoin_token");
     // Decline rejects startup catch-up as busy before it validates the offer.
     // Keep one real actor and wait for its startup to end; a CLI sync would
     // restart the actor.
     let socket = wn_cli::daemon::default_socket_path(home.path());
     let socket_arg = socket.to_str().expect("socket path");
-    let daemon = DaemonGuard::start(&socket, |wnd| {
-        wnd.arg("--home")
-            .arg(home.path())
-            .arg("--discovery-relays")
-            .arg(test_relay_url())
-            .arg("--default-account-relays")
-            .arg(test_relay_url())
-            .args(["--secret-store", "file"])
-            .env("WN_ALLOW_LOOPBACK_RELAYS", "1")
-            .env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-    });
+    let daemon_cli = cli(home.path()).socket(socket_arg);
+    let daemon = DaemonGuard::start_instant(home.path(), &socket, test_relay_url());
     wait_for_daemon_worker_startup(home.path(), socket_arg, &alice);
-    let declined = run_json_error(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &alice,
-            "groups",
-            "decline-rejoin",
-            &welcome_id,
-        ],
-    );
+    let declined = daemon_cli
+        .account(&alice)
+        .error(&["groups", "decline-rejoin", &welcome_id]);
     stop_owned_test_daemon(daemon);
     assert_eq!(declined["code"], "engine_error");
     assert_eq!(declined["message"], "invalid welcome");
 
     // Create/invite already drained their Welcomes, so nothing is pending;
     // re-delivering an unknown Welcome is a typed error, not a silent success.
-    let pending = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "pending-welcomes"],
-    );
+    let pending = alice_cli.run(&["groups", "pending-welcomes"]);
     assert_eq!(pending["pending_welcome_deliveries"], serde_json::json!([]));
-    let redeliver = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "redeliver-welcome",
-            &welcome_id,
-        ],
-    );
+    let redeliver = alice_cli.error(&["groups", "redeliver-welcome", &welcome_id]);
     assert_eq!(redeliver["code"], "engine_error");
     assert_eq!(redeliver["message"], "record not found");
 
-    let alice_management = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "management", group_id],
-    );
+    let alice_management = alice_cli.run(&["groups", "management", group_id]);
     assert_eq!(alice_management["is_self_admin"], true);
     assert_eq!(alice_management["is_last_admin"], true);
     assert_eq!(alice_management["can_invite"], true);
@@ -9391,10 +7474,7 @@ fn groups_recovery_quarantine_welcome_and_management_inspection_have_stable_cont
             .len(),
         2
     );
-    let bob_management = run_json(
-        home.path(),
-        &["--account", &bob, "groups", "management", group_id],
-    );
+    let bob_management = bob_cli.run(&["groups", "management", group_id]);
     assert_eq!(bob_management["is_self_admin"], false);
     assert_eq!(bob_management["can_invite"], false);
     assert_eq!(bob_management["can_leave"], true);
@@ -9410,46 +7490,21 @@ fn groups_delete_local_removes_the_local_copy_without_leaving() {
 
     let alice = create_account_with_real_relay(home.path(), relay_url);
     let bob = create_account_with_real_relay(home.path(), relay_url);
-    run_json_with_relay(
-        home.path(),
-        relay_url,
-        &["--account", &bob, "keys", "publish"],
-    );
-    let created = run_json_with_relay(
-        home.path(),
-        relay_url,
-        &["--account", &alice, "groups", "create", "local-only", &bob],
-    );
+    let bob_cli = cli(home.path()).relay(relay_url).account(&bob);
+    bob_cli.run(&["keys", "publish"]);
+    let alice_cli = cli(home.path()).relay(relay_url).account(&alice);
+    let created = alice_cli.run(&["groups", "create", "local-only", &bob]);
     let group_id = created["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), relay_url, &bob, group_id);
 
-    let unconfirmed = run_json_error_with_relay(
-        home.path(),
-        relay_url,
-        &["--account", &bob, "groups", "delete-local", group_id],
-    );
+    let unconfirmed = bob_cli.error(&["groups", "delete-local", group_id]);
     assert_eq!(unconfirmed["code"], "confirmation_required");
 
     let group_events_before_delete = relay.event_count(445);
-    let deleted = run_json_with_relay(
-        home.path(),
-        relay_url,
-        &[
-            "--account",
-            &bob,
-            "groups",
-            "delete-local",
-            group_id,
-            "--confirm",
-        ],
-    );
+    let deleted = bob_cli.run(&["groups", "delete-local", group_id, "--confirm"]);
     assert_eq!(deleted["group_id"], group_id);
     assert_eq!(deleted["deleted"], true);
-    let bob_groups = run_json_with_relay(
-        home.path(),
-        relay_url,
-        &["--account", &bob, "groups", "list"],
-    );
+    let bob_groups = bob_cli.run(&["groups", "list"]);
     assert!(
         !bob_groups["groups"]
             .as_array()
@@ -9463,13 +7518,9 @@ fn groups_delete_local_removes_the_local_copy_without_leaving() {
         group_events_before_delete,
         "local deletion must publish no group event, including SelfRemove"
     );
-    run_json_with_relay(home.path(), relay_url, &["--account", &alice, "sync"]);
+    alice_cli.run(&["sync"]);
     // Alice has processed the relay before the fresh roster read.
-    let members = run_json_with_relay(
-        home.path(),
-        relay_url,
-        &["--account", &alice, "groups", "members", group_id],
-    );
+    let members = alice_cli.run(&["groups", "members", group_id]);
     assert_eq!(member_accounts(&members), sorted_accounts([&alice, &bob]));
 }
 
@@ -9477,37 +7528,24 @@ fn groups_delete_local_removes_the_local_copy_without_leaving() {
 fn groups_image_commands_clear_validate_and_redact_capability_keys() {
     let home = tempfile::tempdir().expect("tempdir");
     let alice = create_account(home.path());
-    let created = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "pictures"],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let created = alice_cli.run(&["groups", "create", "pictures"]);
     let group_id = created["group_id"].as_str().expect("group id");
 
     let empty_path = home.path().join("empty.png");
     std::fs::write(&empty_path, b"").expect("write empty image");
-    let empty = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "set-image",
-            group_id,
-            empty_path.to_str().expect("utf-8 path"),
-        ],
-    );
+    let empty = alice_cli.error(&[
+        "groups",
+        "set-image",
+        group_id,
+        empty_path.to_str().expect("utf-8 path"),
+    ]);
     assert_eq!(empty["code"], "empty_group_image");
 
-    let absent = run_json_error(
-        home.path(),
-        &["--account", &alice, "groups", "download-image", group_id],
-    );
+    let absent = alice_cli.error(&["groups", "download-image", group_id]);
     assert_eq!(absent["code"], "group_image_absent");
 
-    let cleared = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "clear-image", group_id],
-    );
+    let cleared = alice_cli.run(&["groups", "clear-image", group_id]);
     assert_eq!(cleared["group_id"], group_id);
     assert_eq!(cleared["image"]["present"], false);
     // Every surface that renders the image component uses the redacted
@@ -9516,10 +7554,7 @@ fn groups_image_commands_clear_validate_and_redact_capability_keys() {
     // image needs the public Blossom server, so the sentinel-key coverage that
     // proves populated keys stay out of the output lives in the crate unit
     // test `group_json_surfaces_redact_image_capability_keys`.
-    let shown = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "show", group_id],
-    );
+    let shown = alice_cli.run(&["groups", "show", group_id]);
     for value in [
         &cleared["image"],
         &created["image"],
@@ -9546,13 +7581,7 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
     let home = tempfile::tempdir().expect("tempdir");
     let blossom = TestBlossom::new();
 
-    let alice = create_account(home.path());
-    let bob = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    let created_group = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "albums", &bob],
-    );
+    let (alice, bob, created_group) = create_group_with_bob(home.path(), "groups", "albums");
     let group_id = created_group["group_id"].as_str().expect("group id");
     sync_until_joined(home.path(), test_relay_url(), &bob, group_id);
 
@@ -9560,20 +7589,16 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
     let second_path = home.path().join("second.txt");
     std::fs::write(&first_path, b"first attachment").expect("write first");
     std::fs::write(&second_path, b"second attachment").expect("write second");
-    let upload = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "upload",
-            group_id,
-            first_path.to_str().expect("utf-8 path"),
-            second_path.to_str().expect("utf-8 path"),
-            "--server",
-            blossom.url(),
-        ],
-    );
+    let alice_cli = cli(home.path()).account(&alice);
+    let upload = alice_cli.run(&[
+        "media",
+        "upload",
+        group_id,
+        first_path.to_str().expect("utf-8 path"),
+        second_path.to_str().expect("utf-8 path"),
+        "--server",
+        blossom.url(),
+    ]);
     let attachments = upload["attachments"].as_array().expect("attachments");
     assert_eq!(attachments.len(), 2);
     assert_eq!(upload["sent"], Value::Null);
@@ -9588,20 +7613,15 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
         .to_owned();
 
     // Already-uploaded references are sent as one ordered message.
-    let sent = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "send",
-            group_id,
-            &first_reference,
-            &second_reference,
-            "--message",
-            "two files",
-        ],
-    );
+    let sent = alice_cli.run(&[
+        "media",
+        "send",
+        group_id,
+        &first_reference,
+        &second_reference,
+        "--message",
+        "two files",
+    ]);
     assert_eq!(sent["published"], 1);
     assert_eq!(sent["attachments"].as_array().expect("sent refs").len(), 2);
     let message_id = sent["message_ids"][0].as_str().expect("message id");
@@ -9636,24 +7656,11 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
 
     // Projected wire metadata has no upload provenance even at the same epoch.
     // Retaining the original upload JSON preserves that local identity.
-    let unknown_by_hash = run_json_error(
-        home.path(),
-        &["--account", &alice, "media", "send", group_id, &first_hash],
-    );
+    let unknown_by_hash = alice_cli.error(&["media", "send", group_id, &first_hash]);
     assert_eq!(unknown_by_hash["code"], "media_reference_stale_epoch");
     assert_eq!(unknown_by_hash["source_epoch"], source_epoch);
     assert_eq!(unknown_by_hash["current_epoch"], source_epoch);
-    let forwarded = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "send",
-            group_id,
-            &first_reference,
-        ],
-    );
+    let forwarded = alice_cli.run(&["media", "send", group_id, &first_reference]);
     assert_eq!(forwarded["published"], 1);
     assert_eq!(forwarded["attachments"][0]["plaintext_sha256"], first_hash);
 
@@ -9661,41 +7668,19 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
     // the delivering message's epoch. Once a commit advances the group, a
     // reference encrypted under the old epoch must be refused, not published
     // as undecryptable ciphertext. Both input forms are covered.
-    let renamed = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "rename",
-            group_id,
-            "albums-2",
-        ],
-    );
+    let renamed = alice_cli.run(&["groups", "rename", group_id, "albums-2"]);
     assert_eq!(renamed["published"], 1);
-    let stale_by_hash = run_json_error(
-        home.path(),
-        &["--account", &alice, "media", "send", group_id, &first_hash],
-    );
+    let stale_by_hash = alice_cli.error(&["media", "send", group_id, &first_hash]);
     assert_eq!(stale_by_hash["code"], "media_reference_stale_epoch");
     assert_eq!(stale_by_hash["source_epoch"], source_epoch);
     assert_eq!(stale_by_hash["current_epoch"], source_epoch + 1);
-    let stale_by_json = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "send",
-            group_id,
-            &second_reference,
-        ],
-    );
+    let stale_by_json = alice_cli.error(&["media", "send", group_id, &second_reference]);
     assert_eq!(stale_by_json["code"], "media_reference_stale_epoch");
     // Nothing was published for either refusal: Bob's projection still holds
     // exactly the two media messages from before the rename.
-    let _ = try_run_json(home.path(), &["--account", &bob, "sync"]);
-    let after = run_json(home.path(), &["--account", &bob, "media", "list", group_id]);
+    let _ = try_run_json(wn(home.path()), &["--account", &bob, "sync"]);
+    let bob_cli = cli(home.path()).account(&bob);
+    let after = bob_cli.run(&["media", "list", group_id]);
     let media_message_ids = after["media"]
         .as_array()
         .expect("media rows")
@@ -9706,60 +7691,37 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
 
     // The documented repair: upload the same file again at the current epoch
     // and send its complete JSON reference, preserving the new local identity.
-    let reupload = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "upload",
-            group_id,
-            first_path.to_str().expect("utf-8 path"),
-            "--server",
-            blossom.url(),
-        ],
-    );
+    let reupload = alice_cli.run(&[
+        "media",
+        "upload",
+        group_id,
+        first_path.to_str().expect("utf-8 path"),
+        "--server",
+        blossom.url(),
+    ]);
     let reuploaded = &reupload["attachments"][0]["media"];
     assert_eq!(reuploaded["plaintext_sha256"], first_hash);
     assert_eq!(reuploaded["source_epoch"], source_epoch + 1);
-    let repaired = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "send",
-            group_id,
-            &reuploaded.to_string(),
-        ],
-    );
+    let repaired = alice_cli.run(&["media", "send", group_id, &reuploaded.to_string()]);
     assert_eq!(repaired["published"], 1);
     assert_eq!(repaired["attachments"][0]["source_epoch"], source_epoch + 1);
     // The plaintext hash finds the newest projected epoch but still carries no
     // upload identity. The saved upload JSON remains reusable on its exact branch.
-    let unknown_after_reupload = run_json_error(
-        home.path(),
-        &["--account", &alice, "media", "send", group_id, &first_hash],
-    );
+    let unknown_after_reupload = alice_cli.error(&["media", "send", group_id, &first_hash]);
     assert_eq!(
         unknown_after_reupload["code"],
         "media_reference_stale_epoch"
     );
     assert_eq!(unknown_after_reupload["source_epoch"], source_epoch + 1);
     assert_eq!(unknown_after_reupload["current_epoch"], source_epoch + 1);
-    let forwarded_again = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "send",
-            group_id,
-            &reuploaded.to_string(),
-            "--message",
-            "reused current upload",
-        ],
-    );
+    let forwarded_again = alice_cli.run(&[
+        "media",
+        "send",
+        group_id,
+        &reuploaded.to_string(),
+        "--message",
+        "reused current upload",
+    ]);
     assert_eq!(forwarded_again["published"], 1);
     assert_eq!(
         forwarded_again["attachments"][0]["plaintext_sha256"],
@@ -9771,29 +7733,9 @@ fn media_upload_many_and_send_existing_references_preserve_order_and_source_epoc
     );
 
     // Endpoint policy is signed group state: admins replace it, others cannot.
-    let denied = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &bob,
-            "media",
-            "set-endpoints",
-            group_id,
-            blossom.url(),
-        ],
-    );
+    let denied = bob_cli.error(&["media", "set-endpoints", group_id, blossom.url()]);
     assert_eq!(denied["code"], "not_group_admin");
-    let replaced = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "media",
-            "set-endpoints",
-            group_id,
-            blossom.url(),
-        ],
-    );
+    let replaced = alice_cli.run(&["media", "set-endpoints", group_id, blossom.url()]);
     assert_eq!(replaced["published"], 1);
     let endpoints = replaced["encrypted_media"]["default_blob_endpoints"]
         .as_array()
@@ -9814,68 +7756,32 @@ fn groups_add_members_can_assign_initial_admins_in_one_commit() {
     let alice = create_account(home.path());
     let bob = create_account(home.path());
     let carol = create_account(home.path());
-    run_json(home.path(), &["--account", &bob, "keys", "publish"]);
-    run_json(home.path(), &["--account", &carol, "keys", "publish"]);
-    let created = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "create", "staff", &bob],
-    );
+    cli(home.path()).account(&bob).run(&["keys", "publish"]);
+    let carol_cli = cli(home.path()).account(&carol);
+    carol_cli.run(&["keys", "publish"]);
+    let alice_cli = cli(home.path()).account(&alice);
+    let created = alice_cli.run(&["groups", "create", "staff", &bob]);
     let group_id = created["group_id"].as_str().expect("group id");
 
-    let before = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "show", group_id],
-    );
+    let before = alice_cli.run(&["groups", "show", group_id]);
     let epoch_before = before["mls"]["epoch"]
         .as_u64()
         .expect("epoch before invite");
 
     // An initial admin must be one of the invitees.
-    let not_invited = run_json_error(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "add-members",
-            group_id,
-            &carol,
-            "--admin",
-            &bob,
-        ],
-    );
+    let not_invited =
+        alice_cli.error(&["groups", "add-members", group_id, &carol, "--admin", &bob]);
     assert_eq!(not_invited["code"], "initial_admin_not_invited");
 
-    let added = run_json(
-        home.path(),
-        &[
-            "--account",
-            &alice,
-            "groups",
-            "add-members",
-            group_id,
-            &carol,
-            "--admin",
-            &carol,
-        ],
-    );
+    let added = alice_cli.run(&["groups", "add-members", group_id, &carol, "--admin", &carol]);
     assert_eq!(added["published"], 1);
     assert_eq!(added["initial_admins"], serde_json::json!([carol]));
-    let admins = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "admins", group_id],
-    );
+    let admins = alice_cli.run(&["groups", "admins", group_id]);
     assert_eq!(admin_accounts(&admins), sorted_accounts([&alice, &carol]));
-    let after = run_json(
-        home.path(),
-        &["--account", &alice, "groups", "show", group_id],
-    );
+    let after = alice_cli.run(&["groups", "show", group_id]);
     assert_eq!(after["mls"]["epoch"], epoch_before + 1);
     sync_until_joined(home.path(), test_relay_url(), &carol, group_id);
-    let recipient = run_json(
-        home.path(),
-        &["--account", &carol, "groups", "show", group_id],
-    );
+    let recipient = carol_cli.run(&["groups", "show", group_id]);
     assert_eq!(recipient["mls"]["epoch"], epoch_before + 1);
     let mut recipient_admins = recipient["group"]["admin_policy"]["admins"]
         .as_array()
@@ -9916,11 +7822,7 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             .join(" ")
     }
     /// The result, or the error object of a refused command.
-    fn try_invoke(
-        home: &std::path::Path,
-        socket: &std::path::Path,
-        args: &[&str],
-    ) -> Result<Value, Value> {
+    fn try_invoke(home: &Path, socket: &Path, args: &[&str]) -> Result<Value, Value> {
         let output = wn(home)
             .arg("--socket")
             .arg(socket)
@@ -9935,7 +7837,7 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             Err(value["error"].take())
         }
     }
-    fn invoke(home: &std::path::Path, socket: &std::path::Path, args: &[&str]) -> Value {
+    fn invoke(home: &Path, socket: &Path, args: &[&str]) -> Value {
         try_invoke(home, socket, args).unwrap_or_else(|error| {
             panic!(
                 "`{}` failed: {}: {}",
@@ -9971,7 +7873,7 @@ fn devices_link_across_daemon_commands_at_production_timing() {
         let sockets = homes
             .each_ref()
             .map(|home| home.path().join("dev").join("wnd.sock"));
-        let absent = run_json_error(homes[0].path(), &["devices", "link", "start"]);
+        let absent = cli(homes[0].path()).error(&["devices", "link", "start"]);
         assert_eq!(absent["code"], "daemon_required");
         assert!(
             absent["repair"]["start"]
@@ -10217,18 +8119,15 @@ fn devices_link_across_daemon_commands_at_production_timing() {
             "unsafe roster controls must not reach the terminal"
         );
         if expected_settings {
-            let unconfirmed = run_json_error(
-                homes[1].path(),
-                &[
-                    "--socket",
-                    sockets[1].to_str().unwrap(),
-                    "--account",
-                    accounts[1].as_str(),
-                    "devices",
-                    "link",
-                    "reset",
-                ],
-            );
+            let unconfirmed = cli(homes[1].path()).error(&[
+                "--socket",
+                sockets[1].to_str().unwrap(),
+                "--account",
+                accounts[1].as_str(),
+                "devices",
+                "link",
+                "reset",
+            ]);
             assert_eq!(unconfirmed["code"], "confirmation_required");
             assert_eq!(
                 selected(1, &["list"])["devices"].as_array().unwrap().len(),
@@ -10558,7 +8457,72 @@ impl Drop for MockNip46Signer {
     }
 }
 
-fn start_daemon_on_relay(home: &std::path::Path, socket: &std::path::Path, relay_url: &str) {
+fn start_bunker_login(home: &Path, socket: &str, bunker_uri: &str) -> Child {
+    let mut child = wn(home)
+        .args([
+            "--socket",
+            socket,
+            "login",
+            "--bunker-stdin",
+            "--approve-permissions",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wn login --bunker-stdin");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(format!("{bunker_uri}\n").as_bytes())
+        .expect("write bunker uri");
+    child
+}
+
+fn start_nostrconnect(
+    home: &Path,
+    socket: &str,
+    relay: &str,
+) -> (Child, String, BufReader<std::process::ChildStderr>) {
+    let mut child = wn(home)
+        .args([
+            "--socket",
+            socket,
+            "login",
+            "--nostrconnect",
+            "--signer-relays",
+            relay,
+            "--approve-permissions",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wn login --nostrconnect");
+    let mut reader = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let failure = loop {
+        if Instant::now() >= deadline {
+            break None;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break None,
+            Err(error) => break Some(error),
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("nostrconnect://") {
+            return (child, trimmed.to_owned(), reader);
+        }
+    };
+    let _ = child.kill();
+    child.wait().expect("reap wn login");
+    panic!("wn should emit nostrconnect:// offer URI on stderr; read error: {failure:?}");
+}
+
+fn start_daemon_on_relay(home: &Path, socket: &Path, relay_url: &str) {
     let mut cmd = cli_binary(env!("CARGO_BIN_EXE_wn"));
     cmd.arg("--home")
         .arg(home)
@@ -10588,19 +8552,8 @@ fn start_daemon_on_relay(home: &std::path::Path, socket: &std::path::Path, relay
     );
 }
 
-fn stop_daemon_cleanly(socket: &std::path::Path) {
-    let stop = cli_binary(env!("CARGO_BIN_EXE_wn"))
-        .arg("--socket")
-        .arg(socket)
-        .arg("--json")
-        .args(["daemon", "stop"])
-        .output()
-        .expect("wn daemon stop should run");
-    assert!(
-        stop.status.success(),
-        "daemon stop failed\n{}",
-        command_output_summary(&stop)
-    );
+fn stop_daemon_cleanly(socket: &Path) {
+    successful_output(wn_socket(socket).args(["daemon", "stop"]));
 }
 
 /// End-to-end NIP-46 bunker workflow through `wn` and `wnd`:
@@ -10623,6 +8576,7 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let socket_arg = socket.to_str().expect("socket utf8");
+    let daemon_cli = cli(home.path()).socket(socket_arg);
     let _daemon = DaemonGuard::detached(&socket);
 
     // 1. Passing bunker:// as a positional CLI argument must fail closed without leaking the secret.
@@ -10657,28 +8611,10 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
 
     // 3. Start wnd, create a local account (Alice), and log in NIP-46 account (Bob) via stdin.
     start_daemon_on_relay(home.path(), &socket, relay.url());
-    let alice = run_json(home.path(), &["--socket", socket_arg, "create-identity"]);
+    let alice = daemon_cli.run(&["create-identity"]);
     let alice_id = alice["account_id"].as_str().expect("alice id").to_owned();
 
-    let mut login_child = wn(home.path())
-        .args([
-            "--socket",
-            socket_arg,
-            "login",
-            "--bunker-stdin",
-            "--approve-permissions",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn wn login --bunker-stdin");
-    login_child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(format!("{bunker_uri}\n").as_bytes())
-        .expect("write bunker uri");
+    let login_child = start_bunker_login(home.path(), socket_arg, &bunker_uri);
     let login_out = login_child.wait_with_output().expect("login finishes");
     assert!(
         login_out.status.success(),
@@ -10701,7 +8637,7 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     assert_eq!(bob["signing_mode"], "external");
 
     // Verify daemon log exists and never recorded the bunker secret.
-    let daemon_status = run_json(home.path(), &["--socket", socket_arg, "daemon", "status"]);
+    let daemon_status = daemon_cli.run(&["daemon", "status"]);
     let log_path = daemon_status["log"]
         .as_str()
         .expect("daemon status reports log");
@@ -10713,7 +8649,7 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     );
 
     // 4. Inspect accounts list, accounts status, whoami, nip46 status, and export-nsec.
-    let list = run_json(home.path(), &["--socket", socket_arg, "accounts", "list"]);
+    let list = daemon_cli.run(&["accounts", "list"]);
     let bob_row = list["accounts"]
         .as_array()
         .expect("accounts array")
@@ -10724,60 +8660,31 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     assert_eq!(bob_row["external_signing"], true);
     assert_eq!(bob_row["signing_mode"], "external");
 
-    let status = run_json(
-        home.path(),
-        &["--socket", socket_arg, "accounts", "status", &bob_id],
-    );
+    let status = daemon_cli.run(&["accounts", "status", &bob_id]);
     assert_eq!(status["local_signing"], false);
     assert_eq!(status["external_signing"], true);
     assert_eq!(status["signing_mode"], "external");
     assert_eq!(status["nip46"]["configured"], true);
 
-    let nip46_status = run_json(
-        home.path(),
-        &[
-            "--socket", socket_arg, "accounts", "nip46", "status", &bob_id,
-        ],
-    );
+    let nip46_status = daemon_cli.run(&["accounts", "nip46", "status", &bob_id]);
     assert_eq!(nip46_status["external_signing"], true);
     assert_eq!(nip46_status["nip46"]["configured"], true);
 
-    let export_err = run_json_error(
-        home.path(),
-        &["--socket", socket_arg, "export-nsec", &bob_id],
-    );
+    let export_err = daemon_cli.error(&["export-nsec", &bob_id]);
     assert_eq!(export_err["code"], "private_key_export_disabled");
 
     // 4b. Send immediately after daemon-hosted bunker login (before any restart).
-    let pre_restart_group = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "groups",
-            "create",
-            "nip46-immediate",
-            &alice_id,
-        ],
-    );
+    let bob_cli = daemon_cli.account(&bob_id);
+    let pre_restart_group = bob_cli.run(&["groups", "create", "nip46-immediate", &alice_id]);
     let pre_restart_group_id = pre_restart_group["group_id"]
         .as_str()
         .expect("pre-restart group id");
-    let immediate_send = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "messages",
-            "send",
-            pre_restart_group_id,
-            "hello before restart",
-        ],
-    );
+    let immediate_send = bob_cli.run(&[
+        "messages",
+        "send",
+        pre_restart_group_id,
+        "hello before restart",
+    ]);
     assert_eq!(immediate_send["published"], 1);
 
     // 5. Restart wnd cleanly and confirm Bob's NIP-46 session auto-resumes without re-login.
@@ -10787,51 +8694,16 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     wait_for_daemon_worker_startup(home.path(), socket_arg, &bob_id);
 
     // 6. Create a group as Bob (external_signing) with Alice and send a message via `wn messages send`.
-    let created_group = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "groups",
-            "create",
-            "nip46-alerts",
-            &alice_id,
-        ],
-    );
+    let created_group = bob_cli.run(&["groups", "create", "nip46-alerts", &alice_id]);
     let group_id = created_group["group_id"]
         .as_str()
         .expect("group id")
         .to_owned();
 
-    let sent = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "messages",
-            "send",
-            &group_id,
-            "hello from nip46",
-        ],
-    );
+    let sent = bob_cli.run(&["messages", "send", &group_id, "hello from nip46"]);
     assert_eq!(sent["published"], 1);
 
-    let bob_messages = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "messages",
-            "list",
-            &group_id,
-        ],
-    );
+    let bob_messages = bob_cli.run(&["messages", "list", &group_id]);
     assert!(
         bob_messages["messages"]
             .as_array()
@@ -10878,35 +8750,14 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     );
 
     // 8. Remove Bob's NIP-46 pairing material while keeping encrypted local history readable.
-    let removed = run_json(
-        home.path(),
-        &[
-            "--socket", socket_arg, "accounts", "nip46", "remove", &bob_id,
-        ],
-    );
+    let removed = daemon_cli.run(&["accounts", "nip46", "remove", &bob_id]);
     assert_eq!(removed["removed"], true);
     assert_eq!(removed["history_preserved"], true);
 
-    let after_remove_status = run_json(
-        home.path(),
-        &[
-            "--socket", socket_arg, "accounts", "nip46", "status", &bob_id,
-        ],
-    );
+    let after_remove_status = daemon_cli.run(&["accounts", "nip46", "status", &bob_id]);
     assert_eq!(after_remove_status["nip46"]["configured"], false);
 
-    let preserved_messages = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "messages",
-            "list",
-            &group_id,
-        ],
-    );
+    let preserved_messages = bob_cli.run(&["messages", "list", &group_id]);
     assert!(
         preserved_messages["messages"]
             .as_array()
@@ -10917,56 +8768,13 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     );
 
     // Pure local group reads must also remain available after removing NIP-46 credentials.
-    let preserved_admins = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "groups",
-            "admins",
-            &group_id,
-        ],
-    );
+    let preserved_admins = bob_cli.run(&["groups", "admins", &group_id]);
     assert!(preserved_admins["admins"].is_array());
-    let preserved_relays = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "groups",
-            "relays",
-            &group_id,
-        ],
-    );
+    let preserved_relays = bob_cli.run(&["groups", "relays", &group_id]);
     assert!(preserved_relays["relays"].is_array());
-    let preserved_invites = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "groups",
-            "invites",
-        ],
-    );
+    let preserved_invites = bob_cli.run(&["groups", "invites"]);
     assert!(preserved_invites["invites"].is_array());
-    let preserved_retention = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "groups",
-            "retention",
-            &group_id,
-        ],
-    );
+    let preserved_retention = bob_cli.run(&["groups", "retention", &group_id]);
     assert_eq!(preserved_retention["group_id"], group_id);
 
     // 9. Rebind Bob via `accounts nip46 register --bunker-stdin --approve-permissions`, then
@@ -10989,19 +8797,8 @@ fn nip46_bunker_login_restart_messaging_rebind_and_remove() {
     assert_eq!(rebind["account_id"], bob_id);
     assert_eq!(rebind["nip46"]["configured"], true);
 
-    let sent_after_rebind = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "messages",
-            "send",
-            &group_id,
-            "hello after nip46 rebind",
-        ],
-    );
+    let sent_after_rebind =
+        bob_cli.run(&["messages", "send", &group_id, "hello after nip46 rebind"]);
     assert_eq!(sent_after_rebind["published"], 1);
 
     stop_daemon_cleanly(&socket);
@@ -11020,39 +8817,7 @@ fn nip46_nostrconnect_pairing_login_through_daemon() {
 
     start_daemon_on_relay(home.path(), &socket, relay.url());
 
-    let mut child = wn(home.path())
-        .args([
-            "--socket",
-            socket_arg,
-            "login",
-            "--nostrconnect",
-            "--signer-relays",
-            relay.url(),
-            "--approve-permissions",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn wn login --nostrconnect");
-
-    let stderr = child.stderr.take().expect("piped stderr");
-    let mut reader = BufReader::new(stderr);
-    let mut offer_uri = None;
-    let mut line = String::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        line.clear();
-        let read = reader.read_line(&mut line).expect("read stderr line");
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.starts_with("nostrconnect://") {
-            offer_uri = Some(trimmed.to_owned());
-            break;
-        }
-    }
-    let offer_uri = offer_uri.expect("wn should emit nostrconnect:// offer URI on stderr");
+    let (child, offer_uri, _reader) = start_nostrconnect(home.path(), socket_arg, relay.url());
     signer.accept_nostrconnect(&offer_uri);
 
     let output = child.wait_with_output().expect("nostrconnect finishes");
@@ -11093,10 +8858,11 @@ fn nip46_offline_signer_and_rejection_handle_gracefully() {
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let socket_arg = socket.to_str().expect("socket utf8");
+    let daemon_cli = cli(home.path()).socket(socket_arg);
     let _daemon = DaemonGuard::detached(&socket);
 
     start_daemon_on_relay(home.path(), &socket, relay.url());
-    let alice = run_json(home.path(), &["--socket", socket_arg, "create-identity"]);
+    let alice = daemon_cli.run(&["create-identity"]);
     let alice_id = alice["account_id"].as_str().expect("alice id").to_owned();
     let bob = run_json_with_stdin(
         home.path(),
@@ -11119,42 +8885,17 @@ fn nip46_offline_signer_and_rejection_handle_gracefully() {
     start_daemon_on_relay(home.path(), &socket, relay.url());
     wait_for_daemon_worker_startup(home.path(), socket_arg, &alice_id);
 
-    let alice_group = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &alice_id,
-            "groups",
-            "create",
-            "local-still-works",
-        ],
-    );
+    let alice_cli = daemon_cli.account(&alice_id);
+    let alice_group = alice_cli.run(&["groups", "create", "local-still-works"]);
     assert!(alice_group["group_id"].is_string());
 
-    let bob_offline_status = run_json(
-        home.path(),
-        &[
-            "--socket", socket_arg, "accounts", "nip46", "status", &bob_id,
-        ],
-    );
+    let bob_offline_status = daemon_cli.run(&["accounts", "nip46", "status", &bob_id]);
     assert_eq!(bob_offline_status["nip46"]["configured"], true);
 
     // Now bring up the remote signer configured to reject `sign_event` requests.
     let rejecting_signer =
         MockNip46Signer::start_with_keys(relay.url(), user_keys, remote_keys, true);
-    let rotate_err = run_json_error(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &bob_id,
-            "keys",
-            "rotate",
-        ],
-    );
+    let rotate_err = daemon_cli.account(&bob_id).error(&["keys", "rotate"]);
     assert_eq!(
         rotate_err["code"], "command_failed",
         "unexpected rejection error shape: {rotate_err}"
@@ -11167,21 +8908,14 @@ fn nip46_offline_signer_and_rejection_handle_gracefully() {
     );
 
     // Daemon and local account remain healthy after the signer rejection.
-    let daemon_status = run_json(home.path(), &["--socket", socket_arg, "daemon", "status"]);
+    let daemon_status = daemon_cli.run(&["daemon", "status"]);
     assert_eq!(daemon_status["running"], true);
-    let alice_sent = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &alice_id,
-            "messages",
-            "send",
-            alice_group["group_id"].as_str().expect("alice group id"),
-            "alice unaffected",
-        ],
-    );
+    let alice_sent = alice_cli.run(&[
+        "messages",
+        "send",
+        alice_group["group_id"].as_str().expect("alice group id"),
+        "alice unaffected",
+    ]);
     assert_eq!(alice_sent["published"], 1);
 
     drop(rejecting_signer);
@@ -11192,81 +8926,27 @@ fn nip46_offline_signer_and_rejection_handle_gracefully() {
 /// workers lock, and disconnecting the pairing client early cleanly abandons the unbound session.
 #[test]
 fn nip46_blocked_pairing_does_not_stall_other_accounts_and_cancels_on_disconnect() {
-    use std::io::{BufRead, BufReader};
-
     let relay = TestRelay::new();
     let home = tempfile::tempdir().expect("tempdir");
     let socket = home.path().join("dev").join("wnd.sock");
     let socket_arg = socket.to_str().expect("socket utf8");
+    let daemon_cli = cli(home.path()).socket(socket_arg);
     let _daemon = DaemonGuard::detached(&socket);
 
     start_daemon_on_relay(home.path(), &socket, relay.url());
-    let alice = run_json(home.path(), &["--socket", socket_arg, "create-identity"]);
+    let alice = daemon_cli.run(&["create-identity"]);
     let alice_id = alice["account_id"].as_str().expect("alice id").to_owned();
 
     // Start a nostrconnect pairing with no remote signer answering so it stays blocked in connect.
-    let mut stalled_child = wn(home.path())
-        .args([
-            "--socket",
-            socket_arg,
-            "login",
-            "--nostrconnect",
-            "--signer-relays",
-            relay.url(),
-            "--approve-permissions",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn stalled nostrconnect");
-
-    let stderr = stalled_child.stderr.take().expect("piped stderr");
-    let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
-    let mut abandoned_offer = None;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        line.clear();
-        let read = reader.read_line(&mut line).expect("read stderr line");
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.starts_with("nostrconnect://") {
-            abandoned_offer = Some(trimmed.to_owned());
-            break;
-        }
-    }
-    let abandoned_offer = abandoned_offer.expect("expected nostrconnect:// offer URI on stderr");
+    let (mut stalled_child, abandoned_offer, reader) =
+        start_nostrconnect(home.path(), socket_arg, relay.url());
 
     // While the pairing is blocked awaiting a remote signer, Alice's hosted commands must proceed
     // immediately without stalling on the daemon workers lock.
-    let alice_group = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &alice_id,
-            "groups",
-            "create",
-            "concurrent-while-pairing",
-        ],
-    );
+    let alice_cli = daemon_cli.account(&alice_id);
+    let alice_group = alice_cli.run(&["groups", "create", "concurrent-while-pairing"]);
     let group_id = alice_group["group_id"].as_str().expect("group id");
-    let alice_sent = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &alice_id,
-            "messages",
-            "send",
-            group_id,
-            "not blocked by pairing",
-        ],
-    );
+    let alice_sent = alice_cli.run(&["messages", "send", group_id, "not blocked by pairing"]);
     assert_eq!(alice_sent["published"], 1);
 
     // Kill the pairing client mid-flight (simulating Ctrl-C) and have a remote signer accept the
@@ -11276,7 +8956,7 @@ fn nip46_blocked_pairing_does_not_stall_other_accounts_and_cancels_on_disconnect
     let _ = stalled_child.kill();
     let _ = stalled_child.wait();
     drop(reader);
-    let _ = run_json(home.path(), &["--socket", socket_arg, "daemon", "status"]);
+    let _ = daemon_cli.run(&["daemon", "status"]);
     let abandoned_signer = MockNip46Signer::start(relay.url());
     abandoned_signer.accept_nostrconnect(&abandoned_offer);
 
@@ -11292,25 +8972,7 @@ fn nip46_blocked_pairing_does_not_stall_other_accounts_and_cancels_on_disconnect
         Some((sign_seen.clone(), sign_release.clone())),
     );
     let bunker_uri = signer.bunker_uri("blocked-adoption-secret");
-    let mut adoption_child = wn(home.path())
-        .args([
-            "--socket",
-            socket_arg,
-            "login",
-            "--bunker-stdin",
-            "--approve-permissions",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn blocked adoption login");
-    adoption_child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(format!("{bunker_uri}\n").as_bytes())
-        .expect("write bunker uri");
+    let adoption_child = start_bunker_login(home.path(), socket_arg, &bunker_uri);
 
     signer.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(15), sign_seen.notified())
@@ -11319,19 +8981,8 @@ fn nip46_blocked_pairing_does_not_stall_other_accounts_and_cancels_on_disconnect
     });
 
     // While Bob's adoption holds his onboarding gate, Alice's hosted send must not stall.
-    let alice_during_adoption = run_json(
-        home.path(),
-        &[
-            "--socket",
-            socket_arg,
-            "--account",
-            &alice_id,
-            "messages",
-            "send",
-            group_id,
-            "not blocked by adoption",
-        ],
-    );
+    let alice_during_adoption =
+        alice_cli.run(&["messages", "send", group_id, "not blocked by adoption"]);
     assert_eq!(alice_during_adoption["published"], 1);
 
     // Release the remote signer and verify Bob's adoption completes cleanly.
@@ -11352,8 +9003,7 @@ fn nip46_blocked_pairing_does_not_stall_other_accounts_and_cancels_on_disconnect
     );
     assert_eq!(adoption_json["result"]["signing_mode"], "external");
 
-    let accounts_after_cancel =
-        run_json(home.path(), &["--socket", socket_arg, "accounts", "list"]);
+    let accounts_after_cancel = daemon_cli.run(&["accounts", "list"]);
     assert!(
         !accounts_after_cancel["accounts"]
             .as_array()
