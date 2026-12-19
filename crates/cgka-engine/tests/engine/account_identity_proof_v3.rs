@@ -84,7 +84,7 @@ use cgka_traits::storage::{
 use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
-use cgka_traits::types::{GroupId, MemberId, MessageId};
+use cgka_traits::types::{GroupId, MemberId};
 use openmls::component::ComponentData;
 use openmls::extensions::{
     AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions,
@@ -97,8 +97,8 @@ use openmls::messages::proposals::{
     ReInitProposal,
 };
 use openmls::prelude::{
-    CredentialWithKey, KeyPackage as MlsKeyPackage, LeafNode, LeafNodeParameters, MlsMessageBodyIn,
-    MlsMessageIn, MlsMessageOut, ProtocolVersion,
+    CredentialWithKey, KeyPackage as MlsKeyPackage, LeafNode, LeafNodeParameters, MlsMessageIn,
+    MlsMessageOut, ProtocolVersion,
 };
 #[cfg(feature = "pq-ciphersuites-experimental")]
 use openmls::treesync::LeafNodeSource;
@@ -118,26 +118,12 @@ const TEST_EPOCH_REUSE_BASE: u64 = 1_796_000_000;
 const PQ_SUITE_U16: u16 = 0x0020;
 const OPTIONAL_TEST_COMPONENT: AppComponentId = 0x8004;
 
-fn pad32(name: &[u8]) -> Vec<u8> {
-    use k256::schnorr::SigningKey;
-    let mut counter = 0u64;
-    loop {
-        let mut material = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(b"cgka-engine-test-identity-v1");
-        hasher.update(name);
-        hasher.update(counter.to_be_bytes());
-        material.copy_from_slice(&hasher.finalize());
-        if let Ok(sk) = SigningKey::from_slice(&material) {
-            return sk.verifying_key().to_bytes().to_vec();
-        }
-        counter += 1;
-    }
-}
-
-fn sha256_id(bytes: &[u8]) -> MessageId {
-    MessageId::new(Sha256::digest(bytes).to_vec())
-}
+#[cfg(feature = "pq-ciphersuites-experimental")]
+use crate::multi_suite::PQ_SUITE;
+use crate::multi_suite::{
+    found_and_join, group_request, load_mls_group, parse_mls_key_package, publish_self_update,
+    reinit_components, routed_group, sha256_id, valid_identity,
+};
 
 #[derive(Clone)]
 struct FixedClock(Arc<AtomicU64>);
@@ -229,16 +215,27 @@ enum ProofMode {
     V3Only,
 }
 
-fn build_engine(
+fn crafted_welcome(payload: Vec<u8>, recipient: MemberId) -> TransportMessage {
+    TransportMessage {
+        id: sha256_id(&payload),
+        payload,
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource("crafted-welcome".into()),
+        envelope: TransportEnvelope::Welcome { recipient },
+    }
+}
+
+fn proof_builder(
     seed: &[u8],
     storage: SqliteAccountStorage,
     mode: ProofMode,
     components: impl IntoIterator<Item = u16>,
     registry: FeatureRegistry,
     clock: FixedClock,
-) -> Engine<SqliteAccountStorage> {
+) -> EngineBuilder<SqliteAccountStorage> {
     let mut builder = EngineBuilder::new(storage)
-        .identity(pad32(seed))
+        .identity(valid_identity(seed))
         .protocol_profile(ProtocolProfile::Current)
         .feature_registry(registry)
         .supported_app_components(components)
@@ -259,7 +256,25 @@ fn build_engine(
                 .account_identity_proof_v3_only();
         }
     }
-    builder.build().unwrap()
+    builder
+}
+
+fn build_engine(
+    seed: &[u8],
+    storage: SqliteAccountStorage,
+    mode: ProofMode,
+    clock: &FixedClock,
+) -> Engine<SqliteAccountStorage> {
+    proof_builder(
+        seed,
+        storage,
+        mode,
+        default_group_components(),
+        base_registry(),
+        clock.clone(),
+    )
+    .build()
+    .unwrap()
 }
 
 fn build_legacy_engine_with_v3(
@@ -270,7 +285,7 @@ fn build_legacy_engine_with_v3(
 ) -> Engine<SqliteAccountStorage> {
     EngineBuilder::new(storage)
         .legacy_compatibility_profile()
-        .identity(pad32(seed))
+        .identity(valid_identity(seed))
         .account_identity_proof_signer(proof_signer(seed))
         .account_identity_proof_v3_signer(v3_proof_signer(seed))
         .feature_registry(base_registry())
@@ -287,18 +302,6 @@ fn required_component_set(engine: &Engine<SqliteAccountStorage>, gid: &GroupId) 
         .unwrap()
         .expect("app_components list present");
     decode_components_list(&raw).unwrap()
-}
-
-fn load_mls_group(storage: &SqliteAccountStorage, gid: &GroupId) -> MlsGroup {
-    let crypto = new_crypto();
-    let provider =
-        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
-    MlsGroup::load(
-        provider.storage(),
-        &openmls::group::GroupId::from_slice(gid.as_slice()),
-    )
-    .unwrap()
-    .unwrap()
 }
 
 fn signer_for(
@@ -362,16 +365,6 @@ fn expect_commit_dropped(
     assert_eq!(required_component_set(engine, gid), before_required);
 }
 
-fn parse_wire_kp(kp: &cgka_traits::engine::KeyPackage) -> MlsKeyPackage {
-    let msg_in = MlsMessageIn::tls_deserialize_exact(kp.bytes()).unwrap();
-    let MlsMessageBodyIn::KeyPackage(kp_in) = msg_in.extract() else {
-        panic!("expected KeyPackage");
-    };
-    kp_in
-        .validate(&new_crypto(), ProtocolVersion::Mls10)
-        .unwrap()
-}
-
 fn rebuild_kp_with_extensions(
     storage: &SqliteAccountStorage,
     member: &MemberId,
@@ -379,7 +372,7 @@ fn rebuild_kp_with_extensions(
     leaf_extensions: Extensions<LeafNode>,
     kp_extensions: Option<Extensions<MlsKeyPackage>>,
 ) -> cgka_traits::engine::KeyPackage {
-    let parsed = parse_wire_kp(template);
+    let parsed = parse_mls_key_package(template);
     let leaf = parsed.leaf_node();
     let suite = parsed.ciphersuite();
     let signer = signer_for(storage, member, suite);
@@ -431,49 +424,32 @@ fn creation_and_capability_negotiation_for_v3() {
     let carol_v2_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let dave_v3_only_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
 
-    let mut alice = build_engine(
-        b"create-alice",
-        alice_storage,
-        ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+    let mut alice = build_engine(b"create-alice", alice_storage, ProofMode::Dual, &clock);
+
     let mut bob = build_engine(
         b"create-bob",
         bob_v3_storage.clone(),
         ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
+
     let mut carol = build_engine(
         b"create-carol",
         carol_v2_storage.clone(),
         ProofMode::V2Only,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
+
     let mut dave = build_engine(
         b"create-dave",
         dave_v3_only_storage.clone(),
         ProofMode::V3Only,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
 
     // 1. Solo v3 creator selects {0x8011} without 0x8009.
     let (solo_gid, _) = alice
-        .create_group(CreateGroupRequest {
-            name: "solo-v3".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("solo-v3", vec![]))
         .unwrap();
     let solo_req = required_component_set(&alice, &solo_gid);
     assert!(solo_req.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
@@ -481,7 +457,7 @@ fn creation_and_capability_negotiation_for_v3() {
 
     // 2. Dual creator + dual invitee -> constructable includes 0x8011 and created group selects {0x8011}.
     let bob_kp = bob.fresh_key_package().unwrap();
-    let bob_kp_parsed = parse_wire_kp(&bob_kp);
+    let bob_kp_parsed = parse_mls_key_package(&bob_kp);
     let bob_dict = bob_kp_parsed
         .leaf_node()
         .extensions()
@@ -506,14 +482,7 @@ fn creation_and_capability_negotiation_for_v3() {
     );
 
     let (gid_v3, created_v3) = alice
-        .create_group(CreateGroupRequest {
-            name: "pair-v3".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("pair-v3", vec![bob_kp]))
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created_v3 else {
         panic!("expected FoundingGroupCreated");
@@ -532,20 +501,15 @@ fn creation_and_capability_negotiation_for_v3() {
         b"create-bob-downgraded",
         bob_downgraded_storage.clone(),
         ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
+
     let bob_downgraded_kp = bob_downgraded.fresh_key_package().unwrap();
     let (_gid_v3_downgrade, res_downgrade) = alice
-        .create_group(CreateGroupRequest {
-            name: "v3-group-downgrade-check".into(),
-            description: String::new(),
-            members: vec![bob_downgraded_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "v3-group-downgrade-check",
+            vec![bob_downgraded_kp],
+        ))
         .unwrap();
     let SendResult::FoundingGroupCreated {
         welcomes: welcomes_downgrade,
@@ -559,10 +523,9 @@ fn creation_and_capability_negotiation_for_v3() {
         b"create-bob-downgraded",
         bob_downgraded_storage,
         ProofMode::V2Only,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
+
     let reject_v2_join = join_raw(&mut bob_downgraded, wire_v3_downgrade[0].clone()).unwrap_err();
     assert!(
         matches!(
@@ -588,14 +551,7 @@ fn creation_and_capability_negotiation_for_v3() {
             .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
     );
     let (gid_v2, created_v2) = alice
-        .create_group(CreateGroupRequest {
-            name: "pair-v2".into(),
-            description: String::new(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("pair-v2", vec![carol_kp]))
         .unwrap();
     let v2_req = required_component_set(&alice, &gid_v2);
     assert!(v2_req.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
@@ -632,14 +588,7 @@ fn creation_and_capability_negotiation_for_v3() {
             .contains(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
     );
     let (gid_v3_only, created_v3_only) = dave
-        .create_group(CreateGroupRequest {
-            name: "v3-only".into(),
-            description: String::new(),
-            members: vec![bob_kp_for_dave],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("v3-only", vec![bob_kp_for_dave]))
         .unwrap();
     assert_eq!(required_component_set(&dave, &gid_v3_only), solo_req);
     let SendResult::FoundingGroupCreated {
@@ -655,14 +604,10 @@ fn creation_and_capability_negotiation_for_v3() {
     );
 
     let disjoint_err = dave
-        .create_group(CreateGroupRequest {
-            name: "disjoint".into(),
-            description: String::new(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request(
+            "disjoint",
+            vec![carol.fresh_key_package().unwrap()],
+        ))
         .unwrap_err();
     assert!(matches!(
         disjoint_err,
@@ -672,25 +617,12 @@ fn creation_and_capability_negotiation_for_v3() {
     // Dual Eve mints KeyPackage (v2+v3), Carol (v2-only) creates a {0x8009} group with Eve, then Eve
     // reopens as V3Only -> joining Carol's {0x8009} Welcome must fail MissingRequiredCapabilities.
     let eve_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut eve_dual = build_engine(
-        b"create-eve",
-        eve_storage.clone(),
-        ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+    let mut eve_dual = build_engine(b"create-eve", eve_storage.clone(), ProofMode::Dual, &clock);
+
     let eve_kp = eve_dual.fresh_key_package().unwrap();
     drop(eve_dual);
     let (_carol_gid, carol_created) = carol
-        .create_group(CreateGroupRequest {
-            name: "carol-v2".into(),
-            description: String::new(),
-            members: vec![eve_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("carol-v2", vec![eve_kp]))
         .unwrap();
     let SendResult::FoundingGroupCreated {
         welcomes: carol_welcomes,
@@ -699,14 +631,8 @@ fn creation_and_capability_negotiation_for_v3() {
         panic!("expected FoundingGroupCreated");
     };
     let wire_carol = seal_and_bind(&mut carol, &carol_welcomes);
-    let mut eve_v3_only = build_engine(
-        b"create-eve",
-        eve_storage,
-        ProofMode::V3Only,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+    let mut eve_v3_only = build_engine(b"create-eve", eve_storage, ProofMode::V3Only, &clock);
+
     let reject_v3_only_join = join_raw(&mut eve_v3_only, wire_carol[0].clone()).unwrap_err();
     assert!(
         matches!(
@@ -726,14 +652,16 @@ fn creation_and_capability_negotiation_for_v3() {
             description: "require 0x8009 explicitly during creation",
         },
     );
-    let alice_explicit = build_engine(
+    let alice_explicit = proof_builder(
         b"create-explicit-alice",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         ProofMode::Dual,
         default_group_components(),
         explicit_v2_registry.clone(),
         clock.clone(),
-    );
+    )
+    .build()
+    .unwrap();
     let mut alice_explicit = alice_explicit;
     let bob_dual_kp_for_exp = bob.fresh_key_package().unwrap();
     let exp_req = CreateGroupRequest {
@@ -768,14 +696,7 @@ fn creation_and_capability_negotiation_for_v3() {
         clock.clone(),
     );
     let (legacy_gid, legacy_created) = legacy
-        .create_group(CreateGroupRequest {
-            name: "legacy".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("legacy", vec![]))
         .unwrap();
     if let SendResult::GroupCreated { pending, .. } = legacy_created {
         legacy.confirm_published(pending).unwrap();
@@ -794,15 +715,7 @@ fn creation_and_capability_negotiation_for_v3() {
         .own_leaf_missing_app_components(&legacy_gid)
         .unwrap();
     assert!(!missing.contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
-    let SendResult::GroupEvolution { pending, .. } = legacy_reopened
-        .send(SendIntent::SelfUpdate {
-            group_id: legacy_gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    legacy_reopened.confirm_published(pending).unwrap();
+    publish_self_update(&mut legacy_reopened, &legacy_gid);
     let legacy_mls = load_mls_group(&legacy_storage, &legacy_gid);
     let own_leaf = legacy_mls.own_leaf_node().unwrap();
     assert!(
@@ -834,52 +747,24 @@ fn enable_v3_transitions_and_replacement_leaves() {
         b"trans-alice",
         alice_storage.clone(),
         ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
-    let mut bob = build_engine(
-        b"trans-bob",
-        bob_storage.clone(),
-        ProofMode::V2Only,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+
+    let mut bob = build_engine(b"trans-bob", bob_storage.clone(), ProofMode::V2Only, &clock);
 
     // Group 1 ({0x8009}): stepwise {0x8009} -> {0x8009, 0x8011} -> {0x8011}.
-    let (gid1, created1) = alice
-        .create_group(CreateGroupRequest {
-            name: "stepwise".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes: w1 } = created1 else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wire1 = seal_and_bind(&mut alice, &w1);
-    join_raw(&mut bob, wire1[0].clone()).unwrap();
+    let gid1 = found_and_join(
+        &mut alice,
+        group_request("stepwise", vec![bob.fresh_key_package().unwrap()]),
+        [&mut bob],
+    );
 
     // Group 2 ({0x8009}): direct {0x8009} -> {0x8011}.
-    let (gid2, created2) = alice
-        .create_group(CreateGroupRequest {
-            name: "direct".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes: w2 } = created2 else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wire2 = seal_and_bind(&mut alice, &w2);
-    join_raw(&mut bob, wire2[0].clone()).unwrap();
+    let gid2 = found_and_join(
+        &mut alice,
+        group_request("direct", vec![bob.fresh_key_package().unwrap()]),
+        [&mut bob],
+    );
 
     // While Bob's leaf lacks 0x8011, blockers name Bob and activation fails.
     assert_eq!(
@@ -896,14 +781,8 @@ fn enable_v3_transitions_and_replacement_leaves() {
 
     // Upgrade Bob with v3_signer and refresh both groups via SelfUpdate.
     drop(bob);
-    let mut bob = build_engine(
-        b"trans-bob",
-        bob_storage.clone(),
-        ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+    let mut bob = build_engine(b"trans-bob", bob_storage.clone(), ProofMode::Dual, &clock);
+
     bob.hydrate_all_stored_groups().unwrap();
     for gid in [&gid1, &gid2] {
         assert!(
@@ -911,15 +790,7 @@ fn enable_v3_transitions_and_replacement_leaves() {
                 .unwrap()
                 .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
         );
-        let SendResult::GroupEvolution { msg, pending, .. } = bob
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .unwrap()
-        else {
-            panic!("expected GroupEvolution");
-        };
-        bob.confirm_published(pending).unwrap();
+        let msg = publish_self_update(&mut bob, gid);
         deliver_commit(&mut alice, gid, msg);
         assert!(
             alice
@@ -944,19 +815,7 @@ fn enable_v3_transitions_and_replacement_leaves() {
     assert_eq!(required_component_set(&bob, &gid1), req_dual);
 
     // Dual-capable SelfUpdate inside {0x8009, 0x8011} keeps 0x8009 data present.
-    let SendResult::GroupEvolution {
-        msg: dual_upd,
-        pending: dual_pending,
-        ..
-    } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: gid1.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    bob.confirm_published(dual_pending).unwrap();
+    let dual_upd = publish_self_update(&mut bob, &gid1);
     deliver_commit(&mut alice, &gid1, dual_upd);
     let bob_mls_dual = load_mls_group(&bob_storage, &gid1);
     let dual_dict = bob_mls_dual
@@ -996,19 +855,7 @@ fn enable_v3_transitions_and_replacement_leaves() {
 
     // Replacement leaf in {0x8011}-only group omits 0x8009 payload while keeping 0x8009 advertised,
     // and own_leaf_missing_app_components stays empty (never loops!).
-    let SendResult::GroupEvolution {
-        msg: v3_upd,
-        pending: v3_pending,
-        ..
-    } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: gid1.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    bob.confirm_published(v3_pending).unwrap();
+    let v3_upd = publish_self_update(&mut bob, &gid1);
     deliver_commit(&mut alice, &gid1, v3_upd);
     let bob_mls_v3 = load_mls_group(&bob_storage, &gid1);
     let v3_leaf_dict = bob_mls_v3
@@ -1049,12 +896,11 @@ fn enable_v3_transitions_and_replacement_leaves() {
         b"trans-charlie",
         charlie_v3_storage.clone(),
         ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
+
     let charlie_kp = charlie_v3.fresh_key_package().unwrap();
-    let charlie_parsed = parse_wire_kp(&charlie_kp);
+    let charlie_parsed = parse_mls_key_package(&charlie_kp);
     let mut corrupt_v2_dict = charlie_parsed
         .leaf_node()
         .extensions()
@@ -1092,10 +938,9 @@ fn enable_v3_transitions_and_replacement_leaves() {
         b"trans-dave-v2",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         ProofMode::V2Only,
-        default_group_components(),
-        base_registry(),
-        clock,
+        &clock,
     );
+
     let dave_kp = dave_v2.fresh_key_package().unwrap();
     let missing_v3_err = alice
         .send(SendIntent::Invite {
@@ -1124,78 +969,57 @@ fn enable_v3_respects_convergence_and_queued_send_order() {
     let mut dual_supported = initial_supported.clone();
     dual_supported.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
 
-    let mut alice = EngineBuilder::new(alice_storage.clone())
-        .identity(pad32(b"conv-order-alice"))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(base_registry())
-        .supported_app_components(dual_supported.clone())
-        .account_identity_proof_signer(proof_signer(b"conv-order-alice"))
-        .account_identity_proof_v3_signer(v3_proof_signer(b"conv-order-alice"))
-        .maintenance_sources(Arc::new(maint_clock.clone()), Arc::new(OsEntropy))
-        .convergence_clock(Arc::new(alice_conv_clock.clone()))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut alice = proof_builder(
+        b"conv-order-alice",
+        alice_storage.clone(),
+        ProofMode::Dual,
+        dual_supported.clone(),
+        base_registry(),
+        maint_clock.clone(),
+    )
+    .convergence_clock(Arc::new(alice_conv_clock.clone()))
+    .build()
+    .unwrap();
 
     // Start Bob with v2+OPTIONAL_TEST_COMPONENT (without 0x8011) so the founding group negotiates {0x8009},
     // then upgrade Bob to dual v2+v3+OPTIONAL_TEST_COMPONENT before testing activation.
-    let mut bob = EngineBuilder::new(bob_storage.clone())
-        .identity(pad32(b"conv-order-bob"))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(base_registry())
-        .supported_app_components(initial_supported)
-        .account_identity_proof_signer(proof_signer(b"conv-order-bob"))
-        .maintenance_sources(Arc::new(maint_clock.clone()), Arc::new(OsEntropy))
-        .convergence_clock(Arc::new(bob_conv_clock.clone()))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut bob = proof_builder(
+        b"conv-order-bob",
+        bob_storage.clone(),
+        ProofMode::V2Only,
+        initial_supported,
+        base_registry(),
+        maint_clock.clone(),
+    )
+    .convergence_clock(Arc::new(bob_conv_clock.clone()))
+    .build()
+    .unwrap();
 
     let bob_id = bob.self_id();
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "conv-order".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
+    let gid = found_and_join(
+        &mut alice,
+        CreateGroupRequest {
             initial_admins: vec![bob_id],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wires = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, wires[0].clone()).unwrap();
+            ..group_request("conv-order", vec![bob.fresh_key_package().unwrap()])
+        },
+        [&mut bob],
+    );
 
     drop(bob);
-    let mut bob = EngineBuilder::new(bob_storage)
-        .identity(pad32(b"conv-order-bob"))
-        .protocol_profile(ProtocolProfile::Current)
-        .feature_registry(base_registry())
-        .supported_app_components(dual_supported)
-        .account_identity_proof_signer(proof_signer(b"conv-order-bob"))
-        .account_identity_proof_v3_signer(v3_proof_signer(b"conv-order-bob"))
-        .maintenance_sources(Arc::new(maint_clock), Arc::new(OsEntropy))
-        .convergence_clock(Arc::new(bob_conv_clock))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut bob = proof_builder(
+        b"conv-order-bob",
+        bob_storage,
+        ProofMode::Dual,
+        dual_supported,
+        base_registry(),
+        maint_clock,
+    )
+    .convergence_clock(Arc::new(bob_conv_clock))
+    .build()
+    .unwrap();
     bob.hydrate_all_stored_groups().unwrap();
 
-    let SendResult::GroupEvolution {
-        msg: bob_refresh,
-        pending: bob_refresh_pending,
-        ..
-    } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution for Bob's v3 SelfUpdate");
-    };
-    bob.confirm_published(bob_refresh_pending).unwrap();
+    let bob_refresh = publish_self_update(&mut bob, &gid);
     deliver_commit(&mut alice, &gid, bob_refresh);
 
     // (a) While Bob's inbound UpdateAppComponents commit is unsettled on Alice (clock inside settle window),
@@ -1291,19 +1115,7 @@ fn enable_v3_respects_convergence_and_queued_send_order() {
 
     // (c) An earlier queued UpdateGroupData blocks enable_account_identity_proof_v3 even after
     // inbound convergence settles, until the queue drains cleanly in send order.
-    let SendResult::GroupEvolution {
-        msg: bob_self_upd,
-        pending: bob_self_upd_pending,
-        ..
-    } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution for Bob's SelfUpdate");
-    };
-    bob.confirm_published(bob_self_upd_pending).unwrap();
+    let bob_self_upd = publish_self_update(&mut bob, &gid);
     let routed_bob_self_upd = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: gid.as_slice().to_vec(),
@@ -1420,38 +1232,35 @@ fn enable_v3_re_require_v2_with_leaf_refresh_preserves_v2_proof() {
     base_no_instance.remove(&LEAF_INSTANCE_COMPONENT_ID);
     base_no_instance.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
 
-    let mut alice = build_engine(
+    let mut alice = proof_builder(
         b"leaf-refresh-alice",
         alice_storage.clone(),
         ProofMode::Dual,
         base_no_instance.clone(),
         base_registry(),
         clock.clone(),
-    );
-    let mut bob = build_engine(
+    )
+    .build()
+    .unwrap();
+    let mut bob = proof_builder(
         b"leaf-refresh-bob",
         bob_storage,
         ProofMode::Dual,
         base_no_instance,
         base_registry(),
         clock.clone(),
-    );
+    )
+    .build()
+    .unwrap();
 
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "refresh-re-require-v2".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wires = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, wires[0].clone()).unwrap();
+    let gid = found_and_join(
+        &mut alice,
+        group_request(
+            "refresh-re-require-v2",
+            vec![bob.fresh_key_package().unwrap()],
+        ),
+        [&mut bob],
+    );
 
     // Group negotiates {0x8011}-only while Alice's leaf still carries {0x8009, 0x8011}.
     let initial_req = required_component_set(&alice, &gid);
@@ -1463,14 +1272,16 @@ fn enable_v3_re_require_v2_with_leaf_refresh_preserves_v2_proof() {
     let mut with_instance = default_group_components();
     with_instance.insert(LEAF_INSTANCE_COMPONENT_ID);
     with_instance.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID);
-    let mut alice = build_engine(
+    let mut alice = proof_builder(
         b"leaf-refresh-alice",
         alice_storage.clone(),
         ProofMode::Dual,
         with_instance,
         base_registry(),
         clock,
-    );
+    )
+    .build()
+    .unwrap();
     alice.hydrate_all_stored_groups().unwrap();
 
     let mut req_both = initial_req;
@@ -1514,46 +1325,42 @@ fn anti_downgrade_and_invalid_locations() {
     let mut components = default_group_components();
     components.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
 
-    let mut alice = build_engine(
+    let mut alice = proof_builder(
         b"neg-alice",
         alice_storage.clone(),
         ProofMode::Dual,
         components.clone(),
         app_ephemeral_registry(),
         clock.clone(),
-    );
-    let mut bob = build_engine(
+    )
+    .build()
+    .unwrap();
+    let mut bob = proof_builder(
         b"neg-bob",
         bob_storage.clone(),
         ProofMode::Dual,
         components.clone(),
         app_ephemeral_registry(),
         clock.clone(),
-    );
-    let mut charlie = build_engine(
+    )
+    .build()
+    .unwrap();
+    let mut charlie = proof_builder(
         b"neg-charlie",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         ProofMode::Dual,
         components,
         app_ephemeral_registry(),
         clock.clone(),
-    );
+    )
+    .build()
+    .unwrap();
 
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "neg-group".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wires = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, wires[0].clone()).unwrap();
+    let gid = found_and_join(
+        &mut alice,
+        group_request("neg-group", vec![bob.fresh_key_package().unwrap()]),
+        [&mut bob],
+    );
 
     // Verify group currently requires {0x8011}.
     let current_req = required_component_set(&alice, &gid);
@@ -1729,76 +1536,34 @@ fn anti_downgrade_and_invalid_locations() {
 
     // 3. Raw inline commits dropping 0x8011, putting 0x8011 in GroupContext, AppDataUpdate[0x8011],
     // and AppEphemeral[0x8011] must all be rejected.
-    {
-        let mut alice_mls = load_mls_group(&alice_storage, &gid);
-        let mut builder = alice_mls
-            .commit_builder()
-            .consume_proposal_store(false)
-            .force_self_update(false)
-            .add_proposal(Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(
-                    APP_COMPONENTS_COMPONENT_ID,
-                    encode_components_list(&list_v2_only),
-                ),
-            )))
-            .load_psks(alice_provider.storage())
-            .unwrap();
-        let mut updater = builder.app_data_dictionary_updater();
-        updater.set(ComponentData::from_parts(
+    let rejected_update = |component_id, data| {
+        raw_commit(
+            &alice_storage,
+            &alice.self_id(),
+            &gid,
+            vec![],
+            vec![AppDataUpdateProposal::update(component_id, data)],
+            None,
+            false,
+        )
+    };
+    expect_commit_dropped(
+        &mut bob,
+        &gid,
+        rejected_update(
             APP_COMPONENTS_COMPONENT_ID,
-            encode_components_list(&list_v2_only).into(),
-        ));
-        builder.with_app_data_dictionary_updates(updater.changes());
-        let bundle = builder
-            .build(alice_provider.crypto(), &alice_signer, |_| true)
-            .unwrap()
-            .stage_commit(&alice_provider)
-            .unwrap();
-        let (msg_drop_v3, _, _) = bundle.into_messages();
-        alice_mls
-            .clear_pending_commit(alice_provider.storage())
-            .unwrap();
-        expect_commit_dropped(
-            &mut bob,
-            &gid,
-            wrap_raw_mls(&gid, msg_drop_v3.tls_serialize_detached().unwrap()),
-        );
-    }
-    {
-        let mut alice_mls = load_mls_group(&alice_storage, &gid);
-        let mut builder = alice_mls
-            .commit_builder()
-            .consume_proposal_store(false)
-            .force_self_update(false)
-            .add_proposal(Proposal::AppDataUpdate(Box::new(
-                AppDataUpdateProposal::update(
-                    ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-                    valid_v3_bytes.clone(),
-                ),
-            )))
-            .load_psks(alice_provider.storage())
-            .unwrap();
-        let mut updater = builder.app_data_dictionary_updater();
-        updater.set(ComponentData::from_parts(
+            encode_components_list(&list_v2_only),
+        ),
+    );
+    expect_commit_dropped(
+        &mut bob,
+        &gid,
+        rejected_update(
             ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
-            valid_v3_bytes.clone().into(),
-        ));
-        builder.with_app_data_dictionary_updates(updater.changes());
-        let bundle = builder
-            .build(alice_provider.crypto(), &alice_signer, |_| true)
-            .unwrap()
-            .stage_commit(&alice_provider)
-            .unwrap();
-        let (msg_gc_v3, _, _) = bundle.into_messages();
-        alice_mls
-            .clear_pending_commit(alice_provider.storage())
-            .unwrap();
-        expect_commit_dropped(
-            &mut bob,
-            &gid,
-            wrap_raw_mls(&gid, msg_gc_v3.tls_serialize_detached().unwrap()),
-        );
-    }
+            valid_v3_bytes.clone(),
+        ),
+    );
+
     {
         let mut alice_mls = load_mls_group(&alice_storage, &gid);
         let bundle = alice_mls
@@ -1856,37 +1621,13 @@ fn anti_downgrade_and_invalid_locations() {
                 IngestOutcome::Rejected { .. }
             ));
 
-            let mut builder = alice_mls
-                .commit_builder()
-                .consume_proposal_store(false)
-                .force_self_update(false)
-                .add_proposal(Proposal::AppDataUpdate(Box::new(
-                    AppDataUpdateProposal::update(
-                        cgka_traits::SAFE_AAD_COMPONENT_ID,
-                        encode_components_list(&BTreeSet::from([comp_id])),
-                    ),
-                )))
-                .load_psks(alice_provider.storage())
-                .unwrap();
-            let mut updater = builder.app_data_dictionary_updater();
-            updater.set(ComponentData::from_parts(
-                cgka_traits::SAFE_AAD_COMPONENT_ID,
-                encode_components_list(&BTreeSet::from([comp_id])).into(),
-            ));
-            builder.with_app_data_dictionary_updates(updater.changes());
-            let bundle = builder
-                .build(alice_provider.crypto(), &alice_signer, |_| true)
-                .unwrap()
-                .stage_commit(&alice_provider)
-                .unwrap();
-            let (commit_msg, _, _) = bundle.into_messages();
-            alice_mls
-                .clear_pending_commit(alice_provider.storage())
-                .unwrap();
             expect_commit_dropped(
                 &mut bob,
                 &gid,
-                wrap_raw_mls(&gid, commit_msg.tls_serialize_detached().unwrap()),
+                rejected_update(
+                    cgka_traits::SAFE_AAD_COMPONENT_ID,
+                    encode_components_list(&BTreeSet::from([comp_id])),
+                ),
             );
         }
 
@@ -1899,34 +1640,17 @@ fn anti_downgrade_and_invalid_locations() {
             b"sa-alice",
             sa_alice_storage.clone(),
             ProofMode::Dual,
-            default_group_components(),
-            base_registry(),
-            clock.clone(),
+            &clock,
         );
-        let mut sa_bob = build_engine(
-            b"sa-bob",
-            sa_bob_storage.clone(),
-            ProofMode::Dual,
-            default_group_components(),
-            base_registry(),
-            clock.clone(),
-        );
+
+        let mut sa_bob = build_engine(b"sa-bob", sa_bob_storage.clone(), ProofMode::Dual, &clock);
+
         let sa_bob_kp = sa_bob.fresh_key_package().unwrap();
-        let (gid_sa, res_sa) = sa_alice
-            .create_group(CreateGroupRequest {
-                name: "safe-aad-test".into(),
-                description: String::new(),
-                members: vec![sa_bob_kp],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            })
-            .unwrap();
-        let SendResult::FoundingGroupCreated { welcomes: w_sa } = res_sa else {
-            panic!("expected FoundingGroupCreated");
-        };
-        let wire_w_sa = seal_and_bind(&mut sa_alice, &w_sa);
-        assert_eq!(join_raw(&mut sa_bob, wire_w_sa[0].clone()).unwrap(), gid_sa);
+        let gid_sa = found_and_join(
+            &mut sa_alice,
+            group_request("safe-aad-test", vec![sa_bob_kp]),
+            [&mut sa_bob],
+        );
 
         let sa_alice_crypto = new_crypto();
         let sa_alice_provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
@@ -2019,7 +1743,7 @@ fn anti_downgrade_and_invalid_locations() {
             .unwrap();
 
         let sa_app_payload = MarmotAppEvent::new(
-            hex::encode(pad32(b"sa-alice")),
+            hex::encode(valid_identity(b"sa-alice")),
             TEST_EPOCH_REUSE_BASE,
             cgka_traits::MARMOT_APP_EVENT_KIND_CHAT,
             vec![],
@@ -2027,7 +1751,7 @@ fn anti_downgrade_and_invalid_locations() {
         )
         .encode()
         .unwrap();
-        let sa_charlie_kp = parse_wire_kp(&charlie.fresh_key_package().unwrap());
+        let sa_charlie_kp = parse_mls_key_package(&charlie.fresh_key_package().unwrap());
 
         for comp_id in [
             ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
@@ -2096,7 +1820,7 @@ fn anti_downgrade_and_invalid_locations() {
 
     // 5. GroupInfo[0x8011] rejected on Welcome join (EngineError::InvalidWelcome).
     {
-        let charlie_kp = parse_wire_kp(&charlie.fresh_key_package().unwrap());
+        let charlie_kp = parse_mls_key_package(&charlie.fresh_key_package().unwrap());
         let mut gi_dict = AppDataDictionary::new();
         gi_dict.insert(
             ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID,
@@ -2125,16 +1849,7 @@ fn anti_downgrade_and_invalid_locations() {
         alice_mls
             .clear_pending_commit(alice_provider.storage())
             .unwrap();
-        let wire_msg = TransportMessage {
-            id: sha256_id(&welcome_bytes),
-            payload: welcome_bytes,
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("crafted-welcome".into()),
-            envelope: TransportEnvelope::Welcome {
-                recipient: charlie.self_id(),
-            },
-        };
+        let wire_msg = crafted_welcome(welcome_bytes, charlie.self_id());
         assert!(matches!(
             join_raw(&mut charlie, wire_msg),
             Err(EngineError::InvalidWelcome)
@@ -2144,16 +1859,18 @@ fn anti_downgrade_and_invalid_locations() {
     // 6. KeyPackage-level 0x8011 + LeafNode advertise<->data mismatches (Invite, Update, UpdatePath).
     {
         let charlie_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-        let mut c = build_engine(
+        let mut c = proof_builder(
             b"kp-loc-charlie",
             charlie_storage.clone(),
             ProofMode::Dual,
             default_group_components(),
             base_registry(),
             FixedClock::at(TEST_EPOCH_REUSE_BASE),
-        );
+        )
+        .build()
+        .unwrap();
         let template = c.fresh_key_package().unwrap();
-        let parsed = parse_wire_kp(&template);
+        let parsed = parse_mls_key_package(&template);
         let base_leaf_exts = parsed.leaf_node().extensions().clone();
 
         // KeyPackage-level app_data_dictionary carrying 0x8011.
@@ -2328,30 +2045,29 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
     let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);
     let pq_calls = Arc::new(AtomicUsize::new(0));
 
-    let signer_v1: Arc<dyn AccountIdentityProofV3Signer> = Arc::new(CountingV3Signer {
-        inner: v3_proof_signer(seed),
-        pq_calls: pq_calls.clone(),
-    });
-    let mut engine1 = EngineBuilder::new(storage.clone())
-        .identity(pad32(seed))
-        .protocol_profile(ProtocolProfile::Current)
-        .account_identity_proof_signer(proof_signer(seed))
-        .account_identity_proof_v3_signer(signer_v1)
-        .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let open = |signer: Arc<dyn AccountIdentityProofV3Signer>| {
+        EngineBuilder::new(storage.clone())
+            .identity(valid_identity(seed))
+            .protocol_profile(ProtocolProfile::Current)
+            .account_identity_proof_signer(proof_signer(seed))
+            .account_identity_proof_v3_signer(signer)
+            .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
+            .peeler(Box::new(MockPeeler))
+            .build()
+            .unwrap()
+    };
+    let open_counting = || {
+        open(Arc::new(CountingV3Signer {
+            inner: v3_proof_signer(seed),
+            pq_calls: pq_calls.clone(),
+        }))
+    };
+    let mut engine1 = open_counting();
+
     assert_eq!(pq_calls.load(Ordering::Relaxed), 1);
 
     let (gid, created) = engine1
-        .create_group(CreateGroupRequest {
-            name: "persist".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
+        .create_group(group_request("persist", vec![]))
         .unwrap();
     if let SendResult::GroupCreated { pending, .. } = created {
         engine1.confirm_published(pending).unwrap();
@@ -2360,19 +2076,7 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
 
     // First restart with the exact same PQ key: stored 0x8011 proof must be reused without signing again,
     // and hydration records the v3 validated tree marker.
-    let signer_v1_again: Arc<dyn AccountIdentityProofV3Signer> = Arc::new(CountingV3Signer {
-        inner: v3_proof_signer(seed),
-        pq_calls: pq_calls.clone(),
-    });
-    let mut engine2 = EngineBuilder::new(storage.clone())
-        .identity(pad32(seed))
-        .protocol_profile(ProtocolProfile::Current)
-        .account_identity_proof_signer(proof_signer(seed))
-        .account_identity_proof_v3_signer(signer_v1_again)
-        .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut engine2 = open_counting();
     assert_eq!(pq_calls.load(Ordering::Relaxed), 1);
     engine2.hydrate_all_stored_groups().unwrap();
     let marker_v3 = storage.validated_tree_marker(&gid).unwrap().unwrap();
@@ -2382,19 +2086,7 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
     storage
         .put_validated_tree_marker(&gid, &[0xde, 0xad])
         .unwrap();
-    let signer_v1_third: Arc<dyn AccountIdentityProofV3Signer> = Arc::new(CountingV3Signer {
-        inner: v3_proof_signer(seed),
-        pq_calls: pq_calls.clone(),
-    });
-    let mut engine2_retry = EngineBuilder::new(storage.clone())
-        .identity(pad32(seed))
-        .protocol_profile(ProtocolProfile::Current)
-        .account_identity_proof_signer(proof_signer(seed))
-        .account_identity_proof_v3_signer(signer_v1_third)
-        .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut engine2_retry = open_counting();
     assert_eq!(pq_calls.load(Ordering::Relaxed), 1);
     engine2_retry.hydrate_all_stored_groups().unwrap();
     assert_eq!(
@@ -2410,42 +2102,13 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
     drop(engine2_retry);
 
     // Restart with a rotated ML-DSA-44 keypair: re-mints 0x8011 and flags leaf stale until SelfUpdate.
-    struct RotatedV3Signer {
-        rotated_pq: MlDsa44ProofKeyPair,
-        identity_seed: &'static [u8],
-    }
-    impl AccountIdentityProofV3Signer for RotatedV3Signer {
-        fn pq_public_key(&self) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
-            self.rotated_pq.public_key()
-        }
-
-        fn sign_classical_v3_proof(
-            &self,
-            request: &AccountIdentityProofV3Request,
-        ) -> Result<[u8; 64], String> {
-            v3_proof_signer(self.identity_seed).sign_classical_v3_proof(request)
-        }
-
-        fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String> {
-            self.rotated_pq.sign_hedged(tbs, &OsEntropy)
-        }
-    }
-
     let rotated_pq = MlDsa44ProofKeyPair::from_seed([0x5a; 32]);
     let expected_rotated_pk = rotated_pq.public_key();
-    let rotated_signer: Arc<dyn AccountIdentityProofV3Signer> = Arc::new(RotatedV3Signer {
-        rotated_pq,
-        identity_seed: seed,
-    });
-    let mut engine3 = EngineBuilder::new(storage.clone())
-        .identity(pad32(seed))
-        .protocol_profile(ProtocolProfile::Current)
-        .account_identity_proof_signer(proof_signer(seed))
-        .account_identity_proof_v3_signer(rotated_signer)
-        .maintenance_sources(Arc::new(clock), Arc::new(OsEntropy))
-        .peeler(Box::new(MockPeeler))
-        .build()
-        .unwrap();
+    let mut engine3 = open(Arc::new(AdoptedV3Signer {
+        classical: v3_proof_signer(seed),
+        pq: rotated_pq,
+        fail: false,
+    }));
     engine3.hydrate_all_stored_groups().unwrap();
 
     let stored_binding = storage
@@ -2467,15 +2130,7 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
             .unwrap()
             .contains(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
     );
-    let SendResult::GroupEvolution { pending, .. } = engine3
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    engine3.confirm_published(pending).unwrap();
+    publish_self_update(&mut engine3, &gid);
     assert!(
         engine3
             .own_leaf_missing_app_components(&gid)
@@ -2500,6 +2155,30 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
         expected_rotated_pk
     );
 }
+struct AdoptedV3Signer {
+    classical: Arc<dyn AccountIdentityProofV3Signer>,
+    pq: MlDsa44ProofKeyPair,
+    fail: bool,
+}
+impl AccountIdentityProofV3Signer for AdoptedV3Signer {
+    fn pq_public_key(&self) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
+        self.pq.public_key()
+    }
+
+    fn sign_classical_v3_proof(
+        &self,
+        request: &AccountIdentityProofV3Request,
+    ) -> Result<[u8; 64], String> {
+        self.classical.sign_classical_v3_proof(request)
+    }
+
+    fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String> {
+        if self.fail {
+            return Err("signer unavailable".into());
+        }
+        self.pq.sign_hedged(tbs, &OsEntropy)
+    }
+}
 
 /// Adopting the account's `ML-DSA-44` key while running (mdk#4174) signs new
 /// `0x8011` proofs under it, so the leaf and KeyPackages that carry the old key
@@ -2507,52 +2186,20 @@ fn persistence_pq_rotation_and_tree_marker_v3() {
 /// old proofs in use.
 #[test]
 fn a_replaced_v3_signer_re_proofs_and_stales_old_key_material() {
-    struct AdoptedV3Signer {
-        classical: Arc<dyn AccountIdentityProofV3Signer>,
-        pq: MlDsa44ProofKeyPair,
-        fail: bool,
-    }
-    impl AccountIdentityProofV3Signer for AdoptedV3Signer {
-        fn pq_public_key(&self) -> [u8; ML_DSA_44_PUBLIC_KEY_LEN] {
-            self.pq.public_key()
-        }
-
-        fn sign_classical_v3_proof(
-            &self,
-            request: &AccountIdentityProofV3Request,
-        ) -> Result<[u8; 64], String> {
-            self.classical.sign_classical_v3_proof(request)
-        }
-
-        fn sign_pq_v3_proof(&self, tbs: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_LEN], String> {
-            if self.fail {
-                return Err("signer unavailable".into());
-            }
-            self.pq.sign_hedged(tbs, &OsEntropy)
-        }
-    }
-
     let seed = b"adopt-v3";
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine = build_engine(
+    let mut engine = proof_builder(
         seed,
         storage.clone(),
         ProofMode::Dual,
         default_group_components(),
         base_registry(),
         FixedClock::at(TEST_EPOCH_REUSE_BASE),
-    );
+    )
+    .build()
+    .unwrap();
     let own_key = engine.own_account_pq_pubkey(DEFAULT_CIPHERSUITE).unwrap();
-    let (gid, created) = engine
-        .create_group(CreateGroupRequest {
-            name: "adopt".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
+    let (gid, created) = engine.create_group(group_request("adopt", vec![])).unwrap();
     if let SendResult::GroupCreated { pending, .. } = created {
         engine.confirm_published(pending).unwrap();
     }
@@ -2626,46 +2273,39 @@ fn reinit_v3_anti_downgrade_checks() {
     let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut comps = default_group_components();
-    comps.insert(NOSTR_ROUTING_COMPONENT_ID);
-    comps.insert(GROUP_REINIT_COMPONENT_ID);
+    let comps = reinit_components();
 
-    let mut alice = build_engine(
+    let mut alice = proof_builder(
         b"reinit-v3-alice",
         alice_storage.clone(),
         ProofMode::Dual,
         comps.clone(),
         base_registry(),
         clock.clone(),
-    );
-    let mut bob = build_engine(
+    )
+    .build()
+    .unwrap();
+    let mut bob = proof_builder(
         b"reinit-v3-bob",
         bob_storage,
         ProofMode::Dual,
         comps,
         base_registry(),
         clock,
-    );
+    )
+    .build()
+    .unwrap();
 
-    let routing = NostrRoutingV1::new([0x31; 32], vec!["wss://relay.one".to_owned()]).unwrap();
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "ReInit AntiDowngrade".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(&routing).unwrap(),
-            }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wires = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, wires[0].clone()).unwrap();
+    let gid = found_and_join(
+        &mut alice,
+        routed_group(
+            "ReInit AntiDowngrade",
+            vec![bob.fresh_key_package().unwrap()],
+            [0x31; 32],
+            "wss://relay.one",
+        ),
+        [&mut bob],
+    );
 
     // Group starts on {0x8011}. Try crafting a ReInitProposal dropping 0x8011 and reverting to {0x8009}.
     let pq_suite = Ciphersuite::try_from(PQ_SUITE_U16).unwrap();
@@ -2744,117 +2384,105 @@ fn reinit_v3_anti_downgrade_checks() {
 }
 
 #[cfg(feature = "pq-ciphersuites-experimental")]
-#[test]
-fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
-    use cgka_traits::engine::GroupStateChange;
+fn build_pq_client(
+    seed: &[u8],
+    storage: SqliteAccountStorage,
+    mode: ProofMode,
+    clock: &FixedClock,
+) -> Engine<SqliteAccountStorage> {
+    proof_builder(
+        seed,
+        storage,
+        mode,
+        reinit_components(),
+        base_registry(),
+        clock.clone(),
+    )
+    .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+    .build()
+    .unwrap()
+}
 
-    const PQ_SUITE: Ciphersuite =
-        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
-    let now_secs = SystemWallClock.now().0;
-    let clock = FixedClock::at(now_secs);
-
-    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut comps = default_group_components();
-    comps.insert(NOSTR_ROUTING_COMPONENT_ID);
-    comps.insert(GROUP_REINIT_COMPONENT_ID);
-
-    let build_pq_client = |seed: &[u8],
-                           storage: SqliteAccountStorage,
-                           mode: ProofMode|
-     -> Engine<SqliteAccountStorage> {
-        let mut builder = EngineBuilder::new(storage)
-            .identity(pad32(seed))
-            .protocol_profile(ProtocolProfile::Current)
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-            .feature_registry(base_registry())
-            .supported_app_components(comps.clone())
-            .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler));
-        match mode {
-            ProofMode::V2Only => {
-                builder = builder.account_identity_proof_signer(proof_signer(seed));
-            }
-            ProofMode::Dual => {
-                builder = builder
-                    .account_identity_proof_signer(proof_signer(seed))
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed));
-            }
-            ProofMode::V3Only => {
-                builder = builder
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed))
-                    .account_identity_proof_v3_only();
-            }
-        }
-        builder.build().unwrap()
-    };
-
-    // Start Alice dual (v2+v3) and Bob v2-only so G_old begins on {0x8009}.
-    let mut alice = build_pq_client(b"pq-reinit-alice", alice_storage.clone(), ProofMode::Dual);
-    let mut bob = build_pq_client(b"pq-reinit-bob", bob_storage.clone(), ProofMode::V2Only);
-
-    let routing = NostrRoutingV1::new([0x41; 32], vec!["wss://relay.reinit".to_owned()]).unwrap();
-    let (old_gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "PQ ReInit Group".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(&routing).unwrap(),
-            }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wire_w = seal_and_bind(&mut alice, &welcomes);
-    assert_eq!(join_raw(&mut bob, wire_w[0].clone()).unwrap(), old_gid);
-    assert!(
-        required_component_set(&alice, &old_gid).contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
-    );
-    assert!(
-        !required_component_set(&alice, &old_gid).contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
-    );
-
-    // Bob upgrades to Dual (v2+v3) and commits SelfUpdate so his G_old leaf now carries 0x8011,
-    // while G_old remains {0x8009}-only.
-    drop(bob);
-    let mut bob = build_pq_client(b"pq-reinit-bob", bob_storage.clone(), ProofMode::Dual);
-    bob.hydrate_all_stored_groups().unwrap();
-    let SendResult::GroupEvolution { msg, pending, .. } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: old_gid.clone(),
-        })
-        .unwrap()
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn send_offer(
+    creator: &mut Engine<SqliteAccountStorage>,
+    peer: &mut Engine<SqliteAccountStorage>,
+    gid: &GroupId,
+    content: String,
+) {
+    let SendResult::ApplicationMessage { msg, .. } =
+        peer.send_reinit_key_package_offer(gid, content).unwrap()
     else {
-        panic!("expected SelfUpdate GroupEvolution");
+        panic!("expected ApplicationMessage for ReInit offer");
     };
-    bob.confirm_published(pending).unwrap();
-    deliver_commit(&mut alice, &old_gid, msg);
+    assert_eq!(creator.ingest(msg).unwrap(), IngestOutcome::Processed);
+}
 
-    // Seed a valid-signature 0x0020 0x8009-only ReInit offer for Bob's current leaf key on Alice.
-    // Because G_old requires {0x8009}, the offer is syntactically valid for {0x8009}, YET
-    // `RequireV3Only` MUST reject it against `ReInit.extensions` (`reinit_missing_valid_leaf_offer`).
-    let bob_mls = load_mls_group(&bob_storage, &old_gid);
-    let bob_old_leaf = bob_mls.own_leaf_node().unwrap();
-    let bob_old_leaf_pk = bob_old_leaf.signature_key().as_slice().to_vec();
-    let bob_old_signer = signer_for(&bob_storage, &bob.self_id(), DEFAULT_CIPHERSUITE);
-    let bob_crypto = new_crypto();
-    let bob_provider =
-        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&bob_crypto, bob_storage.mls_storage());
-    let pq_signer =
-        SignatureKeyPair::generate(&bob_crypto, PQ_SUITE.signature_algorithm()).unwrap();
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn exchange_offer(
+    creator: &mut Engine<SqliteAccountStorage>,
+    peer: &mut Engine<SqliteAccountStorage>,
+    gid: &GroupId,
+    now_secs: u64,
+    request_id: String,
+) {
+    let request = MarmotAppEvent::new(
+        hex::encode(creator.self_id().as_slice()),
+        now_secs,
+        KIND_REINIT_KEY_PACKAGE_REQUEST,
+        Vec::new(),
+        ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), request_id)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    );
+    let plan = peer
+        .handle_inbound_reinit_request(gid, 0, &creator.self_id(), &request)
+        .unwrap()
+        .expect("v3 offer plan expected");
+    send_offer(creator, peer, gid, plan.offer_content_base64);
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn publish_reinit(
+    creator: &mut Engine<SqliteAccountStorage>,
+    peer: &mut Engine<SqliteAccountStorage>,
+    prepared: SendResult,
+) {
+    let SendResult::GroupEvolution { msg, pending, .. } = prepared else {
+        panic!("expected GroupEvolution for ReInit commit");
+    };
+    creator.confirm_published(pending).unwrap();
+    assert!(matches!(
+        peer.ingest(msg).unwrap(),
+        IngestOutcome::Processed | IngestOutcome::Buffered { .. }
+    ));
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+fn signed_v2_offer(
+    storage: &SqliteAccountStorage,
+    member: &MemberId,
+    seed: &[u8],
+    gid: &GroupId,
+    now_secs: u64,
+) -> ReInitKeyPackageOfferV1 {
+    let mls = load_mls_group(storage, gid);
+    let old_leaf = mls.own_leaf_node().unwrap();
+    let old_leaf_pk = old_leaf.signature_key().as_slice().to_vec();
+    let old_signer = signer_for(storage, member, DEFAULT_CIPHERSUITE);
+    let crypto = new_crypto();
+    let provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
+    let pq_signer = SignatureKeyPair::generate(&crypto, PQ_SUITE.signature_algorithm()).unwrap();
     let leaf_proof = ReInitLeafProofV1 {
-        old_leaf_index: bob_mls.own_leaf_index().u32(),
-        predecessor_signature: bob_old_signer
+        old_leaf_index: mls.own_leaf_index().u32(),
+        predecessor_signature: old_signer
             .sign(
                 &reinit_leaf_proof_sign_content(&ReInitLeafProofContentV1 {
-                    old_group_id: old_gid.as_slice().to_vec(),
-                    old_leaf_index: bob_mls.own_leaf_index().u32(),
-                    old_leaf_signature_key: bob_old_leaf_pk.clone(),
+                    old_group_id: gid.as_slice().to_vec(),
+                    old_leaf_index: mls.own_leaf_index().u32(),
+                    old_leaf_signature_key: old_leaf_pk,
                     new_leaf_signature_key: pq_signer.public().to_vec(),
                 })
                 .unwrap(),
@@ -2864,7 +2492,7 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
             .to_vec(),
     };
     let mut v2_offer_dict = AppDataDictionary::new();
-    let mut v2_offer_comps = comps.clone();
+    let mut v2_offer_comps = reinit_components();
     v2_offer_comps.insert(APP_COMPONENTS_COMPONENT_ID);
     v2_offer_comps.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
     v2_offer_dict.insert(
@@ -2872,12 +2500,12 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
         encode_components_list(&v2_offer_comps),
     );
     let v2_offer_proof = account_identity_proof_component(
-        bob.self_id().as_slice(),
+        member.as_slice(),
         pq_signer.public(),
         PQ_SUITE,
         PQ_SUITE.signature_algorithm(),
         now_secs,
-        proof_signer(b"pq-reinit-bob").as_ref(),
+        proof_signer(seed).as_ref(),
     )
     .unwrap();
     v2_offer_dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, v2_offer_proof);
@@ -2892,11 +2520,11 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
         ))
         .unwrap();
     let pq_cred = CredentialWithKey {
-        credential: bob_old_leaf.credential().clone(),
+        credential: old_leaf.credential().clone(),
         signature_key: pq_signer.public().into(),
     };
     let stale_v2_kp = MlsKeyPackage::builder()
-        .leaf_node_capabilities(bob_old_leaf.capabilities().clone())
+        .leaf_node_capabilities(old_leaf.capabilities().clone())
         .leaf_node_extensions(v2_offer_leaf_exts)
         .key_package_lifetime(openmls::prelude::Lifetime::init(
             now_secs.saturating_sub(10),
@@ -2904,8 +2532,8 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
         ))
         .build(
             PQ_SUITE,
-            &bob_provider,
-            &pq_signer.signer(bob_provider.crypto()),
+            &provider,
+            &pq_signer.signer(provider.crypto()),
             pq_cred,
         )
         .unwrap()
@@ -2914,26 +2542,86 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     let stale_v2_kp_bytes = MlsMessageOut::from(stale_v2_kp)
         .tls_serialize_detached()
         .unwrap();
-    let stale_v2_offer_b64 = ReInitKeyPackageOfferV1 {
+    ReInitKeyPackageOfferV1 {
         target_ciphersuite: u16::from(PQ_SUITE),
-        sender_leaf_index: bob_mls.own_leaf_index().u32(),
-        sending_epoch: bob_mls.epoch().as_u64(),
-        key_package: stale_v2_kp_bytes.clone(),
+        sender_leaf_index: mls.own_leaf_index().u32(),
+        sending_epoch: mls.epoch().as_u64(),
+        key_package: stale_v2_kp_bytes,
     }
-    .encode_base64()
-    .unwrap();
-    let SendResult::ApplicationMessage {
-        msg: stale_offer_msg,
-        ..
-    } = bob
-        .send_reinit_key_package_offer(&old_gid, stale_v2_offer_b64)
-        .unwrap()
-    else {
-        panic!("expected ApplicationMessage for stale v2 offer");
-    };
-    assert_eq!(
-        alice.ingest(stale_offer_msg).unwrap(),
-        IngestOutcome::Processed
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+#[test]
+fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
+    use cgka_traits::engine::GroupStateChange;
+
+    let now_secs = SystemWallClock.now().0;
+    let clock = FixedClock::at(now_secs);
+
+    let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+
+    // Start Alice dual (v2+v3) and Bob v2-only so G_old begins on {0x8009}.
+    let mut alice = build_pq_client(
+        b"pq-reinit-alice",
+        alice_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
+
+    let mut bob = build_pq_client(
+        b"pq-reinit-bob",
+        bob_storage.clone(),
+        ProofMode::V2Only,
+        &clock,
+    );
+
+    let old_gid = found_and_join(
+        &mut alice,
+        routed_group(
+            "PQ ReInit Group",
+            vec![bob.fresh_key_package().unwrap()],
+            [0x41; 32],
+            "wss://relay.reinit",
+        ),
+        [&mut bob],
+    );
+    assert!(
+        required_component_set(&alice, &old_gid).contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+    );
+    assert!(
+        !required_component_set(&alice, &old_gid).contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
+    );
+
+    // Bob upgrades to Dual (v2+v3) and commits SelfUpdate so his G_old leaf now carries 0x8011,
+    // while G_old remains {0x8009}-only.
+    drop(bob);
+    let mut bob = build_pq_client(
+        b"pq-reinit-bob",
+        bob_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
+
+    bob.hydrate_all_stored_groups().unwrap();
+    let msg = publish_self_update(&mut bob, &old_gid);
+    deliver_commit(&mut alice, &old_gid, msg);
+
+    // Seed a valid-signature 0x0020 0x8009-only ReInit offer for Bob's current leaf key on Alice.
+    // Because G_old requires {0x8009}, the offer is syntactically valid for {0x8009}, YET
+    // `RequireV3Only` MUST reject it against `ReInit.extensions` (`reinit_missing_valid_leaf_offer`).
+    let stale = signed_v2_offer(
+        &bob_storage,
+        &bob.self_id(),
+        b"pq-reinit-bob",
+        &old_gid,
+        now_secs,
+    );
+    send_offer(
+        &mut alice,
+        &mut bob,
+        &old_gid,
+        stale.encode_base64().unwrap(),
     );
     assert_eq!(
         alice_storage
@@ -2961,27 +2649,7 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     // Bob now mints a valid v3-equipped 0x0020 ReInit offer and broadcasts it via kind 462 -> 463.
     // Advance clock by 1s so the v3 offer deterministically outranks the earlier stale v2 offer in `offer_sort_key`.
     clock.0.store(now_secs + 1, Ordering::Relaxed);
-    let req_event = MarmotAppEvent::new(
-        hex::encode(alice.self_id().as_slice()),
-        now_secs + 1,
-        KIND_REINIT_KEY_PACKAGE_REQUEST,
-        Vec::new(),
-        ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "b".repeat(64))
-            .unwrap()
-            .encode()
-            .unwrap(),
-    );
-    let plan = bob
-        .handle_inbound_reinit_request(&old_gid, 0, &alice.self_id(), &req_event)
-        .unwrap()
-        .expect("v3 offer plan expected");
-    let SendResult::ApplicationMessage { msg: offer_msg, .. } = bob
-        .send_reinit_key_package_offer(&old_gid, plan.offer_content_base64)
-        .unwrap()
-    else {
-        panic!("expected ApplicationMessage for v3 offer");
-    };
-    assert_eq!(alice.ingest(offer_msg).unwrap(), IngestOutcome::Processed);
+    exchange_offer(&mut alice, &mut bob, &old_gid, now_secs + 1, "b".repeat(64));
     // Retains separate slots per carried AccountProofSet (V2-only + V3-carrying).
     assert_eq!(
         alice_storage
@@ -2996,28 +2664,11 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     // `record_valid_reinit_offer_in_group` replaces only the V2-only slot and preserves the V3 slot
     // so `RequireV3Only` still falls back to and succeeds with the V3 offer.
     clock.0.store(now_secs + 2, Ordering::Relaxed);
-    let SendResult::ApplicationMessage {
-        msg: newer_stale_v2_msg,
-        ..
-    } = bob
-        .send_reinit_key_package_offer(
-            &old_gid,
-            ReInitKeyPackageOfferV1 {
-                target_ciphersuite: u16::from(PQ_SUITE),
-                sender_leaf_index: bob_mls.own_leaf_index().u32(),
-                sending_epoch: bob_mls.epoch().as_u64(),
-                key_package: stale_v2_kp_bytes,
-            }
-            .encode_base64()
-            .unwrap(),
-        )
-        .unwrap()
-    else {
-        panic!("expected ApplicationMessage for newer V2-only offer");
-    };
-    assert_eq!(
-        alice.ingest(newer_stale_v2_msg).unwrap(),
-        IngestOutcome::Processed
+    send_offer(
+        &mut alice,
+        &mut bob,
+        &old_gid,
+        stale.encode_base64().unwrap(),
     );
     assert_eq!(
         alice_storage
@@ -3031,26 +2682,15 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     // Stage and settle Phase-1 ReInit with RequireV3Only (using the replacement v3 offer).
     alice.drain_events();
     bob.drain_events();
-    let SendResult::GroupEvolution {
-        msg: reinit_commit_msg,
-        pending: reinit_pending,
-        ..
-    } = alice
+    let prepared = alice
         .prepare_reinit_commit_with_account_proof_transition(
             &old_gid,
             PQ_SUITE,
             None,
             ReInitAccountProofTransition::RequireV3Only,
         )
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution for ReInit Commit");
-    };
-    alice.confirm_published(reinit_pending).unwrap();
-    assert!(matches!(
-        bob.ingest(reinit_commit_msg).unwrap(),
-        IngestOutcome::Processed | IngestOutcome::Buffered { .. }
-    ));
+        .unwrap();
+    publish_reinit(&mut alice, &mut bob, prepared);
     let bob_conv = bob
         .converge_stored_openmls_messages_at(&old_gid, now_secs.saturating_mul(1_000) + 60_000)
         .unwrap();
@@ -3110,84 +2750,21 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     };
     assert_eq!(bob.ingest(chat_msg).unwrap(), IngestOutcome::Processed);
 
-    // Also verify `enable_account_identity_proof_v3` evicts retained 0x8009-only offers, and
-    // `Preserve` preserves {0x8011}-only across a second ReInit if needed: start a dual pair
-    // on {0x8009} -> add stale offer -> enable 0x8011 -> verify eviction, then create a {0x8011}
-    // group -> `prepare_reinit_commit(..., Preserve)` -> verify G_new keeps {0x8011}.
-    let (evict_gid, evict_created) = alice
-        .create_group(CreateGroupRequest {
-            name: "Evict Offer".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(
-                    &NostrRoutingV1::new([0x42; 32], vec!["wss://relay.reinit".to_owned()])
-                        .unwrap(),
-                )
-                .unwrap(),
-            }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated {
-        welcomes: evict_welcomes,
-    } = evict_created
-    else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wire_evict = seal_and_bind(&mut alice, &evict_welcomes);
-    join_raw(&mut bob, wire_evict[0].clone()).unwrap();
-    // evict_gid starts directly on {0x8011} (since both Alice and Bob are Dual). Inject a
-    // {0x8009}-only group? Instead test `Preserve` directly on `evict_gid`!
-    let evict_req = MarmotAppEvent::new(
-        hex::encode(alice.self_id().as_slice()),
-        now_secs,
-        KIND_REINIT_KEY_PACKAGE_REQUEST,
-        Vec::new(),
-        ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "c".repeat(64))
-            .unwrap()
-            .encode()
-            .unwrap(),
+    let evict_gid = found_and_join(
+        &mut alice,
+        routed_group(
+            "Evict Offer",
+            vec![bob.fresh_key_package().unwrap()],
+            [0x42; 32],
+            "wss://relay.reinit",
+        ),
+        [&mut bob],
     );
-    let preserve_plan = bob
-        .handle_inbound_reinit_request(&evict_gid, 0, &alice.self_id(), &evict_req)
-        .unwrap()
-        .unwrap();
-    let SendResult::ApplicationMessage {
-        msg: preserve_offer_msg,
-        ..
-    } = bob
-        .send_reinit_key_package_offer(&evict_gid, preserve_plan.offer_content_base64)
-        .unwrap()
-    else {
-        panic!("expected ApplicationMessage");
-    };
-    assert_eq!(
-        alice.ingest(preserve_offer_msg).unwrap(),
-        IngestOutcome::Processed
-    );
-
-    // Seed an unrelated 0x8009-only offer on `evict_gid` AND trigger `apply_commit_incarnations_and_evict_offers`
-    // via adding an optional required component: since `G` wasn't requiring it before, wait - seed a
-    // synthetic valid-key 0x8009-only offer while `evict_gid` was in `{0x8009}`? Even cleaner: verify
-    // `Preserve` on `{0x8011}`-only `evict_gid` succeeds and keeps `{0x8011}`-only!
-    let SendResult::GroupEvolution {
-        msg: p_reinit_msg,
-        pending: p_reinit_pending,
-        ..
-    } = alice
+    exchange_offer(&mut alice, &mut bob, &evict_gid, now_secs, "c".repeat(64));
+    let prepared = alice
         .prepare_reinit_commit(&evict_gid, PQ_SUITE, None)
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    alice.confirm_published(p_reinit_pending).unwrap();
-    assert!(matches!(
-        bob.ingest(p_reinit_msg).unwrap(),
-        IngestOutcome::Processed | IngestOutcome::Buffered { .. }
-    ));
+        .unwrap();
+    publish_reinit(&mut alice, &mut bob, prepared);
     let _ = bob
         .converge_stored_openmls_messages_at(&evict_gid, now_secs.saturating_mul(1_000) + 120_000)
         .unwrap();
@@ -3206,138 +2783,44 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
     // Also test stale 0x8009-only offer eviction on `0x8011` activation:
     // Alice (Dual) + Carol (V2Only -> restarts Dual -> SelfUpdate -> Bob-less 2-party {0x8009}).
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut carol = build_pq_client(b"pq-evict-carol", carol_storage.clone(), ProofMode::V2Only);
-    let (ev_gid, ev_created) = alice
-        .create_group(CreateGroupRequest {
-            name: "EvictOnActivate".into(),
-            description: String::new(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated {
-        welcomes: ev_welcomes,
-    } = ev_created
-    else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wire_ev = seal_and_bind(&mut alice, &ev_welcomes);
-    join_raw(&mut carol, wire_ev[0].clone()).unwrap();
+    let mut carol = build_pq_client(
+        b"pq-evict-carol",
+        carol_storage.clone(),
+        ProofMode::V2Only,
+        &clock,
+    );
+
+    let ev_gid = found_and_join(
+        &mut alice,
+        group_request("EvictOnActivate", vec![carol.fresh_key_package().unwrap()]),
+        [&mut carol],
+    );
     drop(carol);
-    let mut carol = build_pq_client(b"pq-evict-carol", carol_storage.clone(), ProofMode::Dual);
+    let mut carol = build_pq_client(
+        b"pq-evict-carol",
+        carol_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
+
     carol.hydrate_all_stored_groups().unwrap();
-    let SendResult::GroupEvolution {
-        msg: c_upd_msg,
-        pending: c_upd_pending,
-        ..
-    } = carol
-        .send(SendIntent::SelfUpdate {
-            group_id: ev_gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected SelfUpdate");
-    };
-    carol.confirm_published(c_upd_pending).unwrap();
+    let c_upd_msg = publish_self_update(&mut carol, &ev_gid);
     deliver_commit(&mut alice, &ev_gid, c_upd_msg);
 
-    let carol_mls = load_mls_group(&carol_storage, &ev_gid);
-    let carol_leaf = carol_mls.own_leaf_node().unwrap();
-    let carol_pk = carol_leaf.signature_key().as_slice().to_vec();
-    let carol_old_signer = signer_for(&carol_storage, &carol.self_id(), DEFAULT_CIPHERSUITE);
-    let carol_crypto = new_crypto();
-    let carol_provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
-        &carol_crypto,
-        carol_storage.mls_storage(),
+    let stale = signed_v2_offer(
+        &carol_storage,
+        &carol.self_id(),
+        b"pq-evict-carol",
+        &ev_gid,
+        now_secs,
     );
-    let carol_pq_signer =
-        SignatureKeyPair::generate(&carol_crypto, PQ_SUITE.signature_algorithm()).unwrap();
-    let carol_leaf_proof = ReInitLeafProofV1 {
-        old_leaf_index: carol_mls.own_leaf_index().u32(),
-        predecessor_signature: carol_old_signer
-            .sign(
-                &reinit_leaf_proof_sign_content(&ReInitLeafProofContentV1 {
-                    old_group_id: ev_gid.as_slice().to_vec(),
-                    old_leaf_index: carol_mls.own_leaf_index().u32(),
-                    old_leaf_signature_key: carol_pk,
-                    new_leaf_signature_key: carol_pq_signer.public().to_vec(),
-                })
-                .unwrap(),
-            )
-            .unwrap()
-            .as_slice()
-            .to_vec(),
-    };
-    let mut c_v2_dict = AppDataDictionary::new();
-    let mut c_v2_comps = comps;
-    c_v2_comps.insert(APP_COMPONENTS_COMPONENT_ID);
-    c_v2_comps.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
-    c_v2_dict.insert(
-        APP_COMPONENTS_COMPONENT_ID,
-        encode_components_list(&c_v2_comps),
+    send_offer(
+        &mut alice,
+        &mut carol,
+        &ev_gid,
+        stale.encode_base64().unwrap(),
     );
-    c_v2_dict.insert(
-        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
-        account_identity_proof_component(
-            carol.self_id().as_slice(),
-            carol_pq_signer.public(),
-            PQ_SUITE,
-            PQ_SUITE.signature_algorithm(),
-            now_secs,
-            proof_signer(b"pq-evict-carol").as_ref(),
-        )
-        .unwrap(),
-    );
-    c_v2_dict.insert(
-        GROUP_REINIT_COMPONENT_ID,
-        encode_reinit_leaf_proof_v1(&carol_leaf_proof).unwrap(),
-    );
-    let mut c_v2_exts = Extensions::empty();
-    c_v2_exts
-        .add_or_replace(Extension::AppDataDictionary(
-            AppDataDictionaryExtension::new(c_v2_dict),
-        ))
-        .unwrap();
-    let carol_stale_kp = MlsKeyPackage::builder()
-        .leaf_node_capabilities(carol_leaf.capabilities().clone())
-        .leaf_node_extensions(c_v2_exts)
-        .key_package_lifetime(openmls::prelude::Lifetime::init(
-            now_secs.saturating_sub(10),
-            now_secs + 1_000_000,
-        ))
-        .build(
-            PQ_SUITE,
-            &carol_provider,
-            &carol_pq_signer.signer(carol_provider.crypto()),
-            CredentialWithKey {
-                credential: carol_leaf.credential().clone(),
-                signature_key: carol_pq_signer.public().into(),
-            },
-        )
-        .unwrap()
-        .key_package()
-        .clone();
-    let carol_stale_b64 = ReInitKeyPackageOfferV1 {
-        target_ciphersuite: u16::from(PQ_SUITE),
-        sender_leaf_index: carol_mls.own_leaf_index().u32(),
-        sending_epoch: carol_mls.epoch().as_u64(),
-        key_package: MlsMessageOut::from(carol_stale_kp)
-            .tls_serialize_detached()
-            .unwrap(),
-    }
-    .encode_base64()
-    .unwrap();
-    let SendResult::ApplicationMessage {
-        msg: c_offer_msg, ..
-    } = carol
-        .send_reinit_key_package_offer(&ev_gid, carol_stale_b64)
-        .unwrap()
-    else {
-        panic!("expected ApplicationMessage");
-    };
-    assert_eq!(alice.ingest(c_offer_msg).unwrap(), IngestOutcome::Processed);
+
     assert_eq!(
         alice_storage
             .get_group(&ev_gid)
@@ -3373,77 +2856,32 @@ fn reinit_v3_end_to_end_pq_upgrade_and_offer_eviction() {
 #[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
-    const PQ_SUITE: Ciphersuite =
-        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
     let now_secs = SystemWallClock.now().0;
     let clock = FixedClock::at(now_secs);
-
-    let mut comps = default_group_components();
-    comps.insert(NOSTR_ROUTING_COMPONENT_ID);
-    comps.insert(GROUP_REINIT_COMPONENT_ID);
-
-    let build_pq_client = |seed: &[u8],
-                           storage: SqliteAccountStorage,
-                           mode: ProofMode|
-     -> Engine<SqliteAccountStorage> {
-        let mut builder = EngineBuilder::new(storage)
-            .identity(pad32(seed))
-            .protocol_profile(ProtocolProfile::Current)
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-            .feature_registry(base_registry())
-            .supported_app_components(comps.clone())
-            .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler));
-        match mode {
-            ProofMode::V2Only => {
-                builder = builder.account_identity_proof_signer(proof_signer(seed));
-            }
-            ProofMode::Dual => {
-                builder = builder
-                    .account_identity_proof_signer(proof_signer(seed))
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed));
-            }
-            ProofMode::V3Only => {
-                builder = builder
-                    .account_identity_proof_v3_signer(v3_proof_signer(seed))
-                    .account_identity_proof_v3_only();
-            }
-        }
-        builder.build().unwrap()
-    };
 
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut alice = build_pq_client(b"pq-keepv2-alice", alice_storage.clone(), ProofMode::Dual);
-    let mut bob = build_pq_client(b"pq-keepv2-bob", bob_storage, ProofMode::Dual);
+    let mut alice = build_pq_client(
+        b"pq-keepv2-alice",
+        alice_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
+
+    let mut bob = build_pq_client(b"pq-keepv2-bob", bob_storage, ProofMode::Dual, &clock);
 
     // 1. On an already `{0x8011}`-only group, `RequireV3AndKeepV2` MUST refuse to re-add `0x8009`.
-    let (v3_gid, v3_created) = alice
-        .create_group(CreateGroupRequest {
-            name: "V3 Only Group".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(
-                    &NostrRoutingV1::new([0x51; 32], vec!["wss://relay.reinit".to_owned()])
-                        .unwrap(),
-                )
-                .unwrap(),
-            }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated {
-        welcomes: v3_welcomes,
-    } = v3_created
-    else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wire_v3 = seal_and_bind(&mut alice, &v3_welcomes);
-    join_raw(&mut bob, wire_v3[0].clone()).unwrap();
+    let v3_gid = found_and_join(
+        &mut alice,
+        routed_group(
+            "V3 Only Group",
+            vec![bob.fresh_key_package().unwrap()],
+            [0x51; 32],
+            "wss://relay.reinit",
+        ),
+        [&mut bob],
+    );
     let readd_err = alice
         .prepare_reinit_commit_with_account_proof_transition(
             &v3_gid,
@@ -3462,97 +2900,46 @@ fn pq_reinit_require_v3_and_keep_v2_transition_and_rejection() {
 
     // 2. On a `{0x8009}` group where Carol upgrades to Dual before ReInit,
     // `RequireV3AndKeepV2` succeeds and `G_new` requires both `0x8009` and `0x8011`.
-    let mut carol = build_pq_client(b"pq-keepv2-carol", carol_storage.clone(), ProofMode::V2Only);
-    let (v2_gid, v2_created) = alice
-        .create_group(CreateGroupRequest {
-            name: "V2 Upgrade Dual ReInit".into(),
-            description: String::new(),
-            members: vec![carol.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(
-                    &NostrRoutingV1::new([0x52; 32], vec!["wss://relay.reinit".to_owned()])
-                        .unwrap(),
-                )
-                .unwrap(),
-            }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated {
-        welcomes: v2_welcomes,
-    } = v2_created
-    else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wire_v2 = seal_and_bind(&mut alice, &v2_welcomes);
-    join_raw(&mut carol, wire_v2[0].clone()).unwrap();
+    let mut carol = build_pq_client(
+        b"pq-keepv2-carol",
+        carol_storage.clone(),
+        ProofMode::V2Only,
+        &clock,
+    );
+
+    let v2_gid = found_and_join(
+        &mut alice,
+        routed_group(
+            "V2 Upgrade Dual ReInit",
+            vec![carol.fresh_key_package().unwrap()],
+            [0x52; 32],
+            "wss://relay.reinit",
+        ),
+        [&mut carol],
+    );
     assert!(required_component_set(&alice, &v2_gid).contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
     assert!(
         !required_component_set(&alice, &v2_gid).contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
     );
 
     drop(carol);
-    let mut carol = build_pq_client(b"pq-keepv2-carol", carol_storage, ProofMode::Dual);
+    let mut carol = build_pq_client(b"pq-keepv2-carol", carol_storage, ProofMode::Dual, &clock);
+
     carol.hydrate_all_stored_groups().unwrap();
-    let SendResult::GroupEvolution {
-        msg: carol_upd_msg,
-        pending: carol_upd_pending,
-        ..
-    } = carol
-        .send(SendIntent::SelfUpdate {
-            group_id: v2_gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected SelfUpdate GroupEvolution");
-    };
-    carol.confirm_published(carol_upd_pending).unwrap();
+    let carol_upd_msg = publish_self_update(&mut carol, &v2_gid);
     deliver_commit(&mut alice, &v2_gid, carol_upd_msg);
 
-    let req_event = MarmotAppEvent::new(
-        hex::encode(alice.self_id().as_slice()),
-        now_secs,
-        KIND_REINIT_KEY_PACKAGE_REQUEST,
-        Vec::new(),
-        ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "d".repeat(64))
-            .unwrap()
-            .encode()
-            .unwrap(),
-    );
-    let plan = carol
-        .handle_inbound_reinit_request(&v2_gid, 0, &alice.self_id(), &req_event)
-        .unwrap()
-        .expect("carol ReInit offer plan expected");
-    let SendResult::ApplicationMessage { msg: offer_msg, .. } = carol
-        .send_reinit_key_package_offer(&v2_gid, plan.offer_content_base64)
-        .unwrap()
-    else {
-        panic!("expected ApplicationMessage for offer");
-    };
-    assert_eq!(alice.ingest(offer_msg).unwrap(), IngestOutcome::Processed);
+    exchange_offer(&mut alice, &mut carol, &v2_gid, now_secs, "d".repeat(64));
 
-    let SendResult::GroupEvolution {
-        msg: reinit_msg,
-        pending: reinit_pending,
-        ..
-    } = alice
+    let prepared = alice
         .prepare_reinit_commit_with_account_proof_transition(
             &v2_gid,
             PQ_SUITE,
             None,
             ReInitAccountProofTransition::RequireV3AndKeepV2,
         )
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution for RequireV3AndKeepV2 ReInit");
-    };
-    alice.confirm_published(reinit_pending).unwrap();
-    assert!(matches!(
-        carol.ingest(reinit_msg).unwrap(),
-        IngestOutcome::Processed | IngestOutcome::Buffered { .. }
-    ));
+        .unwrap();
+    publish_reinit(&mut alice, &mut carol, prepared);
     assert_eq!(
         carol
             .converge_stored_openmls_messages_at(&v2_gid, now_secs.saturating_mul(1_000) + 60_000)
@@ -3589,14 +2976,8 @@ fn key_package_metadata_exposes_pq_pubkey_and_push_v2_advertisement() {
     let clock = FixedClock::at(TEST_EPOCH_REUSE_BASE);
 
     let storage_no_push = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine_no_push = build_engine(
-        seed,
-        storage_no_push,
-        ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+    let mut engine_no_push = build_engine(seed, storage_no_push, ProofMode::Dual, &clock);
+
     assert!(!engine_no_push.advertises_push_v2());
     assert_eq!(
         engine_no_push.own_account_proof_set(DEFAULT_CIPHERSUITE),
@@ -3623,14 +3004,16 @@ fn key_package_metadata_exposes_pq_pubkey_and_push_v2_advertisement() {
         },
     );
     let storage_push = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut engine_push = build_engine(
+    let mut engine_push = proof_builder(
         seed,
         storage_push,
         ProofMode::Dual,
         default_group_components(),
         push_registry,
         clock,
-    );
+    )
+    .build()
+    .unwrap();
     assert!(engine_push.advertises_push_v2());
     let kp_push = engine_push.fresh_key_package().unwrap();
     let meta_push = cgka_engine::key_package_metadata(&kp_push).unwrap();
@@ -3659,18 +3042,11 @@ fn v2_group_of_v3_capable_members(
         &seed("alice"),
         alice_storage.clone(),
         ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        clock,
     );
-    let mut bob = build_engine(
-        &seed("bob"),
-        bob_storage.clone(),
-        ProofMode::V2Only,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+
+    let mut bob = build_engine(&seed("bob"), bob_storage.clone(), ProofMode::V2Only, clock);
+
     let mut members = vec![bob.fresh_key_package().unwrap()];
     let mut others = Vec::new();
     for index in 0..extra {
@@ -3679,35 +3055,18 @@ fn v2_group_of_v3_capable_members(
             &seed(&format!("extra{index}")),
             storage.clone(),
             ProofMode::Dual,
-            default_group_components(),
-            base_registry(),
-            clock.clone(),
+            clock,
         );
+
         members.push(engine.fresh_key_package().unwrap());
         others.push((engine, storage));
     }
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: tag.into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: if bob_admin {
-                vec![bob.self_id()]
-            } else {
-                vec![]
-            },
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    let wires = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, wires[0].clone()).unwrap();
-    for ((engine, _), wire) in others.iter_mut().zip(&wires[1..]) {
-        join_raw(engine, wire.clone()).unwrap();
+    let mut request = group_request(tag, members);
+    if bob_admin {
+        request.initial_admins.push(bob.self_id());
     }
+    let peers = std::iter::once(&mut bob).chain(others.iter_mut().map(|(engine, _)| engine));
+    let gid = found_and_join(&mut alice, request, peers);
     assert_eq!(
         required_component_set(&alice, &gid)
             .intersection(&BTreeSet::from([
@@ -3720,24 +3079,10 @@ fn v2_group_of_v3_capable_members(
     );
 
     drop(bob);
-    let mut bob = build_engine(
-        &seed("bob"),
-        bob_storage.clone(),
-        ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+    let mut bob = build_engine(&seed("bob"), bob_storage.clone(), ProofMode::Dual, clock);
+
     bob.hydrate_all_stored_groups().unwrap();
-    let SendResult::GroupEvolution { msg, pending, .. } = bob
-        .send(SendIntent::SelfUpdate {
-            group_id: gid.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    bob.confirm_published(pending).unwrap();
+    let msg = publish_self_update(&mut bob, &gid);
     deliver_commit(&mut alice, &gid, msg.clone());
     for (engine, _) in &mut others {
         deliver_commit(engine, &gid, msg.clone());
@@ -3859,12 +3204,14 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
         b"gate-adm-charlie",
         charlie_storage.clone(),
         ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
+
     let template = charlie.fresh_key_package().unwrap();
-    let leaf_exts = parse_wire_kp(&template).leaf_node().extensions().clone();
+    let leaf_exts = parse_mls_key_package(&template)
+        .leaf_node()
+        .extensions()
+        .clone();
     let leaf_dict = leaf_exts.app_data_dictionary().unwrap().dictionary();
     let mut bad_v3 = leaf_dict
         .get(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID)
@@ -3909,7 +3256,7 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
         &alice_storage,
         &alice_id,
         &gid,
-        vec![parse_wire_kp(&hostile_kp)],
+        vec![parse_mls_key_package(&hostile_kp)],
         vec![],
         None,
         true,
@@ -3939,10 +3286,9 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
         b"gate-adm-dave",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
+        &clock,
     );
+
     let mut group_info_dict = AppDataDictionary::new();
     group_info_dict.insert(ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID, vec![0x00]);
     group_info_dict.insert(cgka_traits::NOSTR_WELCOME_WRAP_KEY_COMPONENT_ID, vec![0x00]);
@@ -3957,7 +3303,7 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
         let bundle = mls
             .commit_builder()
             .consume_proposal_store(false)
-            .propose_adds(std::iter::once(parse_wire_kp(
+            .propose_adds(std::iter::once(parse_mls_key_package(
                 &dave.fresh_key_package().unwrap(),
             )))
             .load_psks(provider.storage())
@@ -3980,16 +3326,7 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
         (wrap_raw_mls(&gid, commit), welcome)
     };
     deliver_commit(&mut bob, &gid, add_dave);
-    let welcome = TransportMessage {
-        id: sha256_id(&welcome),
-        payload: welcome,
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("crafted-welcome".into()),
-        envelope: TransportEnvelope::Welcome {
-            recipient: dave.self_id(),
-        },
-    };
+    let welcome = crafted_welcome(welcome, dave.self_id());
     assert_eq!(join_raw(&mut dave, welcome).unwrap(), gid);
 
     // Activation still verifies every leaf: Charlie's blocks it locally, and a
@@ -4052,14 +3389,8 @@ fn unrequired_v3_data_never_vetoes_a_v2_group_transition() {
 
     // D2: reopening the state re-validates every leaf without quarantine.
     drop(bob);
-    let mut bob = build_engine(
-        b"gate-adm-bob",
-        bob_storage,
-        ProofMode::Dual,
-        default_group_components(),
-        base_registry(),
-        clock.clone(),
-    );
+    let mut bob = build_engine(b"gate-adm-bob", bob_storage, ProofMode::Dual, &clock);
+
     bob.hydrate_all_stored_groups().unwrap();
     assert!(bob.quarantined_groups().is_empty());
     bob.check_group_live(&gid).unwrap();
@@ -4206,38 +3537,28 @@ fn v3_only_group_rejects_a_key_package_without_v2() {
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let engine = |seed: &[u8], storage: &SqliteAccountStorage| {
-        build_engine(
-            seed,
-            storage.clone(),
-            ProofMode::Dual,
-            default_group_components(),
-            base_registry(),
-            clock.clone(),
-        )
+        build_engine(seed, storage.clone(), ProofMode::Dual, &clock)
     };
     let mut alice = engine(b"kp-v2-alice", &alice_storage);
     let mut bob = engine(b"kp-v2-bob", &bob_storage);
     let mut carol = engine(b"kp-v2-carol", &carol_storage);
-    let (gid, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "v3-only".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![],
+    let gid = found_and_join(
+        &mut alice,
+        CreateGroupRequest {
             initial_admins: vec![bob.self_id()],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    join_raw(&mut bob, seal_and_bind(&mut alice, &welcomes)[0].clone()).unwrap();
+            ..group_request("v3-only", vec![bob.fresh_key_package().unwrap()])
+        },
+        [&mut bob],
+    );
     let required = required_component_set(&alice, &gid);
     assert!(required.contains(&ACCOUNT_IDENTITY_PROOF_V3_COMPONENT_ID));
     assert!(!required.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
 
     let carol_kp = carol.fresh_key_package().unwrap();
-    let carol_leaf_exts = parse_wire_kp(&carol_kp).leaf_node().extensions().clone();
+    let carol_leaf_exts = parse_mls_key_package(&carol_kp)
+        .leaf_node()
+        .extensions()
+        .clone();
     let carol_id = carol.self_id();
     let v3_only_kp = rebuild_kp_with_extensions(
         &carol_storage,
@@ -4271,7 +3592,7 @@ fn v3_only_group_rejects_a_key_package_without_v2() {
         &bob_storage,
         &bob_id,
         &gid,
-        vec![parse_wire_kp(&v3_only_kp)],
+        vec![parse_mls_key_package(&v3_only_kp)],
         vec![],
         None,
         false,
@@ -4301,7 +3622,7 @@ fn v3_only_group_rejects_a_key_package_without_v2() {
         &bob_storage,
         &bob_id,
         &gid,
-        vec![parse_wire_kp(&dual_kp)],
+        vec![parse_mls_key_package(&dual_kp)],
         vec![],
         None,
         true,
@@ -4318,89 +3639,39 @@ fn v3_only_group_rejects_a_key_package_without_v2() {
 #[cfg(feature = "pq-ciphersuites-experimental")]
 #[test]
 fn v3_only_reinit_creator_leaf_survives_welcome_and_reopen() {
-    const PQ_SUITE: Ciphersuite =
-        Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
     let now_secs = SystemWallClock.now().0;
     let clock = FixedClock::at(now_secs);
-    let mut comps = default_group_components();
-    comps.insert(NOSTR_ROUTING_COMPONENT_ID);
-    comps.insert(GROUP_REINIT_COMPONENT_ID);
-    let build = |seed: &[u8], storage: &SqliteAccountStorage, v3_only: bool| {
-        let mut builder = EngineBuilder::new(storage.clone())
-            .identity(pad32(seed))
-            .protocol_profile(ProtocolProfile::Current)
-            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
-            .feature_registry(base_registry())
-            .supported_app_components(comps.clone())
-            .maintenance_sources(Arc::new(clock.clone()), Arc::new(OsEntropy))
-            .peeler(Box::new(MockPeeler))
-            .account_identity_proof_v3_signer(v3_proof_signer(seed));
-        builder = if v3_only {
-            builder.account_identity_proof_v3_only()
-        } else {
-            builder.account_identity_proof_signer(proof_signer(seed))
-        };
-        builder.build().unwrap()
-    };
     let dave_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
-    let mut dave = build(b"v3-creator-dave", &dave_storage, true);
-    let mut bob = build(b"v3-creator-bob", &bob_storage, false);
-
-    let (old_gid, created) = dave
-        .create_group(CreateGroupRequest {
-            name: "v3-only creator".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().unwrap()],
-            required_features: vec![],
-            app_components: vec![AppComponentData {
-                component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(
-                    &NostrRoutingV1::new([0x61; 32], vec!["wss://relay.reinit".to_owned()])
-                        .unwrap(),
-                )
-                .unwrap(),
-            }],
-            initial_admins: vec![],
-        })
-        .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("expected FoundingGroupCreated");
-    };
-    join_raw(&mut bob, seal_and_bind(&mut dave, &welcomes)[0].clone()).unwrap();
-
-    let request = MarmotAppEvent::new(
-        hex::encode(dave.self_id().as_slice()),
-        now_secs,
-        KIND_REINIT_KEY_PACKAGE_REQUEST,
-        Vec::new(),
-        ReInitKeyPackageRequestV1::new(u16::from(PQ_SUITE), "d".repeat(64))
-            .unwrap()
-            .encode()
-            .unwrap(),
+    let mut dave = build_pq_client(
+        b"v3-creator-dave",
+        dave_storage.clone(),
+        ProofMode::V3Only,
+        &clock,
     );
-    let plan = bob
-        .handle_inbound_reinit_request(&old_gid, 0, &dave.self_id(), &request)
-        .unwrap()
-        .expect("offer plan");
-    let SendResult::ApplicationMessage { msg: offer, .. } = bob
-        .send_reinit_key_package_offer(&old_gid, plan.offer_content_base64)
-        .unwrap()
-    else {
-        panic!("expected ApplicationMessage");
-    };
-    assert_eq!(dave.ingest(offer).unwrap(), IngestOutcome::Processed);
-    let SendResult::GroupEvolution { msg, pending, .. } = dave
+    let mut bob = build_pq_client(
+        b"v3-creator-bob",
+        bob_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
+
+    let old_gid = found_and_join(
+        &mut dave,
+        routed_group(
+            "v3-only creator",
+            vec![bob.fresh_key_package().unwrap()],
+            [0x61; 32],
+            "wss://relay.reinit",
+        ),
+        [&mut bob],
+    );
+
+    exchange_offer(&mut dave, &mut bob, &old_gid, now_secs, "d".repeat(64));
+    let prepared = dave
         .prepare_reinit_commit(&old_gid, PQ_SUITE, None)
-        .unwrap()
-    else {
-        panic!("expected GroupEvolution");
-    };
-    dave.confirm_published(pending).unwrap();
-    assert!(matches!(
-        bob.ingest(msg).unwrap(),
-        IngestOutcome::Processed | IngestOutcome::Buffered { .. }
-    ));
+        .unwrap();
+    publish_reinit(&mut dave, &mut bob, prepared);
     bob.converge_stored_openmls_messages_at(&old_gid, now_secs.saturating_mul(1_000) + 60_000)
         .unwrap();
     dave.converge_stored_openmls_messages_at(&old_gid, u64::MAX)
@@ -4436,7 +3707,12 @@ fn v3_only_reinit_creator_leaf_survives_welcome_and_reopen() {
     bob_storage
         .put_validated_tree_marker(&new_gid, &[0xde, 0xad])
         .unwrap();
-    let mut bob = build(b"v3-creator-bob", &bob_storage, false);
+    let mut bob = build_pq_client(
+        b"v3-creator-bob",
+        bob_storage.clone(),
+        ProofMode::Dual,
+        &clock,
+    );
     bob.hydrate_all_stored_groups().unwrap();
     assert_ne!(
         bob_storage
