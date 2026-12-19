@@ -38,8 +38,8 @@ The crate is split by which side owns each table:
   `delete_local_group_data` and `set_message_draft_commit_observer` stay on `SqliteAccountStorage`, in `cross/`.
 - `cross/` — the code that must touch both sides in one transaction, one named function per crossing.
 - `shared.rs` + `shared/` — `SqliteSharedStorage`, a separate, non-account-scoped database for cross-identity state
-  (public-directory cache and presentation, relay-telemetry, usage-diagnostics and audit-log settings, the telemetry
-  install id), with its own migration runner.
+  (public-directory cache and presentation, public NIP-11 relay capability cache, relay-telemetry, usage-diagnostics
+  and audit-log settings, the telemetry install id), with its own migration runner.
 
 The complete module map is in [`AGENTS.md`](AGENTS.md).
 
@@ -234,10 +234,11 @@ The three app database categories have independent histories, and no runner read
 | `shared.sqlite3` (per installation) | `shared_schema_migrations` |
 
 **Shared store.** Version `1 / 0001_shared_store` establishes the five original live tables (frozen in
-`shared/v1.sql`); later versions add usage diagnostics and directory presentation. Each body and its ledger row commit
-in one immediate transaction; failure rolls back both. Recorded versions and names must be an exact prefix of the
-compiled registry, and future versions return `StorageError::UnsupportedSchemaVersion`. A pending opener rechecks the
-prefix under the write lock; an already-current opener validates history using reads only.
+`shared/v1.sql`); later versions add usage diagnostics, directory presentation, audit-log retention, KeyPackage
+replacement/barrier evidence, and the public NIP-11 relay capability cache (`v8.sql`, `relay_nip11_cache`). Each body
+and its ledger row commit in one immediate transaction; failure rolls back both. Recorded versions and names must be an
+exact prefix of the compiled registry, and future versions return `StorageError::UnsupportedSchemaVersion`. A pending
+opener rechecks the prefix under the write lock; an already-current opener validates history using reads only.
 
 Unversioned shared tables must match frozen current or verified historical definitions (`shared/legacy.sql`) before
 adoption. Validation covers columns, types, nullability, defaults, primary and foreign keys, CHECK expressions,

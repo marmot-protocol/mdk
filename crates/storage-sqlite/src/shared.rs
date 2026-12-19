@@ -2,7 +2,14 @@ mod directory_search;
 mod error;
 mod migrations;
 mod presentation;
+mod relay_nip11;
 pub use presentation::{DirectoryPresentation, DirectoryPresentationChanges};
+pub use relay_nip11::{
+    CachedRelayNip11, CachedRelayNip11Document, LearnedRelayLimits, LearnedRelayMaxEventBytes,
+    LearnedRelayMinPowDifficulty, RELAY_NIP11_CACHE_MAX_ENTRIES, RELAY_NIP11_MAX_NAME_BYTES,
+    RELAY_NIP11_MAX_SOFTWARE_BYTES, RELAY_NIP11_MAX_SUPPORTED_NIPS, RELAY_NIP11_MAX_URL_BYTES,
+    RELAY_NIP11_MAX_VERSION_BYTES, RelayNip11Status,
+};
 
 use error::SharedSqliteResultExt;
 
@@ -4055,7 +4062,7 @@ mod migration_contract_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (7, "0007_key_package_evidence_indexes".into()));
+        assert_eq!(row, (8, "0008_relay_nip11_cache".into()));
     }
 
     #[test]

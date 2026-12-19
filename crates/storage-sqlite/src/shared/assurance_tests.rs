@@ -84,6 +84,12 @@ fn assert_live_api(storage: &SqliteSharedStorage) {
         storage.telemetry_install_id().unwrap().as_deref(),
         Some("synthetic-install-identity-🦫")
     );
+    assert!(
+        storage
+            .get_relay_nip11("wss://relay.example")
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn expected_after_v6(mut before: Vec<Vec<Vec<Value>>>, tables: &[&str]) -> Vec<Vec<Vec<Value>>> {
