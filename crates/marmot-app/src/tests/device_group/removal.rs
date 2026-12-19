@@ -10,20 +10,58 @@
 //! A device the roster stops listing with no `removed` record is cleaned up
 //! after by the tag signature key this device remembers for it (mdk#2761).
 
+use super::devices::refusal;
 use super::*;
 use crate::tests::sign_ins::{
     commit_roster, publish_two_days_ago, published_at, relay_empties_slot, relay_serves_slot,
 };
 
-pub(super) fn published_count(relay: &ScriptedPushRelayClient) -> usize {
-    relay.published_events.lock().unwrap().len()
+fn stage_self_update(
+    phone: &mut AppClient,
+    group: &GroupId,
+) -> impl std::future::Future<Output = marmot_session::PreparedSessionCommit> {
+    boxed(move || async move {
+        let marmot_session::PreparedSessionSend::Commit(staged) = phone
+            .runtime
+            .confirm_commit_without_publish_with_audit_context(
+                SendIntent::SelfUpdate {
+                    group_id: group.clone(),
+                },
+                marmot_forensics::AuditEventContext::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a stable device group stages the commit");
+        };
+        staged
+    })
 }
 
-fn refusal(error: AppError) -> &'static str {
-    match error {
-        AppError::DeviceGroupRefused(reason) => reason,
-        other => panic!("expected a device-group refusal, got {other:?}"),
-    }
+fn rollback_self_update(
+    phone: &mut AppClient,
+    staged: marmot_session::PreparedSessionCommit,
+) -> impl std::future::Future<Output = ()> {
+    boxed(move || async move {
+        let effects = phone
+            .runtime
+            .rollback_prepared_session_commit(staged)
+            .await
+            .unwrap();
+        phone
+            .observe_drained_session_events(&effects)
+            .await
+            .unwrap();
+    })
+}
+
+fn remove_laptop(
+    phone: &mut AppClient,
+    laptop: &AppClient,
+) -> impl std::future::Future<Output = ()> {
+    boxed(move || async move {
+        phone.remove_linked_device(&own_slot(laptop)).await.unwrap();
+    })
 }
 
 /// How many private KeyPackages `client` issued to `recipient`.
@@ -38,19 +76,12 @@ fn issued_to(client: &AppClient, recipient: &[u8; 32]) -> usize {
 }
 
 pub(super) fn pending_removals(app: &MarmotApp) -> usize {
-    app.account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .device_removals()
-        .unwrap()
-        .len()
+    alice_storage(app).device_removals().unwrap().len()
 }
 
 /// Whether each recorded removal has had its slot deleted.
 fn slots_withdrawn(app: &MarmotApp) -> Vec<bool> {
-    app.account_storage("alice")
-        .unwrap()
-        .app_storage()
+    alice_storage(app)
         .device_removals()
         .unwrap()
         .into_iter()
@@ -78,13 +109,7 @@ fn slot_deletions(relay: &ScriptedPushRelayClient, account_id_hex: &str, slot: &
 /// The phone founds a chat, which requires account-devices, and adds the
 /// laptop's tagged KeyPackage; the laptop joins.
 pub(super) async fn chat_with_both(devices: &mut Devices) -> GroupId {
-    let chat = devices
-        .phone
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut devices.phone, "team", &[]).await;
     let mut laptop_cursor = published_count(&devices.relay);
     let key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
     let effects = devices
@@ -102,8 +127,7 @@ pub(super) async fn chat_with_both(devices: &mut Devices) -> GroupId {
         .observe_drained_session_events(&effects)
         .await
         .unwrap();
-    deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor).await;
-    devices.laptop.sync().await.unwrap();
+    deliver_and_sync(&mut devices.laptop, &devices.relay, &mut laptop_cursor).await;
     devices.laptop.accept_group_invite(&chat).unwrap();
     chat
 }
@@ -126,8 +150,7 @@ async fn chat_without_account_devices(devices: &mut Devices) -> (tempfile::TempD
         vec![laptop_key_package],
     )
     .await;
-    deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor).await;
-    devices.laptop.sync().await.unwrap();
+    deliver_and_sync(&mut devices.laptop, &devices.relay, &mut laptop_cursor).await;
     devices.laptop.accept_group_invite(&chat).unwrap();
     (dir, chat)
 }
@@ -314,11 +337,7 @@ async fn removing_a_device_takes_it_out_of_the_device_group_and_its_chats() {
         [DeviceTagClaim::Device(laptop_slot_bytes)]
     );
     assert!(issued_to(&phone, &laptop_slot_bytes) > 0);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&phone_app);
 
     phone.remove_linked_device(&laptop_slot).await.unwrap();
 
@@ -413,11 +432,7 @@ async fn a_device_that_did_not_decide_cleans_up_after_a_removal() {
     } = devices;
     let laptop_slot = own_slot(&laptop);
     let laptop_slot_bytes = slot_of(&laptop);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&phone_app);
     // The commit of a removal another device decided: nothing is recorded
     // here.
     commit_removal_decided_elsewhere(&mut phone, &group, laptop_slot_bytes).await;
@@ -543,21 +558,15 @@ async fn a_device_its_device_group_removes_is_unlinked_from_the_account() {
         mut laptop,
         ..
     } = devices;
-    let laptop_storage = laptop_app.account_storage("alice").unwrap().app_storage();
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    let laptop_storage = alice_storage(&laptop_app);
+    drive_pairing_now(&mut laptop).await;
     assert!(
         laptop_storage.device_group_joins().unwrap().is_empty(),
         "the laptop's link is settled: only the roster tells its removal from a failed link's undo"
     );
 
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    remove_laptop(&mut phone, &laptop).await;
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.runtime.group_record(&group).unwrap().removed);
     assert!(
         laptop.device_unlinked(),
@@ -568,16 +577,12 @@ async fn a_device_its_device_group_removes_is_unlinked_from_the_account() {
     assert!(trust(&laptop_app, &group).is_some());
 
     let published = published_count(&relay);
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     assert!(
         trust(&laptop_app, &group).is_none(),
         "its copy is forgotten"
     );
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     assert_eq!(published_count(&relay), published, "nothing goes out");
     assert!(matches!(
         laptop_app
@@ -635,8 +640,7 @@ async fn the_creators_removal_unlinks_it_without_a_removed_record() {
         )
         .await
         .unwrap();
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     assert!(phone.runtime.group_record(&group).unwrap().removed);
     let left = roster(&phone, &group);
     assert!(
@@ -666,18 +670,14 @@ async fn a_removal_found_with_the_join_still_held_unlinks() {
         mut laptop,
         ..
     } = devices;
-    let laptop_storage = laptop_app.account_storage("alice").unwrap().app_storage();
+    let laptop_storage = alice_storage(&laptop_app);
     assert!(
         !laptop_storage.device_group_joins().unwrap().is_empty(),
         "no drive has settled the laptop's link yet"
     );
 
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    remove_laptop(&mut phone, &laptop).await;
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.runtime.group_record(&group).unwrap().removed);
     assert!(
         !laptop_storage.device_group_joins().unwrap().is_empty(),
@@ -687,9 +687,7 @@ async fn a_removal_found_with_the_join_still_held_unlinks() {
     let account = laptop_app.account_home().account("alice").unwrap();
     assert!(account.unlinked && account.signed_out);
 
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     assert!(trust(&laptop_app, &group).is_none());
     assert!(
         !matches!(
@@ -721,23 +719,15 @@ async fn a_failed_unlink_mark_still_stops_and_is_made_again() {
         mut laptop,
         ..
     } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
+    drive_pairing_now(&mut laptop).await;
+    remove_laptop(&mut phone, &laptop).await;
     laptop_app
         .inner
         .test_fail_unlink_mark
         .store(true, Ordering::Relaxed);
     let published = published_count(&relay);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
+    drive_pairing_now(&mut laptop).await;
     assert!(laptop.runtime.group_record(&group).unwrap().removed);
 
     assert!(
@@ -757,9 +747,7 @@ async fn a_failed_unlink_mark_still_stops_and_is_made_again() {
         .test_fail_unlink_mark
         .store(false, Ordering::Relaxed);
     let mut laptop = laptop_app.client("alice").await.unwrap();
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     assert!(laptop.device_unlinked());
     let account = laptop_app.account_home().account("alice").unwrap();
     assert!(account.unlinked && account.signed_out);
@@ -784,10 +772,7 @@ async fn a_removal_whose_roster_cannot_be_read_unlinks() {
         mut laptop,
         ..
     } = devices;
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
+    remove_laptop(&mut phone, &laptop).await;
     laptop.test_fail_roster_read = true;
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.runtime.group_record(&group).unwrap().removed);
@@ -816,9 +801,7 @@ async fn a_client_kept_after_its_unlink_publishes_nothing() {
         mut laptop,
         ..
     } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     commit_removal_decided_elsewhere(&mut phone, &group, slot_of(&laptop)).await;
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.device_unlinked());
@@ -869,6 +852,30 @@ async fn a_client_kept_after_its_unlink_publishes_nothing() {
     assert_eq!(published_count(&relay), published);
 }
 
+fn apply_unnoted_removal(
+    mut phone: AppClient,
+    mut laptop: AppClient,
+    laptop_app: MarmotApp,
+    relay: &ScriptedPushRelayClient,
+    group: &GroupId,
+) -> impl std::future::Future<Output = ()> {
+    boxed(move || async move {
+        let mut cursor = published_count(relay);
+        drive_pairing_now(&mut laptop).await;
+        boxed(|| commit_removal_decided_elsewhere(&mut phone, group, slot_of(&laptop))).await;
+        drop(phone);
+        // The engine applies the removal, but the app cannot persist the unlink mark.
+        laptop_app
+            .inner
+            .test_fail_unlink_mark
+            .store(true, Ordering::Relaxed);
+        deliver_new(&mut laptop, relay, &mut cursor).await;
+        assert!(laptop.runtime.group_record(group).unwrap().removed);
+        assert!(!laptop_app.account_home().account("alice").unwrap().unlinked);
+        drop((laptop, laptop_app));
+    })
+}
+
 /// The laptop's engine applies its removal but the app never notes it, as
 /// after a crash between the two (here, its mark fails as it is applied
 /// and the process ends). A caller then opens its client directly, without the runtime or
@@ -878,31 +885,15 @@ async fn a_client_kept_after_its_unlink_publishes_nothing() {
 async fn a_client_opened_after_an_unnoted_removal_is_stopped() {
     let (mut devices, group) = tagging_devices().await;
     let chat = chat_with_both(&mut devices).await;
-    let mut laptop_cursor = published_count(&devices.relay);
     let Devices {
         _dirs,
         relay,
-        mut phone,
+        phone,
+        laptop,
         laptop_app,
-        mut laptop,
         ..
     } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
-    commit_removal_decided_elsewhere(&mut phone, &group, slot_of(&laptop)).await;
-    drop(phone);
-    // Its mark fails as it applies the removal, and the process ends: the
-    // engine holds the removal and nothing durable notes it.
-    laptop_app
-        .inner
-        .test_fail_unlink_mark
-        .store(true, Ordering::Relaxed);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    assert!(laptop.runtime.group_record(&group).unwrap().removed);
-    assert!(!laptop_app.account_home().account("alice").unwrap().unlinked);
-    drop((laptop, laptop_app));
-
+    apply_unnoted_removal(phone, laptop, laptop_app, &relay, &group).await;
     let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
     let attempted = relay.attempted_events().len();
     let mut laptop = laptop_app.client("alice").await.unwrap();
@@ -936,31 +927,15 @@ fn profile_bootstrap() -> AccountRelayListBootstrap {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_app_publish_after_an_unnoted_removal_is_refused() {
     let (devices, group) = tagging_devices().await;
-    let mut laptop_cursor = published_count(&devices.relay);
     let Devices {
         _dirs,
         relay,
-        mut phone,
+        phone,
+        laptop,
         laptop_app,
-        mut laptop,
         ..
     } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
-    commit_removal_decided_elsewhere(&mut phone, &group, slot_of(&laptop)).await;
-    drop(phone);
-    // Its mark fails as it applies the removal, and the process ends: the
-    // engine holds the removal and nothing durable notes it.
-    laptop_app
-        .inner
-        .test_fail_unlink_mark
-        .store(true, Ordering::Relaxed);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    assert!(laptop.runtime.group_record(&group).unwrap().removed);
-    assert!(!laptop_app.account_home().account("alice").unwrap().unlinked);
-    drop((laptop, laptop_app));
-
+    apply_unnoted_removal(phone, laptop, laptop_app, &relay, &group).await;
     let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
     let attempted = relay.attempted_events().len();
     laptop_app
@@ -993,11 +968,7 @@ async fn the_stored_removal_is_looked_for_once_per_process() {
         laptop,
         ..
     } = devices;
-    let account_id_hex = laptop_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&laptop_app);
     drop((laptop, laptop_app));
 
     let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
@@ -1066,13 +1037,8 @@ async fn restart_after_removal(targeted: bool) {
         mut laptop,
         ..
     } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
+    drive_pairing_now(&mut laptop).await;
+    remove_laptop(&mut phone, &laptop).await;
     drop(phone);
     // Its mark fails as it applies the removal, and the process ends: the
     // engine holds the removal and nothing durable notes it.
@@ -1080,17 +1046,12 @@ async fn restart_after_removal(targeted: bool) {
         .inner
         .test_fail_unlink_mark
         .store(true, Ordering::Relaxed);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.runtime.group_record(&group).unwrap().removed);
     assert!(!laptop_app.account_home().account("alice").unwrap().unlinked);
     drop((laptop, laptop_app));
     let laptop_app = device_group_app_at(&_dirs[1], relay.clone());
-    let account_id_hex = laptop_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&laptop_app);
 
     let attempted = relay.attempted_events().len();
     let subscriptions = relay.subscription_count();
@@ -1166,24 +1127,16 @@ async fn removal_arriving_live(fail_unlink_mark: bool) {
         mut laptop,
         ..
     } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     let slot = own_slot(&laptop);
     drop(laptop);
-    let account_id_hex = laptop_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&laptop_app);
     laptop_app
         .inner
         .test_fail_unlink_mark
         .store(fail_unlink_mark, Ordering::Relaxed);
 
-    let runtime = MarmotAppRuntime::new(laptop_app.clone());
-    let mut events = runtime.subscribe();
-    runtime.reconcile_accounts().await.unwrap();
+    let (runtime, mut events) = start_observed_runtime(&laptop_app).await;
     runtime.catch_up_accounts().await.unwrap();
 
     // The worker starts with a maintenance pass, whose sends (small state, a
@@ -1267,11 +1220,7 @@ async fn a_removal_branch_selection_drops_is_committed_again() {
     ) = tagging_devices().await;
     let laptop_slot = own_slot(&laptop);
     let laptop_slot_bytes = slot_of(&laptop);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&phone_app);
     let mut phone_cursor = published_count(&relay);
 
     phone.remove_linked_device(&laptop_slot).await.unwrap();
@@ -1355,16 +1304,9 @@ async fn a_removal_whose_record_expired_is_made_again() {
     ) = tagging_devices().await;
     let laptop_slot = own_slot(&laptop);
     let laptop_slot_bytes = slot_of(&laptop);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&phone_app);
     let mut phone_cursor = published_count(&relay);
-    phone_app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
+    alice_storage(&phone_app)
         .record_device_removal(
             &hex::encode(group.as_slice()),
             &laptop_slot,
@@ -1475,17 +1417,11 @@ async fn a_failing_removal_does_not_hold_back_another() {
         },
         group,
     ) = tagging_devices().await;
-    phone_app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
+    alice_storage(&phone_app)
         .record_device_removal(&hex::encode(group.as_slice()), "not a slot", 0)
         .unwrap();
 
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
+    remove_laptop(&mut phone, &laptop).await;
 
     let after = roster(&phone, &group);
     assert!(!after.devices.contains_key(&slot_of(&laptop)));
@@ -1517,11 +1453,7 @@ async fn a_chat_that_fails_does_not_hold_back_the_others() {
     // injected rejection below must reach a chat Remove, not that broadcast.
     phone.drive_small_state().await;
     assert!(
-        phone
-            .app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&phone.app)
             .unsent_invitation_decisions()
             .unwrap()
             .is_empty(),
@@ -1567,19 +1499,7 @@ async fn a_removal_while_the_device_group_is_busy_waits_for_it() {
         group,
     ) = tagging_devices().await;
     let laptop_slot = own_slot(&laptop);
-    let marmot_session::PreparedSessionSend::Commit(staged) = phone
-        .runtime
-        .confirm_commit_without_publish_with_audit_context(
-            SendIntent::SelfUpdate {
-                group_id: group.clone(),
-            },
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("a stable device group stages the commit");
-    };
+    let staged = stage_self_update(&mut phone, &group).await;
     assert!(!phone.group_quiet(&group).unwrap());
     let before = published_count(&relay);
 
@@ -1597,15 +1517,7 @@ async fn a_removal_while_the_device_group_is_busy_waits_for_it() {
     );
     assert!(phone.take_linked_devices_changed());
 
-    let effects = phone
-        .runtime
-        .rollback_prepared_session_commit(staged)
-        .await
-        .unwrap();
-    phone
-        .observe_drained_session_events(&effects)
-        .await
-        .unwrap();
+    rollback_self_update(&mut phone, staged).await;
     assert!(phone.group_quiet(&group).unwrap());
 
     phone.run_due_maintenance().await.unwrap();
@@ -1645,10 +1557,7 @@ async fn a_removal_waits_for_the_devices_tag_signature_key() {
     assert!(!link_made(&phone, &group, &laptop_slot_bytes));
     // The decision the user took a minute ago, before the key was dropped.
     let decided_at = crate::unix_now_seconds() - 60;
-    phone_app
-        .account_storage("alice")
-        .unwrap()
-        .app_storage()
+    alice_storage(&phone_app)
         .record_device_removal(&hex::encode(group.as_slice()), &laptop_slot, decided_at)
         .unwrap();
     let start = published_count(&relay);
@@ -1666,8 +1575,7 @@ async fn a_removal_waits_for_the_devices_tag_signature_key() {
     // KeyPackage, then makes its first commit; once the phone settles that
     // commit, its next maintenance pass removes the laptop. The device group is hidden,
     // so convergence runs through the runtime.
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     laptop.run_due_maintenance().await.unwrap();
     let tag_key = roster(&laptop, &group).devices[&laptop_slot_bytes]
         .tag_signature_key
@@ -1803,8 +1711,7 @@ async fn a_removed_device_never_refills_its_slot() {
     let mut laptop_cursor = published_count(&relay);
     phone.remove_linked_device(&laptop_slot).await.unwrap();
     phone.run_due_maintenance().await.unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     let storage = laptop_app.account_storage("alice").unwrap();
     assert!(
         cgka_traits::storage::GroupStorage::get_group(&storage, &group)
@@ -1854,11 +1761,7 @@ async fn a_device_the_roster_stops_listing_is_cleaned_up_after_by_its_remembered
         ..
     } = devices;
     let laptop_slot = slot_of(&laptop);
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&phone_app);
     phone.run_due_maintenance().await.unwrap();
     assert!(issued_to(&phone, &laptop_slot) > 0);
     assert_eq!(
@@ -1872,19 +1775,7 @@ async fn a_device_the_roster_stops_listing_is_cleaned_up_after_by_its_remembered
         chat_claims(&phone, &chat, &group),
         [DeviceTagClaim::Unclaimed]
     );
-    let marmot_session::PreparedSessionSend::Commit(staged) = phone
-        .runtime
-        .confirm_commit_without_publish_with_audit_context(
-            SendIntent::SelfUpdate {
-                group_id: group.clone(),
-            },
-            marmot_forensics::AuditEventContext::default(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("a stable device group stages the commit");
-    };
+    let staged = stage_self_update(&mut phone, &group).await;
     assert!(!matches!(
         phone.runtime.epoch_state(&group),
         Some(cgka_traits::EpochState::Stable { .. })
@@ -1892,15 +1783,7 @@ async fn a_device_the_roster_stops_listing_is_cleaned_up_after_by_its_remembered
     phone.drive_device_removals().await;
     assert!(issued_to(&phone, &laptop_slot) > 0, "unsettled");
     assert_eq!(chat_claims(&phone, &chat, &group).len(), 1, "unsettled");
-    let effects = phone
-        .runtime
-        .rollback_prepared_session_commit(staged)
-        .await
-        .unwrap();
-    phone
-        .observe_drained_session_events(&effects)
-        .await
-        .unwrap();
+    rollback_self_update(&mut phone, staged).await;
 
     phone.run_due_maintenance().await.unwrap();
     assert_eq!(issued_to(&phone, &laptop_slot), 0);
@@ -1966,10 +1849,7 @@ async fn a_removal_a_failed_link_undid_is_recorded_alone() {
         } = devices;
         let laptop_slot = slot_of(&laptop);
         let decided_at = crate::unix_now_seconds() - days_ago * 24 * 60 * 60 - 60;
-        phone_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&phone_app)
             .record_device_removal(
                 &hex::encode(group.as_slice()),
                 &own_slot(&laptop),
@@ -2076,10 +1956,7 @@ async fn a_device_cannot_rewrite_its_key_to_escape_removal() {
         Some(leaf.clone())
     );
 
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
+    remove_laptop(&mut phone, &laptop).await;
 
     let after = roster(&phone, &group);
     assert!(!after.devices.contains_key(&laptop_slot));
@@ -2087,8 +1964,7 @@ async fn a_device_cannot_rewrite_its_key_to_escape_removal() {
     assert_eq!(record.reason, RejectedSlotReasonV1::Removed);
     assert_eq!(record.tag_signature_key.as_ref(), Some(&leaf));
     assert_eq!(phone.runtime.group_record(&group).unwrap().members.len(), 1);
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.runtime.group_record(&group).unwrap().removed);
     assert!(laptop.device_unlinked());
 }
@@ -2395,10 +2271,7 @@ async fn a_leftover_read_by_an_older_key_of_its_slot_is_still_counted() {
         laptop,
         ..
     } = devices;
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
+    remove_laptop(&mut phone, &laptop).await;
     let storage = phone_app.account_storage("alice").unwrap();
     let newer = [
         older.public().to_vec(),
@@ -2455,10 +2328,7 @@ async fn a_removed_devices_leftover_leaf_is_still_read_past_30_days() {
         ..
     } = devices;
     let laptop_slot = slot_of(&laptop);
-    phone
-        .remove_linked_device(&own_slot(&laptop))
-        .await
-        .unwrap();
+    remove_laptop(&mut phone, &laptop).await;
     assert_eq!(phone.removed_device_leftover_chats().unwrap(), 1);
     // The record expires, as an expiry pass 30 days on drops it.
     commit_roster(
@@ -2468,10 +2338,7 @@ async fn a_removed_devices_leftover_leaf_is_still_read_past_30_days() {
     )
     .await;
     let age_remembered_keys = |days: u64| {
-        phone_app
-            .account_storage("alice")
-            .unwrap()
-            .app_storage()
+        alice_storage(&phone_app)
             .execute_batch_for_test(&format!(
                 "UPDATE cgka_roster_tag_keys SET last_seen_at = last_seen_at - {}",
                 days * DAY
@@ -2506,11 +2373,7 @@ async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_r
     let laptop_primary_hex = own_slot(&laptop);
     let laptop_slot = slot_of(&laptop);
     let derived_pq_slot = hex::encode(derive_suite_slot(&laptop_slot, PQ_ID));
-    let account_id_hex = phone_app
-        .account_home()
-        .account("alice")
-        .unwrap()
-        .account_id_hex;
+    let account_id_hex = account_id_hex(&phone_app);
     drop(laptop);
 
     // Reopen laptop with `[0x0001, 0x0020]` so it advertises `0x0020` and publishes
@@ -2518,19 +2381,13 @@ async fn removing_a_pq_sibling_withdraws_its_derived_secondary_slot_even_after_r
     let laptop_pq_app = MarmotApp::with_relay_and_config(
         _dirs[1].path(),
         "wss://relay.example",
-        MarmotAppConfig::default()
-            .with_dev_settlement_quiescence_ms(0)
-            .with_dev_scheduled_convergence_delay_ms(0)
-            .with_device_groups(true)
-            .with_allow_loopback_blob_endpoints(true)
-            .with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
+        device_group_defaults().with_supported_ciphersuites([DEFAULT_CIPHERSUITE_ID, PQ_ID]),
     )
     .with_test_relay_client(relay.clone());
     let mut cursor = published_count(&relay);
     let mut laptop_pq = laptop_pq_app.client("alice").await.unwrap();
     laptop_pq.run_due_maintenance().await.unwrap();
-    deliver_new(&mut phone, &relay, &mut cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut cursor).await;
     phone.check_sign_ins().await.unwrap();
     drop(laptop_pq);
 

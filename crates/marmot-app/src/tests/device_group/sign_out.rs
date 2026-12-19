@@ -5,21 +5,13 @@
 //! A device removed while signing out is not unlinked: it finishes signing
 //! out instead.
 
-use super::removal::{chat_with_both, pending_removals, published_count};
+use super::removal::{chat_with_both, pending_removals};
 use super::*;
 use crate::client::sign_out::{SiblingSignOut, SignOutAdminKeep, SignOutLeave};
 use crate::messages::AppMessageIntent;
 use crate::notifications::PushPlatform;
 use crate::tests::canonical_membership::deliver_events;
 use marmot_session::DeviceRosterEdit;
-
-fn account_id_hex(app: &MarmotApp) -> String {
-    app.account_home().account("alice").unwrap().account_id_hex
-}
-
-fn status_of(client: &AppClient, group: &GroupId, device: &AppClient) -> DeviceStatusV1 {
-    roster(client, group).devices[&slot_of(device)].status
-}
 
 fn startup_retries_suppressed(runtime: &MarmotAppRuntime) -> u64 {
     runtime
@@ -99,8 +91,7 @@ async fn a_device_signs_out_through_its_sibling() {
     assert_eq!(entry.status, DeviceStatusV1::Leaving);
     assert!(entry.tag_signature_key.is_some(), "every other field stays");
 
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     assert_eq!(status_of(&phone, &group, &laptop), DeviceStatusV1::Leaving);
     assert!(
         phone
@@ -178,8 +169,7 @@ async fn a_device_whose_only_sibling_is_leaving_signs_out_on_its_own() {
             phone.sign_out_through_siblings_step().await.unwrap(),
             SiblingSignOut::Confirmed { .. }
         ));
-        deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-        laptop.sync().await.unwrap();
+        deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
         assert_eq!(status_of(&laptop, &group, &phone), DeviceStatusV1::Leaving);
 
         if status == DeviceStatusV1::Moved {
@@ -281,9 +271,7 @@ async fn a_device_removed_while_signing_out_is_not_unlinked() {
         mut laptop,
         ..
     } = devices;
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     laptop
         .upsert_and_share_push_registration(
             PushPlatform::Fcm,
@@ -301,8 +289,7 @@ async fn a_device_removed_while_signing_out_is_not_unlinked() {
         .remove_linked_device(&hex::encode(slot_of(&laptop)))
         .await
         .unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.runtime.group_record(&group).unwrap().removed);
     assert!(!laptop.device_unlinked());
     let account = laptop_app.account_home().account("alice").unwrap();
@@ -389,9 +376,7 @@ async fn a_device_removed_while_signing_out_is_not_unlinked() {
     assert!(laptop_app.account_publishing_stopped(&account_id_hex));
 
     drop(laptop_signing_out);
-    laptop
-        .drive_device_pairing_at(crate::unix_now_seconds())
-        .await;
+    drive_pairing_now(&mut laptop).await;
     assert!(laptop.device_unlinked());
 }
 
@@ -418,8 +403,7 @@ async fn a_held_sign_out_owes_no_device_group_maintenance() {
         .remove_linked_device(&hex::encode(slot_of(&laptop)))
         .await
         .unwrap();
-    deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
-    laptop.sync().await.unwrap();
+    deliver_and_sync(&mut laptop, &relay, &mut laptop_cursor).await;
     assert!(laptop.hold_removed_sign_out_publishing().unwrap());
     laptop.invitation_decisions_changed = true;
     laptop.device_group_work_changed = true;
@@ -507,8 +491,7 @@ async fn sign_out_and_wipe_leaves_a_shared_chat_to_the_sibling() {
     assert!(!laptop_app.signing_out(&account_id_hex(&phone_app)));
     runtime.shutdown().await;
 
-    deliver_new(&mut phone, &relay, &mut phone_cursor).await;
-    phone.sync().await.unwrap();
+    deliver_and_sync(&mut phone, &relay, &mut phone_cursor).await;
     assert_eq!(
         roster(&phone, &group).devices[&laptop_slot].status,
         DeviceStatusV1::Leaving
@@ -731,20 +714,8 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
     let (mut devices, group) = linked_devices().await;
     // Keep this chat older than private stock: founding Adds include siblings
     // regardless of the old-chat setting. Gap filling must leave it alone too.
-    let with_bob = devices
-        .laptop
-        .create_group("existing chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-    let co_admin = devices
-        .laptop
-        .create_group("co-admin chat", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let with_bob = create_chat(&mut devices.laptop, "existing chat", &[]).await;
+    let co_admin = create_chat(&mut devices.laptop, "co-admin chat", &[]).await;
     let phone_slot = slot_of(&devices.phone);
     assert!(matches!(
         devices

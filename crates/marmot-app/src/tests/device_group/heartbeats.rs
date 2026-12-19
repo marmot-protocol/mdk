@@ -9,10 +9,6 @@ use crate::client::device_heartbeats::{
 };
 use storage_sqlite::DeviceHeartbeatSent;
 
-pub(super) fn devices_storage(client: &AppClient) -> storage_sqlite::SqliteAppStorage {
-    client.app.account_storage("alice").unwrap().app_storage()
-}
-
 pub(super) fn heartbeat_sent(client: &AppClient) -> Option<DeviceHeartbeatSent> {
     devices_storage(client).device_heartbeat_sent().unwrap()
 }
@@ -55,13 +51,6 @@ fn forget_activity(reader: &mut AppClient, device: &AppClient, now: u64) {
     storage.track_device_activity(&[entry], now).unwrap();
 }
 
-fn group_messages_since(relay: &ScriptedPushRelayClient, since: usize) -> usize {
-    published_kinds(relay, since)
-        .into_iter()
-        .filter(|kind| *kind == transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE)
-        .count()
-}
-
 /// Until its leaf is tagged, the joining laptop sends no heartbeat: its
 /// siblings would count none from an untagged leaf. The pass that tags it
 /// comes after; the next one sends.
@@ -99,7 +88,7 @@ async fn siblings_see_each_others_heartbeats_at_most_hourly() {
     }
 
     // Within the hour, nothing; restarting does not reset the hour.
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.run_due_maintenance().await.unwrap();
     drop(devices.laptop);
     let mut laptop = devices.laptop_app.client("alice").await.unwrap();
@@ -156,7 +145,7 @@ async fn a_heartbeat_counts_whatever_its_content_but_only_in_the_current_tree() 
         crate::unix_now_seconds(),
     );
     age_heartbeat(&devices.laptop);
-    let mut cursor = devices.relay.published_events.lock().unwrap().len();
+    let mut cursor = published_count(&devices.relay);
     devices.laptop.run_due_maintenance().await.unwrap();
     let heartbeat = devices.relay.published_events.lock().unwrap()[cursor..].to_vec();
     assert_eq!(heartbeat.len(), 1);
@@ -166,8 +155,7 @@ async fn a_heartbeat_counts_whatever_its_content_but_only_in_the_current_tree() 
         .rename_linked_device(&phone_slot, "Phone")
         .await
         .unwrap();
-    deliver_new(&mut devices.phone, &devices.relay, &mut cursor).await;
-    devices.phone.sync().await.unwrap();
+    deliver_and_sync(&mut devices.phone, &devices.relay, &mut cursor).await;
     assert_eq!(
         listed(&mut devices.phone, &devices.laptop).last_active_at,
         None
@@ -200,7 +188,7 @@ async fn a_heartbeat_counts_while_this_devices_own_commit_is_staged() {
         crate::unix_now_seconds(),
     );
     age_heartbeat(&devices.laptop);
-    let mut cursor = devices.relay.published_events.lock().unwrap().len();
+    let mut cursor = published_count(&devices.relay);
     devices.laptop.run_due_maintenance().await.unwrap();
     assert_eq!(group_messages_since(&devices.relay, cursor), 1);
 
@@ -318,7 +306,7 @@ async fn a_heartbeat_that_reached_no_one_is_sent_again() {
     age_heartbeat(&devices.laptop);
     let aged = heartbeat_sent(&devices.laptop);
     devices.relay.reject_next_publish();
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.run_due_maintenance().await.unwrap();
     assert_eq!(group_messages_since(&devices.relay, before), 0);
     assert_eq!(heartbeat_sent(&devices.laptop), aged);
@@ -355,7 +343,7 @@ async fn a_device_heartbeat_waits_for_randomized_jitter_past_the_hourly_floor() 
         "expected heartbeat due in {min_due}..={max_due}, got {due_at}"
     );
 
-    let before = devices.relay.published_events.lock().unwrap().len();
+    let before = published_count(&devices.relay);
     devices.laptop.device_heartbeat_upkeep(&[], now).await;
     assert_eq!(
         group_messages_since(&devices.relay, before),

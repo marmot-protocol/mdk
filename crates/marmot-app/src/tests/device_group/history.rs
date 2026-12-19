@@ -58,12 +58,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("book club", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut alice, "book club", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
 
     let first = send(&mut alice, &chat, text("first")).await;
@@ -89,20 +84,13 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         .operation
         .expect("eligible fixture members");
     let mut cursor = 0;
-    deliver_new(&mut bob, &relay, &mut cursor).await;
-    bob.sync().await.unwrap();
+    deliver_and_sync(&mut bob, &relay, &mut cursor).await;
     bob.accept_group_invite(&chat).unwrap();
     let live = send(&mut alice, &chat, text("after bob joined")).await;
-    deliver_new(&mut bob, &relay, &mut cursor).await;
-    bob.sync().await.unwrap();
+    deliver_and_sync(&mut bob, &relay, &mut cursor).await;
     let storage = app.account_storage("bob").unwrap();
     let storage = storage.app_storage();
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &first)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&storage, &chat_hex, &first));
     let unread = |storage: &storage_sqlite::SqliteAppStorage| {
         storage
             .refresh_chat_list_row(&bob_account.account_id_hex, &chat_hex, &|_, _| false)
@@ -130,12 +118,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         Some(PHONE_SLOT)
     );
     // The deletion travels; the message it deleted and the reaction do not.
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &gone)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&storage, &chat_hex, &gone));
     assert_eq!(
         storage
             .app_event_import_source(&chat_hex, &deletion)
@@ -310,23 +293,10 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
     bob.dev_import_history_bundle(&chat, &PHONE_SLOT, &sealed(&bundle))
         .unwrap()
         .expect("the honest event is new");
+    assert!(has_message(&storage, &chat_hex, &honest.id));
+    assert!(!has_message(&storage, &chat_hex, &forged.id));
     assert!(
-        storage
-            .timeline_message(&chat_hex, &honest.id)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &forged.id)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        storage
-            .timeline_message(&chat_hex, &device_group_control.id)
-            .unwrap()
-            .is_none(),
+        !has_message(&storage, &chat_hex, &device_group_control.id),
         "history never projects a device-group control as a chat event"
     );
     assert_eq!(
@@ -336,10 +306,7 @@ async fn a_member_who_joined_later_imports_the_history_it_missed() {
         None
     );
     assert!(
-        storage
-            .timeline_message(&chat_hex, &rejected_comment.id)
-            .unwrap()
-            .is_none(),
+        !has_message(&storage, &chat_hex, &rejected_comment.id),
         "comments obey the live path's message-fatal legacy media validation"
     );
     for event in custom_events {
@@ -368,12 +335,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
     let mut bob = app.client("bob").await.unwrap();
     bob.publish_key_package().await.unwrap();
     let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("photos", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut alice, "photos", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
 
     let blossom = super::history_delivery::local_blossom();
@@ -473,9 +435,7 @@ async fn an_imported_photo_comes_with_its_attachment_key() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    let mut cursor = 0;
-    deliver_new(&mut bob, &relay, &mut cursor).await;
-    bob.sync().await.unwrap();
+    deliver_all(&mut bob, &relay).await;
     bob.accept_group_invite(&chat).unwrap();
     let source = crate::media::MediaAttachmentReference {
         source_epoch: epoch,
@@ -711,13 +671,8 @@ async fn a_device_group_never_gives_or_takes_history() {
         mut laptop,
         link,
     } = phone_and_laptop().await;
-    laptop
-        .dev_record_confirmed_device_link(link.clone())
-        .unwrap();
-    let device_group = phone.dev_create_device_group(link).await.unwrap();
-    let mut cursor = 0;
-    deliver_new(&mut laptop, &relay, &mut cursor).await;
-    laptop.sync().await.unwrap();
+    let device_group = found_device_group(&mut phone, &mut laptop, link).await;
+    deliver_all(&mut laptop, &relay).await;
     let event = MarmotAppEvent::new(
         "bb".repeat(32),
         1,
@@ -752,12 +707,7 @@ async fn a_device_group_never_gives_or_takes_history() {
     // Nor does a chat take the device group's history as a `ReInit`
     // predecessor's, even where its MLS group context names it: the bundle
     // is refused, not retried.
-    let chat = phone
-        .create_group("team", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut phone, "team", &[]).await;
     crate::tests::reinit_continuity::record_reinit_origin(&phone, &chat, &device_group, 1);
     let lineage = [ReInitLink {
         predecessor: hex::encode(device_group.as_slice()),
@@ -789,12 +739,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
         .unwrap();
     let app = device_group_app_at(&dir, Arc::new(ScriptedPushRelayClient::default()));
     let mut alice = app.client("alice").await.unwrap();
-    let chat = alice
-        .create_group("upgraded", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let chat = create_chat(&mut alice, "upgraded", &[]).await;
     let chat_hex = hex::encode(chat.as_slice());
     let (old, older, stray) = ("a1".repeat(16), "b2".repeat(16), "c3".repeat(16));
     crate::tests::reinit_continuity::record_reinit_origin(
@@ -876,12 +821,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
         .dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)
         .unwrap()
         .expect("the history is new");
-    assert!(
-        storage
-            .timeline_message(&older, &older_id)
-            .unwrap()
-            .is_some()
-    );
+    assert!(has_message(&storage, &older, &older_id));
     assert_eq!(
         storage.reinit_lineage_chain_hex(&chat_hex).unwrap(),
         vec![older.clone(), old.clone(), chat_hex.clone()]
@@ -902,12 +842,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
 
     // A group this device is in never takes rows through a link it does
     // not hold itself.
-    let other = alice
-        .create_group("other", &[])
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
+    let other = create_chat(&mut alice, "other", &[]).await;
     let other_hex = hex::encode(other.as_slice());
     let (bundle, other_id) = bundle_of(
         &other_hex,
@@ -917,12 +852,7 @@ async fn a_predecessor_bundle_that_mls_or_a_held_link_contradicts_writes_nothing
         refusal(alice.dev_import_history_bundle(&chat, &PHONE_SLOT, &bundle)),
         "history_bundle_lineage"
     );
-    assert!(
-        storage
-            .timeline_message(&other_hex, &other_id)
-            .unwrap()
-            .is_none()
-    );
+    assert!(!has_message(&storage, &other_hex, &other_id));
     assert_eq!(
         storage.reinit_lineage_chain_hex(&chat_hex).unwrap(),
         vec![older.clone(), old.clone(), chat_hex.clone()]
