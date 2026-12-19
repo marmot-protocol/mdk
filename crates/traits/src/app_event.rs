@@ -415,139 +415,101 @@ pub struct GroupSystemEventMaterial {
     pub tags: Vec<Vec<String>>,
 }
 
-struct GroupSystemProjectionParts<'a> {
-    system_type: &'static str,
-    subject: Option<&'a MemberId>,
-    name: Option<&'a str>,
-    old_name: Option<&'a str>,
-    old_retention_seconds: Option<u64>,
-    new_retention_seconds: Option<u64>,
-    new_group_id: Option<&'a GroupId>,
-    new_ciphersuite: Option<u16>,
-    text: &'static str,
-}
-
-fn group_system_projection_parts(change: &GroupStateChange) -> GroupSystemProjectionParts<'_> {
+fn group_system_projection(
+    change: &GroupStateChange,
+    data: &mut serde_json::Map<String, Value>,
+) -> (&'static str, &'static str) {
+    let mut subject = |member: &MemberId, system_type, text| {
+        data.insert(
+            GROUP_SYSTEM_DATA_SUBJECT.into(),
+            Value::String(hex::encode(member.as_slice())),
+        );
+        (system_type, text)
+    };
     match change {
-        GroupStateChange::MemberAdded { member } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_MEMBER_ADDED,
-            subject: Some(member),
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_MEMBER_ADDED,
-        },
-        GroupStateChange::MemberRemoved { member } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
-            subject: Some(member),
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_MEMBER_REMOVED,
-        },
-        GroupStateChange::MemberLeft { member } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_MEMBER_LEFT,
-            subject: Some(member),
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_MEMBER_LEFT,
-        },
-        GroupStateChange::AdminAdded { member } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_ADMIN_ADDED,
-            subject: Some(member),
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_ADMIN_ADDED,
-        },
-        GroupStateChange::AdminRemoved { member } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
-            subject: Some(member),
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_ADMIN_REMOVED,
-        },
+        GroupStateChange::MemberAdded { member } => subject(
+            member,
+            GROUP_SYSTEM_TYPE_MEMBER_ADDED,
+            GROUP_SYSTEM_TEXT_MEMBER_ADDED,
+        ),
+        GroupStateChange::MemberRemoved { member } => subject(
+            member,
+            GROUP_SYSTEM_TYPE_MEMBER_REMOVED,
+            GROUP_SYSTEM_TEXT_MEMBER_REMOVED,
+        ),
+        GroupStateChange::MemberLeft { member } => subject(
+            member,
+            GROUP_SYSTEM_TYPE_MEMBER_LEFT,
+            GROUP_SYSTEM_TEXT_MEMBER_LEFT,
+        ),
+        GroupStateChange::AdminAdded { member } => subject(
+            member,
+            GROUP_SYSTEM_TYPE_ADMIN_ADDED,
+            GROUP_SYSTEM_TEXT_ADMIN_ADDED,
+        ),
+        GroupStateChange::AdminRemoved { member } => subject(
+            member,
+            GROUP_SYSTEM_TYPE_ADMIN_REMOVED,
+            GROUP_SYSTEM_TEXT_ADMIN_REMOVED,
+        ),
         GroupStateChange::GroupRenamed {
             name,
             previous_name,
-        } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_GROUP_RENAMED,
-            subject: None,
-            name: Some(name.as_str()),
-            old_name: previous_name.as_deref(),
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_GROUP_RENAMED,
-        },
-        GroupStateChange::GroupAvatarChanged => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_GROUP_AVATAR_CHANGED,
-            subject: None,
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_GROUP_AVATAR_CHANGED,
-        },
+        } => {
+            data.insert(GROUP_SYSTEM_DATA_NAME.into(), Value::from(name.as_str()));
+            if let Some(old_name) = previous_name {
+                data.insert(
+                    GROUP_SYSTEM_DATA_OLD_NAME.into(),
+                    Value::from(old_name.as_str()),
+                );
+            }
+            (
+                GROUP_SYSTEM_TYPE_GROUP_RENAMED,
+                GROUP_SYSTEM_TEXT_GROUP_RENAMED,
+            )
+        }
+        GroupStateChange::GroupAvatarChanged => (
+            GROUP_SYSTEM_TYPE_GROUP_AVATAR_CHANGED,
+            GROUP_SYSTEM_TEXT_GROUP_AVATAR_CHANGED,
+        ),
         GroupStateChange::MessageRetentionChanged {
             old_seconds,
             new_seconds,
-        } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_DISAPPEARING_TIMER_CHANGED,
-            subject: None,
-            name: None,
-            old_name: None,
-            old_retention_seconds: Some(*old_seconds),
-            new_retention_seconds: Some(*new_seconds),
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_DISAPPEARING_TIMER_CHANGED,
-        },
-        GroupStateChange::GroupDisbanded => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_GROUP_DISBANDED,
-            subject: None,
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: None,
-            new_ciphersuite: None,
-            text: GROUP_SYSTEM_TEXT_GROUP_DISBANDED,
-        },
+        } => {
+            data.insert(
+                GROUP_SYSTEM_DATA_OLD_RETENTION_SECONDS.into(),
+                Value::from(*old_seconds),
+            );
+            data.insert(
+                GROUP_SYSTEM_DATA_NEW_RETENTION_SECONDS.into(),
+                Value::from(*new_seconds),
+            );
+            (
+                GROUP_SYSTEM_TYPE_DISAPPEARING_TIMER_CHANGED,
+                GROUP_SYSTEM_TEXT_DISAPPEARING_TIMER_CHANGED,
+            )
+        }
+        GroupStateChange::GroupDisbanded => (
+            GROUP_SYSTEM_TYPE_GROUP_DISBANDED,
+            GROUP_SYSTEM_TEXT_GROUP_DISBANDED,
+        ),
         GroupStateChange::GroupReinitialized {
             new_group_id,
             new_ciphersuite,
-        } => GroupSystemProjectionParts {
-            system_type: GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED,
-            subject: None,
-            name: None,
-            old_name: None,
-            old_retention_seconds: None,
-            new_retention_seconds: None,
-            new_group_id: Some(new_group_id),
-            new_ciphersuite: Some(*new_ciphersuite),
-            text: GROUP_SYSTEM_TEXT_GROUP_REINITIALIZED,
-        },
+        } => {
+            data.insert(
+                GROUP_SYSTEM_DATA_NEW_GROUP_ID.into(),
+                Value::String(hex::encode(new_group_id.as_slice())),
+            );
+            data.insert(
+                GROUP_SYSTEM_DATA_NEW_CIPHERSUITE.into(),
+                Value::from(*new_ciphersuite),
+            );
+            (
+                GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED,
+                GROUP_SYSTEM_TEXT_GROUP_REINITIALIZED,
+            )
+        }
     }
 }
 
@@ -568,8 +530,6 @@ pub fn group_system_event_material(
     {
         return Err(MarmotAppEventError::MissingAuthenticatedActor);
     }
-    let parts = group_system_projection_parts(change);
-    let system_type = parts.system_type;
     let actor_hex = actor.map(|id| hex::encode(id.as_slice()));
     let mut data = serde_json::Map::new();
     if let Some(actor_hex) = actor_hex.as_ref() {
@@ -578,50 +538,9 @@ pub fn group_system_event_material(
             Value::String(actor_hex.clone()),
         );
     }
-    if let Some(subject) = parts.subject {
-        data.insert(
-            GROUP_SYSTEM_DATA_SUBJECT.to_owned(),
-            Value::String(hex::encode(subject.as_slice())),
-        );
-    }
-    if let Some(name) = parts.name {
-        data.insert(
-            GROUP_SYSTEM_DATA_NAME.to_owned(),
-            Value::String(name.to_owned()),
-        );
-    }
-    if let Some(old_name) = parts.old_name {
-        data.insert(
-            GROUP_SYSTEM_DATA_OLD_NAME.to_owned(),
-            Value::String(old_name.to_owned()),
-        );
-    }
-    if let Some(old_seconds) = parts.old_retention_seconds {
-        data.insert(
-            GROUP_SYSTEM_DATA_OLD_RETENTION_SECONDS.to_owned(),
-            Value::from(old_seconds),
-        );
-    }
-    if let Some(new_seconds) = parts.new_retention_seconds {
-        data.insert(
-            GROUP_SYSTEM_DATA_NEW_RETENTION_SECONDS.to_owned(),
-            Value::from(new_seconds),
-        );
-    }
-    if let Some(new_group_id) = parts.new_group_id {
-        data.insert(
-            GROUP_SYSTEM_DATA_NEW_GROUP_ID.to_owned(),
-            Value::String(hex::encode(new_group_id.as_slice())),
-        );
-    }
-    if let Some(new_ciphersuite) = parts.new_ciphersuite {
-        data.insert(
-            GROUP_SYSTEM_DATA_NEW_CIPHERSUITE.to_owned(),
-            Value::from(new_ciphersuite),
-        );
-    }
+    let (system_type, text) = group_system_projection(change, &mut data);
     let data = (!data.is_empty()).then_some(Value::Object(data));
-    let content = GroupSystemEvent::new(system_type, parts.text, data).to_content()?;
+    let content = GroupSystemEvent::new(system_type, text, data).to_content()?;
     let group_id_hex = hex::encode(group_id.as_slice());
     let tags = vec![vec![
         GROUP_SYSTEM_TYPE_TAG.to_owned(),
@@ -729,20 +648,7 @@ mod tests {
             tags: &[Vec<String>],
             content: &str,
         ) -> String {
-            let preimage = Value::Array(vec![
-                Value::from(0u8),
-                Value::from(pubkey),
-                Value::from(created_at),
-                Value::from(kind),
-                Value::Array(
-                    tags.iter()
-                        .map(|tag| {
-                            Value::Array(tag.iter().map(|v| Value::from(v.as_str())).collect())
-                        })
-                        .collect(),
-                ),
-                Value::from(content),
-            ]);
+            let preimage = serde_json::json!([0, pubkey, created_at, kind, tags, content]);
             hex::encode(Sha256::digest(serde_json::to_vec(&preimage).unwrap()))
         }
 
