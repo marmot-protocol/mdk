@@ -1,5 +1,7 @@
 //! `marmot.group.encrypted-media.v1` component state and codec.
 
+use std::borrow::Borrow;
+
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -11,7 +13,7 @@ use super::{
     ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS,
 };
 
-// Upper bounds for nested var-bytes vectors before decoding them into owned buffers.
+// Bound the nested var-bytes vectors before decoding their entries.
 pub(crate) const ENCRYPTED_MEDIA_LOCATOR_KINDS_VECTOR_MAX_LEN: usize =
     ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS * (ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN + 2);
 const ENCRYPTED_MEDIA_ENDPOINT_ENTRY_MAX_LEN: usize =
@@ -54,91 +56,108 @@ impl EncryptedMediaPolicyV1 {
         endpoints: impl IntoIterator<Item = BlobStoreEndpointV1>,
         allow_loopback_http: bool,
     ) -> Result<Self, String> {
-        let media_format = media_format.trim().to_owned();
-        if media_format != ENCRYPTED_MEDIA_FORMAT_V1 {
-            return Err(format!(
-                "encrypted media format must be {ENCRYPTED_MEDIA_FORMAT_V1}"
-            ));
-        }
-        let allowed_locator_kinds =
-            normalize_locator_kinds(allowed_locator_kinds, "allowed locator kind")?;
-        if allowed_locator_kinds.is_empty() {
-            return Err("encrypted media policy must allow at least one locator kind".into());
-        }
-        if allowed_locator_kinds.len() > ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS {
-            return Err(format!(
-                "encrypted media policy allows more than {ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS} locator kinds"
-            ));
-        }
-
-        let mut normalized_endpoints = Vec::new();
-        for endpoint in endpoints {
-            let locator_kind =
-                normalize_locator_kind(&endpoint.locator_kind, "endpoint locator kind")?;
-            if !allowed_locator_kinds
-                .iter()
-                .any(|kind| kind == &locator_kind)
-            {
-                return Err("encrypted media endpoint locator kind is not allowed".into());
-            }
-            let base_url =
-                validate_and_normalize_blob_endpoint_url(&endpoint.base_url, allow_loopback_http)?;
-            let endpoint = BlobStoreEndpointV1 {
-                locator_kind,
-                base_url,
-            };
-            if !normalized_endpoints
-                .iter()
-                .any(|existing| existing == &endpoint)
-            {
-                normalized_endpoints.push(endpoint);
-            }
-        }
-        if normalized_endpoints.is_empty() {
-            return Err(
-                "encrypted media policy must include at least one default blob endpoint".into(),
-            );
-        }
-        if normalized_endpoints.len() > ENCRYPTED_MEDIA_MAX_BLOB_ENDPOINTS {
-            return Err(format!(
-                "encrypted media policy includes more than {ENCRYPTED_MEDIA_MAX_BLOB_ENDPOINTS} default blob endpoints"
-            ));
-        }
-
+        let policy = Policy::normalize(&media_format, &allowed_locator_kinds, endpoints, |url| {
+            validate_and_normalize_blob_endpoint_url(url, allow_loopback_http)
+        })?;
         Ok(Self {
-            media_format,
-            allowed_locator_kinds,
-            default_blob_endpoints: normalized_endpoints,
+            media_format: policy.media_format,
+            allowed_locator_kinds: policy.allowed_locator_kinds,
+            default_blob_endpoints: policy.default_blob_endpoints,
         })
+    }
+}
+
+impl Endpoint for BlobStoreEndpointV1 {
+    const FORMAT: &'static str = ENCRYPTED_MEDIA_FORMAT_V1;
+
+    fn fields(&self) -> (&str, &str) {
+        (&self.locator_kind, &self.base_url)
+    }
+
+    fn from_fields(locator_kind: String, base_url: String) -> Self {
+        Self {
+            locator_kind,
+            base_url,
+        }
     }
 }
 
 pub fn encode_encrypted_media_policy_v1(
     policy: &EncryptedMediaPolicyV1,
 ) -> Result<Vec<u8>, String> {
-    let policy = EncryptedMediaPolicyV1::new(
-        policy.media_format.clone(),
-        policy.allowed_locator_kinds.clone(),
-        policy.default_blob_endpoints.clone(),
-        true,
+    let normalized = Policy::<BlobStoreEndpointV1>::normalize(
+        &policy.media_format,
+        &policy.allowed_locator_kinds,
+        &policy.default_blob_endpoints,
+        |url| validate_and_normalize_blob_endpoint_url(url, true),
     )?;
-    let mut allowed = Vec::new();
-    for kind in &policy.allowed_locator_kinds {
-        encode_var_bytes(kind.as_bytes(), &mut allowed);
+    Ok(normalized.encode())
+}
+
+pub(super) trait Endpoint: Eq {
+    const FORMAT: &'static str;
+    fn fields(&self) -> (&str, &str);
+    fn from_fields(locator_kind: String, base_url: String) -> Self;
+}
+
+pub(super) struct Policy<E> {
+    pub(super) media_format: String,
+    pub(super) allowed_locator_kinds: Vec<String>,
+    pub(super) default_blob_endpoints: Vec<E>,
+}
+
+impl<E: Endpoint> Policy<E> {
+    pub(super) fn normalize(
+        format: &str,
+        kinds: &[String],
+        endpoints: impl IntoIterator<Item = impl Borrow<E>>,
+        normalize_url: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Self, String> {
+        validate_format(format.trim(), E::FORMAT)?;
+        let mut allowed_locator_kinds = Vec::new();
+        for kind in kinds {
+            let kind = normalize_locator_kind(kind, "allowed locator kind")?;
+            if !allowed_locator_kinds.contains(&kind) {
+                allowed_locator_kinds.push(kind);
+            }
+        }
+        validate_kind_count(allowed_locator_kinds.len())?;
+        let mut default_blob_endpoints = Vec::new();
+        for endpoint in endpoints {
+            let (kind, url) = endpoint.borrow().fields();
+            let kind = normalize_locator_kind(kind, "endpoint locator kind")?;
+            if !allowed_locator_kinds.contains(&kind) {
+                return Err("encrypted media endpoint locator kind is not allowed".into());
+            }
+            let endpoint = E::from_fields(kind, normalize_url(url)?);
+            if !default_blob_endpoints.contains(&endpoint) {
+                default_blob_endpoints.push(endpoint);
+            }
+        }
+        validate_endpoint_count(default_blob_endpoints.len())?;
+        Ok(Self {
+            media_format: E::FORMAT.to_owned(),
+            allowed_locator_kinds,
+            default_blob_endpoints,
+        })
     }
-    let mut endpoints = Vec::new();
-    for endpoint in &policy.default_blob_endpoints {
-        // Per group-encrypted-media-v1.md, `default_blob_endpoints` is `Type
-        // items<V>`: one outer length (added by `encode_component_vectors`) then
-        // the concatenated `BlobStoreEndpointV1` structs with NO per-item wrapper.
-        encode_var_bytes(endpoint.locator_kind.as_bytes(), &mut endpoints);
-        encode_var_bytes(endpoint.base_url.as_bytes(), &mut endpoints);
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut allowed = Vec::new();
+        for kind in &self.allowed_locator_kinds {
+            encode_var_bytes(kind.as_bytes(), &mut allowed);
+        }
+        let mut endpoints = Vec::new();
+        for endpoint in &self.default_blob_endpoints {
+            let (kind, base_url) = endpoint.fields();
+            // Per group-encrypted-media-v1.md, `default_blob_endpoints` is `Type
+            // items<V>`: one outer length (added by `encode_component_vectors`) then
+            // the concatenated `BlobStoreEndpointV1` structs with NO per-item wrapper.
+            encode_var_bytes(kind.as_bytes(), &mut endpoints);
+            encode_var_bytes(base_url.as_bytes(), &mut endpoints);
+        }
+        encode_component_vectors(&[self.media_format.as_bytes(), &allowed, &endpoints])
     }
-    Ok(encode_component_vectors(&[
-        policy.media_format.as_bytes(),
-        allowed.as_slice(),
-        endpoints.as_slice(),
-    ]))
 }
 
 /// Decode `marmot.group.encrypted-media.v1` state strictly.
@@ -150,121 +169,103 @@ pub fn encode_encrypted_media_policy_v1(
 /// nothing here repairs non-canonical state — every check is a validation, and a
 /// failure is an `Err`.
 pub fn decode_encrypted_media_policy_v1(bytes: &[u8]) -> Result<EncryptedMediaPolicyV1, String> {
-    let mut cursor = bytes;
-    let media_format = decode_var_bytes(&mut cursor, 64, "encrypted media format")?;
-    let allowed_bytes = decode_var_bytes(
-        &mut cursor,
-        ENCRYPTED_MEDIA_LOCATOR_KINDS_VECTOR_MAX_LEN,
-        "encrypted media locator kinds",
-    )?;
-    let endpoints_bytes = decode_var_bytes(
-        &mut cursor,
-        ENCRYPTED_MEDIA_BLOB_ENDPOINTS_VECTOR_MAX_LEN,
-        "encrypted media default blob endpoints",
-    )?;
-    if !cursor.is_empty() {
-        return Err("encrypted media policy has trailing bytes".into());
-    }
-    let media_format = String::from_utf8(media_format)
-        .map_err(|e| format!("encrypted media format is not UTF-8: {e}"))?;
-    if media_format != ENCRYPTED_MEDIA_FORMAT_V1 {
-        return Err(format!(
-            "encrypted media format must be {ENCRYPTED_MEDIA_FORMAT_V1}"
-        ));
-    }
-
-    let mut allowed_cursor = allowed_bytes.as_slice();
-    let mut allowed_locator_kinds = Vec::new();
-    while !allowed_cursor.is_empty() {
-        let kind = decode_var_bytes(
-            &mut allowed_cursor,
-            ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN,
-            "encrypted media locator kind",
-        )?;
-        let kind = String::from_utf8(kind)
-            .map_err(|e| format!("encrypted media locator kind is not UTF-8: {e}"))?;
-        validate_locator_kind(&kind, "allowed locator kind")?;
-        if allowed_locator_kinds.contains(&kind) {
-            return Err("encrypted media policy has a duplicate allowed locator kind".into());
-        }
-        allowed_locator_kinds.push(kind);
-    }
-    if allowed_locator_kinds.is_empty() {
-        return Err("encrypted media policy must allow at least one locator kind".into());
-    }
-    if allowed_locator_kinds.len() > ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS {
-        return Err(format!(
-            "encrypted media policy allows more than {ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS} locator kinds"
-        ));
-    }
-
-    let mut endpoints_cursor = endpoints_bytes.as_slice();
-    let mut default_blob_endpoints: Vec<BlobStoreEndpointV1> = Vec::new();
-    while !endpoints_cursor.is_empty() {
-        let locator_kind = decode_var_bytes(
-            &mut endpoints_cursor,
-            ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN,
-            "encrypted media endpoint locator kind",
-        )?;
-        let base_url = decode_var_bytes(
-            &mut endpoints_cursor,
-            ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
-            "encrypted media endpoint base URL",
-        )?;
-        let locator_kind = String::from_utf8(locator_kind)
-            .map_err(|e| format!("encrypted media endpoint locator kind is not UTF-8: {e}"))?;
-        let base_url = String::from_utf8(base_url)
-            .map_err(|e| format!("encrypted media endpoint base URL is not UTF-8: {e}"))?;
-        validate_locator_kind(&locator_kind, "endpoint locator kind")?;
-        if !allowed_locator_kinds.contains(&locator_kind) {
-            return Err("encrypted media endpoint locator kind is not allowed".into());
-        }
-        // Loopback http is valid component state for every member, so the decoder
-        // accepts it (acting on it is a separate local rule). The URL must already
-        // be in WHATWG-normalized form: reject, never repair.
-        validate_blob_endpoint_url_is_canonical(&base_url)?;
-        let endpoint = BlobStoreEndpointV1 {
-            locator_kind,
-            base_url,
-        };
-        if default_blob_endpoints.contains(&endpoint) {
-            return Err("encrypted media policy has a duplicate default blob endpoint".into());
-        }
-        default_blob_endpoints.push(endpoint);
-    }
-    if default_blob_endpoints.is_empty() {
-        return Err(
-            "encrypted media policy must include at least one default blob endpoint".into(),
-        );
-    }
-    if default_blob_endpoints.len() > ENCRYPTED_MEDIA_MAX_BLOB_ENDPOINTS {
-        return Err(format!(
-            "encrypted media policy includes more than {ENCRYPTED_MEDIA_MAX_BLOB_ENDPOINTS} default blob endpoints"
-        ));
-    }
-
+    // Loopback http is valid component state for every member. Permission to
+    // contact it is a separate local rule.
+    let policy = Policy::decode(bytes, |url| {
+        validate_and_normalize_blob_endpoint_url(url, true)
+    })?;
     Ok(EncryptedMediaPolicyV1 {
-        media_format,
-        allowed_locator_kinds,
-        default_blob_endpoints,
+        media_format: policy.media_format,
+        allowed_locator_kinds: policy.allowed_locator_kinds,
+        default_blob_endpoints: policy.default_blob_endpoints,
     })
+}
+
+impl<E: Endpoint> Policy<E> {
+    pub(super) fn decode(
+        mut cursor: &[u8],
+        normalize_url: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Self, String> {
+        let media_format = decode_var_bytes(&mut cursor, 64, "encrypted media format")?;
+        let allowed_bytes = super::codec::decode_var_slice(
+            &mut cursor,
+            ENCRYPTED_MEDIA_LOCATOR_KINDS_VECTOR_MAX_LEN,
+            "encrypted media locator kinds",
+        )?;
+        let endpoints_bytes = super::codec::decode_var_slice(
+            &mut cursor,
+            ENCRYPTED_MEDIA_BLOB_ENDPOINTS_VECTOR_MAX_LEN,
+            "encrypted media default blob endpoints",
+        )?;
+        if !cursor.is_empty() {
+            return Err("encrypted media policy has trailing bytes".into());
+        }
+        let media_format = String::from_utf8(media_format)
+            .map_err(|e| format!("encrypted media format is not UTF-8: {e}"))?;
+        validate_format(&media_format, E::FORMAT)?;
+
+        let mut allowed_cursor = allowed_bytes;
+        let mut allowed_locator_kinds = Vec::new();
+        while !allowed_cursor.is_empty() {
+            let kind = decode_var_bytes(
+                &mut allowed_cursor,
+                ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN,
+                "encrypted media locator kind",
+            )?;
+            let kind = String::from_utf8(kind)
+                .map_err(|e| format!("encrypted media locator kind is not UTF-8: {e}"))?;
+            validate_locator_kind(&kind, "allowed locator kind")?;
+            if allowed_locator_kinds.contains(&kind) {
+                return Err("encrypted media policy has a duplicate allowed locator kind".into());
+            }
+            allowed_locator_kinds.push(kind);
+        }
+        validate_kind_count(allowed_locator_kinds.len())?;
+
+        let mut endpoints_cursor = endpoints_bytes;
+        let mut default_blob_endpoints = Vec::new();
+        while !endpoints_cursor.is_empty() {
+            let locator_kind = decode_var_bytes(
+                &mut endpoints_cursor,
+                ENCRYPTED_MEDIA_LOCATOR_KIND_MAX_LEN,
+                "encrypted media endpoint locator kind",
+            )?;
+            let base_url = decode_var_bytes(
+                &mut endpoints_cursor,
+                ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN,
+                "encrypted media endpoint base URL",
+            )?;
+            let locator_kind = String::from_utf8(locator_kind)
+                .map_err(|e| format!("encrypted media endpoint locator kind is not UTF-8: {e}"))?;
+            let base_url = String::from_utf8(base_url)
+                .map_err(|e| format!("encrypted media endpoint base URL is not UTF-8: {e}"))?;
+            validate_locator_kind(&locator_kind, "endpoint locator kind")?;
+            if !allowed_locator_kinds.contains(&locator_kind) {
+                return Err("encrypted media endpoint locator kind is not allowed".into());
+            }
+            // Reject noncanonical state rather than repairing signed bytes.
+            validate_blob_endpoint_url_is_canonical(&base_url, &normalize_url)?;
+            let endpoint = E::from_fields(locator_kind, base_url);
+            if default_blob_endpoints.contains(&endpoint) {
+                return Err("encrypted media policy has a duplicate default blob endpoint".into());
+            }
+            default_blob_endpoints.push(endpoint);
+        }
+        validate_endpoint_count(default_blob_endpoints.len())?;
+
+        Ok(Self {
+            media_format,
+            allowed_locator_kinds,
+            default_blob_endpoints,
+        })
+    }
 }
 
 pub fn validate_and_normalize_blob_endpoint_url(
     raw: &str,
     allow_loopback_http: bool,
 ) -> Result<String, String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("encrypted media endpoint URL must not be empty".into());
-    }
-    if raw.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN {
-        return Err(format!(
-            "encrypted media endpoint URL exceeds {ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN} bytes"
-        ));
-    }
-    let url =
-        Url::parse(raw).map_err(|e| format!("encrypted media endpoint URL is invalid: {e}"))?;
+    let url = parse_endpoint_url(raw)?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err("encrypted media endpoint URL must not include credentials".into());
     }
@@ -308,24 +309,62 @@ pub fn validate_and_normalize_blob_endpoint_url(
     // Normalization is WHATWG parse-and-serialize, matching group-avatar-url-v1.md
     // and group-encrypted-media-v1.md. The serializer's output is the stored form:
     // it serializes an empty path as `/`, so do NOT strip a trailing slash here.
-    let normalized = url.as_str();
-    if normalized.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN {
+    normalized_endpoint_url(url)
+}
+
+pub(super) fn parse_endpoint_url(raw: &str) -> Result<Url, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("encrypted media endpoint URL must not be empty".into());
+    }
+    if raw.len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN {
         return Err(format!(
             "encrypted media endpoint URL exceeds {ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN} bytes"
         ));
     }
-    Ok(normalized.to_owned())
+    Url::parse(raw).map_err(|e| format!("encrypted media endpoint URL is invalid: {e}"))
 }
 
-fn normalize_locator_kinds(kinds: Vec<String>, label: &'static str) -> Result<Vec<String>, String> {
-    let mut normalized = Vec::new();
-    for kind in kinds {
-        let kind = normalize_locator_kind(&kind, label)?;
-        if !normalized.iter().any(|existing| existing == &kind) {
-            normalized.push(kind);
-        }
+pub(super) fn normalized_endpoint_url(url: Url) -> Result<String, String> {
+    if url.as_str().len() > ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN {
+        return Err(format!(
+            "encrypted media endpoint URL exceeds {ENCRYPTED_MEDIA_ENDPOINT_URL_MAX_LEN} bytes"
+        ));
     }
-    Ok(normalized)
+    Ok(url.into())
+}
+
+fn validate_format(format: &str, expected: &str) -> Result<(), String> {
+    if format != expected {
+        return Err(format!("encrypted media format must be {expected}"));
+    }
+    Ok(())
+}
+
+fn validate_kind_count(count: usize) -> Result<(), String> {
+    if count == 0 {
+        return Err("encrypted media policy must allow at least one locator kind".into());
+    }
+    if count > ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS {
+        return Err(format!(
+            "encrypted media policy allows more than {ENCRYPTED_MEDIA_MAX_LOCATOR_KINDS} locator kinds"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_endpoint_count(count: usize) -> Result<(), String> {
+    if count == 0 {
+        return Err(
+            "encrypted media policy must include at least one default blob endpoint".into(),
+        );
+    }
+    if count > ENCRYPTED_MEDIA_MAX_BLOB_ENDPOINTS {
+        return Err(format!(
+            "encrypted media policy includes more than {ENCRYPTED_MEDIA_MAX_BLOB_ENDPOINTS} default blob endpoints"
+        ));
+    }
+    Ok(())
 }
 
 /// Producer-side locator-kind normalization: trims and lowercases, then enforces
@@ -363,10 +402,11 @@ fn validate_locator_kind(value: &str, label: &'static str) -> Result<(), String>
 /// Strict decode-side check that a stored endpoint base URL is already canonical:
 /// it validates as an encrypted-media endpoint URL AND is byte-equal to its own
 /// producer-side normalization. A non-normalized URL is rejected, never repaired.
-/// Loopback http is accepted as valid component state (per the spec, acting on it
-/// is a separate local rule), so `allow_loopback_http` is `true` here.
-fn validate_blob_endpoint_url_is_canonical(base_url: &str) -> Result<(), String> {
-    let normalized = validate_and_normalize_blob_endpoint_url(base_url, true)?;
+fn validate_blob_endpoint_url_is_canonical(
+    base_url: &str,
+    normalize_url: impl Fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    let normalized = normalize_url(base_url)?;
     if normalized != base_url {
         return Err("encrypted media endpoint base URL is not normalized".into());
     }

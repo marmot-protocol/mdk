@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use super::MAX_LEAVES_PER_ACCOUNT;
-use super::codec::{decode_var_bytes, encode_var_bytes};
+use super::codec::{decode_var_bytes, decode_var_slice, encode_var_bytes};
 
 /// A KeyPackage publication slot id. On the Nostr binding it is the 32 bytes
 /// of the KeyPackage event's `d` value.
@@ -359,12 +359,15 @@ fn validate_bounded(value: &[u8], max_len: usize, label: &str) -> Result<(), Str
     Ok(())
 }
 
-fn validate_key_package_ref(value: &[u8]) -> Result<(), String> {
-    validate_bounded(
-        value,
-        DEVICE_ROSTER_KEY_PACKAGE_REF_MAX_LEN,
-        "KeyPackageRef",
-    )
+fn validate_tag_signature_key(key: Option<&[u8]>) -> Result<(), String> {
+    if let Some(key) = key {
+        validate_bounded(
+            key,
+            DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN,
+            "tag signature key",
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_device(device: &DeviceEntryV1) -> Result<(), String> {
@@ -372,15 +375,13 @@ fn validate_device(device: &DeviceEntryV1) -> Result<(), String> {
     validate_text(&device.client, "client")?;
     validate_text(&device.platform, "platform")?;
     if let Some(key_package_ref) = &device.announced_key_package {
-        validate_key_package_ref(key_package_ref)?;
-    }
-    if let Some(tag_signature_key) = &device.tag_signature_key {
         validate_bounded(
-            tag_signature_key,
-            DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN,
-            "tag signature key",
+            key_package_ref,
+            DEVICE_ROSTER_KEY_PACKAGE_REF_MAX_LEN,
+            "KeyPackageRef",
         )?;
     }
+    validate_tag_signature_key(device.tag_signature_key.as_deref())?;
     if let Some(history_key) = &device.history_key {
         validate_bounded(
             history_key,
@@ -392,14 +393,7 @@ fn validate_device(device: &DeviceEntryV1) -> Result<(), String> {
 }
 
 fn validate_rejected_slot(rejected: &RejectedSlotV1) -> Result<(), String> {
-    match &rejected.tag_signature_key {
-        Some(tag_signature_key) => validate_bounded(
-            tag_signature_key,
-            DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN,
-            "tag signature key",
-        ),
-        None => Ok(()),
-    }
+    validate_tag_signature_key(rejected.tag_signature_key.as_deref())
 }
 
 fn validate_account(account: &AccountEntryV1) -> Result<(), String> {
@@ -460,17 +454,11 @@ pub fn encode_device_roster_update_v1(update: &DeviceRosterUpdateV1) -> Result<V
 
 fn encode_device(device: &DeviceEntryV1, out: &mut Vec<u8>) {
     encode_var_bytes(device.label.as_bytes(), out);
-    match &device.rename_id {
-        None => out.push(0),
-        Some(rename_id) => {
-            out.push(1);
-            out.extend_from_slice(rename_id);
-        }
-    }
+    encode_optional_fixed(device.rename_id.as_ref(), out);
     encode_var_bytes(device.client.as_bytes(), out);
     encode_var_bytes(device.platform.as_bytes(), out);
     out.extend_from_slice(&device.linked_at.to_be_bytes());
-    encode_optional_slot(device.linked_by.as_ref(), out);
+    encode_optional_fixed(device.linked_by.as_ref(), out);
     let settings = device.settings;
     out.push(
         u8::from(settings.add_to_all_chats)
@@ -498,27 +486,21 @@ fn encode_rejected_slot(rejected: &RejectedSlotV1, out: &mut Vec<u8>) {
 }
 
 fn encode_account(account: &AccountEntryV1, out: &mut Vec<u8>) {
-    encode_optional_slot(account.backup_writer.as_ref(), out);
+    encode_optional_fixed(account.backup_writer.as_ref(), out);
     encode_optional_bytes(account.recovery_public_key.as_deref(), out);
 }
 
-fn encode_optional_slot(slot: Option<&DeviceSlotId>, out: &mut Vec<u8>) {
-    match slot {
-        None => out.push(0),
-        Some(slot) => {
-            out.push(1);
-            out.extend_from_slice(slot);
-        }
+fn encode_optional_fixed<const N: usize>(value: Option<&[u8; N]>, out: &mut Vec<u8>) {
+    out.push(u8::from(value.is_some()));
+    if let Some(bytes) = value {
+        out.extend_from_slice(bytes);
     }
 }
 
 fn encode_optional_bytes(bytes: Option<&[u8]>, out: &mut Vec<u8>) {
-    match bytes {
-        None => out.push(0),
-        Some(bytes) => {
-            out.push(1);
-            encode_var_bytes(bytes, out);
-        }
+    out.push(u8::from(bytes.is_some()));
+    if let Some(bytes) = bytes {
+        encode_var_bytes(bytes, out);
     }
 }
 
@@ -548,16 +530,16 @@ const DEVICE_ROSTER_DEVICES_VECTOR_MAX_LEN: usize =
 /// and the state must satisfy [`DeviceRosterV1::validate`].
 pub fn decode_device_roster_v1(bytes: &[u8]) -> Result<DeviceRosterV1, String> {
     let mut cursor = bytes;
-    let leaf_tag_key = Zeroizing::new(decode_slot(&mut cursor, "leaf tag key")?);
-    let devices_bytes = decode_var_bytes(
+    let leaf_tag_key = Zeroizing::new(decode_fixed(&mut cursor, "leaf tag key")?);
+    let devices_bytes = decode_var_slice(
         &mut cursor,
         DEVICE_ROSTER_DEVICES_VECTOR_MAX_LEN,
         "device roster devices",
     )?;
     // `device-roster-v1.md` defines no count cap on `rejected_slots`;
-    // `decode_var_bytes` already verifies `cursor.len() >= len` before copying,
-    // so allocation stays bounded by the caller's slice.
-    let rejected_slots_bytes = decode_vector(&mut cursor, "rejected slots")?;
+    // borrow the vector directly from the bounded input.
+    let rejected_slots_bytes =
+        decode_var_slice(&mut cursor, usize::MAX, "device roster rejected slots")?;
     let account = decode_account(&mut cursor)?;
     if !cursor.is_empty() {
         return Err("device roster has trailing bytes".into());
@@ -568,15 +550,15 @@ pub fn decode_device_roster_v1(bytes: &[u8]) -> Result<DeviceRosterV1, String> {
         account,
         ..DeviceRosterV1::default()
     };
-    let mut items = devices_bytes.as_slice();
+    let mut items = devices_bytes;
     while !items.is_empty() {
-        let slot = decode_slot(&mut items, "device slot")?;
+        let slot = decode_fixed(&mut items, "device slot")?;
         let device = decode_device(&mut items)?;
         insert_sorted(&mut roster.devices, slot, device, "devices")?;
     }
-    let mut items = rejected_slots_bytes.as_slice();
+    let mut items = rejected_slots_bytes;
     while !items.is_empty() {
-        let slot = decode_slot(&mut items, "rejected slot")?;
+        let slot = decode_fixed(&mut items, "rejected slot")?;
         let rejected = decode_rejected_slot(&mut items)?;
         insert_sorted(&mut roster.rejected_slots, slot, rejected, "rejected slots")?;
     }
@@ -589,26 +571,26 @@ pub fn decode_device_roster_v1(bytes: &[u8]) -> Result<DeviceRosterV1, String> {
 pub fn decode_device_roster_update_v1(bytes: &[u8]) -> Result<DeviceRosterUpdateV1, String> {
     let mut cursor = bytes;
     // `device-roster-v1.md` defines no operation count cap beyond unique keys;
-    // `decode_var_bytes` bounds allocation by the caller's slice.
-    let operations_bytes = decode_vector(&mut cursor, "operations")?;
+    // borrow the vector directly from the bounded input.
+    let operations_bytes = decode_var_slice(&mut cursor, usize::MAX, "device roster operations")?;
     if !cursor.is_empty() {
         return Err("device roster update has trailing bytes".into());
     }
-    let mut items = operations_bytes.as_slice();
+    let mut items = operations_bytes;
     let mut operations = Vec::new();
     while !items.is_empty() {
         let op_type = take_u8(&mut items, "operation type")?;
         let operation = match op_type {
             0 => {
-                let slot = decode_slot(&mut items, "device slot")?;
+                let slot = decode_fixed(&mut items, "device slot")?;
                 DeviceRosterOperationV1::SetDevice(slot, decode_device(&mut items)?)
             }
-            1 => DeviceRosterOperationV1::RemoveDevice(decode_slot(&mut items, "device slot")?),
+            1 => DeviceRosterOperationV1::RemoveDevice(decode_fixed(&mut items, "device slot")?),
             2 => {
-                let slot = decode_slot(&mut items, "rejected slot")?;
+                let slot = decode_fixed(&mut items, "rejected slot")?;
                 DeviceRosterOperationV1::SetRejectedSlot(slot, decode_rejected_slot(&mut items)?)
             }
-            3 => DeviceRosterOperationV1::RemoveRejectedSlot(decode_slot(
+            3 => DeviceRosterOperationV1::RemoveRejectedSlot(decode_fixed(
                 &mut items,
                 "rejected slot",
             )?),
@@ -635,23 +617,13 @@ fn insert_sorted<K: Ord, V>(
     Ok(())
 }
 
-fn decode_vector(cursor: &mut &[u8], label: &str) -> Result<Vec<u8>, String> {
-    decode_var_bytes(cursor, usize::MAX, &format!("device roster {label}"))
-}
-
 fn decode_device(cursor: &mut &[u8]) -> Result<DeviceEntryV1, String> {
     let label = decode_text(cursor, "label")?;
-    let rename_id = decode_optional(cursor, "rename id", |cursor| {
-        let (bytes, rest) = cursor
-            .split_first_chunk::<16>()
-            .ok_or_else(|| "device roster rename id is truncated".to_owned())?;
-        *cursor = rest;
-        Ok(*bytes)
-    })?;
+    let rename_id = decode_optional_fixed(cursor, "rename id")?;
     let client = decode_text(cursor, "client")?;
     let platform = decode_text(cursor, "platform")?;
     let linked_at = take_u64(cursor, "linked_at")?;
-    let linked_by = decode_optional_slot(cursor, "linked_by")?;
+    let linked_by = decode_optional_fixed(cursor, "linked_by")?;
     let flags = take_u8(cursor, "settings")?;
     if flags & !0b111 != 0 {
         return Err("device roster settings set a reserved bit".into());
@@ -669,15 +641,13 @@ fn decode_device(cursor: &mut &[u8]) -> Result<DeviceEntryV1, String> {
         _ => return Err("device roster status is unknown".into()),
     };
     let announced_key_package = decode_optional(cursor, "announced KeyPackageRef", |cursor| {
-        decode_key_package_ref(cursor)
-    })?;
-    let tag_signature_key = decode_optional(cursor, "tag signature key", |cursor| {
         decode_bounded(
             cursor,
-            DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN,
-            "tag signature key",
+            DEVICE_ROSTER_KEY_PACKAGE_REF_MAX_LEN,
+            "KeyPackageRef",
         )
     })?;
+    let tag_signature_key = decode_tag_signature_key(cursor)?;
     let history_key = decode_optional(cursor, "history key", |cursor| {
         decode_bounded(cursor, DEVICE_ROSTER_RESERVED_KEY_MAX_LEN, "history key")
     })?;
@@ -703,13 +673,7 @@ fn decode_rejected_slot(cursor: &mut &[u8]) -> Result<RejectedSlotV1, String> {
         _ => return Err("device roster rejection reason is unknown".into()),
     };
     let rejected_at = take_u64(cursor, "rejected_at")?;
-    let tag_signature_key = decode_optional(cursor, "tag signature key", |cursor| {
-        decode_bounded(
-            cursor,
-            DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN,
-            "tag signature key",
-        )
-    })?;
+    let tag_signature_key = decode_tag_signature_key(cursor)?;
     Ok(RejectedSlotV1 {
         reason,
         rejected_at,
@@ -718,7 +682,7 @@ fn decode_rejected_slot(cursor: &mut &[u8]) -> Result<RejectedSlotV1, String> {
 }
 
 fn decode_account(cursor: &mut &[u8]) -> Result<AccountEntryV1, String> {
-    let backup_writer = decode_optional_slot(cursor, "backup writer")?;
+    let backup_writer = decode_optional_fixed(cursor, "backup writer")?;
     let recovery_public_key = decode_optional(cursor, "recovery key", |cursor| {
         decode_bounded(cursor, DEVICE_ROSTER_RESERVED_KEY_MAX_LEN, "recovery key")
     })?;
@@ -737,12 +701,14 @@ fn decode_text(cursor: &mut &[u8], label: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("device roster {label} is not UTF-8"))
 }
 
-fn decode_key_package_ref(cursor: &mut &[u8]) -> Result<Vec<u8>, String> {
-    decode_bounded(
-        cursor,
-        DEVICE_ROSTER_KEY_PACKAGE_REF_MAX_LEN,
-        "KeyPackageRef",
-    )
+fn decode_tag_signature_key(cursor: &mut &[u8]) -> Result<Option<Vec<u8>>, String> {
+    decode_optional(cursor, "tag signature key", |cursor| {
+        decode_bounded(
+            cursor,
+            DEVICE_ROSTER_TAG_SIGNATURE_KEY_MAX_LEN,
+            "tag signature key",
+        )
+    })
 }
 
 fn decode_bounded(cursor: &mut &[u8], max_len: usize, label: &str) -> Result<Vec<u8>, String> {
@@ -767,32 +733,27 @@ fn decode_optional<T>(
     }
 }
 
-fn decode_optional_slot(cursor: &mut &[u8], label: &str) -> Result<Option<DeviceSlotId>, String> {
-    decode_optional(cursor, label, |cursor| decode_slot(cursor, label))
+fn decode_optional_fixed<const N: usize>(
+    cursor: &mut &[u8],
+    label: &str,
+) -> Result<Option<[u8; N]>, String> {
+    decode_optional(cursor, label, |cursor| decode_fixed(cursor, label))
 }
 
-fn decode_slot(cursor: &mut &[u8], label: &str) -> Result<DeviceSlotId, String> {
+fn decode_fixed<const N: usize>(cursor: &mut &[u8], label: &str) -> Result<[u8; N], String> {
     let (bytes, rest) = cursor
-        .split_first_chunk::<32>()
+        .split_first_chunk()
         .ok_or_else(|| format!("device roster {label} is truncated"))?;
     *cursor = rest;
     Ok(*bytes)
 }
 
 fn take_u8(cursor: &mut &[u8], label: &str) -> Result<u8, String> {
-    let (byte, rest) = cursor
-        .split_first()
-        .ok_or_else(|| format!("device roster {label} is truncated"))?;
-    *cursor = rest;
-    Ok(*byte)
+    decode_fixed(cursor, label).map(u8::from_be_bytes)
 }
 
 fn take_u64(cursor: &mut &[u8], label: &str) -> Result<u64, String> {
-    let (bytes, rest) = cursor
-        .split_first_chunk::<8>()
-        .ok_or_else(|| format!("device roster {label} is truncated"))?;
-    *cursor = rest;
-    Ok(u64::from_be_bytes(*bytes))
+    decode_fixed(cursor, label).map(u64::from_be_bytes)
 }
 
 #[cfg(test)]
@@ -1387,29 +1348,24 @@ mod tests {
         // ML-DSA-44 (1,312 B) and ML-DSA-87 (2,592 B) signature keys, plus
         // exact 8,192 B boundary across devices, rejected slots, account entry,
         // and updates.
+        let pq_device = |tag_signature_key, history_key| DeviceEntryV1 {
+            tag_signature_key,
+            history_key,
+            ..device("PQ")
+        };
+        let rejected = |key| RejectedSlotV1 {
+            reason: RejectedSlotReasonV1::Removed,
+            rejected_at: 100,
+            tag_signature_key: Some(key),
+        };
         for key_len in [1_usize, 32, 255, 1312, 2592, 8192] {
-            let roster = DeviceRosterV1 {
+            let mut roster = DeviceRosterV1 {
                 leaf_tag_key: Zeroizing::new([0x33; 32]),
-                devices: [(
+                devices: BTreeMap::from([(
                     slot(1),
-                    DeviceEntryV1 {
-                        tag_signature_key: Some(vec![0x1a; key_len]),
-                        history_key: Some(vec![0x2b; key_len]),
-                        ..device("PQ")
-                    },
-                )]
-                .into_iter()
-                .collect(),
-                rejected_slots: [(
-                    slot(2),
-                    RejectedSlotV1 {
-                        reason: RejectedSlotReasonV1::Removed,
-                        rejected_at: 100,
-                        tag_signature_key: Some(vec![0x3c; key_len]),
-                    },
-                )]
-                .into_iter()
-                .collect(),
+                    pq_device(Some(vec![0x1a; key_len]), Some(vec![0x2b; key_len])),
+                )]),
+                rejected_slots: BTreeMap::from([(slot(2), rejected(vec![0x3c; key_len]))]),
                 account: AccountEntryV1 {
                     backup_writer: Some(slot(1)),
                     recovery_public_key: Some(vec![0x4d; key_len]),
@@ -1421,24 +1377,13 @@ mod tests {
             let update = DeviceRosterUpdateV1::new(vec![
                 DeviceRosterOperationV1::SetDevice(
                     slot(1),
-                    DeviceEntryV1 {
-                        tag_signature_key: Some(vec![0x1a; key_len]),
-                        history_key: Some(vec![0x2b; key_len]),
-                        ..device("PQ")
-                    },
+                    roster.devices.remove(&slot(1)).unwrap(),
                 ),
                 DeviceRosterOperationV1::SetRejectedSlot(
                     slot(2),
-                    RejectedSlotV1 {
-                        reason: RejectedSlotReasonV1::Removed,
-                        rejected_at: 100,
-                        tag_signature_key: Some(vec![0x3c; key_len]),
-                    },
+                    roster.rejected_slots.remove(&slot(2)).unwrap(),
                 ),
-                DeviceRosterOperationV1::SetAccount(AccountEntryV1 {
-                    backup_writer: Some(slot(1)),
-                    recovery_public_key: Some(vec![0x4d; key_len]),
-                }),
+                DeviceRosterOperationV1::SetAccount(roster.account),
             ])
             .unwrap();
             let update_bytes = encode_device_roster_update_v1(&update).unwrap();
@@ -1450,19 +1395,13 @@ mod tests {
 
         // Encode-side and raw-wire decode-side rejection at 8,193 bytes.
         let over_limit = vec![0x5e; 8193];
-        let base_device = encode_device_roster_v1(&DeviceRosterV1 {
-            devices: [(
-                slot(1),
-                DeviceEntryV1 {
-                    tag_signature_key: Some(vec![0x5e; 8192]),
-                    ..device("PQ")
-                },
-            )]
-            .into_iter()
-            .collect(),
+        let single_device = |entry| DeviceRosterV1 {
+            devices: BTreeMap::from([(slot(1), entry)]),
             ..DeviceRosterV1::default()
-        })
-        .unwrap();
+        };
+        let base_device =
+            encode_device_roster_v1(&single_device(pq_device(Some(vec![0x5e; 8192]), None)))
+                .unwrap();
         // Patch the 2-byte QUIC varint for tag_signature_key (8192 -> 8193) and
         // grow devices<V> by 1 byte on raw wire to exercise decode-time bounds.
         let max_prefix = [0x60, 0x00]; // 0x4000 | 8192
@@ -1485,41 +1424,10 @@ mod tests {
         assert!(decode_device_roster_v1(&raw_oversized_device).is_err());
 
         for bad_roster in [
+            single_device(pq_device(Some(over_limit.clone()), None)),
+            single_device(pq_device(None, Some(over_limit.clone()))),
             DeviceRosterV1 {
-                devices: [(
-                    slot(1),
-                    DeviceEntryV1 {
-                        tag_signature_key: Some(over_limit.clone()),
-                        ..device("PQ")
-                    },
-                )]
-                .into_iter()
-                .collect(),
-                ..DeviceRosterV1::default()
-            },
-            DeviceRosterV1 {
-                devices: [(
-                    slot(1),
-                    DeviceEntryV1 {
-                        history_key: Some(over_limit.clone()),
-                        ..device("PQ")
-                    },
-                )]
-                .into_iter()
-                .collect(),
-                ..DeviceRosterV1::default()
-            },
-            DeviceRosterV1 {
-                rejected_slots: [(
-                    slot(2),
-                    RejectedSlotV1 {
-                        reason: RejectedSlotReasonV1::Removed,
-                        rejected_at: 100,
-                        tag_signature_key: Some(over_limit.clone()),
-                    },
-                )]
-                .into_iter()
-                .collect(),
+                rejected_slots: BTreeMap::from([(slot(2), rejected(over_limit.clone()))]),
                 ..DeviceRosterV1::default()
             },
             DeviceRosterV1 {

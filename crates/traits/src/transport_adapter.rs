@@ -498,6 +498,21 @@ pub struct OutboundApplicationMessage {
     pub authority: Option<crate::app_event::AppMessageAuthority>,
 }
 
+fn record_once<T: PartialEq<U>, U: Into<T>>(
+    field: &mut Option<T>,
+    value: U,
+    conflict: &'static str,
+) -> Result<bool, TransportAdapterError> {
+    match field {
+        None => {
+            *field = Some(value.into());
+            Ok(true)
+        }
+        Some(previous) if *previous == value => Ok(false),
+        Some(_) => Err(TransportAdapterError::Other(conflict.into())),
+    }
+}
+
 impl OutboundFanout {
     pub fn stage(
         request: TransportPublishRequest,
@@ -647,16 +662,12 @@ impl OutboundFanout {
                 "application-message fanout group does not match publish target".into(),
             ));
         }
-        match &self.application_message {
-            None => {
-                self.application_message = Some(application_message);
-                Ok(())
-            }
-            Some(previous) if previous == &application_message => Ok(()),
-            Some(_) => Err(TransportAdapterError::Other(
-                "application-message fanout context changed".into(),
-            )),
-        }
+        record_once(
+            &mut self.application_message,
+            application_message,
+            "application-message fanout context changed",
+        )
+        .map(|_| ())
     }
 
     /// Record the queued intent this fanout's event was drained from
@@ -675,16 +686,12 @@ impl OutboundFanout {
                 "a resolved fanout names no queued intent".into(),
             ));
         }
-        match &self.queued_intent_id {
-            None => {
-                self.queued_intent_id = Some(intent_id);
-                Ok(())
-            }
-            Some(previous) if previous == &intent_id => Ok(()),
-            Some(_) => Err(TransportAdapterError::Other(
-                "queued intent of a fanout changed".into(),
-            )),
-        }
+        record_once(
+            &mut self.queued_intent_id,
+            intent_id,
+            "queued intent of a fanout changed",
+        )
+        .map(|_| ())
     }
 
     /// The queued intent this fanout's event was drained from, when it was
@@ -707,16 +714,12 @@ impl OutboundFanout {
                 "only a pending commit's fanout names a host change".into(),
             ));
         }
-        match &self.host_change_kind {
-            None => {
-                self.host_change_kind = Some(intent_kind.to_owned());
-                Ok(())
-            }
-            Some(previous) if previous == intent_kind => Ok(()),
-            Some(_) => Err(TransportAdapterError::Other(
-                "host change of a fanout changed".into(),
-            )),
-        }
+        record_once(
+            &mut self.host_change_kind,
+            intent_kind,
+            "host change of a fanout changed",
+        )
+        .map(|_| ())
     }
 
     /// The kind of the host's change this pending commit carries, when the
@@ -758,20 +761,17 @@ impl OutboundFanout {
         &mut self,
         observation: PublicationObservation,
     ) -> Result<(), TransportAdapterError> {
-        if self.outcome().accepted_targets == 0 {
+        if !self.has_acceptance() {
             return Err(TransportAdapterError::Other(
                 "invalid publication observation".into(),
             ));
         }
-        match self.first_acceptance_observation {
-            Some(previous) if previous != observation => Err(TransportAdapterError::Other(
-                "publication observation changed".into(),
-            )),
-            _ => {
-                self.first_acceptance_observation = Some(observation);
-                Ok(())
-            }
-        }
+        record_once(
+            &mut self.first_acceptance_observation,
+            observation,
+            "publication observation changed",
+        )
+        .map(|_| ())
     }
 
     pub fn created_at_ms(&self) -> u64 {
@@ -842,16 +842,19 @@ impl OutboundFanout {
         self.stuck_at_ms = Some(at_ms);
         true
     }
+    fn exposure_bit(&self, index: usize) -> bool {
+        self.target_possible_exposure
+            .get(index)
+            .copied()
+            .unwrap_or(false)
+    }
 
     /// Whether the endpoint may hold the event without having acknowledged
     /// it: its exposure bit is set, it is `PossiblyExposed` or `Attempting`,
     /// or its stored status records exposure the bit does not yet carry (see
     /// [`Self::possible_exposure`]).
     pub fn target_may_hold_event(&self, index: usize) -> bool {
-        self.target_possible_exposure
-            .get(index)
-            .copied()
-            .unwrap_or(false)
+        self.exposure_bit(index)
             || self.target_status(index) == Some(FanoutTargetStatus::Attempting)
             || self.stored_status_records_exposure(index)
     }
@@ -899,7 +902,7 @@ impl OutboundFanout {
         index: usize,
         kind: FanoutAcknowledgement,
     ) -> Result<bool, TransportAdapterError> {
-        self.target_status_mut(index)?;
+        self.checked_target_status(index)?;
         if !self.takes_acknowledgement(index) {
             return Ok(false);
         }
@@ -932,16 +935,7 @@ impl OutboundFanout {
     /// wakes possibly-exposed targets: their retry resends the same signed
     /// event, which a relay that stored it acknowledges as a duplicate.
     pub fn wake_retryable_unavailable_targets(&mut self) -> usize {
-        self.ensure_target_metadata_len();
-        let mut woken = 0;
-        for (index, status) in self.target_statuses.iter().enumerate() {
-            if *status == FanoutTargetStatus::RetryableUnavailable
-                && self.target_last_attempt_at_ms[index].take().is_some()
-            {
-                woken += 1;
-            }
-        }
-        woken
+        self.wake_targets(|status| status == FanoutTargetStatus::RetryableUnavailable)
     }
 
     /// Make every retryable target eligible now after the host observes
@@ -955,14 +949,23 @@ impl OutboundFanout {
     /// wait out an ambiguity backoff of up to an hour after reconnecting, and
     /// hold every later send in its group behind it.
     pub fn wake_targets_for_restored_connectivity(&mut self) -> usize {
-        self.ensure_target_metadata_len();
-        let mut woken = 0;
-        for (index, status) in self.target_statuses.iter().enumerate() {
-            if matches!(
+        self.wake_targets(|status| {
+            matches!(
                 status,
                 FanoutTargetStatus::RetryableUnavailable | FanoutTargetStatus::PossiblyExposed
-            ) && self.target_last_attempt_at_ms[index].take().is_some()
-            {
+            )
+        })
+    }
+
+    fn wake_targets(&mut self, eligible: impl Fn(FanoutTargetStatus) -> bool) -> usize {
+        self.ensure_target_metadata_len();
+        let mut woken = 0;
+        for (&status, last_attempt) in self
+            .target_statuses
+            .iter()
+            .zip(&mut self.target_last_attempt_at_ms)
+        {
+            if eligible(status) && last_attempt.take().is_some() {
                 woken += 1;
             }
         }
@@ -1005,7 +1008,7 @@ impl OutboundFanout {
     /// a refusal that sent nothing. Returns how many targets it ended.
     pub fn abandon_unsent_targets(&mut self) -> Result<usize, TransportAdapterError> {
         if !matches!(self.mls_state, FanoutMlsState::Pending(_))
-            || self.outcome().accepted_targets != 0
+            || self.has_acceptance()
             || self.possible_exposure()
         {
             return Err(TransportAdapterError::Other(
@@ -1013,9 +1016,9 @@ impl OutboundFanout {
             ));
         }
         let mut abandoned = 0;
-        for index in 0..self.target_statuses.len() {
-            if self.target_statuses[index].is_outstanding() {
-                self.target_statuses[index] = FanoutTargetStatus::Abandoned;
+        for status in &mut self.target_statuses {
+            if status.is_outstanding() {
+                *status = FanoutTargetStatus::Abandoned;
                 abandoned += 1;
             }
         }
@@ -1034,20 +1037,18 @@ impl OutboundFanout {
         &mut self,
         indices: &[usize],
     ) -> Result<usize, TransportAdapterError> {
-        if matches!(self.mls_state, FanoutMlsState::Pending(_))
-            || self.outcome().accepted_targets < self.request.required_acks.max(1)
-        {
+        if !self.can_expire_secondary_targets() {
             return Err(TransportAdapterError::Other(
                 "only secondary targets on a quorum-met non-pending fanout can expire".into(),
             ));
         }
         self.ensure_target_metadata_len();
         for &index in indices {
-            let _ = self.target_status_mut(index)?;
+            self.checked_target_status(index)?;
         }
         let mut abandoned = 0;
         for &index in indices {
-            let status = *self.target_status_mut(index)?;
+            let status = self.target_statuses[index];
             if status.is_outstanding() {
                 self.held_attempts.end(index);
                 if status == FanoutTargetStatus::Attempting {
@@ -1070,11 +1071,7 @@ impl OutboundFanout {
     }
 
     pub fn mark_post_confirmation_welcomes_released(&mut self) -> bool {
-        if !self.post_confirmation_welcomes_pending {
-            return false;
-        }
-        self.post_confirmation_welcomes_pending = false;
-        true
+        std::mem::take(&mut self.post_confirmation_welcomes_pending)
     }
 
     pub fn pending_ref(&self) -> Option<PendingStateRef> {
@@ -1123,31 +1120,21 @@ impl OutboundFanout {
         attempted_at_ms: u64,
     ) -> Result<bool, TransportAdapterError> {
         self.ensure_target_metadata_len();
-        match self.target_status(index).ok_or_else(|| {
-            TransportAdapterError::Other("fanout target index is out of bounds".into())
-        })? {
-            status @ (FanoutTargetStatus::NotAttempted
-            | FanoutTargetStatus::Attempting
-            | FanoutTargetStatus::PossiblyExposed
-            | FanoutTargetStatus::RetryableUnavailable) => {
-                if status == FanoutTargetStatus::Attempting {
-                    self.target_possible_exposure[index] = true;
-                }
-                self.first_attempt_at_ms =
-                    Some(self.first_attempt_at_ms().unwrap_or(attempted_at_ms));
-                self.fold_stored_exposure(index);
-                self.target_statuses[index] = FanoutTargetStatus::Attempting;
-                self.target_attempt_counts[index] =
-                    self.target_attempt_counts[index].saturating_add(1);
-                self.target_last_attempt_at_ms[index] = Some(attempted_at_ms);
-                self.target_failures[index] = None;
-                self.held_attempts.start(index, self.target_statuses.len());
-                Ok(true)
-            }
-            FanoutTargetStatus::Accepted
-            | FanoutTargetStatus::Failed
-            | FanoutTargetStatus::Abandoned => Ok(false),
+        let status = self.checked_target_status(index)?;
+        if status.is_terminal() {
+            return Ok(false);
         }
+        if status == FanoutTargetStatus::Attempting {
+            self.target_possible_exposure[index] = true;
+        }
+        self.first_attempt_at_ms = Some(self.first_attempt_at_ms().unwrap_or(attempted_at_ms));
+        self.fold_stored_exposure(index);
+        self.target_statuses[index] = FanoutTargetStatus::Attempting;
+        self.target_attempt_counts[index] = self.target_attempt_counts[index].saturating_add(1);
+        self.target_last_attempt_at_ms[index] = Some(attempted_at_ms);
+        self.target_failures[index] = None;
+        self.held_attempts.start(index, self.target_statuses.len());
+        Ok(true)
     }
 
     /// Take the in-memory attempt-ownership proof for `index` so a detached
@@ -1248,9 +1235,7 @@ impl OutboundFanout {
             ));
         }
         self.ensure_target_metadata_len();
-        let current = self.target_status(index).ok_or_else(|| {
-            TransportAdapterError::Other("fanout target index is out of bounds".into())
-        })?;
+        let current = self.checked_target_status(index)?;
         if current.is_terminal() {
             return Ok(false);
         }
@@ -1321,16 +1306,11 @@ impl OutboundFanout {
         &mut self,
         message_id: MessageId,
     ) -> Result<bool, TransportAdapterError> {
-        match &self.published_message_id {
-            None => {
-                self.published_message_id = Some(message_id);
-                Ok(true)
-            }
-            Some(previous) if previous == &message_id => Ok(false),
-            Some(_) => Err(TransportAdapterError::Other(
-                "adapter changed the transport-visible id for a frozen fanout".into(),
-            )),
-        }
+        record_once(
+            &mut self.published_message_id,
+            message_id,
+            "adapter changed the transport-visible id for a frozen fanout",
+        )
     }
 
     /// Confirm the pending MLS state, and end each exposed target a size
@@ -1389,16 +1369,9 @@ impl OutboundFanout {
     /// before marking (mdk#2333). [`target_status_advances`] judges every
     /// other pair.
     fn size_refusal_ends_exposed_target(&self, index: usize) -> bool {
-        self.mls_state == FanoutMlsState::Confirmed
+        self.exposure_bit(index)
             && self
-                .target_possible_exposure
-                .get(index)
-                .copied()
-                .unwrap_or(false)
-            && self
-                .target_failures
-                .get(index)
-                .and_then(Option::as_ref)
+                .target_failure(index)
                 .is_some_and(|failure| self.ends_exposed_target(failure))
     }
 
@@ -1415,8 +1388,8 @@ impl OutboundFanout {
             Some(FanoutTargetStatus::NotAttempted | FanoutTargetStatus::RetryableUnavailable)
         ) && matches!(previous.mls_state, FanoutMlsState::Pending(_))
             && self.mls_state == FanoutMlsState::RolledBack
-            && previous.outcome().accepted_targets == 0
-            && self.outcome().accepted_targets == 0
+            && !previous.has_acceptance()
+            && !self.has_acceptance()
             && !previous.possible_exposure()
             && !self.possible_exposure()
     }
@@ -1428,10 +1401,22 @@ impl OutboundFanout {
         previous
             .target_status(index)
             .is_some_and(FanoutTargetStatus::is_outstanding)
-            && !matches!(previous.mls_state, FanoutMlsState::Pending(_))
-            && !matches!(self.mls_state, FanoutMlsState::Pending(_))
-            && previous.outcome().accepted_targets >= previous.request.required_acks.max(1)
-            && self.outcome().accepted_targets >= self.request.required_acks.max(1)
+            && previous.can_expire_secondary_targets()
+            && self.can_expire_secondary_targets()
+    }
+
+    fn has_acceptance(&self) -> bool {
+        self.target_statuses.contains(&FanoutTargetStatus::Accepted)
+    }
+
+    fn can_expire_secondary_targets(&self) -> bool {
+        !matches!(self.mls_state, FanoutMlsState::Pending(_))
+            && self
+                .target_statuses
+                .iter()
+                .filter(|&&status| status == FanoutTargetStatus::Accepted)
+                .nth(self.request.required_acks.saturating_sub(1))
+                .is_some()
     }
 
     /// Each target that refused this confirmed commit for good (mdk#2333):
@@ -1446,19 +1431,7 @@ impl OutboundFanout {
         if self.mls_state != FanoutMlsState::Confirmed {
             return Vec::new();
         }
-        let endpoints = self.request.target.endpoints();
-        self.target_statuses
-            .iter()
-            .enumerate()
-            .filter(|(_, status)| **status == FanoutTargetStatus::Failed)
-            .filter_map(|(index, _)| {
-                let cause = self.target_final_answer(index)?;
-                Some(RefusedTarget {
-                    endpoint: endpoints.get(index)?.clone(),
-                    cause,
-                })
-            })
-            .collect()
+        self.final_answers(|status| status == FanoutTargetStatus::Failed)
     }
 
     /// Each target of this pending commit whose latest answer was final
@@ -1471,13 +1444,19 @@ impl OutboundFanout {
         if !matches!(self.mls_state, FanoutMlsState::Pending(_)) {
             return Vec::new();
         }
-        let endpoints = self.request.target.endpoints();
-        (0..self.target_statuses.len())
-            .filter(|&index| self.target_status(index) != Some(FanoutTargetStatus::Accepted))
-            .filter_map(|index| {
+        self.final_answers(|status| status != FanoutTargetStatus::Accepted)
+    }
+
+    fn final_answers(&self, include: impl Fn(FanoutTargetStatus) -> bool) -> Vec<RefusedTarget> {
+        self.target_statuses
+            .iter()
+            .enumerate()
+            .filter(|&(_, &status)| include(status))
+            .filter_map(|(index, _)| {
+                let cause = self.target_final_answer(index)?;
                 Some(RefusedTarget {
-                    endpoint: endpoints.get(index)?.clone(),
-                    cause: self.target_final_answer(index)?,
+                    endpoint: self.target_endpoint(index)?.clone(),
+                    cause,
                 })
             })
             .collect()
@@ -1490,11 +1469,7 @@ impl OutboundFanout {
     /// relay and is no answer.
     fn target_final_answer(&self, index: usize) -> Option<CommitRefusalCause> {
         let failure = self.target_failure(index)?;
-        let exposed = self
-            .target_possible_exposure
-            .get(index)
-            .copied()
-            .unwrap_or(false);
+        let exposed = self.exposure_bit(index);
         if failure.is_size_refusal() {
             Some(CommitRefusalCause::TooLarge {
                 size_class: failure.size_class.filter(|_| !exposed),
@@ -1520,26 +1495,16 @@ impl OutboundFanout {
     }
 
     pub fn outcome(&self) -> OutboundFanoutOutcome {
-        let accepted_targets = self
-            .target_statuses
-            .iter()
-            .filter(|status| **status == FanoutTargetStatus::Accepted)
-            .count();
-        let failed_targets = self
-            .target_statuses
-            .iter()
-            .filter(|status| {
-                matches!(
-                    status,
-                    FanoutTargetStatus::Failed | FanoutTargetStatus::Abandoned
-                )
-            })
-            .count();
-        let outstanding_targets = self
-            .target_statuses
-            .iter()
-            .filter(|status| status.is_outstanding())
-            .count();
+        let mut accepted_targets = 0;
+        let mut failed_targets = 0;
+        let mut outstanding_targets = 0;
+        for status in &self.target_statuses {
+            match status {
+                FanoutTargetStatus::Accepted => accepted_targets += 1,
+                FanoutTargetStatus::Failed | FanoutTargetStatus::Abandoned => failed_targets += 1,
+                _ => outstanding_targets += 1,
+            }
+        }
         OutboundFanoutOutcome {
             message_id: self
                 .published_message_id
@@ -1573,31 +1538,13 @@ impl OutboundFanout {
             && self.created_at_ms == previous.created_at_ms
             && self.post_confirmation_welcomes == previous.post_confirmation_welcomes
             && self.target_statuses.len() == previous.target_statuses.len()
-            && fanout_metadata_len_is_compatible(
-                self.target_failures.len(),
-                previous.target_failures.len(),
-                self.target_statuses.len(),
-            )
-            && fanout_metadata_len_is_compatible(
-                self.target_attempt_counts.len(),
-                previous.target_attempt_counts.len(),
-                self.target_statuses.len(),
-            )
-            && fanout_metadata_len_is_compatible(
-                self.target_last_attempt_at_ms.len(),
-                previous.target_last_attempt_at_ms.len(),
-                self.target_statuses.len(),
-            )
-            && fanout_metadata_len_is_compatible(
-                self.target_possible_exposure.len(),
-                previous.target_possible_exposure.len(),
-                self.target_statuses.len(),
-            )
-            && fanout_metadata_len_is_compatible(
-                self.target_acknowledgements.len(),
-                previous.target_acknowledgements.len(),
-                self.target_statuses.len(),
-            );
+            && self
+                .metadata_lengths()
+                .into_iter()
+                .zip(previous.metadata_lengths())
+                .all(|(next, prior)| {
+                    fanout_metadata_len_is_compatible(next, prior, self.target_statuses.len())
+                });
         // An acknowledgement is recorded once, with the edge to `Accepted`
         // it makes, and only on a pending commit (see
         // `Self::acknowledge_target`).
@@ -1616,20 +1563,14 @@ impl OutboundFanout {
         let first_attempt_advances = previous
             .first_attempt_at_ms()
             .is_none_or(|first| self.first_attempt_at_ms() == Some(first));
-        let published_id_advances =
-            match (&previous.published_message_id, &self.published_message_id) {
-                (None, _) => true,
-                (Some(previous), Some(next)) => previous == next,
-                (Some(_), None) => false,
-            };
+        let published_id_advances = previous.published_message_id.is_none()
+            || previous.published_message_id == self.published_message_id;
         let observation_advances = match (
             previous.first_acceptance_observation,
             self.first_acceptance_observation,
         ) {
             (Some(prior), Some(next)) => prior == next,
-            (None, Some(_)) => {
-                previous.outcome().accepted_targets == 0 && self.outcome().accepted_targets > 0
-            }
+            (None, Some(_)) => !previous.has_acceptance() && self.has_acceptance(),
             (None, None) => true,
             (Some(_), None) => false,
         };
@@ -1671,11 +1612,21 @@ impl OutboundFanout {
         }
     }
 
-    fn target_status_mut(
-        &mut self,
+    fn metadata_lengths(&self) -> [usize; 5] {
+        [
+            self.target_failures.len(),
+            self.target_attempt_counts.len(),
+            self.target_last_attempt_at_ms.len(),
+            self.target_possible_exposure.len(),
+            self.target_acknowledgements.len(),
+        ]
+    }
+
+    fn checked_target_status(
+        &self,
         index: usize,
-    ) -> Result<&mut FanoutTargetStatus, TransportAdapterError> {
-        self.target_statuses.get_mut(index).ok_or_else(|| {
+    ) -> Result<FanoutTargetStatus, TransportAdapterError> {
+        self.target_status(index).ok_or_else(|| {
             TransportAdapterError::Other("fanout target index is out of bounds".into())
         })
     }
@@ -1695,7 +1646,7 @@ impl OutboundFanout {
         result: AttemptResult<'_>,
     ) -> Result<bool, TransportAdapterError> {
         debug_assert!(terminal.is_terminal());
-        let current = *self.target_status_mut(index)?;
+        let current = self.checked_target_status(index)?;
         if current.is_terminal() {
             return Ok(false);
         }
@@ -1765,30 +1716,22 @@ impl OutboundFanout {
 }
 
 fn target_status_advances(prior: FanoutTargetStatus, next: FanoutTargetStatus) -> bool {
+    use FanoutTargetStatus::*;
     prior == next
-        || matches!(
-            (prior, next),
-            (
-                FanoutTargetStatus::NotAttempted,
-                FanoutTargetStatus::Attempting
-            ) | (
-                // A refusal recorded before marking: the commit size floor or a
-                // known limit (mdk#2332). It sent nothing.
-                FanoutTargetStatus::NotAttempted | FanoutTargetStatus::RetryableUnavailable,
-                FanoutTargetStatus::Failed
-                    | FanoutTargetStatus::PossiblyExposed
-                    | FanoutTargetStatus::RetryableUnavailable
-            ) | (
-                FanoutTargetStatus::Attempting,
-                FanoutTargetStatus::Accepted
-                    | FanoutTargetStatus::Failed
-                    | FanoutTargetStatus::PossiblyExposed
-                    | FanoutTargetStatus::RetryableUnavailable
-            ) | (
-                FanoutTargetStatus::PossiblyExposed | FanoutTargetStatus::RetryableUnavailable,
-                FanoutTargetStatus::Attempting
-            )
-        )
+        || match prior {
+            // A refusal recorded before marking: the commit size floor or a
+            // known limit (mdk#2332). It sent nothing.
+            NotAttempted | RetryableUnavailable => matches!(
+                next,
+                Attempting | Failed | PossiblyExposed | RetryableUnavailable
+            ),
+            Attempting => matches!(
+                next,
+                Accepted | Failed | PossiblyExposed | RetryableUnavailable
+            ),
+            PossiblyExposed => next == Attempting,
+            Accepted | Failed | Abandoned => false,
+        }
 }
 
 fn fanout_metadata_len_is_compatible(next: usize, prior: usize, targets: usize) -> bool {
@@ -2573,6 +2516,14 @@ fn envelope_label(envelope: &TransportEnvelope) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use TransportEndpointFailureKind as Kind;
+    use TransportEndpointRejectionCategory as Category;
+
+    const ENDPOINTS: [&str; 3] = [
+        "wss://one.example",
+        "wss://two.example",
+        "wss://three.example",
+    ];
 
     fn fanout_request() -> TransportPublishRequest {
         TransportPublishRequest {
@@ -2590,26 +2541,58 @@ mod tests {
             target: TransportPublishTarget::Group {
                 group_id: GroupId::new(vec![0xD4; 16]),
                 transport_group_id: vec![0xC3; 32],
-                endpoints: vec![
-                    TransportEndpoint("wss://one.example".into()),
-                    TransportEndpoint("wss://two.example".into()),
-                    TransportEndpoint("wss://three.example".into()),
-                ],
+                endpoints: ENDPOINTS.into_iter().map(TransportEndpoint::from).collect(),
             },
             required_acks: 2,
         }
     }
 
+    fn stage_group(
+        request: TransportPublishRequest,
+        pending: Option<PendingStateRef>,
+    ) -> OutboundFanout {
+        OutboundFanout::stage(request, pending, Some(GroupId::new(vec![0xD4; 16])), 55).unwrap()
+    }
+
+    fn pending() -> OutboundFanout {
+        stage_group(fanout_request(), Some(PendingStateRef::new(9)))
+    }
+
+    fn failure(
+        endpoint: impl Into<TransportEndpoint>,
+        kind: Kind,
+        reason: &str,
+    ) -> TransportEndpointFailure {
+        TransportEndpointFailure {
+            endpoint: endpoint.into(),
+            reason: reason.into(),
+            kind,
+            rejection_category: None,
+            size_class: None,
+            required_pow_difficulty: None,
+            pre_send: false,
+        }
+    }
+
+    fn failed_attempts(attempts: &[(Kind, bool)]) -> OutboundFanout {
+        let mut fanout = pending();
+        for (index, &(kind, pre_send)) in attempts.iter().enumerate() {
+            fanout.mark_attempt_started_at(index, 100).unwrap();
+            let mut answer = failure(
+                fanout.request().target.endpoints()[index].clone(),
+                kind,
+                "scripted failure",
+            );
+            answer.pre_send = pre_send;
+            fanout.record_target_failure(index, answer).unwrap();
+        }
+        fanout
+    }
+
     #[test]
     fn frozen_fanout_first_ack_releases_mls_before_fanout_completes() {
-        let pending = crate::engine_state::PendingStateRef::new(9);
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(pending),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let pending = PendingStateRef::new(9);
+        let mut fanout = stage_group(fanout_request(), Some(pending));
 
         fanout.mark_attempt_started(1).unwrap();
         assert!(fanout.mark_target_accepted(1).unwrap());
@@ -2625,14 +2608,7 @@ mod tests {
 
     #[test]
     fn frozen_fanout_duplicate_and_late_callbacks_are_idempotent() {
-        let pending = crate::engine_state::PendingStateRef::new(9);
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(pending),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = pending();
 
         fanout.mark_attempt_started(0).unwrap();
         assert!(fanout.mark_target_accepted(0).unwrap());
@@ -2646,14 +2622,7 @@ mod tests {
 
     #[test]
     fn frozen_fanout_all_fail_is_complete_without_mls_confirmation() {
-        let pending = crate::engine_state::PendingStateRef::new(9);
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(pending),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = pending();
 
         for index in 0..3 {
             fanout.mark_attempt_started(index).unwrap();
@@ -2670,26 +2639,16 @@ mod tests {
 
     #[test]
     fn frozen_fanout_ambiguous_failure_remains_outstanding_and_retryable() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = pending();
         fanout.mark_attempt_started_at(0, 100).unwrap();
         fanout
             .record_target_failure(
                 0,
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://one.example".into()),
-                    reason: "publish acknowledgement unknown".into(),
-                    kind: TransportEndpointFailureKind::PossiblyExposed,
-                    rejection_category: None,
-                },
+                failure(
+                    ENDPOINTS[0],
+                    Kind::PossiblyExposed,
+                    "publish acknowledgement unknown",
+                ),
             )
             .unwrap();
 
@@ -2708,36 +2667,10 @@ mod tests {
 
     #[test]
     fn connectivity_wake_only_clears_proven_unavailable_retry_clocks() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
-        for (index, kind) in [
-            TransportEndpointFailureKind::PossiblyExposed,
-            TransportEndpointFailureKind::RetryableUnavailable,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            fanout.mark_attempt_started_at(index, 100).unwrap();
-            fanout
-                .record_target_failure(
-                    index,
-                    TransportEndpointFailure {
-                        pre_send: kind == TransportEndpointFailureKind::RetryableUnavailable,
-                        size_class: None,
-                        required_pow_difficulty: None,
-                        endpoint: fanout.request().target.endpoints()[index].clone(),
-                        reason: "scripted failure".into(),
-                        kind,
-                        rejection_category: None,
-                    },
-                )
-                .unwrap();
-        }
+        let mut fanout = failed_attempts(&[
+            (Kind::PossiblyExposed, false),
+            (Kind::RetryableUnavailable, true),
+        ]);
 
         assert_eq!(fanout.wake_retryable_unavailable_targets(), 1);
         assert_eq!(fanout.target_last_attempt_at_ms(0), Some(100));
@@ -2754,37 +2687,11 @@ mod tests {
 
     #[test]
     fn restored_connectivity_wakes_every_retryable_target_and_keeps_attempt_counts() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
-        for (index, kind) in [
-            TransportEndpointFailureKind::PossiblyExposed,
-            TransportEndpointFailureKind::RetryableUnavailable,
-            TransportEndpointFailureKind::TerminalRejected,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            fanout.mark_attempt_started_at(index, 100).unwrap();
-            fanout
-                .record_target_failure(
-                    index,
-                    TransportEndpointFailure {
-                        pre_send: false,
-                        size_class: None,
-                        required_pow_difficulty: None,
-                        endpoint: fanout.request().target.endpoints()[index].clone(),
-                        reason: "scripted failure".into(),
-                        kind,
-                        rejection_category: None,
-                    },
-                )
-                .unwrap();
-        }
+        let mut fanout = failed_attempts(&[
+            (Kind::PossiblyExposed, false),
+            (Kind::RetryableUnavailable, false),
+            (Kind::TerminalRejected, false),
+        ]);
 
         assert_eq!(fanout.wake_targets_for_restored_connectivity(), 2);
         assert_eq!(fanout.target_last_attempt_at_ms(0), None);
@@ -2809,26 +2716,16 @@ mod tests {
 
     #[test]
     fn later_rejection_cannot_erase_prior_possible_exposure() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = pending();
         fanout.mark_attempt_started_at(0, 100).unwrap();
         fanout
             .record_target_failure(
                 0,
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://one.example".into()),
-                    reason: "acknowledgement unknown".into(),
-                    kind: TransportEndpointFailureKind::PossiblyExposed,
-                    rejection_category: None,
-                },
+                failure(
+                    ENDPOINTS[0],
+                    Kind::PossiblyExposed,
+                    "acknowledgement unknown",
+                ),
             )
             .unwrap();
         fanout.mark_attempt_started_at(0, 200).unwrap();
@@ -2836,13 +2733,12 @@ mod tests {
             .record_target_failure(
                 0,
                 TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://one.example".into()),
-                    reason: "later explicit rejection".into(),
-                    kind: TransportEndpointFailureKind::TerminalRejected,
-                    rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
+                    rejection_category: Some(Category::Blocked),
+                    ..failure(
+                        ENDPOINTS[0],
+                        Kind::TerminalRejected,
+                        "later explicit rejection",
+                    )
                 },
             )
             .unwrap();
@@ -2866,8 +2762,6 @@ mod tests {
     #[test]
     fn a_size_refusal_ends_an_exposed_target_only_on_a_confirmed_commit() {
         use FanoutTargetStatus::{Failed, PossiblyExposed};
-        use TransportEndpointFailureKind as Kind;
-        use TransportEndpointRejectionCategory as Category;
         #[derive(Clone, Copy, Debug)]
         enum Shape {
             PendingCommit,
@@ -2875,15 +2769,11 @@ mod tests {
             ApplicationMessage,
             Welcome,
         }
-        let endpoint = TransportEndpoint("wss://one.example".into());
-        let answer = |kind, category, size_class| TransportEndpointFailure {
-            endpoint: endpoint.clone(),
-            reason: "scripted answer".into(),
-            kind,
-            rejection_category: category,
+        let endpoint = TransportEndpoint::from(ENDPOINTS[0]);
+        let answer = |kind, rejection_category, size_class| TransportEndpointFailure {
+            rejection_category,
             size_class,
-            pre_send: false,
-            required_pow_difficulty: None,
+            ..failure(endpoint.clone(), kind, "scripted answer")
         };
         let class = Some(EventSizeClass::From64To128Kib);
         let too_large = answer(Kind::TerminalRejected, Some(Category::TooLarge), class);
@@ -2905,10 +2795,8 @@ mod tests {
                 };
             }
             let pending = matches!(shape, Shape::PendingCommit | Shape::ConfirmedCommit)
-                .then(|| crate::engine_state::PendingStateRef::new(9));
-            let mut fanout =
-                OutboundFanout::stage(request, pending, Some(GroupId::new(vec![0xD4; 16])), 55)
-                    .unwrap();
+                .then(|| PendingStateRef::new(9));
+            let mut fanout = stage_group(request, pending);
             fanout.mark_attempt_started_at(1, 100).unwrap();
             fanout.mark_target_accepted(1).unwrap();
             fanout.mark_attempt_started_at(0, 100).unwrap();
@@ -3027,8 +2915,7 @@ mod tests {
             "another category"
         );
         let mut unconfirmed = stored.clone();
-        unconfirmed.mls_state =
-            FanoutMlsState::Pending(crate::engine_state::PendingStateRef::new(9));
+        unconfirmed.mls_state = FanoutMlsState::Pending(PendingStateRef::new(9));
         assert!(ended(&unconfirmed, &|_| {}).is_err(), "a pending commit");
         let mut application = exposed(Shape::ApplicationMessage);
         application.target_failures[0] = Some(rewritten.clone());
@@ -3101,15 +2988,11 @@ mod tests {
         use Outcome::*;
         use Stored::*;
 
-        let endpoint = TransportEndpoint("wss://one.example".into());
-        let failure = |kind, category, pre_send| TransportEndpointFailure {
-            endpoint: endpoint.clone(),
-            reason: "scripted".into(),
-            kind,
-            rejection_category: category,
-            size_class: None,
-            required_pow_difficulty: None,
+        let endpoint = TransportEndpoint::from(ENDPOINTS[0]);
+        let failure = |kind, rejection_category, pre_send| TransportEndpointFailure {
+            rejection_category,
             pre_send,
+            ..failure(endpoint.clone(), kind, "scripted")
         };
         let stored = |state: Stored, bit: bool| {
             let (state, retried) = match state {
@@ -3118,13 +3001,7 @@ mod tests {
                 RetriedAfterExposure => (Exposed, true),
                 state => (state, false),
             };
-            let mut fanout = OutboundFanout::stage(
-                fanout_request(),
-                Some(crate::engine_state::PendingStateRef::new(9)),
-                Some(GroupId::new(vec![0xD4; 16])),
-                55,
-            )
-            .unwrap();
+            let mut fanout = pending();
             if state != NotAttempted {
                 fanout.mark_attempt_started_at(0, 100).unwrap();
             }
@@ -3139,22 +3016,12 @@ mod tests {
                 }
                 Unavailable | LegacyAnswered => {
                     fanout
-                        .record_target_failure(
-                            0,
-                            failure(
-                                TransportEndpointFailureKind::RetryableUnavailable,
-                                None,
-                                true,
-                            ),
-                        )
+                        .record_target_failure(0, failure(Kind::RetryableUnavailable, None, true))
                         .unwrap();
                 }
                 Exposed => {
                     fanout
-                        .record_target_failure(
-                            0,
-                            failure(TransportEndpointFailureKind::PossiblyExposed, None, false),
-                        )
+                        .record_target_failure(0, failure(Kind::PossiblyExposed, None, false))
                         .unwrap();
                 }
             }
@@ -3164,8 +3031,8 @@ mod tests {
             fanout.target_possible_exposure[0] = bit;
             if state == LegacyAnswered {
                 fanout.target_failures[0] = Some(failure(
-                    TransportEndpointFailureKind::RetryableUnavailable,
-                    Some(TransportEndpointRejectionCategory::RateLimited),
+                    Kind::RetryableUnavailable,
+                    Some(Category::RateLimited),
                     false,
                 ));
                 // A row with no proof serializes as one written before the
@@ -3181,7 +3048,6 @@ mod tests {
         };
         let apply = |fanout: &mut OutboundFanout, outcome: Outcome| {
             use TransportEndpointFailureKind::*;
-            use TransportEndpointRejectionCategory as Category;
             match outcome {
                 Outcome::Accepted => fanout.mark_target_accepted(0),
                 Unclassified => fanout.mark_target_failed(0),
@@ -3209,128 +3075,69 @@ mod tests {
 
         // With the bit clear before the result: the status and bit after it.
         let clear_rows = [
-            (NotAttempted, Accepted, A, false),
-            (NotAttempted, PreSend, RU, false),
-            (NotAttempted, LocalRefusal, F, false),
-            (NotAttempted, Definitive, PE, true),
-            (NotAttempted, RetryableAnswer, PE, true),
-            (NotAttempted, Timeout, PE, true),
-            (NotAttempted, CloseAfterWrite, PE, true),
-            (NotAttempted, Unclassified, F, true),
-            (Current, Accepted, A, false),
-            (Current, PreSend, RU, false),
-            (Current, LocalRefusal, F, false),
-            (Current, Definitive, F, false),
-            (Current, RetryableAnswer, PE, true),
-            (Current, Timeout, PE, true),
-            (Current, CloseAfterWrite, PE, true),
-            (Current, Unclassified, F, true),
-            (CurrentCopy, Accepted, A, false),
-            (CurrentCopy, PreSend, RU, false),
-            (CurrentCopy, LocalRefusal, F, false),
-            (CurrentCopy, Definitive, F, false),
-            (CurrentCopy, RetryableAnswer, PE, true),
-            (CurrentCopy, Timeout, PE, true),
-            (CurrentCopy, CloseAfterWrite, PE, true),
-            (CurrentCopy, Unclassified, F, true),
-            (Interrupted, Accepted, A, false),
-            (Interrupted, PreSend, PE, true),
-            (Interrupted, LocalRefusal, PE, true),
-            (Interrupted, Definitive, PE, true),
-            (Interrupted, RetryableAnswer, PE, true),
-            (Interrupted, Timeout, PE, true),
-            (Interrupted, CloseAfterWrite, PE, true),
-            (Interrupted, Unclassified, F, true),
-            (Unavailable, Accepted, A, false),
-            (Unavailable, PreSend, RU, false),
-            (Unavailable, LocalRefusal, F, false),
-            (Unavailable, Definitive, PE, true),
-            (Unavailable, RetryableAnswer, PE, true),
-            (Unavailable, Timeout, PE, true),
-            (Unavailable, CloseAfterWrite, PE, true),
-            (Unavailable, Unclassified, F, true),
+            (NotAttempted, false, RU, F, PE),
+            (Current, false, RU, F, F),
+            (CurrentCopy, false, RU, F, F),
+            (Interrupted, false, PE, PE, PE),
+            (Unavailable, false, RU, F, PE),
             // A `PossiblyExposed` status is exposure whatever its bit says.
-            (Exposed, Accepted, A, true),
-            (Exposed, PreSend, PE, true),
-            (Exposed, LocalRefusal, PE, true),
-            (Exposed, Definitive, PE, true),
-            (Exposed, RetryableAnswer, PE, true),
-            (Exposed, Timeout, PE, true),
-            (Exposed, CloseAfterWrite, PE, true),
-            (Exposed, Unclassified, F, true),
-            (LegacyAnswered, Accepted, A, true),
-            (LegacyAnswered, PreSend, PE, true),
-            (LegacyAnswered, LocalRefusal, PE, true),
-            (LegacyAnswered, Definitive, PE, true),
-            (LegacyAnswered, RetryableAnswer, PE, true),
-            (LegacyAnswered, Timeout, PE, true),
-            (LegacyAnswered, CloseAfterWrite, PE, true),
-            (LegacyAnswered, Unclassified, F, true),
-            (RetriedAfterUnavailable, Accepted, A, false),
-            (RetriedAfterUnavailable, PreSend, RU, false),
-            (RetriedAfterUnavailable, LocalRefusal, F, false),
-            (RetriedAfterUnavailable, Definitive, F, false),
-            (RetriedAfterUnavailable, RetryableAnswer, PE, true),
-            (RetriedAfterUnavailable, Timeout, PE, true),
-            (RetriedAfterUnavailable, CloseAfterWrite, PE, true),
-            (RetriedAfterUnavailable, Unclassified, F, true),
-            (RetriedAfterAnswer, Accepted, A, true),
-            (RetriedAfterAnswer, PreSend, PE, true),
-            (RetriedAfterAnswer, LocalRefusal, PE, true),
-            (RetriedAfterAnswer, Definitive, PE, true),
-            (RetriedAfterAnswer, RetryableAnswer, PE, true),
-            (RetriedAfterAnswer, Timeout, PE, true),
-            (RetriedAfterAnswer, CloseAfterWrite, PE, true),
-            (RetriedAfterAnswer, Unclassified, F, true),
-            (RetriedAfterExposure, Accepted, A, true),
-            (RetriedAfterExposure, PreSend, PE, true),
-            (RetriedAfterExposure, LocalRefusal, PE, true),
-            (RetriedAfterExposure, Definitive, PE, true),
-            (RetriedAfterExposure, RetryableAnswer, PE, true),
-            (RetriedAfterExposure, Timeout, PE, true),
-            (RetriedAfterExposure, CloseAfterWrite, PE, true),
-            (RetriedAfterExposure, Unclassified, F, true),
+            (Exposed, true, PE, PE, PE),
+            (LegacyAnswered, true, PE, PE, PE),
+            (RetriedAfterUnavailable, false, RU, F, F),
+            (RetriedAfterAnswer, true, PE, PE, PE),
+            (RetriedAfterExposure, true, PE, PE, PE),
         ];
-        for (state, outcome, status, bit) in clear_rows {
-            for bit_before in [false, true] {
-                let before = stored(state, bit_before);
-                let mut after = before.clone();
-                apply(&mut after, outcome);
-                // A set bit is never cleared, and keeps every failure exposed.
-                let (status, bit) = if bit_before {
-                    let status = match outcome {
-                        Accepted => A,
-                        Unclassified => F,
-                        _ => PE,
+        for (state, accepted_bit, pre_send, local, definitive) in clear_rows {
+            for (outcome, status, bit) in [
+                (Accepted, A, accepted_bit),
+                (PreSend, pre_send, pre_send == PE),
+                (LocalRefusal, local, local == PE),
+                (Definitive, definitive, definitive == PE),
+                (RetryableAnswer, PE, true),
+                (Timeout, PE, true),
+                (CloseAfterWrite, PE, true),
+                (Unclassified, F, true),
+            ] {
+                for bit_before in [false, true] {
+                    let before = stored(state, bit_before);
+                    let mut after = before.clone();
+                    apply(&mut after, outcome);
+                    // A set bit is never cleared, and keeps every failure exposed.
+                    let (status, bit) = if bit_before {
+                        let status = match outcome {
+                            Accepted => A,
+                            Unclassified => F,
+                            _ => PE,
+                        };
+                        (status, true)
+                    } else {
+                        (status, bit)
                     };
-                    (status, true)
-                } else {
-                    (status, bit)
-                };
-                let case = format!("{state:?} with bit {bit_before}, then {outcome:?}");
-                assert_eq!(after.target_status(0), Some(status), "{case}");
-                assert_eq!(after.target_possible_exposure[0], bit, "{case}");
-                assert_eq!(
-                    after.possible_exposure(),
-                    bit,
-                    "{case}: the fanout reports the bit"
-                );
-                // Storage admits every result recorded out of `Attempting`,
-                // and every failure recorded before marking. An acceptance
-                // with no attempt in flight is not an edge this rule adds.
-                if matches!(
-                    state,
-                    Current
-                        | CurrentCopy
-                        | Interrupted
-                        | RetriedAfterUnavailable
-                        | RetriedAfterAnswer
-                        | RetriedAfterExposure
-                ) || !matches!(outcome, Accepted | Unclassified)
-                {
-                    after
-                        .validate_successor_of(&before)
-                        .unwrap_or_else(|error| panic!("{case}: storage refuses it: {error}"));
+                    let case = format!("{state:?} with bit {bit_before}, then {outcome:?}");
+                    assert_eq!(after.target_status(0), Some(status), "{case}");
+                    assert_eq!(after.target_possible_exposure[0], bit, "{case}");
+                    assert_eq!(
+                        after.possible_exposure(),
+                        bit,
+                        "{case}: the fanout reports the bit"
+                    );
+                    // Storage admits every result recorded out of `Attempting`,
+                    // and every failure recorded before marking. An acceptance
+                    // with no attempt in flight is not an edge this rule adds.
+                    if matches!(
+                        state,
+                        Current
+                            | CurrentCopy
+                            | Interrupted
+                            | RetriedAfterUnavailable
+                            | RetriedAfterAnswer
+                            | RetriedAfterExposure
+                    ) || !matches!(outcome, Accepted | Unclassified)
+                    {
+                        after
+                            .validate_successor_of(&before)
+                            .unwrap_or_else(|error| panic!("{case}: storage refuses it: {error}"));
+                    }
                 }
             }
         }
@@ -3351,59 +3158,25 @@ mod tests {
             Refused,
             Accepted,
         }
-        let endpoint = TransportEndpoint("wss://one.example".into());
-        let failure = |kind, pre_send| TransportEndpointFailure {
-            endpoint: endpoint.clone(),
-            reason: "scripted".into(),
-            kind,
-            rejection_category: None,
-            size_class: None,
-            required_pow_difficulty: None,
-            pre_send,
-        };
-        let pending = || {
-            OutboundFanout::stage(
-                fanout_request(),
-                Some(crate::engine_state::PendingStateRef::new(9)),
-                Some(GroupId::new(vec![0xD4; 16])),
-                55,
-            )
-            .unwrap()
-        };
         let stored = |state: Stored| {
             let mut fanout = pending();
             if !matches!(state, Stored::NotAttempted) {
                 fanout.mark_attempt_started_at(0, 100).unwrap();
             }
-            match state {
-                Stored::NotAttempted | Stored::Current | Stored::Interrupted => {}
-                Stored::Unavailable => {
-                    fanout
-                        .record_target_failure(
-                            0,
-                            failure(TransportEndpointFailureKind::RetryableUnavailable, true),
-                        )
-                        .unwrap();
-                }
-                Stored::Exposed => {
-                    fanout
-                        .record_target_failure(
-                            0,
-                            failure(TransportEndpointFailureKind::PossiblyExposed, false),
-                        )
-                        .unwrap();
-                }
-                Stored::Refused => {
-                    fanout
-                        .record_target_failure(
-                            0,
-                            failure(TransportEndpointFailureKind::TerminalRejected, false),
-                        )
-                        .unwrap();
-                }
+            let rejection = match state {
+                Stored::NotAttempted | Stored::Current | Stored::Interrupted => None,
+                Stored::Unavailable => Some((Kind::RetryableUnavailable, true)),
+                Stored::Exposed => Some((Kind::PossiblyExposed, false)),
+                Stored::Refused => Some((Kind::TerminalRejected, false)),
                 Stored::Accepted => {
                     fanout.mark_target_accepted(0).unwrap();
+                    None
                 }
+            };
+            if let Some((kind, pre_send)) = rejection {
+                let mut answer = failure(ENDPOINTS[0], kind, "scripted");
+                answer.pre_send = pre_send;
+                fanout.record_target_failure(0, answer).unwrap();
             }
             // What storage holds, and what a pass loads from it.
             let json = serde_json::to_vec(&fanout).unwrap();
@@ -3512,25 +3285,13 @@ mod tests {
     #[test]
     fn a_pending_commit_is_abandoned_only_when_no_relay_may_hold_it() {
         use FanoutTargetStatus::{Abandoned, Failed};
-        use TransportEndpointFailureKind as Kind;
-        let endpoints = fanout_request().target.endpoints().to_vec();
         let answer = |index: usize, kind, pre_send| TransportEndpointFailure {
-            endpoint: endpoints[index].clone(),
-            reason: "scripted answer".into(),
-            kind,
-            rejection_category: None,
-            size_class: None,
-            required_pow_difficulty: None,
             pre_send,
+            ..failure(ENDPOINTS[index], kind, "scripted answer")
         };
         let stage = |pending: bool| {
-            let mut fanout = OutboundFanout::stage(
-                fanout_request(),
-                pending.then(|| crate::engine_state::PendingStateRef::new(9)),
-                Some(GroupId::new(vec![0xD4; 16])),
-                55,
-            )
-            .unwrap();
+            let mut fanout =
+                stage_group(fanout_request(), pending.then(|| PendingStateRef::new(9)));
             for index in [1, 2] {
                 fanout.mark_attempt_started_at(index, 100).unwrap();
                 fanout
@@ -3696,6 +3457,32 @@ mod tests {
         }
     }
 
+    fn assert_frozen_name<T: ?Sized + PartialEq + fmt::Debug>(
+        named: &OutboundFanout,
+        unnamed: &OutboundFanout,
+        field: &str,
+        get: fn(&OutboundFanout) -> Option<&T>,
+        expected: &T,
+    ) {
+        assert!(named.validate_successor_of(named).is_ok());
+        assert!(
+            named.validate_successor_of(unnamed).is_err(),
+            "named after storing"
+        );
+        assert!(
+            unnamed.validate_successor_of(named).is_err(),
+            "name dropped"
+        );
+
+        let mut stored = serde_json::to_value(named).unwrap();
+        let reloaded = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(get(&reloaded), Some(expected));
+        stored.as_object_mut().unwrap().remove(field).unwrap();
+        let legacy = serde_json::from_value(stored).unwrap();
+        assert_eq!(get(&legacy), None);
+        assert!(!serde_json::to_string(unnamed).unwrap().contains(field));
+    }
+
     /// mdk#2332: an acknowledgement names its target by the endpoint the
     /// event came from, in any spelling of the same URL, and only the exact
     /// frozen event, or the id the adapter published it under, is this one.
@@ -3704,13 +3491,7 @@ mod tests {
     /// A row stored before the name existed reads as naming none.
     #[test]
     fn a_fanout_names_its_queued_intent_once() {
-        let unnamed = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(4)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let unnamed = stage_group(fanout_request(), Some(PendingStateRef::new(4)));
         let intent = MessageId::new(b"queued-intent".to_vec());
         let other = MessageId::new(b"another-intent".to_vec());
 
@@ -3729,43 +3510,18 @@ mod tests {
         assert!(named.clone().set_queued_intent(other.clone()).is_err());
         assert_eq!(named.queued_intent_id(), Some(&intent));
 
-        assert!(named.validate_successor_of(&named).is_ok());
-        assert!(
-            named.validate_successor_of(&unnamed).is_err(),
-            "named after storing"
-        );
-        assert!(
-            unnamed.validate_successor_of(&named).is_err(),
-            "name dropped"
-        );
-
-        let stored = serde_json::to_value(&named).unwrap();
-        let reloaded: OutboundFanout = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(reloaded.queued_intent_id(), Some(&intent));
-        let mut legacy = stored;
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("queued_intent_id")
-            .unwrap();
-        let legacy: OutboundFanout = serde_json::from_value(legacy).unwrap();
-        assert_eq!(legacy.queued_intent_id(), None);
-        assert!(
-            !serde_json::to_string(&unnamed)
-                .unwrap()
-                .contains("queued_intent_id")
+        assert_frozen_name(
+            &named,
+            &unnamed,
+            "queued_intent_id",
+            OutboundFanout::queued_intent_id,
+            &intent,
         );
     }
 
     #[test]
     fn a_pending_fanout_names_its_host_change_once() {
-        let unnamed = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(4)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let unnamed = stage_group(fanout_request(), Some(PendingStateRef::new(4)));
 
         let mut resolved = unnamed.clone();
         resolved.mark_mls_rolled_back().unwrap();
@@ -3777,31 +3533,12 @@ mod tests {
         assert!(named.clone().set_host_change("invite").is_err());
         assert_eq!(named.host_change_kind(), Some("remove_members"));
 
-        assert!(named.validate_successor_of(&named).is_ok());
-        assert!(
-            named.validate_successor_of(&unnamed).is_err(),
-            "named after storing"
-        );
-        assert!(
-            unnamed.validate_successor_of(&named).is_err(),
-            "name dropped"
-        );
-
-        let stored = serde_json::to_value(&named).unwrap();
-        let reloaded: OutboundFanout = serde_json::from_value(stored.clone()).unwrap();
-        assert_eq!(reloaded.host_change_kind(), Some("remove_members"));
-        let mut legacy = stored;
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("host_change_kind")
-            .unwrap();
-        let legacy: OutboundFanout = serde_json::from_value(legacy).unwrap();
-        assert_eq!(legacy.host_change_kind(), None);
-        assert!(
-            !serde_json::to_string(&unnamed)
-                .unwrap()
-                .contains("host_change_kind")
+        assert_frozen_name(
+            &named,
+            &unnamed,
+            "host_change_kind",
+            OutboundFanout::host_change_kind,
+            "remove_members",
         );
     }
 
@@ -3841,31 +3578,15 @@ mod tests {
     /// refuses a successor that moves it.
     #[test]
     fn the_first_attempt_is_written_once() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
-        let endpoint = |index: usize| fanout_request().target.endpoints()[index].clone();
+        let mut fanout = pending();
         let failure = |index: usize, kind, pre_send| TransportEndpointFailure {
-            endpoint: endpoint(index),
-            reason: "scripted".into(),
-            kind,
-            rejection_category: None,
-            size_class: None,
-            required_pow_difficulty: None,
             pre_send,
+            ..failure(ENDPOINTS[index], kind, "scripted")
         };
         assert_eq!(fanout.first_attempt_at_ms(), None);
         // A relay held back before sending: an attempt count, but no send.
         fanout
-            .record_refusal_before_attempt(
-                0,
-                failure(0, TransportEndpointFailureKind::RetryableUnavailable, true),
-                60,
-            )
+            .record_refusal_before_attempt(0, failure(0, Kind::RetryableUnavailable, true), 60)
             .unwrap();
         assert_eq!(fanout.first_attempt_at_ms(), None);
         fanout.mark_attempt_started_at(1, 100).unwrap();
@@ -3873,17 +3594,11 @@ mod tests {
         let first = fanout.clone();
 
         fanout
-            .record_target_failure(
-                1,
-                failure(1, TransportEndpointFailureKind::PossiblyExposed, false),
-            )
+            .record_target_failure(1, failure(1, Kind::PossiblyExposed, false))
             .unwrap();
         fanout.mark_attempt_started_at(1, 5_000).unwrap();
         fanout
-            .record_target_failure(
-                1,
-                failure(1, TransportEndpointFailureKind::PossiblyExposed, false),
-            )
+            .record_target_failure(1, failure(1, Kind::PossiblyExposed, false))
             .unwrap();
         fanout.mark_attempt_started_at(2, 7_000).unwrap();
         fanout.wake_targets_for_restored_connectivity();
@@ -3900,10 +3615,7 @@ mod tests {
         assert_eq!(legacy.first_attempt_at_ms(), Some(55));
         let mut retried = legacy.clone();
         retried
-            .record_target_failure(
-                1,
-                failure(1, TransportEndpointFailureKind::PossiblyExposed, false),
-            )
+            .record_target_failure(1, failure(1, Kind::PossiblyExposed, false))
             .unwrap();
         retried.mark_attempt_started_at(1, 9_000).unwrap();
         assert_eq!(retried.first_attempt_at_ms(), Some(55));
@@ -3918,26 +3630,16 @@ mod tests {
 
     #[test]
     fn late_ambiguous_result_cannot_reopen_terminal_no_exposure_target() {
-        let mut fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let mut fanout = pending();
         fanout.mark_attempt_started_at(0, 100).unwrap();
         fanout
             .record_target_failure(
                 0,
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint("wss://one.example".into()),
-                    reason: "connection failed before send".into(),
-                    kind: TransportEndpointFailureKind::NotExposed,
-                    rejection_category: None,
-                },
+                failure(
+                    ENDPOINTS[0],
+                    Kind::NotExposed,
+                    "connection failed before send",
+                ),
             )
             .unwrap();
         assert_eq!(fanout.target_status(0), Some(FanoutTargetStatus::Failed));
@@ -3946,15 +3648,11 @@ mod tests {
             !fanout
                 .record_target_failure(
                     0,
-                    TransportEndpointFailure {
-                        pre_send: false,
-                        size_class: None,
-                        required_pow_difficulty: None,
-                        endpoint: TransportEndpoint("wss://one.example".into()),
-                        reason: "late acknowledgement unknown".into(),
-                        kind: TransportEndpointFailureKind::PossiblyExposed,
-                        rejection_category: None,
-                    },
+                    failure(
+                        ENDPOINTS[0],
+                        Kind::PossiblyExposed,
+                        "late acknowledgement unknown"
+                    ),
                 )
                 .unwrap()
         );
@@ -3976,22 +3674,16 @@ mod tests {
             TransportEndpointFailure::over_known_limit(endpoint.clone(), 70 * 1024)
         };
         let relay = |category| TransportEndpointFailure {
-            pre_send: false,
-            endpoint: b.clone(),
-            reason: "relay rejected event".into(),
-            kind: TransportEndpointFailureKind::TerminalRejected,
             rejection_category: Some(category),
             size_class: Some(EventSizeClass::From64To128Kib),
-            required_pow_difficulty: None,
+            ..failure(b.clone(), Kind::TerminalRejected, "relay rejected event")
         };
-        let prohibited = |endpoint: &TransportEndpoint| TransportEndpointFailure {
-            pre_send: false,
-            endpoint: endpoint.clone(),
-            reason: "relay endpoint refused by the host-safety rule".into(),
-            kind: TransportEndpointFailureKind::NotExposed,
-            rejection_category: None,
-            size_class: None,
-            required_pow_difficulty: None,
+        let prohibited = |endpoint: &TransportEndpoint| {
+            failure(
+                endpoint.clone(),
+                Kind::NotExposed,
+                "relay endpoint refused by the host-safety rule",
+            )
         };
         assert_eq!(
             EventSizeClass::from_rejected_targets(&targets, &[local(&a), local(&b)]),
@@ -4000,10 +3692,7 @@ mod tests {
         assert_eq!(
             EventSizeClass::from_rejected_targets(
                 &targets,
-                &[
-                    local(&a),
-                    relay(TransportEndpointRejectionCategory::TooLarge)
-                ]
+                &[local(&a), relay(Category::TooLarge)]
             ),
             Some(EventSizeClass::From64To128Kib)
         );
@@ -4014,10 +3703,7 @@ mod tests {
         assert_eq!(
             EventSizeClass::from_rejected_targets(
                 &targets,
-                &[
-                    prohibited(&a),
-                    relay(TransportEndpointRejectionCategory::Blocked)
-                ]
+                &[prohibited(&a), relay(Category::Blocked)]
             ),
             None
         );
@@ -4065,7 +3751,7 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(failure.kind, TransportEndpointFailureKind::PossiblyExposed);
+        assert_eq!(failure.kind, Kind::PossiblyExposed);
         assert_eq!(
             failure.size_class, None,
             "old rows have no local size proof"
@@ -4078,13 +3764,7 @@ mod tests {
         let original_bytes = request.message.payload.clone();
         let original_id = request.message.id.clone();
         let original_targets = request.target.endpoints().to_vec();
-        let fanout = OutboundFanout::stage(
-            request,
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let fanout = stage_group(request, Some(PendingStateRef::new(9)));
 
         let encoded = serde_json::to_vec(&fanout).unwrap();
         let restored: OutboundFanout = serde_json::from_slice(&encoded).unwrap();
@@ -4122,13 +3802,7 @@ mod tests {
 
     #[test]
     fn legacy_pending_fanout_without_explicit_origin_restores_request_id() {
-        let fanout = OutboundFanout::stage(
-            fanout_request(),
-            Some(crate::engine_state::PendingStateRef::new(9)),
-            Some(GroupId::new(vec![0xD4; 16])),
-            55,
-        )
-        .unwrap();
+        let fanout = pending();
         let expected = fanout.message_id().clone();
         let mut encoded = serde_json::to_value(fanout).unwrap();
         let object = encoded.as_object_mut().unwrap();
@@ -4182,7 +3856,7 @@ mod tests {
         };
         let mut fanout = OutboundFanout::stage_with_post_confirmation_welcomes(
             request,
-            Some(crate::engine_state::PendingStateRef::new(9)),
+            Some(PendingStateRef::new(9)),
             Some(GroupId::new(vec![0xD4; 16])),
             55,
             None,
@@ -4214,14 +3888,12 @@ mod tests {
                 })
                 .collect(),
             failed: (0..failed)
-                .map(|i| TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                    endpoint: TransportEndpoint(format!("wss://failed-{i}.example")),
-                    reason: "unreachable".into(),
-                    kind: TransportEndpointFailureKind::RetryableUnavailable,
-                    rejection_category: None,
+                .map(|i| {
+                    failure(
+                        format!("wss://failed-{i}.example"),
+                        Kind::RetryableUnavailable,
+                        "unreachable",
+                    )
                 })
                 .collect(),
             required_acks,
@@ -4379,15 +4051,7 @@ mod tests {
         assert!(reloaded.reattach_held_attempt(token));
         assert_eq!(reloaded.target_attempt_count(1), 1);
 
-        let rejected = TransportEndpointFailure {
-            endpoint: ep1.clone(),
-            reason: "blocked: policy".into(),
-            kind: TransportEndpointFailureKind::TerminalRejected,
-            rejection_category: None,
-            pre_send: false,
-            size_class: None,
-            required_pow_difficulty: None,
-        };
+        let rejected = failure(ep1.clone(), Kind::TerminalRejected, "blocked: policy");
         reloaded.record_target_failure(1, rejected.clone()).unwrap();
         assert_eq!(reloaded.target_status(1), Some(FanoutTargetStatus::Failed));
         assert!(!reloaded.possible_exposure());
@@ -4423,18 +4087,7 @@ mod tests {
         // Reattaching onto an already-exposed target must never clear exposure.
         let mut exposed_fanout: OutboundFanout = serde_json::from_slice(&bytes).unwrap();
         exposed_fanout
-            .record_target_failure(
-                1,
-                TransportEndpointFailure {
-                    endpoint: ep1.clone(),
-                    reason: "timeout".into(),
-                    kind: TransportEndpointFailureKind::PossiblyExposed,
-                    rejection_category: None,
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                },
-            )
+            .record_target_failure(1, failure(ep1, Kind::PossiblyExposed, "timeout"))
             .unwrap();
         exposed_fanout.mark_attempt_started_at(1, 2_000).unwrap();
         let token2 = exposed_fanout.take_held_attempt(1).unwrap();
@@ -4462,18 +4115,7 @@ mod tests {
         pending_commit.mark_attempt_started_at(0, 1_000).unwrap();
         pending_commit.mark_attempt_started_at(1, 1_000).unwrap();
         pending_commit
-            .record_target_failure(
-                1,
-                TransportEndpointFailure {
-                    endpoint: ep1.clone(),
-                    reason: "timeout".into(),
-                    kind: TransportEndpointFailureKind::PossiblyExposed,
-                    rejection_category: None,
-                    pre_send: false,
-                    size_class: None,
-                    required_pow_difficulty: None,
-                },
-            )
+            .record_target_failure(1, failure(ep1, Kind::PossiblyExposed, "timeout"))
             .unwrap();
         assert!(matches!(
             pending_commit.abandon_secondary_targets(&[0, 1]),
@@ -4616,13 +4258,8 @@ mod tests {
 
         // Slow RetryableUnavailable failure 7s later refreshes retry clock without moving first_attempt_at_ms.
         let retryable = TransportEndpointFailure {
-            endpoint: ep0.clone(),
-            reason: "offline timeout".into(),
-            kind: TransportEndpointFailureKind::RetryableUnavailable,
-            rejection_category: None,
             pre_send: true,
-            size_class: None,
-            required_pow_difficulty: None,
+            ..failure(ep0.clone(), Kind::RetryableUnavailable, "offline timeout")
         };
         assert!(
             fanout
@@ -4640,13 +4277,12 @@ mod tests {
 
         // TerminalRejected ends Failed and keeps attempt-start timestamp.
         let terminal = TransportEndpointFailure {
-            endpoint: ep1,
-            reason: "relay rejected event (invalid)".into(),
-            kind: TransportEndpointFailureKind::TerminalRejected,
-            rejection_category: Some(TransportEndpointRejectionCategory::Invalid),
-            pre_send: false,
-            size_class: None,
-            required_pow_difficulty: None,
+            rejection_category: Some(Category::Invalid),
+            ..failure(
+                ep1,
+                Kind::TerminalRejected,
+                "relay rejected event (invalid)",
+            )
         };
         assert!(
             fanout
