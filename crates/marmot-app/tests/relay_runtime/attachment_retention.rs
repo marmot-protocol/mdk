@@ -180,24 +180,19 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
             })
         );
         if let Some(first) = first {
-            let same = submit_fixture_media(&reopened, &group, request.clone(), paths.as_deref())
-                .await
-                .unwrap();
+            let resubmit =
+                |request| submit_fixture_media(&reopened, &group, request, paths.as_deref());
+            let same = resubmit(request.clone()).await.unwrap();
             assert_eq!(same, first);
             let mut changed_tags = request.clone();
             changed_tags.message_tags[0][1] = "other-turn".to_owned();
-            let conflict = submit_fixture_media(&reopened, &group, changed_tags, paths.as_deref())
-                .await
-                .unwrap_err();
+            let conflict = resubmit(changed_tags).await.unwrap_err();
             let mut changed_body = request.clone();
             changed_body.attachments[0].plaintext[0] ^= 1;
             if let Some(paths) = &paths {
                 std::fs::write(&paths[0], &changed_body.attachments[0].plaintext).unwrap();
             }
-            let body_conflict =
-                submit_fixture_media(&reopened, &group, changed_body, paths.as_deref())
-                    .await
-                    .unwrap_err();
+            let body_conflict = resubmit(changed_body).await.unwrap_err();
             for error in [conflict, body_conflict] {
                 assert!(matches!(
                     error,
@@ -213,9 +208,7 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
                 .deactivate_account("alice")
                 .await
                 .unwrap();
-            let error = submit_fixture_media(&reopened, &group, request, paths.as_deref())
-                .await
-                .unwrap_err();
+            let error = resubmit(request).await.unwrap_err();
             assert!(matches!(
                 error,
                 marmot_app::AppError::RelayDirectory(message) if message == "account is signed out"
