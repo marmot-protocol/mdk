@@ -57,6 +57,7 @@ use openmls_traits::storage::{CURRENT_VERSION, StorageProvider as OpenMlsStorage
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroizing;
@@ -116,26 +117,14 @@ struct ProposalQueueOverlay {
 /// Snapshot of a single group's OpenMLS state inside the overlay, used when
 /// nested `create_group_snapshot` / `create_group_state_checkpoint` runs inside
 /// an overlay.
-struct OverlayMlsGroupSlice<M> {
-    override_store: Option<Arc<M>>,
+#[derive(Clone)]
+struct OverlayMlsGroupSlice<Store> {
+    override_store: Option<Store>,
     deleted: bool,
     group_values: HashMap<GroupValueSlot, Option<SecretBytes>>,
     own_leaf_nodes: Option<Vec<SecretBytes>>,
     proposal_queue: Option<ProposalQueueOverlay>,
     epoch_key_pairs: SliceEpochKeyPairMap,
-}
-
-impl<M> Clone for OverlayMlsGroupSlice<M> {
-    fn clone(&self) -> Self {
-        Self {
-            override_store: self.override_store.clone(),
-            deleted: self.deleted,
-            group_values: self.group_values.clone(),
-            own_leaf_nodes: self.own_leaf_nodes.clone(),
-            proposal_queue: self.proposal_queue.clone(),
-            epoch_key_pairs: self.epoch_key_pairs.clone(),
-        }
-    }
 }
 
 struct OverlayMlsState<M> {
@@ -207,7 +196,7 @@ impl<M> OverlayMlsState<M> {
         self.deleted_groups.insert(group_key);
     }
 
-    fn capture_group_slice(&self, group_key: &[u8]) -> OverlayMlsGroupSlice<M> {
+    fn capture_group_slice(&self, group_key: &[u8]) -> OverlayMlsGroupSlice<Arc<M>> {
         let group_values = self
             .group_values
             .iter()
@@ -230,7 +219,7 @@ impl<M> OverlayMlsState<M> {
         }
     }
 
-    fn restore_group_slice(&mut self, group_key: Vec<u8>, slice: &OverlayMlsGroupSlice<M>) {
+    fn restore_group_slice(&mut self, group_key: Vec<u8>, slice: &OverlayMlsGroupSlice<Arc<M>>) {
         self.clear_group_deltas(&group_key);
         if let Some(store) = &slice.override_store {
             self.group_overrides
@@ -358,10 +347,10 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync> OverlayMlsStorage
             }
         };
         if let Some(entry) = overlay_hit {
-            return match entry {
-                Some(bytes) => Self::decode_val(&bytes).map(Some),
-                None => Ok(None),
-            };
+            return entry
+                .as_deref()
+                .map(|bytes| Self::decode_val(bytes))
+                .transpose();
         }
         if deleted {
             return Ok(None);
@@ -408,12 +397,50 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync> OverlayMlsStorage
             state.account_values.get(&(slot, key_bytes)).cloned()
         };
         if let Some(entry) = overlay_hit {
-            return match entry {
-                Some(bytes) => Self::decode_val(&bytes).map(Some),
-                None => Ok(None),
-            };
+            return entry
+                .as_deref()
+                .map(|bytes| Self::decode_val(bytes))
+                .transpose();
         }
         fallback(self.base).map_err(OverlayMlsStorageError::Base)
+    }
+
+    fn read_proposals<R: Serialize, T>(
+        &self,
+        group_key: &[u8],
+        load: impl FnOnce(&M) -> Result<Vec<T>, M::Error>,
+        reference: impl Fn(&T) -> &R,
+        decode: impl Fn(&ProposalOverlayEntry) -> Result<T, OverlayMlsStorageError<M::Error>>,
+    ) -> Result<Vec<T>, OverlayMlsStorageError<M::Error>> {
+        let (queue, override_store, deleted) = {
+            let state = self.lock_state();
+            (
+                state.proposal_queues.get(group_key).cloned(),
+                state.group_overrides.get(group_key).cloned(),
+                state.deleted_groups.contains(group_key),
+            )
+        };
+        let store = override_store.as_deref().unwrap_or(self.base);
+        let Some(queue) = queue else {
+            return if deleted {
+                Ok(Vec::new())
+            } else {
+                load(store).map_err(OverlayMlsStorageError::Base)
+            };
+        };
+        let mut rows = Vec::new();
+        if !deleted && !queue.cleared {
+            for row in load(store).map_err(OverlayMlsStorageError::Base)? {
+                let key = Self::encode_key(reference(&row))?;
+                if !queue.removed_refs.contains(&key) {
+                    rows.push(row);
+                }
+            }
+        }
+        for entry in &queue.added {
+            rows.push(decode(entry)?);
+        }
+        Ok(rows)
     }
 }
 
@@ -741,40 +768,12 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<ProposalRef>, Self::Error> {
-        let gk = Self::encode_key(group_id)?;
-        let (queue_overlay, override_store, deleted) = {
-            let state = self.lock_state();
-            (
-                state.proposal_queues.get(&gk).cloned(),
-                state.group_overrides.get(&gk).cloned(),
-                state.deleted_groups.contains(&gk),
-            )
-        };
-        if deleted && queue_overlay.is_none() {
-            return Ok(Vec::new());
-        }
-        let store = override_store.as_deref().unwrap_or(self.base);
-        let Some(overlay) = queue_overlay else {
-            return store
-                .queued_proposal_refs(group_id)
-                .map_err(OverlayMlsStorageError::Base);
-        };
-        let mut out = Vec::new();
-        if !overlay.cleared && !deleted {
-            for pref in store
-                .queued_proposal_refs::<GroupId, ProposalRef>(group_id)
-                .map_err(OverlayMlsStorageError::Base)?
-            {
-                let rk = Self::encode_key(&pref)?;
-                if !overlay.removed_refs.contains(&rk) {
-                    out.push(pref);
-                }
-            }
-        }
-        for (_, ref_bytes, _) in &overlay.added {
-            out.push(Self::decode_val(ref_bytes)?);
-        }
-        Ok(out)
+        self.read_proposals(
+            &Self::encode_key(group_id)?,
+            |store| store.queued_proposal_refs(group_id),
+            |reference| reference,
+            |(_, bytes, _)| Self::decode_val(bytes),
+        )
     }
 
     fn queued_proposals<
@@ -785,40 +784,14 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<(ProposalRef, QueuedProposal)>, Self::Error> {
-        let gk = Self::encode_key(group_id)?;
-        let (queue_overlay, override_store, deleted) = {
-            let state = self.lock_state();
-            (
-                state.proposal_queues.get(&gk).cloned(),
-                state.group_overrides.get(&gk).cloned(),
-                state.deleted_groups.contains(&gk),
-            )
-        };
-        if deleted && queue_overlay.is_none() {
-            return Ok(Vec::new());
-        }
-        let store = override_store.as_deref().unwrap_or(self.base);
-        let Some(overlay) = queue_overlay else {
-            return store
-                .queued_proposals(group_id)
-                .map_err(OverlayMlsStorageError::Base);
-        };
-        let mut out = Vec::new();
-        if !overlay.cleared && !deleted {
-            for (pref, proposal) in store
-                .queued_proposals::<GroupId, ProposalRef, QueuedProposal>(group_id)
-                .map_err(OverlayMlsStorageError::Base)?
-            {
-                let rk = Self::encode_key(&pref)?;
-                if !overlay.removed_refs.contains(&rk) {
-                    out.push((pref, proposal));
-                }
-            }
-        }
-        for (_, ref_bytes, prop_bytes) in &overlay.added {
-            out.push((Self::decode_val(ref_bytes)?, Self::decode_val(prop_bytes)?));
-        }
-        Ok(out)
+        self.read_proposals(
+            &Self::encode_key(group_id)?,
+            |store| store.queued_proposals(group_id),
+            |(reference, _)| reference,
+            |(_, reference, proposal)| {
+                Ok((Self::decode_val(reference)?, Self::decode_val(proposal)?))
+            },
+        )
     }
 
     fn tree<
@@ -1218,6 +1191,118 @@ impl<M: OpenMlsStorageProvider<CURRENT_VERSION> + Send + Sync>
 
 // ── Optional sub-store overlays ─────────────────────────────────────────────
 
+fn apply_updates<K: Eq + Hash, V: Clone>(
+    base: &mut Vec<V>,
+    overlay: &HashMap<K, Option<V>>,
+    key: impl Fn(&V) -> Option<K>,
+    include: impl Fn(&V) -> bool,
+) -> HashSet<K> {
+    let mut seen = HashSet::new();
+    base.retain_mut(|record| {
+        let Some(id) = key(record) else { return true };
+        let Some(entry) = overlay.get(&id) else {
+            return true;
+        };
+        seen.insert(id);
+        if let Some(updated) = entry
+            && include(updated)
+        {
+            record.clone_from(updated);
+            true
+        } else {
+            false
+        }
+    });
+    seen
+}
+
+fn merge_records<K: Eq + Hash, V: Clone>(
+    mut base: Vec<V>,
+    overlay: HashMap<K, Option<V>>,
+    key: impl Fn(&V) -> K,
+    include: impl Fn(&V) -> bool,
+) -> Vec<V> {
+    if overlay.is_empty() {
+        return base;
+    }
+    let seen = apply_updates(&mut base, &overlay, |item| Some(key(item)), &include);
+    for (id, entry) in overlay {
+        if !seen.contains(&id)
+            && let Some(record) = entry
+            && include(&record)
+        {
+            base.push(record);
+        }
+    }
+    base
+}
+
+#[derive(Clone)]
+struct OrderedOverlay<K, V> {
+    entries: HashMap<K, Option<V>>,
+    order: Vec<K>,
+}
+
+impl<K, V> Default for OrderedOverlay<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> OrderedOverlay<K, V> {
+    fn put(&mut self, id: K, record: &V) {
+        let entry = self.entries.entry(id);
+        if let std::collections::hash_map::Entry::Vacant(slot) = &entry {
+            self.order.push(slot.key().clone());
+        }
+        entry.insert_entry(Some(record.clone()));
+    }
+
+    fn merge(
+        self,
+        mut base: Vec<V>,
+        key: impl Fn(&V) -> Option<K>,
+        include: impl Fn(&V) -> bool,
+    ) -> Vec<V> {
+        if self.entries.is_empty() {
+            return base;
+        }
+        let seen = apply_updates(&mut base, &self.entries, key, &include);
+        for id in self.order {
+            if !seen.contains(&id)
+                && let Some(Some(record)) = self.entries.get(&id)
+                && include(record)
+            {
+                base.push(record.clone());
+            }
+        }
+        base
+    }
+}
+
+struct SubstoreOverlay<'a, S, State> {
+    base: &'a S,
+    state: Mutex<State>,
+}
+
+impl<'a, S, State: Default> SubstoreOverlay<'a, S, State> {
+    fn new(base: &'a S) -> Self {
+        Self {
+            base,
+            state: Mutex::default(),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 #[derive(Clone, Default)]
 struct OverlayMaintenanceState {
     key_package_lifecycles: HashMap<u16, KeyPackageLifecycleState>,
@@ -1228,29 +1313,13 @@ struct OverlayMaintenanceState {
     periodic_policy: Option<PeriodicMaintenancePolicy>,
 }
 
-struct OverlayMaintenance<'a, S: StorageProvider> {
-    base: &'a S,
-    state: Mutex<OverlayMaintenanceState>,
-}
+type OverlayMaintenance<'a, S> = SubstoreOverlay<'a, S, OverlayMaintenanceState>;
 
-impl<'a, S: StorageProvider> OverlayMaintenance<'a, S> {
-    fn new(base: &'a S) -> Self {
-        Self {
-            base,
-            state: Mutex::new(OverlayMaintenanceState::default()),
-        }
-    }
-
+impl<S: StorageProvider> OverlayMaintenance<'_, S> {
     fn base_store(&self) -> &dyn MaintenanceStorage {
         self.base
             .maintenance_storage()
             .expect("OverlayMaintenance constructed only when base has maintenance_storage")
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, OverlayMaintenanceState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -1333,27 +1402,12 @@ impl<S: StorageProvider> MaintenanceStorage for OverlayMaintenance<'_, S> {
 
     fn list_maintenance_obligations(&self) -> StorageResult<Vec<MaintenanceObligation>> {
         let overlay = self.lock_state().obligations.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_maintenance_obligations();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_maintenance_obligations()? {
-            seen.insert(item.id.clone());
-            match overlay.get(&item.id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base_store().list_maintenance_obligations()?,
+            overlay,
+            |record| record.id.clone(),
+            |_| true,
+        ))
     }
 
     fn list_maintenance_obligations_for_group(
@@ -1393,27 +1447,12 @@ impl<S: StorageProvider> MaintenanceStorage for OverlayMaintenance<'_, S> {
 
     fn list_group_evolutions(&self) -> StorageResult<Vec<DurableGroupEvolution>> {
         let overlay = self.lock_state().evolutions.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_group_evolutions();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_group_evolutions()? {
-            seen.insert(item.id.clone());
-            match overlay.get(&item.id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base_store().list_group_evolutions()?,
+            overlay,
+            |record| record.id.clone(),
+            |_| true,
+        ))
     }
 
     fn list_group_evolutions_for_group(
@@ -1451,27 +1490,12 @@ impl<S: StorageProvider> MaintenanceStorage for OverlayMaintenance<'_, S> {
 
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
         let overlay = self.lock_state().transport_fanouts.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_transport_fanouts();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_transport_fanouts()? {
-            seen.insert(item.id.clone());
-            match overlay.get(&item.id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base_store().list_transport_fanouts()?,
+            overlay,
+            |record| record.id.clone(),
+            |_| true,
+        ))
     }
 
     fn list_transport_fanout_schedules(&self) -> StorageResult<Vec<TransportFanoutSchedule>> {
@@ -1511,29 +1535,13 @@ struct OverlayPrivateKeyPackageState {
     records: HashMap<Vec<u8>, Option<IssuedPrivateKeyPackage>>,
 }
 
-struct OverlayPrivateKeyPackage<'a, S: StorageProvider> {
-    base: &'a S,
-    state: Mutex<OverlayPrivateKeyPackageState>,
-}
+type OverlayPrivateKeyPackage<'a, S> = SubstoreOverlay<'a, S, OverlayPrivateKeyPackageState>;
 
-impl<'a, S: StorageProvider> OverlayPrivateKeyPackage<'a, S> {
-    fn new(base: &'a S) -> Self {
-        Self {
-            base,
-            state: Mutex::new(OverlayPrivateKeyPackageState::default()),
-        }
-    }
-
+impl<S: StorageProvider> OverlayPrivateKeyPackage<'_, S> {
     fn base_store(&self) -> &dyn PrivateKeyPackageStorage {
         self.base.private_key_package_storage().expect(
             "OverlayPrivateKeyPackage constructed only when base has private_key_package_storage",
         )
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, OverlayPrivateKeyPackageState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -1561,27 +1569,12 @@ impl<S: StorageProvider> PrivateKeyPackageStorage for OverlayPrivateKeyPackage<'
 
     fn list_issued_private_key_packages(&self) -> StorageResult<Vec<IssuedPrivateKeyPackage>> {
         let overlay = self.lock_state().records.clone();
-        if overlay.is_empty() {
-            return self.base_store().list_issued_private_key_packages();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base_store().list_issued_private_key_packages()? {
-            seen.insert(item.key_package_ref.clone());
-            match overlay.get(&item.key_package_ref) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (k, entry) in overlay {
-            if !seen.contains(&k)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base_store().list_issued_private_key_packages()?,
+            overlay,
+            |record| record.key_package_ref.clone(),
+            |_| true,
+        ))
     }
 
     fn delete_issued_private_key_package(&self, key_package_ref: &[u8]) -> StorageResult<()> {
@@ -1597,29 +1590,13 @@ struct OverlayRosterTagKeyState {
     recorded: HashMap<GroupId, Vec<(RosterTagKey, u64)>>,
 }
 
-struct OverlayRosterTagKey<'a, S: StorageProvider> {
-    base: &'a S,
-    state: Mutex<OverlayRosterTagKeyState>,
-}
+type OverlayRosterTagKey<'a, S> = SubstoreOverlay<'a, S, OverlayRosterTagKeyState>;
 
-impl<'a, S: StorageProvider> OverlayRosterTagKey<'a, S> {
-    fn new(base: &'a S) -> Self {
-        Self {
-            base,
-            state: Mutex::new(OverlayRosterTagKeyState::default()),
-        }
-    }
-
+impl<S: StorageProvider> OverlayRosterTagKey<'_, S> {
     fn base_store(&self) -> &dyn RosterTagKeyStorage {
         self.base
             .roster_tag_key_storage()
             .expect("OverlayRosterTagKey constructed only when base has roster_tag_key_storage")
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, OverlayRosterTagKeyState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -1686,29 +1663,13 @@ struct OverlaySiblingAddState {
     forgotten: HashSet<(GroupId, [u8; 32], u64)>,
 }
 
-struct OverlaySiblingAdd<'a, S: StorageProvider> {
-    base: &'a S,
-    state: Mutex<OverlaySiblingAddState>,
-}
+type OverlaySiblingAdd<'a, S> = SubstoreOverlay<'a, S, OverlaySiblingAddState>;
 
-impl<'a, S: StorageProvider> OverlaySiblingAdd<'a, S> {
-    fn new(base: &'a S) -> Self {
-        Self {
-            base,
-            state: Mutex::new(OverlaySiblingAddState::default()),
-        }
-    }
-
+impl<S: StorageProvider> OverlaySiblingAdd<'_, S> {
     fn base_store(&self) -> &dyn SiblingAddStorage {
         self.base
             .sibling_add_storage()
             .expect("OverlaySiblingAdd constructed only when base has sibling_add_storage")
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, OverlaySiblingAddState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -1763,43 +1724,29 @@ impl<S: StorageProvider> SiblingAddStorage for OverlaySiblingAdd<'_, S> {
 
 // ── Marmot-layer COW overlay state ──────────────────────────────────────────
 
-struct OverlaySnapshot<M> {
+#[derive(Clone)]
+struct OverlaySnapshot<Store> {
     group: Group,
     convergence_policy: Option<Vec<u8>>,
     validated_tree_marker: Option<Vec<u8>>,
-    mls_slice: OverlayMlsGroupSlice<M>,
+    mls_slice: OverlayMlsGroupSlice<Store>,
 }
 
-impl<M> Clone for OverlaySnapshot<M> {
-    fn clone(&self) -> Self {
-        Self {
-            group: self.group.clone(),
-            convergence_policy: self.convergence_policy.clone(),
-            validated_tree_marker: self.validated_tree_marker.clone(),
-            mls_slice: self.mls_slice.clone(),
-        }
-    }
-}
-
-struct OverlayCheckpoint<M> {
+#[derive(Clone)]
+struct OverlayCheckpoint<Store> {
     meta: GroupStateCheckpointRef,
     group: Group,
     validated_tree_marker: Option<Vec<u8>>,
-    mls_slice: OverlayMlsGroupSlice<M>,
+    mls_slice: OverlayMlsGroupSlice<Store>,
 }
 
-impl<M> Clone for OverlayCheckpoint<M> {
-    fn clone(&self) -> Self {
-        Self {
-            meta: self.meta.clone(),
-            group: self.group.clone(),
-            validated_tree_marker: self.validated_tree_marker.clone(),
-            mls_slice: self.mls_slice.clone(),
-        }
-    }
-}
+type OverlayMarmotState<M> = MarmotState<
+    HashMap<(GroupId, String), Option<OverlaySnapshot<Arc<M>>>>,
+    HashMap<(GroupId, String), Option<OverlayCheckpoint<Arc<M>>>>,
+>;
 
-struct OverlayMarmotState<M> {
+#[derive(Clone, Default)]
+struct MarmotState<Snapshots, Checkpoints> {
     groups: HashMap<GroupId, Option<Group>>,
     invitation_admissions: HashMap<GroupId, Option<InvitationAdmission>>,
     forgotten_groups: HashMap<GroupId, (Timestamp, bool)>,
@@ -1807,30 +1754,23 @@ struct OverlayMarmotState<M> {
     cleared_transport_routes_for_group: HashSet<GroupId>,
     reinit_lineage: HashMap<GroupId, GroupReInitLineageEdge>,
     committed_rosters: HashMap<GroupId, Option<CommittedRoster>>,
-    next_roster_revision: u64,
-    messages: HashMap<MessageId, Option<MessageRecord>>,
-    inserted_message_order: Vec<MessageId>,
-    pending_app_events: HashMap<MessageId, Option<GroupEvent>>,
-    inserted_pending_app_event_order: Vec<MessageId>,
+    last_roster_revision: u64,
+    messages: OrderedOverlay<MessageId, MessageRecord>,
+    pending_app_events: OrderedOverlay<MessageId, GroupEvent>,
     ingress_dedup_markers: HashSet<MessageId>,
     processed_transport_ids: HashSet<MessageId>,
-    snapshots: HashMap<(GroupId, String), Option<OverlaySnapshot<M>>>,
-    checkpoints: HashMap<(GroupId, String), Option<OverlayCheckpoint<M>>>,
-    queued_intents: HashMap<MessageId, Option<QueuedOutboundIntent>>,
-    inserted_queued_intent_order: Vec<MessageId>,
-    own_commit_intents: HashMap<MessageId, Option<OwnCommitIntent>>,
-    inserted_own_commit_intent_order: Vec<MessageId>,
-    changes_not_delivered: HashMap<(GroupId, MessageId), Option<ChangeNotDelivered>>,
-    inserted_change_not_delivered_order: Vec<(GroupId, MessageId)>,
-    outbound_fanouts: HashMap<MessageId, Option<OutboundFanout>>,
-    inserted_outbound_fanout_order: Vec<MessageId>,
+    snapshots: Snapshots,
+    checkpoints: Checkpoints,
+    queued_intents: OrderedOverlay<MessageId, QueuedOutboundIntent>,
+    own_commit_intents: OrderedOverlay<MessageId, OwnCommitIntent>,
+    changes_not_delivered: OrderedOverlay<(GroupId, MessageId), ChangeNotDelivered>,
+    outbound_fanouts: OrderedOverlay<MessageId, OutboundFanout>,
     leave_requests: HashMap<GroupId, Option<LeaveRequest>>,
     disband_requests: HashMap<GroupId, Option<DisbandRequest>>,
     disband_candidates: HashMap<(GroupId, MessageId), Option<DisbandCandidate>>,
     cleared_disband_candidates: HashSet<GroupId>,
     disband_tombstones: HashMap<GroupId, DisbandTombstone>,
-    welcomes: HashMap<MessageId, Option<PendingWelcome>>,
-    inserted_welcome_order: Vec<MessageId>,
+    welcomes: OrderedOverlay<MessageId, PendingWelcome>,
     features: HashMap<Feature, CapabilityRequirement>,
     convergence_policies: HashMap<GroupId, Option<Vec<u8>>>,
     validated_tree_markers: HashMap<GroupId, Option<Vec<u8>>>,
@@ -1845,103 +1785,26 @@ struct OverlayMarmotState<M> {
     ratchet_tree_custody: HashMap<String, Option<RatchetTreeInviteCustodyRecord>>,
 }
 
-impl<M> Default for OverlayMarmotState<M> {
-    fn default() -> Self {
-        Self {
-            groups: HashMap::new(),
-            invitation_admissions: HashMap::new(),
-            forgotten_groups: HashMap::new(),
-            transport_routes: HashMap::new(),
-            cleared_transport_routes_for_group: HashSet::new(),
-            reinit_lineage: HashMap::new(),
-            committed_rosters: HashMap::new(),
-            next_roster_revision: 1,
-            messages: HashMap::new(),
-            inserted_message_order: Vec::new(),
-            pending_app_events: HashMap::new(),
-            inserted_pending_app_event_order: Vec::new(),
-            ingress_dedup_markers: HashSet::new(),
-            processed_transport_ids: HashSet::new(),
-            snapshots: HashMap::new(),
-            checkpoints: HashMap::new(),
-            queued_intents: HashMap::new(),
-            inserted_queued_intent_order: Vec::new(),
-            own_commit_intents: HashMap::new(),
-            inserted_own_commit_intent_order: Vec::new(),
-            changes_not_delivered: HashMap::new(),
-            inserted_change_not_delivered_order: Vec::new(),
-            outbound_fanouts: HashMap::new(),
-            inserted_outbound_fanout_order: Vec::new(),
-            leave_requests: HashMap::new(),
-            disband_requests: HashMap::new(),
-            disband_candidates: HashMap::new(),
-            cleared_disband_candidates: HashSet::new(),
-            disband_tombstones: HashMap::new(),
-            welcomes: HashMap::new(),
-            inserted_welcome_order: Vec::new(),
-            features: HashMap::new(),
-            convergence_policies: HashMap::new(),
-            validated_tree_markers: HashMap::new(),
-            convergence_passes: HashMap::new(),
-            deferred_peel_generations: HashMap::new(),
-            signer_bindings: HashMap::new(),
-            history_keys: HashMap::new(),
-            device_group_welcome_expectations: HashMap::new(),
-            deleted_kp_bundles: HashSet::new(),
-            welcome_wrap_keys: HashMap::new(),
-            ratchet_tree_blobs: HashMap::new(),
-            ratchet_tree_custody: HashMap::new(),
-        }
-    }
-}
-
-impl<M> Clone for OverlayMarmotState<M> {
-    fn clone(&self) -> Self {
-        Self {
-            groups: self.groups.clone(),
-            invitation_admissions: self.invitation_admissions.clone(),
-            forgotten_groups: self.forgotten_groups.clone(),
-            transport_routes: self.transport_routes.clone(),
-            cleared_transport_routes_for_group: self.cleared_transport_routes_for_group.clone(),
-            reinit_lineage: self.reinit_lineage.clone(),
-            committed_rosters: self.committed_rosters.clone(),
-            next_roster_revision: self.next_roster_revision,
-            messages: self.messages.clone(),
-            inserted_message_order: self.inserted_message_order.clone(),
-            pending_app_events: self.pending_app_events.clone(),
-            inserted_pending_app_event_order: self.inserted_pending_app_event_order.clone(),
-            ingress_dedup_markers: self.ingress_dedup_markers.clone(),
-            processed_transport_ids: self.processed_transport_ids.clone(),
-            snapshots: self.snapshots.clone(),
-            checkpoints: self.checkpoints.clone(),
-            queued_intents: self.queued_intents.clone(),
-            inserted_queued_intent_order: self.inserted_queued_intent_order.clone(),
-            own_commit_intents: self.own_commit_intents.clone(),
-            inserted_own_commit_intent_order: self.inserted_own_commit_intent_order.clone(),
-            changes_not_delivered: self.changes_not_delivered.clone(),
-            inserted_change_not_delivered_order: self.inserted_change_not_delivered_order.clone(),
-            outbound_fanouts: self.outbound_fanouts.clone(),
-            inserted_outbound_fanout_order: self.inserted_outbound_fanout_order.clone(),
-            leave_requests: self.leave_requests.clone(),
-            disband_requests: self.disband_requests.clone(),
-            disband_candidates: self.disband_candidates.clone(),
-            cleared_disband_candidates: self.cleared_disband_candidates.clone(),
-            disband_tombstones: self.disband_tombstones.clone(),
-            welcomes: self.welcomes.clone(),
-            inserted_welcome_order: self.inserted_welcome_order.clone(),
-            features: self.features.clone(),
-            convergence_policies: self.convergence_policies.clone(),
-            validated_tree_markers: self.validated_tree_markers.clone(),
-            convergence_passes: self.convergence_passes.clone(),
-            deferred_peel_generations: self.deferred_peel_generations.clone(),
-            signer_bindings: self.signer_bindings.clone(),
-            history_keys: self.history_keys.clone(),
-            device_group_welcome_expectations: self.device_group_welcome_expectations.clone(),
-            deleted_kp_bundles: self.deleted_kp_bundles.clone(),
-            welcome_wrap_keys: self.welcome_wrap_keys.clone(),
-            ratchet_tree_blobs: self.ratchet_tree_blobs.clone(),
-            ratchet_tree_custody: self.ratchet_tree_custody.clone(),
-        }
+impl<Snapshots, Checkpoints> MarmotState<Snapshots, Checkpoints> {
+    fn record_roster(
+        &mut self,
+        group_id: &GroupId,
+        members: &CommittedMembers,
+        minimum_revision: u64,
+    ) -> RosterRevision {
+        self.last_roster_revision = self
+            .last_roster_revision
+            .saturating_add(1)
+            .max(minimum_revision);
+        let revision = RosterRevision(self.last_roster_revision);
+        self.committed_rosters.insert(
+            group_id.clone(),
+            Some(CommittedRoster {
+                revision,
+                members: members.clone(),
+            }),
+        );
+        revision
     }
 }
 
@@ -1974,7 +1837,7 @@ impl<'a, S: StorageProvider> OverlayStorage<'a, S> {
         let initial_gen = base.mls_write_generation().unwrap_or(0);
         Self {
             base,
-            marmot: Mutex::new(OverlayMarmotState::default()),
+            marmot: Mutex::default(),
             mls: OverlayMlsStorage::new(base.mls_storage(), initial_gen),
             maintenance: base
                 .maintenance_storage()
@@ -2156,27 +2019,12 @@ impl<S: StorageProvider> OverlayStorage<'_, S> {
 
     fn list_group_records_raw(&self) -> StorageResult<Vec<Group>> {
         let overlay = self.lock_marmot().groups.clone();
-        if overlay.is_empty() {
-            return self.base.list_group_records();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for group in self.base.list_group_records()? {
-            seen.insert(group.id.clone());
-            match overlay.get(&group.id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(group),
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(group) = entry
-            {
-                out.push(group);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base.list_group_records()?,
+            overlay,
+            |record| record.id.clone(),
+            |_| true,
+        ))
     }
 }
 
@@ -2214,15 +2062,7 @@ impl<S: StorageProvider> GroupStorage for OverlayStorage<'_, S> {
             .and_then(|r| r.as_ref())
             .is_some_and(|r| &r.members == committed);
         if !unchanged {
-            let rev = RosterRevision(marmot.next_roster_revision);
-            marmot.next_roster_revision = marmot.next_roster_revision.saturating_add(1);
-            marmot.committed_rosters.insert(
-                group.id.clone(),
-                Some(CommittedRoster {
-                    revision: rev,
-                    members: committed.clone(),
-                }),
-            );
+            marmot.record_roster(&group.id, committed, 1);
         }
         Ok(())
     }
@@ -2487,18 +2327,10 @@ impl<S: StorageProvider> CommittedRosterStorage for OverlayStorage<'_, S> {
             return Ok(CommittedRosterWrite::Unchanged(current.revision));
         }
         let mut marmot = self.lock_marmot();
-        let rev = RosterRevision(
-            marmot
-                .next_roster_revision
-                .max(existing.as_ref().map_or(0, |r| r.revision.0) + 1),
-        );
-        marmot.next_roster_revision = rev.0.saturating_add(1);
-        marmot.committed_rosters.insert(
-            group_id.clone(),
-            Some(CommittedRoster {
-                revision: rev,
-                members: members.clone(),
-            }),
+        let rev = marmot.record_roster(
+            group_id,
+            members,
+            existing.as_ref().map_or(0, |r| r.revision.0) + 1,
         );
         if existing.is_some() {
             Ok(CommittedRosterWrite::Replaced(rev))
@@ -2512,25 +2344,19 @@ impl<S: StorageProvider> CommittedRosterStorage for OverlayStorage<'_, S> {
 
 impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()> {
-        let mut marmot = self.lock_marmot();
-        if !marmot.messages.contains_key(&record.id) {
-            marmot.inserted_message_order.push(record.id.clone());
-        }
-        marmot
-            .messages
-            .insert(record.id.clone(), Some(record.clone()));
+        self.lock_marmot().messages.put(record.id.clone(), record);
         Ok(())
     }
 
     fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord> {
-        if let Some(entry) = self.lock_marmot().messages.get(id) {
+        if let Some(entry) = self.lock_marmot().messages.entries.get(id) {
             return entry.clone().ok_or(StorageError::NotFound);
         }
         self.base.get_message(id)
     }
 
     fn get_messages(&self, ids: &[MessageId]) -> StorageResult<HashMap<MessageId, MessageRecord>> {
-        if self.lock_marmot().messages.is_empty() {
+        if self.lock_marmot().messages.entries.is_empty() {
             return self.base.get_messages(ids);
         }
         let mut out = HashMap::with_capacity(ids.len());
@@ -2538,7 +2364,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         {
             let marmot = self.lock_marmot();
             for id in ids {
-                match marmot.messages.get(id) {
+                match marmot.messages.entries.get(id) {
                     Some(Some(rec)) => {
                         out.insert(id.clone(), rec.clone());
                     }
@@ -2554,7 +2380,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
     }
 
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
-        self.lock_marmot().messages.insert(id.clone(), None);
+        self.lock_marmot().messages.entries.insert(id.clone(), None);
         Ok(())
     }
 
@@ -2569,40 +2395,12 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         group_id: &GroupId,
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
-        let (overlay, order) = {
-            let marmot = self.lock_marmot();
-            if marmot.messages.is_empty() {
-                return self.base.list_messages(group_id, at_or_after_epoch);
-            }
-            (
-                marmot.messages.clone(),
-                marmot.inserted_message_order.clone(),
-            )
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for record in self.base.list_messages(group_id, at_or_after_epoch)? {
-            seen.insert(record.id.clone());
-            match overlay.get(&record.id) {
-                Some(Some(updated))
-                    if &updated.group_id == group_id && updated.epoch >= at_or_after_epoch =>
-                {
-                    out.push(updated.clone());
-                }
-                Some(_) => {}
-                None => out.push(record),
-            }
-        }
-        for id in order {
-            if !seen.contains(&id)
-                && let Some(Some(record)) = overlay.get(&id)
-                && &record.group_id == group_id
-                && record.epoch >= at_or_after_epoch
-            {
-                out.push(record.clone());
-            }
-        }
-        Ok(out)
+        let overlay = self.lock_marmot().messages.clone();
+        Ok(overlay.merge(
+            self.base.list_messages(group_id, at_or_after_epoch)?,
+            |record| Some(record.id.clone()),
+            |record| &record.group_id == group_id && record.epoch >= at_or_after_epoch,
+        ))
     }
 
     fn has_messages_in_states(
@@ -2611,7 +2409,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         states: &[MessageState],
         at_or_after_epoch: EpochId,
     ) -> StorageResult<bool> {
-        if self.lock_marmot().messages.is_empty() {
+        if self.lock_marmot().messages.entries.is_empty() {
             return self
                 .base
                 .has_messages_in_states(group_id, states, at_or_after_epoch);
@@ -2628,7 +2426,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         states: &[MessageState],
         at_or_after_epoch: EpochId,
     ) -> StorageResult<Vec<MessageRecord>> {
-        if self.lock_marmot().messages.is_empty() {
+        if self.lock_marmot().messages.entries.is_empty() {
             return self
                 .base
                 .list_messages_in_states(group_id, states, at_or_after_epoch);
@@ -2647,7 +2445,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         at_or_after_epoch: EpochId,
         filter: OpenMlsContentFilter,
     ) -> StorageResult<Vec<MessageRecord>> {
-        if self.lock_marmot().messages.is_empty() {
+        if self.lock_marmot().messages.entries.is_empty() {
             return self.base.list_openmls_messages_in_states(
                 group_id,
                 states,
@@ -2669,7 +2467,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         at_or_after_epoch: EpochId,
         visitor: &mut dyn FnMut(MessageRecord) -> bool,
     ) -> StorageResult<()> {
-        if self.lock_marmot().messages.is_empty() {
+        if self.lock_marmot().messages.entries.is_empty() {
             return self.base.visit_messages_in_states(
                 group_id,
                 states,
@@ -2689,7 +2487,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<DeferredMessageMetadata>> {
-        if self.lock_marmot().messages.is_empty() {
+        if self.lock_marmot().messages.entries.is_empty() {
             return self.base.list_deferred_message_metadata(group_id);
         }
         Ok(self
@@ -2701,47 +2499,17 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
 
     fn put_pending_application_event(&self, event: &GroupEvent) -> StorageResult<()> {
         let key = pending_event_key(event)?;
-        let mut marmot = self.lock_marmot();
-        if !marmot.pending_app_events.contains_key(&key) {
-            marmot.inserted_pending_app_event_order.push(key.clone());
-        }
-        marmot.pending_app_events.insert(key, Some(event.clone()));
+        self.lock_marmot().pending_app_events.put(key, event);
         Ok(())
     }
 
     fn list_pending_application_events(&self) -> StorageResult<Vec<GroupEvent>> {
-        let (overlay, order) = {
-            let marmot = self.lock_marmot();
-            if marmot.pending_app_events.is_empty() {
-                return self.base.list_pending_application_events();
-            }
-            (
-                marmot.pending_app_events.clone(),
-                marmot.inserted_pending_app_event_order.clone(),
-            )
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for event in self.base.list_pending_application_events()? {
-            if let Ok(key) = pending_event_key(&event) {
-                seen.insert(key.clone());
-                match overlay.get(&key) {
-                    Some(Some(updated)) => out.push(updated.clone()),
-                    Some(None) => {}
-                    None => out.push(event),
-                }
-            } else {
-                out.push(event);
-            }
-        }
-        for key in order {
-            if !seen.contains(&key)
-                && let Some(Some(event)) = overlay.get(&key)
-            {
-                out.push(event.clone());
-            }
-        }
-        Ok(out)
+        let overlay = self.lock_marmot().pending_app_events.clone();
+        Ok(overlay.merge(
+            self.base.list_pending_application_events()?,
+            |event| pending_event_key(event).ok(),
+            |_| true,
+        ))
     }
 
     fn pending_application_authority_batch(
@@ -2755,7 +2523,7 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
     fn delete_pending_application_events(&self, ids: &[MessageId]) -> StorageResult<()> {
         let mut marmot = self.lock_marmot();
         for id in ids {
-            marmot.pending_app_events.insert(id.clone(), None);
+            marmot.pending_app_events.entries.insert(id.clone(), None);
         }
         Ok(())
     }
@@ -3009,13 +2777,9 @@ impl<S: StorageProvider> MessageStorage for OverlayStorage<'_, S> {
 
 impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
     fn put_queued_outbound_intent(&self, record: &QueuedOutboundIntent) -> StorageResult<()> {
-        let mut marmot = self.lock_marmot();
-        if !marmot.queued_intents.contains_key(&record.id) {
-            marmot.inserted_queued_intent_order.push(record.id.clone());
-        }
-        marmot
+        self.lock_marmot()
             .queued_intents
-            .insert(record.id.clone(), Some(record.clone()));
+            .put(record.id.clone(), record);
         Ok(())
     }
 
@@ -3023,57 +2787,31 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<QueuedOutboundIntent>> {
-        let (overlay, order) = {
-            let marmot = self.lock_marmot();
-            if marmot.queued_intents.is_empty() {
-                return self.base.list_queued_outbound_intents(group_id);
-            }
-            (
-                marmot.queued_intents.clone(),
-                marmot.inserted_queued_intent_order.clone(),
-            )
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.list_queued_outbound_intents(group_id)? {
-            seen.insert(item.id.clone());
-            match overlay.get(&item.id) {
-                Some(Some(updated)) if &updated.group_id == group_id => out.push(updated.clone()),
-                Some(_) => {}
-                None => out.push(item),
-            }
-        }
-        for id in order {
-            if !seen.contains(&id)
-                && let Some(Some(item)) = overlay.get(&id)
-                && &item.group_id == group_id
-            {
-                out.push(item.clone());
-            }
-        }
-        Ok(out)
+        let overlay = self.lock_marmot().queued_intents.clone();
+        Ok(overlay.merge(
+            self.base.list_queued_outbound_intents(group_id)?,
+            |item| Some(item.id.clone()),
+            |item| &item.group_id == group_id,
+        ))
     }
 
     fn delete_queued_outbound_intent(&self, id: &MessageId) -> StorageResult<()> {
-        self.lock_marmot().queued_intents.insert(id.clone(), None);
+        self.lock_marmot()
+            .queued_intents
+            .entries
+            .insert(id.clone(), None);
         Ok(())
     }
 
     fn put_own_commit_intent(&self, record: &OwnCommitIntent) -> StorageResult<()> {
-        let mut marmot = self.lock_marmot();
-        if !marmot.own_commit_intents.contains_key(&record.commit_id) {
-            marmot
-                .inserted_own_commit_intent_order
-                .push(record.commit_id.clone());
-        }
-        marmot
+        self.lock_marmot()
             .own_commit_intents
-            .insert(record.commit_id.clone(), Some(record.clone()));
+            .put(record.commit_id.clone(), record);
         Ok(())
     }
 
     fn own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<Option<OwnCommitIntent>> {
-        if let Some(entry) = self.lock_marmot().own_commit_intents.get(commit_id) {
+        if let Some(entry) = self.lock_marmot().own_commit_intents.entries.get(commit_id) {
             return Ok(entry.clone());
         }
         self.base.own_commit_intent(commit_id)
@@ -3083,42 +2821,18 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
         &self,
         group_id: Option<&GroupId>,
     ) -> StorageResult<Vec<OwnCommitIntent>> {
-        let (overlay, order) = {
-            let marmot = self.lock_marmot();
-            if marmot.own_commit_intents.is_empty() {
-                return self.base.list_own_commit_intents(group_id);
-            }
-            (
-                marmot.own_commit_intents.clone(),
-                marmot.inserted_own_commit_intent_order.clone(),
-            )
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.list_own_commit_intents(group_id)? {
-            seen.insert(item.commit_id.clone());
-            match overlay.get(&item.commit_id) {
-                Some(Some(updated)) if group_id.is_none_or(|gid| &updated.group_id == gid) => {
-                    out.push(updated.clone());
-                }
-                Some(_) => {}
-                None => out.push(item),
-            }
-        }
-        for id in order {
-            if !seen.contains(&id)
-                && let Some(Some(item)) = overlay.get(&id)
-                && group_id.is_none_or(|gid| &item.group_id == gid)
-            {
-                out.push(item.clone());
-            }
-        }
-        Ok(out)
+        let overlay = self.lock_marmot().own_commit_intents.clone();
+        Ok(overlay.merge(
+            self.base.list_own_commit_intents(group_id)?,
+            |item| Some(item.commit_id.clone()),
+            |item| group_id.is_none_or(|gid| &item.group_id == gid),
+        ))
     }
 
     fn delete_own_commit_intent(&self, commit_id: &MessageId) -> StorageResult<()> {
         self.lock_marmot()
             .own_commit_intents
+            .entries
             .insert(commit_id.clone(), None);
         Ok(())
     }
@@ -3126,47 +2840,19 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
     fn put_change_not_delivered(&self, record: &ChangeNotDelivered) -> StorageResult<()> {
         let key = (record.group_id.clone(), record.commit_id.clone());
         let mut marmot = self.lock_marmot();
-        if !marmot.changes_not_delivered.contains_key(&key) {
-            marmot.inserted_change_not_delivered_order.push(key.clone());
+        if !marmot.changes_not_delivered.entries.contains_key(&key) {
+            marmot.changes_not_delivered.put(key, record);
         }
-        marmot
-            .changes_not_delivered
-            .entry(key)
-            .or_insert_with(|| Some(record.clone()));
         Ok(())
     }
 
     fn changes_not_delivered(&self, group_id: &GroupId) -> StorageResult<Vec<ChangeNotDelivered>> {
-        let (overlay, order) = {
-            let marmot = self.lock_marmot();
-            if marmot.changes_not_delivered.is_empty() {
-                return self.base.changes_not_delivered(group_id);
-            }
-            (
-                marmot.changes_not_delivered.clone(),
-                marmot.inserted_change_not_delivered_order.clone(),
-            )
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.changes_not_delivered(group_id)? {
-            let key = (item.group_id.clone(), item.commit_id.clone());
-            seen.insert(key.clone());
-            match overlay.get(&key) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for key in order {
-            if &key.0 == group_id
-                && !seen.contains(&key)
-                && let Some(Some(item)) = overlay.get(&key)
-            {
-                out.push(item.clone());
-            }
-        }
-        Ok(out)
+        let overlay = self.lock_marmot().changes_not_delivered.clone();
+        Ok(overlay.merge(
+            self.base.changes_not_delivered(group_id)?,
+            |item| Some((item.group_id.clone(), item.commit_id.clone())),
+            |item| &item.group_id == group_id,
+        ))
     }
 
     fn delete_change_not_delivered(
@@ -3180,6 +2866,7 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
             .any(|c| &c.commit_id == commit_id);
         self.lock_marmot()
             .changes_not_delivered
+            .entries
             .insert((group_id.clone(), commit_id.clone()), None);
         Ok(existed)
     }
@@ -3189,59 +2876,33 @@ impl<S: StorageProvider> OutboundIntentStorage for OverlayStorage<'_, S> {
 
 impl<S: StorageProvider> OutboundFanoutStorage for OverlayStorage<'_, S> {
     fn put_outbound_fanout(&self, fanout: &OutboundFanout) -> StorageResult<()> {
-        let id = fanout.message_id().clone();
-        let mut marmot = self.lock_marmot();
-        if !marmot.outbound_fanouts.contains_key(&id) {
-            marmot.inserted_outbound_fanout_order.push(id.clone());
-        }
-        marmot.outbound_fanouts.insert(id, Some(fanout.clone()));
+        self.lock_marmot()
+            .outbound_fanouts
+            .put(fanout.message_id().clone(), fanout);
         Ok(())
     }
 
     fn outbound_fanout(&self, message_id: &MessageId) -> StorageResult<Option<OutboundFanout>> {
-        if let Some(entry) = self.lock_marmot().outbound_fanouts.get(message_id) {
+        if let Some(entry) = self.lock_marmot().outbound_fanouts.entries.get(message_id) {
             return Ok(entry.clone());
         }
         self.base.outbound_fanout(message_id)
     }
 
     fn list_outbound_fanouts(&self) -> StorageResult<Vec<OutboundFanout>> {
-        let (overlay, order) = {
-            let marmot = self.lock_marmot();
-            if marmot.outbound_fanouts.is_empty() {
-                return self.base.list_outbound_fanouts();
-            }
-            (
-                marmot.outbound_fanouts.clone(),
-                marmot.inserted_outbound_fanout_order.clone(),
-            )
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.list_outbound_fanouts()? {
-            let id = item.message_id().clone();
-            seen.insert(id.clone());
-            match overlay.get(&id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for id in order {
-            if !seen.contains(&id)
-                && let Some(Some(item)) = overlay.get(&id)
-            {
-                out.push(item.clone());
-            }
-        }
-        Ok(out)
+        let overlay = self.lock_marmot().outbound_fanouts.clone();
+        Ok(overlay.merge(
+            self.base.list_outbound_fanouts()?,
+            |item| Some(item.message_id().clone()),
+            |_| true,
+        ))
     }
 
     fn list_outbound_fanouts_for_group(
         &self,
         group_id: &GroupId,
     ) -> StorageResult<Vec<OutboundFanout>> {
-        if self.lock_marmot().outbound_fanouts.is_empty() {
+        if self.lock_marmot().outbound_fanouts.entries.is_empty() {
             return self.base.list_outbound_fanouts_for_group(group_id);
         }
         Ok(self
@@ -3254,6 +2915,7 @@ impl<S: StorageProvider> OutboundFanoutStorage for OverlayStorage<'_, S> {
     fn delete_outbound_fanout(&self, message_id: &MessageId) -> StorageResult<()> {
         self.lock_marmot()
             .outbound_fanouts
+            .entries
             .insert(message_id.clone(), None);
         Ok(())
     }
@@ -3442,21 +3104,15 @@ impl<S: StorageProvider> DisbandTombstoneStorage for OverlayStorage<'_, S> {
 
 impl<S: StorageProvider> WelcomeStorage for OverlayStorage<'_, S> {
     fn put_welcome(&self, welcome: &PendingWelcome) -> StorageResult<()> {
-        let mut marmot = self.lock_marmot();
-        if !marmot.welcomes.contains_key(&welcome.message_id) {
-            marmot
-                .inserted_welcome_order
-                .push(welcome.message_id.clone());
-        }
-        marmot
+        self.lock_marmot()
             .welcomes
-            .insert(welcome.message_id.clone(), Some(welcome.clone()));
+            .put(welcome.message_id.clone(), welcome);
         Ok(())
     }
 
     fn take_welcome(&self, id: &MessageId) -> StorageResult<PendingWelcome> {
         let found = {
-            let overlay = self.lock_marmot().welcomes.get(id).cloned();
+            let overlay = self.lock_marmot().welcomes.entries.get(id).cloned();
             match overlay {
                 Some(Some(w)) => w,
                 Some(None) => return Err(StorageError::NotFound),
@@ -3468,39 +3124,17 @@ impl<S: StorageProvider> WelcomeStorage for OverlayStorage<'_, S> {
                     .ok_or(StorageError::NotFound)?,
             }
         };
-        self.lock_marmot().welcomes.insert(id.clone(), None);
+        self.lock_marmot().welcomes.entries.insert(id.clone(), None);
         Ok(found)
     }
 
     fn list_welcomes(&self) -> StorageResult<Vec<PendingWelcome>> {
-        let (overlay, order) = {
-            let marmot = self.lock_marmot();
-            if marmot.welcomes.is_empty() {
-                return self.base.list_welcomes();
-            }
-            (
-                marmot.welcomes.clone(),
-                marmot.inserted_welcome_order.clone(),
-            )
-        };
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for w in self.base.list_welcomes()? {
-            seen.insert(w.message_id.clone());
-            match overlay.get(&w.message_id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(w),
-            }
-        }
-        for id in order {
-            if !seen.contains(&id)
-                && let Some(Some(w)) = overlay.get(&id)
-            {
-                out.push(w.clone());
-            }
-        }
-        Ok(out)
+        let overlay = self.lock_marmot().welcomes.clone();
+        Ok(overlay.merge(
+            self.base.list_welcomes()?,
+            |welcome| Some(welcome.message_id.clone()),
+            |_| true,
+        ))
     }
 }
 
@@ -3557,27 +3191,12 @@ impl<S: StorageProvider> ConvergencePassStorage for OverlayStorage<'_, S> {
 
     fn list_convergence_passes(&self) -> StorageResult<Vec<DurableConvergencePass>> {
         let overlay = self.lock_marmot().convergence_passes.clone();
-        if overlay.is_empty() {
-            return self.base.list_convergence_passes();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for pass in self.base.list_convergence_passes()? {
-            seen.insert(pass.group_id.clone());
-            match overlay.get(&pass.group_id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(pass),
-            }
-        }
-        for (gid, entry) in overlay {
-            if !seen.contains(&gid)
-                && let Some(pass) = entry
-            {
-                out.push(pass);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base.list_convergence_passes()?,
+            overlay,
+            |record| record.group_id.clone(),
+            |_| true,
+        ))
     }
 
     fn delete_convergence_pass(&self, group_id: &GroupId) -> StorageResult<()> {
@@ -3714,27 +3333,12 @@ impl<S: StorageProvider> DeviceGroupWelcomeStorage for OverlayStorage<'_, S> {
         &self,
     ) -> StorageResult<Vec<DeviceGroupWelcomeExpectation>> {
         let overlay = self.lock_marmot().device_group_welcome_expectations.clone();
-        if overlay.is_empty() {
-            return self.base.device_group_welcome_expectations();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.device_group_welcome_expectations()? {
-            seen.insert(item.group_id.clone());
-            match overlay.get(&item.group_id) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (gid, entry) in overlay {
-            if !seen.contains(&gid)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base.device_group_welcome_expectations()?,
+            overlay,
+            |record| record.group_id.clone(),
+            |_| true,
+        ))
     }
 
     fn delete_device_group_welcome_expectation(&self, group_id: &GroupId) -> StorageResult<bool> {
@@ -3782,27 +3386,12 @@ impl<S: StorageProvider> KeyPackageBundleStorage for OverlayStorage<'_, S> {
 
     fn list_welcome_wrap_keys(&self) -> StorageResult<Vec<LocalWelcomeWrapKey>> {
         let overlay = self.lock_marmot().welcome_wrap_keys.clone();
-        if overlay.is_empty() {
-            return self.base.list_welcome_wrap_keys();
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for item in self.base.list_welcome_wrap_keys()? {
-            seen.insert(item.key_package_ref.clone());
-            match overlay.get(&item.key_package_ref) {
-                Some(Some(updated)) => out.push(updated.clone()),
-                Some(None) => {}
-                None => out.push(item),
-            }
-        }
-        for (k, entry) in overlay {
-            if !seen.contains(&k)
-                && let Some(item) = entry
-            {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(merge_records(
+            self.base.list_welcome_wrap_keys()?,
+            overlay,
+            |record| record.key_package_ref.clone(),
+            |_| true,
+        ))
     }
 
     fn delete_welcome_wrap_key(&self, key_package_ref: &[u8]) -> StorageResult<()> {
@@ -3856,32 +3445,15 @@ impl<S: StorageProvider> RatchetTreeCustodyStorage for OverlayStorage<'_, S> {
         if overlay.is_empty() {
             return self.base.list_outbound_ratchet_tree_blobs(group_id, state);
         }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for blob in self.base.list_outbound_ratchet_tree_blobs(group_id, None)? {
-            seen.insert(blob.blob_sha256);
-            match overlay.get(&blob.blob_sha256) {
-                Some(Some(updated))
-                    if group_id.is_none_or(|g| &updated.group_id == g)
-                        && state.is_none_or(|s| updated.state == s) =>
-                {
-                    out.push(updated.clone());
-                }
-                Some(_) => {}
-                None if state.is_none_or(|s| blob.state == s) => out.push(blob),
-                None => {}
-            }
-        }
-        for (hash, entry) in overlay {
-            if !seen.contains(&hash)
-                && let Some(blob) = entry
-                && group_id.is_none_or(|g| &blob.group_id == g)
-                && state.is_none_or(|s| blob.state == s)
-            {
-                out.push(blob);
-            }
-        }
-        Ok(out)
+        let base = self.base.list_outbound_ratchet_tree_blobs(group_id, None)?;
+        let mut merged = merge_records(
+            base,
+            overlay,
+            |item| item.blob_sha256,
+            |item| group_id.is_none_or(|g| &item.group_id == g),
+        );
+        merged.retain(|item| state.is_none_or(|s| item.state == s));
+        Ok(merged)
     }
 
     fn list_outbound_ratchet_tree_blob_metadata(
@@ -4066,32 +3638,15 @@ impl<S: StorageProvider> RatchetTreeCustodyStorage for OverlayStorage<'_, S> {
         if overlay.is_empty() {
             return self.base.list_ratchet_tree_invite_custody(group_id, state);
         }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for rec in self.base.list_ratchet_tree_invite_custody(group_id, None)? {
-            seen.insert(rec.custody_id.clone());
-            match overlay.get(&rec.custody_id) {
-                Some(Some(updated))
-                    if group_id.is_none_or(|g| &updated.group_id == g)
-                        && state.is_none_or(|s| updated.state == s) =>
-                {
-                    out.push(updated.clone());
-                }
-                Some(_) => {}
-                None if state.is_none_or(|s| rec.state == s) => out.push(rec),
-                None => {}
-            }
-        }
-        for (id, entry) in overlay {
-            if !seen.contains(&id)
-                && let Some(rec) = entry
-                && group_id.is_none_or(|g| &rec.group_id == g)
-                && state.is_none_or(|s| rec.state == s)
-            {
-                out.push(rec);
-            }
-        }
-        Ok(out)
+        let base = self.base.list_ratchet_tree_invite_custody(group_id, None)?;
+        let mut merged = merge_records(
+            base,
+            overlay,
+            |item| item.custody_id.clone(),
+            |item| group_id.is_none_or(|g| &item.group_id == g),
+        );
+        merged.retain(|item| state.is_none_or(|s| item.state == s));
+        Ok(merged)
     }
 
     fn update_ratchet_tree_invite_custody_state(

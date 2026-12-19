@@ -12,7 +12,7 @@ use super::device_roster::{
     key_package_ref, roster, roster_device, slot, update_bytes,
 };
 use super::*;
-use cgka_engine::engine::OutboundWelcomeStatus;
+use cgka_traits::app_components::DeviceTagClaim;
 use cgka_traits::app_components::{
     DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1, DeviceSlotId,
     encode_device_roster_v1,
@@ -29,10 +29,7 @@ fn chosen() -> GroupId {
 fn found_under_chosen(creator: &mut Device, key_package: KeyPackage) -> TransportMessage {
     let initial = roster(&[(1, "Phone"), (2, "Laptop")]);
     let (_, created) = create_under(creator, &initial, vec![key_package], &chosen()).unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut creator.engine, &welcomes);
+    let welcomes = creator.seal_founding(created);
     welcomes.into_iter().next().expect("one Welcome")
 }
 
@@ -45,6 +42,26 @@ fn expectation_of(device: &Device) -> Option<DeviceGroupWelcomeExpectation> {
 
 fn holds(device: &Device, gid: &GroupId) -> bool {
     device.engine.epoch(gid).is_ok()
+}
+
+fn assert_unauthorized(device: &mut Device, welcome: &TransportMessage, gid: &GroupId) {
+    assert_eq!(
+        join_outcome(device, welcome),
+        refused(InputRejectionCategory::AuthorizationFailed)
+    );
+    assert!(!holds(device, gid));
+}
+
+fn expect_expired(device: &mut Device, gid: GroupId, phone: &Device, key_package: &KeyPackage) {
+    device
+        .engine
+        .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
+            group_id: gid,
+            sender_signature_key: phone.engine.own_signature_key(),
+            key_package_ref: key_package_ref(key_package),
+            expires_at: 0,
+        })
+        .unwrap();
 }
 
 #[test]
@@ -69,11 +86,7 @@ fn a_device_group_welcome_no_link_expects_is_refused() {
     let key_package = laptop.engine.fresh_key_package().unwrap();
     let welcome = found_under_chosen(&mut phone, key_package.clone());
 
-    assert_eq!(
-        join_outcome(&mut laptop, &welcome),
-        refused(InputRejectionCategory::AuthorizationFailed)
-    );
-    assert!(!holds(&laptop, &chosen()));
+    assert_unauthorized(&mut laptop, &welcome, &chosen());
 
     expect_link_welcome(&mut laptop, &chosen(), &phone, &key_package);
     let resend = TransportMessage {
@@ -96,11 +109,7 @@ fn a_welcome_from_another_leaf_is_refused_and_the_real_one_still_joins() {
     expect_link_welcome(&mut laptop, &chosen(), &phone, &key_package);
 
     let forged = found_under_chosen(&mut key_holder, key_package.clone());
-    assert_eq!(
-        join_outcome(&mut laptop, &forged),
-        refused(InputRejectionCategory::AuthorizationFailed)
-    );
-    assert!(!holds(&laptop, &chosen()));
+    assert_unauthorized(&mut laptop, &forged, &chosen());
     assert!(expectation_of(&laptop).is_some(), "the expectation stays");
 
     let real = found_under_chosen(&mut phone, key_package);
@@ -119,11 +128,7 @@ fn a_welcome_by_another_key_package_of_the_device_is_refused() {
     expect_link_welcome(&mut laptop, &chosen(), &phone, &confirmed);
 
     let welcome = found_under_chosen(&mut phone, other);
-    assert_eq!(
-        join_outcome(&mut laptop, &welcome),
-        refused(InputRejectionCategory::AuthorizationFailed)
-    );
-    assert!(!holds(&laptop, &chosen()));
+    assert_unauthorized(&mut laptop, &welcome, &chosen());
     assert!(expectation_of(&laptop).is_some(), "the expectation stays");
 }
 
@@ -221,45 +226,25 @@ fn a_waiting_links_key_package_joins_no_other_group() {
     let mut laptop = roster_device(b"alice");
     let key_package = laptop.engine.fresh_key_package().unwrap();
     expect_link_welcome(&mut laptop, &chosen(), &phone, &key_package);
-    let chat = |key_package: KeyPackage| CreateGroupRequest {
-        name: String::new(),
-        description: String::new(),
-        members: vec![key_package],
-        required_features: vec![],
-        app_components: vec![],
-        initial_admins: vec![],
-    };
+    let chat = |kp| group_request("", vec![kp]);
 
     let (chat_id, created) = bob.engine.create_group(chat(key_package.clone())).unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut bob.engine, &welcomes);
-    assert_eq!(
-        join_outcome(&mut laptop, &welcomes[0]),
-        refused(InputRejectionCategory::AuthorizationFailed)
-    );
-    assert!(!holds(&laptop, &chat_id));
+    let welcomes = bob.seal_founding(created);
+    assert_unauthorized(&mut laptop, &welcomes[0], &chat_id);
     let real = found_under_chosen(&mut phone, key_package);
     assert_joins(&mut laptop, &real, &chosen(), &phone);
 
     // The tablet's wait already ended: its KeyPackage joins a chat.
     let mut tablet = roster_device(b"alice");
     let key_package = tablet.engine.fresh_key_package().unwrap();
-    tablet
-        .engine
-        .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
-            group_id: GroupId::new(vec![0x43; 16]),
-            sender_signature_key: phone.engine.own_signature_key(),
-            key_package_ref: key_package_ref(&key_package),
-            expires_at: 0,
-        })
-        .unwrap();
+    expect_expired(
+        &mut tablet,
+        GroupId::new(vec![0x43; 16]),
+        &phone,
+        &key_package,
+    );
     let (chat_id, created) = bob.engine.create_group(chat(key_package)).unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut bob.engine, &welcomes);
+    let welcomes = bob.seal_founding(created);
     assert_joins(&mut tablet, &welcomes[0], &chat_id, &bob);
 }
 
@@ -276,29 +261,15 @@ fn a_chat_welcome_under_the_reserved_id_is_refused() {
     let (_, created) = key_holder
         .engine
         .create_group_with_chosen_id_and_audit_context(
-            CreateGroupRequest {
-                name: String::new(),
-                description: String::new(),
-                members: vec![key_package.clone()],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
+            group_request("", vec![key_package.clone()]),
             chosen(),
             None,
             NO_WELCOME_DEADLINE,
             None,
         )
         .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut key_holder.engine, &welcomes);
-    assert_eq!(
-        join_outcome(&mut laptop, &welcomes[0]),
-        refused(InputRejectionCategory::AuthorizationFailed)
-    );
-    assert!(!holds(&laptop, &chosen()));
+    let welcomes = key_holder.seal_founding(created);
+    assert_unauthorized(&mut laptop, &welcomes[0], &chosen());
 
     let real = found_under_chosen(&mut phone, key_package);
     assert_joins(&mut laptop, &real, &chosen(), &phone);
@@ -327,26 +298,13 @@ fn a_founding_welcome_keeps_its_delivery_deadline() {
             None,
         )
         .unwrap();
-    let SendResult::FoundingGroupCreated { welcomes } = created else {
-        panic!("current-profile founding group")
-    };
-    let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
+    let welcomes = phone.seal_founding(created);
     let id = &welcomes[0].id;
     assert_eq!(
         phone.engine.sent_welcome_deliver_until(id).unwrap(),
         Some(deadline)
     );
-    assert!(matches!(
-        phone
-            .engine
-            .outbound_welcome_status(id, Timestamp(deadline.0 - 1))
-            .unwrap(),
-        OutboundWelcomeStatus::Owed { .. }
-    ));
-    assert_eq!(
-        phone.engine.outbound_welcome_status(id, deadline).unwrap(),
-        OutboundWelcomeStatus::PastDeadline
-    );
+    assert_welcome_deadline(&phone, id, deadline);
 }
 
 #[test]
@@ -358,15 +316,7 @@ fn a_welcome_after_the_wait_or_a_withdrawal_is_refused() {
     let tablet_key_package = tablet.engine.fresh_key_package().unwrap();
 
     // The laptop's wait already ended.
-    laptop
-        .engine
-        .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
-            group_id: chosen(),
-            sender_signature_key: phone.engine.own_signature_key(),
-            key_package_ref: key_package_ref(&laptop_key_package),
-            expires_at: 0,
-        })
-        .unwrap();
+    expect_expired(&mut laptop, chosen(), &phone, &laptop_key_package);
     // The tablet's link was withdrawn.
     expect_link_welcome(&mut tablet, &chosen(), &phone, &tablet_key_package);
     assert!(
@@ -385,11 +335,7 @@ fn a_welcome_after_the_wait_or_a_withdrawal_is_refused() {
     let founding = found_under_chosen(&mut phone, laptop_key_package);
     let (_, linked) = link_under_chosen(&mut phone, tablet_key_package, 3, "Tablet");
     for (device, welcome) in [(&mut laptop, &founding), (&mut tablet, &linked)] {
-        assert_eq!(
-            join_outcome(device, welcome),
-            refused(InputRejectionCategory::AuthorizationFailed)
-        );
-        assert!(!holds(device, &chosen()));
+        assert_unauthorized(device, welcome, &chosen());
     }
 }
 
@@ -405,22 +351,15 @@ fn link_under_chosen(
         slot(n),
         announced_entry(&roster(&[(n, label)]), &slot(n), &key_package),
     )]);
-    let SendResult::GroupEvolution {
-        msg,
-        welcomes,
-        pending,
-    } = linker
-        .engine
-        .send(SendIntent::LinkDevice {
+    let (msg, welcomes, pending) = linker.expect_evolution(
+        SendIntent::LinkDevice {
             group_id: chosen(),
             key_package,
             roster_update,
             deliver_until: NO_WELCOME_DEADLINE,
-        })
-        .unwrap()
-    else {
-        panic!("a link is a group evolution")
-    };
+        },
+        "a link is a group evolution",
+    );
     let welcomes = seal_and_bind(&mut linker.engine, &welcomes);
     linker.engine.confirm_published(pending).unwrap();
     let welcome = welcomes.into_iter().next().expect("one Welcome");
@@ -526,15 +465,18 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         .engine
         .set_device_tag_group(Some(original.clone()))
         .unwrap();
+    use super::device_roster::roster_of;
+    use super::send_intents::pending_proposals;
     super::device_tag::set_own_key(
         &mut moving,
         slot(2),
         &original,
         &mut [&mut original_creator],
     );
-    let original_roster = super::device_roster::roster_of(&moving, &original);
+    let original_roster = roster_of(&moving, &original);
     let app = moving.storage.app_storage();
     let original_hex = hex::encode(original.as_slice());
+    let destination_hex = hex::encode(chosen().as_slice());
     app.insert_device_group(&DeviceGroupRecord {
         group_id_hex: original_hex.clone(),
         trust: DeviceGroupTrust::AwaitingWelcome,
@@ -587,6 +529,8 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     .unwrap();
     fault.execute_batch("CREATE TRIGGER fail_move_join BEFORE UPDATE OF phase ON device_group_moves WHEN NEW.phase = 1 BEGIN SELECT RAISE(ABORT, 'native move joined checkpoint failed'); END;").unwrap();
     let failed = ingest_raw(&mut moving.engine, welcome.clone());
+    let original_trust = || app.device_group(&original_hex).unwrap().unwrap().trust;
+    let destination_phase = || app.device_group_move(&chosen()).unwrap().unwrap().phase;
     assert!(
         matches!(failed, Err(EngineError::Storage(cgka_traits::storage::StorageError::Backend(ref message))) if message.contains("native move joined checkpoint failed")),
         "{failed:?}"
@@ -594,14 +538,8 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     assert!(!holds(&moving, &chosen()));
     assert!(holds(&moving, &original));
     assert_eq!(expectation_of(&moving), Some(expected));
-    assert_eq!(
-        app.device_group_move(&chosen()).unwrap().unwrap().phase,
-        DeviceGroupMovePhase::Waiting
-    );
-    assert_eq!(
-        app.device_group(&original_hex).unwrap().unwrap().trust,
-        DeviceGroupTrust::Linked
-    );
+    assert_eq!(destination_phase(), DeviceGroupMovePhase::Waiting);
+    assert_eq!(original_trust(), DeviceGroupTrust::Linked);
     fault.execute_batch("DROP TRIGGER fail_move_join").unwrap();
     assert_joins(&mut moving, &welcome, &chosen(), &destination_creator);
     let movement = app.device_group_move(&chosen()).unwrap().unwrap();
@@ -609,10 +547,7 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     assert_eq!(movement.original_key_package_ref_hex, original_ref);
     assert!(expectation_of(&moving).is_none());
     assert_eq!(
-        app.device_group(&hex::encode(chosen().as_slice()))
-            .unwrap()
-            .unwrap()
-            .trust,
+        app.device_group(&destination_hex).unwrap().unwrap().trust,
         DeviceGroupTrust::AwaitingWelcome
     );
     assert_eq!(
@@ -626,13 +561,15 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     );
     // The destination's first own key Commit uses that roster for its own
     // UpdatePath, while ordinary fresh KeyPackages still use the old trust.
-    let before_first = super::device_roster::roster_of(&moving, &chosen());
-    assert!(
-        !moving
-            .engine
-            .own_device_tag_commit_landed(&chosen(), &before_first, &slot(2))
-            .unwrap()
-    );
+    let before_first = roster_of(&moving, &chosen());
+    let own_commit_landed =
+        |moving: &Device, roster: &cgka_traits::app_components::DeviceRosterV1| {
+            moving
+                .engine
+                .own_device_tag_commit_landed(&chosen(), roster, &slot(2))
+                .unwrap()
+        };
+    assert!(!own_commit_landed(&moving, &before_first));
     let mut prefilled = before_first.clone();
     prefilled
         .devices
@@ -640,10 +577,7 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         .unwrap()
         .tag_signature_key = Some(moving.engine.own_signature_key());
     assert!(
-        !moving
-            .engine
-            .own_device_tag_commit_landed(&chosen(), &prefilled, &slot(2))
-            .unwrap(),
+        !own_commit_landed(&moving, &prefilled),
         "a prefilled matching key does not turn a KeyPackage-source leaf into own Commit proof"
     );
     let expected_entry = before_first.devices[&slot(2)].clone();
@@ -660,42 +594,28 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         &chosen(),
     );
     assert_accepted(&mut destination_creator, &commit, &chosen());
-    let destination_roster = super::device_roster::roster_of(&moving, &chosen());
-    assert!(
-        moving
-            .engine
-            .own_device_tag_commit_landed(&chosen(), &destination_roster, &slot(2))
-            .unwrap()
-    );
+    let destination_roster = roster_of(&moving, &chosen());
+    assert!(own_commit_landed(&moving, &destination_roster));
     assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &chosen()).own_leaf_node().unwrap(),
-            &destination_roster
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Device(slot(2)),
+        own_leaf_claim(&moving, &chosen(), &destination_roster),
+        DeviceTagClaim::Device(slot(2)),
         "first own destination Commit must tag from its own post-roster"
     );
     assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &original).own_leaf_node().unwrap(),
-            &original_roster
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Device(slot(2))
+        own_leaf_claim(&moving, &original, &original_roster),
+        DeviceTagClaim::Device(slot(2))
     );
     let still_original = moving.engine.fresh_key_package().unwrap();
     let key_package = parse_key_package(&still_original);
     assert_eq!(
         cgka_engine::device_tag::device_tag_claim(key_package.leaf_node(), &original_roster),
-        cgka_traits::app_components::DeviceTagClaim::Device(slot(2))
+        DeviceTagClaim::Device(slot(2))
     );
     assert_eq!(
         cgka_engine::device_tag::device_tag_claim(key_package.leaf_node(), &destination_roster),
-        cgka_traits::app_components::DeviceTagClaim::Unclaimed
+        DeviceTagClaim::Unclaimed
     );
-    assert_eq!(
-        app.device_group(&original_hex).unwrap().unwrap().trust,
-        DeviceGroupTrust::Linked
-    );
+    assert_eq!(original_trust(), DeviceGroupTrust::Linked);
     // A long Joined retry can retain original trust while ordinary native
     // maintenance updates the destination leaf. This is a permitted native
     // state witness, not an automatic-worker timing reproduction.
@@ -705,34 +625,19 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         &chosen(),
     );
     assert_accepted(&mut destination_creator, &updated, &chosen());
+    assert_eq!(destination_phase(), DeviceGroupMovePhase::Joined);
+    assert_eq!(original_trust(), DeviceGroupTrust::Linked);
     assert_eq!(
-        app.device_group_move(&chosen()).unwrap().unwrap().phase,
-        DeviceGroupMovePhase::Joined
-    );
-    assert_eq!(
-        app.device_group(&original_hex).unwrap().unwrap().trust,
-        DeviceGroupTrust::Linked
-    );
-    assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &chosen()).own_leaf_node().unwrap(),
-            &original_roster
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Device(slot(2)),
+        own_leaf_claim(&moving, &chosen(), &original_roster),
+        DeviceTagClaim::Device(slot(2)),
         "ordinary preparation still follows original trust before Made"
     );
     assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &chosen()).own_leaf_node().unwrap(),
-            &destination_roster
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Unclaimed
+        own_leaf_claim(&moving, &chosen(), &destination_roster),
+        DeviceTagClaim::Unclaimed
     );
     assert!(
-        moving
-            .engine
-            .own_device_tag_commit_landed(&chosen(), &destination_roster, &slot(2))
-            .unwrap(),
+        own_commit_landed(&moving, &destination_roster),
         "a later authenticated own Commit does not undo first-Commit participation"
     );
     assert!(
@@ -750,10 +655,7 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         .unwrap()
         .tag_signature_key = Some(destination_creator.engine.own_signature_key());
     assert!(
-        !moving
-            .engine
-            .own_device_tag_commit_landed(&chosen(), &mismatching, &slot(2))
-            .unwrap(),
+        !own_commit_landed(&moving, &mismatching),
         "a current own Commit cannot prove a different roster leaf key"
     );
     // The Made cut is local storage bookkeeping here; the Session/App owner
@@ -766,15 +668,11 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     );
     let movement = app.device_group_move(&chosen()).unwrap().unwrap();
     moving.engine.set_device_tag_group(Some(chosen())).unwrap();
-    let expected_old =
-        super::device_roster::roster_of(&moving, &original).devices[&slot(2)].clone();
+    let expected_old = roster_of(&moving, &original).devices[&slot(2)].clone();
     assert_eq!(expected_old.rename_id, Some([0x72; 16]));
     let pending_package = destination_creator.engine.fresh_key_package().unwrap();
     super::send_intents::store_pending_add(&moving, &original, &pending_package);
-    assert_eq!(
-        super::send_intents::pending_proposals(&moving, &original),
-        1
-    );
+    assert_eq!(pending_proposals(&moving, &original), 1);
     let intent = SendIntent::MarkDeviceGroupMoved {
         group_id: original.clone(),
         slot: slot(2),
@@ -815,13 +713,10 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         1,
         "only the inline status update"
     );
-    assert_eq!(
-        super::send_intents::pending_proposals(&moving, &original),
-        1
-    );
+    assert_eq!(pending_proposals(&moving, &original), 1);
     moving.engine.publish_failed(pending).unwrap();
     assert_eq!(
-        super::send_intents::pending_proposals(&moving, &original),
+        pending_proposals(&moving, &original),
         1,
         "failed old status leaves pending work intact"
     );
@@ -920,23 +815,17 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
             .unwrap()
     );
     assert_eq!(
-        super::device_roster::roster_of(&moving, &original).devices[&slot(2)],
+        roster_of(&moving, &original).devices[&slot(2)],
         expected_old
     );
     assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &original).own_leaf_node().unwrap(),
-            &original_roster
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Unclaimed,
+        own_leaf_claim(&moving, &original, &original_roster),
+        DeviceTagClaim::Unclaimed,
         "ordinary queued preparation follows the now-named destination"
     );
     assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &original).own_leaf_node().unwrap(),
-            &destination_roster
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Device(slot(2))
+        own_leaf_claim(&moving, &original, &destination_roster),
+        DeviceTagClaim::Device(slot(2))
     );
     assert_eq!(
         load_group(&moving, &original)
@@ -951,7 +840,7 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     assert_accepted(&mut original_creator, &marked, &original);
     let mut expected_moved = expected_old;
     expected_moved.status = cgka_traits::app_components::DeviceStatusV1::Moved;
-    let old_after = super::device_roster::roster_of(&moving, &original);
+    let old_after = roster_of(&moving, &original);
     assert_eq!(
         old_after.devices[&slot(2)],
         expected_moved,
@@ -959,19 +848,13 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
     );
     assert_eq!(load_group(&moving, &original).members().count(), 2);
     assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &original).own_leaf_node().unwrap(),
-            &old_after
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Device(slot(2)),
+        own_leaf_claim(&moving, &original, &old_after),
+        DeviceTagClaim::Device(slot(2)),
         "old status retains its old tag despite new global trust"
     );
     assert_eq!(
-        cgka_engine::device_tag::device_tag_claim(
-            load_group(&moving, &original).own_leaf_node().unwrap(),
-            &destination_roster
-        ),
-        cgka_traits::app_components::DeviceTagClaim::Unclaimed
+        own_leaf_claim(&moving, &original, &destination_roster),
+        DeviceTagClaim::Unclaimed
     );
     drop(app);
     drop(moving);
@@ -988,10 +871,7 @@ fn a_move_welcome_joins_without_cutting_original_trust() {
         DeviceGroupTrust::Untrusted
     );
     assert_eq!(
-        app.device_group(&hex::encode(chosen().as_slice()))
-            .unwrap()
-            .unwrap()
-            .trust,
+        app.device_group(&destination_hex).unwrap().unwrap().trust,
         DeviceGroupTrust::Linked
     );
 }

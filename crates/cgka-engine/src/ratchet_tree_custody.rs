@@ -329,18 +329,7 @@ fn resolve_present_leaf_state(
     let same_identity = crate::identity::validated_member_id(leaf_node.credential())
         .ok()
         .is_some_and(|member_id| member_id.as_slice() == record.invitee_identity.as_slice());
-    if leaf_node.signature_key().as_slice() != record.leaf_signature_key.as_slice() {
-        if same_identity
-            && crate::engine::add_leaf_lifetime(leaf_node)?.is_none()
-            && matches!(
-                record.state,
-                RatchetTreeInviteCustodyState::Active | RatchetTreeInviteCustodyState::Expired
-            )
-        {
-            return Ok(Some(RatchetTreeInviteCustodyState::Joined));
-        }
-        return Ok(Some(RatchetTreeInviteCustodyState::RemovedOrReplaced));
-    }
+    let replaced = leaf_node.signature_key().as_slice() != record.leaf_signature_key.as_slice();
     if same_identity
         && crate::engine::add_leaf_lifetime(leaf_node)?.is_none()
         && matches!(
@@ -350,7 +339,7 @@ fn resolve_present_leaf_state(
     {
         return Ok(Some(RatchetTreeInviteCustodyState::Joined));
     }
-    Ok(None)
+    Ok(replaced.then_some(RatchetTreeInviteCustodyState::RemovedOrReplaced))
 }
 
 /// Update `R12` custody rows after a Commit advances `mls_group` on the canonical branch.
@@ -388,41 +377,24 @@ pub(crate) fn on_canonical_commit_applied<S: StorageProvider>(
                 .ok()
                 .is_some_and(|member_id| member_id.as_slice() == record.invitee_identity.as_slice())
         });
-        if record.target_epoch.0 < current_epoch
+        let next = if record.target_epoch.0 < current_epoch
             && record.leaf_index == committer_leaf_index
             && committer_matches_identity
             && matches!(
                 record.state,
                 RatchetTreeInviteCustodyState::Active | RatchetTreeInviteCustodyState::Expired
-            )
-        {
-            storage.update_ratchet_tree_invite_custody_state(
-                &record.custody_id,
-                RatchetTreeInviteCustodyState::Joined,
-                now,
-            )?;
-            continue;
-        }
-        let leaf = mls_group
+            ) {
+            Some(RatchetTreeInviteCustodyState::Joined)
+        } else if let Some(leaf) = mls_group
             .public_group()
-            .leaf(LeafNodeIndex::new(record.leaf_index));
-        match leaf {
-            None => {
-                storage.update_ratchet_tree_invite_custody_state(
-                    &record.custody_id,
-                    RatchetTreeInviteCustodyState::RemovedOrReplaced,
-                    now,
-                )?;
-            }
-            Some(leaf_node) => {
-                if let Some(next_state) = resolve_present_leaf_state(leaf_node, &record)? {
-                    storage.update_ratchet_tree_invite_custody_state(
-                        &record.custody_id,
-                        next_state,
-                        now,
-                    )?;
-                }
-            }
+            .leaf(LeafNodeIndex::new(record.leaf_index))
+        {
+            resolve_present_leaf_state(leaf, &record)?
+        } else {
+            Some(RatchetTreeInviteCustodyState::RemovedOrReplaced)
+        };
+        if let Some(next) = next {
+            storage.update_ratchet_tree_invite_custody_state(&record.custody_id, next, now)?;
         }
     }
     Ok(())
@@ -680,57 +652,34 @@ impl<S: StorageProvider> Engine<S> {
                     };
                     let mls_group =
                         self.load_mls_group_in(storage.mls_storage(), &record.group_id)?;
-                    let (Some(group_meta), Some(mls)) = (live_group, mls_group) else {
-                        storage.update_ratchet_tree_invite_custody_state(
-                            &record.custody_id,
-                            RatchetTreeInviteCustodyState::RemovedOrReplaced,
-                            now,
-                        )?;
-                        summary.invites_removed += 1;
-                        continue;
+                    let leaf = mls_group
+                        .as_ref()
+                        .filter(|_| {
+                            live_group
+                                .as_ref()
+                                .is_some_and(|group| !group.is_terminal())
+                        })
+                        .and_then(|mls| {
+                            mls.public_group()
+                                .leaf(LeafNodeIndex::new(record.leaf_index))
+                        });
+                    let next_state = match leaf {
+                        Some(leaf) => resolve_present_leaf_state(leaf, &record)?
+                            .unwrap_or(RatchetTreeInviteCustodyState::Expired),
+                        None => RatchetTreeInviteCustodyState::RemovedOrReplaced,
                     };
-                    if group_meta.is_terminal() {
-                        storage.update_ratchet_tree_invite_custody_state(
-                            &record.custody_id,
-                            RatchetTreeInviteCustodyState::RemovedOrReplaced,
-                            now,
-                        )?;
-                        summary.invites_removed += 1;
-                        continue;
-                    }
-                    match mls
-                        .public_group()
-                        .leaf(LeafNodeIndex::new(record.leaf_index))
-                    {
-                        None => {
-                            storage.update_ratchet_tree_invite_custody_state(
-                                &record.custody_id,
-                                RatchetTreeInviteCustodyState::RemovedOrReplaced,
-                                now,
-                            )?;
-                            summary.invites_removed += 1;
+                    storage.update_ratchet_tree_invite_custody_state(
+                        &record.custody_id,
+                        next_state,
+                        now,
+                    )?;
+                    match next_state {
+                        RatchetTreeInviteCustodyState::Joined => summary.invites_joined += 1,
+                        RatchetTreeInviteCustodyState::RemovedOrReplaced => {
+                            summary.invites_removed += 1
                         }
-                        Some(leaf) => {
-                            let next_state = resolve_present_leaf_state(leaf, &record)?
-                                .unwrap_or(RatchetTreeInviteCustodyState::Expired);
-                            storage.update_ratchet_tree_invite_custody_state(
-                                &record.custody_id,
-                                next_state,
-                                now,
-                            )?;
-                            match next_state {
-                                RatchetTreeInviteCustodyState::Joined => {
-                                    summary.invites_joined += 1
-                                }
-                                RatchetTreeInviteCustodyState::RemovedOrReplaced => {
-                                    summary.invites_removed += 1;
-                                }
-                                RatchetTreeInviteCustodyState::Expired => {
-                                    summary.invites_expired += 1
-                                }
-                                _ => {}
-                            }
-                        }
+                        RatchetTreeInviteCustodyState::Expired => summary.invites_expired += 1,
+                        _ => {}
                     }
                 }
                 Ok(())
