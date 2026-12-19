@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(test)]
 use crate::SqliteAccountStorage;
 const GROUP: &str = "00112233445566778899aabbccddeeff";
 const LOCAL: &str = "aa";
@@ -52,26 +51,30 @@ fn ids(snapshot: &ConversationOpenSnapshot) -> Vec<&str> {
         .map(|m| m.message_id_hex.as_str())
         .collect()
 }
-#[test]
-fn opening_uses_first_unread_in_canonical_order_without_changing_read_state() {
+fn seeded() -> (SqliteAccountStorage, SqliteAppStorage) {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     seed(&store);
+    (store, app)
+}
+
+fn window(target: ConversationOpenTarget, limit: usize, before: usize) -> ConversationWindowQuery {
+    ConversationWindowQuery {
+        opening: ConversationOpenQuery { target, limit },
+        before_anchor: Some(before),
+    }
+}
+
+#[test]
+fn opening_uses_first_unread_in_canonical_order_without_changing_read_state() {
+    let (_, app) = seeded();
     add(&app, "old", 1, 900);
     add(&app, "unread", 2, 100);
     add(&app, "new", 3, 50);
     app.mark_timeline_message_read(LOCAL, GROUP, "old", &no_mentions)
         .unwrap();
     let before = app.chat_list_row(GROUP).unwrap().unwrap();
-    let opened = app
-        .conversation_open(
-            GROUP,
-            ConversationOpenQuery {
-                limit: 3,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let opened = open(&app, ConversationOpenTarget::Automatic, 3);
     assert_eq!(ids(&opened), ["old", "unread", "new"]);
     assert_eq!(
         opened.anchor,
@@ -84,9 +87,7 @@ fn opening_uses_first_unread_in_canonical_order_without_changing_read_state() {
 
 #[test]
 fn coherent_read_state_does_not_depend_on_wall_clock_order() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     add(&app, "read", 1, 1);
     add(&app, "unread", 2, 2);
     app.mark_timeline_message_read(LOCAL, GROUP, "read", &no_mentions)
@@ -144,15 +145,14 @@ fn remove(store: &SqliteAccountStorage, id: &str) {
 }
 #[test]
 fn page_budgets_fill_at_both_edges_and_report_exact_boundaries() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store);
+    let (_, app) = seeded();
     for n in 0..9 {
-        add(&store.app_storage(), &format!("m{n}"), 1, 100);
+        add(&app, &format!("m{n}"), 1, 100);
     }
     for limit in [1, 2, 3, 4, 8, 9, 50, 200] {
         for n in 0..9 {
             let snapshot = open(
-                &store.app_storage(),
+                &app,
                 ConversationOpenTarget::Message(format!("m{n}")),
                 limit,
             );
@@ -160,19 +160,11 @@ fn page_budgets_fill_at_both_edges_and_report_exact_boundaries() {
             let ConversationOpenAnchorOutcome::Message { index } = snapshot.anchor else {
                 panic!("message anchor required")
             };
-            assert_eq!(ids(&snapshot)[index], format!("m{n}"));
-            let first = ids(&snapshot)[0]
-                .strip_prefix('m')
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
-            let last = ids(&snapshot)
-                .last()
-                .unwrap()
-                .strip_prefix('m')
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
+            let page = ids(&snapshot);
+            assert_eq!(page[index], format!("m{n}"));
+            let number = |id: &str| id.strip_prefix('m').unwrap().parse::<usize>().unwrap();
+            let first = number(page[0]);
+            let last = number(page.last().unwrap());
             assert_eq!(last - first + 1, snapshot.page.messages.len());
             assert_eq!(snapshot.page.has_more_before, first > 0);
             assert_eq!(snapshot.page.has_more_after, last < 8);
@@ -185,9 +177,7 @@ fn page_budgets_fill_at_both_edges_and_report_exact_boundaries() {
 }
 #[test]
 fn manual_unread_does_not_invent_a_message_anchor_or_change_retained_history_eligibility() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     add(&app, "a", 1, 1);
     add(&app, "b", 2, 2);
     app.mark_timeline_message_read(LOCAL, GROUP, "b", &no_mentions)
@@ -217,9 +207,7 @@ fn manual_unread_does_not_invent_a_message_anchor_or_change_retained_history_eli
 }
 #[test]
 fn pending_invite_opens_at_latest_without_erasing_raw_unread() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     add(&app, "a", 1, 1);
     add(&app, "b", 2, 2);
     store
@@ -255,9 +243,7 @@ fn pending_invite_opens_at_latest_without_erasing_raw_unread() {
 }
 #[test]
 fn missing_anchor_recovers_next_then_previous_then_empty_and_explicit_missing_is_an_error() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     for (id, epoch) in [("a", 1), ("b", 2), ("c", 3)] {
         add(&app, id, epoch, 100 - epoch);
     }
@@ -296,9 +282,7 @@ fn missing_anchor_recovers_next_then_previous_then_empty_and_explicit_missing_is
 }
 #[test]
 fn retained_identity_follows_canonical_reordering_and_keeps_tombstones() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     add(&app, "a", 1, 900);
     let mut pending = event("pending", 2, 100);
     pending.source_epoch = None;
@@ -331,9 +315,7 @@ fn retained_identity_follows_canonical_reordering_and_keeps_tombstones() {
 }
 #[test]
 fn dirty_unread_refuses_read_only_until_source_owner_refreshes() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     app.record_app_event(&event("a", 1, 1)).unwrap();
     let changes = store.lock().unwrap().total_changes();
     assert!(matches!(
@@ -374,8 +356,7 @@ fn dirty_unread_refuses_read_only_until_source_owner_refreshes() {
 #[test]
 fn query_only_and_nested_transaction_preserve_ownership_and_rollback() {
     use cgka_traits::StorageProvider;
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store);
+    let (store, _) = seeded();
     add(&store.app_storage(), "a", 1, 1);
     store
         .lock()
@@ -419,9 +400,7 @@ fn query_only_and_nested_transaction_preserve_ownership_and_rollback() {
 }
 #[test]
 fn anchors_are_scoped_and_limits_and_storage_errors_are_explicit() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     add(&app, "a", 1, 1);
     for limit in [0, 201, usize::MAX] {
         assert!(matches!(
@@ -573,9 +552,7 @@ fn opening_read_state_and_history_share_one_wal_snapshot() {
 fn opening_query_work_is_bounded_for_deep_anchors_and_unrelated_groups() {
     use crate::base::query_work_test_support::measure;
     for count in [200, 20_000] {
-        let store = SqliteAccountStorage::in_memory().unwrap();
-        let app = store.app_storage();
-        seed(&store);
+        let (store, app) = seeded();
         {
             let conn = store.lock().unwrap();
             conn.execute_batch(&format!("CREATE TEMP TABLE numbers(x INTEGER PRIMARY KEY);
@@ -614,13 +591,7 @@ fn opening_query_work_is_bounded_for_deep_anchors_and_unrelated_groups() {
         let (captured, steps) = measure(&store, || {
             app.conversation_account_snapshot(
                 GROUP,
-                ConversationWindowQuery {
-                    opening: ConversationOpenQuery {
-                        target: ConversationOpenTarget::Anchor(saved.clone()),
-                        limit: 50,
-                    },
-                    before_anchor: Some(10),
-                },
+                window(ConversationOpenTarget::Anchor(saved.clone()), 50, 10),
             )
             .unwrap()
         });
@@ -647,21 +618,11 @@ fn opening_query_work_is_bounded_for_deep_anchors_and_unrelated_groups() {
 
 #[test]
 fn live_window_placement_pages_both_ways_without_moving_the_retained_anchor() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (_, app) = seeded();
     for i in 0..12 {
         add(&app, &format!("m{i:02}"), i, i);
     }
-    let opened = app
-        .conversation_open(
-            GROUP,
-            ConversationOpenQuery {
-                target: ConversationOpenTarget::Message("m05".into()),
-                limit: 3,
-            },
-        )
-        .unwrap();
+    let opened = open(&app, ConversationOpenTarget::Message("m05".into()), 3);
     let anchor = opened.anchors[1].clone();
     for (limit, before, first, last) in [
         (5, 3, "m02", "m06"),
@@ -671,13 +632,11 @@ fn live_window_placement_pages_both_ways_without_moving_the_retained_anchor() {
         let read = app
             .conversation_window(
                 GROUP,
-                ConversationWindowQuery {
-                    opening: ConversationOpenQuery {
-                        target: ConversationOpenTarget::Anchor(anchor.clone()),
-                        limit,
-                    },
-                    before_anchor: Some(before),
-                },
+                window(
+                    ConversationOpenTarget::Anchor(anchor.clone()),
+                    limit,
+                    before,
+                ),
             )
             .unwrap();
         assert_eq!(read.page.messages.len(), limit);
@@ -701,29 +660,13 @@ fn live_window_placement_pages_both_ways_without_moving_the_retained_anchor() {
 
 #[test]
 fn live_window_placement_fills_edges_and_recovers_deleted_anchor() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     for i in 0..8 {
         add(&app, &format!("m{i}"), i, i);
     }
-    let opened = app
-        .conversation_open(
-            GROUP,
-            ConversationOpenQuery {
-                target: ConversationOpenTarget::Message("m1".into()),
-                limit: 3,
-            },
-        )
-        .unwrap();
+    let opened = open(&app, ConversationOpenTarget::Message("m1".into()), 3);
     let anchor = opened.anchors[1].clone();
-    let query = ConversationWindowQuery {
-        opening: ConversationOpenQuery {
-            target: ConversationOpenTarget::Anchor(anchor),
-            limit: 5,
-        },
-        before_anchor: Some(4),
-    };
+    let query = window(ConversationOpenTarget::Anchor(anchor), 5, 4);
     let read = app.conversation_window(GROUP, query.clone()).unwrap();
     assert_eq!(ids(&read), ["m0", "m1", "m2", "m3", "m4"]);
     assert_eq!(
@@ -755,9 +698,7 @@ fn live_window_placement_fills_edges_and_recovers_deleted_anchor() {
 
 #[test]
 fn account_capture_keeps_prepared_rows_controls_and_draft_descriptors_together() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     let message_id = "ab".repeat(32);
     add(&app, &message_id, 1, 1);
     app.save_message_draft(GROUP, "unsent", Some(message_id.as_str()), &[])
@@ -806,8 +747,7 @@ fn account_capture_keeps_prepared_rows_controls_and_draft_descriptors_together()
 #[test]
 fn account_capture_joins_a_caller_transaction_without_committing_it() {
     use cgka_traits::StorageProvider;
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store);
+    let (store, _) = seeded();
     let original = store.app_storage().selected_message_draft(GROUP).unwrap();
     let result: Result<(), StorageError> = store.with_transaction(|store| {
         store
@@ -830,8 +770,7 @@ fn account_capture_joins_a_caller_transaction_without_committing_it() {
 
 #[test]
 fn account_capture_rejects_unprepared_state_without_writing() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    seed(&store);
+    let (store, _) = seeded();
     store
         .lock()
         .unwrap()
@@ -919,9 +858,7 @@ fn account_capture_keeps_all_fields_on_one_snapshot_while_another_connection_com
 
 #[test]
 fn account_capture_and_selected_input_work_on_a_query_only_connection() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     add(&app, "a", 1, 1);
     store
         .lock()
@@ -950,9 +887,7 @@ fn account_capture_tracks_only_its_groups_durable_leave_request() {
         GroupId,
         storage::{LeaveRequest, LeaveRequestStorage},
     };
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     let group = GroupId::new(hex::decode(GROUP).unwrap());
     let other = GroupId::new(vec![0x99; 16]);
     for id in [&group, &other] {
@@ -986,9 +921,7 @@ fn account_capture_tracks_only_its_groups_durable_leave_request() {
 
 #[test]
 fn latest_targets_keep_the_tail_regardless_of_requested_anchor_placement() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (_, app) = seeded();
     for i in 1..=6 {
         add(&app, &format!("m{i}"), 1, i);
     }
@@ -1001,13 +934,7 @@ fn latest_targets_keep_the_tail_regardless_of_requested_anchor_placement() {
                 .unwrap();
         }
         let snapshot = app
-            .conversation_window(
-                GROUP,
-                ConversationWindowQuery {
-                    opening: ConversationOpenQuery { target, limit: 3 },
-                    before_anchor: Some(0),
-                },
-            )
+            .conversation_window(GROUP, window(target, 3, 0))
             .unwrap();
         assert_eq!(ids(&snapshot), ["m4", "m5", "m6"]);
         assert_eq!(
@@ -1021,9 +948,7 @@ fn latest_targets_keep_the_tail_regardless_of_requested_anchor_placement() {
 
 #[test]
 fn user_blocks_recompute_counts_clear_preview_and_restore_retained_messages() {
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    seed(&store);
+    let (store, app) = seeded();
     add(&app, "old", 1, 1);
     app.mark_timeline_message_read(LOCAL, GROUP, "old", &no_mentions)
         .unwrap();
@@ -1076,17 +1001,13 @@ fn user_blocks_recompute_counts_clear_preview_and_restore_retained_messages() {
     assert!(app.chat_list_row(GROUP).unwrap().is_some());
 }
 
-#[test]
-fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
+fn stitched_storage(g1: &str, g2: &str, epoch: u64) -> SqliteAccountStorage {
     use cgka_traits::group::GroupReInitLineageEdge;
     use cgka_traits::storage::GroupStorage;
     use cgka_traits::transport::Timestamp;
     use cgka_traits::types::{EpochId, GroupId};
 
     let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
-    let g1 = GROUP;
-    let g2 = "112233445566778899aabbccddeeff00";
     for g in [g1, g2] {
         store
             .lock()
@@ -1102,12 +1023,21 @@ fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
         .record_group_reinit_lineage(&GroupReInitLineageEdge {
             predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
             successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
-            old_group_epoch: EpochId(2),
+            old_group_epoch: EpochId(epoch),
             new_ciphersuite: 0x0021,
             authenticated_at: Timestamp(150),
         })
         .unwrap();
     store.stitch_all_pending_reinit_continuity(200).unwrap();
+    store
+}
+
+#[test]
+fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
+    let g1 = GROUP;
+    let g2 = "112233445566778899aabbccddeeff00";
+    let store = stitched_storage(g1, g2, 2);
+    let app = store.app_storage();
 
     for (g, id, at) in [
         (g1, "m1", 10),
@@ -1126,16 +1056,7 @@ fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
     app.refresh_chat_list_row(LOCAL, g2, &no_mentions).unwrap();
 
     let snapshot = app
-        .conversation_window(
-            g2,
-            ConversationWindowQuery {
-                opening: ConversationOpenQuery {
-                    target: ConversationOpenTarget::Automatic,
-                    limit: 2,
-                },
-                before_anchor: Some(0),
-            },
-        )
+        .conversation_window(g2, window(ConversationOpenTarget::Automatic, 2, 0))
         .unwrap();
     assert_eq!(ids(&snapshot), ["m3", "m4"]);
     assert_eq!(
@@ -1148,52 +1069,17 @@ fn reinit_stitched_conversation_window_anchors_and_read_state_across_hops() {
 
     // Querying via predecessor hex resolves transparently to head g2.
     let via_legacy = app
-        .conversation_window(
-            g1,
-            ConversationWindowQuery {
-                opening: ConversationOpenQuery {
-                    target: ConversationOpenTarget::Automatic,
-                    limit: 2,
-                },
-                before_anchor: Some(0),
-            },
-        )
+        .conversation_window(g1, window(ConversationOpenTarget::Automatic, 2, 0))
         .unwrap();
     assert_eq!(ids(&via_legacy), ["m3", "m4"]);
 }
 
 #[test]
 fn reinit_anchor_recovers_after_retroactive_predecessor_prepend_across_epoch_reset() {
-    use cgka_traits::group::GroupReInitLineageEdge;
-    use cgka_traits::storage::GroupStorage;
-    use cgka_traits::transport::Timestamp;
-    use cgka_traits::types::{EpochId, GroupId};
-
-    let store = SqliteAccountStorage::in_memory().unwrap();
-    let app = store.app_storage();
     let g1 = GROUP;
     let g2 = "fedcba9876543210fedcba9876543210";
-    for g in [g1, g2] {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO account_groups(group_id_hex, endpoint, self_membership, updated_at)
-                 VALUES (?1, '', 'member', 100)",
-                [g],
-            )
-            .unwrap();
-    }
-    store
-        .record_group_reinit_lineage(&GroupReInitLineageEdge {
-            predecessor_group_id: GroupId::new(hex::decode(g1).unwrap()),
-            successor_group_id: GroupId::new(hex::decode(g2).unwrap()),
-            old_group_epoch: EpochId(5),
-            new_ciphersuite: 0x0021,
-            authenticated_at: Timestamp(150),
-        })
-        .unwrap();
-    store.stitch_all_pending_reinit_continuity(200).unwrap();
+    let store = stitched_storage(g1, g2, 5);
+    let app = store.app_storage();
 
     // Seed m1 on G1 (epoch 5) and m2 on G2 (epoch 0 after reset).
     app.record_app_event(&StoredAppEvent {
@@ -1214,13 +1100,7 @@ fn reinit_anchor_recovers_after_retroactive_predecessor_prepend_across_epoch_res
     let initial = app
         .conversation_window(
             g2,
-            ConversationWindowQuery {
-                opening: ConversationOpenQuery {
-                    target: ConversationOpenTarget::Message("m2".to_owned()),
-                    limit: 1,
-                },
-                before_anchor: Some(0),
-            },
+            window(ConversationOpenTarget::Message("m2".to_owned()), 1, 0),
         )
         .unwrap();
     assert_eq!(ids(&initial), ["m2"]);
@@ -1238,13 +1118,7 @@ fn reinit_anchor_recovers_after_retroactive_predecessor_prepend_across_epoch_res
     let recovered = app
         .conversation_window(
             g2,
-            ConversationWindowQuery {
-                opening: ConversationOpenQuery {
-                    target: ConversationOpenTarget::Message("m2".to_owned()),
-                    limit: 2,
-                },
-                before_anchor: Some(1),
-            },
+            window(ConversationOpenTarget::Message("m2".to_owned()), 2, 1),
         )
         .unwrap();
     assert_eq!(ids(&recovered), ["m_late", "m2"]);

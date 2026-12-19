@@ -642,6 +642,30 @@ mod tests {
             .unwrap()
     }
 
+    fn sign_in(store: &SqliteAppStorage, slot: &str) -> SignInRecord {
+        store.sign_in(slot).unwrap().unwrap()
+    }
+
+    fn answer(
+        store: &SqliteAppStorage,
+        slot: &str,
+        from: &[SignInAnswer],
+        to: SignInAnswer,
+        at: u64,
+    ) -> bool {
+        store.answer_sign_in(slot, from, to, at).unwrap()
+    }
+
+    fn assert_first_slots(store: &SqliteAppStorage) {
+        let rows = store.sign_ins().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.slot_id_hex.as_str(), row.before_this_device))
+                .collect::<Vec<_>>(),
+            [("aa", true), ("bb", false)]
+        );
+    }
+
     #[test]
     fn the_first_check_takes_the_baseline() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
@@ -650,18 +674,12 @@ mod tests {
         assert!(!check(&store, &[], true, 100));
         assert_eq!(store.sign_in_baseline().unwrap(), Some(100));
         assert!(check(&store, &[observed("aa", 90, "e1")], true, 200));
-        assert!(!store.sign_in("aa").unwrap().unwrap().before_this_device);
+        assert!(!sign_in(&store, "aa").before_this_device);
 
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         assert!(check(&store, &[observed("aa", 90, "e1")], false, 100));
         assert!(check(&store, &[observed("bb", 150, "e2")], true, 200));
-        let rows = store.sign_ins().unwrap();
-        assert_eq!(
-            rows.iter()
-                .map(|row| (row.slot_id_hex.as_str(), row.before_this_device))
-                .collect::<Vec<_>>(),
-            [("aa", true), ("bb", false)]
-        );
+        assert_first_slots(&store);
         assert_eq!(store.sign_in_baseline().unwrap(), Some(100));
     }
 
@@ -691,13 +709,7 @@ mod tests {
             true,
             200
         ));
-        let rows = store.sign_ins().unwrap();
-        assert_eq!(
-            rows.iter()
-                .map(|row| (row.slot_id_hex.as_str(), row.before_this_device))
-                .collect::<Vec<_>>(),
-            [("aa", true), ("bb", false)]
-        );
+        assert_first_slots(&store);
     }
 
     #[test]
@@ -705,18 +717,18 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         // A publication dated after the check appeared when the check saw it.
         assert!(check(&store, &[observed("aa", 500, "e5")], true, 100));
-        let row = store.sign_in("aa").unwrap().unwrap();
+        let row = sign_in(&store, "aa");
         assert_eq!((row.appeared_at, row.last_published_at), (100, 500));
 
         // An older publication moves the appearance back, not the KeyPackage.
         assert!(check(&store, &[observed("aa", 50, "e0")], true, 200));
-        let row = store.sign_in("aa").unwrap().unwrap();
+        let row = sign_in(&store, "aa");
         assert_eq!((row.appeared_at, row.last_published_at), (50, 500));
         assert_eq!(row.key_package_event_id_hex, "e5");
 
         // A newer one replaces the KeyPackage and the client.
         assert!(check(&store, &[observed("aa", 600, "e6")], true, 300));
-        let row = store.sign_in("aa").unwrap().unwrap();
+        let row = sign_in(&store, "aa");
         assert_eq!(
             (
                 row.appeared_at,
@@ -730,14 +742,7 @@ mod tests {
         assert!(!check(&store, &[observed("aa", 600, "e6")], true, 400));
         // As recent, with the lower event id, is the one NIP-01 keeps.
         assert!(check(&store, &[observed("aa", 600, "e0")], true, 400));
-        assert_eq!(
-            store
-                .sign_in("aa")
-                .unwrap()
-                .unwrap()
-                .key_package_event_id_hex,
-            "e0"
-        );
+        assert_eq!(sign_in(&store, "aa").key_package_event_id_hex, "e0");
         assert!(!check(&store, &[observed("aa", 600, "e9")], true, 400));
     }
 
@@ -746,27 +751,9 @@ mod tests {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         check(&store, &[observed("aa", 10, "e1")], true, 100);
         assert!(!check(&store, &[], false, 200));
-        assert!(store.sign_in("aa").unwrap().unwrap().signed_in);
+        assert!(sign_in(&store, "aa").signed_in);
         // A slot the check recognized is still present.
         let present = BTreeSet::from(["aa".to_owned()]);
-        assert!(
-            !store
-                .record_sign_in_check(&SignInCheck {
-                    unrecognized: &[],
-                    present_slots: &present,
-                    returned_slots: &present,
-                    complete: true,
-                    now: 300,
-                })
-                .unwrap()
-        );
-        assert!(check(&store, &[], true, 400));
-        assert!(!store.sign_in("aa").unwrap().unwrap().signed_in);
-        assert!(check(&store, &[observed("aa", 10, "e1")], true, 500));
-        assert!(store.sign_in("aa").unwrap().unwrap().signed_in);
-        // A slot that returns recognized (another device linked it) is signed
-        // in again, but only by a complete read.
-        assert!(check(&store, &[], true, 600));
         let recognized = |complete, now| {
             store
                 .record_sign_in_check(&SignInCheck {
@@ -778,26 +765,26 @@ mod tests {
                 })
                 .unwrap()
         };
+        assert!(!recognized(true, 300));
+        assert!(check(&store, &[], true, 400));
+        assert!(!sign_in(&store, "aa").signed_in);
+        assert!(check(&store, &[observed("aa", 10, "e1")], true, 500));
+        assert!(sign_in(&store, "aa").signed_in);
+        // A slot that returns recognized (another device linked it) is signed
+        // in again, but only by a complete read.
+        assert!(check(&store, &[], true, 600));
         assert!(!recognized(false, 700));
-        assert!(!store.sign_in("aa").unwrap().unwrap().signed_in);
+        assert!(!sign_in(&store, "aa").signed_in);
         assert!(recognized(true, 800));
-        assert!(store.sign_in("aa").unwrap().unwrap().signed_in);
+        assert!(sign_in(&store, "aa").signed_in);
     }
 
     #[test]
     fn answers_move_only_from_the_expected_states() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
         check(&store, &[observed("aa", 10, "e1")], true, 100);
-        assert!(
-            store
-                .answer_sign_in("aa", &[Unanswered], NotNow, 200)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .answer_sign_in("aa", &[Unanswered], NotNow, 300)
-                .unwrap()
-        );
+        assert!(answer(&store, "aa", &[Unanswered], NotNow, 200));
+        assert!(!answer(&store, "aa", &[Unanswered], NotNow, 300));
         assert!(
             store
                 .answer_sign_in("aa", &[Unanswered], Unanswered, 300)
@@ -805,34 +792,22 @@ mod tests {
         );
 
         // A rejection holds, even after the slot publishes another.
-        assert!(
-            store
-                .answer_sign_in("aa", &[Unanswered, NotNow], Rejected, 300)
-                .unwrap()
-        );
+        assert!(answer(&store, "aa", &[Unanswered, NotNow], Rejected, 300));
         check(&store, &[observed("aa", 20, "e2")], true, 400);
-        let row = store.sign_in("aa").unwrap().unwrap();
+        let row = sign_in(&store, "aa");
         assert_eq!(row.answer, Rejected);
         assert_eq!(row.answered_at, Some(300));
         assert_eq!(row.key_package_ref_hex, "ref e2");
         assert!(row.roster_pending);
         assert!(store.settle_sign_in_rejection("aa").unwrap());
         assert!(!store.settle_sign_in_rejection("aa").unwrap());
-        assert!(!store.sign_in("aa").unwrap().unwrap().roster_pending);
+        assert!(!sign_in(&store, "aa").roster_pending);
         // Convergence dropped a roster update: every rejection is checked again.
         assert_eq!(store.rearm_sign_in_rejections().unwrap(), 1);
-        assert!(store.sign_in("aa").unwrap().unwrap().roster_pending);
+        assert!(sign_in(&store, "aa").roster_pending);
         assert_eq!(store.rearm_sign_in_rejections().unwrap(), 0);
-        assert!(
-            !store
-                .answer_sign_in("aa", &[Unanswered, NotNow], Dismissed, 500)
-                .unwrap()
-        );
-        assert!(
-            !store
-                .answer_sign_in("bb", &[Unanswered], Dismissed, 500)
-                .unwrap()
-        );
+        assert!(!answer(&store, "aa", &[Unanswered, NotNow], Dismissed, 500));
+        assert!(!answer(&store, "bb", &[Unanswered], Dismissed, 500));
     }
 
     /// A removed device's sign-in goes, and its publications through the
@@ -852,11 +827,7 @@ mod tests {
             true,
             100,
         );
-        assert!(
-            store
-                .answer_sign_in("bb", &[Unanswered], Rejected, 100)
-                .unwrap()
-        );
+        assert!(answer(&store, "bb", &[Unanswered], Rejected, 100));
         assert!(!store.record_sign_in_removals(&[]).unwrap());
         // `cc` was removed at 40 and published again at 70, which this
         // device saw before the removal reached it.
@@ -868,14 +839,14 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(store.sign_in("aa").unwrap(), None);
-        assert_eq!(store.sign_in("bb").unwrap().unwrap().answer, Rejected);
-        assert_eq!(store.sign_in("cc").unwrap().unwrap().answer, Unanswered);
+        assert_eq!(sign_in(&store, "bb").answer, Rejected);
+        assert_eq!(sign_in(&store, "cc").answer, Unanswered);
 
         // The removed device's publication through the removal stays out.
         assert!(!check(&store, &[observed("aa", 40, "e1")], false, 200));
         assert_eq!(store.sign_in("aa").unwrap(), None);
         assert!(check(&store, &[observed("aa", 60, "e3")], false, 300));
-        let row = store.sign_in("aa").unwrap().unwrap();
+        let row = sign_in(&store, "aa");
         assert_eq!((row.answer, row.appeared_at), (Unanswered, 60));
         // A roster that restores the record leaves the later sign-in.
         assert!(!store.record_sign_in_removals(&[("aa".into(), 40)]).unwrap());
@@ -903,7 +874,7 @@ mod tests {
         );
         assert_eq!(store.start_fresh(150).unwrap(), Some(true));
         assert!(store.started_fresh().unwrap());
-        let row = store.sign_in("aa").unwrap().unwrap();
+        let row = sign_in(&store, "aa");
         assert_eq!((row.answer, row.answered_at), (NotNow, Some(150)));
         assert!(!row.roster_pending);
         // Again changes nothing, and keeps the first time.
@@ -917,10 +888,10 @@ mod tests {
             true,
             200
         ));
-        let bb = store.sign_in("bb").unwrap().unwrap();
+        let bb = sign_in(&store, "bb");
         assert!(bb.before_this_device);
         assert_eq!((bb.answer, bb.answered_at), (NotNow, Some(200)));
-        let cc = store.sign_in("cc").unwrap().unwrap();
+        let cc = sign_in(&store, "cc");
         assert!(!cc.before_this_device);
         assert_eq!((cc.answer, cc.answered_at), (Unanswered, None));
     }
@@ -934,7 +905,7 @@ mod tests {
             pq_key_hash: key.map(|byte| [byte; 32]),
             ..observed("aa", published_at, event)
         };
-        let pq_key = |store: &SqliteAppStorage| store.sign_in("aa").unwrap().unwrap().pq_key;
+        let pq_key = |store: &SqliteAppStorage| sign_in(store, "aa").pq_key;
 
         check(&store, &[with_key(100, "e1", Some(1))], true, 100);
         assert_eq!(pq_key(&store), SignInPqKey::Key([1; 32]));
@@ -968,7 +939,7 @@ mod tests {
             pq_key_hash: None,
         };
         assert!(check(&store, &[item], true, 100));
-        let stored = store.sign_in("aa").unwrap().unwrap();
+        let stored = sign_in(&store, "aa");
         assert_eq!(stored.key_package_ref_hex, sha384_ref_hex);
         assert_eq!(stored.ciphersuite, 0x0020);
     }
@@ -976,30 +947,19 @@ mod tests {
     #[test]
     fn dismiss_paired_secondary_sign_ins_matches_secondary_ciphersuite_only() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
-        let mut primary = observed("aa", 10, "e1");
-        primary.ciphersuite = cgka_traits::DEFAULT_CIPHERSUITE_ID;
-        let mut sec_unanswered = observed("bb", 10, "e2");
-        sec_unanswered.ciphersuite = 0x0020;
-        let mut sec_not_now = observed("cc", 10, "e3");
-        sec_not_now.ciphersuite = 0x0020;
-        let mut sec_rejected = observed("dd", 10, "e4");
-        sec_rejected.ciphersuite = 0x0020;
-        assert!(check(
-            &store,
-            &[primary, sec_unanswered, sec_not_now, sec_rejected],
-            true,
-            100,
-        ));
-        assert!(
-            store
-                .answer_sign_in("cc", &[Unanswered], NotNow, 110)
-                .unwrap()
-        );
-        assert!(
-            store
-                .answer_sign_in("dd", &[Unanswered], Rejected, 110)
-                .unwrap()
-        );
+        let secondary = |slot, event| ObservedSignIn {
+            ciphersuite: 0x0020,
+            ..observed(slot, 10, event)
+        };
+        let slots = [
+            observed("aa", 10, "e1"),
+            secondary("bb", "e2"),
+            secondary("cc", "e3"),
+            secondary("dd", "e4"),
+        ];
+        assert!(check(&store, &slots, true, 100));
+        assert!(answer(&store, "cc", &[Unanswered], NotNow, 110));
+        assert!(answer(&store, "dd", &[Unanswered], Rejected, 110));
 
         assert!(!store.dismiss_paired_secondary_sign_ins(&[]).unwrap());
         // Decoded `0x0001` rows never dismiss, even if paired under `0x0020` or `0x0001`.
