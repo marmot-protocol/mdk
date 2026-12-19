@@ -10,24 +10,30 @@ use storage_sqlite::{
 
 /// Determine the eligible peer without selecting text, avatars, or cache keys.
 pub(crate) fn presentation_peer(input: &ChatPresentationInput, local_id: &str) -> Option<String> {
-    let local_id = canonical_identity(local_id);
-    let members: Option<Vec<_>> = input
-        .members
-        .iter()
-        .map(|s| canonical_identity(s))
-        .collect();
-    match (&local_id, &members) {
-        (Some(local), Some(members))
-            if input.member_count == Some(2)
-                && input.self_membership == storage_sqlite::SelfMembership::Member
-                && members.len() == 2
-                && members[0] != members[1]
-                && members.contains(local) =>
-        {
-            members.iter().find(|id| *id != local).cloned()
-        }
-        _ => None,
+    peer_and_roster(input, local_id).0
+}
+
+fn peer_and_roster(input: &ChatPresentationInput, local: &str) -> (Option<String>, bool) {
+    if input.member_count != Some(2) {
+        return (None, input.member_count.is_some());
     }
+    let [a, b] = input.members.as_slice() else {
+        return (None, false);
+    };
+    let (a, b) = (a.trim(), b.trim());
+    if !valid_hex(a, 32) || !valid_hex(b, 32) || a.eq_ignore_ascii_case(b) {
+        return (None, false);
+    }
+    let peer = if input.self_membership != storage_sqlite::SelfMembership::Member {
+        None
+    } else if a.eq_ignore_ascii_case(local.trim()) {
+        Some(b.to_ascii_lowercase())
+    } else if b.eq_ignore_ascii_case(local.trim()) {
+        Some(a.to_ascii_lowercase())
+    } else {
+        None
+    };
+    (peer, true)
 }
 
 /// Resolve already-cached evidence. Profile subjects must match the current peer.
@@ -38,25 +44,13 @@ pub(crate) fn select_chat_presentation(
     local_id: &str,
     profile: Option<(&str, &UserProfileMetadata)>,
 ) -> ConversationPresentation {
+    let (peer, known_roster) = peer_and_roster(input, local_id);
     let local_id = canonical_identity(local_id);
-    let members: Option<Vec<_>> = input
-        .members
-        .iter()
-        .map(|s| canonical_identity(s))
-        .collect();
-    let peer = presentation_peer(input, local_id.as_deref().unwrap_or(""));
-    let profile = profile
-        .filter(|(id, _)| {
-            canonical_identity(id)
-                .as_ref()
-                .is_some_and(|id| Some(id) == peer.as_ref())
-        })
-        .map(|(_, profile)| profile);
-    let known_roster = input.member_count.is_some()
-        && (input.member_count != Some(2)
-            || members
-                .as_ref()
-                .is_some_and(|members| members.len() == 2 && members[0] != members[1]));
+    let profile = profile.and_then(|(id, profile)| {
+        id.trim()
+            .eq_ignore_ascii_case(peer.as_deref()?)
+            .then_some(profile)
+    });
     let group_name = safe_name(&input.group_name);
     let fallback_source = if peer.is_some() {
         PresentationSource::PeerFallback
@@ -166,13 +160,12 @@ pub(crate) fn select_chat_presentation(
             fallback_source,
         )
     };
-    let resolution = if matches!(
-        title_source,
-        PresentationSource::Group | PresentationSource::PeerProfile
-    ) || matches!(
-        avatar_source,
-        PresentationSource::Group | PresentationSource::PeerProfile
-    ) {
+    let resolution = if [title_source, avatar_source].into_iter().any(|source| {
+        matches!(
+            source,
+            PresentationSource::Group | PresentationSource::PeerProfile
+        )
+    }) {
         PresentationResolution::Cached
     } else {
         PresentationResolution::Fallback
