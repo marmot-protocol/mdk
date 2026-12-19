@@ -21,6 +21,33 @@ use transport_nostr::{DirectoryFetchRequest, DirectoryRelayEventRecord, Director
 const DEFAULT_RELAY: &str = "wss://default.example";
 const DISCOVERY_RELAY: &str = "wss://index.example";
 
+fn begin(
+    runtime: &MarmotAppRuntime,
+    session: Nip46Session,
+) -> impl Future<Output = Result<OnboardingSnapshot, AppError>> {
+    crate::client::boxed(|| runtime.begin_nip46_onboarding(session, onboarding_options()))
+}
+
+#[track_caller]
+fn assert_unknown(home: &AccountHome, id: &str) {
+    assert!(matches!(
+        home.account(id),
+        Err(AccountHomeError::UnknownAccount(_))
+    ));
+}
+
+#[track_caller]
+fn assert_cancelled(home: &AccountHome, runtime: &MarmotAppRuntime, id: &str) {
+    assert!(home.account(id).unwrap().signed_out);
+    assert!(
+        runtime
+            .account_setup()
+            .onboarding_snapshot(id)
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn step_state(snapshot: &OnboardingSnapshot, step: OnboardingStep) -> &OnboardingStepState {
     snapshot
         .steps
@@ -460,10 +487,7 @@ async fn nip46_onboarding_full_flow_to_ready() {
     let runtime = app.runtime();
 
     let session = peer.ready_session(&app).await;
-    let begun = runtime
-        .begin_nip46_onboarding(session, onboarding_options())
-        .await
-        .unwrap();
+    let begun = begin(&runtime, session).await.unwrap();
     assert_eq!(begun.account_id_hex, id);
     assert!(!begun.ready);
     assert!(relay.published.lock().is_empty());
@@ -604,10 +628,7 @@ async fn nip46_onboarding_restart_mid_flow_restores_session_and_completes() {
         let app = open_onboarding_app(dir.path(), home.clone(), relay.clone());
         let runtime = app.runtime();
         let session = peer.ready_session(&app).await;
-        runtime
-            .begin_nip46_onboarding(session, onboarding_options())
-            .await
-            .unwrap();
+        begin(&runtime, session).await.unwrap();
         let setup = runtime.account_setup();
         setup.run_onboarding(&id).await.unwrap();
         setup
@@ -737,10 +758,7 @@ async fn nip46_onboarding_cancel_and_recover_teardown_session_and_allow_reentry(
 
     // 1. Begin -> cancel_onboarding tears down NIP-46 session & credentials.
     let session_1 = peer.ready_session(&app).await;
-    runtime
-        .begin_nip46_onboarding(session_1.clone(), onboarding_options())
-        .await
-        .unwrap();
+    begin(&runtime, session_1.clone()).await.unwrap();
     assert!(runtime.nip46_resume(&id).await.is_ok());
 
     runtime
@@ -760,10 +778,7 @@ async fn nip46_onboarding_cancel_and_recover_teardown_session_and_allow_reentry(
     // 2. Re-entering with a fresh session works without Busy and clears signed_out.
     let session_2 = peer.ready_session(&app).await;
     let client_key_2 = session_2.client_public_key().unwrap();
-    let restarted = runtime
-        .begin_nip46_onboarding(session_2, onboarding_options())
-        .await
-        .unwrap();
+    let restarted = begin(&runtime, session_2).await.unwrap();
     assert!(!restarted.ready);
     assert!(!home.account(&id).unwrap().signed_out);
     assert_eq!(
@@ -831,10 +846,7 @@ async fn nip46_onboarding_cancel_and_recover_teardown_session_and_allow_reentry(
     ));
 
     let session_3 = peer.ready_session(&app).await;
-    let recovered_begin = runtime
-        .begin_nip46_onboarding(session_3, onboarding_options())
-        .await
-        .unwrap();
+    let recovered_begin = begin(&runtime, session_3).await.unwrap();
     assert_eq!(
         recovered_begin.recovery_epoch.as_deref(),
         Some(epoch.as_str())
@@ -872,9 +884,7 @@ async fn nip46_onboarding_preserves_a_racing_public_login() {
         .unwrap() = Some(Box::new(move || {
         writer.add_public_account(&public_key).unwrap();
     }));
-    let result = runtime
-        .begin_nip46_onboarding(ready, onboarding_options())
-        .await;
+    let result = begin(&runtime, ready).await;
     let tracked = home.account(&id).expect("public login owns this account");
     assert!(!tracked.external_signing && !tracked.local_signing);
     assert!(home.account_setup_state(&id).unwrap().is_none());
@@ -905,31 +915,21 @@ async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_fa
     // 1. Fresh unpaired session is rejected without creating an account.
     let unpaired = peer.session(&app);
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(unpaired.clone(), onboarding_options())
-            .await,
+        begin(&runtime, unpaired.clone()).await,
         Err(AppError::Nip46(crate::Nip46Error::Unavailable))
     ));
     unpaired.cancel();
-    assert!(matches!(
-        home.account(&id),
-        Err(AccountHomeError::UnknownAccount(_))
-    ));
+    assert_unknown(&home, &id);
 
     // 2. Disconnected session is rejected without creating an account.
     let disconnected = peer.ready_session(&app).await;
     disconnected.disconnect();
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(disconnected.clone(), onboarding_options())
-            .await,
+        begin(&runtime, disconnected.clone()).await,
         Err(AppError::Nip46(crate::Nip46Error::Unavailable))
     ));
     disconnected.cancel();
-    assert!(matches!(
-        home.account(&id),
-        Err(AccountHomeError::UnknownAccount(_))
-    ));
+    assert_unknown(&home, &id);
 
     // 3. Session from a different app instance is rejected with Mismatch.
     let other_dir = tempfile::tempdir().unwrap();
@@ -940,17 +940,12 @@ async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_fa
     );
     let foreign_session = peer.ready_session(&other_app).await;
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(foreign_session.clone(), onboarding_options())
-            .await,
+        begin(&runtime, foreign_session.clone()).await,
         Err(AppError::Nip46(crate::Nip46Error::Mismatch))
     ));
     foreign_session.cancel();
     other_app.close_storage().unwrap();
-    assert!(matches!(
-        home.account(&id),
-        Err(AccountHomeError::UnknownAccount(_))
-    ));
+    assert_unknown(&home, &id);
 
     // 4. Invalid OnboardingOptions (empty defaults) is rejected before creating an account.
     let ready_session = peer.ready_session(&app).await;
@@ -960,23 +955,15 @@ async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_fa
             .await,
         Err(AppError::OnboardingActionUnavailable)
     ));
-    assert!(matches!(
-        home.account(&id),
-        Err(AccountHomeError::UnknownAccount(_))
-    ));
+    assert_unknown(&home, &id);
 
     // 5. Rollback on new-account binding storage failure leaves no account or signer.
     store.fail_nip46_writes.store(true, Ordering::SeqCst);
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(ready_session.clone(), onboarding_options())
-            .await,
+        begin(&runtime, ready_session.clone()).await,
         Err(AppError::Nip46(crate::Nip46Error::Storage))
     ));
-    assert!(matches!(
-        home.account(&id),
-        Err(AccountHomeError::UnknownAccount(_))
-    ));
+    assert_unknown(&home, &id);
     assert!(!app.has_external_signer(&id));
     assert!(
         !store
@@ -987,49 +974,27 @@ async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_fa
 
     // 6. Rollback on existing signed-out external account binding failure restores signed_out
     //    and deletes the uncommitted onboarding checkpoint.
-    runtime
-        .begin_nip46_onboarding(ready_session, onboarding_options())
-        .await
-        .unwrap();
+    begin(&runtime, ready_session).await.unwrap();
     runtime
         .account_setup()
         .cancel_onboarding(&id)
         .await
         .unwrap();
-    assert!(home.account(&id).unwrap().signed_out);
-    assert!(
-        runtime
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .is_none()
-    );
+    assert_cancelled(&home, &runtime, &id);
 
     let retry_session = peer.ready_session(&app).await;
     store.fail_nip46_writes.store(true, Ordering::SeqCst);
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(retry_session.clone(), onboarding_options())
-            .await,
+        begin(&runtime, retry_session.clone()).await,
         Err(AppError::Nip46(crate::Nip46Error::Storage))
     ));
-    assert!(home.account(&id).unwrap().signed_out);
-    assert!(
-        runtime
-            .account_setup()
-            .onboarding_snapshot(&id)
-            .unwrap()
-            .is_none()
-    );
+    assert_cancelled(&home, &runtime, &id);
     assert!(!app.has_external_signer(&id));
     assert!(home.load_nip46_session(&id).unwrap().is_none());
 
     // After storage recovers, re-entering succeeds cleanly.
     store.fail_nip46_writes.store(false, Ordering::SeqCst);
-    runtime
-        .begin_nip46_onboarding(retry_session, onboarding_options())
-        .await
-        .unwrap();
+    begin(&runtime, retry_session).await.unwrap();
     assert!(!home.account(&id).unwrap().signed_out);
     runtime
         .account_setup()
@@ -1041,9 +1006,7 @@ async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_fa
     home.mark_account_unlinked(&id).unwrap();
     let unlinked_session = peer.ready_session(&app).await;
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(unlinked_session.clone(), onboarding_options())
-            .await,
+        begin(&runtime, unlinked_session.clone()).await,
         Err(AppError::AccountHome(AccountHomeError::AccountUnlinked(_)))
     ));
     unlinked_session.cancel();
@@ -1059,9 +1022,7 @@ async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_fa
     let local_before = home.account(&local_id).unwrap();
     let local_session = local_peer.ready_session(&app).await;
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(local_session.clone(), onboarding_options())
-            .await,
+        begin(&runtime, local_session.clone()).await,
         Err(AppError::OnboardingActionUnavailable)
     ));
     assert_eq!(home.account(&local_id).unwrap(), local_before);
@@ -1070,9 +1031,7 @@ async fn nip46_onboarding_rejects_invalid_sessions_accounts_and_rolls_back_on_fa
     // Even when signed out, a local_signing account must never be overwritten or gated by NIP-46.
     home.set_account_signed_out(&local_id, true).unwrap();
     assert!(matches!(
-        runtime
-            .begin_nip46_onboarding(local_session.clone(), onboarding_options())
-            .await,
+        begin(&runtime, local_session.clone()).await,
         Err(AppError::OnboardingActionUnavailable)
     ));
     assert!(home.account(&local_id).unwrap().local_signing);
@@ -1103,10 +1062,7 @@ async fn nip46_onboarding_signer_failures_surface_actions_and_recover() {
     let runtime = app.runtime();
 
     let session = peer.ready_session(&app).await;
-    runtime
-        .begin_nip46_onboarding(session.clone(), onboarding_options())
-        .await
-        .unwrap();
+    begin(&runtime, session.clone()).await.unwrap();
     let setup = runtime.account_setup();
     setup.run_onboarding(&id).await.unwrap();
     setup

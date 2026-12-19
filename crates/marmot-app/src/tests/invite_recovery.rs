@@ -42,6 +42,73 @@ pub(crate) async fn discovery_fixture(
     fixture
 }
 
+fn resolve_member(
+    app: &MarmotApp,
+    id: &str,
+) -> impl Future<Output = Result<Vec<KeyPackage>, DirectoryError>> + Send {
+    crate::client::boxed(
+        move || async move { app.directory().resolve_member_key_packages(&[id]).await },
+    )
+}
+
+fn latest_package(
+    app: &MarmotApp,
+    id: &str,
+) -> impl Future<Output = Result<nostr_directory::FetchedKeyPackage, DirectoryError>> + Send {
+    crate::client::boxed(move || async move {
+        app.directory()
+            .fetch_latest_key_package_for_account_id(id, vec![])
+            .await
+    })
+}
+
+fn serve(
+    fetcher: &MemberResolutionDirectoryFetcher,
+    endpoint: &str,
+    events: impl IntoIterator<Item = NostrTransportEvent>,
+) {
+    fetcher
+        .events_by_endpoint
+        .lock()
+        .unwrap()
+        .get_mut(endpoint)
+        .unwrap()
+        .extend(events);
+}
+
+fn replace_packages(
+    fetcher: &MemberResolutionDirectoryFetcher,
+    discovery: impl IntoIterator<Item = NostrTransportEvent>,
+    outbox: NostrTransportEvent,
+) {
+    let mut routes = fetcher.events_by_endpoint.lock().unwrap();
+    let events = routes.get_mut(DISCOVERY).unwrap();
+    events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
+    events.extend(discovery);
+    routes.get_mut(OUTBOX).unwrap().push(outbox);
+}
+
+#[track_caller]
+fn assert_first_slot(
+    app: &MarmotApp,
+    account: &AccountSummary,
+    records: &[RelayEventRecord],
+    expected: &str,
+) {
+    assert_eq!(
+        crate::key_package_records::select_key_packages_from_records(
+            &account.account_id_hex,
+            records,
+            app.directory().directory_freshness_for_test(),
+            None,
+        )
+        .unwrap()
+        .value[0]
+            .key_package_event_id,
+        expected
+    );
+}
+
 fn package(
     fetcher: &MemberResolutionDirectoryFetcher,
     account: &AccountSummary,
@@ -117,15 +184,8 @@ async fn invite_recovery_supports_prewarm_and_multi_member_lookup() {
 async fn invite_recovery_keeps_advertised_success_free_of_supplementary_reads() {
     let (_directory, app, accounts, fetcher) = discovery_fixture(1).await;
     let published = package(&fetcher, &accounts[0]);
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(OUTBOX)
-        .unwrap()
-        .push(published);
-    app.directory()
-        .resolve_member_key_packages(&[&accounts[0].account_id_hex])
+    serve(&fetcher, OUTBOX, [published]);
+    resolve_member(&app, &accounts[0].account_id_hex)
         .await
         .unwrap();
     {
@@ -143,8 +203,7 @@ async fn invite_recovery_keeps_advertised_success_free_of_supplementary_reads() 
     // The direct diagnostic normal path also avoids supplementary package and
     // deletion reads once the advertised package succeeds.
     fetcher.requests.lock().unwrap().clear();
-    app.directory()
-        .fetch_latest_key_package_for_account_id(&accounts[0].account_id_hex, vec![])
+    latest_package(&app, &accounts[0].account_id_hex)
         .await
         .unwrap();
     let requests = fetcher.requests.lock().unwrap();
@@ -180,23 +239,13 @@ async fn invite_recovery_honors_signed_event_and_coordinate_deletions() {
             )
         };
         let deletion = signed_deletion(&app, account, name, value, published.created_at);
-        fetcher
-            .events_by_endpoint
-            .lock()
-            .unwrap()
-            .get_mut(OUTBOX)
-            .unwrap()
-            .push(deletion);
+        serve(&fetcher, OUTBOX, [deletion]);
         assert!(matches!(
-            app.directory()
-                .resolve_member_key_packages(&[&account.account_id_hex])
-                .await,
+            resolve_member(&app, &account.account_id_hex).await,
             Err(DirectoryError::MissingKeyPackage { .. })
         ));
         assert!(matches!(
-            app.directory()
-                .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-                .await,
+            latest_package(&app, &account.account_id_hex).await,
             Err(DirectoryError::MissingKeyPackage { .. })
         ));
     }
@@ -218,17 +267,8 @@ async fn invite_recovery_keeps_a_newer_package_after_coordinate_deletion() {
         ),
         published.created_at - 1,
     );
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(OUTBOX)
-        .unwrap()
-        .push(deletion);
-    app.directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
-        .await
-        .unwrap();
+    serve(&fetcher, OUTBOX, [deletion]);
+    resolve_member(&app, &account.account_id_hex).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -242,13 +282,7 @@ async fn invite_recovery_does_not_revive_a_newer_malformed_or_deleted_slot() {
         if !delete_newest {
             newest.content = "not a KeyPackage".into();
         }
-        fetcher
-            .events_by_endpoint
-            .lock()
-            .unwrap()
-            .get_mut(OUTBOX)
-            .unwrap()
-            .push(newest.clone());
+        serve(&fetcher, OUTBOX, [newest.clone()]);
         // A valid advertised winner is intentionally not subject to the new
         // recovery path. Force it to be rejected by the existing selector so
         // the discovery stage must retain its same-slot barrier.
@@ -259,18 +293,10 @@ async fn invite_recovery_does_not_revive_a_newer_malformed_or_deleted_slot() {
             drop(endpoints);
             let deletion =
                 signed_deletion(&app, account, "e", newest.id.clone(), newest.created_at);
-            fetcher
-                .events_by_endpoint
-                .lock()
-                .unwrap()
-                .get_mut(OUTBOX)
-                .unwrap()
-                .push(deletion);
+            serve(&fetcher, OUTBOX, [deletion]);
         }
         assert!(matches!(
-            app.directory()
-                .resolve_member_key_packages(&[&account.account_id_hex])
-                .await,
+            resolve_member(&app, &account.account_id_hex).await,
             Err(DirectoryError::InvalidKeyPackageEvent(_))
         ));
     }
@@ -282,14 +308,11 @@ async fn invite_recovery_unknown_coverage_is_retryable_and_can_recover_after_rou
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(OUTBOX.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(5);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&accounts[0].account_id_hex])
-            .await,
+        resolve_member(&app, &accounts[0].account_id_hex).await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
     *fetcher.incomplete_endpoint.lock().unwrap() = None;
-    app.directory()
-        .resolve_member_key_packages(&[&accounts[0].account_id_hex])
+    resolve_member(&app, &accounts[0].account_id_hex)
         .await
         .unwrap();
 }
@@ -330,17 +353,8 @@ async fn invite_recovery_ignores_many_unrelated_deletions() {
     let deletions = (0..64)
         .map(|index| signed_deletion(&app, account, "e", format!("{index:064x}"), created_at))
         .collect::<Vec<_>>();
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(OUTBOX)
-        .unwrap()
-        .extend(deletions);
-    app.directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
-        .await
-        .unwrap();
+    serve(&fetcher, OUTBOX, deletions);
+    resolve_member(&app, &account.account_id_hex).await.unwrap();
     assert!(
         fetcher
             .requests
@@ -397,28 +411,18 @@ async fn invite_recovery_keeps_deletions_read_with_the_key_packages() {
                 published.created_at,
             ),
         );
-        fetcher
-            .events_by_endpoint
-            .lock()
-            .unwrap()
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .push(deletion);
+        serve(&fetcher, DISCOVERY, [deletion]);
         fetcher
             .empty_deletion_proofs
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let missing = if membership {
             matches!(
-                app.directory()
-                    .resolve_member_key_packages(&[&account.account_id_hex])
-                    .await,
+                resolve_member(&app, &account.account_id_hex).await,
                 Err(DirectoryError::MissingKeyPackage { .. })
             )
         } else {
             matches!(
-                app.directory()
-                    .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-                    .await,
+                latest_package(&app, &account.account_id_hex).await,
                 Err(DirectoryError::MissingKeyPackage { .. })
             )
         };
@@ -449,11 +453,7 @@ async fn invite_recovery_proves_every_device_found_only_in_discovery() {
         discovery.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
         discovery.extend(devices.iter().cloned());
     }
-    let packages = app
-        .directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
-        .await
-        .unwrap();
+    let packages = resolve_member(&app, &account.account_id_hex).await.unwrap();
     assert_eq!(
         packages
             .iter()
@@ -485,17 +485,8 @@ async fn invite_recovery_ignores_wrong_author_and_unsigned_deletions() {
         String::new(),
         published.created_at,
     );
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(OUTBOX)
-        .unwrap()
-        .extend([wrong_author, unsigned]);
-    app.directory()
-        .resolve_member_key_packages(&[&account.account_id_hex])
-        .await
-        .unwrap();
+    serve(&fetcher, OUTBOX, [wrong_author, unsigned]);
+    resolve_member(&app, &account.account_id_hex).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -520,9 +511,7 @@ async fn invite_recovery_does_not_resurrect_an_older_slot_after_revoking_its_win
         endpoints.get_mut(DISCOVERY).unwrap().push(winner);
     }
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        resolve_member(&app, &account.account_id_hex).await,
         Err(DirectoryError::MissingKeyPackage { .. })
     ));
 }
@@ -564,15 +553,9 @@ async fn invite_recovery_direct_lookup_and_membership_share_bounded_waits() {
         let target = accounts[0].account_id_hex.clone();
         let task = tokio::spawn(async move {
             if direct {
-                app.directory()
-                    .fetch_latest_key_package_for_account_id(&target, vec![])
-                    .await
-                    .map(|_| ())
+                latest_package(&app, &target).await.map(|_| ())
             } else {
-                app.directory()
-                    .resolve_member_key_packages(&[&target])
-                    .await
-                    .map(|_| ())
+                resolve_member(&app, &target).await.map(|_| ())
             }
         });
         entered.notified().await;
@@ -641,10 +624,7 @@ async fn invite_recovery_cancellation_does_not_admit_an_unverified_package() {
             .is_none()
     );
     release.notify_one();
-    app.directory()
-        .resolve_member_key_packages(&[&id])
-        .await
-        .unwrap();
+    resolve_member(&app, &id).await.unwrap();
     assert!(
         app.directory()
             .directory_entry_for_account_id(&id)
@@ -678,10 +658,7 @@ async fn invite_recovery_limits_safe_canonical_supplementary_endpoints() {
         .directory_relay_urls
         .extend((0..20).map(|i| format!("wss://extra-{i}.example")));
     fetcher.requests.lock().unwrap().clear();
-    app.directory()
-        .fetch_latest_key_package_for_account_id(id, vec![])
-        .await
-        .unwrap();
+    latest_package(&app, id).await.unwrap();
     let requests = fetcher.requests.lock().unwrap();
     let supplementary = requests
         .iter()
@@ -722,11 +699,7 @@ async fn invite_recovery_preserves_only_unrevoked_future_record_cache_fallback()
     for revoke_cached in [false, true] {
         let (_directory, app, accounts, fetcher) = discovery_fixture(1).await;
         let account = &accounts[0];
-        let cached = app
-            .directory()
-            .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-            .await
-            .unwrap();
+        let cached = latest_package(&app, &account.account_id_hex).await.unwrap();
         let published = package(&fetcher, account);
         let mut future = published.clone();
         future.created_at = u64::MAX;
@@ -762,10 +735,7 @@ async fn invite_recovery_preserves_only_unrevoked_future_record_cache_fallback()
                 .unwrap()
                 .extend([future, revoked, deletion]);
         }
-        let result = app
-            .directory()
-            .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-            .await;
+        let result = latest_package(&app, &account.account_id_hex).await;
         if revoke_cached {
             assert!(matches!(
                 result,
@@ -792,13 +762,7 @@ async fn invite_recovery_group_preflight_keeps_failed_roster_unchanged_and_allow
         published.id.clone(),
         published.created_at,
     );
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(OUTBOX)
-        .unwrap()
-        .push(deletion);
+    serve(&fetcher, OUTBOX, [deletion]);
     let inviter = app.account_home().create_account("creator").unwrap();
     let mut client = app.client(&inviter.label).await.unwrap();
     let group = client
@@ -924,20 +888,11 @@ async fn invite_recovery_preserves_known_malformed_error_on_incomplete_primary_e
     let account = &accounts[0];
     let mut malformed = package(&fetcher, account);
     malformed.content = "invalid KeyPackage".into();
-    {
-        let mut routes = fetcher.events_by_endpoint.lock().unwrap();
-        routes
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .retain(|e| e.kind != KIND_MARMOT_KEY_PACKAGE);
-        routes.get_mut(OUTBOX).unwrap().push(malformed);
-    }
+    replace_packages(&fetcher, [], malformed);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(OUTBOX.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        resolve_member(&app, &account.account_id_hex).await,
         Err(DirectoryError::InvalidKeyPackageEvent(_))
     ));
 }
@@ -948,9 +903,7 @@ async fn invite_recovery_incomplete_supplement_cannot_authorize_a_usable_copy() 
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(DISCOVERY.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&accounts[0].account_id_hex])
-            .await,
+        resolve_member(&app, &accounts[0].account_id_hex).await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
 }
@@ -961,19 +914,11 @@ async fn invite_recovery_verified_deletion_rejects_despite_other_incomplete_rout
     let account = &accounts[0];
     let published = package(&fetcher, account);
     let deletion = signed_deletion(&app, account, "e", published.id, published.created_at);
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(OUTBOX)
-        .unwrap()
-        .push(deletion);
+    serve(&fetcher, OUTBOX, [deletion]);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(DISCOVERY.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(5);
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        resolve_member(&app, &account.account_id_hex).await,
         Err(DirectoryError::MissingKeyPackage { .. })
     ));
 }
@@ -997,11 +942,7 @@ async fn invite_recovery_revoked_preferred_slot_allows_an_independent_survivor()
         routes.get_mut(DISCOVERY).unwrap().push(alternate.clone());
         routes.get_mut(OUTBOX).unwrap().push(deletion);
     }
-    let recovered = app
-        .directory()
-        .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-        .await
-        .unwrap();
+    let recovered = latest_package(&app, &account.account_id_hex).await.unwrap();
     assert_eq!(recovered.key_package_event_id, alternate.id);
 }
 
@@ -1009,34 +950,20 @@ async fn invite_recovery_revoked_preferred_slot_allows_an_independent_survivor()
 async fn invite_recovery_future_only_cache_requires_its_own_completed_deletion_proof() {
     let (_directory, app, accounts, fetcher) = discovery_fixture(1).await;
     let account = &accounts[0];
-    let cached = app
-        .directory()
-        .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-        .await
-        .unwrap();
+    let cached = latest_package(&app, &account.account_id_hex).await.unwrap();
     let mut future = package(&fetcher, account);
     future.created_at = u64::MAX;
     future.id = "a6".repeat(32);
-    {
-        let mut routes = fetcher.events_by_endpoint.lock().unwrap();
-        routes
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .retain(|e| e.kind != KIND_MARMOT_KEY_PACKAGE);
-        routes.get_mut(OUTBOX).unwrap().push(future);
-    }
+    replace_packages(&fetcher, [], future);
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(DISCOVERY.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(5);
     assert!(matches!(
-        app.directory()
-            .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-            .await,
+        latest_package(&app, &account.account_id_hex).await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
     *fetcher.incomplete_endpoint.lock().unwrap() = None;
     assert_eq!(
-        app.directory()
-            .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
+        latest_package(&app, &account.account_id_hex)
             .await
             .unwrap()
             .key_package_event_id,
@@ -1049,17 +976,9 @@ async fn invite_recovery_future_only_cache_requires_its_own_completed_deletion_p
         cached.key_package_event_id,
         cached.created_at,
     );
-    fetcher
-        .events_by_endpoint
-        .lock()
-        .unwrap()
-        .get_mut(DISCOVERY)
-        .unwrap()
-        .push(deletion);
+    serve(&fetcher, DISCOVERY, [deletion]);
     assert!(matches!(
-        app.directory()
-            .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-            .await,
+        latest_package(&app, &account.account_id_hex).await,
         Err(DirectoryError::MissingKeyPackage { .. })
     ));
 }
@@ -1082,9 +1001,7 @@ async fn invite_recovery_incomplete_negative_without_new_routes_is_unknown() {
     *fetcher.incomplete_endpoint.lock().unwrap() = Some(OUTBOX.into());
     *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
     assert!(matches!(
-        app.directory()
-            .fetch_latest_key_package_for_account_id(id, vec![])
-            .await,
+        latest_package(&app, id).await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
 }
@@ -1135,9 +1052,7 @@ async fn invite_recovery_candidate_budget_does_not_accept_an_unchecked_survivor(
     app.inner_mut().config.directory_relay_urls =
         vec![DISCOVERY.into(), "wss://second-discovery.example".into()];
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        resolve_member(&app, &account.account_id_hex).await,
         Err(DirectoryError::DirectoryLookupIncomplete(_))
     ));
 }
@@ -1172,14 +1087,7 @@ async fn invite_recovery_requires_complete_coverage_for_an_incompatibility_verdi
     )
     .await;
     let incompatible = member_resolution_key_package_event(account, package);
-    {
-        let mut routes = fetcher.events_by_endpoint.lock().unwrap();
-        routes
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .retain(|e| e.kind != KIND_MARMOT_KEY_PACKAGE);
-        routes.get_mut(OUTBOX).unwrap().push(incompatible);
-    }
+    replace_packages(&fetcher, [], incompatible);
     for supplement_error in [false, true] {
         *fetcher.incomplete_endpoint.lock().unwrap() = (!supplement_error).then(|| OUTBOX.into());
         *fetcher.incomplete_query_kind.lock().unwrap() = Some(KIND_MARMOT_KEY_PACKAGE);
@@ -1210,9 +1118,7 @@ async fn invite_recovery_requires_complete_coverage_for_an_incompatibility_verdi
             .content = "not base64".into();
     }
     assert!(matches!(
-        app.directory()
-            .resolve_member_key_packages(&[&account.account_id_hex])
-            .await,
+        resolve_member(&app, &account.account_id_hex).await,
         Err(DirectoryError::InvalidKeyPackageEvent(_))
     ));
 }
@@ -1222,22 +1128,11 @@ async fn invite_recovery_diagnostic_cache_event_ids_are_canonical_or_ineligible(
     for empty in [false, true] {
         let (_directory, app, accounts, fetcher) = discovery_fixture(1).await;
         let account = &accounts[0];
-        let mut cached = app
-            .directory()
-            .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-            .await
-            .unwrap();
+        let mut cached = latest_package(&app, &account.account_id_hex).await.unwrap();
         let mut future = package(&fetcher, account);
         future.created_at = u64::MAX;
         future.id = "a7".repeat(32);
-        {
-            let mut routes = fetcher.events_by_endpoint.lock().unwrap();
-            routes
-                .get_mut(DISCOVERY)
-                .unwrap()
-                .retain(|e| e.kind != KIND_MARMOT_KEY_PACKAGE);
-            routes.get_mut(OUTBOX).unwrap().push(future);
-        }
+        replace_packages(&fetcher, [], future);
         // A newer cache record makes the fixture's proposed cache metadata
         // win the existing merge policy without changing protocol bytes.
         cached.created_at += 1;
@@ -1250,10 +1145,7 @@ async fn invite_recovery_diagnostic_cache_event_ids_are_canonical_or_ineligible(
         app.directory()
             .remember_directory_key_package(&cached)
             .unwrap();
-        let result = app
-            .directory()
-            .fetch_latest_key_package_for_account_id(&account.account_id_hex, vec![])
-            .await;
+        let result = latest_package(&app, &account.account_id_hex).await;
         if empty {
             assert!(matches!(
                 result,
@@ -1293,33 +1185,17 @@ async fn assert_recovery_keeps_checked_candidate_across_clock_boundary(membershi
     let checked = sign_candidate("checked-slot", now);
     let future = sign_candidate("future-slot", future_at);
     let deletion = signed_deletion(&app, account, "e", future.id.clone(), future_at);
-    {
-        let mut routes = fetcher.events_by_endpoint.lock().unwrap();
-        routes
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        routes
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .extend([checked.clone(), future.clone()]);
-        routes.get_mut(OUTBOX).unwrap().push(deletion);
-    }
+    replace_packages(&fetcher, [checked.clone(), future.clone()], deletion);
     let (entered, release) = fetcher.hold_fetches_for_kind(5);
     let lookup = {
         let app = app.clone();
         let account_id = account.account_id_hex.clone();
         tokio::spawn(async move {
             if membership {
-                let packages = app
-                    .directory()
-                    .resolve_member_key_packages(&[&account_id])
-                    .await
-                    .unwrap();
+                let packages = resolve_member(&app, &account_id).await.unwrap();
                 hex::encode(packages[0].source.as_ref().unwrap().event_id.as_slice())
             } else {
-                app.directory()
-                    .fetch_latest_key_package_for_account_id(&account_id, vec![])
+                latest_package(&app, &account_id)
                     .await
                     .unwrap()
                     .key_package_event_id
@@ -1338,18 +1214,7 @@ async fn assert_recovery_keeps_checked_candidate_across_clock_boundary(membershi
             endpoints: vec![TransportEndpoint(DISCOVERY.into())],
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        crate::key_package_records::select_key_packages_from_records(
-            &account.account_id_hex,
-            &records,
-            app.directory().directory_freshness_for_test(),
-            None,
-        )
-        .unwrap()
-        .value[0]
-            .key_package_event_id,
-        future.id
-    );
+    assert_first_slot(&app, account, &records, &future.id);
     release.notify_one();
     let returned = tokio::time::timeout(Duration::from_secs(5), lookup)
         .await
@@ -1511,18 +1376,7 @@ async fn assert_recovery_does_not_switch_after_mls_expiry(membership: bool) {
         alternative.id.clone(),
         alternative.created_at,
     );
-    {
-        let mut routes = fetcher.events_by_endpoint.lock().unwrap();
-        routes
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        routes
-            .get_mut(DISCOVERY)
-            .unwrap()
-            .extend([checked.clone(), alternative.clone()]);
-        routes.get_mut(OUTBOX).unwrap().push(deleted);
-    }
+    replace_packages(&fetcher, [checked.clone(), alternative.clone()], deleted);
     let records = [checked.clone(), alternative.clone()]
         .into_iter()
         .map(|event| RelayEventRecord {
@@ -1530,33 +1384,16 @@ async fn assert_recovery_does_not_switch_after_mls_expiry(membership: bool) {
             endpoints: vec![TransportEndpoint(DISCOVERY.into())],
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        crate::key_package_records::select_key_packages_from_records(
-            &account.account_id_hex,
-            &records,
-            app.directory().directory_freshness_for_test(),
-            None,
-        )
-        .unwrap()
-        .value[0]
-            .key_package_event_id,
-        checked.id
-    );
+    assert_first_slot(&app, account, &records, &checked.id);
     let (entered, release) = fetcher.hold_fetches_for_kind(5);
     let lookup = {
         let app = app.clone();
         let account_id = account.account_id_hex.clone();
         tokio::spawn(async move {
             if membership {
-                app.directory()
-                    .resolve_member_key_packages(&[&account_id])
-                    .await
-                    .map(|_| ())
+                resolve_member(&app, &account_id).await.map(|_| ())
             } else {
-                app.directory()
-                    .fetch_latest_key_package_for_account_id(&account_id, vec![])
-                    .await
-                    .map(|_| ())
+                latest_package(&app, &account_id).await.map(|_| ())
             }
         })
     };
@@ -1570,18 +1407,7 @@ async fn assert_recovery_does_not_switch_after_mls_expiry(membership: bool) {
         .unwrap()
         .as_secs();
     sleep(Duration::from_secs(expires.saturating_sub(now) + 1)).await;
-    assert_eq!(
-        crate::key_package_records::select_key_packages_from_records(
-            &account.account_id_hex,
-            &records,
-            app.directory().directory_freshness_for_test(),
-            None,
-        )
-        .unwrap()
-        .value[0]
-            .key_package_event_id,
-        alternative.id
-    );
+    assert_first_slot(&app, account, &records, &alternative.id);
     release.notify_one();
     // A successful baseline also persists directory metadata through SQLCipher;
     // leave its bounded blocking work time to finish on shared CI hosts.
