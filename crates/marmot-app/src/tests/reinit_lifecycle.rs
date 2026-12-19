@@ -923,13 +923,42 @@ async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed
             .expect("an unjoined successor keeps G1 listed");
         assert_status(listed, expected);
     };
+    let chat_view_contains = |view: storage_sqlite::ChatListView| -> bool {
+        app.account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .chat_list_ids(view, unix_now_seconds() as i64)
+            .unwrap()
+            .iter()
+            .any(|id| id == &g1_hex)
+    };
+    let has_reinit_system_row = || -> bool {
+        app.messages("alice").unwrap().into_iter().any(|row| {
+            row.group_id_hex == g1_hex
+                && row.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                && row.plaintext.contains("\"group_reinitialized\"")
+        })
+    };
     read(AppReInitSuccessorStatus::Awaiting);
+    assert!(
+        chat_view_contains(storage_sqlite::ChatListView::Chats),
+        "an awaiting reinitialized chat must stay in Chats instead of vanishing into Left"
+    );
+    assert!(
+        !chat_view_contains(storage_sqlite::ChatListView::Left),
+        "an awaiting reinitialized chat must not be moved to Left"
+    );
+    assert!(
+        !has_reinit_system_row(),
+        "Phase 1 settlement must not synthesize a past-tense group_reinitialized row before G_new stitches"
+    );
 
     let mut stored_g1 = storage.get_group(&g1).unwrap();
     stored_g1.reinitialized.as_mut().unwrap().settled_at =
         unix_now_seconds() - crate::REINIT_SUCCESSOR_NOTICE_DELAY_SECS;
     storage.put_group(&stored_g1).unwrap();
     read(AppReInitSuccessorStatus::NotReceived);
+    assert!(chat_view_contains(storage_sqlite::ChatListView::Chats));
     drop(client);
 
     let runtime = MarmotAppRuntime::new(app.clone());
@@ -947,6 +976,18 @@ async fn reinit_successor_not_received_reads_on_the_group_record_until_dismissed
     let tombstone = storage.get_group(&g1).unwrap().reinitialized.unwrap();
     assert!(tombstone.dismissed && tombstone.resumption_psk_erased);
     read(AppReInitSuccessorStatus::Dismissed);
+    assert!(
+        !chat_view_contains(storage_sqlite::ChatListView::Chats),
+        "dismissing the successor-not-received notice moves the chat out of Chats"
+    );
+    assert!(
+        chat_view_contains(storage_sqlite::ChatListView::Left),
+        "dismissing the successor-not-received notice moves the chat to Left"
+    );
+    assert!(
+        !has_reinit_system_row(),
+        "dismissing a failed upgrade must never synthesize a group_reinitialized row"
+    );
     let snapshot = runtime
         .group_conversation_snapshot("alice", &g1)
         .await

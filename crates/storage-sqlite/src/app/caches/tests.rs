@@ -844,3 +844,118 @@ fn reopen_reprojects_preexisting_stitched_reinit_chains_once_without_touching_ot
         "sentinel"
     );
 }
+
+#[test]
+fn install_caches_cleans_premature_unstitched_reinit_dividers_once() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    crate::base::migrations::run_through(&mut conn, 264).unwrap();
+
+    let g_awaiting = hex::encode([0x31; 16]);
+    let g_stitched = hex::encode([0x32; 16]);
+    let g_succ = hex::encode([0x33; 16]);
+    let reinit_tags = format!(
+        r#"[["{}","{}"]]"#,
+        cgka_traits::app_event::GROUP_SYSTEM_TYPE_TAG,
+        cgka_traits::app_event::GROUP_SYSTEM_TYPE_GROUP_REINITIALIZED,
+    );
+    let reinit_body = r#"{"v":1,"system_type":"group_reinitialized","text":"Group reinitialized"}"#;
+
+    for (group_hex, reinitialized) in [(&g_awaiting, 1), (&g_stitched, 1), (&g_succ, 0)] {
+        conn.execute(
+            "INSERT INTO account_groups (group_id_hex, endpoint, archived, reinitialized, updated_at)
+             VALUES (?1, '', 0, ?2, 100)",
+            rusqlite::params![group_hex, reinitialized],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO app_group_reinit_continuity
+         (predecessor_group_id_hex, successor_group_id_hex, old_group_epoch, new_ciphersuite, stitched_at)
+         VALUES (?1, ?2, 2, 32, 150)",
+        rusqlite::params![&g_stitched, &g_succ],
+    )
+    .unwrap();
+
+    for (group_hex, msg_id) in [(&g_awaiting, "sys-awaiting"), (&g_stitched, "sys-stitched")] {
+        conn.execute(
+            "INSERT INTO app_events
+             (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, recorded_at, received_at, source_epoch)
+             VALUES (?1, ?2, 'system', 'aa', ?3, 1210, ?4, 100, 100, 2)",
+            rusqlite::params![group_hex, msg_id, reinit_body, &reinit_tags],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_timeline
+             (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json, source_epoch)
+             VALUES (?1, ?2, 'system', 'aa', ?3, 1210, ?4, 100, 100, '{}', 2)",
+            rusqlite::params![group_hex, msg_id, reinit_body, &reinit_tags],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO app_events
+         (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, recorded_at, received_at, source_epoch)
+         VALUES (?1, 'chat-awaiting', 'received', 'aa', 'hello', 9, '[]', 90, 90, 1)",
+        rusqlite::params![&g_awaiting],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message_timeline
+         (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json, source_epoch)
+         VALUES (?1, 'chat-awaiting', 'received', 'aa', 'hello', 9, '[]', 90, 90, '{}', 1)",
+        rusqlite::params![&g_awaiting],
+    )
+    .unwrap();
+
+    // Migrate to head (runs 0265 on `app_events`), then install caches (cleans `message_timeline`).
+    let store = open(conn);
+    assert_eq!(
+        installed_version(&store, "reinit_unstitched_divider_cleanup"),
+        Some(1)
+    );
+    assert!(
+        rows(
+            &store,
+            &format!("SELECT 1 FROM message_timeline WHERE group_id_hex = '{g_awaiting}' AND message_id_hex = 'sys-awaiting'")
+        )
+        .is_empty(),
+        "premature unstitched divider must be removed from message_timeline"
+    );
+    assert!(
+        !rows(
+            &store,
+            &format!("SELECT 1 FROM message_timeline WHERE group_id_hex = '{g_awaiting}' AND message_id_hex = 'chat-awaiting'")
+        )
+        .is_empty(),
+        "ordinary chat message on awaiting predecessor must survive"
+    );
+    assert!(
+        !rows(
+            &store,
+            &format!("SELECT 1 FROM message_timeline WHERE group_id_hex = '{g_stitched}' AND message_id_hex = 'sys-stitched'")
+        )
+        .is_empty(),
+        "stitched predecessor divider must survive"
+    );
+
+    // Re-running install_caches is a no-op once the marker is recorded.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO message_timeline
+             (group_id_hex, message_id_hex, direction, sender, plaintext, kind, tags_json, timeline_at, received_at, reactions_json, source_epoch)
+             VALUES (?1, 'sentinel-after-marker', 'system', 'aa', ?2, 1210, ?3, 101, 101, '{}', 2)",
+            rusqlite::params![&g_awaiting, reinit_body, &reinit_tags],
+        )
+        .unwrap();
+    store.app_storage().install_caches(&context()).unwrap();
+    assert!(
+        !rows(
+            &store,
+            &format!("SELECT 1 FROM message_timeline WHERE group_id_hex = '{g_awaiting}' AND message_id_hex = 'sentinel-after-marker'")
+        )
+        .is_empty(),
+        "recorded marker must skip cleanup on subsequent opens"
+    );
+}

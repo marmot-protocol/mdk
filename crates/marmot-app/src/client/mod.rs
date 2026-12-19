@@ -1175,6 +1175,15 @@ pub(crate) enum BackupEligibility {
     KeptKey(bool),
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingStitchedReInitDivider {
+    pub(crate) predecessor_group_id_hex: String,
+    pub(crate) successor_group_id_hex: String,
+    pub(crate) old_group_epoch: u64,
+    pub(crate) new_ciphersuite: u16,
+    pub(crate) stitched_at: Option<i64>,
+}
+
 pub struct AppClient {
     /// Runs once right after the next projection checkpoint's save, before
     /// anything else reads storage.
@@ -1412,6 +1421,10 @@ pub struct AppClient {
     /// Predecessor/intermediate hops whose push retirement remains to be run
     /// after `stitch_all_pending_reinit_continuity` committed in SQLite.
     pub(crate) pending_stitch_retire_hops: Vec<String>,
+    /// Stitched continuity edges whose `group_reinitialized` system divider
+    /// still needs to be projected after `stitch_all_pending_reinit_continuity`
+    /// committed in SQLite.
+    pub(crate) pending_stitch_reinit_system_rows: Vec<PendingStitchedReInitDivider>,
     /// Head hops whose push share / chat-list refresh remains to be run after
     /// `stitch_all_pending_reinit_continuity` committed in SQLite.
     pub(crate) pending_stitch_head_syncs: Vec<String>,
@@ -5089,6 +5102,15 @@ impl AppClient {
     pub fn dismiss_reinit_successor_notice(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         self.ensure_group(group_id)?;
         self.runtime.dismiss_reinit_predecessor(group_id)?;
+        let group_id_hex = hex::encode(group_id.as_slice());
+        if self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .mark_group_reinit_dismissed(&group_id_hex)?
+        {
+            self.app.invalidate_chat_list_projection(&self.state.label);
+        }
         Ok(())
     }
 
@@ -5556,6 +5578,8 @@ impl AppClient {
             .retain(|update| !chain_hex.contains(&update.group_id_hex));
         self.pending_stitch_retire_hops
             .retain(|hop| !chain_hex.contains(hop));
+        self.pending_stitch_reinit_system_rows
+            .retain(|edge| !chain_hex.contains(&edge.predecessor_group_id_hex));
         self.pending_stitch_head_syncs
             .retain(|hop| !chain_hex.contains(hop));
         if changed {

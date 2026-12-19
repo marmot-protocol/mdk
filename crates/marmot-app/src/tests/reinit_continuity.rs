@@ -139,12 +139,10 @@ pub(crate) fn record_reinit(
     new_ciphersuite: u16,
 ) {
     let mut old_group = storage.get_group(old_group_id).unwrap();
-    let old_epoch = old_group.epoch;
-    old_group.reinitialized = Some(synthetic_reinit_tombstone(
-        &old_group,
-        new_group_id,
-        new_ciphersuite,
-    ));
+    let old_epoch = EpochId(old_group.epoch.0.saturating_add(1));
+    let mut tombstone = synthetic_reinit_tombstone(&old_group, new_group_id, new_ciphersuite);
+    tombstone.old_group_epoch = old_epoch;
+    old_group.reinitialized = Some(tombstone);
     storage.put_group(&old_group).unwrap();
 
     if let Ok(mut new_group) = storage.get_group(new_group_id) {
@@ -425,9 +423,15 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
             .messages
             .iter()
             .map(|m| {
-                m.deleted
-                    .then_some("[deleted]")
-                    .or(Some(m.plaintext.as_str()))
+                if m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                    && m.plaintext.contains("\"group_reinitialized\"")
+                {
+                    Some("[reinitialized]")
+                } else {
+                    m.deleted
+                        .then_some("[deleted]")
+                        .or(Some(m.plaintext.as_str()))
+                }
             })
             .collect();
         assert_eq!(
@@ -436,11 +440,13 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
                 Some("hop1-first"),
                 Some("[deleted]"),
                 Some("hop1-third"),
+                Some("[reinitialized]"),
                 Some("hop2-fourth"),
+                Some("[reinitialized]"),
                 Some("hop3-fifth"),
                 Some("sent via legacy g1 id"),
             ],
-            "expected chronological 3-hop timeline with G1 delete & legacy send preserved"
+            "expected chronological 3-hop timeline with G1 delete, stitched reinit dividers, & legacy send preserved"
         );
         assert_eq!(page_via_g3.messages[0].message_id_hex, m1);
         assert!(
@@ -493,14 +499,27 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
                 },
             )
             .unwrap();
-        let page2_ids: Vec<_> = page2
+        let page2_chat_ids: Vec<_> = page2
             .messages
             .iter()
+            .filter(|m| m.kind != cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM)
             .map(|m| m.message_id_hex.clone())
             .collect();
         assert_eq!(
-            page2_ids,
+            page2_chat_ids,
             vec![m1.clone(), m2.clone(), m3.clone(), m4.clone()]
+        );
+        assert_eq!(
+            page2
+                .messages
+                .iter()
+                .filter(
+                    |m| m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                        && m.plaintext.contains("\"group_reinitialized\"")
+                )
+                .count(),
+            2,
+            "both stitched hops carry their group_reinitialized system row"
         );
 
         let carried_draft = app
@@ -593,7 +612,7 @@ async fn reinit_continuity_stitches_multihop_timeline_state_legacy_resolution_an
             .open_conversation_window("alice", &g1, Default::default())
             .await
             .unwrap();
-        assert_eq!(window.snapshot.page.page().messages.len(), 6);
+        assert_eq!(window.snapshot.page.page().messages.len(), 8);
         assert!(window.snapshot.draft.draft.is_none());
         let updated_win = window
             .window_handle()
@@ -802,6 +821,13 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
             .expect("G2");
         let g1_hex = hex_of(&g1);
         let g2_hex = hex_of(&g2);
+        // Advance G1's epoch above the epoch 5/6 messages injected below so the
+        // ReInit tombstone epoch (7) sits strictly after all G1 history, matching
+        // real Phase 1 settlement.
+        let storage = app.account_storage("alice").unwrap();
+        let mut g1_rec = storage.get_group(&g1).unwrap();
+        g1_rec.epoch = EpochId(6);
+        storage.put_group(&g1_rec).unwrap();
         let updates = record_and_stitch_reinit(&mut client, &g1, &g2, 0x0020);
         assert!(!updates.is_empty());
         (g1, g2, g1_hex, g2_hex)
@@ -848,19 +874,34 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
         .await
         .unwrap();
     let initial_page = tl_sub.take_snapshot();
+    let reinit_sys_id = initial_page
+        .messages
+        .iter()
+        .find(|m| {
+            m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                && m.plaintext.contains("\"group_reinitialized\"")
+        })
+        .expect("stitched timeline carries the group_reinitialized system row")
+        .message_id_hex
+        .clone();
     assert_eq!(
         initial_page
             .messages
             .iter()
             .map(|m| m.message_id_hex.as_str())
             .collect::<Vec<_>>(),
-        vec![g1_old.as_str(), g2_first.as_str()]
+        vec![g1_old.as_str(), reinit_sys_id.as_str(), g2_first.as_str()]
     );
     assert_eq!(initial_page.messages[0].lineage_hop_index, 0);
-    assert_eq!(initial_page.messages[1].lineage_hop_index, 1);
+    assert_eq!(initial_page.messages[1].lineage_hop_index, 0);
+    assert_eq!(initial_page.messages[2].lineage_hop_index, 1);
     assert!(
         initial_page.messages[0].canonical_order_key()
             < initial_page.messages[1].canonical_order_key()
+    );
+    assert!(
+        initial_page.messages[1].canonical_order_key()
+            < initial_page.messages[2].canonical_order_key()
     );
 
     let initial_window = runtime
@@ -876,7 +917,7 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
             .iter()
             .map(|m| m.message_id_hex.as_str())
             .collect::<Vec<_>>(),
-        vec![g1_old.as_str(), g2_first.as_str()]
+        vec![g1_old.as_str(), reinit_sys_id.as_str(), g2_first.as_str()]
     );
     drop(initial_window);
 
@@ -900,8 +941,13 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
             .iter()
             .map(|m| m.message_id_hex.as_str())
             .collect::<Vec<_>>(),
-        vec![g1_old.as_str(), g1_retro.as_str(), g2_first.as_str()],
-        "apply_projection_to_window must place retroactive G1 epoch 6 before G2 epoch 0"
+        vec![
+            g1_old.as_str(),
+            g1_retro.as_str(),
+            reinit_sys_id.as_str(),
+            g2_first.as_str(),
+        ],
+        "apply_projection_to_window must place retroactive G1 epoch 6 before reinit divider and G2 epoch 0"
     );
 
     runtime
@@ -950,6 +996,7 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
         vec![
             g1_old.as_str(),
             g1_retro.as_str(),
+            reinit_sys_id.as_str(),
             g2_first.as_str(),
             g2_live.as_str(),
         ]
@@ -960,7 +1007,7 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
             .iter()
             .map(|m| m.lineage_hop_index)
             .collect::<Vec<_>>(),
-        vec![0, 0, 1, 1]
+        vec![0, 0, 0, 1, 1]
     );
 
     // Empty SnapshotRefresh on head triggers Refresh page re-materialization instead of being dropped.
@@ -993,6 +1040,7 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
         vec![
             g1_old.as_str(),
             g1_retro.as_str(),
+            reinit_sys_id.as_str(),
             g2_first.as_str(),
             g2_live.as_str(),
         ]
@@ -1012,6 +1060,7 @@ async fn reinit_live_conversation_window_orders_stitched_epochs_and_retroactive_
         vec![
             g1_old.as_str(),
             g1_retro.as_str(),
+            reinit_sys_id.as_str(),
             g2_first.as_str(),
             g2_live.as_str(),
         ]
@@ -2176,11 +2225,25 @@ async fn reinit_filtered_subscriptions_advance_without_blocking_on_unrelated_gro
         ));
     }
 
-    let got_msg = tokio::time::timeout(Duration::from_secs(3), msg_sub.recv())
-        .await
-        .expect("subscribe_messages must wake after lag and recover G2 message")
-        .unwrap();
-    assert_eq!(got_msg.message().message_id_hex, g2_msg_id);
+    let mut recovered = Vec::new();
+    for _ in 0..2 {
+        let got = tokio::time::timeout(Duration::from_secs(3), msg_sub.recv())
+            .await
+            .expect("subscribe_messages must wake after lag and recover stitched G1/G2 events")
+            .unwrap();
+        recovered.push(got);
+    }
+    assert!(
+        recovered.iter().any(|ev| {
+            ev.message().kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                && ev.message().plaintext.contains("\"group_reinitialized\"")
+        }),
+        "lag recovery must include the stitched group_reinitialized system row"
+    );
+    let got_msg = recovered
+        .iter()
+        .find(|ev| ev.message().message_id_hex == g2_msg_id)
+        .expect("lag recovery must include G2 message");
     assert_eq!(got_msg.message().group_id, g2);
 
     let got_tl = tokio::time::timeout(Duration::from_secs(3), tl_sub.recv())
@@ -2276,7 +2339,8 @@ async fn reinit_post_stitch_failure_retains_projection_updates_across_retry() {
     std::fs::rename(&backup_record_path, &account_record_path).unwrap();
     let recovered_updates = client.stitch_reinit_continuity_and_sync().unwrap();
     assert!(
-        client.pending_stitch_retire_hops.is_empty()
+        client.pending_stitch_reinit_system_rows.is_empty()
+            && client.pending_stitch_retire_hops.is_empty()
             && client.pending_stitch_head_syncs.is_empty()
             && client.pending_stitch_projection_updates.is_empty()
     );
@@ -2288,6 +2352,176 @@ async fn reinit_post_stitch_failure_retains_projection_updates_across_retry() {
             && matches!(u.chat_list_trigger, ChatListUpdateTrigger::SnapshotRefresh)
     }));
     assert!(client.state.groups.get_hex(&g1_hex).unwrap().reinitialized);
+}
+
+/// If writing the `group_reinitialized` system divider fails after
+/// `stitch_all_pending_reinit_continuity` commits (or the process restarts
+/// between the two writes), reopening the client reconciles the stitched
+/// continuity edge and restores the exact single divider row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stitched_reinit_system_row_survives_write_failure_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(dir.path(), RELAY)
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let g1 = client
+        .create_group("Divider Failure Recovery", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G1");
+    let g2 = client
+        .create_group("Divider Failure Recovery", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G2");
+    let g2_hex = hex_of(&g2);
+    let storage = app.account_storage("alice").unwrap();
+    record_reinit(&storage, &g1, &g2, 0x0020);
+
+    // Fail the `group_reinitialized` insert into `app_events` right after the
+    // continuity edge commits.
+    let db_path = app.account_storage_path("alice");
+    let keys = app.account_home().load_signing_keys("alice").unwrap();
+    let key = app
+        .sqlcipher_key("alice", &keys, &db_path, SqlcipherDatabaseKind::Session)
+        .unwrap();
+    storage_sqlite::expect_uncounted_writes_for_test(&db_path);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    storage_sqlite::open_hardened_sqlcipher(
+        &conn,
+        &key,
+        storage_sqlite::SqlCipherHardening::cipher_only(),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_reinit_divider_insert BEFORE INSERT ON app_events
+         WHEN NEW.kind = 1210
+         BEGIN SELECT RAISE(ABORT, 'injected reinit divider failure'); END;",
+    )
+    .unwrap();
+
+    assert!(
+        client.stitch_reinit_continuity_and_sync().is_err(),
+        "divider write failure must surface rather than silently dropping the divider"
+    );
+    assert!(
+        !client.pending_stitch_reinit_system_rows.is_empty(),
+        "failed divider projection stays queued for same-session retry"
+    );
+    let count_dividers = || {
+        app.timeline_messages_with_query(
+            "alice",
+            TimelineMessageQuery {
+                group_id_hex: Some(g2_hex.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .messages
+        .into_iter()
+        .filter(|m| {
+            m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                && m.plaintext.contains("\"group_reinitialized\"")
+        })
+        .count()
+    };
+    assert_eq!(count_dividers(), 0);
+
+    // 1. Same-session retry after the transient storage fault clears drains the
+    // queued divider and inserts exactly one row.
+    conn.execute_batch("DROP TRIGGER fail_reinit_divider_insert;")
+        .unwrap();
+    let updates = client
+        .stitch_reinit_continuity_and_sync()
+        .expect("same-session retry must drain pending divider");
+    assert!(
+        client.pending_stitch_reinit_system_rows.is_empty(),
+        "same-session retry must clear pending_stitch_reinit_system_rows"
+    );
+    assert!(
+        !updates.is_empty(),
+        "same-session retry must emit the projection update for the restored divider"
+    );
+    assert_eq!(count_dividers(), 1);
+
+    // 2. Simulate crash before same-session retry (and a transient failure on
+    // the first reopen): reopen queues the missing divider for same-session
+    // retry, and a subsequent clean reopen restores it idempotently.
+    let g3 = client
+        .create_group("Divider Reopen Recovery", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G3");
+    let g4 = client
+        .create_group("Divider Reopen Recovery", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("G4");
+    let g4_hex = hex_of(&g4);
+    record_reinit(&storage, &g3, &g4, 0x0020);
+    conn.execute_batch(
+        "CREATE TRIGGER fail_reinit_divider_insert BEFORE INSERT ON app_events
+         WHEN NEW.kind = 1210
+         BEGIN SELECT RAISE(ABORT, 'injected reinit divider failure'); END;",
+    )
+    .unwrap();
+    assert!(client.stitch_reinit_continuity_and_sync().is_err());
+    drop(client);
+
+    let count_g4_dividers = || {
+        app.timeline_messages_with_query(
+            "alice",
+            TimelineMessageQuery {
+                group_id_hex: Some(g4_hex.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .messages
+        .into_iter()
+        .filter(|m| {
+            m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                && m.plaintext.contains("\"group_reinitialized\"")
+        })
+        .count()
+    };
+    assert_eq!(count_g4_dividers(), 0);
+
+    // Reopen while the trigger is still active: reconciliation queues the
+    // failed divider for same-session retry instead of dropping it.
+    let reopened_failing = app.client("alice").await.unwrap();
+    assert!(
+        !reopened_failing
+            .pending_stitch_reinit_system_rows
+            .is_empty(),
+        "reopen reconciliation failure must queue the divider for same-session retry"
+    );
+    drop(reopened_failing);
+
+    conn.execute_batch("DROP TRIGGER fail_reinit_divider_insert;")
+        .unwrap();
+    drop(conn);
+
+    let reopened = app.client("alice").await.unwrap();
+    assert!(reopened.pending_stitch_reinit_system_rows.is_empty());
+    assert_eq!(
+        count_g4_dividers(),
+        1,
+        "reopen reconciliation must restore the missing group_reinitialized divider"
+    );
+    drop(reopened);
+
+    // A second reopen is idempotent and never duplicates either divider.
+    let _reopened_again = app.client("alice").await.unwrap();
+    assert_eq!(count_dividers(), 1);
+    assert_eq!(count_g4_dividers(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2946,6 +3180,33 @@ mod pq_e2e {
             )
             .unwrap();
         assert!(tl.messages.iter().any(|m| m.message_id_hex == m_old));
+        let reinit_rows: Vec<_> = tl
+            .messages
+            .iter()
+            .filter(|m| {
+                m.kind == cgka_traits::app_event::MARMOT_APP_EVENT_KIND_GROUP_SYSTEM
+                    && m.plaintext.contains("\"group_reinitialized\"")
+            })
+            .collect();
+        assert_eq!(
+            reinit_rows.len(),
+            1,
+            "stitched successor timeline must synthesize exactly one group_reinitialized system row"
+        );
+        let old_pos = tl
+            .messages
+            .iter()
+            .position(|m| m.message_id_hex == m_old)
+            .unwrap();
+        let reinit_pos = tl
+            .messages
+            .iter()
+            .position(|m| m.message_id_hex == reinit_rows[0].message_id_hex)
+            .unwrap();
+        assert!(
+            old_pos < reinit_pos,
+            "group_reinitialized divider must sort after G_old messages"
+        );
         assert!(
             alice_app
                 .chat_list_row("alice", &g_new_hex)

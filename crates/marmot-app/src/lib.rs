@@ -2790,6 +2790,7 @@ impl MarmotApp {
             pending_projection_updates: Vec::new(),
             pending_stitch_projection_updates: Vec::new(),
             pending_stitch_retire_hops: Vec::new(),
+            pending_stitch_reinit_system_rows: Vec::new(),
             pending_stitch_head_syncs: Vec::new(),
             reinit_lineage_revision: 0,
             pending_applied_sync_summary: SyncSummary::default(),
